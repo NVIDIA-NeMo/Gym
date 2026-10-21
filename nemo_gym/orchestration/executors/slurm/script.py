@@ -36,7 +36,6 @@ from nemo_gym.orchestration.api import (
     VllmPDTierConfig,
     VllmServiceConfig,  # used in _BUILDERS dispatch table
     effective_ray_serve,
-    service_host_env_var,
 )
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
@@ -94,6 +93,7 @@ from nemo_gym.orchestration.jobs import (
     ROLLOUTS_FILENAME,
     LogSource,
 )
+from nemo_gym.orchestration.service_refs import service_host_env_var
 
 
 _SCRIPT_TEMPLATE = """\
