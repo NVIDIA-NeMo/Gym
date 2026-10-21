@@ -36,6 +36,7 @@ from nemo_gym.eval.recovery.evidence import (
 )
 from nemo_gym.orchestration.api import (
     SAVED_CONFIG,
+    DeclarativeServiceConfig,
     SlurmComputeConfig,
     SubmitConfig,
     VllmPDServiceConfig,
@@ -126,6 +127,8 @@ def _validate_benchmark_names(benchmarks: list[str]) -> None:
 def _validate_mounts(config: SubmitConfig, conn: Connection) -> None:
     entries = [("driver", m) for m in config.driver.mounts]
     for name, service in config.services.items():
+        if isinstance(service, DeclarativeServiceConfig):
+            continue
         entries += [(f"services.{name}", m) for m in service.mounts]
         if isinstance(service, VllmPDServiceConfig):
             for tier in ("prefill", "decode"):

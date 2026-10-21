@@ -561,3 +561,28 @@ def test_a_task_target_reaches_the_kubernetes_run_with_a_run_directory_output_ro
     assert run.index("/data/tasks") < run.index("+output_jsonl_fpath=")
     assert "--agent" in run and "opencode_agent" in run and "--sandbox" in run
     assert f"+harbor_output_root={run_dir}/artifacts/harbor" in run
+
+
+def test_a_declarative_service_gets_no_sidecar(tmp_path):
+    from nemo_gym.orchestration.executors.kubernetes.script import build_job_manifest
+
+    services = {
+        "vllm_model": {"type": "vllm", "container": "vllm/vllm-openai:latest", "model": "org/model"},
+        "hosted": {"type": "openai_compatible", "base_url": "https://grader.example.com/v1", "model": "g"},
+    }
+    config = _submit_config(tmp_path, ["bench_a"], services=services)
+    compute = next(iter(config.compute.values()))
+
+    job = build_job_manifest(
+        config,
+        "bench_a",
+        config.driver.benchmarks["bench_a"],
+        compute,
+        tmp_path / "run",
+        name="gym-test-bench-a",
+        gym_job_id="gym-job-test",
+        resolved_config="",
+        manifest="",
+    )
+
+    assert [c["name"] for c in job["spec"]["template"]["spec"]["initContainers"]] == ["vllm-model"]
