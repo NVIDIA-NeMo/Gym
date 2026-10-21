@@ -37,7 +37,6 @@ from nemo_gym.orchestration.api import (
     VllmPDTierConfig,
     VllmServiceConfig,  # used in _BUILDERS dispatch table
     effective_ray_serve,
-    service_host_env_var,
 )
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
@@ -95,6 +94,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args, render_target_args
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME, LOGS_DIRNAME, ROLLOUTS_FILENAME, LogSource
+from nemo_gym.orchestration.service_refs import service_host_env_var
 
 
 _SCRIPT_TEMPLATE = """\
