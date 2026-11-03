@@ -47,6 +47,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.docker import pty as docker_pty
 from nemo_gym.sandbox.providers.utils import kill_cancelled_command
+from nemo_gym.telemetry.concurrency import MeteredSemaphore
 
 
 LOGGER = logging.getLogger(__name__)
@@ -355,7 +356,9 @@ class DockerProvider:
         self._create_config = _coerce_config(create, DockerCreateConfig)
         self._probe = _coerce_config(probe, DockerProbeConfig)
         self._binary = _require_docker()
-        self._semaphore = asyncio.Semaphore(self._exec_config.concurrency)
+        self._semaphore = MeteredSemaphore(
+            self._exec_config.concurrency, component="sandbox_provider", limit_name="docker_exec"
+        )
         # Uploads take a bound of their own: a running harness holds an exec slot for as long as it runs, and an upload
         # must not wait for it to end (uploads_independent_of_execs), as a rollout stop's marker is written by one.
         self._upload_semaphore = asyncio.Semaphore(self._exec_config.concurrency)
