@@ -112,6 +112,7 @@ These are constructor arguments of `DynamicMaxTokensChatCompletionsClient`
 | `context_overflow_recovery` (client) | `False` | When `True`, a request the model server rejects with HTTP 400 or 413 and the error code `context_length_exceeded` does not end the episode while a completed turn can still be dropped: Stirrup drops the latest one and sends the request again. See [Context overflow recovery](#context-overflow-recovery) for the model server settings it needs and what bounds repeated recovery. |
 | `min_compaction_summary_words` (agent) | `1` | Minimum word count for a context-compaction summary, counted after a leading `<think>` block is stripped. The agent makes up to 3 summary attempts (the last one without tools) and never replaces the history with an unusable summary: when every attempt is unusable, the episode ends as a failed response on the turns so far, classified `agent_invalid_output`, so it is graded as the model's result and not retried. |
 | `context_summarization_cutoff` (agent) | `0.7` | Fraction of the context window, above 0 and at most 1, at which Stirrup replaces the history with a summary. `None` never summarizes, so an episode that reaches the context limit ends there. See [Keeping the recorded history](#keeping-the-recorded-history). |
+| `strip_unparsed_tool_blocks` (client) | `True` | When `True`, a tool-call block the provider's parser left in an assistant turn's text is removed from the history sent back to the model. |
 
 Thinking control (`enable_thinking`, and the thinking-off turn of
 `truncation_recovery`) is sent as `extra_body.chat_template_kwargs`. It only
@@ -157,8 +158,9 @@ change that history, so the next call matches no recorded call. To keep the hist
 defaults. Long episodes then end at the context limit.
 
 Two rewrites stay. An assistant turn with no parsed tool call goes back to the model without its `<tool_call>` and
-`<function=` text. Reasoning that the model server returns in its own field, not inline as `<think>`, is not sent
-back. The call after such a turn does not continue it.
+`<function=` text; `strip_unparsed_tool_blocks: false` sends it back as the model wrote it. Reasoning that the model
+server returns in its own field, not inline as `<think>`, is not sent back. The call after such a turn does not
+continue it.
 
 ## Licensing
 

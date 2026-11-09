@@ -216,6 +216,18 @@ class TestApp:
 
         assert payload["context_summarization_cutoff"] == (None if training else 0.7)
 
+    @pytest.mark.parametrize("training", [False, True])
+    @pytest.mark.asyncio
+    async def test_stripping_unparsed_tool_blocks_is_forwarded_to_the_rollout(self, training) -> None:
+        # By default a tool-call block the parser left in an assistant turn's text is stripped from the history sent
+        # back; training sends each turn back as the model wrote it.
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy")
+        fields = {"strip_unparsed_tool_blocks": False} if training else {}
+
+        payload = await _runner_payload(_make_config(**fields), body)
+
+        assert payload["client"]["strip_unparsed_tool_blocks"] is not training
+
     @pytest.mark.parametrize(("value", "valid"), [(1, True), (0.7, True), (70, False), (0, False)])
     def test_the_summarization_cutoff_is_a_fraction_of_the_context_window(self, value, valid) -> None:
         # Stirrup compares it with a fraction of the window: above 1 (a percent such as 70) it would never summarize.
