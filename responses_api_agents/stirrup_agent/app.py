@@ -289,6 +289,12 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "summary (Stirrup's own default, 0.7). None never summarizes: training on recorded tokens needs one unbroken "
         "history, so an episode at the context limit ends there.",
     )
+    strip_unparsed_tool_blocks: bool = Field(
+        default=True,
+        description="Remove a tool-call block the provider's parser left in an assistant turn's text from the history "
+        "sent back to the model (stirrup_utils.restore_tool_messages_for_model). Off for training: each call must "
+        "continue the previous one as the model wrote it.",
+    )
     finish_tool_names: Optional[List[str]] = Field(
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
@@ -461,6 +467,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 "prompt_estimator_truncate_history_thinking": self.config.prompt_estimator_truncate_history_thinking,
                 "truncation_recovery": self.config.truncation_recovery,
                 "context_overflow_recovery": self.config.context_overflow_recovery,
+                "strip_unparsed_tool_blocks": self.config.strip_unparsed_tool_blocks,
             },
         }
         # A task row's own budget shortens the run; it never extends the configured one.
