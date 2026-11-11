@@ -95,6 +95,7 @@ from resources_servers.gdpval.judge_panel import (
     panel_summary,
 )
 from resources_servers.gdpval.judge_telemetry import JudgeTelemetrySink, classify_judge_error
+from resources_servers.gdpval.judge_usage import empty_usage, estimated_cost_usd, merge_usage
 from resources_servers.gdpval.reference_files import download_reference_files
 from resources_servers.gdpval.s3_references import S3ReferenceCache, is_s3_uri
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, is_permanent_judge_error
@@ -236,6 +237,11 @@ class JudgePanelMember(BaseModel):
     # max_serialized_request_bytes wins; otherwise this member is excluded.
     raster_dpi_tiers: Tuple[int, ...] = ()
     max_serialized_request_bytes: Optional[int] = None
+    # USD per million tokens. With input and output set, each verify response and the aggregate metrics
+    # carry an estimated judge cost next to the token counts (see judge_usage.py). Comparison mode only.
+    input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    cached_input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    output_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -1135,6 +1141,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
                     max_video_files=member.max_video_files,
                     raster_dpi_tiers=tuple(member.raster_dpi_tiers),
                     max_serialized_request_bytes=member.max_serialized_request_bytes,
+                    input_usd_per_mtok=member.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=member.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=member.output_usd_per_mtok,
                 )
             )
         # Transport routing (needed/sections_by_judge, per-judge receipts, and
@@ -1149,6 +1158,33 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 f"'name' on members sharing a model): duplicates={duplicates}"
             )
         return judges
+
+    @staticmethod
+    def _judge_usage_summary(
+        per_judge_usage: Dict[str, Dict[str, Any]], resolved_judges: List[ResolvedJudge]
+    ) -> Dict[str, Any]:
+        prices = {judge.name: judge for judge in resolved_judges}
+        total = empty_usage()
+        estimates: List[Optional[float]] = []
+        per_judge: Dict[str, Dict[str, Any]] = {}
+        for name, usage in per_judge_usage.items():
+            merge_usage(total, usage)
+            judge = prices.get(name)
+            estimate = (
+                estimated_cost_usd(
+                    usage,
+                    input_usd_per_mtok=judge.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=judge.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=judge.output_usd_per_mtok,
+                )
+                if judge is not None
+                else None
+            )
+            estimates.append(estimate)
+            per_judge[name] = {**usage, **({"estimated_cost_usd": estimate} if estimate is not None else {})}
+        if estimates and all(estimate is not None for estimate in estimates):
+            total["estimated_cost_usd"] = sum(estimates)
+        return {"per_judge": per_judge, "total": total}
 
     def _route_media_judges(
         self, judges: List[ResolvedJudge], *, task_id: str, modalities: Set[str], label: str
@@ -1631,6 +1667,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
         per_ref_results: List[Dict[str, Any]] = []
         # eval-perspective per-judge tally pooled across every reference × repeat.
         per_judge_totals: Dict[str, Dict[str, int]] = {}
+        per_judge_usage: Dict[str, Dict[str, Any]] = {}
         # Per-reference judge failures (timeouts, upstream 5xx, oversize/context
         # payloads). With multiple references a single failed matchup must NOT
         # discard the whole rollout — we skip just that (ref × repeat) and keep
@@ -1955,6 +1992,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
                         agg["ties"] += jc.get("tie_count", 0)
                         agg["trials"] += jc.get("trials", 0)
                         agg["invalid_count"] += jc.get("invalid_count", 0)
+                        merge_usage(per_judge_usage.setdefault(jname, empty_usage()), jc.get("usage") or {})
                     per_ref_results.append({"ref_id": ref_id, "ref_repeat": ref_dir.name, **result})
 
                 # Only record references that produced at least one valid matchup;
@@ -2042,6 +2080,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 # per-member vote tally (eval-perspective).
                 "judge_panel": panel_summary(judges),
                 "per_judge": per_judge_totals,
+                # Token usage and cost of this rollout's judge calls, per judge and in total.
+                "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
                 # True when this task's audio/video content forced routing to the
                 # AV-capable judge subset (``judge_panel`` above reflects it).
                 "av_routed": av_routed,
@@ -2354,6 +2394,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 extra["comparison/reference_elo"] = self.config.reference_elo
                 extra["comparison/num_references"] = 1
 
+        extra.update(_judge_usage_metrics(body.verify_responses))
+
         merged_agent = {**base.agent_metrics, **extra}
         merged_key = {**base.key_metrics, **extra}
         return AggregateMetrics(
@@ -2362,6 +2404,29 @@ class GDPValResourcesServer(SimpleResourcesServer):
             key_metrics=merged_key,
             repeat_level_metrics=base.repeat_level_metrics,
         )
+
+
+def _judge_usage_metrics(verify_responses: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Sum the judge usage of every rollout into ``comparison/judge_usage/...`` metrics, per judge and total.
+
+    An estimated cost is reported only when every rollout that used the judge carried one, so a partial
+    sum never passes for the whole.
+    """
+    totals: Dict[str, Dict[str, Any]] = {}
+    estimates: Dict[str, List[Optional[float]]] = {}
+    for vr in verify_responses:
+        summary = (vr.get("judge_response") or {}).get("judge_usage") or {}
+        for name, usage in (summary.get("per_judge") or {}).items():
+            for key in (name, "total"):
+                merge_usage(totals.setdefault(key, empty_usage()), usage)
+                estimates.setdefault(key, []).append(usage.get("estimated_cost_usd"))
+    metrics: Dict[str, float] = {}
+    for key, usage in totals.items():
+        for field, value in usage.items():
+            metrics[f"comparison/judge_usage/{key}/{field}"] = value
+        if all(estimate is not None for estimate in estimates[key]):
+            metrics[f"comparison/judge_usage/{key}/estimated_cost_usd"] = sum(estimates[key])
+    return metrics
 
 
 if __name__ == "__main__":

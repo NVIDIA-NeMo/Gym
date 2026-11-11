@@ -1314,7 +1314,8 @@ class TestApp:
     async def test_verify_comparison_panel_metadata_and_per_judge(self, tmp_path) -> None:
         """Comparison mode passes the resolved panel to ``run_trials`` and folds
         each matchup's ``per_judge`` counts into eval-perspective panel totals,
-        surfacing ``judge_panel`` + ``per_judge`` on the response."""
+        surfacing ``judge_panel`` + ``per_judge`` on the response, and sums each
+        judge's token usage with its estimated cost when the member has prices."""
         ref_root = tmp_path / "ref"
         task_dir = ref_root / "task_task-1"
         for i in range(2):
@@ -1331,7 +1332,13 @@ class TestApp:
             preconvert_office_to_pdf=False,
             num_comparison_trials=2,
             judge_panel=[
-                {"name": "gpt-5.5", "model": "openai/gpt-5.5"},
+                {
+                    "name": "gpt-5.5",
+                    "model": "openai/gpt-5.5",
+                    "input_usd_per_mtok": 5.0,
+                    "cached_input_usd_per_mtok": 0.5,
+                    "output_usd_per_mtok": 30.0,
+                },
                 {"name": "gemini-3.1-pro", "model": "gcp/google/gemini-3.1-pro-preview"},
             ],
         )
@@ -1355,6 +1362,15 @@ class TestApp:
                         "tie_count": 0,
                         "trials": 1,
                         "invalid_count": 1,
+                        "usage": {
+                            "calls": 2,
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 200,
+                            "output_tokens": 100,
+                            "reasoning_tokens": 50,
+                            "reported_cost_calls": 0,
+                            "reported_cost_usd": 0.0,
+                        },
                     },
                     "gemini-3.1-pro": {
                         "win_count_a": 0,
@@ -1362,6 +1378,15 @@ class TestApp:
                         "tie_count": 0,
                         "trials": 1,
                         "invalid_count": 0,
+                        "usage": {
+                            "calls": 1,
+                            "input_tokens": 500,
+                            "cached_input_tokens": 0,
+                            "output_tokens": 40,
+                            "reasoning_tokens": 0,
+                            "reported_cost_calls": 1,
+                            "reported_cost_usd": 0.25,
+                        },
                     },
                 },
                 "trial_judges": ["gpt-5.5", "gemini-3.1-pro"],
@@ -1396,6 +1421,18 @@ class TestApp:
         assert resp.total_wins == 4
         assert resp.reward == 1.0
         assert resp.judge_response["av_routed"] is False
+        # Usage is summed over both ref repeats; only gpt-5.5 has prices, so only it
+        # (and not the total) carries an estimated cost.
+        usage = resp.judge_response["judge_usage"]
+        assert usage["per_judge"]["gpt-5.5"]["input_tokens"] == 2000
+        assert usage["per_judge"]["gpt-5.5"]["estimated_cost_usd"] == pytest.approx(
+            (1600 * 5.0 + 400 * 0.5 + 200 * 30.0) / 1_000_000
+        )
+        assert "estimated_cost_usd" not in usage["per_judge"]["gemini-3.1-pro"]
+        assert usage["total"]["calls"] == 6
+        assert usage["total"]["reported_cost_usd"] == pytest.approx(0.5)
+        assert usage["total"]["reported_cost_calls"] == 2
+        assert "estimated_cost_usd" not in usage["total"]
 
     @pytest.mark.asyncio
     async def test_verify_comparison_routes_audio_video_to_capable_judge(self, tmp_path) -> None:

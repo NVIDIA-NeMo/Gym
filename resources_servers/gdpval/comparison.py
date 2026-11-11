@@ -39,6 +39,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 from openai import APITimeoutError
+from openai.resources.chat import Completions
 
 from nemo_gym.environment import IGNORE_FILES
 from resources_servers.gdpval import persisted_layout
@@ -49,6 +50,7 @@ from resources_servers.gdpval.judge_telemetry import (
     compact_request_profile,
     profile_judge_request,
 )
+from resources_servers.gdpval.judge_usage import empty_usage, record_usage
 from resources_servers.gdpval.preconvert import (
     OFFICE_EXTENSIONS,
     AttachmentBudget,
@@ -1398,6 +1400,15 @@ def _is_retryable(error: Exception) -> bool:
     return any(marker in error_text for marker in RETRYABLE_ERROR_MARKERS)
 
 
+def _create_completion(client: Any, create_kwargs: dict) -> tuple[Any, Optional[Any]]:
+    # The SDK's raw response carries the headers a proxy may report cost in; other clients return none.
+    completions = client.chat.completions
+    if isinstance(completions, Completions):
+        raw = completions.with_raw_response.create(**create_kwargs)
+        return raw.parse(), raw.headers
+    return completions.create(**create_kwargs), None
+
+
 def send_judge_request(
     client: Any,
     model: str,
@@ -1409,12 +1420,15 @@ def send_judge_request(
     telemetry: JudgeTelemetrySink | None = None,
     telemetry_context: Optional[dict[str, Any]] = None,
     transport_receipt: Optional[dict[str, Any]] = None,
+    usage: Optional[dict[str, Any]] = None,
 ) -> str:
     """Send a judge request with exponential-backoff retry.  Returns response text.
 
     *create_overrides* (a panel member's reasoning/generation knobs) is merged
     over the default create kwargs; a ``None`` value removes the matching
     default (e.g. to drop ``temperature`` for a reasoning model that rejects it).
+    The response's token usage and reported cost are added to *usage* (see
+    ``judge_usage``).
     """
     # SDK-retrying callers use one outer attempt to avoid multiplying retries.
     backoff = REQUEST_INITIAL_BACKOFF_SECONDS
@@ -1440,7 +1454,9 @@ def send_judge_request(
     for attempt in range(1, request_attempts + 1):
         attempt_started = time.monotonic()
         try:
-            response = client.chat.completions.create(**create_kwargs)
+            response, headers = _create_completion(client, create_kwargs)
+            if usage is not None:
+                record_usage(usage, response, headers)
             if telemetry is not None and request_profile is not None:
                 telemetry.emit(
                     "judge_request_completed",
@@ -2011,7 +2027,7 @@ def run_trials(
 
     Returns a dict with ``winner``, ``win_count_a``, ``win_count_b``,
     ``tie_count``, ``task_count`` (valid votes only), ``invalid_count``,
-    ``per_judge`` (per-member a/b/tie/valid/invalid counts keyed by judge name),
+    ``per_judge`` (per-member a/b/tie/valid/invalid counts and token usage keyed by judge name),
     and ``trial_judges`` (the judge name that graded each attempted trial,
     ordered by trial index — always present so the grader of every match is
     documented).
@@ -2065,6 +2081,17 @@ def run_trials(
             "model": judge.model,
         }
         transport_receipt = (transport_by_judge or {}).get(judge.name)
+        jc = per_judge.setdefault(
+            judge.name,
+            {
+                "win_count_a": 0,
+                "win_count_b": 0,
+                "tie_count": 0,
+                "trials": 0,
+                "invalid_count": 0,
+                "usage": empty_usage(),
+            },
+        )
         format_reminder_added = False
         for _attempt in range(invalid_response_retries + 1):
             response_text = send_judge_request(
@@ -2077,6 +2104,7 @@ def run_trials(
                 telemetry=telemetry,
                 telemetry_context=request_context,
                 transport_receipt=transport_receipt,
+                usage=jc["usage"],
             )
             judgement = parse_judgement(response_text)
             if judgement is not None:
@@ -2092,10 +2120,6 @@ def run_trials(
 
         # Per-judge tally (same A=submission_a / B=submission_b convention as the
         # global counts) so the panel's per-member balance is auditable.
-        jc = per_judge.setdefault(
-            judge.name,
-            {"win_count_a": 0, "win_count_b": 0, "tie_count": 0, "trials": 0, "invalid_count": 0},
-        )
         if judgement is None:
             if telemetry is not None and telemetry.enabled:
                 telemetry.emit(
