@@ -14,6 +14,7 @@ authors:
 maintainers:
 - bxyu-nvidia
 - jkyi-nvidia
+primary_metric: unknown
 requirements:
   gpu: false
   network: allowlist

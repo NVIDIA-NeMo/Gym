@@ -12,6 +12,7 @@ authors:
 - stephencge
 maintainers:
 - stephencge
+primary_metric: mean/reward
 requirements:
   gpu: false
   network: no-network

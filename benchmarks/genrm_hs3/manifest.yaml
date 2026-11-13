@@ -12,6 +12,7 @@ authors:
 - Julien Veron Vialard
 maintainers:
 - jveronvialard
+primary_metric: overall/accuracy
 requirements:
   gpu: false
   network: no-network
