@@ -11,6 +11,8 @@ modality:
 licensing: Apache-2.0
 authors:
 - Rima Shahbazyan
+maintainers:
+- rimashahbazyan
 reward:
   range:
   - 0.0

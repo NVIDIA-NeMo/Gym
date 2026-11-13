@@ -11,6 +11,8 @@ modality:
 licensing: MIT
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- laszkiewiczp
 reward:
   range:
   - 0.0

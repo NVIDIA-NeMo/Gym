@@ -11,6 +11,8 @@ modality:
 licensing: CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1
 authors:
 - Dane
+maintainers:
+- OliviaViessmann
 reward:
   range:
   - 0.0

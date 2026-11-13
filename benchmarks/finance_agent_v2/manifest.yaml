@@ -11,6 +11,8 @@ modality:
 licensing: MIT
 authors:
 - ushnish-de
+maintainers:
+- ushnish-de
 reward:
   range:
   - 0.0

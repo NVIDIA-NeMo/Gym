@@ -10,6 +10,8 @@ modality:
 licensing: CC-BY-4.0 AND CC-BY-NC-SA-4.0 AND MIT
 authors:
 - cmunley1
+maintainers:
+- cmunley1
 reward:
   range:
   - 0.0

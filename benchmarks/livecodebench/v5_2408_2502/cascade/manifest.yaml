@@ -11,6 +11,8 @@ modality:
 licensing: unknown
 authors:
 - bxyu-nvidia
+maintainers:
+- bxyu-nvidia
 reward:
   range:
   - 0.0

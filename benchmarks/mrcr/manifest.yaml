@@ -11,6 +11,8 @@ modality:
 licensing: MIT
 authors:
 - Marta Stepniewska-Dziubinska
+maintainers:
+- gwarmstrong
 reward:
   range:
   - 0.0

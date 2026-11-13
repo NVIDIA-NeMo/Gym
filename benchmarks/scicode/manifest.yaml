@@ -11,6 +11,8 @@ modality:
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- fsiino-nvidia
 reward:
   range:
   - 0.0

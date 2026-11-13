@@ -11,6 +11,8 @@ modality:
 licensing: unknown
 authors:
 - jeffwillette
+maintainers:
+- jeffwillette
 reward:
   range:
   - 0.0

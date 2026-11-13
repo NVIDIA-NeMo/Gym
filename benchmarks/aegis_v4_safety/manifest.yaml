@@ -10,6 +10,8 @@ modality:
 licensing: Apache-2.0
 authors:
 - muskank7
+maintainers:
+- muskank7
 reward:
   range:
   - 0.0

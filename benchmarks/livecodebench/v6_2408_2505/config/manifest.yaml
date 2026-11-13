@@ -11,6 +11,8 @@ modality:
 licensing: unknown
 authors:
 - George Armstrong
+maintainers:
+- bxyu-nvidia
 reward:
   range:
   - 0.0

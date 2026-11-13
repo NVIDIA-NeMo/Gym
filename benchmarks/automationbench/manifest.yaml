@@ -11,6 +11,9 @@ modality:
 licensing: MIT
 authors:
 - Christian Munley
+maintainers:
+- cmunley1
+- d-molinari
 reward:
   range:
   - 0.0

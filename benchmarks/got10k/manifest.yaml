@@ -12,6 +12,8 @@ modality:
 licensing: CC-BY-NC-SA-4.0
 authors:
 - Pulkit Khandelwal
+maintainers:
+- pulkitkumar95
 reward:
   range:
   - 0.0
