@@ -13,6 +13,9 @@ authors:
 - Jonathan Li
 maintainers:
 - bxyu-nvidia
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
