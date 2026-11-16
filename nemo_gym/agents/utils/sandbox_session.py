@@ -19,13 +19,14 @@ from nemo_gym.agents.utils.supervisor_client import (
     SUPERVISOR_FILE,
     SUPERVISOR_SCRIPT,
     CleanupReceipt,
-    check_stdlib_runner,
+    control_cwd,
     is_harness_termination_failure,
     remove_session_directory,
     stop_and_confirm_cleanup,
     supervised_launch_command,
     supervision_timeouts,
 )
+from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
@@ -42,9 +43,6 @@ HARNESS_RUNNER_SCRIPT = Path(__file__).with_name(HARNESS_RUNNER_FILE)
 # could not be started. Any other status is the CLI's own.
 HARNESS_RUNNER_FAILED = 125
 HARNESS_COMMAND_NOT_STARTED = (126, 127)
-# Where adapters upload a standard-library Python runner, relative to session_dir. Without a
-# .py suffix, a `pkill -f '\.py'` in the task cannot match the runner's command line.
-RUNNER_FILE = "sandbox_runner"
 _SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -58,19 +56,9 @@ def _reuse_or_start[T](
 
 @dataclass(frozen=True, kw_only=True)
 class SandboxCommand:
-    """Harness argv, run under the bash process supervisor.
-
-    ``stdlib_runner`` declares a Python runner that needs nothing beyond the standard library.
-    Its argv, which must start with the interpreter, then runs under a neutral process name so
-    that ``pkill python3`` in the task cannot stop it. The renamed interpreter is the base
-    interpreter, outside any virtual environment.
-    """
+    """Harness argv, run under the bash process supervisor."""
 
     argv: list[str]
-    stdlib_runner: bool = False
-
-    def __post_init__(self) -> None:
-        check_stdlib_runner(self.argv, stdlib_runner=self.stdlib_runner)
 
 
 def shell_assignments(values: Mapping[str, str | Sequence[str] | Mapping[str, str]]) -> str:
@@ -108,7 +96,10 @@ def prefer_oom_kill_setup(path: str = "/proc/self/oom_score_adj") -> str:
     Raises oom_score_adj to 1000, or to 0 when the sandbox starts it below zero (a Guaranteed pod's -997),
     so the sandbox never becomes the node's first victim in a global OOM. Raising needs no privilege; a
     failure leaves the score unchanged. The CLI inherits the runner's score, while the supervisor and the
-    sandbox's exec daemon keep their own. The runner's stderr, the supervisor's log, records what happened.
+    sandbox's exec daemon keep their own. That steers the kernel's choice of a single victim only: where the
+    container's memory cgroup sets ``memory.oom.group=1`` (cgroup v2, as some kubelets configure it), an OOM
+    kill still ends every process in the cgroup, the supervisor and the exec daemon included. The runner's
+    stderr, the supervisor's log, records what happened.
     """
     return f"""oom_score_adj={quote(path)}
 if read -r before 2>/dev/null <"$oom_score_adj" && [[ $before =~ ^-?[0-9]+$ ]]; then
@@ -134,7 +125,9 @@ class SandboxSession[Artifacts]:
     """Execute, stop, capture, then release an owned or borrowed sandbox.
 
     Runtime installation belongs in the adapter's seed hook. ``stage_activation``
-    stages input and returns a command; ``collect`` copies harness artifacts
+    stages input and returns a command. Every sandbox write an activation needs
+    belongs there: close cancels staging before it releases the sandbox, but it
+    cannot stop a write made before ``execute``. ``collect`` copies harness artifacts
     to the agent server after cleanup is confirmed. It may run a bounded snapshot
     command, but must not restart the harness. Parsing responses stays in the adapter.
 
@@ -172,6 +165,7 @@ class SandboxSession[Artifacts]:
     capture_error: Exception | None = field(default=None, init=False)
     termination_error: NgFailureEvent | None = field(default=None, init=False)
     sandbox_stopped: bool = field(default=False, init=False)
+    execution_oom: NgFailureEvent | None = field(default=None, init=False)
     _session_root: str | None = field(default=None, init=False)
     _stage_task: asyncio.Future[SandboxCommand] | None = field(default=None, init=False)
     _exec_task: asyncio.Task[SandboxExecResult] | None = field(default=None, init=False)
@@ -272,7 +266,6 @@ class SandboxSession[Artifacts]:
                 command=command.argv,
                 timeout=timeout,
                 cleanup_timeout=cleanup_timeout,
-                stdlib_runner=command.stdlib_runner,
             )
             self.launch_started = True
             self._exec_task = asyncio.create_task(
@@ -282,7 +275,14 @@ class SandboxSession[Artifacts]:
                     timeout_s=provider_timeout,
                 )
             )
-            result = await asyncio.shield(self._exec_task)
+            try:
+                result = await asyncio.shield(self._exec_task)
+            except NgFailureEvent as error:
+                # The provider confirmed that the whole sandbox died during the
+                # supervised harness command. In-sandbox cleanup is no longer possible.
+                if error.boundary == "sandbox" and error.failure_kind == PROVIDER_OOM_KILLED:
+                    self.execution_oom = error
+                raise
             if result.error_type == "timeout":
                 raise TimeoutError(f"{self.harness} sandbox supervisor exceeded its execution deadline")
             if result.error_type:
@@ -399,7 +399,12 @@ class SandboxSession[Artifacts]:
 
     async def stop_harness(self, *, timeout: float) -> None:
         """Confirm harness termination before capture and transport release."""
-        if self.sandbox_stopped or not self.launch_started or self.cleanup is not None:
+        if (
+            self.sandbox_stopped
+            or self.execution_oom is not None
+            or not self.launch_started
+            or self.cleanup is not None
+        ):
             return
         if self.termination_error is not None:
             raise self.termination_error
@@ -443,7 +448,7 @@ class SandboxSession[Artifacts]:
         await self.stop_harness(timeout=timeout)
         await self._confirm_unacknowledged_expiry(timeout=timeout)
         if self.launch_started and not self._capture_attempted and self._collect is not None:
-            if self.sandbox_stopped:
+            if self.sandbox_stopped or self.execution_oom is not None:
                 self.capture_error = RuntimeError(f"{self.harness} sandbox stopped before artifact capture")
             else:
                 try:
@@ -477,7 +482,9 @@ class SandboxSession[Artifacts]:
                 self._unconfirmed_expiry = False
                 marker = quote(f"{self.session_dir}/{EXPIRE_REQUEST_FILE}")
                 probe = await self.sandbox.exec(
-                    f"[ -e {marker} ] && echo present", cwd=self.workdir, timeout_s=timeout
+                    f"[ -e {marker} ] && echo present",
+                    cwd=control_cwd(session_dir=self.session_dir, workdir=self.workdir),
+                    timeout_s=timeout,
                 )
         except Exception:
             if self._expire_write is not None and not self._expire_write.done():
@@ -491,7 +498,10 @@ class SandboxSession[Artifacts]:
 
     async def _release_exec(self, *, timeout: float) -> None:
         if (
-            self.cleanup is not None or self.termination_error is not None or self.sandbox_stopped
+            self.cleanup is not None
+            or self.termination_error is not None
+            or self.sandbox_stopped
+            or self.execution_oom is not None
         ) and self._exec_task is not None:
             await self._cancel_and_wait(self._exec_task, timeout=timeout)
 
@@ -519,18 +529,38 @@ class SandboxSession[Artifacts]:
                 self.capture_error = error
         if self.owns_sandbox:
             if not self.sandbox_stopped:
-                async with asyncio.timeout(timeout):
-                    await self.sandbox.stop()
-                self.sandbox_stopped = True
+                try:
+                    if self.cleanup_confirmed and self.execution_oom is None:
+                        # A local sandbox stops its workspace, but session runtimes can
+                        # live outside it. Reclaim them after capture while exec works.
+                        async with asyncio.timeout(timeout):
+                            await remove_session_directory(
+                                self.sandbox,
+                                session_dir=self._session_root or self.session_dir,
+                                workdir=self.workdir,
+                                timeout=timeout,
+                                harness=self.harness,
+                            )
+                except Exception:
+                    # Once stop succeeds, there is no live sandbox in which to retry
+                    # removal. Preserve the release result and report any leftovers.
+                    LOG.warning(
+                        "Could not remove %s session files; stopping owned sandbox", self.harness, exc_info=True
+                    )
+                finally:
+                    async with asyncio.timeout(timeout):
+                        await self.sandbox.stop()
+                    self.sandbox_stopped = True
             await self._release_exec(timeout=timeout)
         else:
             await self._release_exec(timeout=timeout)
             async with asyncio.timeout(timeout):
-                await remove_session_directory(
-                    self.sandbox,
-                    session_dir=self._session_root or self.session_dir,
-                    workdir=self.workdir,
-                    timeout=timeout,
-                    harness=self.harness,
-                )
+                if self.execution_oom is None:
+                    await remove_session_directory(
+                        self.sandbox,
+                        session_dir=self._session_root or self.session_dir,
+                        workdir=self.workdir,
+                        timeout=timeout,
+                        harness=self.harness,
+                    )
                 await self.sandbox.disconnect()
