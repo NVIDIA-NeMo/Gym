@@ -332,8 +332,10 @@ Compose group and the separate verifier, and lends the sandbox to
 session; each row carries the official instruction and the task's own agent budget. Model calls
 go through Gym's model server and are captured; token IDs and logprobs are not (see the agent's
 README). `--agent-type` runs another harness on the same tasks, with that harness's own shipped
-limits; only the episode bound and the server settings below carry over. Only `mini_swe_agent`
-has been run on this entry, so other harnesses are unproven here.
+limits; only the episode bound and the server settings below carry over. The Pi, OpenCode and
+Claude Code presets carry their own settings for this entry (see
+[Pi, OpenCode and Claude Code in the task sandbox](#pi-opencode-and-claude-code-in-the-task-sandbox));
+other harnesses have not been run on it.
 
 The defaults follow Harbor's built-in `mini-swe-agent`:
 
