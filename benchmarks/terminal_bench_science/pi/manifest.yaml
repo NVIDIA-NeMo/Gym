@@ -1,11 +1,13 @@
 name: terminal_bench_science/pi
-version: 0.1.0
+version: 0.2.0
 experimental: true
 kind: benchmark
 integration_profile: external-agent-loop
 domain: coding
-description: The pinned 70-task Terminal-Bench-Science v0.1 dataset with Pi running in each task sandbox, calling
-  an OpenAI-compatible chat-completions endpoint, and separate offline official verification.
+description: The pinned 70-task Terminal-Bench-Science v0.1 dataset in its Harbor task folders, with Pi running in
+  each task sandbox through the Harbor environment server, its chat calls going through the Gym model server, with
+  separate no-network official verification. Three Compose tasks are unsupported on this route and must be excluded
+  (--exclude-tasks).
 modality: text
 licensing: Apache-2.0
 authors:
@@ -17,15 +19,11 @@ reward:
   higher_is_better: true
 determinism: unknown
 config_path: ../pi.yaml
-dataset_owner: terminal_bench_science_pi_resources_server
-resources_server: terminal_bench_4
+harbor_target: terminal_bench_science
+resources_server: null
 agent_server: pi_agent
-datasets:
-- name: terminal_bench_science
-  type: benchmark
-  jsonl_fpath: benchmarks/terminal_bench_science/data/benchmark_codex.jsonl
-  prepare_script: benchmarks/terminal_bench_science/prepare_codex.py
-  num_repeats: 1
+datasets: []
+model_server: policy_model
 canonical_split: benchmark
-prompt_source: prepared
+prompt_source: agent
 lifecycle: active

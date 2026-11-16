@@ -13,7 +13,8 @@ artifacts.
 [`environment_servers/harbor`](../../environment_servers/harbor/README.md) environment server,
 through the committed entry
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md),
-as Terminal-Bench 4's mini-SWE preset does. The Codex presets and the deprecated `/run` preset
+as Terminal-Bench 4's mini-SWE preset does; `terminal_bench_science/pi`, `/opencode` and
+`/claude_code` run those CLIs on the same route. The Codex presets and the deprecated `/run` preset
 (`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
 [`resources_servers/terminal_bench_4`](../../resources_servers/terminal_bench_4/README.md); only
 the dataset pin, the task images and the run directories differ from Terminal-Bench 4. The
@@ -495,136 +496,94 @@ settings, as Harbor 0.24 starts it: the agent leaves Codex's feature defaults al
 sessions run Codex without `--ephemeral`, which keeps its goal tools. Gym's own `config.toml`
 keys (provider name, update checks, analytics, history) do not change the requests.
 
-### Pi in the task sandbox
+### Pi, OpenCode and Claude Code in the task sandbox
 
-`terminal_bench_science/pi` (`pi.yaml`) runs [Pi](https://github.com/earendil-works/pi) inside each task
-sandbox through [`pi_agent`](../../responses_api_agents/pi_agent/README.md#lifecycle-and-ownership)'s
-sandbox sessions, composed like the Codex profile and using the same prompt-bearing rows
-(`prepare_codex.py`). It runs Pi as a plain launch inside the task container would:
+`terminal_bench_science/pi`, `terminal_bench_science/opencode` and `terminal_bench_science/claude_code` run
+those CLIs inside each task sandbox the way the Harbor preset runs mini-SWE: through the Harbor environment
+server on the entry's task folders, each row carrying the official instruction and the task's own 8-hour
+budget. Each starts its CLI as a plain launch in the task container would, with the client settings below.
+They share the Harbor preset's server settings, with 1200 seconds of harness setup (each CLI's install
+allowance) in place of mini-SWE's 900, so the episode bound is 47100 seconds (`++tbsci_episode_timeout_sec`).
+`++tbsci_agent_max_timeout_sec` caps the agent run, as for mini-SWE.
+
+Every model call goes through Gym's model server, which captures it and adds the rollout's
+`X-Request-Id: <rollout id>-<8 hex>`. Run Pi and OpenCode with `--model-type openai_model`: it passes their
+chat requests through unchanged except that it calls the endpoint without streaming (it replays the reply as
+SSE), and it keeps the reply's reasoning separate, so the CLIs see thinking as thinking. `vllm_model`'s chat
+route returns the reasoning inside the message text as `<think>…</think>` instead, which the CLIs keep as
+answer text. Claude Code calls the model server's `/v1/messages` route, which every model server maps onto its
+Responses backend.
+
+As for Codex, a Pi or OpenCode run that dies while its sandbox still runs (an OOM kill, an agent's
+`pkill node`) is graded as a nonzero agent exit (`++tbsci_verify_after_agent_error=false` retries it
+instead), and the CLI and its tools get `oom_score_adj` 1000. A run that never reached the model (a CLI that
+exits before its first model turn) or that loses its sandbox is not graded: it stays an execution error. A
+model error the CLI reports after its
+own retries goes to the environment's outcome policy (#4834), which by default retries a transient one and
+grades a rejected request (400, 413, 422).
+
+**Pi** ([`pi_agent`](../../responses_api_agents/pi_agent/README.md#lifecycle-and-ownership)):
 
 - The pinned Pi (`++tbsci_pi_version`, default `0.80.10`) with a private Node 22, installed in the sandbox
   outside the task's `PATH`.
-- `pi --print --mode json --no-session --provider nemo --model M --thinking T`, with the instruction on
+- `pi --print --mode json --no-session --provider nemo --model M --thinking max`, with the instruction on
   stdin, Pi's own tools and system prompt (no Gym runtime guards: no per-call bash cap), and Pi's default
-  compaction.
+  compaction. The model's `thinkingLevelMap: {max: max}` makes Pi send chat `reasoning_effort: "max"`, which
+  is what Codex's effort `max` becomes on chat completions.
 - An `openai-completions` provider with compat flags for a plain OpenAI-compatible chat server
   (`supportsStore`, `supportsDeveloperRole`, `supportsStrictMode` and `supportsLongCacheRetention` off,
-  `maxTokensField: max_tokens`), plus `supportsReasoningEffort`.
+  `maxTokensField: max_tokens`), plus `supportsReasoningEffort`. `max_tokens` is DeepSeek V4.1 Flash's
+  393216-token cap (Pi sends it on every call, clamped to the context left) and the context window its
+  1048576 tokens, so Pi compacts near it.
 - `PI_OFFLINE=1` (no startup network checks), pagers and git prompts off, and the task image's environment
-  and `HOME`.
-- The task's working directory, including `/` for images without a `WORKDIR`, and its 8-hour budget.
-- `/logs/agent`, which the resources server copies into the trial directory: `pi.txt` (Pi's JSON events
-  without the streaming deltas), `pi_stderr.txt`, and `pi-requests.jsonl` (every model request without its
-  conversation; the first one in full in `pi-requests.first.json`).
-
-Pi calls an OpenAI-compatible chat-completions endpoint directly, which the task sandbox must reach: set
-`tbsci_pi_base_url` to its `/v1` base URL. The key comes from `POLICY_API_KEY` (or the variable named by
-`++tbsci_model_api_key_env`; any string for an endpoint without auth). The calls do not pass through Gym, so
-Gym does not capture them; `pi-requests.jsonl` records what was sent. To route them through a Gym model
-server instead, set the agent's `model_server` and a null `model_base_url`.
-
-The defaults serve DeepSeek V4.1 Flash as `deepseek-flash` at DeepSeek's `max` effort: `--thinking max` with
-the model's `thinkingLevelMap: {max: max}` makes Pi send chat `reasoning_effort: "max"`, which is what Codex's
-effort `max` becomes on chat completions. `max_tokens` is the endpoint's 393216-token cap (Pi sends it on every
-call, clamped to the context left) and the context window is the served 1048576 tokens, so Pi compacts near
-it. Other settings for TB-Science runs:
-
+  and `HOME`; the task's working directory, including `/` for images without a `WORKDIR`.
 - One `prompt_cache_key` per trial, so a gateway that routes on it keeps the trial on one replica and its
-  prefix cache.
-- Pi retries a failed model call up to 10 times (`++tbsci_pi_max_retries`; Pi's default is 3, within about
-  14 seconds), riding out a gateway or replica restart.
-- As for Codex, a Pi run that dies while its sandbox still runs (an OOM kill, an agent's `pkill node`) is graded
-  as a nonzero agent exit (`++tbsci_verify_after_agent_error=false` retries it instead), and Pi and its tools
-  get `oom_score_adj` 1000. A run that loses its sandbox is retried. A model error Pi reports after its own
-  retries goes to the environment's outcome policy (#4834), which by default retries a transient one and grades
-  a rejected request (400, 413, 422).
+  prefix cache. Pi retries a failed model call up to 10 times (`++tbsci_pi_max_retries`; Pi's default is 3,
+  within about 14 seconds), riding out a gateway or replica restart.
+- `/logs/agent`: `pi.txt` (Pi's JSON events without the streaming deltas), `pi_stderr.txt`, and
+  `pi-requests.jsonl` (every model request without its conversation; the first one in full in
+  `pi-requests.first.json`).
 
-The instruction reaches Pi on stdin, which Pi trims; a launcher that passes it as an argument keeps its
-trailing newline.
+**OpenCode** ([`opencode_agent`](../../responses_api_agents/opencode_agent/README.md#task-container-settings)):
 
-```yaml
-# run config: DeepSeek V4.1 Flash on an OpenAI-compatible endpoint
-config_paths: [benchmarks/terminal_bench_science/pi.yaml]
-policy_api_key: ${oc.env:POLICY_API_KEY,EMPTY}  # Gym's own model server is unused
-tbsci_pi_base_url: http://ENDPOINT_HOST:PORT/v1
-tbsci_concurrency: 8
-```
-
-### OpenCode in the task sandbox
-
-`terminal_bench_science/opencode` (`opencode.yaml`) runs [OpenCode](https://opencode.ai) inside each task
-sandbox through [`opencode_agent`](../../responses_api_agents/opencode_agent/README.md#task-container-settings)'s
-sandbox sessions, composed like the Codex profile and using the same prompt-bearing rows
-(`prepare_codex.py`). It runs OpenCode as a plain `opencode run` in the task container would:
-
-- The pinned OpenCode (`++tbsci_opencode_version`, default `1.17.8`), installed in the sandbox outside the
-  task's `PATH`.
+- The pinned OpenCode (`++tbsci_opencode_version`, default `1.17.11`), installed in the sandbox outside the
+  task's `PATH`; the settings below are OpenCode 1's.
 - `opencode run --format json --thinking` in the task's working directory, including `/` for images without
-  a `WORKDIR`, with its 8-hour budget. Its tools see the task image's environment and `HOME`.
-- `permission: allow` and OpenCode's default tools, without `opencode_agent.yaml`'s command restrictions.
+  a `WORKDIR`. Its tools see the task image's environment and `HOME`.
+- `permission: allow` and OpenCode's default tools, in place of `opencode_agent.yaml`'s command restrictions.
+- Model ID `deepseek-flash` (`++tbsci_opencode_model`; the model server substitutes its own model), chat
+  `reasoning_effort: "max"` on every request, each turn's reasoning replayed in the assistant message's
+  `reasoning` field, no `max_tokens` (the endpoint's own output cap applies, as for Codex) and no model size,
+  so OpenCode compacts only when the endpoint reports a context overflow. OpenCode sends no
+  `prompt_cache_key`.
 - No `OPENCODE_FAKE_VCS`. Harbor 0.24 sets it to `git`, which makes OpenCode snapshot its working directory
   with git before the first model call; for the tasks whose image sets no `WORKDIR` that is the whole root
   filesystem, and OpenCode stalls.
 - The instruction as OpenCode builds it from one argv word, which is how Harbor 0.24 passes it: wrapped in
   double quotes, inner quotes escaped (`++tbsci_opencode_argv_prompt_quoting=false` sends it as written).
 
-OpenCode calls an OpenAI-compatible chat-completions endpoint directly, which the task sandbox must reach:
-set `tbsci_opencode_base_url` to its `/v1` base URL. The key comes from `POLICY_API_KEY` (or the variable
-named by `++tbsci_model_api_key_env`; any string for an endpoint without auth). The calls do not pass
-through Gym, so Gym does not capture them; usage comes from OpenCode's session database. To route them
-through a Gym model server instead, set the agent's `model_server` and a null `model_base_url`.
-
-The defaults serve DeepSeek V4.1 Flash as `deepseek-flash` at effort max: chat `reasoning_effort: "max"` on
-every request, each turn's reasoning replayed in the assistant message's `reasoning` field, no `max_tokens`
-(the endpoint's own output cap applies, as for Codex) and no model size, so OpenCode compacts only when the
-endpoint reports a context overflow. OpenCode sends no `prompt_cache_key`. As for Codex, an OpenCode run that
-dies while its sandbox still runs is graded as a nonzero agent exit (`++tbsci_verify_after_agent_error=false`
-retries it instead), and OpenCode and its tools get `oom_score_adj` 1000. A run that loses its sandbox is
-retried, and a model error OpenCode reports after its own retries goes to the outcome policy, as for Pi.
-
-```yaml
-# run config: DeepSeek V4.1 Flash on an OpenAI-compatible endpoint
-config_paths: [benchmarks/terminal_bench_science/opencode.yaml]
-policy_api_key: ${oc.env:POLICY_API_KEY,EMPTY}  # Gym's own model server is unused
-tbsci_opencode_base_url: http://ENDPOINT_HOST:PORT/v1
-tbsci_concurrency: 8
-```
-
-### Claude Code in the task sandbox
-
-`terminal_bench_science/claude_code` (`claude_code.yaml`) runs Claude Code inside each task sandbox
-through [`claude_code_agent`](../../responses_api_agents/claude_code_agent/README.md#sandbox-execution)'s
-sandbox sessions, composed like the Codex profile and using the same prompt-bearing rows (`prepare_codex.py`).
-It starts Claude Code the way Harbor 0.24's claude-code agent does, the harness behind the leaderboard's
-Claude Code rows:
+**Claude Code** ([`claude_code_agent`](../../responses_api_agents/claude_code_agent/README.md#sandbox-execution)),
+started the way Harbor 0.24's claude-code agent starts it, the harness behind the leaderboard's Claude Code
+rows:
 
 - Harbor's system-dependency step first: curl, bash, nodejs, npm and procps, installed when missing.
 - The pinned Claude Code (`++tbsci_claude_code_version`, default `2.1.207`), the native release checked
-  against its SHA-256, installed outside the task's `PATH`.
+  against its SHA-256, installed outside the task's `PATH`. The Gym host downloads it, so it needs HTTPS
+  access to `downloads.claude.ai`.
 - `claude -p --output-format stream-json --verbose --dangerously-skip-permissions [--effort E]` with the
   instruction on stdin, no turn limit and no `--bare`.
 - The model in `ANTHROPIC_MODEL` and its tier aliases, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
-  `IS_SANDBOX=1`, and no background-task variables.
-- The task image's environment and `HOME`, the task's working directory (including `/` for images without a
-  `WORKDIR`), and its 8-hour budget.
+  `IS_SANDBOX=1`, and no background-task variables; the task image's environment and `HOME` and the task's
+  working directory, including `/`.
+- The preset points Claude Code at the model server. `claude_code_agent.yaml` sets neither the model server
+  nor `anthropic_base_url`, and the CLI then calls Anthropic's own API.
 
-Claude Code calls an Anthropic Messages endpoint directly (vLLM serves `/v1/messages`), which the task sandbox
-must reach: set `tbsci_anthropic_base_url` to its URL without `/v1`. The key comes from `POLICY_API_KEY` (or the
-variable named by `++tbsci_model_api_key_env`). Those calls do not pass through Gym, so they are not captured.
-To route them through a Gym model server instead (Messages mapped onto its Responses backend), set the agent's
-`model_server` and a null `anthropic_base_url`. The Gym host downloads the Claude Code release, so it needs
-HTTPS access to `downloads.claude.ai`.
-
-The model and its client settings go in the run config. For DeepSeek V4.1 Flash served as `deepseek-flash`,
-following DeepSeek's Claude Code guide (`deepseek-flash[1m]`, effort `max`, auto-compact window 786432) with an
-output cap of 128000, the most Claude Code sends for a model it does not know, and hour-long API and stream
-timeouts, since a max-effort turn can think longer than the CLI's 10-minute request timeout:
+The model and its client settings go in the run config. For DeepSeek V4.1 Flash, following DeepSeek's Claude
+Code guide (`deepseek-flash[1m]`, effort `max`, auto-compact window 786432) with an output cap of 128000, the
+most Claude Code sends for a model it does not know, and hour-long API and stream timeouts, since a max-effort
+turn can think longer than the CLI's 10-minute request timeout:
 
 ```yaml
-config_paths: [benchmarks/terminal_bench_science/claude_code.yaml]
-policy_model_name: deepseek-flash
-policy_api_key: ${oc.env:POLICY_API_KEY,EMPTY}  # Gym's own model server is unused
-tbsci_anthropic_base_url: http://MESSAGES_HOST:PORT
 tbsci_claude_model: deepseek-flash[1m]
 tbsci_reasoning_effort: max
 tbsci_claude_max_output_tokens: 128000
@@ -635,7 +594,6 @@ tbsci_claude_env:
   API_FORCE_IDLE_TIMEOUT: "0"
   CLAUDE_CODE_EAGER_FLUSH: "1"
   CLAUDE_CODE_AUTO_COMPACT_WINDOW: "786432"
-tbsci_concurrency: 8
 ```
 
 ## Run
@@ -677,6 +635,20 @@ most 65 tasks ([Measurement contract](#measurement-contract)). `--only-tasks` an
 
 Keep `--concurrency` at or below mini-SWE's 32 concurrent sessions. Harbor starts each task's
 clock once its sandbox is ready, so a task waiting for a free session spends its budget waiting.
+
+The Pi, OpenCode and Claude Code presets run the same way, with `openai_model` in front of the endpoint
+(see [Pi, OpenCode and Claude Code in the task sandbox](#pi-opencode-and-claude-code-in-the-task-sandbox));
+their sessions allow `--concurrency` up to 1024 (`++tbsci_agent_concurrency`):
+
+```sh
+gym eval run --benchmark terminal_bench_science/pi --sandbox opensandbox \
+  --exclude-tasks inverse-lithography,noisy-blackbox-optimization,protein-active-learning \
+  --model-type openai_model --model-url http://MODEL_HOST:8000/v1 \
+  --model deepseek-flash --output results/tbsci-pi/rollouts.jsonl --concurrency 8 \
+  ++default_host=GYM_HOST_IP
+```
+
+For Claude Code, add the client settings above with `--config`.
 
 Run every reference solution through the same separate verifier with:
 
