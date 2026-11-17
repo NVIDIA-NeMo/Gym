@@ -16,6 +16,8 @@ authors:
 - NVIDIA NeMo Gym contributors
 maintainers:
 - gerryche123
+capabilities: unknown
+domains: unknown
 requirements:
   gpu: false
   network: allowlist
