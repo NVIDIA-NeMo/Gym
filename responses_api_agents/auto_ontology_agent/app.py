@@ -95,6 +95,10 @@ SANDBOX_DIR = "/tmp/nemo-gym-auto-ontology"
 SANDBOX_RUNNER = f"{SANDBOX_DIR}/episode_runner.py"
 
 
+class AutoOntologyEpisodeError(RuntimeError):
+    """Auto Ontology's episode raised in the sandbox; the message is the runner's error."""
+
+
 class AutoOntologyAgentConfig(BaseResponsesAPIAgentConfig):
     """Settings of the Auto Ontology agent. See README.md."""
 
@@ -411,7 +415,10 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
             found = await session.sandbox.exec(f"test -f {shlex.quote(result_path)}", timeout_s=60)
             if found.error_type is None and found.return_code == 1:
                 raise NothingCapturedError("The episode wrote no result")
-            return json.loads(await read_text(session.sandbox, path=result_path))
+            result = json.loads(await read_text(session.sandbox, path=result_path))
+            if error := result.get("error"):
+                raise AutoOntologyEpisodeError(f"Auto Ontology's episode failed: {error}")
+            return result
 
         async with self._episodes:
             try:
