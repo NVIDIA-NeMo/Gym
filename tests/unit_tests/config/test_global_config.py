@@ -63,13 +63,13 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     _openai_version_matches_nemo_gym_constraint,
+    environment_servers_by_agent,
     find_open_port,
     get_first_server_config_dict,
     get_global_config_dict,
     resolve_dataset_agent,
 )
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides, recursively_hide_secrets
-from nemo_gym.rollouts.rollout_collection import _environment_servers_by_agent
 
 
 @fixture(autouse=True)
@@ -2354,7 +2354,7 @@ class TestConfigLoadErrors:
                 }
             }
         }
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_environment_server"]}
         assert "DEPRECATED: agents without an environment server: `mcqa_simple_agent`" in caplog.text
         assert "AgentWithoutEnvironmentServerError" in caplog.text
         assert "python scripts/add_legacy_agent_environment_servers.py path/to/config.yaml" in caplog.text
@@ -2396,7 +2396,7 @@ class TestConfigLoadErrors:
             GlobalConfigDictParser()._front_agents_without_environment_server(config)
 
         assert "mcqa_environment_server" not in config
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_served"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_served"]}
         assert "DEPRECATED" not in caplog.text
 
     def test_generated_relay_name_avoids_existing_entries(self) -> None:
@@ -2406,7 +2406,7 @@ class TestConfigLoadErrors:
         GlobalConfigDictParser()._front_agents_without_environment_server(config)
 
         assert config["mcqa_environment_server"] == {"note": "an unrelated top-level entry"}
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_simple_agent_environment_server"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_simple_agent_environment_server"]}
 
     def _agent_with_environment_server_config(self, **extra) -> DictConfig:
         return OmegaConf.merge(
@@ -2440,7 +2440,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" not in resolved
-        assert _environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
         assert resolved.environment_server_routes == {"mcqa_tasks": "mcqa_environment_server"}
         assert resolved.renamed_agent.responses_api_agents.simple_agent.resources_server.name == "mcqa"
 
@@ -2457,7 +2457,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "mcqa_simple_agent": ["mcqa_environment_server"],
             "copied_agent": ["copied_environment_server"],
         }
@@ -2478,7 +2478,7 @@ class TestConfigLoadErrors:
 
         assert "mcqa_simple_agent" not in resolved
         assert "responses_api_agents" not in resolved.holder
-        assert _environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
 
     def test_agent_rename_preserves_explicit_environment_server_override(self) -> None:
         config = self._agent_with_environment_server_config(renamed_agent={"_inherit_from": "mcqa_simple_agent"})
@@ -2494,7 +2494,7 @@ class TestConfigLoadErrors:
             )
         )
 
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "other_agent": ["mcqa_environment_server"],
             "renamed_agent": ["renamed_environment_server"],
         }
@@ -2604,7 +2604,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "renamed_agent": ["mcqa_environment_server"],
             "other_renamed_agent": ["other_environment_server"],
         }
@@ -2629,7 +2629,7 @@ class TestConfigLoadErrors:
 
         assert "mcqa_simple_agent" not in resolved
         assert "mcqa_environment_server" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "variant_a": ["variant_a_environment_server"],
             "variant_b": ["variant_b_environment_server"],
         }
@@ -2712,7 +2712,7 @@ class TestConfigLoadErrors:
 
         parser._front_agents_without_environment_server(config)
 
-        assert _environment_servers_by_agent(config) == {
+        assert environment_servers_by_agent(config) == {
             "participant_a": ["multi_agent_environment"],
             "participant_b": ["multi_agent_environment"],
         }
@@ -2754,7 +2754,7 @@ class TestConfigLoadErrors:
         )
 
         assert "participant_b" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "participant_a": ["multi_agent_environment"],
             "renamed_b": ["multi_agent_environment"],
         }
@@ -4341,3 +4341,33 @@ def test_the_cli_parse_survives_argparses_strict_help_check(monkeypatch: MonkeyP
 
     assert config.probe == 1
     assert ArgumentParser._check_help is strict_check_help
+
+
+class TestEnvironmentServerForRow:
+    ROUTES = {"math": "math_environment"}
+
+    def _route(self, taskset: Optional[str], routing_mode: str, environment_server_name: Optional[str] = None):
+        from nemo_gym.config.global_config import environment_server_for_row
+
+        return environment_server_for_row(
+            taskset, routing_mode=routing_mode, environment_server_name=environment_server_name, routes=self.ROUTES
+        )
+
+    def test_a_task_row_routes_by_its_taskset_in_every_mode(self):
+        for routing_mode in ("agent", "legacy", "taskset"):
+            assert self._route("math", routing_mode) == "math_environment"
+        with raises(ValueError, match="No environment server route is configured for taskset 'code'"):
+            self._route("code", "agent")
+
+    def test_a_flat_row_follows_the_routing_mode(self):
+        assert self._route(None, "agent") is None
+        assert self._route(None, "legacy", "legacy_environment") == "legacy_environment"
+        with raises(ValueError, match="taskset routing requires rows containing task_id.taskset"):
+            self._route(None, "taskset")
+
+    def test_a_flat_row_under_a_mode_it_cannot_apply_is_refused(self):
+        # Rollout collection's config validation refuses these first; other callers pass raw config values.
+        with raises(ValueError, match="environment_server_name is required when environment_routing_mode=legacy"):
+            self._route(None, "legacy")
+        with raises(ValueError, match="Unknown environment_routing_mode 'Legacy'"):
+            self._route(None, "Legacy", "legacy_environment")
