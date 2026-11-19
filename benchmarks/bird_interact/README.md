@@ -15,6 +15,8 @@ recipe.
 | `bird_interact/full/c_interact` | `full.yaml` | Full: 22 databases | c-Interact | 600 |
 | `bird_interact/full/a_interact` | `full_a_interact.yaml` | Full | a-Interact | 600 |
 | `bird_interact/lite/c_interact`, `bird_interact/full/c_interact` | `auto_ontology_agent.yaml`, `full_auto_ontology_agent.yaml` | Lite, Full | c-Interact with Auto Ontology's ReAct agent; see [Auto Ontology](#auto-ontology) | 300, 600 |
+| `bird_interact/lite/c_interact`, `bird_interact/full/c_interact` | `auto_ontology_interactive.yaml`, `full_auto_ontology_interactive.yaml` | Lite, Full | c-Interact with Auto Ontology's interactive pipeline | 300, 600 |
+| `bird_interact/full/a_interact` | `full_auto_ontology_a_interact.yaml` | Full | a-Interact with Auto Ontology's interactive pipeline | 600 |
 
 Each is scored separately, so each has its own catalog name and manifest (`lite/c_interact/manifest.yaml` and so on).
 The server takes its mode from its config (`mode`), not from the catalog name.
