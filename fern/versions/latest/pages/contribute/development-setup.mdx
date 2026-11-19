@@ -305,7 +305,13 @@ We encourage contributors to use AI coding assistants (Cursor, Claude, Codex, Op
 
 **Guiding principle:** Prefer contributions where your review and ownership clearly outweigh the maintainer review burden. You are responsible for every line of code you submit, regardless of whether you or an AI tool wrote it.
 
-The quality bar for PRs (focused diffs, real rollouts for env/agent work, CI-aligned local checks, substantive tests) lives in [`AGENTS.md`](https://github.com/NVIDIA-NeMo/Gym/blob/main/AGENTS.md) so coding agents and humans share one source of truth. See also [Agent Skills](/contribute/agent-skills).
+The quality bar for PRs (focused diffs, real rollouts for env/agent work, CI-aligned local checks, substantive tests) lives in [`AGENTS.md`](https://github.com/NVIDIA-NeMo/Gym/blob/main/AGENTS.md) so coding agents and humans share one source of truth.
+
+### Agent skills
+
+The repository ships agent skills: workflows for tasks such as adding a benchmark, debugging a rollout, or editing these docs. Each skill is a folder under [`.agents/skills/`](https://github.com/NVIDIA-NeMo/Gym/tree/main/.agents/skills) with a `SKILL.md` that says when to use it. Skills prepared for the NVIDIA skills catalog live under [`skills/`](https://github.com/NVIDIA-NeMo/Gym/tree/main/skills), with a link in `.agents/skills/`. Claude Code and Codex find the same skills through `.claude/skills/` and `.codex/skills/`.
+
+Assistants load them automatically when you work in a clone of the repository. Describe the task as you normally would, or point the assistant at one skill, for example `Follow .agents/skills/add-benchmark/SKILL.md to integrate this benchmark.`
 
 ### When We Request Changes
 

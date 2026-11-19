@@ -4,7 +4,7 @@ Unified root instructions for AI coding assistants (Cursor, Claude, Codex, OpenC
 
 `CLAUDE.md` is a symlink to this file so Claude Code and other tools share one source of truth.
 
-Humans: see [Development Setup → Use of AI and LLM Tools](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup#use-of-ai-and-llm-tools) (maintainer response policy) and [Agent Skills](https://docs.nvidia.com/nemo/gym/latest/contribute/agent-skills).
+Humans: see [Development Setup → Use of AI and LLM Tools](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup#use-of-ai-and-llm-tools) (maintainer response policy).
 
 ## Quality bar
 
@@ -16,7 +16,7 @@ Humans: see [Development Setup → Use of AI and LLM Tools](https://docs.nvidia.
   docs-only changes do not require model compute.
 - Before opening a PR, run the local checks that mirror CI: tests (skip or N/A for docs-only), `pre-commit run --all-files`, and DCO sign-off (`git commit -s`). Cryptographic `-S` signing is optional and not required.
 - AI-generated tests must assert real behavior; avoid vacuous pass-through tests.
-- Prefer the vetted skills under `.agents/skills/` (see [Agent Skills](https://docs.nvidia.com/nemo/gym/latest/contribute/agent-skills)).
+- Prefer the vetted skills under `.agents/skills/`; each `SKILL.md` says when to use it.
 - Follow [Terminology](#terminology) in code, docs, and PR text.
 - Docs live under `fern/versions/latest/pages/`. Bleeding-edge nav is `fern/versions/main.yml`. See `fern/README.md` and the `nemo-gym-docs` skill.
 - Do not introduce licenses incompatible with Apache-2.0. New source files need the standard NVIDIA SPDX header.
