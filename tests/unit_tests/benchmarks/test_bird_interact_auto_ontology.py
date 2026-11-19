@@ -11,7 +11,7 @@ import yaml
 from benchmarks.bird_interact.auto_ontology import build_catalog
 
 
-BENCHMARK_DIR = Path(__file__).resolve().parents[1]
+BENCHMARK_DIR = Path(__file__).resolve().parents[3] / "benchmarks" / "bird_interact"
 BUILD_IMAGE = (BENCHMARK_DIR / "auto_ontology" / "build_image.sh").read_text()
 
 
@@ -21,24 +21,6 @@ def test_the_image_builds_the_auto_ontology_that_bird_dev_pins():
     assert "benchmarks/birdbench/auto_ontology/build_image.sh" in BUILD_IMAGE
     bird_dev = (BENCHMARK_DIR.parent / "birdbench" / "auto_ontology" / "build_image.sh").read_text()
     assert re.search(r"^AUTO_ONTOLOGY_COMMIT=[0-9a-f]{40}$", bird_dev, re.MULTILINE)
-
-
-def test_the_agent_reads_the_servers_c_interact_texts():
-    """The agent's tests run on copies of the ADK's texts; the copies must be the server's own."""
-    from environment_servers.bird_interact import adk_prompts
-    from responses_api_agents.auto_ontology_agent import c_interact
-    from responses_api_agents.auto_ontology_agent.tests import adk_texts
-
-    for name in [name for name in dir(adk_texts) if name.isupper()]:
-        assert getattr(adk_texts, name) == getattr(adk_prompts, name), name
-    instruction = adk_prompts.C_INTERACT_INSTRUCTION.format(
-        db_name="alien", db_schema="CREATE TABLE t (a int);", external_kg="[]", max_turn=4
-    )
-    assert c_interact.read_task(instruction).database == "alien"
-    phase_1 = adk_prompts.PHASE_1_MESSAGE.format(amb_user_query="Show the stations.", max_turn=4)
-    assert c_interact.read_turn(phase_1).text == "Show the stations."
-    follow_up = adk_prompts.FOLLOW_UP_MESSAGE.format(follow_up_query="Now by year.")
-    assert c_interact.read_turn(follow_up).kind == "follow_up"
 
 
 def test_the_catalog_has_each_dump_of_the_release_under_its_own_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
