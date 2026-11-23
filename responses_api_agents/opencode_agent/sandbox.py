@@ -47,6 +47,8 @@ from responses_api_agents.opencode_agent.snapshot import NoRootSessionError, sna
 
 LOG = logging.getLogger(__name__)
 
+# The receipt stable_date.mjs writes in each launch directory once it loads, then with each session it handled.
+STABLE_DATE_RECEIPT_FILE = "stable-date-receipt.json"
 # Reads of the conversation a relaunch may reprompt: how many, and the wait before the second (doubled for the third).
 _CONVERSATION_READ_ATTEMPTS = 3
 _CONVERSATION_READ_RETRY_DELAY_S = 2.0
@@ -113,10 +115,11 @@ printf '{"HOME": %s, "XDG_DATA_HOME": %s, "XDG_CONFIG_HOME": %s, "XDG_CACHE_HOME
 
 
 def runner_setup(directory: str, private_directories: list[str]) -> str:
-    """Bash run in the sandbox before the CLI: fresh receipt, task directories, private directories."""
+    """Bash run in the sandbox before the CLI: fresh receipts, task directories, private directories."""
     return (
-        # Never accept an initialization receipt left by an earlier invocation.
-        f"rm -f -- {quote(f'{directory}/task-environment.ready')} || exit 1\n"
+        # Never accept a receipt left by an earlier invocation.
+        f"rm -f -- {quote(f'{directory}/task-environment.ready')} {quote(f'{directory}/{STABLE_DATE_RECEIPT_FILE}')} "
+        "|| exit 1\n"
         f"task_env={quote(f'{directory}/task-env.json')}\n"
         + _TASK_ENV_SETUP
         + f"mkdir -p -- {' '.join(quote(path) for path in private_directories)}\n"

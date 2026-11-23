@@ -22,6 +22,7 @@ from responses_api_agents.opencode_agent.tests.test_sandbox_runner import stage
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
     capture_observations,
     close_body,
+    configure_token_capture,
     read_params,
     seed,
     setup,
@@ -292,6 +293,9 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         ("mcp_unconfirmed", "Required Gym MCP tools were not confirmed before the model call: task_tools"),
         # Never confirmed, and OpenCode then exited nonzero after a model step: still a setup failure.
         ("mcp_unconfirmed_exit_1", "OpenCode exited with code 1"),
+        # Under token capture, stable_date.mjs left no receipt, so the prompt date was never kept stable.
+        ("date_unconfirmed", "OpenCode did not confirm the stable system prompt date"),
+        ("date_unconfirmed_exit_1", "OpenCode exited with code 1"),
         # OpenCode exited nonzero before any model step ran (for example on an invalid model setting).
         ("no_model_step", "OpenCode exited with code 1"),
     ],
@@ -316,6 +320,10 @@ def test_setup_failure_is_not_graded(setup, case, detail):
 
         sandbox.wait_exit = record_status_then_exit
         if case == "mcp_unconfirmed_exit_1":
+            sandbox.result["return_code"] = 1
+    elif case.startswith("date_"):
+        configure_token_capture(agent)
+        if case == "date_unconfirmed_exit_1":
             sandbox.result["return_code"] = 1
     elif case == "no_model_step":
         export = json.loads(sandbox.events)

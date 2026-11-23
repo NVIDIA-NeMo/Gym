@@ -156,6 +156,7 @@ from responses_api_agents.opencode_agent.runtime import (
     opencode_major,
 )
 from responses_api_agents.opencode_agent.sandbox import (
+    STABLE_DATE_RECEIPT_FILE,
     OpenCodeSandboxSession,
     UnparsableConversationError,
     cli_environment,
@@ -185,6 +186,10 @@ _MIN_RELAUNCH_BUDGET_S = 1.0
 _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# Sandbox-session plugin that keeps each OpenCode session's system-prompt date across launches under token capture,
+# and the store it keeps the dates in, in the session root.
+_STABLE_DATE_PLUGIN = "stable_date.mjs"
+_STABLE_DATES_FILE = "stable-dates.json"
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -945,6 +950,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _stable_date_enabled(self) -> bool:
+        """Whether sandbox sessions load ``stable_date.mjs``: OpenCode 1 with token capture configured."""
+        return not self._opencode2 and self._token_id_capture_configured()
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -2074,6 +2083,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
             if self._model_call_capture_enabled():
                 await sandbox.upload(ASSISTANT_MESSAGE_PLUGIN_SOURCE, f"{directory}/{ASSISTANT_MESSAGE_PLUGIN_FILE}")
+            if self._stable_date_enabled():
+                await sandbox.upload(
+                    Path(__file__).with_name(_STABLE_DATE_PLUGIN), f"{directory}/{_STABLE_DATE_PLUGIN}"
+                )
         if checkpointed:
             await sandbox.upload(REPROMPT_SCRIPT, f"{directory}/{REPROMPT_SCRIPT.name}")
 
@@ -2783,6 +2796,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.output_token_policy == "remaining_context":
             # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
+        stable_date_env = {}
+        if self._stable_date_enabled():
+            config["plugin"].append((Path(state.persistent_directory) / _STABLE_DATE_PLUGIN).as_uri())
+            # The store is shared by every launch of the session; the receipt is this launch's own.
+            stable_date_env = {
+                "NEMO_GYM_OPENCODE_STABLE_DATES": f"{state.persistent_directory}/{_STABLE_DATES_FILE}",
+                "NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT": f"{state.session.session_dir}/{STABLE_DATE_RECEIPT_FILE}",
+            }
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
         command = [f"{state.runtime}/opencode", "run", "--format", "json", "--title", "NeMo Gym"]
@@ -2802,6 +2823,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "env": {
                 **_private_directories(state.persistent_directory),
                 **({"NEMO_GYM_OPENCODE_ACTIVATION_ID": state.invocation_prefix} if state.is_continuation else {}),
+                **stable_date_env,
                 "OPENCODE_CONFIG_CONTENT": (
                     _serialize_replacement_config(config)
                     if system and self.config.system_prompt_mode == "replace"
@@ -3010,6 +3032,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (model_called or outcome.status == "completed")
         ):
             error, mcp_failed = mcp_unconfirmed, True
+        # Under token capture, a model call in a launch where stable_date.mjs did not load (no receipt) may have sent
+        # another date than the session's earlier calls: never graded, and the error unless the run failed otherwise.
+        date_unconfirmed = False
+        if self._stable_date_enabled() and model_called and not isinstance(failure, asyncio.CancelledError):
+            try:
+                confirmed = json.loads(await state.read_text(STABLE_DATE_RECEIPT_FILE))
+            except Exception:
+                LOG.warning("OpenCode stable date receipt unavailable", exc_info=True)
+                confirmed = None
+            date_unconfirmed = not isinstance(confirmed, dict)
+            if date_unconfirmed and not (error or failure or reported_error):
+                error = "OpenCode did not confirm the stable system prompt date"
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
         graded_error = None
@@ -3028,8 +3062,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 # A timed-out continuation can carry the endpoint failure only in an error event on stdout, with
                 # none on the exported message: the endpoint check reads both.
                 model_errors=(native_result.get("error"), opencode_error_event_error(state.activation_log)),
-                # Required tools never confirmed are a setup failure whatever else ended the run.
-                mcp_failed=mcp_failed or bool(mcp_unconfirmed),
+                # Required tools or a stable date never confirmed are a setup failure whatever else ended the run.
+                setup_failed=mcp_failed or bool(mcp_unconfirmed) or date_unconfirmed,
                 answered=model_called,
             )
             if graded_error is not None:
@@ -3172,24 +3206,24 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         *,
         result: Optional[dict[str, Any]],
         model_errors: tuple[object, ...],
-        mcp_failed: bool,
+        setup_failed: bool,
         answered: bool,
     ) -> Optional[str]:
         """Describe a failed OpenCode run that Resources can still grade, or return None.
 
         The supervisor's confirmed cleanup means OpenCode ended. A setup failure (the runner did not start
-        OpenCode, required Gym MCP tools did not connect or were never confirmed, or OpenCode ended before
-        any model step ran, ``answered``, short of its time limit), a transient model-endpoint failure in any
-        of ``model_errors`` (the last assistant message's error and the first error event on stdout), or a
-        sandbox that no longer runs or answers keeps the run an execution error, so the episode is retried
-        rather than graded.
+        OpenCode, ``setup_failed``: required Gym MCP tools did not connect or were never confirmed, or the stable
+        system prompt date was never confirmed, or OpenCode ended before any model step ran, ``answered``, short
+        of its time limit), a transient model-endpoint failure in any of ``model_errors`` (the last assistant
+        message's error and the first error event on stdout), or a sandbox that no longer runs or answers keeps
+        the run an execution error, so the episode is retried rather than graded.
         """
         if result is None or result["error"]:
             return None
         return_code = result["return_code"]
         detail = f"exit {return_code}: {error}"
         if (
-            mcp_failed
+            setup_failed
             or (not answered and not result["timed_out"])
             or return_code == HARNESS_RUNNER_FAILED
             or return_code in HARNESS_COMMAND_NOT_STARTED

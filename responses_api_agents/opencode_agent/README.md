@@ -11,6 +11,18 @@ adapter; see [OpenCode 2](#opencode-2) for what differs.
 
 Training token-ID capture is off by default. Enable the agent's `token_id_capture`
 only when explicitly collecting training data; evaluation observability remains independent.
+With token capture configured, OpenCode 1 sandbox sessions load `stable_date.mjs`. OpenCode writes today's
+date into the system prompt of every model call (`  Today's date: ` and `Date.toDateString()` on a line of its
+own; the same words elsewhere, such as in task instructions, are left alone); the plugin keeps each OpenCode
+session's first date line
+(a subagent's session has its own) for all of that session's calls, across activations and relaunches, so
+a session that runs past midnight keeps one prompt prefix. The dates are kept in `stable-dates.json` in the
+agent session directory. When it loads with readable stored dates, the plugin writes a `stable-date-receipt.json`
+receipt for the launch and adds each session it handles, with `null` while its prompts had no date line.
+The receipt shows that the plugin loaded, not that OpenCode called its hook; that rests on the pinned
+OpenCode version. A run that made a model call without the receipt fails with `OpenCode did not confirm the
+stable system prompt date` and is not graded. Local calls (`/run` and unseeded requests) do not load the
+plugin.
 
 The main config loads `configs/permissions/default.yaml` through `config_paths`.
 It preserves the existing command restrictions; run configs can override individual
@@ -437,7 +449,9 @@ fields the generated configuration is unchanged. Non-finite values return 422.
 
 `plugins` lists absolute sandbox paths of OpenCode plugin files staged by the sandbox
 owner. They load after Gym's own plugins (the observability header plugin when model-call
-capture is on, then `task_environment.mjs`), in the given order, in every activation.
+capture is on, then `task_environment.mjs`; with token capture configured, OpenCode 1 loads
+`stable_date.mjs` last of them, after `required_mcp.mjs` and `remaining_context.mjs` when those
+load), in the given order, in every activation.
 Seed checks that each path is a regular file and returns 422 otherwise. Their correctness
 is the owner's responsibility: OpenCode logs a plugin that fails to load and continues,
 so a plugin that matters must fail closed through its own receipt, as
@@ -634,6 +648,8 @@ What OpenCode 2 does differently, and a recipe may notice:
   reply ends the run with an `output-limit` error and exit code 1, which the adapter reports as a failed run. With
   OpenCode 1, a run whose last reply was truncated is reported as incomplete (`max_output_tokens`).
 - With `mcp_tool_timeout_seconds` unset, an MCP call may run for OpenCode 2's default of 12 hours.
+- Under token capture, the system prompt date is not kept stable: `stable_date.mjs` is an OpenCode 1 plugin,
+  so a session that runs past midnight sends the new date.
 
 Local calls (unseeded requests and `/run`) download the pinned Linux release into `.opencode_runtime/<version>`
 of this directory; on another host, set `command` to an OpenCode 2 binary. A download that waits 60 s for data or

@@ -32,8 +32,11 @@ from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObserva
 from responses_api_agents.opencode_agent.continuation import classify_opencode_run
 from responses_api_agents.opencode_agent.snapshot import snapshot
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
+    DATE_UNCONFIRMED,
     PNG,
     PNG_URI,
+    STABLE_DATE,
+    configure_token_capture,
     count_media_decodes,
     seed,
     setup,
@@ -443,6 +446,39 @@ def test_plain_http_delta_replay_and_cumulative_close(setup, tmp_path):
         assert close(client, request) == receipt
         assert activate(client, 3).status_code == 409
     assert sandbox.disconnect.await_count == 1 and sandbox.stop.await_count == 0
+
+
+def test_activations_share_the_stable_date_store_and_each_checks_its_own_receipt(setup, tmp_path):
+    agent, sandbox = setup
+    configure_token_capture(agent)
+    payloads = install_artifact_runner(sandbox, tmp_path)
+    launch = sandbox.launch.side_effect
+    # What the plugin leaves in each activation's directory: a date it applied, only its load receipt, nothing.
+    receipts = [{"opencode-session": STABLE_DATE}, {}, None]
+
+    async def write_receipt(**kwargs):
+        result = await launch(**kwargs)
+        if receipts[len(payloads) - 1] is not None:
+            sandbox.files[f"{sandbox.directory}/stable-date-receipt.json"] = json.dumps(receipts[len(payloads) - 1])
+        return result
+
+    sandbox.launch.side_effect = write_receipt
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        state = agent._require_agent_session(request.agent_session_id)
+        for index in (1, 2):
+            response = activate(client, index, f"Turn {index}")
+            assert response.status_code == 200, response.text
+        # The earlier activations' receipts do not confirm this activation's model call.
+        third = activate(client, 3, "Turn 3")
+        assert third.status_code == 502
+        assert third.json()["detail"].startswith(DATE_UNCONFIRMED)
+    assert [payload["env"]["NEMO_GYM_OPENCODE_STABLE_DATES"] for payload in payloads] == [
+        f"{state.persistent_directory}/stable-dates.json"
+    ] * 3
+    paths = [payload["env"]["NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT"] for payload in payloads]
+    assert paths == [f"{payload['directory']}/stable-date-receipt.json" for payload in payloads]
+    assert len(set(paths)) == 3
 
 
 @pytest.mark.parametrize("mode", ["append", "replace"])
