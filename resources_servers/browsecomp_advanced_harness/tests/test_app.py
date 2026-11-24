@@ -34,6 +34,8 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
+    NeMoGymResponseReasoningItem,
+    NeMoGymSummary,
 )
 from resources_servers.browsecomp_advanced_harness.app import (
     BrowseRequest,
@@ -293,6 +295,45 @@ class TestApp:
 
         assert res.reward == approx(0.0)
         assert res.extracted_final_answer == "London"
+
+    def test_a_judge_reply_with_only_reasoning_is_a_masked_judge_failure(
+        self, config: TavilySearchResourcesServerConfig, monkeypatch
+    ) -> None:
+        """A reasoning judge can spend its whole output budget thinking, so its reply ends on a reasoning item and has
+        no message text. /verify retries it and then masks the row as a judge failure, instead of answering 500."""
+        monkeypatch.setattr(TavilySearchResourcesServer, "JUDGE_MAX_ATTEMPTS", 2)
+        monkeypatch.setattr(browsecomp_advanced_harness_app, "sleep", AsyncMock())
+        server_client = MagicMock(spec=ServerClient)
+        server = TavilySearchResourcesServer(config=config, server_client=server_client)
+        reasoning_only = NeMoGymResponse(
+            id="judge_resp",
+            created_at=0.0,
+            model="judge_model",
+            object="response",
+            output=[NeMoGymResponseReasoningItem(id="rs", summary=[NeMoGymSummary(text="Hmm.", type="summary_text")])],
+            parallel_tool_calls=False,
+            tool_choice="none",
+            tools=[],
+        ).model_dump()
+        post_mock = MagicMock()
+        post_mock.read = AsyncMock(return_value=orjson.dumps(reasoning_only))
+        server_client.post = AsyncMock(return_value=post_mock)
+        row = {
+            "question": "What is the capital of France?",
+            "ground_truth": "Paris",
+            "responses_create_params": {"input": []},
+        }
+        client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+        assert client.post("/seed_session", json=row).status_code == 200
+
+        response = self._create_model_response("Exact Answer: Paris").model_dump(mode="json")
+        verify = client.post("/verify", json=row | {"response": response})
+
+        assert verify.status_code == 200, verify.text
+        masked = verify.json()
+        assert (masked["reward"], masked["mask_sample"], masked["failure_kind"]) == (0.0, True, "judge_failed")
+        assert "no message text" in masked["failure_reason"]
+        assert server_client.post.await_count == 2  # each attempt got the same reply
 
     # ---- _verify_answer_with_regex ----
 
