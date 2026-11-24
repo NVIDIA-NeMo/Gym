@@ -9,6 +9,11 @@ Execution-based text-to-SQL on BIRD, bound to the `bird_sql` resource server. Tw
 | **version** | `dev_20240627` (default), `dev_20251106`, `minidev_20250704`, `minidev_20261028` | which release of the dev questions (see "Versions") |
 | **prompt format** | `default`, `schema_only` (SQLite) | the prompt: `default_<dialect>.yaml`, or auto-ontology-eval's schema-only prompt (see "Schema-only prompt") |
 
+Each dialect is a benchmark of its own, with its own config, manifest and taskset: `birdbench` (`config.yaml`),
+`birdbench/spark` (`spark.yaml`) and `birdbench/postgres` (`postgres.yaml`). A dialect changes the prompt and the
+engine, so its scores are reported apart from the other dialects' scores. The split is not a benchmark: `--split train`
+overrides the dialect's config.
+
 Reward is binary: unordered result-set equality between the model's query and BIRD's gold query. Metrics are overall
 plus per-difficulty (simple / moderate / challenging; `train` has no difficulty labels).
 
@@ -68,6 +73,7 @@ export BIRD_PG_DSN=postgresql://bird_reader:<reader password>@127.0.0.1:5432/bir
 
 | | sqlite | spark | postgres |
 |---|---|---|---|
+| Benchmark (config) | `birdbench` (`config.yaml`) | `birdbench/spark` (`spark.yaml`) | `birdbench/postgres` (`postgres.yaml`) |
 | Prompt | `prompts/default_sqlite.yaml` | `prompts/default_spark.yaml` | `prompts/default_postgres.yaml` |
 | `sql_context` rendered as | SQLite schema | Spark schema: `` `db_id`.`table` `` names, backtick-quoted identifiers, Spark column types | PostgreSQL schema: `"db_id"."table"` names, double-quoted identifiers, column names in lower case as loaded, the loaded column types |
 | Model's SQL runs on | the SQLite databases | a local PySpark copy (Parquet under `resources_servers/bird_sql/.bird_sql/spark_warehouse[_train]/`, built on first start) | a PostgreSQL server you provide (one schema per `db_id`, loaded on first start when `BIRD_PG_ADMIN_DSN` is set) |
@@ -106,10 +112,11 @@ BIRD's authors have revised the dev questions since the release Gym has used. `-
 them run on the same 11 SQLite databases from `dev.zip`, and every other option combines with them. Without eval.sh,
 `+prepare_script_args.version=<version>` does the same for `gym eval prepare --benchmark birdbench` and
 `gym eval run --benchmark birdbench`: `config.yaml` derives the dataset file from it, so the cache check and the run
-use that version's file, never the default's. Pass the same override to both commands. This holds on SQLite dev only:
-another dialect or split also changes the server, so use eval.sh for those. Setting `prepare_script_args.dialect` or
-`split` directly to anything but `sqlite` and `dev`, or a version or prompt format not listed here, stops while the
-config is resolved, before anything is prepared or reused. The error says a key under `birdbench_prepared_file` is not
+use that version's file, never the default's. Pass the same override to both commands. This holds on `birdbench`
+(SQLite dev) only: for `birdbench/spark`, `birdbench/postgres` or the train split, use eval.sh, which replaces the
+dataset. Setting `prepare_script_args.dialect` or `split` directly on `birdbench` to anything but `sqlite` and `dev`,
+or a version or prompt format not listed here, stops while the config is resolved, before anything is prepared or
+reused. The error says a key under `birdbench_prepared_file` is not
 set: use a listed value rather than adding the key.
 
 ```bash
@@ -191,9 +198,10 @@ per-column sample with per-question BM25 hits on the question text; see `build_d
 - **Column descriptions** come from `--dscp`, an ordered list of `name`, `col_dscp` (column_description) and `val_dscp`
   (value_description). The default, `name_or_col_dscp`, shows exactly one of name or description (name if non-blank);
   e.g. `--dscp name,col_dscp,val_dscp` shows all three.
-- Through `gym eval prepare` these are `prepare_script_args.{dscp,include_evidence,version,prompt_format}`; for
-  another dialect or split use eval.sh (see "Versions"). `+use_cached_prepared_benchmarks=true` reuses a file by its
-  name alone, which `dscp` and `include_evidence` don't change, so prepare without it after changing either.
+- Through `gym eval prepare --benchmark <benchmark>`, the benchmark's config sets the dialect, and the others are
+  `prepare_script_args.{dscp,include_evidence,version,prompt_format}` (version and prompt format on `birdbench` only;
+  see "Versions"); for the train split use eval.sh. `+use_cached_prepared_benchmarks=true` reuses a file by its name
+  alone, which `dscp` and `include_evidence` don't change, so prepare without it after changing either.
 
 ## Files
 
