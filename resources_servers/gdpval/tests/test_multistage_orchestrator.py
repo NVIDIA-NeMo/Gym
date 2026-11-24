@@ -4455,6 +4455,8 @@ class TestCachedDeliverableReuse:
         assert calls_by_stage == {0: ["dispatched"], 1: ["seeded"]}
         # The merge waits on the claims file's lock, so it runs off the event loop.
         assert merged_on_loop == [False, False]
+        # Dispatched and cached-deliverable rows alike carry the per-rollout count the run summary adds up.
+        assert {row["stage_index"]: row["ng_captured_calls"]["calls"] for row in persisted} == {0: 1, 1: 1}
 
     @pytest.mark.parametrize("held", [0, 1], ids=["dispatched", "reused"])
     async def test_a_cancel_while_calls_are_joined_still_saves_the_finished_rollout(
@@ -4498,6 +4500,7 @@ class TestCachedDeliverableReuse:
 
         (reused,) = [row for row in persisted if row["stage_index"] == 1]
         assert reused["ng_model_call_capture"]["calls"] == []
+        assert "ng_captured_calls" not in reused, "no capture is unknown usage, not zero calls"
 
     async def test_rows_across_tasks_repeats_and_stages_never_share_a_rollout_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
