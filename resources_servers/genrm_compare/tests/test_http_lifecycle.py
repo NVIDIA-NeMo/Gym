@@ -328,6 +328,10 @@ async def test_failed_comparisons_through_run(services, monkeypatch, failing_pai
         if index in masked:
             assert_judge_failure(status, body, f"rollout_index={index} lost a comparison")
             assert "judge unavailable for this pair" in body["failure_reason"]
+            # The reward is the server's judge-failure placeholder, never a GenRM score; servers without
+            # judge_failure_reward use the failsafe's 0.0.
+            placeholder = getattr(services.resource, "judge_failure_reward", None)
+            assert body["reward"] == (placeholder() if placeholder else 0.0)
             continue
         # Every scored rollout keeps both comparisons: 4 as response_1 and 2 as response_2.
         assert status == 200 and "_ng_failure_class" not in body

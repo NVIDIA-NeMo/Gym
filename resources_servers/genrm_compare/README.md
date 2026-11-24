@@ -429,7 +429,10 @@ By default an HTTP error aborts collection.
 
 Judge failures (including judge deadlines) use Gym's standard `JudgeError` failsafe instead. Each member
 receives HTTP 200 with its original generated `response`, `_ng_failure_class: judge_failed`, and
-`_ng_failure_judge_error`. The failsafe's `reward: 0.0` is a placeholder, not a valid GenRM score.
+`_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, not a valid GenRM score. It is 0.0 on main
+today. Once [#6675](https://github.com/NVIDIA-NeMo/Gym/pull/6675) and
+[#6673](https://github.com/NVIDIA-NeMo/Gym/pull/6673) land, it is the server's `judge_failure_reward()`, which for
+this server is `default_score` (3.0 by default).
 The collector automatically saves these rows in the failures sidecar and excludes them from reward
 metrics by default. They are not counted by an `agent_run_error` zero-fill policy. An explicit
 `count_failure_classes_as_zero: [judge_failed]` evaluation policy includes them as zeros in metric
@@ -489,8 +492,8 @@ this.
   A completed but malformed answer keeps the default-score fallback. An error outside the judge request
   still fails a `/verify` group with HTTP 503, and the comparisons still running are cancelled.
   `cohort_evaluation_timeout_s` still bounds the whole group.
-- **Masking:** both members of a failed comparison are masked through the failsafe described above (reward
-  0.0, `mask_sample`, `failure_kind: judge_failed`). Under `circular`, one failed comparison (5, 6) masks
+- **Masking:** both members of a failed comparison are masked through the failsafe described above (the
+  placeholder reward, `mask_sample`, `failure_kind: judge_failed`). Under `circular`, one failed comparison (5, 6) masks
   members 5 and 6. Under `all_pairs`, or with several judge passes, a member with any failed comparison is
   masked. In `fixed_baseline` mode, a member with a failed judge pass against the baseline is masked. When
   every member is masked, for example when the judge is down, the whole group fails as a judge failure. At
@@ -501,9 +504,9 @@ this.
 - **Consumer requirement:** a masked member's reward is a placeholder. A trainer must keep it out of the
   group's baseline and normalization. In NeMo RL, set `grpo.masked_reward_policy` to `exclude_infra`
   (`judge_failed` is not a policy failure kind) or to `exclude`. Under `include`, NeMo RL's default, the
-  placeholder 0.0 still counts in the group mean and std, and it shifts the advantages of the member's
+  placeholder still counts in the group mean and std, and it shifts the advantages of the member's
   siblings. Also keep `env.should_mask_flagged_samples` on, its default. With it off, NeMo RL trains the
-  masked members on their 0.0 rewards.
+  masked members on their placeholder rewards.
 - **Reporting:**
   - `/verify` reports `genrm_failed_comparison_rate_per_group` and `genrm_masked_rollout_rate_per_group` on
     each scored member.
