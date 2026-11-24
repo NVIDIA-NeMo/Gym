@@ -49,7 +49,7 @@ environment_servers:
         name: tavily
 ```
 
-When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and mini-SWE as `mcp__<name>__<tool>`, OpenCode as `<name>_<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming, which that harness's agent refuses: the OpenCode agent refuses `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`.
+When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and OpenCode show the model `<name>_<tool>` (Gym records Pi's calls as `mcp__<name>__<tool>`), mini-SWE `mcp__<name>__<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming: the OpenCode and Pi agents refuse `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`, but not every agent checks this yet.
 
 ### Driving the agent one step at a time
 
