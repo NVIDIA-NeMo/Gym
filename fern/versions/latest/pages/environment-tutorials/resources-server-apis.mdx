@@ -529,7 +529,10 @@ into it, with conflicting values rejected. Dataset metrics count custom rows
 without requiring Responses API fields; response-specific metrics are collected
 only when those fields validate.
 The source JSONL stays unchanged and can still be shared with flat-row recipes.
-Omit `taskset` to keep the current flat-row format. With `taskset`, collation also
+A `taskset` that `environment_server_routes` does not list only names the tasks:
+collation keeps the rows flat, they route as they would without a taskset, and each
+row and its result record the name in `_ng_taskset`. Results of episode requests
+record it there too. With `taskset`, collation also
 accepts already materialized rows whose `task_id.taskset` matches the dataset's
 declaration and preserves their task input. A mismatched taskset is rejected
 rather than silently rerouted. Already materialized input may also be passed
@@ -564,7 +567,7 @@ The task's qualified ID is `<taskset>/<id>`. The ID is taken from `task_id`,
 index across all datasets of the same type, before repeats. Adding or reordering
 other datasets in that collation can shift these positional IDs.
 
-These tasksets route to an Environment Server, not to an agent, so their datasets
+Routed tasksets go to an Environment Server, not to an agent, so their datasets
 do not set `agent`. Benchmark discovery, `gym eval prepare`, and collation check the
 route instead: every agent the Environment Server references must exist, a dataset
 declared on an agent must be one of them, and a dataset declared on a resources

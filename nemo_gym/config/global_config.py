@@ -424,6 +424,10 @@ ENVIRONMENT_SERVER_STAMP_KEY_NAME = "_ng_environment_server"
 # itself for self-contained environments). Stamped into derived artifacts at collate/load time;
 # resolved to an agent at dispatch time. See the dataset-decoupling RFC.
 TASK_SOURCE_KEY_NAME = "task_source"
+# The taskset a flat row's dataset declares. Collation stamps it on each flat row of a dataset whose taskset has no
+# `environment_server_routes` entry, and rollout collection copies the taskset onto every record, so each result names
+# its taskset whether it ran as a flat row or as an episode request (which carries it in `task_id.taskset`).
+TASKSET_STAMP_KEY_NAME = "_ng_taskset"
 SKILLS_REF_KEY_NAME = "skills_ref"
 REWARD_KEY_NAME = "reward"
 
@@ -2489,14 +2493,15 @@ def resolve_dataset_agent(
     """Resolve the agent that runs a dataset declared by ``declaring_instance_name``.
 
     Shared by benchmark discovery, preparation, manifest validation, and flat-row dispatch.
-    A declared ``taskset`` routes to the Environment Server named by ``environment_server_routes``, not
+    A declared ``taskset`` that ``environment_server_routes`` lists routes to that Environment Server, not
     to an agent, so its dataset cannot pin one. Resolution checks the route: every agent the server
     references (``environment_server_agent_refs``) must exist, a declaring agent must be one of them,
     and a declaring resources server must be the one the server binds. It returns the declaring agent,
     or the server's attributed agent (``environment_server_attributed_agent``), or None when the server
     fronts several agents, such as a user and an assistant, without an ``agent_server``. It does not
     require an agent -> resources edge.
-    Otherwise, first hit wins:
+    A taskset without a route only names the dataset's tasks: its rows stay flat, and the dataset resolves like
+    one that declares no taskset. Otherwise, first hit wins:
 
     1. ``pin`` (the dataset's ``agent:`` key) — validated: it must name the declaring agent
        itself, or an agent referencing the declaring resources server. Anything else is a hard
@@ -2507,11 +2512,13 @@ def resolve_dataset_agent(
     block = global_config_dict.get(declaring_instance_name)
     is_agent = isinstance(block, DictConfig) and "responses_api_agents" in block
 
-    if taskset is not None:
-        routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
-        environment_name = routes.get(taskset) if isinstance(routes, DictConfig) else None
+    routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
+    if taskset is not None and isinstance(routes, DictConfig) and taskset in routes:
+        environment_name = routes.get(taskset)
         if not isinstance(environment_name, str) or not environment_name:
-            raise ConfigError(f"No Environment Server route for taskset {taskset!r}; set environment_server_routes.")
+            raise ConfigError(
+                f"The environment_server_routes entry for taskset {taskset!r} must name an Environment Server."
+            )
         environment = global_config_dict.get(environment_name)
         servers = environment.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) if isinstance(environment, DictConfig) else None
         if not isinstance(servers, DictConfig) or len(servers) != 1:

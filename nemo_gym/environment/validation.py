@@ -499,10 +499,9 @@ def _catalog_resources_server(wiring: _ConfigWiring) -> str | None:
     ]
     resource_names: set[str] = set()
     for dataset in wiring.selected_agent.datasets:
-        # Match collection's route precedence: tasksets, explicit flat-row route, then the unique agent route.
-        if dataset.taskset is not None:
-            environment_name = taskset_environment_server_name(wiring.resolved, dataset.taskset)
-        else:
+        # Match collection's route precedence: routed tasksets, explicit flat-row route, then the unique agent route.
+        environment_name = taskset_environment_server_name(wiring.resolved, dataset.taskset)
+        if environment_name is None:
             mode = wiring.resolved.get("environment_routing_mode", "agent")
             if mode == "legacy":
                 environment_name = wiring.resolved.get("environment_server_name")

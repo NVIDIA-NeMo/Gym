@@ -8,7 +8,7 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.data.dataset_preparation import TrainDataProcessor
 from nemo_gym.data.task_data import TaskDataValidator
@@ -140,7 +140,11 @@ def test_collation_routes_declared_taskset_without_rewriting_shared_source(tmp_p
     assert len(configs) == 2
     with pytest.warns(DeprecationWarning, match="stripped legacy agent_ref"):
         paths = TrainDataProcessor()._collate_samples_single_type(
-            dataset["type"], configs, task_data_validation="off", output_dir=tmp_path / "prepared"
+            dataset["type"],
+            configs,
+            task_data_validation="off",
+            output_dir=tmp_path / "prepared",
+            routed_tasksets={"swe:test"},
         )
     materialized, flat = ([json.loads(line) for line in path.read_text().splitlines()] for path in paths)
     assert len(materialized) == len(flat) == 4
@@ -306,7 +310,7 @@ def test_prompt_config_is_applied_before_materialization(tmp_path):
         OmegaConf.create(_resources_server("rs", [dataset]))
     )
     (path,) = TrainDataProcessor()._collate_samples_single_type(
-        "benchmark", configs, task_data_validation="off", output_dir=tmp_path / "prepared"
+        "benchmark", configs, task_data_validation="off", output_dir=tmp_path / "prepared", routed_tasksets={"bench"}
     )
     row = json.loads(path.read_text())
     assert row["task_id"] == {"taskset": "bench", "task_id": "i1"}
@@ -347,6 +351,50 @@ def test_collation_rejects_misplaced_fields_before_materialization(tmp_path, tas
         )
 
 
+@pytest.mark.parametrize("dataset_type", ["example", "benchmark"])
+def test_a_taskset_without_a_route_only_names_the_tasks(tmp_path, dataset_type):
+    # Without an environment_server_routes entry, declaring a taskset changes no row's shape or route: the rows stay
+    # flat, as if no taskset were declared, and each carries the taskset name for its result.
+    rows = [
+        {"instance_id": "a", "responses_create_params": {"input": "first"}},
+        {"responses_create_params": {"input": "2"}},
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    dataset = {"name": "tasks", "type": dataset_type, "jsonl_fpath": str(source), "taskset": "aime24"}
+    if dataset_type == "benchmark":
+        dataset["prepare_script"] = "prepare.py"
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    (path,) = TrainDataProcessor()._collate_samples_single_type(
+        dataset_type, configs, task_data_validation="off", output_dir=tmp_path / "prepared", routed_tasksets={"other"}
+    )
+
+    collated = [json.loads(line) for line in path.read_text().splitlines()]
+    assert collated == [row | {"task_source": "resources", TASKSET_STAMP_KEY_NAME: "aime24"} for row in rows]
+    routing = RolloutCollectionConfig(input_jsonl_fpath=str(path), output_jsonl_fpath="unused")
+    assert [_environment_server_for_config_row(row, routing) for row in collated] == [None, None]
+
+
+@pytest.mark.parametrize("routed, offending", [(set(), [0]), ({"custom"}, [])])
+def test_validation_requires_responses_only_when_the_taskset_has_no_route(tmp_path, routed, offending):
+    # A flat row needs `responses_create_params`; an episode request's input belongs to its Environment Server.
+    source = tmp_path / "custom.jsonl"
+    source.write_text(json.dumps({"scenario": "order"}) + "\n")
+    dataset = {"name": "custom", "type": "example", "jsonl_fpath": str(source), "taskset": "custom"}
+    (config,) = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    state = TrainDataProcessor()._validate_samples_and_aggregate_metrics_single_dataset(
+        config.datasets[0], routed_tasksets=routed
+    )
+
+    assert state.offending_example_idxs == offending
+
+
 class CustomTaskInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scenario: str
@@ -365,11 +413,13 @@ def test_custom_task_collation_metrics_validation_and_dispatch(tmp_path):
         OmegaConf.create(_resources_server("resources", [dataset], implementation="external_custom"))
     )
     processor = TrainDataProcessor()
-    metrics = processor._validate_samples_and_aggregate_metrics_single_dataset(configs[0].datasets[0])
+    metrics = processor._validate_samples_and_aggregate_metrics_single_dataset(
+        configs[0].datasets[0], routed_tasksets={"custom"}
+    )
     assert metrics.offending_example_idxs == []
     assert metrics.metrics.number_of_examples == 2
     (path,) = processor._collate_samples_single_type(
-        "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared"
+        "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared", routed_tasksets={"custom"}
     )
     prepared = [json.loads(line) for line in path.read_text().splitlines()]
     assert prepared == [{"task_id": {"taskset": "custom", "task_id": "0"}, "task_input": row}] * 2
