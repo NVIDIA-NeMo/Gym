@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# MCP-Atlas with NOOA in place of simple_agent: same resources server, backend, judge and rows as config.yaml.
+# NOOA has no MCP client: it takes the rows' tool list and calls the tools over direct HTTP, as simple_agent does.
+# It runs embedded: the resources server lends no sandbox, which NOOA's sandboxed mode needs.
+# NOOA binds each tool as a Python method and refuses a tool name that is not a Python identifier, which rules out
+# every task with a tool of a server whose name has a '-' (see "Session harnesses" in README.md).
+# Run it with `--agent-type nooa_agent/nooa_sandboxed`, or without --agent-type.
+config_paths:
+  - benchmarks/mcp_atlas/config.yaml
+  - responses_api_agents/nooa_agent/configs/nooa_agent.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+# Drop config.yaml's simple_agent and its environment server, the server config's instances they inherit, and
+# nooa_agent.yaml's environment server, whose resources server is unset; the environment server below runs NOOA.
+mcp_atlas_benchmark_simple_agent: null
+mcp_atlas_benchmark_environment_server: null
+mcp_atlas_simple_agent: null
+mcp_atlas_environment_server: null
+nooa_environment_server: null
+
+mcp_atlas_nooa_agent:
+  _inherit_from: nooa_agent
+  responses_api_agents:
+    nooa_agent:
+      resources_server:
+        type: resources_servers
+        name: mcp_atlas
+      nooa:
+        execution_mode: embedded
+      # simple_agent's max_steps (the upstream harness default); the resources server enforces 100 tool calls.
+      max_policy_calls: 256
+      context_window: 262144
+      datasets:
+        - name: mcp_atlas
+          type: benchmark
+          jsonl_fpath: benchmarks/mcp_atlas/data/mcp_atlas_benchmark.jsonl
+          prepare_script: benchmarks/mcp_atlas/prepare.py
+          num_repeats: 1
+          license: Creative Commons Attribution 4.0 International
+
+mcp_atlas_nooa_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: mcp_atlas
+      agent_server:
+        type: responses_api_agents
+        name: mcp_atlas_nooa_agent
+      resources_tool_transports: [direct_http]
+      # Covers the task sandbox's start (sandbox_startup_timeout_s 600), NOOA's run and the judge.
+      default_episode_timeout_seconds: 7200
+      # The resources server runs at most sandbox_max_concurrency task sandboxes; later episodes queue before their
+      # deadline starts.
+      max_concurrent_episodes: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
+      queue_timeout_seconds: 86400

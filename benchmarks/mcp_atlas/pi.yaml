@@ -1,0 +1,87 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# MCP-Atlas with Pi in place of simple_agent: same resources server, backend, judge and tasks as config.yaml.
+# Pi runs in a sandbox of its own and takes the task's tools over MCP from the resources server, which grants
+# each session only the row's enabled_tools. The rows carry only the prompt (prepare_harness_neutral.py).
+# See "Session harnesses" in README.md for the run command and the model server settings.
+config_paths:
+  - benchmarks/mcp_atlas/config.yaml
+  - responses_api_agents/pi_agent/configs/profiles/benchmark.yaml
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+# Pi calls the model server and the resources server's /mcp from its sandbox.
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
+# Drop config.yaml's simple_agent and its environment server, and the server config's instances they inherit;
+# the environment server below runs Pi.
+mcp_atlas_benchmark_simple_agent: null
+mcp_atlas_benchmark_environment_server: null
+mcp_atlas_simple_agent: null
+mcp_atlas_environment_server: null
+
+mcp_atlas:
+  resources_servers:
+    mcp_atlas:
+      expose_tools_over_mcp: true
+
+# Pi names each tool `<resources server>_<tool>` and refuses a name over 64 characters. Under `mcp_atlas`, two catalog
+# tools exceed it (clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends, 58 characters), so Pi runs a copy of
+# config.yaml's resources server, with the same settings, named `atlas`. `_copy` leaves `mcp_atlas` in place for
+# other presets and benchmarks of the same run; overrides keyed on `mcp_atlas` before this file loads apply to both.
+atlas:
+  _copy: mcp_atlas
+  resources_servers:
+    mcp_atlas:
+      expose_tools_over_mcp: true
+
+mcp_atlas_pi_agent:
+  _inherit_from: pi_agent
+  responses_api_agents:
+    pi_agent:
+      description: MCP-Atlas tool use with Pi in place of simple_agent
+      resources_server:
+        type: resources_servers
+        name: atlas
+      # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
+      sandbox_provider: sandbox
+      # The task needs no files in the sandbox. Pi downloads its runtime there, so the sandbox keeps the
+      # provider's network.
+      sandbox_config:
+        image: python:3.12
+      network_access: inherit
+      sandbox_runtime_dir: null
+      # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
+      concurrency: ${atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
+      # Pi asks for max_output_tokens on every call: the served context length minus that (262,144 - 32,768).
+      context_window: 229376
+      max_output_tokens: 32768
+      # The Pi process, inside the environment server's default_episode_timeout_seconds.
+      timeout: 2400
+      # Above the resources server's tool_call_timeout_s (1,860 s), so its own timeout message reaches the model.
+      sandbox_mcp_timeout_seconds: 1900
+      datasets:
+        - name: mcp_atlas
+          type: benchmark
+          jsonl_fpath: benchmarks/mcp_atlas/data/mcp_atlas_benchmark_harness_neutral.jsonl
+          prepare_script: benchmarks/mcp_atlas/prepare_harness_neutral.py
+          num_repeats: 1
+          license: Creative Commons Attribution 4.0 International
+
+mcp_atlas_pi_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: atlas
+      agent_server:
+        type: responses_api_agents
+        name: mcp_atlas_pi_agent
+      resources_tool_transports: [mcp]
+      # Covers the task sandbox's start (sandbox_startup_timeout_s 600), the harness sandbox and runtime, the
+      # harness's 2,400 s and the judge.
+      default_episode_timeout_seconds: 7200
+      # The resources server runs at most sandbox_max_concurrency task sandboxes; later episodes queue before their
+      # deadline starts.
+      max_concurrent_episodes: ${atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
+      queue_timeout_seconds: 86400
