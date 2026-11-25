@@ -122,7 +122,9 @@ def test_the_e2e_entry_point_uses_the_same_ordering_and_the_custom_driver_branch
 
     # The e2e entry point (what a submitted run executes) cannot run in a unit test: it starts the run's servers.
     # Its built-in branch calls the same ordered helper as `gym eval collect`; its custom-driver branch calls neither.
-    e2e = inspect.getsource(eval_cli.e2e_rollout_collection)
+    # The entry point runs the shared serving body.
+    assert "_serve_and_collect(" in inspect.getsource(eval_cli.e2e_rollout_collection)
+    e2e = inspect.getsource(eval_cli._serve_and_collect)
     driver_call = e2e.index("asyncio.run(driver_fn(")
     driver = e2e[e2e.index("module_name, _, fn_name = driver_path") : driver_call]
     assert "_rejudge" not in driver
