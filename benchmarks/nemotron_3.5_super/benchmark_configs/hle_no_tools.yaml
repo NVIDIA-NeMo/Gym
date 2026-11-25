@@ -107,6 +107,7 @@ hle_benchmark_equivalence_llm_judge_simple_agent:
       datasets:
       - name: hle
         type: benchmark
+        taskset: nemotron_3.5_super/benchmark_configs/hle_no_tools
         jsonl_fpath: benchmarks/hle/data/hle_benchmark.jsonl
         prompt_config: benchmarks/hle/prompts/default.yaml
         prepare_script: benchmarks/hle/prepare.py

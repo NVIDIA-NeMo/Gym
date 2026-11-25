@@ -14,6 +14,7 @@ scicodepile_benchmark_simple_agent:
       datasets:
       - name: scicodepile
         type: benchmark
+        taskset: scicodepile
         jsonl_fpath: benchmarks/scicodepile/data/scicodepile_benchmark.jsonl
         prompt_config: benchmarks/scicodepile/prompts/default.yaml
         prepare_script: benchmarks/scicodepile/prepare.py

@@ -218,6 +218,7 @@ opencode_sandboxed_search_agent:
         # OmegaConf replaces lists wholesale, so this entry is always restated in full.
         - name: browsecomp
           type: benchmark
+          taskset: browsecomp
           jsonl_fpath: benchmarks/browsecomp/data/browsecomp_benchmark.jsonl
           prepare_script: benchmarks/browsecomp/prepare.py
           num_repeats: 1

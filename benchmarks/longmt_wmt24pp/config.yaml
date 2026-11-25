@@ -13,6 +13,7 @@ longmt_wmt24pp_agent:
       datasets:
       - name: wmt24pp_benchmark
         type: benchmark
+        taskset: longmt_wmt24pp
         jsonl_fpath: benchmarks/longmt_wmt24pp/data/wmt24pp_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/longmt.yaml
         prepare_script: benchmarks/longmt_wmt24pp/prepare.py

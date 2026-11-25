@@ -161,6 +161,11 @@ DATASETS = [
 ]
 
 
+def _named(taskset: str) -> list[dict]:
+    """The manifest's datasets as a profile declares them: named after the profile's catalog entry."""
+    return [dataset | {"taskset": taskset} for dataset in DATASETS]
+
+
 def _harbor_agent(config: dict) -> dict:
     environment = config["openthoughts_tblite_environment_server"]["environment_servers"]["legacy_agent"]
     assert environment["agent_server"]["name"] == "openthoughts_tblite"
@@ -169,7 +174,7 @@ def _harbor_agent(config: dict) -> dict:
 
 def test_harbor_profile_runs_each_task_with_its_own_limits() -> None:
     agent = _harbor_agent(_resolve("config.yaml", output_jsonl_fpath="/results/run/rollouts.jsonl"))
-    assert agent["datasets"] == DATASETS
+    assert agent["datasets"] == _named("openthoughts_tblite")
     assert agent["harbor_resolve_paths_from_gym_root"] is True
     assert agent["harbor_unique_job_names"] is True
     assert agent["harbor_dataset"] == {"path": "benchmarks/openthoughts_tblite/data/tasks"}
@@ -238,7 +243,7 @@ def test_terminus_2_profile_runs_the_same_rows_on_the_terminal_bench_server() ->
     agent = config["openthoughts_tblite_terminus_2_sandboxed_agent"]["responses_api_agents"][
         "terminus_2_sandboxed_agent"
     ]
-    assert agent["datasets"] == DATASETS
+    assert agent["datasets"] == _named("openthoughts_tblite/terminus_2")
     assert agent["resources_server"]["name"] == "openthoughts_tblite_terminus_2_sandboxed_resources_server"
     resources = config[agent["resources_server"]["name"]]["resources_servers"]["terminal_bench_2_1"]
     assert "terminus_2_sandboxed_agent" in resources["allowed_agents"]

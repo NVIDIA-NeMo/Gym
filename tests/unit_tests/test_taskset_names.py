@@ -3,11 +3,11 @@
 """Repository check: a taskset names the catalog entry its tasks belong to, as `<catalog name>[:<label>]`.
 
 Results carry the catalog name through `task_id.taskset`. A config that a manifest points at may only declare tasksets
-named after that manifest. A run preset (a config with no manifest) is held to the manifest whose config sits beside
-it, or else to the nearest manifest above it: no config names its catalog entry yet, so its place is all there is.
-The optional label is run-local, such as a split (`:train`) or a harness route (`:opencode`). Configs outside the
-catalog trees, such as a resources server's example config, name no catalog entry, so only the renamed names are
-refused there.
+named after that manifest. A run preset (a config with no manifest) is held to the one manifest whose dataset it runs,
+else to the manifest whose config sits beside it, or else to the nearest manifest above it. The optional label is
+run-local, such as a split (`:train`), a harness route (`:opencode`) or another test set of the entry (`:conv`).
+Configs outside the catalog trees, such as a resources server's example config, name no catalog entry, so only the
+renamed names are refused there.
 """
 
 import re
@@ -73,14 +73,19 @@ def _route_keys(config: object) -> set[str]:
     return {str(key) for key in routes} if isinstance(routes, (dict, DictConfig)) else set()
 
 
-def _dataset_tasksets(config: object) -> set[str]:
-    tasksets = set()
+def _datasets(config: object) -> list[dict | DictConfig]:
+    """The dataset entries of every server block in ``config``."""
+    found = []
     for _group, _name, server in iter_server_configs(config):
         datasets = server.get("datasets")
         for dataset in datasets if isinstance(datasets, (list, ListConfig)) else ():
-            if isinstance(dataset, (dict, DictConfig)) and dataset.get("taskset") is not None:
-                tasksets.add(str(dataset["taskset"]))
-    return tasksets
+            if isinstance(dataset, (dict, DictConfig)):
+                found.append(dataset)
+    return found
+
+
+def _dataset_tasksets(config: object) -> set[str]:
+    return {str(dataset["taskset"]) for dataset in _datasets(config) if dataset.get("taskset") is not None}
 
 
 @cache
@@ -101,6 +106,18 @@ def _catalog_names_by_config() -> dict[Path, str]:
 
 
 @cache
+def _catalog_names_by_dataset() -> dict[str, set[str]]:
+    """The catalog names of the manifests that declare each dataset file."""
+    names: dict[str, set[str]] = {}
+    for entry in discover_environment_catalog():
+        if entry.manifest_path is None or REPO_ROOT not in entry.manifest_path.resolve().parents:
+            continue
+        for dataset in (_load(entry.manifest_path) or {}).get("datasets") or ():
+            names.setdefault(str(dataset.get("jsonl_fpath")), set()).add(entry.name)
+    return names
+
+
+@cache
 def _manifest_folders() -> dict[Path, str]:
     return {
         entry.manifest_path.resolve().parent: entry.name
@@ -112,9 +129,10 @@ def _manifest_folders() -> dict[Path, str]:
 def _owning_catalog_name(config_path: Path) -> str | None:
     """The catalog name a config's tasksets must carry, or None when no catalog entry owns the config.
 
-    No config names its catalog entry yet, so a run preset is matched by where it sits: beside the config of exactly
-    one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s Claude Code copy),
-    else under the nearest manifest above it.
+    A run preset is matched first by what it runs: the one manifest that declares its datasets' files
+    (`hle_diamond/opencode.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the
+    config of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s
+    Claude Code copy), else under the nearest manifest above it.
     """
     config_path = config_path.resolve()
     names = _catalog_names_by_config()
@@ -122,6 +140,14 @@ def _owning_catalog_name(config_path: Path) -> str | None:
         return name
     if config_path.relative_to(REPO_ROOT).parts[0] not in CATALOG_TREES:
         return None
+    try:
+        datasets = _datasets(_composed(config_path))
+    except ConfigPathNotFoundError:
+        datasets = _datasets(_load(config_path))
+    declared = _catalog_names_by_dataset()
+    runs = {frozenset(owners) for dataset in datasets if (owners := declared.get(str(dataset.get("jsonl_fpath"))))}
+    if len(runs) == 1 and len(owners := runs.pop()) == 1:
+        return next(iter(owners))
     beside = {name for config, name in names.items() if config.parent == config_path.parent}
     if len(beside) == 1:
         return beside.pop()

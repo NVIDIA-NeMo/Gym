@@ -110,6 +110,7 @@ aa_briefcase_lite_stirrup_agent:
       datasets:
         - name: aa_briefcase_lite
           type: benchmark
+          taskset: aa_briefcase_lite
           jsonl_fpath: benchmarks/aa_briefcase_lite/data/aa_briefcase_lite.jsonl
           prompt_config: null
           prepare_script: benchmarks/aa_briefcase_lite/prepare.py

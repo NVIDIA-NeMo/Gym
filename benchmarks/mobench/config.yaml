@@ -15,6 +15,7 @@ mobench_math_formal_lean_simple_agent:
       datasets:
       - name: mobench
         type: benchmark
+        taskset: mobench
         jsonl_fpath: benchmarks/mobench/data/mobench_benchmark.jsonl
         prompt_config: benchmarks/prompts/lean4/formal-proof-deepseek-prover-v2.yaml
         prepare_script: benchmarks/mobench/prepare.py

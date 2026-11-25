@@ -12,6 +12,7 @@ chembench:
       datasets:
       - name: chembench
         type: benchmark
+        taskset: chembench
         jsonl_fpath: benchmarks/chembench/data/test.jsonl
         prepare_script: benchmarks/chembench/prepare.py
         num_repeats: 1

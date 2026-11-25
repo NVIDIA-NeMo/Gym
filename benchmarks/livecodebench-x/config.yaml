@@ -8,6 +8,7 @@ config_paths:
       datasets:
       - name: livecodebench-x
         type: benchmark
+        taskset: livecodebench-x
         jsonl_fpath: benchmarks/livecodebench-x/data/livecodebench-x_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/livecodebench-x/prepare.py

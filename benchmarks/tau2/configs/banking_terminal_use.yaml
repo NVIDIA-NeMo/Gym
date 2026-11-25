@@ -21,6 +21,7 @@ tau2_banking_knowledge_terminal_use_agent:
       datasets:
       - name: tau2_banking_knowledge_terminal_use
         type: benchmark
+        taskset: tau2/configs/banking_terminal_use
         jsonl_fpath: benchmarks/tau2/data/tau2_banking_knowledge_terminal_use.jsonl
         prompt_config: null
         prepare_script: benchmarks/tau2/prepare_utils/banking_terminal_use.py

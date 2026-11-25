@@ -21,6 +21,7 @@ m_arena_hard_arena_judge_simple_agent:
       datasets:
       - name: m_arena_hard
         type: benchmark
+        taskset: m_arena_hard
         jsonl_fpath: benchmarks/m_arena_hard/data/m_arena_hard_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/m_arena_hard/prepare.py

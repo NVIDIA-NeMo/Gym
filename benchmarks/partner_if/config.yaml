@@ -311,6 +311,7 @@ partner_if_dispatcher:
       datasets:
         - name: partner_if
           type: benchmark
+          taskset: partner_if
           jsonl_fpath: benchmarks/partner_if/data/partner_if_benchmark.jsonl
           prepare_script: benchmarks/partner_if/prepare.py
           prompt_config: null

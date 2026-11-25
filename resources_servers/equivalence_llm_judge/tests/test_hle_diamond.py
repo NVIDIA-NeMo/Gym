@@ -429,6 +429,7 @@ LISTED_BENCHMARKS = {
 FULL_OPENCODE_DATASET = {
     "name": "hle_diamond_opencode_full",
     "type": "benchmark",
+    "taskset": "hle_diamond",
     "jsonl_fpath": "benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl",
     "prompt_config": None,
     "prepare_script": "benchmarks/hle_diamond/prepare_opencode_legacy.py",

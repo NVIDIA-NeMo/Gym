@@ -21,6 +21,7 @@ collab_intel_benchmark_agent:
       datasets:
         - name: collab_intel
           type: benchmark
+          taskset: collab_intel
           jsonl_fpath: benchmarks/collab_intel/data/collab_intel_benchmark.jsonl
           prompt_config: null
           prepare_script: benchmarks/collab_intel/prepare.py

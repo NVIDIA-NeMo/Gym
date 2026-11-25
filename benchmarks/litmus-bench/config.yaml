@@ -22,6 +22,7 @@ litmus_bench_benchmark_agent:
       datasets:
         - name: litmus-bench
           type: benchmark
+          taskset: litmus-bench
           jsonl_fpath: benchmarks/litmus-bench/data/litmus-bench_benchmark.jsonl
           prompt_config: null
           prepare_script: benchmarks/litmus-bench/prepare.py
