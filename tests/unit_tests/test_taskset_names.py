@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Repository check: a taskset names the catalog entry its tasks belong to, as `<catalog name>[:<label>]`.
 
-Results carry the catalog name through `task_id.taskset`. A config that a manifest points at may only declare tasksets
-named after that manifest. A run preset (a config with no manifest) is held to the one manifest whose dataset it runs,
-else to the manifest whose config sits beside it, or else to the nearest manifest above it. The optional label is
-run-local, such as a split (`:train`), a harness route (`:opencode`) or another test set of the entry (`:conv`).
-Configs outside the catalog trees, such as a resources server's example config, name no catalog entry, so only the
-renamed names are refused there.
+Results carry the catalog name in `_ng_taskset` (and an episode request's in `task_id.taskset`), so every dataset a
+catalog config declares names its taskset, and every manifest's config runs that manifest's taskset. A config that a
+manifest points at may only declare tasksets named after that manifest. A run preset (a config with no manifest) is
+held to the one manifest whose dataset it runs, else to the manifest whose config sits beside it, or else to the
+nearest manifest above it. The optional label is run-local, such as a split (`:train`), a harness route
+(`:opencode`) or another test set of the entry (`:conv`). A config in a catalog folder that no manifest owns yet
+names nothing, and configs outside the catalog trees, such as a resources server's example config, name no catalog
+entry, so only the renamed names are refused there.
 """
 
 import re
@@ -31,6 +33,20 @@ CATALOG_TREES = ("benchmarks", "environments")
 ROUTES_KEY = "environment_server_routes"
 # A label is one name with no `/` or `:`, so `<catalog name>:<label>` splits at the only `:`.
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_INCLUDED = "its config includes the dataset from a resources server config, outside the catalog trees"
+_TASK_FOLDERS = "a task-folder benchmark: `gym eval run` writes its dataset and route from `harbor_target`"
+# Manifests whose config declares no dataset that names them, and why. This list only shrinks: an entry that is no
+# longer needed fails the check.
+UNNAMED_MANIFESTS = {
+    "agentic_if_realworld": _INCLUDED,
+    "example_single_tool_call": _INCLUDED,
+    "mm_coding_single": _INCLUDED,
+    "rna_design": _INCLUDED,
+    "terminal_bench_2_1": _TASK_FOLDERS,
+    "terminal_bench_4": _TASK_FOLDERS,
+    "terminal_bench_science": _TASK_FOLDERS,
+    "vision2code": _INCLUDED,
+}
 
 
 def taskset_problem(taskset: str, catalog_name: str) -> str | None:
@@ -175,6 +191,37 @@ def test_every_catalog_config_names_its_catalog_entry_in_its_tasksets() -> None:
             if (problem := taskset_problem(name, catalog_name)) is not None:
                 problems.append(f"{path.relative_to(REPO_ROOT)}: {kind} `{name}` {problem}")
     assert not problems, "Tasksets that do not name their catalog entry:\n" + "\n".join(problems)
+
+
+def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
+    # Rollout collection records the declared taskset on every result, so a dataset without one leaves its results
+    # unnamed. Only the config's own declarations count; one it includes from another catalog config is checked there.
+    problems = []
+    for path in _tracked_yaml():
+        if path.name == "manifest.yaml" or (catalog_name := _owning_catalog_name(path)) is None:
+            continue
+        own = _load(path)
+        for dataset in _datasets(own) if isinstance(own, dict) else ():
+            if dataset.get("taskset") is None:
+                problems.append(
+                    f"{path.relative_to(REPO_ROOT)}: dataset `{dataset.get('name')}` sets no `taskset`; "
+                    f"name it `{catalog_name}`, or `{catalog_name}:<label>` for a split such as `:train`"
+                )
+    assert not problems, "Datasets that do not name their taskset:\n" + "\n".join(problems)
+
+
+def test_every_manifests_config_runs_its_taskset() -> None:
+    problems = []
+    for config_path, catalog_name in sorted(_catalog_names_by_config().items()):
+        try:
+            tasksets = _dataset_tasksets(_composed(config_path))
+        except ConfigPathNotFoundError:
+            tasksets = _dataset_tasksets(_load(config_path))
+        named = any(taskset_problem(taskset, catalog_name) is None for taskset in tasksets)
+        if named == (catalog_name in UNNAMED_MANIFESTS):
+            listed = "is listed in UNNAMED_MANIFESTS but names it; remove the entry" if named else "names no dataset"
+            problems.append(f"{config_path.relative_to(REPO_ROOT)}: `{catalog_name}` {listed}")
+    assert not problems, "Manifest configs that do not run their taskset:\n" + "\n".join(problems)
 
 
 def test_no_config_uses_a_renamed_taskset() -> None:
