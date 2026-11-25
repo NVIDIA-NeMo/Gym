@@ -13,6 +13,7 @@ speed_bench_qualitative_simple_agent:
       datasets:
       - name: speed_bench_qualitative
         type: benchmark
+        taskset: speed-bench/config_qualitative
         jsonl_fpath: benchmarks/speed-bench/data/speed_bench_qualitative_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/speed-bench/prepare_qualitative.py

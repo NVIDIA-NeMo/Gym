@@ -8,6 +8,7 @@ imo_proofbench_imo_proofbench_judge_simple_agent:
       datasets:
       - name: imo_proofbench
         type: benchmark
+        taskset: imo_proofbench
         jsonl_fpath: benchmarks/imo_proofbench/data/imo_proofbench_benchmark.jsonl
         prompt_config: benchmarks/imo_proofbench/prompts/default.yaml
         prepare_script: benchmarks/imo_proofbench/prepare.py

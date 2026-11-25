@@ -8,6 +8,7 @@ genrm_judgebench_benchmark_agent:
       datasets:
         - name: genrm_judgebench_llm_as_a_judge
           type: benchmark
+          taskset: genrm_judgebench
           jsonl_fpath: benchmarks/genrm_judgebench/data/judgebench_llm_as_a_judge_validation.jsonl
           prepare_script: benchmarks/genrm_judgebench/prepare_llm_as_a_judge.py
           prompt_config: null

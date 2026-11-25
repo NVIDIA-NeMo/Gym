@@ -13,5 +13,6 @@ aa_briefcase_lite_resources_server:
       datasets:
       - name: example
         type: example
+        taskset: aa_briefcase_lite:example
         jsonl_fpath: resources_servers/aa_briefcase_lite/data/example.jsonl
         num_repeats: 1

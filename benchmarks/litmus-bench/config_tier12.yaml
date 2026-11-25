@@ -23,6 +23,7 @@ litmus_tier12_agent:
       datasets:
         - name: litmus-tier12
           type: benchmark
+          taskset: litmus-bench/config_tier12
           jsonl_fpath: benchmarks/litmus-bench/data/litmus-tier12_benchmark.jsonl
           prompt_config: null
           prepare_script: benchmarks/litmus-bench/prepare.py

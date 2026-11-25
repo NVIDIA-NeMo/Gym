@@ -9,6 +9,7 @@ physics_physics_judge_simple_agent:
       datasets:
         - name: physics
           type: benchmark
+          taskset: physics
           jsonl_fpath: benchmarks/physics/data/physics_benchmark.jsonl
           prompt_config: benchmarks/physics/prompts/default.yaml
           prepare_script: benchmarks/physics/prepare.py

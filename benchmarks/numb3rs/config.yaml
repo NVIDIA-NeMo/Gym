@@ -16,6 +16,7 @@ numb3rs_asr_with_pc_simple_agent:
       datasets:
       - name: numb3rs
         type: benchmark
+        taskset: numb3rs
         jsonl_fpath: benchmarks/numb3rs/data/numb3rs_benchmark.jsonl
         prompt_config: benchmarks/numb3rs/prompts/default.yaml
         prepare_script: benchmarks/numb3rs/prepare.py

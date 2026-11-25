@@ -19,6 +19,7 @@ indic_gpqa_diamond_agent:
       datasets:
       - name: indic_gpqa_diamond
         type: benchmark
+        taskset: indic/gpqa_diamond
         jsonl_fpath: benchmarks/indic/gpqa_diamond/data/gpqa_diamond_benchmark.jsonl
         prompt_config: benchmarks/prompts/eval/aai/mcq-4choices.yaml
         prepare_script: benchmarks/indic/gpqa_diamond/prepare.py

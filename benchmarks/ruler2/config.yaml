@@ -13,6 +13,7 @@ ruler2_benchmark_simple_agent:
       datasets:
       - name: ruler2
         type: benchmark
+        taskset: ruler2
         jsonl_fpath: benchmarks/ruler2/data/ruler2_benchmark.jsonl
         prompt_config: benchmarks/ruler2/prompts/default.yaml
         prepare_script: benchmarks/ruler2/prepare.py

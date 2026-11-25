@@ -19,6 +19,7 @@ config_paths:
       datasets:
       - name: gpqa-x
         type: benchmark
+        taskset: gpqa-x
         jsonl_fpath: benchmarks/gpqa-x/data/gpqa-x_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/gpqa-x/prepare.py

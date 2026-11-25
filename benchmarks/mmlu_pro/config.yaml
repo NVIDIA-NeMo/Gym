@@ -19,6 +19,7 @@ mmlu_pro_mcqa_simple_agent:
       datasets:
       - name: mmlu_pro
         type: benchmark
+        taskset: mmlu_pro
         jsonl_fpath: benchmarks/mmlu_pro/data/mmlu_pro_benchmark.jsonl
         prompt_config: benchmarks/prompts/eval/aai/mcq-10choices.yaml
         prepare_script: benchmarks/mmlu_pro/prepare.py

@@ -8,6 +8,7 @@ longcodebench_mcqa_simple_agent:
       datasets:
       - name: longcodebench
         type: benchmark
+        taskset: longcodebench
         jsonl_fpath: benchmarks/longcodebench/data/longcodebench_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/longcodebench/prepare.py

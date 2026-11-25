@@ -17,6 +17,7 @@ arxivmath_0426_math_with_autograder_simple_agent:
       datasets:
       - name: arxivmath_0426
         type: benchmark
+        taskset: arxivmath_0426
         jsonl_fpath: benchmarks/arxivmath_0426/data/arxivmath_0426_benchmark.jsonl
         prompt_config: benchmarks/arxivmath_0426/prompts/default.yaml
         prepare_script: benchmarks/arxivmath_0426/prepare.py

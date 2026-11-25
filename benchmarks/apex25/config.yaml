@@ -18,6 +18,7 @@ apex25_math_with_judge_simple_agent:
       datasets:
       - name: apex25
         type: benchmark
+        taskset: apex25
         jsonl_fpath: benchmarks/apex25/data/apex25_benchmark.jsonl
         prompt_config: benchmarks/apex25/prompts/default.yaml
         prepare_script: benchmarks/apex25/prepare.py

@@ -13,6 +13,7 @@ aga_opencode_agent:
       datasets:
         - name: aga_visual_tasks
           type: train
+          taskset: aga_visual_tasks:train
           jsonl_fpath: environments/aga_visual_tasks/data/aga_visual_tasks_train.jsonl
           prepare_script: environments/aga_visual_tasks/prepare.py
           license: TBD

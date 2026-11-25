@@ -13,6 +13,7 @@ in22_conv_agent:
       datasets:
         - name: in22_conv
           type: benchmark
+          taskset: indic/in22:conv
           jsonl_fpath: benchmarks/indic/in22/data/in22_conv_benchmark.jsonl
           prepare_script: benchmarks/indic/in22/prepare_conv.py
           prompt_config: benchmarks/indic/in22/prompts/default.yaml

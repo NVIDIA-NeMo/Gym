@@ -33,6 +33,7 @@ agentvista_agent:
       datasets:
         - name: agentvista
           type: benchmark
+          taskset: agentvista
           jsonl_fpath: ${agentvista_dataset_path}
           prompt_config: null
           prepare_script: benchmarks/agentvista/prepare.py
