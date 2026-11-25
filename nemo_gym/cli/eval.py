@@ -378,13 +378,8 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
 
 @exit_cleanly_on_config_error
 def e2e_rollout_collection():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
-    from nemo_gym.rollouts.rollout_collection import (
-        E2ERolloutCollectionConfig,
-        RolloutCollectionConfig,
-        RolloutCollectionHelper,
-    )
+    from nemo_gym.rollouts.rollout_collection import E2ERolloutCollectionConfig, RolloutCollectionConfig
 
     global_config_dict = get_global_config_dict()
 
@@ -430,6 +425,34 @@ def e2e_rollout_collection():  # pragma: no cover
         {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
     )
 
+    # The container above keeps interpolations as written. The driver is selected by its resolved value.
+    driver_path = e2e_rollout_collection_config.rollout_collection_driver
+    rollout_collection_config.rollout_collection_driver = driver_path
+    _serve_and_collect(
+        requested_config,
+        global_config_dict,
+        rollout_collection_config,
+        output_fpath,
+        banner=f"""Output artifacts:
+1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
+2. Dataset file used for rollout collection: {input_jsonl_fpath}
+3. Rollout collection results file: {output_fpath}
+{f"Rollout collection driver: {driver_path}" if driver_path else ""}
+""",
+    )
+
+
+def _serve_and_collect(  # pragma: no cover
+    requested_config, global_config_dict, rollout_collection_config, output_fpath: Path, *, banner: str
+) -> None:
+    """Start the servers, collect ``rollout_collection_config``'s rollouts, report health, and shut down.
+
+    ``requested_config`` is the configuration as the run asked for it, written beside the output;
+    ``global_config_dict`` is the one the servers start from.
+    """
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper
+
     write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
@@ -441,7 +464,7 @@ def e2e_rollout_collection():  # pragma: no cover
     # A benchmark can plug in a custom rollout-collection procedure via the
     # ``rollout_collection_driver`` config field (a ``module.path:function``).
     # The default path runs the built-in single-pass helper.
-    driver_path = e2e_rollout_collection_config.rollout_collection_driver
+    driver_path = rollout_collection_config.rollout_collection_driver
     health_check_enabled = (
         not rollout_collection_config.disable_aggregation and not rollout_collection_config.disable_health_check
     )
@@ -450,14 +473,7 @@ def e2e_rollout_collection():  # pragma: no cover
     if driver_path:
         rollout_collection_config.disable_health_check = True
 
-    print(
-        f"""Output artifacts:
-1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
-2. Dataset file used for rollout collection: {input_jsonl_fpath}
-3. Rollout collection results file: {output_fpath}
-{f"Rollout collection driver: {driver_path}" if driver_path else ""}
-"""
-    )
+    print(banner)
     if driver_path:
         _remove_health_reports(output_fpath)
     _interrupt_on_sigterm()
