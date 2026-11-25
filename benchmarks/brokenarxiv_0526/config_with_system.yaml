@@ -24,6 +24,7 @@ brokenarxiv_0526_false_statement_judge_simple_agent:
       datasets:
       - name: brokenarxiv_0526
         type: benchmark
+        taskset: brokenarxiv_0526/config_with_system
         jsonl_fpath: benchmarks/brokenarxiv_0526/data/brokenarxiv_0526_withsys.jsonl
         prompt_config: benchmarks/brokenarxiv_0526/prompts/with_system.yaml
         prepare_script: benchmarks/brokenarxiv_0526/prepare.py

@@ -8,6 +8,7 @@ harbor_agent_general:
       datasets:
       - name: skill_trigger
         type: benchmark
+        taskset: skill_trigger
         jsonl_fpath: benchmarks/skill_trigger/data/tasks/gym.jsonl
         prepare_script: benchmarks/skill_trigger/package.py
         num_repeats: 1

@@ -15,6 +15,7 @@ apex_shortlist_pi_agent:
       datasets:
       - name: apex_shortlist
         type: benchmark
+        taskset: apex_shortlist
         jsonl_fpath: benchmarks/apex_shortlist/data/apex_shortlist_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/math.yaml
         prepare_script: benchmarks/apex_shortlist/prepare.py

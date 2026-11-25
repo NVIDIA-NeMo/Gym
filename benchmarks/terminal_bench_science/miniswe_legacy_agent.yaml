@@ -15,6 +15,7 @@ terminal_bench_science_miniswe:
       datasets:
       - name: terminal_bench_science
         type: benchmark
+        taskset: terminal_bench_science/resources_server
         jsonl_fpath: benchmarks/terminal_bench_science/data/benchmark.jsonl
         prepare_script: benchmarks/terminal_bench_science/prepare.py
         # One trial per task, as terminal_bench_4. The leaderboard's protocol is
@@ -23,6 +24,7 @@ terminal_bench_science_miniswe:
         license: Apache 2.0
       - name: example
         type: example
+        taskset: terminal_bench_science/resources_server:example
         jsonl_fpath: benchmarks/terminal_bench_science/data/example.jsonl
         license: Apache 2.0
       model_server:

@@ -14,6 +14,7 @@ hle_opencode_agent:
       datasets:
       - name: hle
         type: benchmark
+        taskset: hle
         jsonl_fpath: benchmarks/hle/data/hle_benchmark.jsonl
         prompt_config: benchmarks/hle/prompts/opencode.yaml
         prepare_script: benchmarks/hle/prepare.py

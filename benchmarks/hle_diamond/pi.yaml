@@ -17,6 +17,7 @@ hle_diamond_pi_agent:
       datasets:
       - name: hle_diamond_text
         type: benchmark
+        taskset: hle_diamond/text
         jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
         prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
         prepare_script: benchmarks/hle_diamond/prepare_text.py

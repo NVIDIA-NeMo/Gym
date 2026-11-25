@@ -37,6 +37,7 @@ hle_vision_equivalence_llm_judge_simple_agent:
       datasets:
       - name: hle_vision
         type: benchmark
+        taskset: hle/config_vision
         jsonl_fpath: benchmarks/hle/data/hle_benchmark_vision.jsonl
         prompt_config: null
         prepare_script: benchmarks/hle/prepare_vision.py

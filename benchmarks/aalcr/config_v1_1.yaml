@@ -36,6 +36,7 @@ aalcr_benchmark_simple_agent:
       datasets:
       - name: aalcr_v1_1
         type: benchmark
+        taskset: aalcr/config_v1_1
         jsonl_fpath: benchmarks/aalcr/data/aalcr_v1_1_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/aalcr/prepare_v1_1.py

@@ -165,6 +165,7 @@ browsecomp_opencode_agent:
       # opencode_agent refuses a request that sets tools and adds a system message to its own instructions.
       - name: browsecomp
         type: benchmark
+        taskset: browsecomp
         jsonl_fpath: benchmarks/browsecomp/data/browsecomp_opencode_benchmark.jsonl
         prepare_script: benchmarks/browsecomp/prepare_opencode.py
         num_repeats: 1

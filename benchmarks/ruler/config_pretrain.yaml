@@ -16,6 +16,7 @@ ruler_pretrain_simple_agent:
       datasets:
         - name: ruler_pretrain
           type: benchmark
+          taskset: ruler/config_pretrain
           jsonl_fpath: benchmarks/ruler/data/ruler_pretrain.jsonl
           prompt_config: null
           prepare_script: benchmarks/ruler/prepare_utils.py

@@ -20,6 +20,7 @@ rolemrc_judge_benchmark_simple_agent:
       datasets:
       - name: rolemrc_judge
         type: benchmark
+        taskset: rolemrc/config_judge
         jsonl_fpath: benchmarks/rolemrc/data/rolemrc_judge_benchmark.jsonl
         prepare_script: benchmarks/rolemrc/prepare_judge.py
         prompt_config: null

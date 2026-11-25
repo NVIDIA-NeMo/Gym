@@ -22,6 +22,7 @@ arxivmath_0526_math_with_judge_simple_agent:
       datasets:
       - name: arxivmath_0526
         type: benchmark
+        taskset: arxivmath_0526/config_with_system
         jsonl_fpath: benchmarks/arxivmath_0526/data/arxivmath_0526_withsys.jsonl
         prompt_config: benchmarks/arxivmath_0526/prompts/with_system.yaml
         prepare_script: benchmarks/arxivmath_0526/prepare.py

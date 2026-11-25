@@ -12,6 +12,7 @@ longbench_v2_n3_1m_mcqa_simple_agent:
       datasets:
       - name: longbench_v2_n3_1m
         type: benchmark
+        taskset: longbench_v2/config_n3_1m
         jsonl_fpath: benchmarks/longbench_v2/data/longbench_v2_n3_1m_benchmark.jsonl
         prompt_config: benchmarks/longbench_v2/prompts/default.yaml
         prepare_script: benchmarks/longbench_v2/prepare_n3_1m.py
