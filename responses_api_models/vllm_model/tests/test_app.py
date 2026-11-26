@@ -8496,7 +8496,12 @@ class TestPrefixSupply:
 
     @staticmethod
     def _server(
-        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+        monkeypatch: MonkeyPatch,
+        *,
+        enabled: bool,
+        match_chat_tool_reasoning: bool = False,
+        match_hermes_parallel_tool_ids: bool = False,
+        **config_overrides: Any,
     ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
@@ -8509,6 +8514,7 @@ class TestPrefixSupply:
             return_token_id_information=enabled,
             uses_reasoning_parser=match_chat_tool_reasoning,
             match_chat_tool_reasoning=match_chat_tool_reasoning,
+            match_hermes_parallel_tool_ids=match_hermes_parallel_tool_ids,
             supply_prefix_token_ids=enabled,
             **config_overrides,
         )
@@ -8578,6 +8584,26 @@ class TestPrefixSupply:
                 match_chat_tool_reasoning=True,
                 sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
+
+    @mark.parametrize(
+        ("mode", "expected"),
+        [("fingerprint", True), ("source_history", False)],
+    )
+    def test_hermes_parallel_tool_ids_are_opt_in_for_legacy_chat(self, monkeypatch, tmp_path, mode, expected):
+        server = self._server(
+            monkeypatch, enabled=False, match_chat_tool_reasoning=True, match_hermes_parallel_tool_ids=True
+        )
+        context = self._armed("hermes-ids", tmp_path)
+        context.parent_resolution_mode = mode
+        body = NeMoGymChatCompletionCreateParamsNonStreaming(
+            messages=[{"role": "user", "content": "Use tools"}],
+        )
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_hermes_parallel_tool_ids is expected
+        finally:
+            reset_token_sink(token)
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
         with raises(ValueError, match="not supported with use_completions_api=true"):
