@@ -136,6 +136,16 @@ hle_diamond_pi_reference_agent:
         Direct internet access from this machine is NOT restricted (local Docker sandbox). The web search and page-reading tools offered to you are available if useful for the task.
         Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
 
+hle_diamond_hermes_reference_agent:
+  responses_api_agents:
+    hermes_agent:
+      sandbox_provider: sandbox_docker
+      network_access: "${oc.select:hle_diamond_docker_egress_acknowledgement.${oc.env:HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS,unset},'refused - the reference preset enforces egress; export HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted to run it on local Docker and label the result'}"
+      # hermes_hle_tools: the same refusal and the same truthful note as the OpenCode reference agent above.
+      system_prompt: |
+        Direct internet access from this machine is NOT restricted (local Docker sandbox). The web search and page-reading tools offered to you are available if useful for the task.
+        Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
+
 hle_diamond_pi_agent:
   responses_api_agents:
     pi_agent:

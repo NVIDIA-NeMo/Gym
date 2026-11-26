@@ -1,0 +1,104 @@
+# Hermes preset with upstream's two web tools on upstream's sandbox: the Hermes counterpart of
+# opencode_hle_tools.yaml. Same tool server (resources_servers/hle_web_tools as web_tools: exactly web_search
+# and web_fetch behind the upstream docs/blocklist.json), same egress policy (network_access model_and_tools,
+# enforced only by the OpenSandbox provider), same judge settings, and the same environment note apart from the
+# tool names: Hermes shows granted MCP tools to the model as mcp__<grant>__<tool>.
+#
+# Image: the `bare` target of the HLE-Diamond reference image
+# (responses_api_agents/opencode_sandboxed_agent/hle_reference_image, `docker build --target bare`): upstream's
+# Python 3.11.16 environment and no harness. hermes_agent builds Hermes's runtime on the Gym host and uploads
+# it into each sandbox under /tmp (its own Python and dependencies), so the image carries nothing of Hermes's
+# and setup needs no sandbox network.
+#
+# Composes hermes_agent's benchmark profile with an explicit binding, as pi.yaml and opencode.yaml bind their
+# agents: the agent (hle_diamond_hermes_reference_agent) inherits hermes_agent, declares the dataset, so
+# `gym list benchmarks` discovers this file as hle_diamond/hermes_hle_tools, and sandbox_docker_local.yaml
+# refuses it unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set.
+config_paths:
+- benchmarks/hle_diamond/config.yaml
+- responses_api_agents/hermes_agent/configs/profiles/benchmark.yaml
+# The sandbox reaches web_tools' MCP tools by address, so the Resources servers leave loopback too (the judge
+# resources server keeps its own loopback host, config.yaml).
+absolute_ip_server_types: [responses_api_models, resources_servers]
+web_tools:
+  resources_servers:
+    hle_web_tools:
+      entrypoint: app.py
+      domain: agent
+      description: Upstream HLE web_search and web_fetch tools behind docs/blocklist.json (Tavily backend)
+      expose_tools_over_mcp: true
+      tavily_api_key: ${oc.env:TAVILY_API_KEY}
+      verified: false
+hle_diamond_hermes_reference_agent:
+  _inherit_from: hermes_agent
+  responses_api_agents:
+    hermes_agent:
+      resources_server:
+        type: resources_servers
+        name: hle_diamond_equivalence_llm_judge_resources_server
+      datasets:
+      - name: hle_diamond_text
+        type: benchmark
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+        prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+        prepare_script: benchmarks/hle_diamond/prepare_text.py
+        num_repeats: 1
+      # Agent sessions live in the worker that seeded them.
+      num_workers: 1
+      concurrency: 512
+      network_access: model_and_tools
+      tool_servers:
+      - type: resources_servers
+        name: web_tools
+      # Hermes's shell and file tools only; a granted MCP server is added to the list. This keeps Hermes's own
+      # web, browser, code-execution and delegation tools off, so web_tools is the only route to the web.
+      enabled_toolsets: [terminal, file]
+      # No temperature of Gym's: hermes_agent.yaml's 1.0 would be sent on every call, and the other presets
+      # send none.
+      temperature: null
+      # The run budget is the only limit, as on the OpenCode and Pi presets: Hermes needs a turn count, and
+      # this one never binds.
+      max_turns: 100000
+      # The run budget of the OpenCode and Pi presets (their offline_science profiles).
+      sandbox_runner_timeout_seconds: 14400
+      # Covers a cold image pull and the upload of Hermes's runtime.
+      sandbox_install_timeout_seconds: 1800
+      terminal_timeout: 120
+      # The served window of the OpenCode and Pi presets. Unset, Hermes probes the endpoint, which the Gym model
+      # server does not answer, and assumes 128,000 tokens.
+      context_length: 262144
+      # opencode_hle_tools.yaml's note with the tool names as Hermes shows them (mcp__<grant>__<tool>).
+      system_prompt: |
+        Direct internet access is disabled on this machine: no downloads and no package installation. External information is available only through the web_search and web_fetch tools of the web_tools server (mcp__web_tools__web_search and mcp__web_tools__web_fetch).
+        Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
+      sandbox_config:
+        # The harness-free target of the reference image.
+        image: ${oc.env:HERMES_REFERENCE_SANDBOX_IMAGE,gym-hle-reference-bare:local}
+        workdir: /workspace
+        entrypoint:
+        - sleep
+        - infinity
+        resources:
+          cpu: 2
+          memory_mib: 8192
+        env:
+          EXECD_API_GRACE_SHUTDOWN: 50ms
+equivalence_llm_judge_simple_agent: null
+hle_diamond_equivalence_llm_judge_simple_agent: null
+# The judge as on opencode_hle_tools.yaml (see the comment there): the bare dataset question, and a judge call
+# capped at 4096 output tokens.
+hle_diamond_equivalence_llm_judge_resources_server:
+  resources_servers:
+    equivalence_llm_judge:
+      question_extract_regex: '^(.*?)\n\nYour response should be in the following format:'
+      judge_responses_create_params:
+        input: []
+        max_output_tokens: 4096
+# The Environment Server stays on loopback, as on opencode_hle_tools.yaml: the sandbox must reach only the model
+# server and web_tools.
+hle_diamond_equivalence_llm_judge_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      host: 127.0.0.1
+      agent_server:
+        name: hle_diamond_hermes_reference_agent

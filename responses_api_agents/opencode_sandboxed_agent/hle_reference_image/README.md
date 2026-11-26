@@ -87,6 +87,21 @@ Offline verification, run on 2026-11-26 against the local build (image id
 
 The OpenSandbox gate below applies to this target as well.
 
+## Bare target
+
+`docker build --platform linux/amd64 --target bare -t gym-hle-reference-bare:local .` builds upstream's
+Python environment with no harness at all, for `benchmarks/hle_diamond/hermes_hle_tools.yaml`:
+`hermes_agent` uploads its own runtime into the sandbox. It adds nothing to the base image but the locked
+Python packages and the provenance files.
+
+Offline verification, run on 2026-11-26 against the local build (image id
+`sha256:91775e930f493612a29b5e7dfe22def95e0191ccb2919cbb815d7c7fa9c3ca70`, <!-- pragma: allowlist secret -->
+558 MB, `docker run --rm --network=none`): `python --version` printed `Python 3.11.16`; `pip freeze`
+listed exactly the 34 distributions of `requirements.lock`; none of
+`node npm opencode rg pi curl git gcc sage lean z3` is on `PATH`.
+
+The OpenSandbox gate below applies to this target as well.
+
 ## Refreshing the lock
 
 Resolve deliberately, commit the lock, rebuild and re-run the checks above. `--no-config` keeps the

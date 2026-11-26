@@ -45,6 +45,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     /opt/uv --no-config pip install --system --require-hashes -r /opt/image-provenance/requirements.lock && \
     /opt/uv --no-config pip check --system
 
+# Harness-free variant (build with --target bare): upstream's Python environment and nothing else, for a
+# harness whose runtime the Agent Server uploads into the sandbox (hermes_agent).
+FROM base AS bare
+COPY --from=python-tools /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=python-tools /usr/local/bin /usr/local/bin
+COPY requirements-tools.txt requirements.lock /opt/image-provenance/
+RUN test "$(python --version)" = 'Python 3.11.16' && \
+    pip freeze > /opt/image-provenance/python-installed.txt && \
+    dpkg-query -W > /opt/image-provenance/debian-installed.txt
+USER root
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
+
 # Pi variant (build with --target pi): the same upstream Python environment with Pi instead of OpenCode. Pi
 # runs on Node, so this target carries a private Node under /opt/node (not on PATH; pi_agent calls it by
 # absolute path, sandbox_runtime_dir /opt). The lock is ../../pi_sandboxed_agent/offline_science_image's, byte

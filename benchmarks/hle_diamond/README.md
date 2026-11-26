@@ -27,6 +27,7 @@ of the `test` split and downloads it at run time. Nothing from the dataset is co
 | `hle_diamond/opencode_hle_tools` | 728 | `prompts/opencode.yaml` | upstream's with-tools protocol on every point Gym controls: `opencode_reference`'s agent, reference image and enforced egress with the Tavily tools replaced by upstream's `web_search` and `web_fetch` behind its blocklist (`resources_servers/hle_web_tools`, Tavily backend); needs the OpenSandbox provider; see Upstream web tools for the fidelity table |
 | `hle_diamond/opencode_hle_tools_full` | 1000 (272 with an image) | `prompts/opencode.yaml`, baked at prepare time by `prepare_opencode_legacy.py` | `opencode_hle_tools` over the full set on the same agent session: the comparable denominator for the published with-tools column; image rows reach the model through OpenCode's file attachment (Image questions through OpenCode); needs a vision-capable policy model and the OpenSandbox provider |
 | `hle_diamond/pi_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Pi: the same `web_tools` server, enforced egress, judge settings and environment note, with `pi_agent` in the Pi target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Pi) |
+| `hle_diamond/hermes_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Hermes: the same `web_tools` server, enforced egress and judge settings, with `hermes_agent` in the harness-free target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Hermes) |
 | `hle_diamond/opencode_legacy_agent`, `hle_diamond/opencode_search_legacy_agent`, `hle_diamond/pi_legacy_agent`, `hle_diamond/pi_search_legacy_agent`, `hle_diamond/opencode_reference_legacy_agent` | 728 | `prompts/opencode.yaml` | deprecated: the text presets above as they ran before agent sessions, on `opencode_sandboxed_agent` / `pi_sandboxed_agent` |
 
 Two composable overrides live next to the presets and are not benchmarks (no dataset, not listed by
@@ -510,7 +511,7 @@ Commands that were run from the repository root with `hf_token`, `policy_base_ur
 gym eval prepare --benchmark hle_diamond        # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl (272 with an image)
 gym eval prepare --benchmark hle_diamond/text   # Wrote 728 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl (skipped 272 image questions)
 gym eval prepare --benchmark hle_diamond/opencode_full  # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl (272 with an image)
-gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, hle_diamond/pi_hle_tools, and the listed *_legacy_agent presets
+gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, hle_diamond/pi_hle_tools, hle_diamond/hermes_hle_tools, and the listed *_legacy_agent presets
 ```
 
 `gym eval prepare --benchmark hle_diamond/opencode_hle_tools_full` prepares the same
@@ -1368,6 +1369,40 @@ offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web
 rows made 1 and 4 `web_search` calls and no `web_fetch` call. This shows the preset runs; it is not a
 score. Not yet shown: an OpenSandbox run, how a 60,000-character `web_fetch` reply reaches the model
 through Pi, and the image rows.
+
+### Upstream web tools on Hermes (`hermes_hle_tools`)
+
+`hle_diamond/hermes_hle_tools` runs the same setup on Hermes. A test holds the tool server, the judge
+settings and the server hosts equal to `opencode_hle_tools`, and the note equal apart from the tool names.
+
+What differs:
+
+- **Harness:** `hermes_agent` at the release its package pins. Only Hermes's `terminal` and `file` toolsets
+  are enabled, so its own web, browser, code-execution and delegation tools are off and `web_tools` is the
+  only route to the web.
+- **Tool names:** Hermes shows granted MCP tools as `mcp__<grant>__<tool>`, so the note names
+  `mcp__web_tools__web_search` and `mcp__web_tools__web_fetch`.
+- **Image:** the `bare` target of the reference image (`docker build --target bare`, selected with
+  `HERMES_REFERENCE_SANDBOX_IMAGE`): upstream's Python environment and no harness. The Agent Server builds
+  Hermes's runtime on the Gym host and uploads it into each sandbox under `/tmp`. That runtime brings its
+  own Python and dependencies, which upstream's environment does not have: state this next to every number.
+- **Sampling:** the preset sets `temperature: null`, so Gym sends none, as on the other presets
+  (`hermes_agent.yaml` defaults to 1.0).
+- **Tool results:** Hermes wraps each MCP result in an `<untrusted_tool_result>` notice before the model
+  reads it, and by its own rule moves a result above 50,000 characters to a file. A `web_fetch` page at the
+  60,000-character cap is therefore not read inline. This was read from Hermes's source and not yet
+  observed.
+- **Rows:** the 728 text rows.
+
+The agent is `hle_diamond_hermes_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
+`HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
+
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
+effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model calls
+offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files` and the two
+`mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
+calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
+runs; it is not a score. Not yet shown: an OpenSandbox run, a large `web_fetch` reply, and the image rows.
 
 ### Search exclusions
 

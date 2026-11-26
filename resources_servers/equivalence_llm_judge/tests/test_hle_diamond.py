@@ -402,6 +402,11 @@ LISTED_BENCHMARKS = {
         "hle_diamond_pi_reference_agent",
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
+    "hle_diamond/hermes_hle_tools": (
+        "hle_diamond_text",
+        "hle_diamond_hermes_reference_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
     # Restates the dataset (Gym's _inherit_from is a single-step rename), so it is listed unlike opencode_search.
     "hle_diamond/opencode_reference": (
         "hle_diamond_text",
@@ -443,6 +448,7 @@ FULL_OPENCODE_DATASET = {
 JUDGE_SERVER = "hle_diamond_equivalence_llm_judge_resources_server"
 REFERENCE_AGENT = "hle_diamond_opencode_reference_agent"
 PI_REFERENCE_AGENT = "hle_diamond_pi_reference_agent"
+HERMES_REFERENCE_AGENT = "hle_diamond_hermes_reference_agent"
 FULL_AGENT = "hle_diamond_opencode_full_agent"
 OPENCODE_SCIENCE_DOCKERFILE = (
     REPO_ROOT / "responses_api_agents" / "opencode_sandboxed_agent" / "offline_science_image" / "Dockerfile"
@@ -734,6 +740,7 @@ class TestConfigs:
             "opencode_hle_tools.yaml",
             "opencode_hle_tools_full.yaml",
             "pi_hle_tools.yaml",
+            "hermes_hle_tools.yaml",
         ],
     )
     def test_every_preset_shares_the_hle_judge_prompt_labels_and_partition_slices(self, config_file):
@@ -1083,6 +1090,7 @@ class TestLocalDockerOverride:
             "opencode_full.yaml",
             "opencode_hle_tools_full.yaml",
             "pi_hle_tools.yaml",
+            "hermes_hle_tools.yaml",
         }
 
 
@@ -1295,6 +1303,102 @@ class TestPiHleToolsPreset:
             _resolve("opencode_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
         )
         assert note == opencode["system_prompt"]
+
+
+class TestHermesHleToolsPreset:
+    """hermes_hle_tools.yaml: opencode_hle_tools' tool server, egress policy, judge settings and note on Hermes,
+    in the harness-free target of the reference image."""
+
+    PRESET = "hermes_hle_tools.yaml"
+
+    @staticmethod
+    def _agent(monkeypatch, *files: str):
+        monkeypatch.delenv("HERMES_REFERENCE_SANDBOX_IMAGE", raising=False)
+        resolved = _resolve(TestHermesHleToolsPreset.PRESET, *files)
+        return resolved, get_first_server_config_dict(resolved, HERMES_REFERENCE_AGENT)
+
+    def test_agent_is_a_hermes_session_bound_to_the_judge_with_the_upstream_tools_only(self, monkeypatch):
+        from responses_api_agents.hermes_agent.app import HermesAgentConfig
+
+        resolved, agent = self._agent(monkeypatch)
+
+        assert list(resolved[HERMES_REFERENCE_AGENT]["responses_api_agents"]) == ["hermes_agent"]
+        HermesAgentConfig.model_validate(
+            OmegaConf.to_container(agent, resolve=True) | {"name": HERMES_REFERENCE_AGENT}
+        )
+        assert agent["resources_server"]["name"] == JUDGE_SERVER
+        assert [dataset["name"] for dataset in agent["datasets"]] == ["hle_diamond_text"]
+        assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
+        assert [(t["type"], t["name"]) for t in agent["tool_servers"]] == [("resources_servers", "web_tools")]
+        # Hermes's own web, browser, code-execution and delegation toolsets stay off: web_tools is the only
+        # route to the web (a granted MCP server is added to this list by the agent).
+        assert list(agent["enabled_toolsets"]) == ["terminal", "file"]
+        # Gym sends no temperature of its own, as on the other presets, and no effort key on the agent.
+        assert agent["temperature"] is None
+        assert not {"reasoning_effort", "thinking", "provider_compat"} & set(agent)
+        # The run budget and window of the OpenCode preset.
+        opencode = get_first_server_config_dict(_resolve("opencode_hle_tools.yaml"), REFERENCE_AGENT)
+        assert agent["sandbox_runner_timeout_seconds"] == opencode["timeout"]
+        assert agent["sandbox_config"]["image"] == "gym-hle-reference-bare:local"
+        for key in ("workdir", "entrypoint", "resources", "env", "ready_timeout_s"):
+            assert agent["sandbox_config"][key] == opencode["sandbox_config"][key], key
+        monkeypatch.setenv("HERMES_REFERENCE_SANDBOX_IMAGE", "registry/reference@sha256:abc")
+        assert (
+            get_first_server_config_dict(_resolve(self.PRESET), HERMES_REFERENCE_AGENT)["sandbox_config"]["image"]
+            == "registry/reference@sha256:abc"
+        )
+        # Routed through the Environment Server, with no simple agent and no unbound hermes_agent left to start.
+        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
+        assert list(env_server) == ["single_agent_turn_legacy"]
+        assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == HERMES_REFERENCE_AGENT
+        assert "direct_http" not in env_server["single_agent_turn_legacy"].get("resources_tool_transports", [])
+        for absent in ("hle_diamond_equivalence_llm_judge_simple_agent", "hermes_agent"):
+            assert absent not in resolved or resolved[absent] is None
+
+    def test_tool_server_judge_and_hosts_are_opencode_hle_tools_and_the_note_differs_only_in_tool_names(
+        self, monkeypatch
+    ):
+        resolved, agent = self._agent(monkeypatch)
+        opencode = _resolve("opencode_hle_tools.yaml")
+
+        for instance in ("web_tools", JUDGE_SERVER):
+            mine, theirs = OmegaConf.to_container(resolved[instance]), OmegaConf.to_container(opencode[instance])
+            assert mine == theirs, instance
+        # Hermes shows granted MCP tools as mcp__<grant>__<tool>; OpenCode as <grant>_<tool>.
+        theirs = get_first_server_config_dict(opencode, REFERENCE_AGENT)["system_prompt"]
+        assert agent["system_prompt"] == theirs.replace(
+            "web_tools_web_search and web_tools_web_fetch", "mcp__web_tools__web_search and mcp__web_tools__web_fetch"
+        )
+        assert "mcp__web_tools__web_search" in agent["system_prompt"]
+        assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
+        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
+        assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
+
+    def test_reference_image_bare_target_is_upstreams_python_without_a_harness(self):
+        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        stage = dockerfile.split("FROM base AS bare\n")[1].split("\nFROM ")[0]
+        bare = "\n".join(line for line in stage.splitlines() if not line.lstrip().startswith("#"))
+
+        assert "COPY --from=python-tools" in bare and "test \"$(python --version)\" = 'Python 3.11.16'" in bare
+        for harness in ("opencode", "/opt/node", "/opt/pi", "ripgrep", "apt-get"):
+            assert harness not in bare, harness
+
+    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
+        monkeypatch.delenv(ACK_ENV, raising=False)
+        resolved, refused = self._agent(monkeypatch, "sandbox_docker_local.yaml")
+
+        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
+        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        with pytest.raises(ValidationError):
+            _network_access_type().validate_python(refused["network_access"])
+
+        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
+        _, acknowledged = self._agent(monkeypatch, "sandbox_docker_local.yaml")
+        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
+        assert acknowledged["sandbox_provider"] == "sandbox_docker"
+        note = acknowledged["system_prompt"]
+        assert "NOT restricted" in note and "disabled" not in note
+        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
 
 
 README = HLE_DIAMOND_DIR / "README.md"
