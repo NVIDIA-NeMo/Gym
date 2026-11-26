@@ -45,6 +45,29 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     /opt/uv --no-config pip install --system --require-hashes -r /opt/image-provenance/requirements.lock && \
     /opt/uv --no-config pip check --system
 
+# Pi variant (build with --target pi): the same upstream Python environment with Pi instead of OpenCode. Pi
+# runs on Node, so this target carries a private Node under /opt/node (not on PATH; pi_agent calls it by
+# absolute path, sandbox_runtime_dir /opt). The lock is ../../pi_sandboxed_agent/offline_science_image's, byte
+# for byte, and Node is the release pinned above.
+FROM opencode-dependencies AS pi-runtime
+COPY pi/package.json pi/package-lock.json /opt/pi/
+RUN cd /opt/pi && npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+
+FROM base AS pi
+COPY --from=pi-runtime /opt/node /opt/node
+COPY --from=pi-runtime /opt/pi /opt/pi
+COPY --from=python-tools /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=python-tools /usr/local/bin /usr/local/bin
+COPY requirements-tools.txt requirements.lock /opt/image-provenance/
+RUN test "$(python --version)" = 'Python 3.11.16' && \
+    test "$(/opt/node/bin/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js --version)" = '1.5.2' && \
+    pip freeze > /opt/image-provenance/python-installed.txt && \
+    dpkg-query -W > /opt/image-provenance/debian-installed.txt
+USER root
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
+
+# The OpenCode image: the last stage, so a build without --target produces it, unchanged.
 FROM base AS runtime
 # ripgrep backs OpenCode's glob/grep tools; without it OpenCode tries to download rg, which the
 # reference network policy forbids. The only Debian package added to the base image.

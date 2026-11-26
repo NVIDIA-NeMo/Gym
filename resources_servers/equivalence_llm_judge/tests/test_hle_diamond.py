@@ -396,6 +396,12 @@ LISTED_BENCHMARKS = {
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
     "hle_diamond/pi": ("hle_diamond_text", "hle_diamond_pi_agent", "benchmarks/hle_diamond/prompts/opencode.yaml"),
+    # Restates the dataset under its renamed agent, as opencode_reference does, so it is listed.
+    "hle_diamond/pi_hle_tools": (
+        "hle_diamond_text",
+        "hle_diamond_pi_reference_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
     # Restates the dataset (Gym's _inherit_from is a single-step rename), so it is listed unlike opencode_search.
     "hle_diamond/opencode_reference": (
         "hle_diamond_text",
@@ -436,6 +442,7 @@ FULL_OPENCODE_DATASET = {
 }
 JUDGE_SERVER = "hle_diamond_equivalence_llm_judge_resources_server"
 REFERENCE_AGENT = "hle_diamond_opencode_reference_agent"
+PI_REFERENCE_AGENT = "hle_diamond_pi_reference_agent"
 FULL_AGENT = "hle_diamond_opencode_full_agent"
 OPENCODE_SCIENCE_DOCKERFILE = (
     REPO_ROOT / "responses_api_agents" / "opencode_sandboxed_agent" / "offline_science_image" / "Dockerfile"
@@ -726,6 +733,7 @@ class TestConfigs:
             "pi_search_legacy_agent.yaml",
             "opencode_hle_tools.yaml",
             "opencode_hle_tools_full.yaml",
+            "pi_hle_tools.yaml",
         ],
     )
     def test_every_preset_shares_the_hle_judge_prompt_labels_and_partition_slices(self, config_file):
@@ -806,6 +814,7 @@ class TestReasoningEffort:
             ("opencode_reference.yaml", REFERENCE_AGENT),
             ("pi.yaml", "hle_diamond_pi_agent"),
             ("pi_search.yaml", "hle_diamond_pi_agent"),
+            ("pi_hle_tools.yaml", PI_REFERENCE_AGENT),
         ],
     )
     def test_session_presets_leave_the_effort_to_the_model_server(self, config_file, agent_name):
@@ -849,6 +858,7 @@ SESSION_PRESETS = [
     ("opencode_reference.yaml", REFERENCE_AGENT, "opencode_agent"),
     ("pi.yaml", "hle_diamond_pi_agent", "pi_agent"),
     ("pi_search.yaml", "hle_diamond_pi_agent", "pi_agent"),
+    ("pi_hle_tools.yaml", PI_REFERENCE_AGENT, "pi_agent"),
 ]
 
 
@@ -1072,6 +1082,7 @@ class TestLocalDockerOverride:
             "opencode_reference_legacy_agent.yaml",
             "opencode_full.yaml",
             "opencode_hle_tools_full.yaml",
+            "pi_hle_tools.yaml",
         }
 
 
@@ -1176,6 +1187,114 @@ class TestReferencePreset:
             _resolve("opencode_search.yaml", "sandbox_docker_local.yaml"), "hle_diamond_opencode_agent"
         )
         assert search["network_access"] == "inherit"
+
+
+class TestPiHleToolsPreset:
+    """pi_hle_tools.yaml: opencode_hle_tools' tool server, egress policy, judge settings and note on Pi, in the
+    Pi target of the reference image. It restates blocks of pi_search.yaml and opencode_hle_tools.yaml, so these
+    tests hold the copies equal to their sources."""
+
+    PRESET = "pi_hle_tools.yaml"
+
+    @staticmethod
+    def _agent(monkeypatch, *files: str):
+        monkeypatch.delenv("PI_REFERENCE_SANDBOX_IMAGE", raising=False)
+        monkeypatch.setenv("PI_SANDBOX_IMAGE", "gym-pi-science:local")
+        resolved = _resolve(TestPiHleToolsPreset.PRESET, *files)
+        return resolved, get_first_server_config_dict(resolved, PI_REFERENCE_AGENT)
+
+    def test_agent_is_the_pi_search_agent_on_the_reference_image_with_the_upstream_tools(self, monkeypatch):
+        resolved, agent = self._agent(monkeypatch)
+        search = get_first_server_config_dict(_resolve("pi_search.yaml"), "hle_diamond_pi_agent")
+
+        # The restated block must not drift from pi_search.yaml: the agents differ only in the tool server, the
+        # note and the image (ports are per-instance placeholders).
+        agent_dict, search_dict = OmegaConf.to_container(agent), OmegaConf.to_container(search)
+        differing = {k for k in set(agent_dict) | set(search_dict) if agent_dict.get(k) != search_dict.get(k)}
+        assert differing - {"port"} == {"sandbox_config", "system_prompt", "tool_servers"}
+        differing_sandbox = {
+            k
+            for k in set(agent_dict["sandbox_config"]) | set(search_dict["sandbox_config"])
+            if agent_dict["sandbox_config"].get(k) != search_dict["sandbox_config"].get(k)
+        }
+        assert differing_sandbox == {"image"}
+        assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
+        assert [(t["type"], t["name"]) for t in agent["tool_servers"]] == [("resources_servers", "web_tools")]
+        assert agent["sandbox_config"]["image"] == "gym-pi-hle-reference:local"
+        # The science image's variable never selects the reference image.
+        monkeypatch.setenv("PI_REFERENCE_SANDBOX_IMAGE", "registry/reference@sha256:abc")
+        assert (
+            get_first_server_config_dict(_resolve(self.PRESET), PI_REFERENCE_AGENT)["sandbox_config"]["image"]
+            == "registry/reference@sha256:abc"
+        )
+        # Only the renamed agent and the one tool server are started.
+        assert resolved["hle_diamond_pi_agent"] is None and resolved["tavily"] is None
+        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
+        assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == PI_REFERENCE_AGENT
+
+    def test_tool_server_judge_note_and_hosts_are_opencode_hle_tools(self, monkeypatch):
+        """Everything that is not the harness is opencode_hle_tools': the two presets are one setup on two
+        harnesses. Pi shows granted MCP tools as <grant>_<tool>, as OpenCode does, so the note is the same text."""
+        resolved, agent = self._agent(monkeypatch)
+        opencode = _resolve("opencode_hle_tools.yaml")
+
+        for instance in ("web_tools", JUDGE_SERVER):
+            mine, theirs = OmegaConf.to_container(resolved[instance]), OmegaConf.to_container(opencode[instance])
+            assert mine == theirs, instance
+        assert agent["system_prompt"] == get_first_server_config_dict(opencode, REFERENCE_AGENT)["system_prompt"]
+        for name in ("web_tools_web_search", "web_tools_web_fetch"):
+            assert name in agent["system_prompt"]
+        assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
+        legacy = "single_agent_turn_legacy"
+        env_server = "hle_diamond_equivalence_llm_judge_environment_server"
+        assert resolved[env_server]["environment_servers"][legacy]["host"] == "127.0.0.1"
+        assert opencode[env_server]["environment_servers"][legacy]["host"] == "127.0.0.1"
+
+    def test_reference_image_pi_target_carries_the_presets_pi_release_at_its_runtime_dir(self, monkeypatch):
+        """A sandbox limited to the model and tool servers cannot download Pi, so the image carries it: the
+        science image's lock byte for byte, checked at build time against the release the preset runs, under
+        the directory the preset names."""
+        _, agent = self._agent(monkeypatch)
+        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+
+        for name in ("package.json", "package-lock.json"):
+            assert (REFERENCE_IMAGE_DIR / "pi" / name).read_bytes() == (PI_SCIENCE_PACKAGE.parent / name).read_bytes()
+        pinned = json.loads(PI_SCIENCE_PACKAGE.read_text(encoding="utf-8"))["dependencies"]
+        assert agent["pi_version"] == pinned["@earendil-works/pi-coding-agent"]
+        runtime = agent["sandbox_runtime_dir"]
+        cli = f"{runtime}/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
+        assert f"test \"$({runtime}/node/bin/node {cli} --version)\" = '{agent['pi_version']}'" in dockerfile
+        assert f"COPY pi/package.json pi/package-lock.json {runtime}/pi/" in dockerfile
+        # The Pi target is not the default: a build without --target still produces the OpenCode image.
+        stages = re.findall(r"^FROM \S+ AS (\S+)$", dockerfile, re.M)
+        assert "pi" in stages and stages[-1] == "runtime"
+        # Node stays off PATH in the Pi target (pi_agent calls it by absolute path).
+        pi_stage = dockerfile.split("FROM base AS pi\n")[1].split("FROM base AS runtime")[0]
+        assert "ENV PATH" not in pi_stage
+
+    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
+        monkeypatch.delenv(ACK_ENV, raising=False)
+        resolved, refused = self._agent(monkeypatch, "sandbox_docker_local.yaml")
+
+        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
+        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        with pytest.raises(ValidationError):
+            _network_access_type().validate_python(refused["network_access"])
+
+        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
+        _, acknowledged = self._agent(monkeypatch, "sandbox_docker_local.yaml")
+        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
+        assert (acknowledged["sandbox_provider"], acknowledged["sandbox_config"]["image"]) == (
+            "sandbox_docker",
+            "gym-pi-hle-reference:local",
+        )
+        note = acknowledged["system_prompt"]
+        assert "NOT restricted" in note and "disabled" not in note
+        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
+        opencode = get_first_server_config_dict(
+            _resolve("opencode_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
+        )
+        assert note == opencode["system_prompt"]
 
 
 README = HLE_DIAMOND_DIR / "README.md"

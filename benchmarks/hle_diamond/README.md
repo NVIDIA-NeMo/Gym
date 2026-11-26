@@ -26,6 +26,7 @@ of the `test` split and downloads it at run time. Nothing from the dataset is co
 | `hle_diamond/opencode_full`, `hle_diamond/opencode_search_full` | 1000 (272 with an image) | `prompts/opencode.yaml`, baked at prepare time by `prepare_opencode_legacy.py` | deprecated: the OpenCode presets over the full set, images attached through `opencode run -f`, on `opencode_sandboxed_agent`; needs a vision-capable policy model |
 | `hle_diamond/opencode_hle_tools` | 728 | `prompts/opencode.yaml` | upstream's with-tools protocol on every point Gym controls: `opencode_reference`'s agent, reference image and enforced egress with the Tavily tools replaced by upstream's `web_search` and `web_fetch` behind its blocklist (`resources_servers/hle_web_tools`, Tavily backend); needs the OpenSandbox provider; see Upstream web tools for the fidelity table |
 | `hle_diamond/opencode_hle_tools_full` | 1000 (272 with an image) | `prompts/opencode.yaml`, baked at prepare time by `prepare_opencode_legacy.py` | `opencode_hle_tools` over the full set on the same agent session: the comparable denominator for the published with-tools column; image rows reach the model through OpenCode's file attachment (Image questions through OpenCode); needs a vision-capable policy model and the OpenSandbox provider |
+| `hle_diamond/pi_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Pi: the same `web_tools` server, enforced egress, judge settings and environment note, with `pi_agent` in the Pi target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Pi) |
 | `hle_diamond/opencode_legacy_agent`, `hle_diamond/opencode_search_legacy_agent`, `hle_diamond/pi_legacy_agent`, `hle_diamond/pi_search_legacy_agent`, `hle_diamond/opencode_reference_legacy_agent` | 728 | `prompts/opencode.yaml` | deprecated: the text presets above as they ran before agent sessions, on `opencode_sandboxed_agent` / `pi_sandboxed_agent` |
 
 Two composable overrides live next to the presets and are not benchmarks (no dataset, not listed by
@@ -509,7 +510,7 @@ Commands that were run from the repository root with `hf_token`, `policy_base_ur
 gym eval prepare --benchmark hle_diamond        # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl (272 with an image)
 gym eval prepare --benchmark hle_diamond/text   # Wrote 728 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl (skipped 272 image questions)
 gym eval prepare --benchmark hle_diamond/opencode_full  # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl (272 with an image)
-gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, and the listed *_legacy_agent presets
+gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, hle_diamond/pi_hle_tools, and the listed *_legacy_agent presets
 ```
 
 `gym eval prepare --benchmark hle_diamond/opencode_hle_tools_full` prepares the same
@@ -1334,6 +1335,39 @@ here the reply is scored at once, upstream leaves the row unjudged until a rerun
 have one pass, so the 2- to 3-row difference in the totals is not itself significant; the `no_verdict`
 mechanism is. Every other OpenCode and Pi preset (session, full and legacy) leaves
 `question_extract_regex` unset and sends the judge the same folded message as the third row.
+
+### Upstream web tools on Pi (`pi_hle_tools`)
+
+`hle_diamond/pi_hle_tools` runs the `opencode_hle_tools` setup on Pi, so one setup can be compared across two
+harnesses. A test holds everything that is not the harness equal between the two presets:
+
+- **Tool server:** the same `web_tools` instance of `resources_servers/hle_web_tools` (`web_search` and
+  `web_fetch` behind upstream's blocklist), granted through the agent's `tool_servers`.
+- **Egress:** `network_access: model_and_tools`, enforced only by the OpenSandbox provider.
+- **Judge:** the bare question (`question_extract_regex`) and the 4096-token output cap.
+- **Environment note:** the same text. Pi shows granted MCP tools as `<grant>_<tool>`, as OpenCode does, so
+  the model sees `web_tools_web_search` and `web_tools_web_fetch` on both.
+
+What differs:
+
+- **Harness:** `pi_agent` at the release the `offline_science` profile pins, with Pi's own tools (`read`,
+  `bash`, `edit`, `write`) and Pi's own system prompt ahead of the note.
+- **Image:** the `pi` target of the reference image (`docker build --target pi`, selected with
+  `PI_REFERENCE_SANDBOX_IMAGE`). It adds Pi and a private Node under `/opt` to upstream's Python environment.
+  Node is not on `PATH`, but it is in the sandbox, which upstream's environment is not: state this next to
+  every number.
+- **Rows:** the 728 text rows. There is no full-set Pi variant yet.
+
+The agent is `hle_diamond_pi_reference_agent`, renamed for the reason the reference preset gives:
+`sandbox_docker_local.yaml` refuses it unless `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted`
+is exported.
+
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
+effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
+offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web_tools_web_fetch`; the
+rows made 1 and 4 `web_search` calls and no `web_fetch` call. This shows the preset runs; it is not a
+score. Not yet shown: an OpenSandbox run, how a 60,000-character `web_fetch` reply reaches the model
+through Pi, and the image rows.
 
 ### Search exclusions
 

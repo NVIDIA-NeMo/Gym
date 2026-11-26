@@ -61,6 +61,32 @@ Run on 2026-10-26 against the local build (image id `sha256:84c8bbd2357d96f8c388
   proves only the Docker flag: egress enforcement for a run comes from the sandbox provider's
   network policy (see the gate below).
 
+## Pi target
+
+`docker build --platform linux/amd64 --target pi -t gym-pi-hle-reference:local .` builds the same
+upstream Python environment with Pi instead of OpenCode, for `benchmarks/hle_diamond/pi_hle_tools.yaml`.
+A build without `--target` still produces the OpenCode image above, unchanged.
+
+| Layer | Pin | Why |
+| --- | --- | --- |
+| Node 22.23.2 at `/opt/node` | the release tarball and SHA-256 the OpenCode build stage already pins | Pi runs on Node; `pi_agent` calls it by absolute path, so it is not on `PATH` |
+| Pi at `/opt/pi` | [`pi/package-lock.json`](pi/package-lock.json), identical to `../../pi_sandboxed_agent/offline_science_image`, installed with `npm ci --ignore-scripts` | the harness, at the preset's `sandbox_runtime_dir` (`/opt`); the build checks its version |
+
+It has no OpenCode binary, no OpenCode plugin directory and no `ripgrep`. Unlike the OpenCode image it
+does carry Node in the final image, which upstream's environment does not have. The `OPENCODE_DISABLE_*`
+environment variables of the shared base stage are present and unused.
+
+Offline verification, run on 2026-11-26 against the local build (image id
+`sha256:02d69758403e5d8bea55b89d5deb968dc988e88a1ceabe90868e35ac9414b5a0`, <!-- pragma: allowlist secret -->
+869 MB, `docker run --rm --network=none`):
+
+- `python --version` printed `Python 3.11.16`; Pi's `cli.js --version` under `/opt/node/bin/node` printed
+  `1.5.2`; `node --version` printed `v22.23.2`.
+- `pip freeze` listed exactly the 34 distributions of `requirements.lock`; the twelve packages import.
+- None of `node npm npx pi opencode rg sage lean z3 stockfish tesseract gcc curl git wget` is on `PATH`.
+
+The OpenSandbox gate below applies to this target as well.
+
 ## Refreshing the lock
 
 Resolve deliberately, commit the lock, rebuild and re-run the checks above. `--no-config` keeps the
