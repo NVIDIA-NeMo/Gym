@@ -1404,6 +1404,27 @@ offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `searc
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
 runs; it is not a score. Not yet shown: an OpenSandbox run, a large `web_fetch` reply, and the image rows.
 
+### Upstream web tools on OpenCode 2 (`opencode2_hle_tools`)
+
+`hle_diamond/opencode2_hle_tools` is `opencode_hle_tools` on the OpenCode 2 release that `opencode_agent`
+pins (2.3.2), in the `opencode2` target of the reference image (`docker build --target opencode2`,
+selected with `OPENCODE2_REFERENCE_SANDBOX_IMAGE`). A test holds every other setting equal to
+`opencode_hle_tools`: the preset changes the release, the binary's path and digest, and the image. Like
+`opencode_hle_tools` it declares no dataset, so it is selectable with `--benchmark` and not listed, and it
+runs on the same agent, so `sandbox_docker_local.yaml` refuses it without the acknowledgement.
+
+What differs for the model: OpenCode 2 names its shell tool `shell` and offers `question` and `skill`
+tools that OpenCode 1 does not. The granted tools keep the names `web_tools_web_search` and
+`web_tools_web_fetch`, so the note is unchanged.
+
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
+effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
+offered `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `write` and the two `web_tools_*`
+tools; one row made a `web_search` call and neither a `web_fetch` call. This shows the preset runs; it
+is not a score. Not yet shown: an OpenSandbox run, how OpenCode 2 passes a large `web_fetch` reply to
+the model (OpenCode 1 hides a reply above 50 KiB), the image rows, and whether the `skill` tool offered
+despite `skill: deny` can do anything.
+
 ### Search exclusions
 
 `search_exclusions.json` is generated, never hand-edited: `build_search_exclusions.py` maps the

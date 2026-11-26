@@ -87,6 +87,22 @@ Offline verification, run on 2026-11-26 against the local build (image id
 
 The OpenSandbox gate below applies to this target as well.
 
+## OpenCode 2 target
+
+`docker build --platform linux/amd64 --target opencode2 -t gym-opencode2-hle-reference:local .` builds the
+same environment with the OpenCode 2.3.2 release binary at `/usr/local/bin/opencode-2.3.2`, for
+`benchmarks/hle_diamond/opencode2_hle_tools.yaml`. The tarball is the `x64-baseline` asset, checked against
+the digest `opencode_agent/runtime.py` pins; `ripgrep` is added as in the OpenCode 1 image. It has no
+OpenCode 1 binary and no plugin directory.
+
+Offline verification, run on 2026-11-26 against the local build (image id
+`sha256:3772a22e528a18c8d87a0dea8c2da9d034eaabe82b47fb5a54d7cc12a551f592`, <!-- pragma: allowlist secret -->
+825 MB, `docker run --rm --network=none`): `opencode-2.3.2 --version` printed `opencode v2.3.2`;
+`python --version` printed `Python 3.11.16`; `pip freeze` listed exactly the 34 distributions of
+`requirements.lock`; none of `node npm curl git gcc opencode` is on `PATH`.
+
+The OpenSandbox gate below applies to this target as well.
+
 ## Bare target
 
 `docker build --platform linux/amd64 --target bare -t gym-hle-reference-bare:local .` builds upstream's

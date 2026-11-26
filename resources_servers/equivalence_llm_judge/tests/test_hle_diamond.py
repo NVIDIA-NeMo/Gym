@@ -866,6 +866,7 @@ SESSION_PRESETS = [
     ("pi.yaml", "hle_diamond_pi_agent", "pi_agent"),
     ("pi_search.yaml", "hle_diamond_pi_agent", "pi_agent"),
     ("pi_hle_tools.yaml", PI_REFERENCE_AGENT, "pi_agent"),
+    ("opencode2_hle_tools.yaml", REFERENCE_AGENT, "opencode_agent"),
 ]
 
 
@@ -1303,6 +1304,53 @@ class TestPiHleToolsPreset:
             _resolve("opencode_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
         )
         assert note == opencode["system_prompt"]
+
+
+class TestOpenCode2HleToolsPreset:
+    """opencode2_hle_tools.yaml: opencode_hle_tools on the OpenCode 2 release opencode_agent pins, in the
+    opencode2 target of the reference image."""
+
+    def test_preset_changes_only_the_opencode_release_and_its_image(self, monkeypatch):
+        from responses_api_agents.opencode_agent.runtime import OPENCODE_RELEASE_SHA256, OPENCODE_V2_VERSION
+
+        for variable in ("OPENCODE_REFERENCE_SANDBOX_IMAGE", "OPENCODE2_REFERENCE_SANDBOX_IMAGE"):
+            monkeypatch.delenv(variable, raising=False)
+        resolved, base = _resolve("opencode2_hle_tools.yaml"), _resolve("opencode_hle_tools.yaml")
+        agent = OmegaConf.to_container(get_first_server_config_dict(resolved, REFERENCE_AGENT), resolve=True)
+        v1 = OmegaConf.to_container(get_first_server_config_dict(base, REFERENCE_AGENT), resolve=True)
+
+        differing = {key for key in set(agent) | set(v1) if agent.get(key) != v1.get(key)}
+        assert differing - {"port"} == {
+            "opencode_version",
+            "sandbox_executable_path",
+            "sandbox_executable_sha256",
+            "sandbox_config",
+        }
+        sandbox = {k for k in agent["sandbox_config"] if agent["sandbox_config"][k] != v1["sandbox_config"].get(k)}
+        assert sandbox == {"image"} and agent["sandbox_config"]["image"] == "gym-opencode2-hle-reference:local"
+        # Everything else (tool server, judge, hosts, note) is opencode_hle_tools' own.
+        for instance in ("web_tools", JUDGE_SERVER, "hle_diamond_equivalence_llm_judge_environment_server"):
+            assert OmegaConf.to_container(resolved[instance]) == OmegaConf.to_container(base[instance]), instance
+
+        # The release is the one opencode_agent pins, and the image target installs exactly that tarball at the
+        # preset's path and checks the version it reports.
+        assert agent["opencode_version"] == OPENCODE_V2_VERSION
+        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        tarball = OPENCODE_RELEASE_SHA256[OPENCODE_V2_VERSION]["x64-baseline"]
+        assert f"releases/download/v{OPENCODE_V2_VERSION}/opencode-linux-x64-baseline.tar.gz" in dockerfile
+        assert f"echo '{tarball}  /tmp/opencode2.tar.gz' | sha256sum -c -" in dockerfile
+        assert agent["sandbox_executable_path"] == f"/usr/local/bin/opencode-{OPENCODE_V2_VERSION}"
+        assert f"/tmp/opencode2/opencode {agent['sandbox_executable_path']}" in dockerfile
+        assert (
+            f"test \"$(opencode-{OPENCODE_V2_VERSION} --version)\" = 'opencode v{OPENCODE_V2_VERSION}'" in dockerfile
+        )
+
+    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
+        monkeypatch.delenv(ACK_ENV, raising=False)
+        refused = get_first_server_config_dict(
+            _resolve("opencode2_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
+        )
+        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
 
 
 class TestHermesHleToolsPreset:

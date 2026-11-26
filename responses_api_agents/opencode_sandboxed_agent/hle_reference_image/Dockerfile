@@ -45,6 +45,30 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     /opt/uv --no-config pip install --system --require-hashes -r /opt/image-provenance/requirements.lock && \
     /opt/uv --no-config pip check --system
 
+# OpenCode 2 variant (build with --target opencode2): the same environment with the OpenCode 2 release binary
+# that opencode_agent pins (runtime.py, OPENCODE_V2_VERSION and its x64-baseline tarball digest), at its own
+# path so the preset names it explicitly. OpenCode 2 needs no preinstalled plugin directory.
+FROM fetch AS opencode2-binary
+RUN curl -fL --retry 3 https://github.com/anomalyco/opencode/releases/download/v2.3.2/opencode-linux-x64-baseline.tar.gz -o /tmp/opencode2.tar.gz && \
+    echo '563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0  /tmp/opencode2.tar.gz' | sha256sum -c - && \
+    mkdir /tmp/opencode2 && tar --no-same-owner -xzf /tmp/opencode2.tar.gz -C /tmp/opencode2 opencode && \
+    install -m 0755 /tmp/opencode2/opencode /usr/local/bin/opencode-2.3.2 && rm -rf /tmp/opencode2 /tmp/opencode2.tar.gz
+
+FROM base AS opencode2
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=opencode2-binary /usr/local/bin/opencode-2.3.2 /usr/local/bin/opencode-2.3.2
+COPY --from=python-tools /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=python-tools /usr/local/bin /usr/local/bin
+COPY requirements-tools.txt requirements.lock /opt/image-provenance/
+RUN test "$(python --version)" = 'Python 3.11.16' && \
+    test "$(opencode-2.3.2 --version)" = 'opencode v2.3.2' && \
+    pip freeze > /opt/image-provenance/python-installed.txt && \
+    dpkg-query -W > /opt/image-provenance/debian-installed.txt
+USER root
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
+
 # Harness-free variant (build with --target bare): upstream's Python environment and nothing else, for a
 # harness whose runtime the Agent Server uploads into the sandbox (hermes_agent).
 FROM base AS bare
