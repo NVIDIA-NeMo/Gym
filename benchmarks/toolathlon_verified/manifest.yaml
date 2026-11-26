@@ -1,0 +1,45 @@
+name: toolathlon_verified
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: agent
+description: Toolathlon-Verified (hkust-nlp/Toolathlon@9be8d8fe, 108 tasks), long-horizon tool use over real MCP
+  servers and external accounts in a per-rollout task container; reward 1 when the task's own evaluation script
+  passes. Tasks come from the operator's Toolathlon checkout; Gym ships none.
+modality: text
+licensing: unknown
+authors:
+- jonathanlli
+maintainers:
+- jonathanlli
+capabilities:
+- tool_and_computer_use/mcp_tool_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/file_operations
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/web_search
+- planning_and_autonomy/long_horizon_execution
+domains: unknown
+primary_metric: toolathlon_verified/pass_rate
+requirements:
+  gpu: unknown
+  network: public
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+resources_server: toolathlon_verified
+agent_server: simple_agent
+datasets:
+- name: toolathlon_verified
+  type: benchmark
+  jsonl_fpath: benchmarks/toolathlon_verified/data/toolathlon_verified_benchmark.jsonl
+  prepare_script: benchmarks/toolathlon_verified/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: prepared
+lifecycle: active

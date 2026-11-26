@@ -1,0 +1,3 @@
+# Built locally from the operator's Toolathlon checkout; never committed.
+*.jsonl
+*.json

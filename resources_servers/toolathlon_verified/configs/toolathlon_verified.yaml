@@ -1,0 +1,47 @@
+toolathlon_verified_resources_server:
+  resources_servers:
+    toolathlon_verified:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: Toolathlon-Verified multi-step tool use over real MCP servers and accounts, graded by each task's own evaluation script in its task container
+      value: Evaluate long-horizon tool use across 33 MCP servers with state checks on files and external accounts
+      # A Toolathlon checkout (https://github.com/hkust-nlp/Toolathlon at the pinned commit) whose configs/ holds
+      # the account set of this run. Every rollout copies it into its task container.
+      toolathlon_checkout: ${oc.select:toolathlon_checkout,''}
+      # The Toolathlon task image: an OCI reference, or a .sqsh file for the enroot provider.
+      task_image: ${oc.select:toolathlon_task_image,''}
+      sandbox_provider: ${oc.select:toolathlon_sandbox_provider,sandbox}
+      sandbox_config: ${oc.select:toolathlon_sandbox_config,{}}
+      # One task container holds several GB of memory and disk while its rollout runs.
+      max_active_sandboxes: 8
+      # Step and time limits of the upstream harness.
+      max_steps: 100
+      task_time_limit_s: 5400
+      # A directory on a filesystem shared by every run that uses this account set. Rollouts of a task that
+      # changes fixed names in an external account then never overlap, across runs as well as inside one.
+      account_lock_dir: ${oc.select:toolathlon_account_lock_dir,null}
+      # A rollout whose tool outputs show the account set failing (expired OAuth token, exhausted search
+      # credits, rate limit) is masked instead of scored 0.
+      mask_account_errors: true
+
+toolathlon_verified_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: toolathlon_verified_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      # The upstream harness's limit on model turns for one task.
+      max_steps: 100
+
+toolathlon_verified_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: toolathlon_verified_agent

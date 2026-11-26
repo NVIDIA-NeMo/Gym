@@ -1,0 +1,20 @@
+config_paths:
+- resources_servers/toolathlon_verified/configs/toolathlon_verified.yaml
+
+toolathlon_verified_benchmark_agent:
+  _inherit_from: toolathlon_verified_agent
+  responses_api_agents:
+    simple_agent:
+      datasets:
+      - name: toolathlon_verified
+        type: benchmark
+        jsonl_fpath: benchmarks/toolathlon_verified/data/toolathlon_verified_benchmark.jsonl
+        prepare_script: benchmarks/toolathlon_verified/prepare.py
+        num_repeats: 1
+
+toolathlon_verified_benchmark_environment_server:
+  _inherit_from: toolathlon_verified_environment_server
+  environment_servers:
+    legacy_agent:
+      agent_server:
+        name: toolathlon_verified_benchmark_agent

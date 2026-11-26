@@ -1,0 +1,123 @@
+# toolathlon_verified resources server
+
+Runs [Toolathlon](https://github.com/hkust-nlp/Toolathlon) tasks: long-horizon tool use over real MCP servers,
+local files and external accounts (Google, GitHub, Notion, and others). Each rollout gets its own task container,
+and the task's own evaluation script decides the reward by checking the workspace and the accounts.
+
+Gym ships no Toolathlon task, harness code or credential. The operator supplies a Toolathlon checkout and the
+Toolathlon task image; this server drives them. See
+[`benchmarks/toolathlon_verified/README.md`](../../benchmarks/toolathlon_verified/README.md) for setup and run
+commands.
+
+## What a rollout does
+
+The steps are those of the checkout's own decoupled runner (`scripts/run_single_decoupled.sh`), with a Gym agent in
+place of its host loop.
+
+| Step | Where | What happens |
+|---|---|---|
+| Seed | resources server | Takes the task's account lock and a sandbox slot, then starts a sandbox from the task image. |
+| Copy | task container | Receives the checkout's harness code, its `configs/` (the account set) and the task folder. |
+| Preprocess | task container | The checkout's `scripts.decoupled.container_preprocess` builds the workspace and resets the task's external state. |
+| Hide grading files | task container, then host | The task's preprocess, evaluation and ground-truth files are packed, downloaded to a private host folder and deleted from the container. |
+| Tool bridge | task container | `sandbox_scripts/bridge.py` connects the task's MCP servers and serves their tools, and the task's local tools, on a Unix socket. |
+| Tool calls | agent, resources server, bridge | `POST /{tool_name}` is relayed to the bridge through `exec`. `local_claim_done` ends the rollout. |
+| Verify | task container | The grading files return, the rollout is written as the checkout's trajectory log, and the checkout's `scripts.decoupled.container_eval` runs the task's evaluation script. The sandbox then stops. |
+
+The bridge builds each tool with the checkout's own wrappers. Tool names (`<server>_<tool>`, `local_<tool>`),
+schemas, output text and the 100,000-character truncation are therefore those of the upstream harness.
+
+Every command reaches the container through the sandbox API's `exec`. No port is opened, so concurrent containers
+on one host do not collide and any sandbox provider that runs the task image works. Only the enroot provider has
+been run so far.
+
+## Differences from the upstream harness
+
+- **No context tools.** `manage_context`, `history` and `handle_overlong_tool_outputs` edit the upstream scaffold's
+  own conversation state, which `simple_agent` does not have. The rows do not offer them, as the checkout's own
+  decoupled host loop does not. A model that fills its context window fails its rollout instead of compacting.
+- **Static prompts.** The system prompt is rendered when the rows are prepared, so the one task that puts the
+  current time in its prompt (`course-assistant`) sees the preparation time.
+- **Steps.** `simple_agent` counts model calls (`max_steps: 100`), as the upstream single-turn mode does.
+
+## Scoring and failures
+
+The reward is 1.0 when the task's evaluation script passes and 0.0 otherwise. The evaluation runs only when the
+agent ended the task itself: its last reply called no tool, or called `local_claim_done`.
+
+| Outcome | `reward` | `mask_sample` | `failure_kind` |
+|---|---|---|---|
+| Evaluation passed | 1 | false | |
+| Evaluation failed | 0 | false | |
+| Ran out of steps, or the last reply was cut off (`agent_status: max_turns_reached`) | 0 | false | |
+| A tool call arrived after `task_time_limit_s` | 0 | false | `toolathlon_verified:task_time_limit` |
+| Sandbox did not start, or no slot or account lock in time | 0 | true | `toolathlon_verified:sandbox_start_failed`, `sandbox_queue_timeout`, `account_lock_timeout` |
+| Checkout could not be copied, or grading files could not be hidden | 0 | true | `toolathlon_verified:sandbox_setup_failed` |
+| Preprocess failed | 0 | true | `toolathlon_verified:preprocess_failed`, or the account failure its log names |
+| An MCP server of the task did not connect, or a tool the row offers is not served | 0 | true | `toolathlon_verified:tools_unavailable` |
+| The container stopped answering during a tool call | 0 | true | `toolathlon_verified:sandbox_unreachable` |
+| A tool output showed the account set failing | 0 | true | `toolathlon_verified:google_oauth_expired`, `search_credits_exhausted`, `github_rate_limited` |
+| The evaluation could not run or left no result | 0 | true | `toolathlon_verified:evaluation_failed` |
+| No session at verify | 0 | true | `session_lost` |
+
+A rollout that is going to be masked ends at its next tool call, so it spends at most one more model call.
+
+Account failures are recognised by `account_error_markers`: a text and the prefix of the tools whose output is
+searched for it. The defaults are the three failures seen in practice. Set `mask_account_errors: false` to score
+such rollouts anyway; `account_errors` in the verify response still lists them.
+
+The aggregate metrics are `toolathlon_verified/pass_rate` over unmasked rollouts, `scored_rollouts`,
+`masked_rollouts`, `ran_out_of_steps` and one `masked/<kind>` count per failure kind.
+
+**Grading path.** The resources server grades: `/verify` runs the task's evaluation script and sends no model
+request, so the shared verifier record binds the reward to the response. `REVERIFY_MODE` is `unsupported`: the
+grade depends on the container and the accounts as the rollout left them.
+
+**Time limits.** `task_time_limit_s` (default 5400) runs on the resources server's monotonic clock from the end of
+setup. `call_tool` enforces it, and expiry scores 0 unmasked. Setup, each tool call and the evaluation have their
+own limits (`setup_timeout_s`, `preprocess_timeout_s`, `bridge_ready_timeout_s`, `tool_call_timeout_s`,
+`evaluation_timeout_s`); exceeding one of those masks the rollout.
+
+## Account sets and concurrency
+
+The checkout's `configs/` folder is one account set. Many tasks create fixed names in those accounts, and the
+task's preprocess deletes and recreates them, so two rollouts of such a task on one account set corrupt each
+other and are scored as model failures.
+
+- Each prepared row names an `account_lock`: the task's upstream conflict group, or the task itself when it uses
+  a server that changes an external account, otherwise none.
+- Rollouts with the same lock never overlap inside one server.
+- With `account_lock_dir` set to a directory on a shared filesystem, they also never overlap across runs that
+  use the same directory. A lock is a folder there; a holder that died is taken over after
+  `account_lock_stale_after_s`.
+- `max_active_sandboxes` bounds the containers of one server. Each holds several GB of disk and memory.
+
+The account lock does not limit the request rate of an account. GitHub's secondary rate limit counts all content
+creation by one account, across tasks and runs; reduce the number of concurrent runs when
+`masked/github_rate_limited` or `masked/preprocess_failed` rises.
+
+## Isolation
+
+The agent's tools run as root in the task container, as they do upstream, and the container holds the account
+set's credentials, because the MCP servers need them. The task's grading files and the task bundle are kept on
+the host while the agent runs. This server adds no network policy: the tasks need the public internet.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `app.py` | Session lifecycle, tool route, verify, metrics. |
+| `sandbox.py` | The steps run in one task container. |
+| `checkout.py` | Validates the Toolathlon checkout and packs what a container needs. |
+| `account_lock.py` | The shared-directory lock. |
+| `trajectory.py` | Turns a Gym response into the checkout's trajectory log and agent status. |
+| `export_tool_catalog.py` | Captures the tool catalog the dataset is built from. |
+| `sandbox_scripts/` | Scripts that run inside the task container. They import the checkout's modules and copy none of its code. |
+
+## Tests
+
+```bash
+gym env test --resources-server toolathlon_verified
+```
+
+The tests use a stand-in task container and need no sandbox, checkout or credentials.

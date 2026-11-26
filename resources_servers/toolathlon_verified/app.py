@@ -1,0 +1,557 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Toolathlon-Verified: one task container per rollout, graded by the task's own evaluation script.
+
+Seeding a session starts a sandbox from the Toolathlon task image, copies the operator's Toolathlon checkout
+into it, runs the task's preprocess and starts a tool bridge. The agent's tool calls are relayed to that
+bridge. Verify runs the task's evaluation script in the same container and stops it.
+
+A rollout whose container, account set or tools failed is masked with a ``toolathlon_verified:<kind>``
+failure kind. A rollout the policy lost (a wrong result, no steps left, no time left) scores 0 unmasked.
+"""
+
+import asyncio
+import copy
+import logging
+import shutil
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+from typing import Any, ClassVar
+
+from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field_validator
+
+from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.server_runtime import (
+    END_ACTIVATION_HEADER,
+    TOOL_ERROR_HEADER,
+    BaseResourcesServerConfig,
+    BaseSeedSessionRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ResourcesSeedRejectedError,
+    ResourcesSessionLostError,
+    ReverifyMode,
+    SimpleResourcesServer,
+    lost_session_verification,
+)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import VerifierFixture
+from resources_servers.toolathlon_verified.account_lock import AccountLock, AccountLockTimeout
+from resources_servers.toolathlon_verified.checkout import CheckoutError, ToolathlonCheckout
+from resources_servers.toolathlon_verified.sandbox import (
+    BRIDGE_LOG,
+    PREPROCESS_LOG,
+    TaskSandbox,
+    TaskSandboxError,
+    new_scratch_dir,
+    task_sandbox_spec,
+)
+from resources_servers.toolathlon_verified.trajectory import (
+    CLAIM_DONE_TOOL,
+    STATUS_MAX_TURNS,
+    STATUS_SUCCESS,
+    agent_status,
+    trajectory_log,
+)
+
+
+LOGGER = logging.getLogger(__name__)
+SERVER_NAME = "toolathlon_verified"
+TIME_LIMIT_MESSAGE = "Error: the task's time limit is reached; no further tool calls run."
+UNAVAILABLE_MESSAGE = "Error: the task environment is unavailable."
+
+
+class AccountErrorMarker(BaseModel):
+    """Text in a tool's output that shows the account set failed, not the policy."""
+
+    kind: str = Field(description="Reported as toolathlon_verified:<kind>.")
+    tool_prefix: str = Field(description="Only outputs of tools whose name starts with this are searched.")
+    text: str
+
+
+DEFAULT_ACCOUNT_ERROR_MARKERS = [
+    AccountErrorMarker(kind="google_oauth_expired", tool_prefix="google", text="invalid_grant"),
+    AccountErrorMarker(kind="search_credits_exhausted", tool_prefix="local_web_search", text="Not enough credits"),
+    AccountErrorMarker(kind="github_rate_limited", tool_prefix="github", text="secondary rate limit"),
+]
+
+
+class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
+    toolathlon_checkout: str = Field(
+        description="A Toolathlon checkout at the pinned commit whose configs/ holds the run's account set."
+    )
+    task_image: str = Field(description="The Toolathlon task image: an OCI reference, or a .sqsh file for enroot.")
+    require_pinned_commit: bool = True
+    sandbox_provider: str = "sandbox"
+    sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
+    max_active_sandboxes: int = Field(default=8, ge=1)
+    sandbox_queue_timeout_s: float = Field(default=7200, gt=0)
+    sandbox_ready_timeout_s: float = Field(default=600, gt=0)
+    setup_timeout_s: float = Field(default=600, gt=0)
+    preprocess_timeout_s: float = Field(default=1800, gt=0)
+    bridge_ready_timeout_s: float = Field(default=600, gt=0)
+    tool_call_timeout_s: float = Field(default=600, gt=0)
+    evaluation_timeout_s: float = Field(default=1800, gt=0)
+    cleanup_timeout_s: float = Field(default=120, gt=0)
+    task_time_limit_s: float = Field(
+        default=5400, gt=0, description="From the end of setup; later tool calls are refused and the rollout scores 0."
+    )
+    max_steps: int = Field(default=100, ge=1, description="The step limit the checkout's task config records.")
+    account_lock_dir: str | None = Field(
+        default=None,
+        description="A directory every run on this account set can reach. Unset: only this server's own rollouts "
+        "of a shared-account task wait for each other.",
+    )
+    account_lock_timeout_s: float = Field(default=14400, gt=0)
+    account_lock_stale_after_s: float = Field(default=600, gt=0)
+    account_error_markers: list[AccountErrorMarker] = Field(
+        default_factory=lambda: list(DEFAULT_ACCOUNT_ERROR_MARKERS)
+    )
+    mask_account_errors: bool = True
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNSUPPORTED
+
+    @field_validator("sandbox_config")
+    @classmethod
+    def read_sandbox_config_keys(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        unknown = sorted(set(value) - {"provider_options", "metadata", "env"})
+        if unknown:
+            raise ValueError(f"sandbox_config supports only provider_options, metadata and env, not {unknown}")
+        return value
+
+
+class ToolathlonTask(BaseModel):
+    """What ``benchmarks/toolathlon_verified/prepare.py`` records for a task."""
+
+    model_config = ConfigDict(extra="allow")
+
+    task_id: str = Field(description="The task's folder name in tasks/finalpool.")
+    tools: list[str] = Field(description="The tool names the row offers the model; a call to any other is refused.")
+    account_lock: str | None = Field(
+        default=None, description="Rollouts with the same value never run at once on one account set."
+    )
+
+
+class ToolathlonSeedRequest(BaseSeedSessionRequest):
+    model_config = ConfigDict(extra="allow")
+
+    verifier_metadata: ToolathlonTask
+
+
+class ToolathlonVerifyRequest(BaseVerifyRequest):
+    model_config = ConfigDict(extra="allow")
+
+    verifier_metadata: ToolathlonTask
+
+
+class ToolathlonVerifyResponse(BaseVerifyResponse):
+    model_config = ConfigDict(extra="allow")
+
+    evaluation_completed: bool
+    agent_status: str | None = None
+    evaluation_pass: bool | None = None
+    evaluation_details: str | None = None
+    tool_calls: int = 0
+    account_errors: list[str] = Field(default_factory=list)
+    setup_s: float = 0
+    elapsed_s: float = 0
+
+
+@dataclass
+class _Session:
+    task: ToolathlonTask
+    box: TaskSandbox | None = None
+    scratch: Path | None = None
+    lock: AccountLock | None = None
+    local_lock: asyncio.Lock | None = None
+    owns_slot: bool = False
+    failure: tuple[str, str] | None = None
+    tool_calls: int = 0
+    account_errors: list[str] = field(default_factory=list)
+    timed_out: bool = False
+    created_at: float = field(default_factory=monotonic)
+    ready_at: float | None = None
+
+
+def _task_prompt(body: ToolathlonVerifyRequest) -> str:
+    items = body.responses_create_params.input
+    if isinstance(items, str):
+        return items
+    for item in reversed(items):
+        role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+        if role == "user":
+            content = item.get("content") if isinstance(item, dict) else item.content
+            return content if isinstance(content, str) else ""
+    return ""
+
+
+class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
+    config: ToolathlonVerifiedResourcesServerConfig
+    seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = ToolathlonSeedRequest
+    _sessions: dict[str, _Session] = PrivateAttr(default_factory=dict)
+    _sandbox_slots: asyncio.Semaphore = PrivateAttr()
+    _local_locks: dict[str, asyncio.Lock] = PrivateAttr(default_factory=dict)
+    _checkout: ToolathlonCheckout | None = PrivateAttr(default=None)
+    _project_archive: Path | None = PrivateAttr(default=None)
+    _pack_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _archive_dir: Path | None = PrivateAttr(default=None)
+
+    def model_post_init(self, context: object) -> None:
+        super().model_post_init(context)
+        self._sandbox_slots = asyncio.Semaphore(self.config.max_active_sandboxes)
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        parent_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(inner_app: FastAPI):
+            # Fail at startup, not on the first rollout, when the checkout is missing or at another commit.
+            self._get_checkout()
+            try:
+                async with parent_lifespan(inner_app) as value:
+                    yield value
+            finally:
+                results = await asyncio.gather(
+                    *(self.release_session_state(key) for key in list(self._sessions)), return_exceptions=True
+                )
+                if self._archive_dir is not None:
+                    shutil.rmtree(self._archive_dir, ignore_errors=True)
+                failures = [result for result in results if isinstance(result, BaseException)]
+                if failures:
+                    raise BaseExceptionGroup("Toolathlon task sandbox shutdown failed", failures)
+
+        app.router.lifespan_context = lifespan
+        # Registered last, so the protocol routes above match first.
+        app.post("/{tool_name}")(self.call_tool)
+        return app
+
+    def _get_checkout(self) -> ToolathlonCheckout:
+        if self._checkout is None:
+            self._checkout = ToolathlonCheckout(
+                self.config.toolathlon_checkout, require_pinned_commit=self.config.require_pinned_commit
+            )
+        return self._checkout
+
+    async def _get_project_archive(self) -> Path:
+        """Pack the harness code and the account set once per server; every rollout uploads the same archive."""
+        async with self._pack_lock:
+            if self._project_archive is None:
+                self._archive_dir = new_scratch_dir()
+                self._project_archive = await asyncio.to_thread(
+                    self._get_checkout().pack_project, self._archive_dir / "project.tar"
+                )
+        return self._project_archive
+
+    def has_session_state(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
+    async def initialize_session_state(self, session_id: str, body: ToolathlonSeedRequest) -> None:
+        task = body.verifier_metadata
+        try:
+            self._get_checkout().task_dir(task.task_id)
+        except CheckoutError as error:
+            raise ResourcesSeedRejectedError(str(error)) from error
+        state = _Session(task)
+        self._sessions[session_id] = state  # published before the first await, so release can reach it
+        try:
+            await self._start_task(state)
+        except TaskSandboxError as error:
+            state.failure = (error.kind, error.detail)
+        except AccountLockTimeout as error:
+            state.failure = ("account_lock_timeout", str(error))
+        except TimeoutError:
+            state.failure = ("sandbox_queue_timeout", "no account lock or sandbox slot became free in time")
+        except Exception as error:
+            # A failed seed would end the whole collection run; the rollout is masked at verify instead.
+            LOGGER.exception("Toolathlon task %s could not start", task.task_id)
+            state.failure = ("sandbox_start_failed", f"{type(error).__name__}: {error}")
+        if state.failure is not None:
+            state.failure = (state.failure[0], state.failure[1][:4000])
+            LOGGER.warning("Toolathlon task %s is masked: %s: %s", task.task_id, *state.failure)
+            # Free the container and the lock now; the masked verify needs neither.
+            await self._release_resources(state)
+        else:
+            state.ready_at = monotonic()
+
+    async def _start_task(self, state: _Session) -> None:
+        config, task = self.config, state.task
+        if task.account_lock:
+            local_lock = self._local_locks.setdefault(task.account_lock, asyncio.Lock())
+            async with asyncio.timeout(config.account_lock_timeout_s):
+                await local_lock.acquire()
+            state.local_lock = local_lock
+            if config.account_lock_dir:
+                lock = AccountLock(
+                    config.account_lock_dir, task.account_lock, stale_after_s=config.account_lock_stale_after_s
+                )
+                await lock.acquire(owner={"task": task.task_id}, timeout_s=config.account_lock_timeout_s)
+                state.lock = lock
+        async with asyncio.timeout(config.sandbox_queue_timeout_s):
+            await self._sandbox_slots.acquire()
+        state.owns_slot = True
+
+        checkout = self._get_checkout()
+        project_archive = await self._get_project_archive()
+        state.scratch = new_scratch_dir()
+        task_archive = await asyncio.to_thread(checkout.pack_task, task.task_id, state.scratch / "task.tar")
+
+        global_config = self.server_client.global_config_dict
+        provider_config = copy.deepcopy(resolve_provider_config(config.sandbox_provider, global_config))
+        metadata = (
+            resolve_provider_metadata(config.sandbox_provider, global_config)
+            | dict(config.sandbox_config.get("metadata", {}))
+            | {"toolathlon-task": task.task_id[:63]}
+        )
+        lifetime_s = (
+            config.sandbox_ready_timeout_s
+            + config.setup_timeout_s
+            + config.preprocess_timeout_s
+            + config.bridge_ready_timeout_s
+            + config.task_time_limit_s
+            + config.evaluation_timeout_s
+            + config.cleanup_timeout_s
+        )
+        spec = task_sandbox_spec(
+            image=config.task_image,
+            ttl_s=lifetime_s,
+            ready_timeout_s=config.sandbox_ready_timeout_s,
+            env=dict(config.sandbox_config.get("env", {})),
+            provider_options=copy.deepcopy(config.sandbox_config.get("provider_options", {})),
+            metadata=metadata,
+        )
+        sandbox = AsyncSandbox(create_provider(provider_config))
+        state.box = TaskSandbox(sandbox=sandbox, task=task.task_id, scratch=state.scratch)
+        await sandbox.start(spec)
+        await state.box.copy_checkout(project_archive, task_archive, timeout_s=config.setup_timeout_s)
+        task_archive.unlink(missing_ok=True)
+        try:
+            await state.box.preprocess(max_steps=config.max_steps, timeout_s=config.preprocess_timeout_s)
+        except TaskSandboxError as error:
+            # Preprocess resets the task's external accounts, so this is where an expired token shows first.
+            log = await state.box.log_tail(PREPROCESS_LOG)
+            marker = next((m for m in config.account_error_markers if m.text in log), None)
+            raise TaskSandboxError(marker.kind if marker else error.kind, error.detail) from error
+        await state.box.stash_grading_files(timeout_s=config.setup_timeout_s)
+        await state.box.start_bridge(timeout_s=config.bridge_ready_timeout_s)
+        served = {tool["name"] for tool in state.box.tools}
+        missing = sorted(set(task.tools) - served)
+        if missing:
+            log = await state.box.log_tail(BRIDGE_LOG, limit=2000)
+            raise TaskSandboxError("tools_unavailable", f"the task container does not serve {missing}\n{log}")
+
+    async def _release_resources(self, state: _Session) -> None:
+        if state.box is not None:
+            await state.box.sandbox.stop(timeout_s=self.config.cleanup_timeout_s)
+            state.box = None
+        if state.scratch is not None:
+            await asyncio.to_thread(shutil.rmtree, state.scratch, True)
+            state.scratch = None
+        if state.owns_slot:
+            self._sandbox_slots.release()
+            state.owns_slot = False
+        if state.lock is not None:
+            await state.lock.release()
+            state.lock = None
+        if state.local_lock is not None:
+            state.local_lock.release()
+            state.local_lock = None
+
+    async def release_session_state(self, session_id: str) -> None:
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+        await self._release_resources(state)
+        self._sessions.pop(session_id, None)
+
+    async def call_tool(self, tool_name: str, request: Request) -> PlainTextResponse:
+        """Relay one tool call to the session's task container."""
+        session_id = request.session.get(SESSION_ID_KEY, "")
+        state = self._sessions.get(session_id)
+        if state is None:
+            raise ResourcesSessionLostError(f"no Toolathlon session for tool call {tool_name!r}")
+        ends_rollout = {TOOL_ERROR_HEADER: "true", END_ACTIVATION_HEADER: "true"}
+        if state.failure is not None or state.box is None:
+            # The rollout is masked whatever the model does, so stop it instead of spending model calls.
+            return PlainTextResponse(UNAVAILABLE_MESSAGE, headers=ends_rollout)
+        if tool_name not in state.task.tools:
+            return PlainTextResponse(
+                f"Error: tool {tool_name!r} is not available for this task.", headers={TOOL_ERROR_HEADER: "true"}
+            )
+        if state.ready_at is not None and monotonic() - state.ready_at > self.config.task_time_limit_s:
+            state.timed_out = True
+            return PlainTextResponse(TIME_LIMIT_MESSAGE, headers=ends_rollout)
+        try:
+            arguments = await request.json()
+        except ValueError:
+            arguments = None
+        if not isinstance(arguments, dict):
+            return PlainTextResponse(
+                "Error: tool arguments must be a JSON object.", headers={TOOL_ERROR_HEADER: "true"}
+            )
+        state.tool_calls += 1
+        try:
+            result = await state.box.call_tool(tool_name, arguments, timeout_s=self.config.tool_call_timeout_s)
+        except TaskSandboxError as error:
+            state.failure = (error.kind, f"{tool_name}: {error.detail}"[:4000])
+            LOGGER.warning("Toolathlon task %s lost its container: %s", state.task.task_id, state.failure[1])
+            return PlainTextResponse(UNAVAILABLE_MESSAGE, headers=ends_rollout)
+        for marker in self.config.account_error_markers:
+            if tool_name.startswith(marker.tool_prefix) and marker.text in result.output:
+                state.account_errors.append(marker.kind)
+        headers = {TOOL_ERROR_HEADER: "true"} if result.is_error else {}
+        if tool_name == CLAIM_DONE_TOOL:
+            headers[END_ACTIVATION_HEADER] = "true"
+        return PlainTextResponse(result.output, headers=headers)
+
+    async def verify(self, request: Request, body: ToolathlonVerifyRequest) -> ToolathlonVerifyResponse:
+        session_id = request.session.get(SESSION_ID_KEY, "")
+        async with self.verifying(session_id) as verification:
+            if verification.is_lost:
+                outcome: dict[str, Any] = lost_session_verification("no Toolathlon session at verify") | {
+                    "evaluation_completed": False
+                }
+            elif verification.is_live:
+                outcome = await self._score(self._sessions[session_id], body)
+                verification.retain(outcome)
+            else:
+                outcome = verification.retained
+        return ToolathlonVerifyResponse.model_validate(body.model_dump() | outcome)
+
+    async def _score(self, state: _Session, body: ToolathlonVerifyRequest) -> dict[str, Any]:
+        now = monotonic()
+        outcome: dict[str, Any] = {
+            "reward": 0.0,
+            "evaluation_completed": False,
+            "tool_calls": state.tool_calls,
+            "account_errors": sorted(set(state.account_errors)),
+            "setup_s": (state.ready_at or now) - state.created_at,
+            "elapsed_s": now - (state.ready_at or now),
+        }
+
+        def masked(kind: str, reason: str) -> dict[str, Any]:
+            return outcome | {
+                "mask_sample": True,
+                "failure_kind": f"{SERVER_NAME}:{kind}",
+                "failure_reason": reason[:4000],
+            }
+
+        if state.task.task_id != body.verifier_metadata.task_id:
+            return masked("task_mismatch", "verify names another task than the seed")
+        if state.failure is not None:
+            return masked(*state.failure)
+        if state.account_errors and self.config.mask_account_errors:
+            kinds = sorted(set(state.account_errors))
+            return masked(kinds[0], f"tool outputs reported account failures: {', '.join(kinds)}")
+        status = agent_status(body.response)
+        outcome["agent_status"] = status
+        if state.timed_out:
+            return outcome | {
+                "evaluation_completed": True,
+                "failure_kind": f"{SERVER_NAME}:task_time_limit",
+                "failure_reason": f"the task ran past its {self.config.task_time_limit_s:g}s limit",
+            }
+        if status != STATUS_SUCCESS:
+            # As in the upstream harness, only an agent that ended the task itself is evaluated.
+            return outcome | {"evaluation_completed": True}
+        assert state.box is not None
+        try:
+            result = await state.box.evaluate(
+                trajectory_log(_task_prompt(body), body.response, status=status),
+                agent_succeeded=True,
+                timeout_s=self.config.evaluation_timeout_s,
+            )
+        except TaskSandboxError as error:
+            return masked(error.kind, error.detail)
+        passed = result.get("pass") is True
+        details = result.get("failure") if result.get("failure") is not None else result.get("details")
+        return outcome | {
+            "reward": float(passed),
+            "evaluation_completed": True,
+            "evaluation_pass": passed,
+            "evaluation_details": None if details is None else str(details)[:4000],
+        }
+
+    def compute_metrics(self, tasks: list[list[dict[str, JsonValue]]]) -> dict[str, JsonValue]:
+        rows = [row for task in tasks for row in task]
+        scored = [row for row in rows if row.get("evaluation_completed") and not row.get("mask_sample")]
+        masked: dict[str, int] = {}
+        for row in rows:
+            if row.get("mask_sample"):
+                kind = str(row.get("failure_kind") or "unknown")
+                masked[kind] = masked.get(kind, 0) + 1
+        return {
+            f"{SERVER_NAME}/scored_rollouts": len(scored),
+            f"{SERVER_NAME}/masked_rollouts": sum(masked.values()),
+            f"{SERVER_NAME}/pass_rate": sum(float(row["reward"]) for row in scored) / len(scored) if scored else None,
+            f"{SERVER_NAME}/ran_out_of_steps": sum(row.get("agent_status") == STATUS_MAX_TURNS for row in scored),
+            **{f"{SERVER_NAME}/masked/{kind.split(':')[-1]}": count for kind, count in sorted(masked.items())},
+        }
+
+    def get_key_metrics(self, agent_metrics: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return {key: value for key, value in agent_metrics.items() if key.startswith(f"{SERVER_NAME}/")}
+
+
+def _fixture_server() -> ToolathlonVerifiedResourcesServer:
+    config = ToolathlonVerifiedResourcesServerConfig(
+        host="127.0.0.1",
+        port=9000,
+        name="toolathlon_verified_fixture",
+        entrypoint="app.py",
+        toolathlon_checkout="fixture",
+        task_image="fixture",
+    )
+    return ToolathlonVerifiedResourcesServer.model_construct(config=config)
+
+
+class _FixtureRequest(ToolathlonVerifyRequest):
+    """A verify request plus what the fixture's stand-in task container reports."""
+
+    fixture_evaluation: dict[str, JsonValue] | None = Field(default=None, exclude=True)
+    fixture_failure: list[str] | None = Field(default=None, exclude=True)
+
+
+class _FixtureBox:
+    def __init__(self, evaluation: dict[str, JsonValue] | None) -> None:
+        self.evaluation = evaluation
+        self.sandbox = self
+
+    async def evaluate(self, trajectory: dict[str, Any], **_: Any) -> dict[str, Any]:
+        if self.evaluation is None:
+            raise TaskSandboxError("evaluation_failed", "no evaluation result")
+        return dict(self.evaluation)
+
+    async def stop(self, **_: Any) -> None:
+        return None
+
+
+async def _invoke_fixture(
+    server: ToolathlonVerifiedResourcesServer, body: _FixtureRequest
+) -> ToolathlonVerifyResponse:
+    session_id = "fixture-session"
+    state = _Session(body.verifier_metadata, box=_FixtureBox(body.fixture_evaluation), ready_at=monotonic())
+    if body.fixture_failure is not None:
+        state.failure = (body.fixture_failure[0], body.fixture_failure[1])
+    server._sessions[session_id] = state
+    server._verification_receipts.pop(session_id, None)
+    return await server.verify(SimpleNamespace(session={SESSION_ID_KEY: session_id}), body)
+
+
+VERIFIER_FIXTURE = VerifierFixture(
+    server_factory=_fixture_server,
+    request_model=_FixtureRequest,
+    cases_path=Path(__file__).parent / "tests" / "verifier_cases.jsonl",
+    invoke=_invoke_fixture,
+)
+
+
+if __name__ == "__main__":
+    ToolathlonVerifiedResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = ToolathlonVerifiedResourcesServer.run_webserver()  # noqa: F401
