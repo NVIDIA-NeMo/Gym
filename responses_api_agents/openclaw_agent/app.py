@@ -59,6 +59,7 @@ from nemo_gym.agents import (
     restrict_sandbox_network,
     shell_assignments,
 )
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, name_mcp_tool_calls
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -498,6 +499,10 @@ fi
     state = directory + "/home/.openclaw"
     return bootstrap + f"{check_paths} && mkdir -p {shlex.join([state + '/media', state + '/agents/main/agent'])}"
 
+
+# OpenClaw names an MCP tool ``<server>__<tool>``. A server whose name OpenClaw rewrites keeps its tools' names as
+# OpenClaw wrote them.
+OPENCLAW_MCP_NAMING = MCPToolNaming(separator="__")
 
 # One ``openclaw mcp probe`` per MCP grant: CLI startup, connection and tool listing.
 _MCP_PROBE_TIMEOUT_SECONDS = 120
@@ -1139,6 +1144,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         response = await self._collect_sandbox_response(
             state, body, prompt=prompt, system=system, capture_correlated=True
         )
+        # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
+        name_mcp_tool_calls(response.output, OPENCLAW_MCP_NAMING, mcp_servers)
         if media and (
             response.status == "completed"
             or (response.status == "incomplete" and not (state.session.cleanup or {}).get("timed_out"))

@@ -49,6 +49,7 @@ from nemo_gym.agents import (
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, name_mcp_tool_calls
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -273,19 +274,10 @@ LOG = logging.getLogger(__name__)
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
-def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
-    """Rename Hermes' ``mcp__<server>__<tool>`` to Gym's ``mcp__<granted server>__<tool>``, which Gym strips.
-
-    Hermes replaces every character outside ``[A-Za-z0-9_]`` with "_" in both parts. The server part is matched
-    against the granted names, longest first so one name that extends another cannot capture its tools; a tool
-    name keeps Hermes' replacement. Hermes shortens a name longer than 64 characters with a hash suffix, and such a
-    name stays as Hermes wrote it.
-    """
-    for server in sorted(server_names, key=len, reverse=True):
-        prefix = "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
-        if name.startswith(prefix):
-            return f"mcp__{server}__{name[len(prefix) :]}"
-    return name
+# Hermes names an MCP tool ``mcp__<server>__<tool>`` and replaces every character outside ``[A-Za-z0-9_]`` with "_" in
+# both parts; a tool name keeps that replacement. Hermes shortens a name longer than 64 characters with a hash suffix,
+# and such a name stays as Hermes wrote it.
+HERMES_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_]")
 
 
 # if ray close sys.stderr mid-request, write to the original fd
@@ -869,10 +861,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
             response = response.model_copy(update={"status": "incomplete", "error": None})
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
-        server_names = [access.name for access in mcp_accesses]
-        for item in response.output:
-            if getattr(item, "type", None) == "function_call":
-                item.name = _gym_mcp_tool_name(item.name, server_names)
+        name_mcp_tool_calls(response.output, HERMES_MCP_NAMING, [access.name for access in mcp_accesses])
         response.metadata = {
             **(response.metadata or {}),
             "harness_execution": "sandbox",

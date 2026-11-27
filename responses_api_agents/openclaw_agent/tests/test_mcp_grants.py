@@ -322,3 +322,47 @@ def test_probe_problem_never_returns_probe_output(result, expected, url):
     assert problem == expected + origin
     for private in ("private", "u:p", "/x/mcp", "k=v", "/r/node"):
         assert private not in problem
+
+
+def test_mcp_grant_tool_calls_reach_verification_under_gym_names(setup):  # noqa: F811
+    """OpenClaw's model calls a grant's tool as <grant>__<tool>; the response names it mcp__<grant>__<tool>."""
+    agent, sandbox = setup
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant("workplace_assistant", required=True), grant("work", required=False)]
+    install_probe_fake(sandbox, set(), "diagnostic")
+    calls = ["workplace_assistant__email_reply_email", "work__place__list", "exec", "other__tool"]
+    sandbox.events = "\n".join(
+        json.dumps({"type": "message", "message": message})
+        for message in [
+            {
+                "role": "assistant",
+                "responseId": "call-1",
+                "content": [
+                    {"type": "toolCall", "id": f"tool-{index}", "name": name, "arguments": {}}
+                    for index, name in enumerate(calls)
+                ],
+                "usage": {"input": 10, "output": 3},
+                "stopReason": "toolUse",
+            },
+            {
+                "role": "assistant",
+                "responseId": "call-2",
+                "content": [{"type": "text", "text": "Done"}],
+                "usage": {"input": 5, "output": 2},
+                "stopReason": "stop",
+            },
+        ]
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    assert [item["name"] for item in result.json()["output"] if item["type"] == "function_call"] == [
+        "mcp__workplace_assistant__email_reply_email",
+        "mcp__work__place__list",
+        # OpenClaw's own tools, and names under no granted server, stay as the model called them.
+        "exec",
+        "other__tool",
+    ]

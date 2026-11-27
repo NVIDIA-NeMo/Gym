@@ -49,12 +49,12 @@ from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExec
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
 from responses_api_agents.hermes_agent.app import (
+    HERMES_MCP_NAMING,
     HermesAgent,
     HermesAgentConfig,
     HermesAgentRunRequest,
     ModelServerRef,
     ResourcesServerRef,
-    _gym_mcp_tool_name,
     _split_input_to_user_and_history,
     _trajectory_to_output_items,
 )
@@ -97,16 +97,20 @@ def _mcp_access(name: str, *, required: bool = True) -> MCPToolAccess:
     )
 
 
-def test_gym_mcp_tool_name_maps_hermes_names_of_granted_servers() -> None:
-    assert _gym_mcp_tool_name("mcp__weather__get_weather", ["weather"]) == "mcp__weather__get_weather"
+def test_hermes_mcp_naming_resolves_names_of_granted_servers() -> None:
+    def gym_name(name: str, servers: list[str]) -> str | None:
+        identity = HERMES_MCP_NAMING.resolve(name, servers)
+        return identity and identity.gym_name
+
+    assert gym_name("mcp__weather__get_weather", ["weather"]) == "mcp__weather__get_weather"
     # Hermes replaced "-" and "." in the server name; the granted name is restored.
-    assert _gym_mcp_tool_name("mcp__my_store_v1__append", ["my-store.v1"]) == "mcp__my-store.v1__append"
+    assert gym_name("mcp__my_store_v1__append", ["my-store.v1"]) == "mcp__my-store.v1__append"
     # A granted name that extends another does not lose its tools to the shorter one.
-    assert _gym_mcp_tool_name("mcp__store_b__append", ["store", "store_b"]) == "mcp__store_b__append"
-    assert _gym_mcp_tool_name("mcp__store__append", ["store", "store_b"]) == "mcp__store__append"
+    assert gym_name("mcp__store_b__append", ["store", "store_b"]) == "mcp__store_b__append"
+    assert gym_name("mcp__store__append", ["store", "store_b"]) == "mcp__store__append"
     # Built-in tools and servers that were not granted are left alone.
-    assert _gym_mcp_tool_name("terminal", ["weather"]) == "terminal"
-    assert _gym_mcp_tool_name("mcp__other__get", ["weather"]) == "mcp__other__get"
+    assert gym_name("terminal", ["weather"]) is None
+    assert gym_name("mcp__other__get", ["weather"]) is None
 
 
 class TestSanity:

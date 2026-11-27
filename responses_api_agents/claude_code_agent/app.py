@@ -52,6 +52,7 @@ from nemo_gym.agents import (
     restrict_sandbox_network,
     stage_skills,
 )
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, name_mcp_tool_calls
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
@@ -98,6 +99,10 @@ from responses_api_agents.claude_code_agent.system_dependencies import system_de
 
 
 LOG = logging.getLogger(__name__)
+
+# Claude Code names an MCP tool ``mcp__<server>__<tool>``, writing every server-name character outside
+# ``[A-Za-z0-9_-]`` as "_". That is Gym's own naming for every server name without such a character.
+CLAUDE_CODE_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_-]")
 # Environment the agent sets itself; extra_env may not replace it.
 _MANAGED_ENV = frozenset(
     {
@@ -560,12 +565,18 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             self._static_mcp_config = self._load_static_mcp_config()
         return self._static_mcp_config
 
-    def _write_rollout_mcp_config(self, seed_response_json: dict[str, Any], output_dir: Path) -> Optional[str]:
+    def _rollout_mcp_server_name(self, seed_response_json: dict[str, Any]) -> Optional[str]:
+        """The name the rollout's Gym MCP server is configured under, or None when the seed offers none."""
         metadata = seed_response_json.get(NEMO_GYM_MCP_METADATA_KEY)
         if not isinstance(metadata, dict):
             return None
+        return str(metadata.get("server_name") or self.config.resources_server.name)
 
-        server_name = metadata.get("server_name") or self.config.resources_server.name
+    def _write_rollout_mcp_config(self, seed_response_json: dict[str, Any], output_dir: Path) -> Optional[str]:
+        server_name = self._rollout_mcp_server_name(seed_response_json)
+        if server_name is None:
+            return None
+        metadata = seed_response_json[NEMO_GYM_MCP_METADATA_KEY]
         url_path = str(metadata.get("url_path") or "/mcp")
         url = f"{self._resources_server_base_url().rstrip('/')}/{url_path.lstrip('/')}"
 
@@ -586,7 +597,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # Start from a copy of the (cached) static config and add the per-rollout Gym entry. If a static
         # mcp_config server already uses this name, the per-rollout Gym entry takes precedence over it.
         config = copy.deepcopy(self._get_static_mcp_config())
-        config.setdefault("mcpServers", {})[str(server_name)] = entry
+        config.setdefault("mcpServers", {})[server_name] = entry
 
         output_dir.mkdir(parents=True, exist_ok=True)
         config_path = output_dir / "gym_mcp_config.json"
@@ -1134,6 +1145,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         skills_path=skills_path,
                     )
                     observations = None
+                # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
+                gym_server = self._rollout_mcp_server_name(seed_resp_json)
+                name_mcp_tool_calls(agent_resp.output, CLAUDE_CODE_MCP_NAMING, [gym_server] if gym_server else [])
                 agent_resp_json = agent_resp.model_dump(mode="json")
 
             verify_resp = await self.server_client.post(
