@@ -226,6 +226,7 @@ class TestAnswerOptions:
         result = await server.verify(_request(_split(r"\boxed{2}")))
         prompt = _judge_prompt(server)
         assert ("any subject" in prompt) == (scope == "cross_domain")
+        assert ("Never solve the original problem" in prompt) == (scope == "cross_domain")
         assert ("Judgement: 'unresolved'" in prompt) == (mode == "yes_no_unresolved")
         assert ("Your final judgement must be in the following format:" in prompt) == (mode == "binary")
         assert result.reward == 1.0

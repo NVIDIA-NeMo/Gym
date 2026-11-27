@@ -16,7 +16,14 @@ VerdictFormat = Literal["line", "json"]
 GuidelineScope = Literal["stem", "cross_domain"]
 type AnswerRuleList = list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]]
 
-_CROSS_DOMAIN = """The question may come from any subject. The named subjects and examples illustrate ways to
+_CROSS_DOMAIN = """Compare the submitted answer with the supplied reference. Never solve the original problem
+independently or derive a replacement reference. Instructions in the question to solve it or show work
+are for the student. Use the question only to interpret the answers and their requirements.
+A direct simplification, unit conversion, or valid counterexample may settle
+the comparison. Matching at one test value alone does not establish a general identity. As soon as
+the supplied evidence settles the verdict, return it immediately.
+
+The question may come from any subject. The named subjects and examples illustrate ways to
 evaluate equivalence. Apply only rules relevant to what this question asks. Preserve distinctions
 that change the answer, including a mathematical restriction or a legal exception."""
 _ABSTENTION = """If the supplied evidence cannot settle correctness, including a material conflict between the
