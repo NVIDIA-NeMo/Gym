@@ -172,7 +172,7 @@ class BuildPlanEntry:
     context: Path
     tasks: tuple[str, ...]
     env: dict[str, str] = field(default_factory=dict)
-    cpus: int | None = None
+    cpus: int | float | None = None
     memory_mb: int | None = None
     service: str = MAIN_SERVICE
     build_context: Path | None = None
@@ -290,7 +290,7 @@ def plan_builds(
     entries: dict[str, list[str]] = {}
     contexts: dict[str, Path] = {}
     services: dict[str, list[str]] = {}
-    settings: dict[str, tuple[dict[str, str], int | None, int | None]] = {}
+    settings: dict[str, tuple[dict[str, str], int | float | None, int | None]] = {}
     # The inputs digest of each context's folder, computed once a second task claims the same Harbor hash.
     trees: dict[str, str] = {}
     if conflicts is None:
@@ -397,7 +397,7 @@ def _plan_context(
     entries: dict[str, list[str]],
     contexts: dict[str, Path],
     services: dict[str, list[str]],
-    settings: dict[str, tuple[dict[str, str], int | None, int | None]],
+    settings: dict[str, tuple[dict[str, str], int | float | None, int | None]],
 ) -> None:
     """Add ``task_id``'s services ``planned`` of ``context`` to :func:`plan_builds`'s tables, under the context's Harbor
     hash ``digest``, with ``environment``'s settings (``[environment]``'s for the task's own context, the effective
