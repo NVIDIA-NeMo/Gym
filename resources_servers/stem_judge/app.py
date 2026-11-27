@@ -57,6 +57,7 @@ scoring it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -65,6 +66,7 @@ import socket
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
@@ -75,6 +77,9 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    current_model_sampling_segment,
+    current_rollout_id,
+    current_verifier_invocation_id,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -109,6 +114,10 @@ logger = logging.getLogger(__name__)
 # Same as stem_v11: strips the fixed instruction preamble that ends with the
 # format line "Answer: {your final answer}", leaving only the problem.
 PROBLEM_EXTRACT_REGEX = r"Answer:\s*\{your final answer\}\s*(.*)"
+BOXED_ANSWER_SUFFIX = re.compile(
+    r"\r?\n\r?\nSolve the (?:following )?problem step by step\. "
+    r"Put your final answer, and only your final answer, in \\boxed\{\}\.\Z"
+)
 
 # stem_v11's verdict patterns. The primary pattern is the format the prompt asks for;
 # the fallback is consulted only when the primary finds nothing. They capture the same
@@ -151,6 +160,8 @@ class StemJudgeConfig(BaseResourcesServerConfig):
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     # Concurrency limit for judge requests. None disables limiting.
     judge_endpoint_max_concurrency: Optional[int] = Field(default=64, gt=0)
+    share_inflight_answer_judgments: bool = False
+    strip_boxed_answer_instruction: bool = False
     judge_system_message: Optional[str] = None
     # Placeholders: {question}, {expected_answer}, {generated_answer}.
     answer_prompt_template_fpath: str = "prompt_templates/stem_v11.txt"
@@ -440,6 +451,12 @@ def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
     return None
 
 
+@dataclass
+class _PendingJudgeCall:
+    task: asyncio.Task[NeMoGymResponse]
+    waiters: int = 0
+
+
 class StemJudgeResourcesServer(SimpleResourcesServer):
     # Verification has no session state to export,
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
@@ -450,6 +467,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._pending_judge_calls: dict[tuple[str, int, str, str | None, bytes], _PendingJudgeCall] = {}
 
         if self.config.judge_endpoint_max_concurrency is not None:
             self._judge_endpoint_max_concurrency = asyncio.Semaphore(value=self.config.judge_endpoint_max_concurrency)
@@ -494,6 +512,16 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             return self.config.question_extract_regex
         return PROBLEM_EXTRACT_REGEX if self.config.extract_problem_from_prompt else None
 
+    def _judge_question(self, body: StemJudgeVerifyRequest) -> str:
+        question = _extract_question_text(body.responses_create_params, self._question_regex())
+        # If the unwrapped dataset question is present, preserve even a literal suffix authored in it.
+        original = (body.model_extra or {}).get("question")
+        if not self.config.strip_boxed_answer_instruction or (
+            isinstance(original, str) and question == original.strip()
+        ):
+            return question
+        return BOXED_ANSWER_SUFFIX.sub("", question).rstrip()
+
     async def verify(self, body: StemJudgeVerifyRequest) -> StemJudgeVerifyResponse:
         cfg = self.config
         expected = reference_of(body)
@@ -528,7 +556,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                 if matches:
                     return await self._finish(body, expected, answer_format, "math_verified", 1.0, solution, [])
 
-        question = _extract_question_text(body.responses_create_params, self._question_regex())
+        question = self._judge_question(body)
         grade = self._grade_rubric if body.rubric else self._grade_answer
         return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
 
@@ -540,7 +568,10 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         )
         json_answer = self.config.verdict_format == "json"
         evaluation, text = await self._call_judge(
-            prompt, json_answer=json_answer, join_blocks=json_answer or self.config.verdict_mode == "yes_no_unresolved"
+            prompt,
+            json_answer=json_answer,
+            join_blocks=json_answer or self.config.verdict_mode == "yes_no_unresolved",
+            answer_row=body,
         )
         if json_answer:
             evaluation.judgment = parse_json_judgment(text, verdict_mode=self.config.verdict_mode)
@@ -582,7 +613,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         )
 
     async def _call_judge(
-        self, prompt: str, *, json_answer: bool = False, join_blocks: bool = False
+        self,
+        prompt: str,
+        *,
+        json_answer: bool = False,
+        join_blocks: bool = False,
+        answer_row: StemJudgeVerifyRequest | None = None,
     ) -> tuple[JudgeEvaluation, Optional[str]]:
         """One judge call. Returns the evaluation and the text of the judge's last message, if any."""
         cfg = self.config
@@ -597,14 +633,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         msgs.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         params.input = msgs
 
-        async with self._judge_endpoint_max_concurrency:
-            judge_response = await call_judge(
-                self.server_client,
-                server_name=cfg.judge_model_server.name,
-                url_path="/v1/responses",
-                json=params,
-                response_model=NeMoGymResponse,
-            )
+        judge_response = await self._judge_response(params, answer_row)
 
         if judge_response.status == "failed" or judge_response.error is not None:
             # The judge's own failure, not a verdict on the answer: mask the row (judge_failsafe).
@@ -614,6 +643,53 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             # A cut-off reply has no final judgement; a verdict-like line in it could be quoted text.
             return evaluation, None
         return evaluation, judge_text(judge_response, join_blocks=join_blocks)
+
+    async def _judge_response(
+        self, params: NeMoGymResponseCreateParamsNonStreaming, row: StemJudgeVerifyRequest | None
+    ) -> NeMoGymResponse:
+        server_name = self.config.judge_model_server.name
+
+        async def fetch() -> NeMoGymResponse:
+            async with self._judge_endpoint_max_concurrency:
+                return await call_judge(
+                    self.server_client,
+                    server_name=server_name,
+                    url_path="/v1/responses",
+                    json=params,
+                    response_model=NeMoGymResponse,
+                )
+
+        if not self.config.share_inflight_answer_judgments or row is None:
+            return await fetch()
+        extra = row.model_extra or {}
+        group = extra.get("_ng_group_id")
+        attempt = extra.get("_ng_group_attempt", 0)
+        if not isinstance(group, str) or not group or type(attempt) is not int or attempt < 0:
+            return await fetch()
+        # Gym binds observed calls and partial-rollout checkpoints to their owning rollout.
+        if current_verifier_invocation_id() is not None or (
+            current_rollout_id() is not None and self.server_client.checkpoint_enabled()
+        ):
+            return await fetch()
+
+        digest = hashlib.sha256(params.model_dump_json(exclude_unset=True).encode()).digest()
+        key = (group, attempt, server_name, current_model_sampling_segment(), digest)
+        pending = self._pending_judge_calls.get(key)
+        if pending is None or pending.task.done():
+            pending = self._pending_judge_calls[key] = _PendingJudgeCall(asyncio.create_task(fetch()))
+        pending.waiters += 1
+        try:
+            return await asyncio.shield(pending.task)
+        finally:
+            pending.waiters -= 1
+            if not pending.waiters:
+                if self._pending_judge_calls.get(key) is pending:
+                    del self._pending_judge_calls[key]
+                if not pending.task.done():
+                    pending.task.cancel()
+                    await asyncio.gather(pending.task, return_exceptions=True)
+                elif not pending.task.cancelled():
+                    pending.task.exception()  # Also consume errors racing the last waiter's cancellation.
 
     async def _finish(
         self,
@@ -683,7 +759,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             "ts": time.time(),
             "step": _extract_step(body),
             "id": getattr(body, "id", None) or body.uuid,
-            "question": _extract_question_text(body.responses_create_params, self._question_regex()),
+            "question": self._judge_question(body),
             "expected_answer": expected,
             "answer_format": answer_format,
             "rubric": [c.model_dump() for c in body.rubric] if body.rubric else None,
