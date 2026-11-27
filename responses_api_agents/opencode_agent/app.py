@@ -99,6 +99,7 @@ from nemo_gym.core import (
     observe_failure,
     split_text_and_media,
 )
+from nemo_gym.models import chat_stream_error_status
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -188,6 +189,7 @@ _INTERNAL_TRAJECTORY_KEY = "_ng_trajectory"
 # for a relay that died or was restarting when the snapshot was taken, which it cannot tell apart.
 _EXPECTED_RESTORE_FALLBACKS = frozenset({"relay_gone", "mcp_tool_grants"})
 _API_ERROR = "APIError"
+_UNKNOWN_ERROR = "UnknownError"
 # Runs of the read-only check of a restored session's files when the provider could not run it, and the wait
 # before the second (doubled for the third).
 _RESTORED_CHECK_ATTEMPTS = 3
@@ -206,19 +208,58 @@ _CONNECTION_ERROR = re.compile(
 _LIVENESS_TIMEOUT_S = 60.0
 
 
+def _reply_error_message(error: Mapping[str, Any]) -> str | None:
+    """The message with which a model server reported a failed model request inside its reply, or None.
+
+    A model server whose model request fails after it began its reply reports the failure as an SSE error whose
+    message starts with the HTTP status (``chat_stream_error_status``). OpenCode 1 records that error JSON-encoded in
+    an UnknownError: 1.17.11 keeps the message alone, and 1.19.6 keeps the error object that holds the message.
+    OpenCode 2.3.2 records the message in a provider error, which ``opencode2.store`` translates to an APIError.
+    """
+    data = error.get("data")
+    message = data.get("message") if isinstance(data, Mapping) else None
+    if error.get("name") == _UNKNOWN_ERROR:
+        try:
+            reported = json.loads(message)
+        except (TypeError, ValueError):
+            return None
+        message = reported.get("message") if isinstance(reported, Mapping) else reported
+    elif error.get("name") != _API_ERROR:
+        return None
+    return message if isinstance(message, str) and chat_stream_error_status(message) is not None else None
+
+
+def _model_request_status(error: Mapping[str, Any]) -> int | None:
+    """The HTTP status of the failed model request that OpenCode's ``error`` states, or None.
+
+    An APIError holds the status of the model server's reply. A reply that began before the failure has the
+    status 200, and its message states the status of the failed request (``_reply_error_message``).
+    """
+    data = error.get("data")
+    status = data.get("statusCode") if error.get("name") == _API_ERROR and isinstance(data, Mapping) else None
+    if type(status) is int and 400 <= status <= 599:
+        return status
+    message = _reply_error_message(error)
+    return None if message is None else chat_stream_error_status(message)
+
+
 def _is_model_endpoint_failure(error: object) -> bool:
     """Whether OpenCode's terminal error is a transient model-endpoint failure, after its own retries.
 
     OpenCode 1.17 records endpoint failures as APIError: retryable ones (429, 5xx, lost or reset
     connections, header and stream timeouts) carry isRetryable. A request the endpoint rejects (4xx)
     would fail the same way again, so it is not transient.
+    A failure that the model server reported inside its reply is judged by its status in the same way
+    (``_model_request_status``).
     """
     if not isinstance(error, Mapping):
         return False
     data = error.get("data") if isinstance(error.get("data"), Mapping) else {}
-    status = data.get("statusCode")
-    if error.get("name") == "APIError" and (
-        data.get("isRetryable") is True or status == 429 or (isinstance(status, int) and status >= 500)
+    status = _model_request_status(error)
+    if (
+        (error.get("name") == _API_ERROR and data.get("isRetryable") is True)
+        or status == 429
+        or (status is not None and status >= 500)
     ):
         return True
     return bool(_CONNECTION_ERROR.search(str(data.get("message") or "")))
@@ -227,7 +268,7 @@ def _is_model_endpoint_failure(error: object) -> bool:
 def _provider_error_message(error: Mapping[str, Any]) -> str:
     """The response error for a provider failure OpenCode reported: its message and the upstream HTTP status."""
     data = error.get("data") or {}
-    message = data.get("message")
+    message = _reply_error_message(error) or data.get("message")
     if not isinstance(message, str) or not message:
         message = "OpenCode provider request failed"
     status = data.get("statusCode")
@@ -981,7 +1022,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         exits 0 once the server answered.
         """
         finishes = {_API_ERROR: None, _CONTEXT_OVERFLOW_ERROR: "error"}
-        name = (native_result.get("error") or {}).get("name")
+        error = native_result.get("error") or {}
+        name = error.get("name")
+        if _model_request_status(error) is not None:
+            # A failure that the model server reported inside its reply is an API error under another name.
+            finishes[name] = None
         return (
             cleanup is not None
             and (
@@ -997,7 +1042,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read native APIError status or transport retry marker; checked on ``_CLASSIFIED_OPENCODE_VERSIONS``.
+        """Read the status or transport retry marker of OpenCode's error; checked on ``_CLASSIFIED_OPENCODE_VERSIONS``.
+
+        The status is that of an APIError or of a failure that the model server reported inside its reply
+        (``_model_request_status``).
 
         OpenCode marks connection resets, header timeouts, decompression failures and
         interrupted streams retryable without an HTTP status. Preserve that evidence;
@@ -1006,13 +1054,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         error = native_result.get("error") or {}
         if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
-        if error.get("name") != _API_ERROR:
-            return AgentOutcome(failure_kind="unknown")
-        data = error.get("data") or {}
-        status = data.get("statusCode")
-        if type(status) is int and 400 <= status <= 599:
+        status = _model_request_status(error)
+        if status is not None:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
-        if status is None and data.get("isRetryable") is True:
+        data = error.get("data") or {}
+        if error.get("name") == _API_ERROR and data.get("statusCode") is None and data.get("isRetryable") is True:
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")
 

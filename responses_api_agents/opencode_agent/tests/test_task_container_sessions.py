@@ -14,10 +14,16 @@ import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.agents import AgentSeedSessionRequest
+from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
+from nemo_gym.core import NeMoGymResponse
 from nemo_gym.sandbox import SandboxStatus
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
-from responses_api_agents.opencode_agent.app import _is_model_endpoint_failure, _sandbox_prepare_command, argv_prompt
+from responses_api_agents.opencode_agent.app import (
+    OpenCodeAgent,
+    _is_model_endpoint_failure,
+    _sandbox_prepare_command,
+    argv_prompt,
+)
 from responses_api_agents.opencode_agent.tests.test_sandbox_runner import stage
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
     capture_observations,
@@ -205,6 +211,48 @@ API_ERROR = {"name": "APIError", "data": {"message": "Bad request: invalid tool 
 RETRYABLE = {"name": "APIError", "data": {"message": "Service Unavailable", "statusCode": 503, "isRetryable": True}}
 RESET = {"name": "APIError", "data": {"message": "Connection reset by server", "isRetryable": True}}
 FETCH = {"name": "UnknownError", "data": {"message": "TypeError: fetch failed"}}
+# Errors that OpenCode exported after a model server reported a failed model request inside its reply, as an SSE
+# error. OpenCode 1.17.11 records the message of the SSE error, and 1.19.6 the error object.
+REPLY_500 = {
+    "name": "UnknownError",
+    "data": {
+        "message": r'"HTTP 500: {\"error\": {\"message\": \"Internal Server Error\", \"type\": \"Error\", '
+        r'\"code\": 500}}"'
+    },
+}
+REPLY_429 = {
+    "name": "UnknownError",
+    "data": {
+        "message": r'"HTTP 429: {\"error\": {\"message\": \"The engine is busy\", \"type\": \"Error\", '
+        r'\"code\": 429}}"'
+    },
+}
+REPLY_400 = {
+    "name": "UnknownError",
+    "data": {
+        "message": r'{"message":"HTTP 400: {\"error\": {\"message\": \"tool call arguments are no valid JSON\", '
+        r'\"type\": \"Error\", \"code\": 400}}","type":"invalid_request_error","code":400}'
+    },
+}
+# The refusal of a request above the context window states no HTTP status in that place.
+REPLY_REFUSAL = {
+    "name": "UnknownError",
+    "data": {
+        "message": "\"This model's maximum context length is 262144 tokens. However, you requested 32000 output "
+        "tokens and your prompt contains at least 230145 input tokens, for a total of at least 262145 tokens. Please "
+        'reduce the length of the input prompt or the number of requested output tokens."'
+    },
+}
+# REPLY_500 with another status. No run recorded it: 404 is a status that the default outcome policy fails for good.
+REPLY_404 = {"name": "UnknownError", "data": {"message": '"HTTP 404: no such model"'}}
+# The error of the last assistant turn in each case in which OpenCode reports the error itself: it exits with the
+# code 1 after a completed turn without a finish.
+LAST_TURN_ERRORS = {
+    "reported": API_ERROR,
+    "reply_500": REPLY_500,
+    "reply_400": REPLY_400,
+    "reply_refusal": REPLY_REFUSAL,
+}
 
 
 @pytest.mark.parametrize(
@@ -219,6 +267,11 @@ FETCH = {"name": "UnknownError", "data": {"message": "TypeError: fetch failed"}}
         # A model error OpenCode reported itself (exit 1, a completed APIError turn): never graded here; the
         # response carries the classified cause for the Environment Server's outcome policy.
         ("reported", 200, '{"failure_kind":"model_request_error","status_code":400}'),
+        # A failure that the model server reported inside its reply is such a model error, with its HTTP status.
+        ("reply_500", 200, '{"failure_kind":"model_request_error","status_code":500}'),
+        ("reply_400", 200, '{"failure_kind":"model_request_error","status_code":400}'),
+        # A refusal inside a reply states no status: an error of the agent, graded.
+        ("reply_refusal", 200, "failed"),
         # Transient endpoint failures after OpenCode's own retries, a lost sandbox, an unreadable run or
         # the setting off: retried, never graded.
         ("endpoint", 502, None),
@@ -243,8 +296,8 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
     elif case == "unreadable":
         sandbox.events = json.dumps({"messages": "not a list"})
         sandbox.result["return_code"] = 1
-    elif case == "reported":
-        export = json.loads(failed_export(sandbox, API_ERROR))
+    elif case in LAST_TURN_ERRORS:
+        export = json.loads(failed_export(sandbox, LAST_TURN_ERRORS[case]))
         export["messages"][-1]["info"].pop("finish")
         sandbox.events = json.dumps(export)
         sandbox.result["return_code"] = 1
@@ -255,10 +308,11 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         capture_observations(sandbox, tmp_path)
     response, _, closed = run_session(agent, sandbox)
     assert response.status_code == status_code, response.text
-    if case == "reported":
+    if case in ("reported", "reply_500", "reply_400"):
         body = response.json()
+        status = json.loads(expected)["status_code"]
         assert body["status"] == "failed"
-        assert body["error"]["message"].startswith("HTTP 400: ")
+        assert body["error"]["message"].startswith(f"HTTP {status}: ")
         assert "graded_agent_error" not in body["metadata"]
         assert body["metadata"]["ng_agent_outcome"] == expected
     elif expected is not None:
@@ -277,7 +331,7 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         )
         assert invocation["status"] == expected
     probes = [call for call in sandbox.exec.await_args_list if call.args[0] == "true"]
-    assert len(probes) == int(case in ("killed", "rejected", "timeout"))
+    assert len(probes) == int(case in ("killed", "rejected", "timeout", "reply_refusal"))
 
 
 @pytest.mark.parametrize(
@@ -331,12 +385,54 @@ def test_setup_failure_is_not_graded(setup, case, detail):
     assert not [call for call in sandbox.exec.await_args_list if call.args[0] == "true"]
 
 
+@pytest.mark.parametrize(
+    "error,action",
+    [(REPLY_500, OutcomeAction.RETRY), (REPLY_400, OutcomeAction.VERIFY), (REPLY_404, OutcomeAction.FAIL)],
+)
+def test_failure_inside_a_reply_keeps_its_status_with_the_default_setting(setup, tmp_path, error, action):
+    # verify_after_agent_error is off: the turn states the outcome that the same status of an HTTP reply gives.
+    agent, sandbox = setup
+    assert agent.config.verify_after_agent_error is False
+    export = json.loads(failed_export(sandbox, error))
+    export["messages"][-1]["info"].pop("finish")
+    sandbox.events = json.dumps(export)
+    sandbox.result["return_code"] = 1
+    capture_observations(sandbox, tmp_path)
+    response, _, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], "graded_agent_error" in body["metadata"]) == ("failed", False)
+    assert json.loads(body["metadata"]["ng_agent_outcome"])["failure_kind"] == "model_request_error"
+    assert agent_outcome_policy(NeMoGymResponse.model_validate(body)) == action
+
+
 def test_model_endpoint_failures_are_recognized():
-    assert all(_is_model_endpoint_failure(error) for error in (RETRYABLE, RESET, FETCH))
+    assert all(_is_model_endpoint_failure(error) for error in (RETRYABLE, RESET, FETCH, REPLY_500, REPLY_429))
     assert _is_model_endpoint_failure({"name": "APIError", "data": {"message": "Too many", "statusCode": 429}})
-    assert not _is_model_endpoint_failure(API_ERROR)
+    assert not any(_is_model_endpoint_failure(error) for error in (API_ERROR, REPLY_400, REPLY_REFUSAL))
     assert not _is_model_endpoint_failure({"name": "ContextOverflowError", "data": {"message": "too long"}})
+    assert not _is_model_endpoint_failure({"name": "APIError", "data": "not a mapping"})
     assert not _is_model_endpoint_failure(None)
+
+
+@pytest.mark.parametrize(
+    "error,status",
+    [(REPLY_500, 500), (REPLY_429, 429), (REPLY_400, 400), (REPLY_404, 404), (REPLY_REFUSAL, None)],
+)
+def test_failure_inside_a_reply_is_classified_by_the_status_of_its_message(error, status):
+    native = {"error": error, "time": {"completed": 1}}
+    cleanup = {"return_code": 1, "timed_out": False, "error": None}
+    assert OpenCodeAgent._reported_model_error(native, cleanup) is (status is not None)
+    assert OpenCodeAgent.classify_outcome(None, native) == (
+        AgentOutcome(failure_kind="unknown")
+        if status is None
+        else AgentOutcome(failure_kind="model_request_error", status_code=status)
+    )
+
+
+def test_status_of_an_api_error_comes_before_the_status_in_its_message():
+    error = {"name": "APIError", "data": {"statusCode": 502, "message": "HTTP 429: busy"}}
+    assert OpenCodeAgent.classify_outcome(None, {"error": error}).status_code == 502
 
 
 @pytest.mark.parametrize("enabled", [False, True])

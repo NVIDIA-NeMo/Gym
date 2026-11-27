@@ -43,7 +43,7 @@ if TYPE_CHECKING:
         message_content_to_text,
         split_responses_input_output_items,
     )
-    from nemo_gym.models.chat_streaming import synthesize_chat_completion_sse
+    from nemo_gym.models.chat_streaming import chat_stream_error_status, synthesize_chat_completion_sse
     from nemo_gym.models.model_call_capture import (
         CaptureStore,
         ModelCallCaptureConfig,
@@ -93,6 +93,7 @@ _PUBLIC_API = {
     "VLLMWorkerCaptureHandler": "token_capture.external_capture",
     "add_dynamo_gym_extras": "token_capture.external_capture",
     "chat_completion_usage_to_response_usage": "chat_completions_converter",
+    "chat_stream_error_status": "chat_streaming",
     "context_overflow_error_fields": "base_responses_api_model",
     "dynamo_capture_refusal_suffix": "token_capture.external_capture",
     "flatten_namespace_tools": "responses_streaming",
