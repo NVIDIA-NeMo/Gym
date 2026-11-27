@@ -247,9 +247,8 @@ class UiGenVerifyResponse(BaseMultiRewardVerifyResponse):
 def agent_stop_reason(response: NeMoGymResponse) -> Optional[str]:
     """The harness's run status when the run did not complete, with the cause when the harness reports one.
 
-    OpenCode stops a run whose model call was cut off at ``max_output_tokens`` as ``incomplete``. It names the cause
-    (``incomplete:max_output_tokens``) only for continuation sessions, so for a single-activation run ``incomplete``
-    covers both an output-cap cut-off and the agent timeout.
+    OpenCode stops a run whose model call was cut off at ``max_output_tokens`` as ``incomplete`` and names the cause
+    (``incomplete:max_output_tokens``). A run that ended at the agent timeout is ``incomplete`` without a cause.
     """
     if response.status in (None, "completed"):
         return None

@@ -1884,6 +1884,10 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
+            # The Responses API has a reason for the output-token limit and none for a time limit.
+            assert result.json()["incomplete_details"] == (
+                {"reason": "max_output_tokens"} if kind == "length" else None
+            )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
@@ -1891,6 +1895,7 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
+        assert invocation.get("error_type") == {"error": "server_error", "timeout": "timeout"}.get(kind)
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()
@@ -2024,18 +2029,18 @@ def test_model_error_does_not_hide_independent_execution_failures(setup, tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("finish", "expected"),
+    ("finish", "expected", "reason"),
     [
-        ("stop", "completed"),
-        ("length", "incomplete"),
-        ("content-filter", "incomplete"),
-        ("tool-calls", "incomplete"),
-        ("error", "failed"),
-        ("unknown", "failed"),
-        (None, "failed"),
+        ("stop", "completed", None),
+        ("length", "incomplete", "max_output_tokens"),
+        ("content-filter", "incomplete", "content_filter"),
+        ("tool-calls", "incomplete", None),
+        ("error", "failed", None),
+        ("unknown", "failed", None),
+        (None, "failed", None),
     ],
 )
-def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected):
+def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected, reason):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     export["messages"][-1]["info"]["finish"] = finish
@@ -2050,6 +2055,7 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
         else:
             assert result.status_code == 200
             assert result.json()["status"] == expected
+            assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
@@ -2935,6 +2941,8 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
     else:
         response = await task
         assert response.status == "incomplete"
+        # A context overflow has no reason in the Responses API: the root invocation names it below.
+        assert response.incomplete_details is None
         assert response.error is None
         assert response.output
         assert response.usage.total_tokens > 0

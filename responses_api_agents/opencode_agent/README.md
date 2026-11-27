@@ -294,6 +294,11 @@ observations use the shared
 `FailureStage` vocabulary: execution is `agent`, while OpenCode’s own setup failure events use `seed`.
 An existing failure stage is preserved when forwarded; scoring and retries belong to the caller’s outcome policy.
 
+An `incomplete` response states `incomplete_details.reason` where the Responses API has one: `max_output_tokens`
+when the last reply ended at the output-token limit, and `content_filter` when a content filter ended it. The response
+of a run that ended at its time limit or on a context overflow states none. The root invocation of the session's
+observations names that cause in `error_type`, as `timeout` or `context_limit`.
+
 For local calls, OpenCode is installed on first use in a shared background-thread
 task, without blocking the event loop. Failed installs can be retried. A configured `repo_dir` is
 preserved; otherwise the temporary workspace is removed after the call. A local

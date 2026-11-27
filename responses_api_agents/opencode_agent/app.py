@@ -2747,7 +2747,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             status=outcome.status,
             error={"code": "server_error", "message": error_message} if error_message is not None else None,
             incomplete_details=IncompleteDetails(reason=outcome.incomplete_reason)
-            if state.is_continuation and outcome.incomplete_reason
+            if outcome.incomplete_reason
             else None,
             tool_choice=body.tool_choice,
             tools=body.tools,
