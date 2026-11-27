@@ -6,8 +6,9 @@ resolved config with secrets masked."""
 
 import logging
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
@@ -66,6 +67,9 @@ _HARNESS_KEYS = frozenset(
         "agent",  # harness_agent, harness_exa_search
         "agent_framework",  # swe_agents
         "agent_server_module",  # anyswe_agent, anyterminal_agent, cvdp_agent
+        "adapter_id",  # nemo_fabric_agent
+        "runner_name",  # osworld_agent
+        "agent_class_path",  # osworld_agent
         "harbor_agent_name",
         "harbor_agent_import_path",
         # Its version; for swe_agents, the repository and commit it is built from.
@@ -266,6 +270,28 @@ def build_provenance(
     return record
 
 
+def _harness_settings(settings: Mapping) -> Iterator[tuple[str, object]]:
+    """The allowlisted harness settings of one agent server, its own before the ones it passes to the harness."""
+    wrapped = settings.get("agent_kwargs")
+    for block in (settings, wrapped if isinstance(wrapped, Mapping) else {}):
+        for key in sorted(_HARNESS_KEYS):
+            yield key, block.get(key)
+    # A Harbor wrapper runs one Harbor agent and pins its version in that agent's `kwargs`. `harbor_agent_general`
+    # names the agent in `job.agents`, or in the `harbor_agent` field that `job` replaces; `harbor_agent` names it with
+    # the allowlisted settings above and passes it `harbor_agent_kwargs`.
+    job = settings.get("job")
+    agents = job.get("agents") if isinstance(job, Mapping) else None
+    agent = agents[0] if isinstance(agents, ListConfig | list) and len(agents) == 1 else settings.get("harbor_agent")
+    if isinstance(agent, Mapping):
+        yield "harbor_agent_name", agent.get("name")
+        yield "harbor_agent_import_path", agent.get("import_path")
+        harbor_kwargs = agent.get("kwargs")
+    else:
+        harbor_kwargs = settings.get("harbor_agent_kwargs")
+    if isinstance(harbor_kwargs, Mapping):
+        yield "harbor_agent_version", harbor_kwargs.get("version")
+
+
 def agent_servers(config: Mapping[str, object]) -> dict[str, AgentServerHarness]:
     """The agent type, harness and model server of each agent server in `config`, keyed by agent server name.
 
@@ -279,13 +305,9 @@ def agent_servers(config: Mapping[str, object]) -> dict[str, AgentServerHarness]
             if not isinstance(settings, Mapping):
                 continue
             harness: dict[str, str] = {}
-            wrapped = settings.get("agent_kwargs")
-            # The agent server's own settings first: they win over the ones it passes to the harness it wraps.
-            for block in (settings, wrapped if isinstance(wrapped, Mapping) else {}):
-                for key in sorted(_HARNESS_KEYS):
-                    value = block.get(key)
-                    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
-                        harness.setdefault(key, url_without_credentials(str(value)))
+            for key, value in _harness_settings(settings):
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    harness.setdefault(key, url_without_credentials(str(value)))
             model_server = settings.get("model_server")
             model_server_name = model_server.get("name") if isinstance(model_server, Mapping) else None
             found[str(name)] = AgentServerHarness(
@@ -395,9 +417,9 @@ def write_run_provenance(
 ) -> Path:
     """Write one provenance artifact next to a run's materialized inputs before dispatch.
 
-    ``model_server_config`` returns the config that names the run's model servers when ``config`` does not: a
-    ``--no-serve`` collection sees only its own config, and the entries of the model servers, and of the agent servers
-    when ``config`` has none either, come from the head server."""
+    ``model_server_config`` returns the head server's config, which names the run's servers: a ``--no-serve``
+    collection sees only its own config, so the model servers come from the head server when ``config`` names none,
+    and the agent servers likewise, each independently of the other."""
     from nemo_gym.utils.path_utils import materialized_path_for
 
     try:
@@ -406,19 +428,23 @@ def write_run_provenance(
         )
         if input_jsonl_fpath is not None:
             record.datasets = sorted({*record.datasets, url_without_credentials(input_jsonl_fpath)})
+        head_config = cache(model_server_config) if model_server_config is not None else None
         try:
             servers = config
-            if not any(_is_model_server(node) for node in config.values()) and model_server_config is not None:
-                servers = model_server_config()
+            if not any(_is_model_server(node) for node in config.values()) and head_config is not None:
+                servers = head_config()
             record.served_models = served_models(servers)
             if not record.served_models:
                 record.served_models_unknown_reason = "no model server in the run's config"
-            if servers is not config and not record.agent_servers:
-                record.agent_servers = agent_servers(servers)
         except (Exception, SystemExit) as error:
             # Reporting never stops the run, not even when finding the head server exits on its arguments.
             # The message may carry a URL or a head-server address; keep only the type.
             record.served_models_unknown_reason = type(error).__name__
+        if not record.agent_servers and head_config is not None:
+            try:
+                record.agent_servers = agent_servers(head_config())
+            except (Exception, SystemExit) as error:
+                logger.warning("Agent servers of the head server unavailable (%s).", type(error).__name__)
     except Exception as error:
         # Provenance is reporting, not a prerequisite for executing valid input rows.
         # Exception messages may contain prompts or credentials; retain only the type.

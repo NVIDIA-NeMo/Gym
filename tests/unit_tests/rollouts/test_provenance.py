@@ -22,13 +22,13 @@ from nemo_gym.utils.path_utils import materialized_path_for, provenance_path_for
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _resolve(config_path: str, **overrides: object) -> DictConfig:
-    """A repository config resolved as a run resolves it, with no model behind the policy."""
+def _resolve(*config_paths: str, **overrides: object) -> DictConfig:
+    """Repository configs resolved as a run resolves them, with no model behind the policy."""
     return GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.merge(
                 GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
-                {"config_paths": [str(ROOT / config_path)], **overrides},
+                {"config_paths": [str(ROOT / path) for path in config_paths], **overrides},
             ),
             skip_load_from_cli=True,
             skip_load_from_dotenv=True,
@@ -594,6 +594,100 @@ def test_a_harness_setting_never_carries_url_credentials() -> None:
     assert all(secret not in record.model_dump_json() for secret in ("hunter2", "sk-wrapped", "sk-own"))
 
 
+_OSWORLD = "responses_api_agents/osworld_agent/configs/osworld_agent.yaml"
+
+
+@pytest.mark.parametrize(
+    ("config_paths", "agent_server", "harness"),
+    [
+        # NeMo Fabric selects its harness with `adapter_id`, in its own settings or in a wrapper's `agent_kwargs`.
+        (
+            ["environments/nemo_fabric_deepagents_math/config.yaml"],
+            "nemo_fabric_deepagents_math_agent",
+            {"adapter_id": "nvidia.fabric.langchain.deepagents"},
+        ),
+        (
+            ["benchmarks/deepsearchqa/configs/deepsearchqa_nemo_fabric_deepagents.yaml"],
+            "deepsearchqa_agent",
+            {"agent": "deepagents", "adapter_id": "nvidia.fabric.langchain.deepagents"},
+        ),
+        # OSWorld's overlays select a runner.
+        (
+            [_OSWORLD, "benchmarks/osworld/configs/osworld_agent_prompt.yaml"],
+            "osworld_simple_agent",
+            {"runner_name": "prompt_agent"},
+        ),
+        (
+            [_OSWORLD, "benchmarks/osworld/configs/osworld_agent_pointer.yaml"],
+            "osworld_simple_agent",
+            {"runner_name": "pointer_agent"},
+        ),
+        # `harbor_agent_general` names its one Harbor agent in `job.agents` and pins its version in `kwargs`...
+        (
+            ["benchmarks/skill_trigger/configs/codex/config.yaml"],
+            "harbor_agent_general",
+            {
+                "harbor_agent_import_path": "benchmarks.skill_trigger.profiles:CodexCompat",
+                "harbor_agent_version": "0.156.1",
+            },
+        ),
+        (
+            ["benchmarks/skill_trigger/configs/hermes/config.yaml"],
+            "harbor_agent_general",
+            {
+                "harbor_agent_import_path": "benchmarks.skill_trigger.profiles:HermesCompat",
+                "harbor_agent_version": "v0.22.2",
+            },
+        ),
+        # ... or in the `harbor_agent` field that `job` replaces.
+        (["benchmarks/openthoughts_tblite/config.yaml"], "openthoughts_tblite", {"harbor_agent_name": "terminus-2"}),
+    ],
+)
+def test_a_wrapper_agent_records_the_harness_its_config_selects(
+    config_paths: list[str], agent_server: str, harness: dict[str, str]
+) -> None:
+    assert provenance.build_provenance(_resolve(*config_paths)).agent_servers[agent_server].harness == harness
+
+
+def test_a_fabric_adapter_is_recorded_without_the_api_key_beside_it() -> None:
+    agent = {"adapter_id": "nvidia.fabric.mini-swe-agent", "model_api_key": "sk-fabric-key"}
+    config = _resolve(
+        "environments/nemo_fabric_deepagents_math/config.yaml",
+        nemo_fabric_deepagents_math_agent={"responses_api_agents": {"nemo_fabric_agent": agent}},
+    )
+
+    record = provenance.build_provenance(config)
+
+    assert record.agent_servers["nemo_fabric_deepagents_math_agent"].harness == {
+        "adapter_id": "nvidia.fabric.mini-swe-agent"
+    }
+    assert "sk-fabric-key" not in record.model_dump_json()
+
+
+def test_a_harbor_agent_records_its_name_and_version_but_no_other_kwarg_or_env() -> None:
+    harbor_agent = {
+        "name": "codex",
+        "kwargs": {"version": "0.156.1", "api_key": "sk-kwargs"},
+        "env": {"OPENAI_API_KEY": "sk-env"},
+    }
+    config = {
+        "job_agent": {"responses_api_agents": {"harbor_agent_general": {"job": {"agents": [harbor_agent]}}}},
+        "field_agent": {"responses_api_agents": {"harbor_agent_general": {"harbor_agent": harbor_agent}}},
+        "flat_agent": {
+            "responses_api_agents": {
+                "harbor_agent": {"harbor_agent_name": "codex", "harbor_agent_kwargs": harbor_agent["kwargs"]}
+            }
+        },
+    }
+
+    record = provenance.build_provenance(config)
+
+    assert {name: agent.harness for name, agent in record.agent_servers.items()} == {
+        name: {"harbor_agent_name": "codex", "harbor_agent_version": "0.156.1"} for name in config
+    }
+    assert all(secret not in record.model_dump_json() for secret in ("sk-kwargs", "sk-env"))
+
+
 def test_a_no_serve_collection_records_the_head_servers_agent_servers(tmp_path: Path) -> None:
     """`gym eval run --no-serve` holds no agent server entries; the running head server's config does."""
     head_config = _resolve("benchmarks/gpqa/config.yaml")
@@ -611,6 +705,46 @@ def test_a_no_serve_collection_records_the_head_servers_agent_servers(tmp_path: 
     }
 
 
+# A collection config that names a model server of its own but no agent server.
+_COLLECTION_WITH_A_MODEL_SERVER = {
+    "local_model": {"responses_api_models": {"openai_model": {"openai_model": "gpt-6-luna"}}}
+}
+
+
+def test_a_no_serve_collection_with_its_own_model_server_records_the_head_servers_agent_servers(
+    tmp_path: Path,
+) -> None:
+    head_config = _resolve("benchmarks/gpqa/config.yaml")
+    materialized_path_for(tmp_path / "rollouts.jsonl").write_text("{}\n")
+
+    path = provenance.write_run_provenance(
+        tmp_path / "rollouts.jsonl", _COLLECTION_WITH_A_MODEL_SERVER, model_server_config=lambda: head_config
+    )
+
+    written = orjson.loads(path.read_bytes())
+    assert written["agent_servers"]["gpqa_mcqa_simple_agent"]["agent_type"] == "simple_agent"
+    # The served models stay the ones the collection names.
+    assert list(written["served_models"]) == ["local_model"]
+
+
+def test_a_head_server_that_cannot_name_the_agent_servers_leaves_the_record_available(tmp_path: Path) -> None:
+    def unreachable() -> dict:
+        raise HeadServerUnreachableError("Could not connect to the head server at http://10.0.0.1:11000")
+
+    materialized_path_for(tmp_path / "rollouts.jsonl").write_text("{}\n")
+    path = provenance.write_run_provenance(
+        tmp_path / "rollouts.jsonl", _COLLECTION_WITH_A_MODEL_SERVER, model_server_config=unreachable
+    )
+
+    written = orjson.loads(path.read_bytes())
+    assert (written["status"], written["agent_servers"], list(written["served_models"])) == (
+        "available",
+        {},
+        ["local_model"],
+    )
+    assert "10.0.0.1" not in path.read_text()
+
+
 # `*_version` settings of agent servers that version something other than the harness.
 _NOT_HARNESS_VERSIONS = {"exact_trace_transport_version"}
 
@@ -620,6 +754,8 @@ def test_every_harness_version_a_repository_config_pins_is_recorded() -> None:
     for pattern in (
         "benchmarks/**/*.yaml",
         "environments/**/*.yaml",
+        "environment_servers/*/configs/**/*.yaml",
+        "nemotron_recipes/**/*.yaml",
         "resources_servers/*/configs/**/*.yaml",
         "responses_api_agents/*/configs/**/*.yaml",
     ):

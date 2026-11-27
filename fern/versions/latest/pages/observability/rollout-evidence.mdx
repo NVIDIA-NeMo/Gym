@@ -385,9 +385,12 @@ produced it. Each entry holds:
 
 - `agent_type`: the key under `responses_api_agents`, such as `opencode_agent` or `simple_agent`.
 - `harness`: the settings that name the harness a wrapper agent runs (`agent` for
-  `harness_exa_search`, `agent_framework` for `swe_agents`) and that pin the harness version (such
-  as `opencode_version`), read from the agent server's settings and from its `agent_kwargs`. A
-  version the config does not pin is the agent's default at `gym_commit`.
+  `harness_exa_search`, `agent_framework` for `swe_agents`, `adapter_id` for `nemo_fabric_agent`,
+  `runner_name` for `osworld_agent`) and that pin the harness version (such as `opencode_version`),
+  read from the agent server's settings and from its `agent_kwargs`. A Harbor wrapper records the
+  Harbor agent it runs as `harbor_agent_name` or `harbor_agent_import_path`, and the version pinned
+  in that agent's `kwargs.version` as `harbor_agent_version`. A version the config does not pin is
+  the agent's default at `gym_commit`.
 - `model_server`: the name of the model server the agent calls, a key of `served_models`.
 
 ```json
