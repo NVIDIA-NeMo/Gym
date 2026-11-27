@@ -10,5 +10,7 @@ stem_judge:
       verdict_format: json
       box_parser: last_command
       boxed_judge_input: box
+      share_inflight_answer_judgments: true
+      strip_boxed_answer_instruction: true
       # Set math_verify: {} to enable a unit-preserving, bidirectional check.
       verified: false

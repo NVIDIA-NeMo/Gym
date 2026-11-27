@@ -63,7 +63,9 @@ failure and the row is masked (`mask_sample`) instead of scored.
 - **Question:** the last user message. A content list contributes its text
   blocks. `question_extract_regex` (or `extract_problem_from_prompt`, which
   strips a fixed instruction preamble ending in `Answer: {your final answer}`)
-  narrows it to the problem.
+  narrows it to the problem. The question-bank preset also removes the trailing
+  boxed-answer instruction appended by its rollout templates. Original task
+  requirements and the policy's stored input are preserved.
 - **Reference:** `expected_answer`. The prompt asks the judge to compare with
   it, but a judge can still overrule a reference that contradicts the question
   itself (in a smoke test, an inverted explanation reference was judged a typo). The prompts put it on a line of its own, so
@@ -102,6 +104,8 @@ should usually be `free`. Other row fields are kept in the verify response. See
 | `max_answer_chars` | `16000` | Applies whenever the judge sees the whole final answer. |
 | `rubric_reward`, `rubric_pass_fraction` | `fraction`, `1.0` | |
 | `extract_problem_from_prompt`, `question_extract_regex` | off | See "What the judge sees". A regex that does not compile fails at startup. |
+| `strip_boxed_answer_instruction` | off | Remove the question-bank rollout instruction from the judge's question. Enabled in the question-bank preset. |
+| `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
 | `generation_log_dir`, `generation_log_filename` | `null`, `stem_judge_generations.jsonl` | One JSONL record per rollout, with the status, what the judge saw, and its output. Each server process writes `<name>.<host>.<pid>.jsonl`; a directory that cannot be written fails startup. |
 
 The shipped defaults are the setup the offline STEM judge study measured:
