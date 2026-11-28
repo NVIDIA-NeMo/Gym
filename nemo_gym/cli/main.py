@@ -944,6 +944,12 @@ def _job_info(args: argparse.Namespace, overrides: list[str]) -> None:
 
 def _eval_run(args: argparse.Namespace, overrides: list[str]) -> None:
     target = getattr(args, "target", None)
+    if target and target.startswith("inspect:"):
+        # An Inspect AI task reference: list its samples as rows, then run end to end.
+        from nemo_gym.cli.eval import run_inspect_target
+
+        run_inspect_target(args, overrides)
+        return
     if target:
         # A task folder or `harbor:<dataset>` reference: prepare it, then run end to end.
         from nemo_gym.cli.eval import run_target
@@ -1002,7 +1008,8 @@ def _eval_export(args: argparse.Namespace, overrides: list[str]) -> None:
     dispatch("nemo_gym.cli.eval:export_run", [f"+exporter={exporter}", *overrides])
 
 
-# `gym eval run <target>`: a Harbor task folder, a folder of task folders, or `harbor:<dataset>[@<version>]`.
+# `gym eval run <target>`: a Harbor task folder, a folder of task folders, `harbor:<dataset>[@<version>]`, or an
+# Inspect AI task reference (`inspect:<package>/<task>`).
 # Register-only: the target is consumed by `_eval_run`, not translated to a Hydra override.
 TASK_TARGET = Flag(
     register=lambda p: p.add_argument(
@@ -1011,7 +1018,8 @@ TASK_TARGET = Flag(
         metavar="TARGET",
         help=(
             "Harbor task folder, folder of task folders, `harbor:<dataset>[@<version>]` hub reference, or the "
-            "name of a committed entry under environments/harbor/ (e.g. terminal_bench_4) after `gym dataset pull`. "
+            "name of a committed entry under environments/harbor/ (e.g. terminal_bench_4) after `gym dataset pull`; "
+            "or an Inspect AI task, `inspect:<package>/<task>` or `inspect:<file.py>@<task>`. "
             "Existing folders (including expanded ~user paths) and explicit ./, ../, /, or ~/ paths "
             "take precedence over Hydra overrides. Prefix an ambiguous relative path with ./; "
             "otherwise key=value and ~key are configuration overrides."
@@ -2681,7 +2689,7 @@ def _extra_roots_from_search_dir(search_dirs: list[str] | None):
 def _is_positional_hydra_override(token: str) -> bool:
     # Explicit paths and existing folders win, even when '=' or '~' also fits Hydra's grammar.
     # Do not treat '/' inside an override value or a deletion's config-group name as a path prefix.
-    if token == "~" or token.startswith(("./", "../", "/", "~/", "harbor:")):
+    if token == "~" or token.startswith(("./", "../", "/", "~/", "harbor:", "inspect:")):
         return False
     try:
         if Path(token).is_dir() or Path(token).expanduser().is_dir():
