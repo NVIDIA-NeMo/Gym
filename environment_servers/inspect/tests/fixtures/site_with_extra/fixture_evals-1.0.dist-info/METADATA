@@ -1,0 +1,8 @@
+Metadata-Version: 2.1
+Name: fixture_evals
+Version: 1.0
+Project-URL: Documentation, https://docs.example.com/fixture-evals/
+Project-URL: Source Code, https://example.com/org/fixture-evals
+Provides-Extra: arithmetic
+Provides-Extra: unrelated
+Requires-Dist: sympy; extra == "arithmetic"
