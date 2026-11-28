@@ -196,16 +196,14 @@ class TestFernDocsLinks(unittest.TestCase):
 
                 self.assertIn(f'<Card title="{title}" href="/model-server/model-call-capture">', index)
 
-    def test_development_setup_uses_supported_cold_start_docs_command(self):
-        guide = read("fern/versions/latest/pages/contribute/development-setup.mdx")
+    def test_contributing_uses_supported_cold_start_docs_command(self):
+        guide = read("CONTRIBUTING.md")
 
-        self.assertNotIn("`fern docs dev` from the repository root", guide)
         self.assertIn("`make docs`", guide)
         self.assertIn(
             "For local documentation previews, ensure Node.js 22+ is installed.",
             guide,
         )
-        self.assertNotIn("(including npm)", guide)
         self.assertIn("`make docs-login`", guide)
         self.assertIn(
             "https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/README.md",

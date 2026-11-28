@@ -4,7 +4,7 @@ Unified root instructions for AI coding assistants (Cursor, Claude, Codex, OpenC
 
 `CLAUDE.md` is a symlink to this file so Claude Code and other tools share one source of truth.
 
-Humans: see [Development Setup → Use of AI and LLM Tools](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup#use-of-ai-and-llm-tools) (maintainer response policy) and [Agent Skills](https://docs.nvidia.com/nemo/gym/latest/contribute/agent-skills).
+Humans: see [CONTRIBUTING.md → Use of AI and LLM Tools](CONTRIBUTING.md#use-of-ai-and-llm-tools) (maintainer response policy) and [Agent Skills](https://docs.nvidia.com/nemo/gym/latest/contribute/agent-skills).
 
 ## Quality bar
 

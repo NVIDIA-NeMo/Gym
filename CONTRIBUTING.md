@@ -46,6 +46,99 @@ Refer to the [RL Framework Integration Guide](https://docs.nvidia.com/nemo/gym/l
   `needs-review` when the PR is ready. If you cannot apply labels, list the
   proposed labels in the PR body for a maintainer.
 
+### Development Workflow
+
+For a small, self-contained change, open a single PR:
+
+1. Create a feature branch: `git checkout -b <username>/<feature>`
+2. Make changes with tests.
+3. Run the [local checks](#continuous-integration-ci) that apply to your diff.
+4. Commit with sign-off: `git commit -s -m "Your message"`
+5. Push and open a PR, and ensure all CI checks pass.
+6. Address review feedback and iterate.
+
+### Stacked Pull Requests
+
+For larger changes, NeMo Gym uses [GitHub Stacked PRs](https://github.github.com/gh-stack/): a chain of branches where each PR targets the branch below it, so each layer is reviewed as its own focused diff. See GitHub's [Stacked PRs overview](https://github.github.com/gh-stack/) for the concept and PR UI; the mechanics of the `gh stack` CLI in this repo follow.
+
+#### Prerequisites
+
+Install the [GitHub CLI](https://cli.github.com/) (`gh`) v2.0 or later, the `gh stack` extension, and the agent skill:
+
+```bash
+gh extension install github/gh-stack
+gh skill install github/gh-stack gh-stack   # vendored under .agents/skills/gh-stack/; this installs it for your agent
+```
+
+> [!WARNING]
+> `gh stack` requires OAuth. Personal Access Tokens are rejected during the private preview. If `gh auth status` shows a `github_pat_…` token, `submit`/`push`/`sync` fail with exit code 9. Re-authenticate with the web flow: `gh auth login`, then GitHub.com, HTTPS, "Login with a web browser".
+
+A stack is created in the repo you push to, and that repo must have the preview enabled, so push your branches to the remote that points at `NVIDIA-NeMo/Gym`. That needs write access to the repository; from a fork, open a single PR instead. With multiple remotes, set the target once (or pass `--remote <name>` on each command) and enable conflict memory so commands do not prompt:
+
+```bash
+git config remote.pushDefault upstream   # the remote pointing at NVIDIA-NeMo/Gym
+git config rerere.enabled true
+```
+
+#### Create a Stack
+
+Build the stack bottom-up, one logical change per branch, where each branch depends on the one below it. Keep a contribution self-contained (land code together with its tests in a single PR) and stack genuinely dependent follow-ups, such as documentation, on top.
+
+```bash
+# Bottom layer: the contribution (resources server, agent config, and its tests) as one branch.
+gh stack init -p <user>/my-env contribution
+git add resources_servers/my_env/
+git commit -s -m "feat: add my_env environment and tests"
+
+# Next layer: a follow-up that depends on the contribution above.
+gh stack add docs
+git add fern/versions/latest/pages/environment-tutorials/my-env.mdx
+git commit -s -m "docs: document my_env"
+
+# Push every branch and open a draft PR per layer (--auto titles them).
+gh stack submit --auto
+
+# Inspect the result (always --json; bare `view` opens a TUI).
+gh stack view --json
+```
+
+`submit` sets each PR's base to the branch below it and links them as a stack on GitHub. Run every `gh stack` command non-interactively: pass branch names to `init`/`add`/`checkout`, `--auto` to `submit`, and `--json` to `view`. Without these flags the commands prompt or open a TUI and hang.
+
+#### Update a Stack
+
+Make a change on the branch it belongs to, then rebase the layers above it:
+
+```bash
+gh stack down              # or: gh stack checkout <branch|pr-number>
+git add <files> && git commit -s -m "..."
+gh stack rebase --upstack  # replay the layers above onto the change
+gh stack push
+```
+
+After a PR merges, sync to fast-forward the trunk and rebase the rest of the stack:
+
+```bash
+gh stack sync --prune      # fetch, rebase, push, drop merged branches
+```
+
+On a rebase conflict (exit code 3), resolve the listed files, `git add` them, then `gh stack rebase --continue` (or `--abort`). Merging is done from the GitHub PR UI; CLI merge is not supported yet.
+
+#### Command Reference
+
+The vendored skill (`.agents/skills/gh-stack/SKILL.md`) carries the full reference, exit codes, and non-interactive rules for agents.
+
+| Task | Command |
+|------|---------|
+| Start a stack | `gh stack init -p <prefix> <branch>` |
+| Add a layer | `gh stack add <suffix>` |
+| Push and open PRs | `gh stack submit --auto` |
+| Inspect state | `gh stack view --json` |
+| Navigate | `gh stack up` / `down` / `top` / `bottom` |
+| Rebase after a lower-layer edit | `gh stack rebase --upstack` |
+| Sync after merges | `gh stack sync --prune` |
+
+See the [gh-stack documentation](https://github.github.com/gh-stack/) for the full feature set.
+
 ## Use of AI and LLM Tools
 
 We encourage contributors to use AI coding assistants (Cursor, Claude, Codex, OpenCode, and similar)
@@ -56,9 +149,18 @@ accountability.
 maintainer review burden. You are responsible for every line of code you submit, regardless of
 whether you or an AI tool wrote it.
 
-Refer to [`AGENTS.md`](./AGENTS.md) for the quality bar (shared by humans and coding agents), and to
-[Use of AI and LLM Tools](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup#use-of-ai-and-llm-tools)
-for how maintainers handle low-effort submissions.
+The quality bar for PRs (focused diffs, real rollouts for environment and agent work, CI-aligned local checks, substantive tests) lives in [`AGENTS.md`](./AGENTS.md), so coding agents and humans share one source of truth. The vetted agent skills are under [`.agents/skills/`](./.agents/skills/).
+
+### When We Request Changes
+
+When a pull request or issue appears to be a low-effort, AI-generated submission, maintainers will request changes and explain what needs to improve. If the feedback goes unaddressed, or the contribution is clearly unreviewed bulk output with no path to the quality bar, it may be closed. Common indicators that prompt a change request include:
+
+- Boilerplate or generic code that ignores project conventions
+- PRs that do not pass CI or pre-commit checks
+- Descriptions or comments that are clearly unreviewed LLM output
+- Bulk "improvements" with no corresponding issue or discussion
+
+This is not about policing tool usage. It is about maintaining the quality bar that the community and maintainers depend on.
 
 ## Licensing of Contributions
 
@@ -85,8 +187,6 @@ submitting a contribution, you agree that:
   `resources_servers/toolsandbox/tool_sandbox/VENDORING.md` for a worked example.
 
 ## Development Setup
-
-For complete development setup, CI/CD requirements, DCO sign-off, and troubleshooting, refer to the [Development Setup Guide](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup.html).
 
 External contributors should fork Gym, clone their fork as `origin`, and add
 `NVIDIA-NeMo/Gym` as `upstream`. Contributors with repository write access may
@@ -139,18 +239,89 @@ gym dev test
 `wandb`, but not `telemetry` or `openshell`. The `vllm` extra is not required for
 these unit tests.
 
+To work on servers that use Ray, or run the Ray-dependent unit tests, add `--extra ray` to `uv sync`.
+
+Two more commands help while developing:
+
+```bash
+coverage html      # HTML coverage report after `gym dev test`
+gym env resolve    # print the config as NeMo Gym resolves it
+```
+
 Cloning a public repository over HTTPS needs no GitHub credentials. If you have
 an SSH key registered with GitHub, you can use `git@github.com:OWNER/Gym.git`
 instead, replacing `OWNER` with your username or `NVIDIA-NeMo` as appropriate.
 
-**Important:** All commits must be signed off under the DCO (`-s`).
-Cryptographic signing (`-S`) is optional:
+## DCO and Commit Signing
+
+All NeMo Gym contributions require DCO sign-off (`git commit -s`). Cryptographic commit signing (SSH or GPG, `-S`) is optional and not enforced by CI.
+
+### Quick Setup (required)
 
 ```bash
-git commit -s -m "Your commit message"
+# Set your identity (use your GitHub email)
+git config --global user.name "Your Name"
+git config --global user.email "your@github-email.com"
 ```
 
-If DCO checks fail after you have already pushed, see the [Development Setup Guide](https://docs.nvidia.com/nemo/gym/main/contribute/development-setup#dco-and-commit-signing). Force-pushing is disallowed on branches in the upstream repo; for fork branches, use `--force-with-lease` only if your fork allows it, otherwise push the signed history to a new branch.
+Every commit must be signed off with `-s`:
+
+```bash
+git add .
+git commit -s -m "Your commit message"
+
+# The -s flag adds this line automatically:
+# Signed-off-by: Your Name <your@email.com>
+```
+
+In VS Code or Cursor, you can set `"git.alwaysSignOff": true` so the IDE adds the trailer for you.
+
+### Troubleshooting DCO
+
+If the DCO check reports a missing sign-off and you have not pushed yet:
+
+```bash
+# Fix the last commit
+git commit --amend -s --no-edit
+
+# Fix multiple local commits
+git rebase --signoff HEAD~3  # Adjust number as needed
+```
+
+The commands below use `origin/main` as the base. If you work from a fork, `origin` is your fork, so use `upstream/main` instead.
+
+If you already pushed to your PR branch: force-pushing is disallowed on branches in the upstream `NVIDIA-NeMo/Gym` repo. If your PR branch is in a fork and your fork allows force pushes, you can re-sign commits locally and push with `--force-with-lease`; otherwise, push the signed history to a new branch and update the PR.
+
+```bash
+# Option 1: Re-sign commits locally, then push to a new branch and update your PR
+git rebase --signoff origin/main
+git push origin HEAD:your-user/your-feature-dco-fix
+
+# Option 2: Squash into one signed commit on a fresh branch
+git checkout -b your-feature-dco-fix origin/main
+git merge --squash your-feature-branch
+git commit -s -m "Your commit message"
+git push -u origin your-feature-dco-fix
+
+# Option 3 (forks only): Re-sign and force-push to the same branch
+git rebase --signoff origin/main
+git push --force-with-lease
+```
+
+### Optional: Cryptographic Commit Signing (SSH or GPG)
+
+Not required for merge. If you want GitHub to show commits as "Verified":
+
+```bash
+# SSH signing (recommended)
+git config --global commit.gpgsign true
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+```
+
+Add the same public key in [GitHub Settings → SSH and GPG keys](https://github.com/settings/keys) as a Signing Key, then commit with `-s` as usual (add `-S` only if you want to force a signed commit from the CLI).
+
+For GPG instead of SSH: generate a key, set `user.signingkey` to the key ID, leave `gpg.format` unset, and upload the public key under GitHub GPG keys.
 
 ## Code, Documentation, and Tests
 
@@ -171,7 +342,7 @@ If DCO checks fail after you have already pushed, see the [Development Setup Gui
   information, including internal URLs, employee filesystem paths, private
   dataset or checkpoint details, or personal access contacts. Before merge,
   review docs, comments, scripts, configs, example data, logs, and screenshots
-  against the [public repository content guidelines](https://docs.nvidia.com/nemo/gym/main/contribute/development-setup#public-repository-content).
+  against the [public repository content guidelines](#public-repository-content).
 - Every change must assess whether tests and documentation need updating. State
   what was added or changed, or record a justified `N/A` in the PR body.
   Significant user-facing features should document their motivation,
@@ -185,6 +356,37 @@ If DCO checks fail after you have already pushed, see the [Development Setup Gui
   tests. Add compatibility aliases, migration notes, or documentation redirects
   when users may still depend on the previous name.
 
+### Contributing Documentation
+
+You do not need Fern dashboard org membership to contribute docs.
+
+1. Edit MDX under `fern/versions/latest/pages/`.
+2. If you add a page that is not auto-discovered, update the bleeding-edge nav in [`fern/versions/main.yml`](./fern/versions/main.yml). Folders mounted with `title-source: frontmatter` usually pick up new pages automatically; otherwise add a `- page:` entry under the right section. See the [Fern docs README](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/README.md) and the `nemo-gym-docs` skill.
+3. Open a pull request from a fork or branch.
+4. Rely on CI: `fern check` and the automatic Fern preview comment use the repository `DOCS_FERN_TOKEN`, including for fork PRs.
+
+To test documentation locally, follow the [Fern docs README](./fern/README.md):
+
+- For local documentation previews, ensure Node.js 22+ is installed.
+- From the repository root, run `make docs-login` once to provision and authenticate Fern.
+- From the repository root, run `make docs` to generate the API reference and start the local preview.
+- After the initial generation, prose-only changes can use `cd fern && npm run dev`.
+
+If the docs check fails, the common causes are missing docstrings in public functions, broken Markdown links in the README or tutorials, and invalid MDX syntax.
+
+Full `make docs` and library autodoc (`fern docs md generate`) may require membership in the Fern `nvidia` organization if you hit `HTTP 403: User does not belong to organization`. To request it, open a [GitHub issue](https://github.com/NVIDIA-NeMo/Gym/issues/new/choose) on NVIDIA-NeMo/Gym. Suggested title: `Fern nvidia org access request`. Add the `community-request` label if you can, and say you need Fern dashboard membership for local autodoc. Maintainers triage the request. NVIDIA employees with NVIDIA Slack can also ask in `#fern`; that channel is not required for external contributors.
+
+### Public Repository Content
+
+NeMo Gym's repository and documentation site are public. Do not include NVIDIA internal or confidential information. Before merging, authors and reviewers must check documentation, code comments, scripts, configs, example data, logs, and screenshots for information that is not approved for public release:
+
+- Keep internal hostnames and URLs, private repository and issue links, employee filesystem paths, deployment identifiers, and non-public dataset or checkpoint details in approved private systems. Use portable paths, placeholders, or documented public resources in repository examples.
+- Do not name individuals or publish personal handles or email addresses as contacts for credentials, access approvals, restricted artifacts, or internal support. Use a team-owned support route approved for public use.
+- Give readers a public entry point, such as [maintainer issues](https://github.com/NVIDIA-NeMo/Gym/issues/new/choose), for general setup questions. Keep internal access instructions in private systems; exchange credentials and restricted policy contents through approved private channels.
+- Use placeholders or environment-variable references for credentials, and review copied output and screenshots for secrets or internal details.
+
+Preserve public contributor attribution and required license notices. Document access restrictions accurately without exposing the restricted material.
+
 ## Dependencies
 
 - Declare each new import in the narrowest appropriate dependency file. Keep
@@ -196,11 +398,39 @@ If DCO checks fail after you have already pushed, see the [Development Setup Gui
   with Apache-2.0.
 - When root dependency resolution changes, run `uv lock` and commit both
   `pyproject.toml` and `uv.lock`. Run the focused install and tests for the code
-  path that imports the dependency.
+  path that imports the dependency. Then update the component locks as described in
+  [Component Dependencies and Locks](#component-dependencies-and-locks).
 - Guard or defer optional imports so the base package remains importable, and
   raise an actionable error when the integration is selected without its
   extra. Skip tests only when they genuinely require an unavailable optional
   dependency or external tool.
+
+### Component Dependencies and Locks
+
+Each component (a resources server, agent server or model server) is an independent project with a committed `pyproject.toml` and `uv.lock`. When a server starts, NeMo Gym sets up that component's own virtual environment with `uv sync --locked --inexact`; stale committed locks fail that component setup. This is separate from the contributor install in [Development Setup](#development-setup). The uv 0.13.4 minimum stated there also brings the corrected certificate trust store. Custom components and new scaffolds without a lock retain dependency resolution from their `pyproject.toml` or `requirements.txt`.
+
+Select optional extras per component in the environment configuration (paths are `<server_type>/<component>`):
+
+```yaml
+component_extras:
+  resources_servers/interactive_browser: [lexmount]
+  responses_api_agents/haystack_agent: [example-tools]
+```
+
+Only the named component receives these extras. Component setup preserves additional packages already installed in the environment. To remove them, recreate the component venv or run an exact `uv sync --locked` with the selected extras.
+
+Parent OpenAI, Ray, provider, and telemetry requirements are verified after sync. When the committed lock cannot satisfy the parent's installed requirements, component setup resolves the component with those inherited requirements and rechecks the result. This compatibility path leaves the committed lock unchanged and reuses the compatible environment on later starts while the lock and parent contract match. Sync failures, inaccessible sources, and stale locks do not trigger this path.
+
+`UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, and `UV_INDEX` are supported: setup validates and exports the committed lock, then installs its pinned versions through the configured indexes. Mirror users must provide the locked distributions.
+
+After changing root dependencies or resolver policy, update all managed locks:
+
+```bash
+python scripts/component_locks.py --update
+python scripts/component_locks.py
+```
+
+Component exceptions to the root uv policy are recorded in `scripts/component-lock-policy.json`. The COMET-based `wmt_translation` and `longmt_eval` components use Transformers 4 and Hugging Face Hub below 1 to preserve COMET 2.2.7's supported encoder and download APIs. These isolated components explicitly replace the shared Transformers 5 floor; other components retain it. CI checks every lock on Linux and macOS, and `Nemo_CICD_Test` requires both checks to succeed.
 
 ## Continuous Integration (CI)
 
@@ -386,6 +616,25 @@ dispatch, with no change detection:
 - **Wheel install test** — builds the wheel, installs it in a fresh venv against a mock inference endpoint, and runs `ng_help`, `ng_dump_config`, `ng_init_resources_server`, `ng_run`, and `ng_collect_rollouts` end-to-end.
 - **Slack notification** — reports failures for eligible `main` or release refs;
   a manually dispatched run may disable notification.
+
+## Troubleshooting
+
+Tests fail locally but not in CI:
+
+- Check the Python version (3.13.14 or newer).
+- Install the extras from [Development Setup](#development-setup); the `dev` extra alone leaves some core tests failing or skipped.
+- Run in a clean environment.
+
+Async tests fail:
+
+- Use `pytest-asyncio` and mark async tests with `@pytest.mark.asyncio`.
+- Ensure fixtures clean up.
+
+Pre-commit hooks fail:
+
+- Run `pre-commit run --all-files` to run every hook by hand; hooks that rewrite files may fail the first run, so stage the changes and commit again.
+- `ruff check --fix .` fixes lint findings and `ruff format .` fixes formatting.
+- Add the copyright header to new files.
 
 ## Pull-request reviews
 
