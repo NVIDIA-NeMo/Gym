@@ -54,6 +54,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import MEDIA_DIRECTORY, SandboxStatus, SandboxTransferError, SandboxUnavailableError
+from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from responses_api_agents.pi_agent.app import (
     MCP_SETUP_ERROR_EXIT_CODE,
     PiAgent,
@@ -1034,7 +1035,7 @@ def finish_events(*, details, is_error=False, tool="resources_finish", with_bash
     return "\n".join(json.dumps([float(i), event]) for i, event in enumerate(recorded))
 
 
-async def test_finish_tool_ends_the_run_and_output_uses_gym_mcp_names(setup):
+async def test_finish_tool_ends_the_run_and_output_records_its_mcp_tool(setup):
     agent, sandbox = setup
     sandbox.events = finish_events(details={"terminal": True})
     grants = seed_with_tools(mcp_grant("web"), mcp_grant("resources"))
@@ -1043,11 +1044,9 @@ async def test_finish_tool_ends_the_run_and_output_uses_gym_mcp_names(setup):
     assert response.status == "completed"
     assert response.error is None
     assert "stop_reason" not in response.metadata
-    # The granted prefix becomes Gym's MCP naming, and Pi's own tools keep their names.
-    assert [item.name for item in response.output if item.type == "function_call"] == [
-        "bash",
-        "mcp__resources__finish",
-    ]
+    # The response keeps the names the model called and records the grant and tool behind the granted one.
+    assert [item.name for item in response.output if item.type == "function_call"] == ["bash", "resources_finish"]
+    assert recorded_mcp_tool_identities(response) == {"resources_finish": ("resources", "finish")}
     close = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     # Observations keep the names the model saw and record the run as completed.
     assert "resources_finish" in json.dumps(close.agent_observations.model_dump(mode="json"))
@@ -2420,9 +2419,10 @@ async def test_pinned_pi_ends_the_run_on_finish(setup, tmp_path, monkeypatch, ca
     # The server records only the complete finish call, and no model call follows it.
     assert run.calls == [{"paths": paths}]
     assert len(run.requests) == len(replies)
-    assert [item.name for item in response.output if item.type == "function_call"] == ["mcp__resources__finish"] * len(
+    assert [item.name for item in response.output if item.type == "function_call"] == ["resources_finish"] * len(
         replies
     )
+    assert recorded_mcp_tool_identities(response) == {"resources_finish": ("resources", "finish")}
     # Pi's agent_end carries the terminal tool result, so the invocation record agrees with the response.
     records = run.close.agent_observations.records
     assert [record.status for record in records if record.kind == "agent_invocation"] == ["completed"]

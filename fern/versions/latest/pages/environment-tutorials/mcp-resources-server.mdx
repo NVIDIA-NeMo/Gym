@@ -334,7 +334,7 @@ gym eval run --no-serve \
     --output results/workplace_claude_rollouts.jsonl
 ```
 
-A correct rollout shows Claude Code calling `mcp__workplace_assistant__*` tools (e.g. `mcp__workplace_assistant__email_reply_email`) and a `reward` of `1.0`. `/verify` scores MCP and HTTP trajectories identically: when the flag is on, the verify endpoint is wrapped at startup to normalize MCP-namespaced tool-call names (`mcp__workplace_assistant__email_reply_email` → `email_reply_email`) for scoring only, while the persisted rollout keeps the names the model actually emitted.
+A correct rollout shows Claude Code calling `mcp__workplace_assistant__*` tools (e.g. `mcp__workplace_assistant__email_reply_email`) and a `reward` of `1.0`. `/verify` scores MCP and HTTP trajectories identically: when the flag is on, the verify endpoint is wrapped at startup to normalize MCP-namespaced tool-call names (`mcp__workplace_assistant__email_reply_email` → `email_reply_email`) for scoring only, while the persisted rollout keeps the names the model actually emitted. Other harnesses name MCP tools differently (OpenClaw `<server>__<tool>`, OpenCode `<server>_<tool>`): their adapters record the server and tool behind each emitted name in the response's `nemo_gym_mcp_tool_identities` metadata, and the same wrapper scores the recorded tool.
 
 ### The weather server runs the same way
 

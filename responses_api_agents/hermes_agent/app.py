@@ -49,7 +49,7 @@ from nemo_gym.agents import (
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
-from nemo_gym.agents.mcp_tool_names import MCPToolNaming, name_mcp_tool_calls
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -275,9 +275,9 @@ _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
 # Hermes names an MCP tool ``mcp__<server>__<tool>`` and replaces every character outside ``[A-Za-z0-9_]`` with "_" in
-# both parts; a tool name keeps that replacement. Hermes shortens a name longer than 64 characters with a hash suffix,
-# and such a name stays as Hermes wrote it.
-HERMES_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_]")
+# both parts (mcp_prefixed_tool_name in tools/mcp_tool_schema.py); a tool name keeps that replacement. Hermes
+# shortens a name longer than 64 characters to 64 with a hash suffix, and such a name is not resolved.
+HERMES_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_]", max_length=64)
 
 
 # if ray close sys.stderr mid-request, write to the original fd
@@ -860,8 +860,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
         response = self.report_outcome(response, result)
         if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
             response = response.model_copy(update={"status": "incomplete", "error": None})
-        # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
-        name_mcp_tool_calls(response.output, HERMES_MCP_NAMING, [access.name for access in mcp_accesses])
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        record_mcp_tool_identities(response, HERMES_MCP_NAMING, [access.name for access in mcp_accesses])
         response.metadata = {
             **(response.metadata or {}),
             "harness_execution": "sandbox",

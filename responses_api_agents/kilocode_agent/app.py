@@ -50,6 +50,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
 )
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -89,6 +90,10 @@ from responses_api_agents.kilocode_agent.setup_kilocode import ensure_kilo
 
 
 LOG = logging.getLogger(__name__)
+
+# Kilo names an MCP tool ``<server>_<tool>``, writing every character outside ``[a-zA-Z0-9_-]`` of either part as
+# "_" (toolName in Kilo's kilocode/mcp/tool-id.ts).
+KILO_MCP_NAMING = MCPToolNaming(separator="_", unsafe=r"[^a-zA-Z0-9_-]")
 
 
 def _think_message(index: int, text: str) -> NeMoGymResponseOutputMessage:
@@ -959,6 +964,12 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
             "kilo_version": str(self.config.kilo_version),
             AGENT_TIMEOUT_METADATA_KEY: str(timeout),
         }
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        # A static kilo_config server is listed too, so its tools are not taken for a grant's.
+        static = self.config.kilo_config.get("mcp") or {}
+        grants = [access.name for access in self._mcp_grants(state.request)]
+        servers = [*(name for name in static if name not in grants), *grants]
+        record_mcp_tool_identities(response, KILO_MCP_NAMING, servers)
         if artifacts.usage is not None:
             response.usage = artifacts.usage.model_copy(deep=True)
         else:

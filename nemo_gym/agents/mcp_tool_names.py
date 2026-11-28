@@ -13,23 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Map the names harnesses give MCP tools back to the MCP server and tool they stand for.
+"""Record which MCP server and tool each harness tool name of a response stands for.
 
 Each harness shows its model an MCP tool under its own name (Claude Code ``mcp__<server>__<tool>``, OpenClaw
-``<server>__<tool>``, older Hermes ``mcp_<server>_<tool>``). A verifier knows only the tool's own name, so an
-agent adapter declares its harness's scheme as an `MCPToolNaming` and renames the MCP calls of a response to
-Gym's ``mcp__<server>__<tool>`` before verification; the resources server strips its own ``mcp__<server>__``
-prefix (`normalize_tool_name`).
+``<server>__<tool>``, OpenCode ``<server>_<tool>``). A verifier knows only the tool's own name. An agent adapter
+declares its harness's scheme as an `MCPToolNaming` and calls `record_mcp_tool_identities` on its response: the
+function calls keep the names the model emitted, and the response's metadata gains the (server, tool) of each
+emitted name. A resources server that serves its tools over MCP reads that record at ``/verify`` and shows its
+verifier the tool's own name; the stored rollout keeps the emitted names and the record.
 
 A name is resolved against the MCP servers Gym configured for the session, never by splitting it on a
 separator: ``mcp_workplace_assistant_email_reply_email`` has six places a pattern could cut it, and one server
-named ``workplace_assistant``.
+named ``workplace_assistant``. A name that two of the session's servers could have produced is not resolved.
 """
 
+import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
+
+from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.server_runtime.base_resources_server import MCP_TOOL_IDENTITIES_METADATA_KEY
 
 
 class MCPToolIdentity(NamedTuple):
@@ -38,55 +43,59 @@ class MCPToolIdentity(NamedTuple):
     server: str
     tool: str
 
-    @property
-    def gym_name(self) -> str:
-        """Gym's name for the tool in a trajectory, which the tool's resources server strips before verify."""
-        return f"mcp__{self.server}__{self.tool}"
-
 
 @dataclass(frozen=True, kw_only=True)
 class MCPToolNaming:
     """How a harness names an MCP tool for its model: ``<prefix><server><separator><tool>``.
 
-    ``unsafe`` is a regular expression for the server-name characters the harness writes as ``_``.
+    The harness writes a server's name with every character matching ``unsafe`` replaced by ``_``, or as
+    ``written_servers`` says: a function from the session's server names, in the order the harness was configured
+    with them, to the name the harness writes for each. A name of ``max_length`` characters or more may have been
+    cut by the harness and is not resolved.
     """
 
     prefix: str = ""
     separator: str
     unsafe: Optional[str] = None
-
-    def server_prefix(self, server: str) -> str:
-        """What every tool name of `server` starts with under this scheme."""
-        written = re.sub(self.unsafe, "_", server) if self.unsafe else server
-        return f"{self.prefix}{written}{self.separator}"
+    written_servers: Optional[Callable[[Sequence[str]], Mapping[str, str]]] = None
+    max_length: Optional[int] = None
 
     def resolve(self, name: str, servers: Iterable[str]) -> Optional[MCPToolIdentity]:
-        """The MCP tool a harness tool name stands for, or None for a tool of no server in `servers`.
+        """The MCP tool a harness tool name stands for, or None.
 
-        `servers` are the names the session's MCP servers were configured under. The longest matching server wins,
-        so a server whose name extends another's (``store`` and ``store_b``) keeps its own tools. Two servers can
-        still share a name when one serves ``b_x`` and the other is named ``<one>_b`` under a ``_`` separator; only
-        the servers' tool lists tell those apart, and adapters whose harness joins with ``_`` refuse such grants.
+        `servers` are the names the session's MCP servers were configured under, in configuration order. None is
+        the answer for a tool of no such server (the harness's own tools), for a name the harness may have cut,
+        and for a name that more than one server's prefix matches: two servers the harness writes alike, or
+        ``store`` serving ``b_x`` beside ``store_b`` serving ``x`` under a ``_`` separator. Only the servers' tool
+        lists tell those apart, and adapters whose harness joins with ``_`` refuse such grants at seed.
         """
-        for server in sorted(servers, key=len, reverse=True):
-            prefix = self.server_prefix(server)
+        if self.max_length is not None and len(name) >= self.max_length:
+            return None
+        servers = list(servers)
+        if self.written_servers is not None:
+            written = self.written_servers(servers)
+        else:
+            written = {server: re.sub(self.unsafe, "_", server) if self.unsafe else server for server in servers}
+        matches = []
+        for server in servers:
+            prefix = f"{self.prefix}{written[server]}{self.separator}"
             if name.startswith(prefix) and len(name) > len(prefix):
-                return MCPToolIdentity(server, name[len(prefix) :])
-        return None
+                matches.append(MCPToolIdentity(server, name[len(prefix) :]))
+        return matches[0] if len(matches) == 1 else None
 
 
-def name_mcp_tool_calls(output: Iterable[object], naming: MCPToolNaming, servers: Iterable[str]) -> None:
-    """Rename, in place, each function call in `output` that `naming` resolves to Gym's name for its MCP tool.
+def record_mcp_tool_identities(response: NeMoGymResponse, naming: MCPToolNaming, servers: Iterable[str]) -> None:
+    """Record in `response`'s metadata the MCP server and tool behind each function call `naming` resolves.
 
-    Other items, and calls of tools that belong to no server in `servers` (the harness's own tools), keep their
-    names. The model's own names stay in the captured model calls.
+    The calls keep the names the model emitted. Calls of tools that belong to no server in `servers` (the
+    harness's own tools) are not recorded, and a response without a resolved call is left as it is.
     """
     servers = list(servers)
-    if not servers:
-        return
-    for item in output:
-        if getattr(item, "type", None) != "function_call":
-            continue
-        identity = naming.resolve(item.name, servers)
-        if identity is not None:
-            item.name = identity.gym_name
+    identities = {}
+    for item in response.output if servers else []:
+        if getattr(item, "type", None) == "function_call" and item.name not in identities:
+            identity = naming.resolve(item.name, servers)
+            if identity is not None:
+                identities[item.name] = list(identity)
+    if identities:
+        response.metadata = {**(response.metadata or {}), MCP_TOOL_IDENTITIES_METADATA_KEY: json.dumps(identities)}

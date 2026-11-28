@@ -52,7 +52,7 @@ from nemo_gym.agents import (
     restrict_sandbox_network,
     stage_skills,
 )
-from nemo_gym.agents.mcp_tool_names import MCPToolNaming, name_mcp_tool_calls
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
@@ -101,7 +101,7 @@ from responses_api_agents.claude_code_agent.system_dependencies import system_de
 LOG = logging.getLogger(__name__)
 
 # Claude Code names an MCP tool ``mcp__<server>__<tool>``, writing every server-name character outside
-# ``[A-Za-z0-9_-]`` as "_". That is Gym's own naming for every server name without such a character.
+# ``[A-Za-z0-9_-]`` as "_" (read from the Claude Code 2.1.312 binary).
 CLAUDE_CODE_MCP_NAMING = MCPToolNaming(prefix="mcp__", separator="__", unsafe=r"[^A-Za-z0-9_-]")
 # Environment the agent sets itself; extra_env may not replace it.
 _MANAGED_ENV = frozenset(
@@ -1145,9 +1145,14 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         skills_path=skills_path,
                     )
                     observations = None
-                # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
+                # The response keeps the model's names; verification reads the MCP tools they stand for from its
+                # metadata. A static mcp_config server that Claude Code writes like the Gym server leaves its
+                # names unresolved.
                 gym_server = self._rollout_mcp_server_name(seed_resp_json)
-                name_mcp_tool_calls(agent_resp.output, CLAUDE_CODE_MCP_NAMING, [gym_server] if gym_server else [])
+                static_servers = [name for name in self._get_static_mcp_config()["mcpServers"] if name != gym_server]
+                record_mcp_tool_identities(
+                    agent_resp, CLAUDE_CODE_MCP_NAMING, [gym_server, *static_servers] if gym_server else []
+                )
                 agent_resp_json = agent_resp.model_dump(mode="json")
 
             verify_resp = await self.server_client.post(

@@ -10,8 +10,10 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from nemo_gym.core import NeMoGymResponse
 from nemo_gym.sandbox import SandboxExecResult
-from responses_api_agents.openclaw_agent.app import _mcp_probe_problem
+from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
+from responses_api_agents.openclaw_agent.app import OPENCLAW_MCP_NAMING, _mcp_probe_problem
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
 
 
@@ -324,13 +326,13 @@ def test_probe_problem_never_returns_probe_output(result, expected, url):
         assert private not in problem
 
 
-def test_mcp_grant_tool_calls_reach_verification_under_gym_names(setup):  # noqa: F811
-    """OpenClaw's model calls a grant's tool as <grant>__<tool>; the response names it mcp__<grant>__<tool>."""
+def test_mcp_grant_tool_calls_keep_their_names_and_record_their_mcp_tools(setup):  # noqa: F811
+    """OpenClaw's model calls a grant's tool as <grant>__<tool>; the response keeps that and records the tool."""
     agent, sandbox = setup
     body = seed().model_dump(mode="json")
-    body["tool_accesses"] = [grant("workplace_assistant", required=True), grant("work", required=False)]
+    body["tool_accesses"] = [grant("workplace.assistant", required=True), grant("work", required=False)]
     install_probe_fake(sandbox, set(), "diagnostic")
-    calls = ["workplace_assistant__email_reply_email", "work__place__list", "exec", "other__tool"]
+    calls = ["workplace-assistant__email_reply_email", "work__place__list", "exec", "other__tool"]
     sandbox.events = "\n".join(
         json.dumps({"type": "message", "message": message})
         for message in [
@@ -359,10 +361,37 @@ def test_mcp_grant_tool_calls_reach_verification_under_gym_names(setup):  # noqa
         result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert result.status_code == 200, result.text
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-    assert [item["name"] for item in result.json()["output"] if item["type"] == "function_call"] == [
-        "mcp__workplace_assistant__email_reply_email",
-        "mcp__work__place__list",
-        # OpenClaw's own tools, and names under no granted server, stay as the model called them.
-        "exec",
-        "other__tool",
-    ]
+    response = NeMoGymResponse.model_validate(result.json())
+    assert [item.name for item in response.output if item.type == "function_call"] == calls
+    # OpenClaw's own tools, and names under no granted server, have no record.
+    assert recorded_mcp_tool_identities(response) == {
+        "workplace-assistant__email_reply_email": ("workplace.assistant", "email_reply_email"),
+        "work__place__list": ("work", "place__list"),
+    }
+
+
+def test_openclaw_mcp_naming_resolves_names_of_granted_servers():
+    resolve = OPENCLAW_MCP_NAMING.resolve
+    assert resolve("weather__get_weather", ["weather"]) == ("weather", "get_weather")
+    # OpenClaw replaced "." in the server name and put "mcp-" before a leading digit.
+    assert resolve("my-store-v1__append", ["my-store.v1"]) == ("my-store.v1", "append")
+    assert resolve("mcp-2fast__append", ["2fast"]) == ("2fast", "append")
+    assert resolve("2fast__append", ["2fast"]) is None
+    # OpenClaw keeps 30 characters of a server name.
+    long_name = "a" * 40
+    assert resolve(f"{'a' * 30}__append", [long_name]) == (long_name, "append")
+    # Two grants OpenClaw would name alike: the second is numbered, in configuration order.
+    assert resolve("a-b-2__append", ["a.b", "a-b"]) == ("a-b", "append")
+    assert resolve("a-b__append", ["a.b", "a-b"]) == ("a.b", "append")
+    assert resolve("a-b__append", ["a-b", "a.b"]) == ("a-b", "append")
+    # A granted name that extends another by the separator: either server could have produced the name.
+    assert resolve("store__b__append", ["store", "store__b"]) is None
+    assert resolve("store__append", ["store", "store__b"]) == ("store", "append")
+    # OpenClaw's own tools and servers that were not granted are left alone.
+    assert resolve("exec", ["weather"]) is None
+    assert resolve("other__get", ["weather"]) is None
+    assert resolve("weather__", ["weather"]) is None
+    # A name at OpenClaw's 64-character bound may have lost the end of its tool name.
+    cut = "weather__" + "t" * 55
+    assert len(cut) == 64 and resolve(cut, ["weather"]) is None
+    assert resolve(cut[:-1], ["weather"]) == ("weather", "t" * 54)

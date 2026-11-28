@@ -53,6 +53,7 @@ from nemo_gym.agents import (
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -197,16 +198,9 @@ def _was_still_working(events: list[tuple[float, dict[str, Any]]]) -> bool:
     return called_tools or recovering or last.get("stopReason") not in ("stop", "length")
 
 
-def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
-    """Rename gym_mcp.mjs' ``<server>_<tool>`` to Gym's ``mcp__<server>__<tool>``, which Gym strips before verify.
-
-    `server_names` must not hold a name that starts with another one and ``_`` (`_mcp_grant_problems` leaves such
-    grants out), so at most one name matches.
-    """
-    for server in server_names:
-        if name.startswith(f"{server}_"):
-            return f"mcp__{server}__{name[len(server) + 1 :]}"
-    return name
+# gym_mcp.mjs names each tool `<grant>_<tool>`; `_mcp_grant_problems` leaves out grants whose tools' names could
+# not be told apart.
+PI_MCP_NAMING = MCPToolNaming(separator="_")
 
 
 def _mcp_grant_problems(accesses: list[ToolAccess]) -> dict[str, str]:
@@ -1462,13 +1456,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             created_at=int(time()),
             model=self.config.model,
             object="response",
-            # Verifiers see Gym's MCP naming; the model's own names stay in the observations and model calls.
-            output=[
-                item.model_copy(update={"name": _gym_mcp_tool_name(item.name, list(mcp_servers))})
-                if getattr(item, "type", None) == "function_call"
-                else item
-                for item in output
-            ],
+            output=output,
             status=status,
             error={"code": "server_error", "message": error} if error else None,
             tool_choice=body.tool_choice,
@@ -1496,6 +1484,8 @@ class PiAgent(SimpleResponsesAPIAgent):
                 ),
             },
         )
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        record_mcp_tool_identities(response, PI_MCP_NAMING, mcp_servers)
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
         conversation_input.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         try:

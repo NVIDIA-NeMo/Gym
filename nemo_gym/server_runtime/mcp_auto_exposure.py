@@ -78,7 +78,7 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import UnionType
@@ -114,6 +114,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionResponse,
     mcp_session_token_payload,
     mcp_session_token_serializer,
+    recorded_mcp_tool_identities,
 )
 from nemo_gym.server_runtime.request_handling.session_routing import mcp_session_token
 
@@ -675,10 +676,36 @@ def _wrap_seed_session(app: FastAPI, mint_metadata: Callable[[Request, dict], di
     _swap_route(app, idx, "/seed_session", seed_session_endpoint)
 
 
-def _wrap_verify(app: FastAPI, server: Any) -> None:
-    """Wrap the app's current /verify endpoint so MCP-namespaced tool-call names are normalized for
-    scoring only. Verification runs against a deep copy with bare names; the reward response's
-    echoed names are restored to what the model emitted (matched by call_id), so persisted rollout
+# How harnesses named this server's tools in rollouts stored before adapters recorded MCP tool identities:
+# OpenClaw ``<server>__<tool>``, OpenCode and Kilo ``<server>_<tool>``, older Hermes ``mcp_<server>_<tool>``.
+_UNRECORDED_ALIAS_PREFIXES = ("{server}__", "{server}_", "mcp_{server}_")
+
+
+def _verified_tool_name(server: Any, tool_names: Collection[str], identities: dict, name: str) -> str:
+    """The name a verifier sees for a trajectory tool call named `name`.
+
+    A call whose MCP identity the agent adapter recorded gets this server's tool name, or Gym's
+    ``mcp__<server>__<tool>`` for another server's tool. Any other name has this server's ``mcp__<server>__``
+    stripped. What is left may be a harness alias from an older rollout: it becomes the tool's name only when it is
+    not a tool of this server itself and it is one of this server's tools behind this server's own name.
+    """
+    own = advertised_name(server)
+    if name in identities:
+        identity_server, tool = identities[name]
+        return tool if identity_server == own else f"mcp__{identity_server}__{tool}"
+    name = server.normalize_tool_name(name)
+    if name not in tool_names:
+        for prefix in _UNRECORDED_ALIAS_PREFIXES:
+            prefix = prefix.format(server=own)
+            if name.startswith(prefix) and name[len(prefix) :] in tool_names:
+                return name[len(prefix) :]
+    return name
+
+
+def _wrap_verify(app: FastAPI, server: Any, tool_names: Collection[str] = ()) -> None:
+    """Wrap the app's current /verify endpoint so MCP tool-call names are this server's tool names for
+    scoring only. Verification runs against a deep copy with bare names (`_verified_tool_name`); the reward
+    response's echoed names are restored to what the model emitted (matched by call_id), so persisted rollout
     artifacts keep transport provenance. Wrapping whatever handler the route holds at install time
     covers servers that strip and re-register /verify with their own handler.
     """
@@ -714,8 +741,9 @@ def _wrap_verify(app: FastAPI, server: Any) -> None:
 
         emitted = {item.call_id: item.name for item in _function_calls(container)}
         normalized = container.model_copy(deep=True)
+        identities = recorded_mcp_tool_identities(getattr(normalized, "response", None))
         for item in _function_calls(normalized):
-            item.name = server.normalize_tool_name(item.name)
+            item.name = _verified_tool_name(server, tool_names, identities, item.name)
         kwargs[key] = normalized
 
         result = endpoint(**kwargs)
@@ -914,7 +942,7 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
 
     mint_metadata = functools.partial(_mint_session_metadata, server, serializer)
     _wrap_seed_session(app, mint_metadata)
-    _wrap_verify(app, server)
+    _wrap_verify(app, server, tools)
 
     def session_claims(ctx_request: Optional[Request], *, required: bool) -> tuple[Optional[str], Optional[frozenset]]:
         token = mcp_session_token(ctx_request.headers, token_header) if ctx_request is not None else None

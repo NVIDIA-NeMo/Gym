@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 import logging
 import re
 from abc import abstractmethod
@@ -139,6 +140,31 @@ def normalize_tool_name(name: str, server_name: Optional[str] = None) -> str:
         return name[len(prefix) :] if name.startswith(prefix) else name
     _, sep, tool = name[len("mcp__") :].partition("__")
     return tool if sep else name
+
+
+# Response metadata key under which an agent adapter records which MCP server and tool each harness tool name
+# stands for: a JSON object of emitted name to [server, tool]. The response keeps the names the model emitted.
+MCP_TOOL_IDENTITIES_METADATA_KEY = "nemo_gym_mcp_tool_identities"
+
+
+def recorded_mcp_tool_identities(response: object) -> dict[str, tuple[str, str]]:
+    """The (server, tool) an agent adapter recorded for each emitted tool name of `response`; empty if none.
+
+    A malformed record is ignored whole: such names then go through `normalize_tool_name` like any other.
+    """
+    recorded = (getattr(response, "metadata", None) or {}).get(MCP_TOOL_IDENTITIES_METADATA_KEY)
+    if not isinstance(recorded, str):
+        return {}
+    try:
+        identities = json.loads(recorded)
+    except ValueError:
+        return {}
+    if not isinstance(identities, dict) or not all(
+        isinstance(pair, list) and len(pair) == 2 and all(isinstance(part, str) for part in pair)
+        for pair in identities.values()
+    ):
+        return {}
+    return {name: (pair[0], pair[1]) for name, pair in identities.items()}
 
 
 # Tool names that would collide with the resources server's own endpoints if advertised over MCP.
