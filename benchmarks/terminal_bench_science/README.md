@@ -506,8 +506,9 @@ export OPENSANDBOX_DOMAIN=... OPENSANDBOX_API_KEY=...
 
 mini-SWE runs inside each remote sandbox and calls Gym's model server from there, so the Gym
 servers must listen on an address the sandbox cell can reach. `++default_host` binds them to
-that address. `++use_absolute_ip=true` binds to `gethostbyname(gethostname())` instead, which
-is `127.0.1.1` on many Ubuntu hosts and unreachable from the cell. With the `/run` profile, if
+that address. `++use_absolute_ip=true` binds to the address the hostname resolves to instead, or to the
+address of the host's default route when the hostname resolves to loopback, as it does
+(`127.0.1.1`) on many Ubuntu hosts; that address may not be the one the cell reaches. With the `/run` profile, if
 the cell reaches the model server only through a proxy, also set
 `++tbsci_sandbox_model_base_url=...`.
 

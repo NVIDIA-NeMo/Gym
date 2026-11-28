@@ -3981,8 +3981,8 @@ def test_explicit_default_host_skips_hostname_resolution(monkeypatch):
     resolver.assert_not_called()
 
 
-@mark.parametrize("resolved", [None, "127.0.1.1", "0.0.0.0"])
-def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved):
+@mark.parametrize(("resolved", "outbound"), [(None, None), ("127.0.1.1", None), ("0.0.0.0", "127.0.0.1")])
+def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved, outbound):
     from socket import gaierror
 
     from nemo_gym.config.config_types import ConfigError
@@ -3993,8 +3993,87 @@ def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved):
         else MagicMock(return_value=resolved)
     )
     monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", resolver)
-    with raises(ConfigError, match="default_host=.*reachable from the sandbox"):
+    # No outbound address either (no default route), or one that is itself unusable.
+    monkeypatch.setattr(nemo_gym.config.global_config, "_outbound_address", lambda: outbound)
+    problem = "does not resolve" if resolved is None else f"resolves to {resolved}"
+    with raises(ConfigError, match=f"{problem}, and this host has no usable outbound.*default_host=.*reachable"):
         GlobalConfigDictParser().parse(_absolute_ip_parse_config({}))
+
+
+@mark.parametrize("resolved", [None, "127.0.1.1", "0.0.0.0"])
+def test_absolute_ip_falls_back_to_the_outbound_address(monkeypatch, resolved, caplog):
+    from socket import gaierror
+
+    # A laptop's hostname often has no DNS entry or points at loopback; the run advertises the address of the
+    # host's default route instead of stopping, and says so.
+    resolver = (
+        MagicMock(side_effect=gaierror("hostname does not resolve"))
+        if resolved is None
+        else MagicMock(return_value=resolved)
+    )
+    monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", resolver)
+    monkeypatch.setattr(nemo_gym.config.global_config, "_outbound_address", lambda: "192.0.2.44")
+    with caplog.at_level("WARNING", logger="nemo_gym.config.global_config"):
+        config = GlobalConfigDictParser().parse(_absolute_ip_parse_config({}))
+    assert config.head_server.host == "192.0.2.44"
+    problem = "does not resolve" if resolved is None else f"resolves to {resolved}"
+    assert problem in caplog.text and "listen on this host's outbound address 192.0.2.44" in caplog.text
+    assert "default_host" in caplog.text
+
+
+def test_absolute_ip_keeps_a_usable_hostname_address(monkeypatch):
+    # A hostname that resolves to a usable address is advertised as before; the outbound address is not consulted.
+    monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", lambda _hostname: "192.0.2.20")
+    outbound = MagicMock(return_value="192.0.2.44")
+    monkeypatch.setattr(nemo_gym.config.global_config, "_outbound_address", outbound)
+    config = GlobalConfigDictParser().parse(_absolute_ip_parse_config({}))
+    assert config.head_server.host == "192.0.2.20"
+    outbound.assert_not_called()
+
+
+def test_outbound_address_reads_the_default_route_without_sending(monkeypatch):
+    from socket import AF_INET, SOCK_DGRAM
+
+    calls = []
+
+    class Probe:
+        def __init__(self, *args):
+            calls.append(("socket", args))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def connect(self, target):
+            calls.append(("connect", target))
+
+        def getsockname(self):
+            return ("192.0.2.44", 5555)
+
+    monkeypatch.setattr(nemo_gym.config.global_config, "socket", Probe)
+    assert nemo_gym.config.global_config._outbound_address() == "192.0.2.44"
+    # A datagram socket and a documentation address: connecting chooses a route and sends nothing.
+    assert calls == [("socket", (AF_INET, SOCK_DGRAM)), ("connect", ("192.0.2.1", 9))]
+
+
+def test_outbound_address_is_none_without_a_route(monkeypatch):
+    class NoRoute:
+        def __init__(self, *_args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def connect(self, _target):
+            raise OSError("Network is unreachable")
+
+    monkeypatch.setattr(nemo_gym.config.global_config, "socket", NoRoute)
+    assert nemo_gym.config.global_config._outbound_address() is None
 
 
 class TestAbsoluteIpServerTypes:
@@ -4025,6 +4104,18 @@ class TestAbsoluteIpServerTypes:
             _absolute_ip_parse_config({"absolute_ip_server_types": ["responses_api_models"], **self.SERVERS})
         )
         assert self._hosts(config) == {"head": "127.0.0.1", "model": "192.0.2.20", "tools": "127.0.0.1"}
+
+    def test_the_outbound_fallback_address_is_scoped_the_same_way(self, monkeypatch):
+        from socket import gaierror
+
+        monkeypatch.setattr(
+            nemo_gym.config.global_config, "gethostbyname", MagicMock(side_effect=gaierror("does not resolve"))
+        )
+        monkeypatch.setattr(nemo_gym.config.global_config, "_outbound_address", lambda: "192.0.2.44")
+        config = GlobalConfigDictParser().parse(
+            _absolute_ip_parse_config({"absolute_ip_server_types": ["responses_api_models"], **self.SERVERS})
+        )
+        assert self._hosts(config) == {"head": "127.0.0.1", "model": "192.0.2.44", "tools": "127.0.0.1"}
 
     def test_unset_moves_every_server_as_before(self):
         config = GlobalConfigDictParser().parse(_absolute_ip_parse_config(dict(self.SERVERS)))

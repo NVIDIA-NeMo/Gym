@@ -396,7 +396,7 @@ class TestTolerantInterpolationParse:
             self._resolve({"foo": "${oc.decode:'['}"})
 
     def test_absolute_ip_configs_list_without_resolving_this_host(self, monkeypatch) -> None:
-        # Debian and Ubuntu map the hostname to 127.0.1.1, which a run with `use_absolute_ip` rejects.
+        # Debian and Ubuntu map the hostname to 127.0.1.1, which a run with `use_absolute_ip` cannot advertise.
         # Listing must not look up the host at all, so sandbox benchmarks stay listed on those machines.
         from unittest.mock import MagicMock
 

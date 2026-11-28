@@ -32,7 +32,7 @@ from os import environ, getenv
 from pathlib import Path
 from platform import python_version
 from random import randint
-from socket import gethostbyname, gethostname, socket
+from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
 
 import hydra
@@ -509,6 +509,26 @@ def rollout_agent_label(row: Mapping[str, Any]) -> Optional[str]:
     if agent_name is not None:
         return agent_name
     return row.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
+
+
+def _cannot_advertise(address: str) -> bool:
+    """Whether ``address`` is loopback or unspecified, which a sandbox cannot use to reach this host."""
+    parsed = ip_address(address)
+    return parsed.is_loopback or parsed.is_unspecified
+
+
+def _outbound_address() -> str | None:
+    """The local address of this host's default route, or ``None`` when it has none.
+
+    Connecting a UDP socket sends nothing: it only makes the operating system choose the source address it
+    would use. The target is a documentation address (RFC 5737) that is never contacted.
+    """
+    try:
+        with socket(AF_INET, SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))
+            return probe.getsockname()[0]
+    except OSError:
+        return None
 
 
 class GlobalConfigDictParserConfig(BaseModel):
@@ -1940,15 +1960,25 @@ Found global config dict yaml:
             )
             try:
                 default_host = gethostbyname(hostname)
-            except OSError as exc:
-                raise ConfigError(
-                    f"Cannot resolve host {hostname!r} for use_absolute_ip=true. {address_hint}"
-                ) from exc
-            address = ip_address(default_host)
-            if address.is_loopback or address.is_unspecified:
-                raise ConfigError(
-                    f"Host {hostname!r} resolves to {default_host}, which cannot advertise this host to a sandbox. "
-                    f"{address_hint}"
+            except OSError:
+                default_host = None
+            if default_host is None or _cannot_advertise(default_host):
+                # A laptop's hostname often has no DNS entry, or one that points at loopback. The address this
+                # host uses for outbound traffic is one that other machines and local sandboxes can reach.
+                problem = f"resolves to {default_host}" if default_host else "does not resolve"
+                default_host = _outbound_address()
+                if default_host is None or _cannot_advertise(default_host):
+                    raise ConfigError(
+                        f"Host {hostname!r} {problem}, and this host has no usable outbound network address "
+                        f"for use_absolute_ip=true. {address_hint}"
+                    )
+                logger.warning(
+                    "Host %r %s; servers that use_absolute_ip applies to will listen on this host's outbound "
+                    "address %s and can be reached from that network. Set +default_host=<address> to choose "
+                    "another.",
+                    hostname,
+                    problem,
+                    default_host,
                 )
         # `absolute_ip_server_types` scopes the resolved address to the servers a sandbox must reach (a Harbor run
         # names the model server): the head server, whose unauthenticated config endpoint returns the merged
