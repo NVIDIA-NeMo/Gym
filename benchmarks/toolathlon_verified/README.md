@@ -91,8 +91,8 @@ the web-search key has credits, and confirm the model endpoint answers.
 
 ## Reading the result
 
-- `toolathlon_verified/pass_rate` covers unmasked rollouts only. Read it with `masked_rollouts` and the
-  `masked/<kind>` counts: a run with many masked rollouts measured the accounts, not the model.
+- `toolathlon_verified/pass_rate` covers unmasked rollouts only. Read it with `coverage/masked_rollouts` and
+  the `failure_kind` of the masked rows: a run with many masked rollouts measured the accounts, not the model.
 - A model that overflows its context window fails the rollout, and that row is absent from the pass rate. Count
   those failures before comparing with the upstream harness, whose context tools let the model continue.
 - Run-to-run variance is large on this benchmark. Use the mean of at least three runs for a decision.

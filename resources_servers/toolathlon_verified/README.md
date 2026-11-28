@@ -38,6 +38,12 @@ been run so far.
   decoupled host loop does not. A model that fills its context window fails its rollout instead of compacting.
 - **Static prompts.** The system prompt is rendered when the rows are prepared, so the one task that puts the
   current time in its prompt (`course-assistant`) sees the preparation time.
+- **Time zone.** Every command in the task container, the tool bridge and the MCP servers run with `TZ=UTC`,
+  the zone of the upstream reference image. The harness records the launch time without a zone, and the
+  evaluation scripts of `live-transactions`, `ab-testing` and `academic-warning` at the pinned commit label it
+  as UTC when they filter cloud logs. In another zone they miss the rollout's own log entries and fail a
+  correct rollout. Some providers give the container the host's zone (enroot mounts the host's
+  `/etc/localtime`), so the zone is fixed here and `sandbox_config.env` cannot change it.
 - **Steps.** `simple_agent` counts model calls (`max_steps: 100`), as the upstream single-turn mode does.
 
 ## Scoring and failures
@@ -66,8 +72,9 @@ Account failures are recognised by `account_error_markers`: a text and the prefi
 searched for it. The defaults are the three failures seen in practice. Set `mask_account_errors: false` to score
 such rollouts anyway; `account_errors` in the verify response still lists them.
 
-The aggregate metrics are `toolathlon_verified/pass_rate` over unmasked rollouts, `scored_rollouts`,
-`masked_rollouts`, `ran_out_of_steps` and one `masked/<kind>` count per failure kind.
+The aggregate metrics are `toolathlon_verified/pass_rate`, `scored_rollouts`, `ran_out_of_steps` and
+`ran_out_of_time`, all over unmasked rollouts. Gym reports the masked ones as `coverage/masked_rollouts`; their
+`failure_kind` is in each row.
 
 **Grading path.** The resources server grades: `/verify` runs the task's evaluation script and sends no model
 request, so the shared verifier record binds the reward to the response. `REVERIFY_MODE` is `unsupported`: the
@@ -93,8 +100,8 @@ other and are scored as model failures.
 - `max_active_sandboxes` bounds the containers of one server. Each holds several GB of disk and memory.
 
 The account lock does not limit the request rate of an account. GitHub's secondary rate limit counts all content
-creation by one account, across tasks and runs; reduce the number of concurrent runs when
-`masked/github_rate_limited` or `masked/preprocess_failed` rises.
+creation by one account, across tasks and runs; reduce the number of concurrent runs when rows masked as
+`github_rate_limited` or `preprocess_failed` appear.
 
 ## Isolation
 

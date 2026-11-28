@@ -154,6 +154,15 @@ def test_a_task_whose_tools_collide_is_left_out(checkout, tmp_path, capsys) -> N
     assert "tidy-desk" not in prepared and "duplicate tool names" in capsys.readouterr().out
 
 
+def test_preparing_again_removes_the_statistics_of_the_previous_rows(checkout, tmp_path) -> None:
+    (tmp_path / "rows_metrics.json").write_text('{"Number of examples": 63}')
+    (tmp_path / "rows_metrics_conflict.json").write_text("{}")
+    (tmp_path / "other_metrics.json").write_text("{}")
+    prepare(checkout, tmp_path / "catalog.json", tmp_path / "rows.jsonl")
+    assert not (tmp_path / "rows_metrics.json").exists() and not (tmp_path / "rows_metrics_conflict.json").exists()
+    assert (tmp_path / "other_metrics.json").exists()
+
+
 def test_the_dataset_and_the_server_agree_on_the_commit_and_the_workspace() -> None:
     assert PINNED_COMMIT == SERVER_PINNED_COMMIT
     assert AGENT_WORKSPACE == SERVER_AGENT_WORKSPACE

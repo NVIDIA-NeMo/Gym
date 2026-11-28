@@ -322,24 +322,26 @@ async def test_a_container_that_does_not_stop_stays_owned_until_a_later_release(
     assert world.stopped == 1 and not world.server.has_session_state("session-1")
 
 
-def test_metrics_score_only_measured_rollouts_and_count_masks_by_kind(world: World) -> None:
+def test_metrics_report_the_pass_rate_and_how_rollouts_ended(world: World) -> None:
     rows = [
         {"reward": 1.0, "evaluation_completed": True, "agent_status": "success"},
         {"reward": 0.0, "evaluation_completed": True, "agent_status": "max_turns_reached"},
-        {"reward": 0.0, "mask_sample": True, "failure_kind": "toolathlon_verified:preprocess_failed"},
-        {"reward": 0.0, "mask_sample": True, "failure_kind": "toolathlon_verified:preprocess_failed"},
-        {"reward": 0.0, "mask_sample": True, "failure_kind": "session_lost"},
+        {"reward": 0.0, "evaluation_completed": True, "agent_status": "success"},
+        {
+            "reward": 0.0,
+            "evaluation_completed": True,
+            "agent_status": "max_turns_reached",
+            "failure_kind": "toolathlon_verified:task_time_limit",
+        },
     ]
     metrics = world.server.compute_metrics([rows[:2], rows[2:]])
     assert metrics == {
-        "toolathlon_verified/scored_rollouts": 2,
-        "toolathlon_verified/masked_rollouts": 3,
-        "toolathlon_verified/pass_rate": 0.5,
-        "toolathlon_verified/ran_out_of_steps": 1,
-        "toolathlon_verified/masked/preprocess_failed": 2,
-        "toolathlon_verified/masked/session_lost": 1,
+        "toolathlon_verified/scored_rollouts": 4,
+        "toolathlon_verified/pass_rate": 0.25,
+        "toolathlon_verified/ran_out_of_steps": 2,
+        "toolathlon_verified/ran_out_of_time": 1,
     }
-    assert world.server.get_key_metrics(metrics | {"mean/reward": 0.2}) == metrics
+    assert world.server.get_key_metrics(metrics | {"mean/reward": 0.25}) == metrics
     assert world.server.compute_metrics([])["toolathlon_verified/pass_rate"] is None
 
 

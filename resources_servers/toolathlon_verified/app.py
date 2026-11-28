@@ -478,19 +478,14 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
         }
 
     def compute_metrics(self, tasks: list[list[dict[str, JsonValue]]]) -> dict[str, JsonValue]:
+        """Pass rate and how rollouts ended. Gym passes only unmasked rows and reports the masked ones as coverage."""
         rows = [row for task in tasks for row in task]
-        scored = [row for row in rows if row.get("evaluation_completed") and not row.get("mask_sample")]
-        masked: dict[str, int] = {}
-        for row in rows:
-            if row.get("mask_sample"):
-                kind = str(row.get("failure_kind") or "unknown")
-                masked[kind] = masked.get(kind, 0) + 1
+        time_limit_kind = f"{SERVER_NAME}:task_time_limit"
         return {
-            f"{SERVER_NAME}/scored_rollouts": len(scored),
-            f"{SERVER_NAME}/masked_rollouts": sum(masked.values()),
-            f"{SERVER_NAME}/pass_rate": sum(float(row["reward"]) for row in scored) / len(scored) if scored else None,
-            f"{SERVER_NAME}/ran_out_of_steps": sum(row.get("agent_status") == STATUS_MAX_TURNS for row in scored),
-            **{f"{SERVER_NAME}/masked/{kind.split(':')[-1]}": count for kind, count in sorted(masked.items())},
+            f"{SERVER_NAME}/scored_rollouts": len(rows),
+            f"{SERVER_NAME}/pass_rate": sum(float(row["reward"]) for row in rows) / len(rows) if rows else None,
+            f"{SERVER_NAME}/ran_out_of_steps": sum(row.get("agent_status") == STATUS_MAX_TURNS for row in rows),
+            f"{SERVER_NAME}/ran_out_of_time": sum(row.get("failure_kind") == time_limit_kind for row in rows),
         }
 
     def get_key_metrics(self, agent_metrics: dict[str, JsonValue]) -> dict[str, JsonValue]:

@@ -244,6 +244,39 @@ async def test_a_bridge_that_does_not_answer_a_tool_call_is_an_environment_failu
     assert failed.value.kind == "sandbox_unreachable"
 
 
+@pytest.mark.asyncio
+async def test_every_command_in_the_container_runs_in_utc(box: TaskSandbox) -> None:
+    sandbox = box.sandbox
+    sandbox.on(
+        "scripts.decoupled.container_preprocess",
+        lambda command: sandbox.files.update({remote_bundle(command): b"{}"}) or OK,
+    )
+    sandbox.on("grading_files.py stash", lambda command: sandbox.files.update({shlex.split(command)[-1]: b"x"}) or OK)
+    sandbox.on("nohup", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
+    sandbox.on("container_eval", lambda command: sandbox.files.update({EVAL_RESULT: b'{"pass": true}'}) or OK)
+    sandbox.bridge_replies = [
+        {"status": 200, "body": {"ready": True}},
+        {"status": 200, "body": {"tools": []}},
+        {"status": 200, "body": {"output": "ok", "is_error": False}},
+    ]
+    await box.preprocess(max_steps=100, timeout_s=60)
+    await box.stash_grading_files(timeout_s=60)
+    await box.start_bridge(timeout_s=60)
+    await box.call_tool("terminal_run_command", {"command": "date"}, timeout_s=30)
+    await box.evaluate({"status": "success"}, agent_succeeded=True, timeout_s=60)
+    # The launch time preprocess records and the time the evaluation reads it in must be the same zone, and
+    # the upstream cloud-log checkers are only right when that zone is UTC.
+    assert sandbox.commands and all(options["env"]["TZ"] == "UTC" for options in sandbox.options)
+
+
+def test_the_container_time_zone_cannot_be_overridden_by_configuration() -> None:
+    spec = task_sandbox_spec(
+        image="task.sqsh", ttl_s=100, ready_timeout_s=10, env={"TZ": "America/Los_Angeles", "A": "b"}
+    )
+    assert spec.env == {"TZ": "UTC", "A": "b"}
+    assert task_sandbox_spec(image="task.sqsh", ttl_s=100, ready_timeout_s=10).env == {"TZ": "UTC"}
+
+
 def test_the_sandbox_spec_carries_the_scripts_and_keeps_the_container_alive() -> None:
     spec = task_sandbox_spec(image="task.sqsh", ttl_s=100, ready_timeout_s=10, metadata={"a": "b"})
     assert spec.image == "task.sqsh" and spec.workdir == "/workspace" and spec.metadata == {"a": "b"}

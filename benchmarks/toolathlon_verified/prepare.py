@@ -207,6 +207,9 @@ def prepare(
     with output.open("w", encoding="utf-8") as output_stream:
         for row in rows:
             output_stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    # Gym keeps dataset statistics beside the rows and refuses to run when they describe other rows.
+    for stale in (f"{output.stem}_metrics.json", f"{output.stem}_metrics_conflict.json"):
+        output.with_name(stale).unlink(missing_ok=True)
     print(f"wrote {len(rows)} of {len(task_dirs)} tasks to {output}")
     for task, reason in left_out.items():
         print(f"left out {task}: {reason}")
