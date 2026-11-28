@@ -142,6 +142,10 @@ prefer `uv sync --locked`, including when `uv_venv_dir` places the virtual
 environment outside the checkout. Components are not combined into one workspace.
 Existing custom components with `requirements.txt` or an unlocked `pyproject.toml`
 retain their previous setup, discovery, and onboarding behavior without migration.
+A component without a `uv.lock`, including a freshly scaffolded one, resolves from its
+`pyproject.toml` or `requirements.txt`.
+
+Component setup needs uv 0.13.4 or newer, which includes the corrected certificate trust store. Older releases are rejected by the managed projects' `required-version` setting; run `uv self update`, or rerun the uv installer, to upgrade.
 
 A stale component lock fails setup; sync errors do not trigger an unlocked retry.
 After intentionally editing managed dependencies, run `uv lock` in that directory
@@ -155,6 +159,8 @@ parent's compatible OpenAI version. Ray constraints also act as overrides and ap
 only to components that require Ray. The resulting environment is checked again;
 unresolvable requirements or source mismatches still fail explicitly. Telemetry
 retains its selected extra. No user configuration changes are required.
+The compatible environment is reused on later starts while the lock and the parent's
+requirements still match.
 
 Wheel installations carry the source metadata needed for relative Gym dependencies;
 the installer reconstructs that metadata beside the writable component environment
@@ -172,13 +178,11 @@ component_extras:
   responses_api_agents/haystack_agent: [example-tools]
 ```
 
-Only the named component receives these extras. Component setup preserves additional packages already installed in the environment. To remove them, recreate the component's virtual environment or run an exact `uv sync --locked` with the selected extras.
+Only the named component receives these extras. Component setup syncs with `uv sync --locked --inexact`, so it preserves additional packages already installed in the environment. To remove them, recreate the component's virtual environment or run an exact `uv sync --locked` with the selected extras.
 
 ### Package indexes and mirrors
 
-`UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, and `UV_INDEX` are supported: component setup validates and exports the committed lock, then installs its pinned versions through the configured indexes. Mirror users must provide the locked distributions.
-
-Component setup needs uv 0.13.4 or newer, which includes the corrected certificate trust store. Older releases are rejected by the managed projects' `required-version` setting; run `uv self update` to upgrade.
+`UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, and `UV_INDEX` are supported: component setup validates and exports the committed lock, then installs its pinned versions through the configured indexes. These variables only change where the locked versions are downloaded from; they do not change which versions are resolved. Mirror users must provide the locked distributions. A package that the component's `pyproject.toml` pins to an explicit index still installs from that index, so it must stay reachable.
 
 ### Benchmark preparation
 
