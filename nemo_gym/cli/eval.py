@@ -427,6 +427,28 @@ def e2e_rollout_collection():  # pragma: no cover
     )
 
 
+def serve_and_collect_rollouts() -> None:  # pragma: no cover
+    """Start the configured servers and collect rollouts from ``input_jsonl_fpath``.
+
+    For rows that are already prepared, such as the materialized rows of an ``inspect:`` reference: no dataset is
+    collated first, so the config needs no dataset declaration.
+    """
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+
+    global_config_dict = get_global_config_dict()
+    rollout_collection_config = RolloutCollectionConfig.model_validate(OmegaConf.to_container(global_config_dict))
+    output_fpath = Path(rollout_collection_config.output_jsonl_fpath)
+    _serve_and_collect(
+        global_config_dict,
+        rollout_collection_config,
+        output_fpath,
+        banner=f"""Output artifacts:
+1. Dataset file used for rollout collection: {rollout_collection_config.input_jsonl_fpath}
+2. Rollout collection results file: {output_fpath}
+""",
+    )
+
+
 def _serve_and_collect(  # pragma: no cover
     global_config_dict, rollout_collection_config, output_fpath: Path, *, banner: str
 ) -> None:
@@ -1668,6 +1690,49 @@ def _block_shared_storage(overrides: list[str], sandbox: str | None, block: str)
 def _patterns(args: argparse.Namespace, name: str) -> list[str]:
     raw = getattr(args, name, None) or ""
     return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+@exit_cleanly_on_config_error
+def run_inspect_target(args: argparse.Namespace, overrides: list[str]) -> None:
+    """Entry point for ``gym eval run inspect:<package>/<task>``: prepare the task's samples as rows, then start
+    the servers and run them through the ``inspect`` Environment Server.
+
+    Run settings are the ``inspect`` block (``+inspect.<setting>=<value>``): ``task_args``, ``limit`` and
+    ``output_root`` shape the rows, and every other setting is the Environment Server's. ``--only-tasks`` and
+    ``--exclude-tasks`` select samples by id, as they select tasks for any other target.
+    """
+    from nemo_gym.cli.main import _merge_config_paths, dispatch
+    from nemo_gym.data.tasks.inspect.prepare import build_run, prepare_target, settings_from_overrides
+    from nemo_gym.data.tasks.inspect.reference import InspectTargetError
+
+    if getattr(args, "no_serve", False):
+        args._parser.error("An Inspect target starts its own servers; drop --no-serve")
+    for flag in ("agent", "sandbox"):
+        if getattr(args, flag, None):
+            args._parser.error(
+                f"--{flag.replace('_', '-')} does not apply to an Inspect target: the task's own solver runs, "
+                "without a sandbox."
+            )
+    try:
+        prepared = prepare_target(
+            args.target,
+            settings_from_overrides(overrides),
+            only=_patterns(args, "only_tasks"),
+            exclude=_patterns(args, "exclude_tasks"),
+        )
+        config_path, tokens = build_run(prepared, overrides)
+    except (InspectTargetError, ConfigError, OSError, ValueError) as exc:
+        args._parser.error(str(exc))
+    for notice in prepared.notices:
+        print(f"Notice: {notice['message']} {notice.get('fix', '')}".rstrip())
+    versions = prepared.versions
+    print(
+        f"Prepared {prepared.count} of {prepared.facts.get('sample_count', prepared.count)} samples of "
+        f"{prepared.ref.reference} (inspect_ai {versions.get('inspect_ai')}, "
+        f"{versions.get('package') or 'task file'} {versions.get('package_version') or ''}).".replace(" )", ")")
+    )
+    print(f"Run config written to {config_path}")
+    dispatch("nemo_gym.cli.eval:serve_and_collect_rollouts", _merge_config_paths(tokens))
 
 
 @exit_cleanly_on_config_error

@@ -69,6 +69,7 @@ pick the interaction you want.
 | `single_agent_turn` | Gives your agent one turn at a task, then has your Resources Server score the result. | Your tasks are JSONL rows with a Resources Server, and your agent supports agent sessions (see [Integrate Existing Agents](/main/agent-server/integrate-existing-agents)). |
 | `nemo_user_sim` | Runs a multi-turn conversation between your assistant and a simulated user, then scores the conversation. | You want to test an assistant across a conversation, using NeMo User Sim scenarios. It uses its own Resources Server for scoring. See [Run Multi-Turn User Simulation with NeMo User Sim](/main/tutorials/evaluation-tutorials/nemo-user-sim-rollout-collection). |
 | `harbor` | Starts each task folder's own container, lets your agent work in it, then runs the task's tests to score the attempt. | Your tasks are task folders. See [Harbor Environment Server](/main/agent-interactions/harbor). |
+| `inspect` | Runs an eval written for Inspect AI as written, with the model served through Gym. | Your eval is an Inspect AI task. See [Run Inspect AI Evals](/main/agent-interactions/inspect). |
 
 You may also see two other Environment Servers in shipped configurations. You don't need to choose either for new
 work. `legacy_agent` runs agents that don't support agent sessions: the agent runs the whole episode itself. Gym adds

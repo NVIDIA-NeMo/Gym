@@ -2309,6 +2309,106 @@ def test_eval_run_keeps_home_relative_target(monkeypatch):
     assert captured == ["~/tasks"]
 
 
+def test_eval_run_hands_an_inspect_reference_and_its_settings_to_the_inspect_path(monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        cli_eval, "run_inspect_target", lambda args, overrides: captured.append((args.target, overrides))
+    )
+    monkeypatch.setattr(cli_eval, "run_target", lambda *args, **kwargs: pytest.fail("not a Harbor target"))
+    monkeypatch.setattr(
+        sys, "argv", ["gym", "eval", "run", "inspect:inspect_evals/bbq", "+inspect.task_args.subsets=Age", "+limit=3"]
+    )
+    cli_main.main()
+    assert captured == [("inspect:inspect_evals/bbq", ["+inspect.task_args.subsets=Age", "+limit=3"])]
+
+
+def _inspect_worker(monkeypatch: MonkeyPatch, reply: dict) -> None:
+    """Replace the Inspect worker of prepare: it lists one sample and answers ``reply``."""
+    import nemo_gym.data.tasks.inspect.prepare as inspect_prepare
+
+    def run(python, command, settings, *, home, timeout_s=None):
+        if command == "check":
+            return [{"type": "ok"}]
+        if command == "extra":
+            # What the worker reads about the eval's package: no extra to install, not an isolated eval.
+            return [{"type": "extra", "distribution": None, "extra": None, "isolated": None}]
+        Path(settings["rows_path"]).parent.mkdir(parents=True, exist_ok=True)
+        Path(settings["rows_path"]).write_text(json.dumps({"sample_id": 1, "sample_hash": "a" * 64}) + "\n")
+        return [reply]
+
+    monkeypatch.setattr(inspect_prepare, "run_worker_command", run)
+
+
+def test_an_inspect_target_is_prepared_then_served_and_collected_with_its_run_config(monkeypatch, tmp_path, capsys):
+    reply = {
+        "type": "prepared",
+        "count": 1,
+        "facts": {"sample_count": 5},
+        "versions": {"inspect_ai": "0.3.292", "package": "inspect_evals", "package_version": "0.30.0"},
+        "notices": [{"message": "The eval names its own judge.", "fix": "Set judge_model_server."}],
+    }
+    _inspect_worker(monkeypatch, reply)
+    dispatched = []
+    monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: dispatched.append((target, overrides)))
+    argv = [
+        "gym",
+        "eval",
+        "run",
+        "inspect:inspect_evals/bbq",
+        "+inspect.worker_location=host",
+        "+inspect.worker_python=/envs/w/bin/python",
+        f"+inspect.output_root={tmp_path}",
+        "+policy_model_name=some-model",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    cli_main.main()
+
+    ((target, overrides),) = dispatched
+    assert target == "nemo_gym.cli.eval:serve_and_collect_rollouts"
+    run_config = tmp_path / "inspect_evals_bbq" / "run_config.yaml"
+    assert run_config.is_file()
+    # One config_paths token that ends with this run's config; the inspect block travels in that file only.
+    assert overrides[0].startswith("+config_paths=[") and overrides[0].endswith(f'"{run_config}"]')
+    assert overrides[1:] == ["+policy_model_name=some-model"]
+    printed = capsys.readouterr().out
+    assert "Notice: The eval names its own judge. Set judge_model_server." in printed
+    assert (
+        "Prepared 1 of 5 samples of inspect:inspect_evals/bbq (inspect_ai 0.3.292, inspect_evals 0.30.0)." in printed
+    )
+
+
+@pytest.mark.parametrize(
+    "flags, message",
+    [
+        (["--agent", "hermes_agent"], "--agent does not apply to an Inspect target"),
+        (["--sandbox", "docker"], "--sandbox does not apply to an Inspect target"),
+        (["--no-serve"], "An Inspect target starts its own servers"),
+    ],
+)
+def test_an_inspect_target_refuses_flags_that_do_not_apply_before_it_prepares(monkeypatch, capsys, flags, message):
+    import nemo_gym.data.tasks.inspect.prepare as inspect_prepare
+
+    monkeypatch.setattr(inspect_prepare, "prepare_target", lambda *args: pytest.fail("prepared"))
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "run", "inspect:inspect_evals/bbq", *flags])
+    with pytest.raises(SystemExit) as exited:
+        cli_main.main()
+    assert exited.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_a_stop_of_the_inspect_pre_run_check_ends_the_command_with_its_reason(monkeypatch, tmp_path, capsys):
+    finding = {"message": "The task needs a sandbox.", "fix": "Pick a task without one."}
+    _inspect_worker(monkeypatch, {"type": "stopped", "findings": [finding]})
+    monkeypatch.setattr(cli_main, "dispatch", lambda *args: pytest.fail("a stopped target was run"))
+    argv = ["gym", "eval", "run", "inspect:inspect_evals/bbq", "+inspect.worker_python=/envs/w/bin/python"]
+    monkeypatch.setattr(sys, "argv", [*argv, f"+inspect.output_root={tmp_path}"])
+    with pytest.raises(SystemExit) as exited:
+        cli_main.main()
+    assert exited.value.code == 2
+    assert "- The task needs a sandbox. Pick a task without one." in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "target", ["~", "~/tasks", "~harbor_test_user/tasks", "trial=1", "./trial=1", "../trial=1", "/missing/trial=1"]
 )
