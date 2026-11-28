@@ -233,9 +233,9 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   summary call; a call that an invocation names is not captured exactly once; the capture holds an
   answered request for a summary that no invocation names; the invocations name no call; or a named
   call lacks a token count. The agent names a request for a summary whose answer Claude Code did not
-  use only where one invocation holds every compaction. So the third case arises with compactions
-  in several invocations, such as a subagent's, and with a request for a summary in a run that
-  states no compaction.
+  use only where the run has one invocation and that invocation has a compaction. So the third case
+  arises with such a request in a run with several invocations, such as a run with a subagent, and
+  in a run that states no compaction.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
 - Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's

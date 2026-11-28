@@ -27,6 +27,7 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    join_agent_model_calls,
 )
 from responses_api_agents.claude_code_agent.app import ClaudeCodeAgent, ClaudeCodeAgentConfig
 from responses_api_agents.claude_code_agent.observability import (
@@ -848,6 +849,47 @@ def test_unused_summary_call_joins_neither_of_two_invocations(tmp_path: Path) ->
         "other": ["msg-1-other", "call-summary-other", "msg-last-other"],
     }
     assert captured_claude_code_usage(associated, calls) is None
+
+
+@pytest.mark.parametrize("session_id", [None, "child"], ids=["no session id", "the session id of the subagent"])
+def test_unused_summary_call_does_not_join_the_only_invocation_with_a_compaction(
+    tmp_path: Path, session_id: str | None
+) -> None:
+    """With a subagent, the transcripts do not say which invocation made a request for a summary whose answer was
+    not used. The root, the one invocation with a compaction, does not name the call, and the usage is not stated
+    as a sum without it. The shared join gives the call to the subagent where the call carries its session id."""
+    _kept_messages_transcript(tmp_path, turns=1)
+    _write(
+        tmp_path / "projects" / "work" / "session" / "subagents" / "agent-child.jsonl",
+        _event("session", "user", "2026-07-22T10:00:02Z", "delegated", agent="child", uuid="child-user"),
+        _assistant("session", "2026-07-22T10:00:03Z", "msg-child", {"type": "text", "text": "ok"}, agent="child"),
+    )
+    bundle = extract_claude_code_observations(tmp_path, model_ref=MODEL_REF)
+    calls = _capture(
+        _captured_call("call-1", "msg-1"),
+        _captured_call("call-child", "msg-child"),
+        _unused_summary_call("unused", NO_SUMMARY_BLOCK) | {"client_session_id": session_id},
+        _captured_call("call-summary", "msg-summary", compact=True),
+        _captured_call("call-last", "msg-last"),
+    )
+
+    associated = associate_claude_code_compaction_calls(bundle, calls)
+
+    named = {
+        invocation.invocation_id: [
+            reference.model_call_id or reference.response_id for reference in invocation.model_calls
+        ]
+        for invocation in _records(associated, AgentInvocation)
+    }
+    assert named == {"session": ["msg-1", "call-summary", "msg-last"], "child": ["msg-child"]}
+    assert captured_claude_code_usage(associated, calls) is None
+    joined = join_agent_model_calls(associated, calls)
+    assert "model_call_reference_conflict" not in {gap.code for gap in joined.gaps}
+    assert [
+        invocation.invocation_id
+        for invocation in _records(joined, AgentInvocation)
+        if "unused" in {reference.model_call_id for reference in invocation.model_calls}
+    ] == ([session_id] if session_id else [])
 
 
 def test_summary_request_without_compaction_leaves_usage_unreconciled(tmp_path: Path) -> None:

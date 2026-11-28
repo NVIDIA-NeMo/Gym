@@ -872,11 +872,11 @@ def associate_claude_code_compaction_calls(
 
     # Claude Code writes no record for a summary call whose answer it did not use: an answer of reasoning alone,
     # after which its events state a failed attempt, or an answer without a summary block, after which it asks
-    # again. The capture still holds the call: a request for a summary that no reference owns. Where one
-    # invocation has every compaction, these calls are calls of that invocation.
-    holders = {compaction.invocation_id for compaction in compactions if compaction.invocation_id in invocations}
-    if len(holders) == 1:
-        invocation = invocations[holders.pop()]
+    # again. The capture still holds the call: a request for a summary that no reference owns. Where the run has
+    # one invocation and it has a compaction, these calls are calls of that invocation. With several invocations,
+    # nothing says which of them made such a call.
+    if len(invocations) == 1 and any(compaction.invocation_id in invocations for compaction in compactions):
+        [invocation] = invocations.values()
         model_refs = [reference.model_ref for reference in invocation.model_calls if reference.model_ref is not None]
         unowned = [index for index in range(len(calls)) if is_unowned_summary_call(index, model_refs)]
         # The failed attempts take the calls in their order where every completed compaction has its call and
@@ -921,8 +921,9 @@ def captured_claude_code_usage(
     - the invocations name no call;
     - a named call lacks a token count.
 
-    ``associate_claude_code_compaction_calls`` names an unowned request for a summary only where one invocation
-    holds every compaction, so the third case arises with compactions in several invocations and with none.
+    ``associate_claude_code_compaction_calls`` names an unowned request for a summary only where the run has one
+    invocation and that invocation has a compaction, so the third case arises in a run with several invocations and
+    in a run without a compaction.
     """
     if any(
         isinstance(record, ContextCompactionObservation) and record.outcome == "completed" and not record.model_calls
