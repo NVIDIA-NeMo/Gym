@@ -342,9 +342,10 @@ class AnthropicConverter:
             params["temperature"] = anthropic_body["temperature"]
         if anthropic_body.get("top_p") is not None:
             params["top_p"] = anthropic_body["top_p"]
-        effort = (anthropic_body.get("output_config") or {}).get("effort")
-        if forward_reasoning_effort and effort is not None:
-            params["reasoning"] = {"effort": effort}
+        if forward_reasoning_effort:
+            effort = (anthropic_body.get("output_config") or {}).get("effort")
+            if effort is not None:
+                params["reasoning"] = {"effort": effort}
 
         tools = self._anthropic_tools_to_responses(anthropic_body.get("tools"))
         if tools:
