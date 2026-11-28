@@ -23,10 +23,17 @@ from responses_api_agents.claude_code_agent.tests.test_sandbox import seed
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
 
 
-def stage(tmp_path: Path, command: list[str], *, access_env: dict[str, str] | None = None) -> list[str]:
+def stage(
+    tmp_path: Path,
+    command: list[str],
+    *,
+    access_env: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
+) -> list[str]:
     """Stage ``command`` through stage_activation into a local session directory, and return the runner's argv.
 
     ``access_env`` is what the owner of the borrowed sandbox states for the harness in ``SandboxAccess.env``.
+    ``env`` adds to the adapter's own variables, as ``extra_env`` does.
     """
 
     async def upload(source, target):
@@ -44,7 +51,7 @@ def stage(tmp_path: Path, command: list[str], *, access_env: dict[str, str] | No
     payload = {
         "command": command,
         "cwd": str(tmp_path),
-        "env": {"GYM_VALUE": "it's set"},
+        "env": {"GYM_VALUE": "it's set", **(env or {})},
         "settings": {},
         "mcp_config": None,
         "skills_path": None,
@@ -163,12 +170,27 @@ def test_sandbox_access_env_path_entry_does_not_hide_the_staged_command(tmp_path
     assert (tmp_path / "events.jsonl").read_text() == "/task-bin\n"
 
 
+def test_adapter_path_without_env_still_starts_claude_with_the_entries(tmp_path):
+    # The runner finds env(1) on the sandbox's PATH, and the CLI, staged by its absolute path, gets the adapter's.
+    path = str(tmp_path / "task-bin")
+    printenv = shutil.which("printenv")
+    command = stage(
+        tmp_path, [printenv, "PATH", "TASK_TOKEN", "GYM_VALUE"], access_env={"TASK_TOKEN": "x"}, env={"PATH": path}
+    )
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "events.jsonl").read_text() == f"{path}\nx\nit's set\n"
+
+
 def test_sandbox_access_env_entry_with_an_invalid_name_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="Invalid environment variable names"):
         stage(tmp_path, ["true"], access_env={"-i": "value"})
 
 
-@pytest.mark.parametrize("access_env", [None, {"ANTHROPIC_BASE_URL": "http://must-not-apply"}])
+@pytest.mark.parametrize(
+    "access_env",
+    [None, {"ANTHROPIC_BASE_URL": "http://must-not-apply"}, {"GYM_VALUE": "must-not-apply"}, {"PWD": "/nowhere"}],
+)
 def test_seed_without_forwarded_env_stages_the_command_unchanged(tmp_path, access_env):
     stage(tmp_path, ["claude", "-p"], access_env=access_env)
     assert "command=(claude -p)\n" in (tmp_path / "params.sh").read_text()

@@ -213,7 +213,13 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             # such as ``command``, would replace it. The names in ``env`` are left out, so the adapter's own
             # variables keep their values, and so is PWD, which the runner's ``cd`` sets.
             assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
-            command = ["env", *assignments, *command]
+            if assignments:
+                if "PATH" in env:
+                    # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and
+                    # env(1) sets the adapter's PATH for the CLI.
+                    assignments.append(f"PATH={env['PATH']}")
+                    env = {key: value for key, value in env.items() if key != "PATH"}
+                command = ["env", *assignments, *command]
         # Regular files avoid waiting for detached task services to close inherited pipes.
         params = {
             "cwd": payload["cwd"],
