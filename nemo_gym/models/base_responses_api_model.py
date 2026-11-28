@@ -989,6 +989,8 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         keepalive_s = self.config.stream_keepalive_s
         if keepalive_s is None:
             return await served(await self._invoke_responses(request, params))
+        # The middleware resets the request's log before the body streams; keep this request's log object.
+        failure_log = RequestFailureLog.current()
         pending = asyncio.create_task(self._invoke_responses(request, params))
         try:
             # StreamingResponse commits HTTP headers before iterating its body. Wait one interval
@@ -1003,7 +1005,8 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         async def events() -> AsyncIterator[str | bytes]:
             """Yield a ``ping`` event per interval while the call runs, then the events of its message.
 
-            A call that failed ends the stream with one ``error`` event instead.
+            A call that failed ends the stream with one ``error`` event instead. The headers went out before the
+            call ended, so the terminal event, ``message_stop`` or ``error``, carries the request's failure report.
             """
             try:
                 yield ANTHROPIC_PING_SSE
@@ -1015,12 +1018,14 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                     response = await pending
                 except Exception as exc:
                     # The stream is already open, so only an event can report the failure.
-                    yield _ANTHROPIC_CONVERTER.anthropic_error_to_sse(*self._streamed_messages_failure(exc))
+                    error = _ANTHROPIC_CONVERTER.anthropic_error_to_sse(*self._streamed_messages_failure(exc))
+                    yield _with_stream_report(error, _stream_report(failure_log, exc))
                     return
+                report = _stream_report(failure_log, None)
                 # Capture finalization and serialization failures must propagate:
                 # treating them as backend SSE errors would hide an invalid capture.
                 async for event in (await served(response)).body_iterator:
-                    yield event
+                    yield _with_stream_report(event, report)
             finally:
                 await _cancel_and_wait_for_backend(pending)
 
