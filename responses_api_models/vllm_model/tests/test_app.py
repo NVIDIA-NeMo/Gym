@@ -10898,6 +10898,12 @@ def test_messages_request_forwards_the_effort_of_output_config_when_configured(f
     assert client.create_chat_completion.await_args.kwargs.get("reasoning_effort") == ("xhigh" if forwarded else None)
 
 
+def test_forwarding_the_effort_of_a_messages_request_is_refused_with_the_completions_api() -> None:
+    # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
+    with raises(ValueError, match="forward_anthropic_reasoning_effort requires use_completions_api=false"):
+        TestCodexRequests._server(forward_anthropic_reasoning_effort=True, use_completions_api=True)
+
+
 @mark.parametrize(
     ("old_name", "new_name"),
     [
