@@ -235,11 +235,12 @@ async def test_harbor_dependency_step_runs_first_and_a_failed_install_fails_setu
     assert install.await_count == int(not failed)
 
 
-def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=()):
+def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), cancel_s=0.0):
     """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
 
     The session directory holds the transcript of one session and of one of its subagents. A command that holds a
-    word of ``failing`` ends with exit code 1, and one that holds a word of ``slow`` does not end.
+    word of ``failing`` ends with exit code 1. One that holds a word of ``slow`` does not end, and takes ``cancel_s``
+    seconds to end when it is cancelled, as a provider that ends its command first does.
     """
     session_dir = tmp_path / "session"
     subagents = session_dir / "config" / "projects" / "-app" / "session-1" / "subagents"
@@ -251,7 +252,11 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=()):
     async def run(command, **kwargs):
         commands.append(command)
         if any(word in command for word in slow):
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(cancel_s)
+                raise
         if any(word in command for word in failing):
             return result(code=1)
         completed = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=30)
@@ -296,7 +301,8 @@ async def test_failed_copy_keeps_the_artifacts(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
-    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",))
+    # The cancelled copy takes longer to end than the capture budget has left.
+    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=0.5)
     monkeypatch.setattr(adapter, "_COPY_RESERVE_S", 0.2)
     state.capture_budget_s = 0.5
     # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.

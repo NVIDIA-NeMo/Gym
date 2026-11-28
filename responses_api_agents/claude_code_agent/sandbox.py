@@ -232,13 +232,17 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             f"if [ -d {quote(projects)} ]; then mkdir -p {quote(target)} && "
             f"cp -R {quote(projects)}/. {quote(target)}/; fi"
         )
+        copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=budget))
         try:
             async with asyncio.timeout(budget):
-                result = await self.session.sandbox.exec(command, cwd="/", timeout_s=budget)
+                result = await asyncio.shield(copy)
             if result.return_code != 0 or result.error_type:
                 LOG.warning("Claude Code transcripts not copied: %s", result.stderr or result.stdout)
         except Exception:
             LOG.exception("Claude Code transcripts not copied")
+        finally:
+            # A provider can take seconds to end a cancelled command. The capture does not wait for it.
+            copy.cancel()
 
     async def collect_artifacts(self) -> ClaudeCodeArtifacts:
         """Copy dedicated stdout and transcripts after confirmed harness termination."""
