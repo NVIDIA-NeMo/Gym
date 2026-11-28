@@ -407,21 +407,7 @@ Preserve public contributor attribution and required license notices. Document a
 
 ### Component Dependencies and Locks
 
-Each component (a resources server, agent server or model server) is an independent project with a committed `pyproject.toml` and `uv.lock`. When a server starts, NeMo Gym sets up that component's own virtual environment with `uv sync --locked --inexact`; stale committed locks fail that component setup. This is separate from the contributor install in [Development Setup](#development-setup). The uv 0.13.4 minimum stated there also brings the corrected certificate trust store. Custom components and new scaffolds without a lock retain dependency resolution from their `pyproject.toml` or `requirements.txt`.
-
-Select optional extras per component in the environment configuration (paths are `<server_type>/<component>`):
-
-```yaml
-component_extras:
-  resources_servers/interactive_browser: [lexmount]
-  responses_api_agents/haystack_agent: [example-tools]
-```
-
-Only the named component receives these extras. Component setup preserves additional packages already installed in the environment. To remove them, recreate the component venv or run an exact `uv sync --locked` with the selected extras.
-
-Parent OpenAI, Ray, provider, and telemetry requirements are verified after sync. When the committed lock cannot satisfy the parent's installed requirements, component setup resolves the component with those inherited requirements and rechecks the result. This compatibility path leaves the committed lock unchanged and reuses the compatible environment on later starts while the lock and parent contract match. Sync failures, inaccessible sources, and stale locks do not trigger this path.
-
-`UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, and `UV_INDEX` are supported: setup validates and exports the committed lock, then installs its pinned versions through the configured indexes. Mirror users must provide the locked distributions.
+Each component (a resources server, agent server or model server) is an independent project with a committed `pyproject.toml` and `uv.lock`. How NeMo Gym sets up a component's environment when a server starts, including per-component extras and package indexes, is described in [Component dependency locks](https://docs.nvidia.com/nemo/gym/latest/get-started/installation#component-dependency-locks). That component setup is separate from the contributor install in [Development Setup](#development-setup).
 
 After changing root dependencies or resolver policy, update all managed locks:
 

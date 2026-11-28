@@ -162,6 +162,24 @@ without modifying site-packages or resolving a different Gym version from PyPI.
 Custom indexes and prerelease policy belong in the project used to generate the
 lock, not in a startup-only dependency override.
 
+### Optional extras for a component
+
+Select optional extras per component in the environment configuration (paths are `<server_type>/<component>`):
+
+```yaml
+component_extras:
+  resources_servers/interactive_browser: [lexmount]
+  responses_api_agents/haystack_agent: [example-tools]
+```
+
+Only the named component receives these extras. Component setup preserves additional packages already installed in the environment. To remove them, recreate the component's virtual environment or run an exact `uv sync --locked` with the selected extras.
+
+### Package indexes and mirrors
+
+`UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`, and `UV_INDEX` are supported: component setup validates and exports the committed lock, then installs its pinned versions through the configured indexes. Mirror users must provide the locked distributions.
+
+Component setup needs uv 0.13.4 or newer, which includes the corrected certificate trust store. Older releases are rejected by the managed projects' `required-version` setting; run `uv self update` to upgrade.
+
 ### Benchmark preparation
 
 A dataset that needs additional preparation dependencies declares `prepare_project`
