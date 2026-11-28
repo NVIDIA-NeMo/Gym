@@ -172,6 +172,37 @@ class TestAnthropicRequestToResponses:
             None,
         ]
 
+    @pytest.mark.parametrize("separate", [True, False], ids=["results in separate messages", "results in one message"])
+    def test_nonleading_system_message_follows_every_result_of_parallel_tool_calls(self, separate: bool) -> None:
+        calls = [{"type": "tool_use", "id": call, "name": "run", "input": {}} for call in ("a", "b")]
+        results = [{"type": "tool_result", "tool_use_id": call, "content": "done"} for call in ("a", "b")]
+        if separate:
+            result_messages = [{"role": "user", "content": [result]} for result in results]
+        else:
+            result_messages = [{"role": "user", "content": results}]
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": calls},
+                {"role": "system", "content": "a reminder"},
+                *result_messages,
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the last result, so no message separates a result from its tool call.
+        assert [(item["type"], item.get("call_id") or item.get("role")) for item in items] == [
+            ("message", "user"),
+            ("function_call", "a"),
+            ("function_call", "b"),
+            ("function_call_output", "a"),
+            ("function_call_output", "b"),
+            ("message", "user"),
+        ]
+        assert items[-1]["content"][0] == {"type": "input_text", "text": "An operator wrote:"}
+
     @pytest.mark.parametrize(
         ("first", "malformed"),
         [

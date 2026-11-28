@@ -379,9 +379,9 @@ class AnthropicConverter:
 
         The user message begins with ``note`` as a text block of its own, followed by the blocks of the system
         message. The system messages that open the conversation keep their role. A converted message that
-        precedes a user message of tool results is placed after it, so the results still follow their tool calls.
-        A message whose content is neither a string nor a list keeps its role, so the conversion of the messages
-        handles it as it does without a note.
+        precedes user messages of tool results is placed after the last of them, so the results still follow their
+        tool calls. A message whose content is neither a string nor a list keeps its role, so the conversion of
+        the messages handles it as it does without a note.
         """
         converted: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
@@ -400,8 +400,11 @@ class AnthropicConverter:
                 and isinstance(content[0], dict)
                 and content[0].get("type") == "tool_result"
             )
-            converted += [message, *pending] if holds_tool_results else [*pending, message]
-            pending = []
+            # A converted message waits until the tool results that follow it have passed.
+            if not holds_tool_results:
+                converted += pending
+                pending = []
+            converted.append(message)
         return converted + pending
 
     def _anthropic_messages_to_input_items(self, anthropic_body: Dict[str, Any]) -> List[Any]:
