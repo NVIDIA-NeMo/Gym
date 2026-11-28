@@ -327,6 +327,7 @@ srun() {
                     "MOONCAKE_CPU_CACHE_GIB": "100",
                     "MOONCAKE_DISK_QUOTA_GIB": "200",
                     "MOONCAKE_EVICTION_HIGH_WATERMARK": "0.85",
+                    "MOONCAKE_OFFLOAD_WRITE_WORKERS": "2",
                 },
                 True,
                 True,
@@ -350,6 +351,7 @@ mooncake_master() {
 mooncake_client() {
     printf '%s\n' "$@" > "$TEST_STATE_DIR/owner-args"
     printf '%s\n' "$MOONCAKE_OFFLOAD_FILE_STORAGE_PATH" > "$TEST_STATE_DIR/disk-dir"
+    printenv MOONCAKE_OFFLOAD_WRITE_WORKERS > "$TEST_STATE_DIR/write-workers"
     printf '%s\n' "$MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE" > "$TEST_STATE_DIR/disk-quota"
     exec "$TEST_SLEEP" 30
 }
@@ -423,6 +425,10 @@ python3() {
                     self.assertIn("--host=127.0.0.1:50053", owner)
                     self.assertIn("--enable_http_server=true", owner)
                     self.assertIn("--http_port=9300", owner)
+                    self.assertEqual(
+                        (Path(directory) / "write-workers").read_text().strip(),
+                        env.get("MOONCAKE_OFFLOAD_WRITE_WORKERS", "1"),
+                    )
                     quota = int((Path(directory) / "disk-quota").read_text())
                     self.assertEqual(quota, int(env.get("MOONCAKE_DISK_QUOTA_GIB", "512")) * 1024**3)
                     self.assertFalse(Path((Path(directory) / "disk-dir").read_text().strip()).exists())
@@ -440,6 +446,12 @@ python3() {
             {"MOONCAKE_EVICTION_HIGH_WATERMARK": "1.01"},
             {"MOONCAKE_EVICTION_HIGH_WATERMARK": "nan"},
             {"MOONCAKE_EVICTION_HIGH_WATERMARK": "0.7; false"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "0"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "-1"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "1.5"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2; false"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2147483648"},
+            {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "99999999999999999999999"},
             {"VLLM_MODE": "aggregated"},
         )
         for overrides in cases:

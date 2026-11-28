@@ -165,6 +165,13 @@ if [[ ! "$mooncake_eviction_high_watermark" =~ ^(0([.][0-9]+)?|[.][0-9]+|1([.]0+
     exit 1
 fi
 MOONCAKE_DEFAULT_KV_LEASE_TTL=${MOONCAKE_DEFAULT_KV_LEASE_TTL:-$mooncake_default_lease_ttl}
+MOONCAKE_OFFLOAD_WRITE_WORKERS=${MOONCAKE_OFFLOAD_WRITE_WORKERS:-1}
+if [[ ! "$MOONCAKE_OFFLOAD_WRITE_WORKERS" =~ ^[1-9][0-9]*$ ]] || \
+    (( ${#MOONCAKE_OFFLOAD_WRITE_WORKERS} > 10 )) || \
+    (( MOONCAKE_OFFLOAD_WRITE_WORKERS > 2147483647 )); then
+    echo "ERROR: MOONCAKE_OFFLOAD_WRITE_WORKERS must be a positive 32-bit integer." >&2
+    exit 1
+fi
 if [[ "$VLLM_MODE" == aggregated && "$ENABLE_MOONCAKE" != 0 ]]; then
     echo "ENABLE_MOONCAKE requires VLLM_MODE=pd" >&2
     exit 1
@@ -791,10 +798,11 @@ DISK_CHECK
         export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES="\$disk_quota_bytes"
         # Match the connector's 1280 MiB DirectIO staging budget.
         export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1342177280
+        export MOONCAKE_OFFLOAD_WRITE_WORKERS=$MOONCAKE_OFFLOAD_WRITE_WORKERS
         owner_ip=\$(python3 -c 'from vllm.utils.network_utils import get_ip; print(get_ip())')
         # The preferred segment is the TransferEngine address, NOT the client RPC port.
         export MOONCAKE_PREFERRED_SEGMENT="\$owner_ip:50053"
-        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes"
+        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes, write_workers=$MOONCAKE_OFFLOAD_WRITE_WORKERS"
         mooncake_client \\
             --host="\$MOONCAKE_PREFERRED_SEGMENT" \\
             --port=50052 \\
