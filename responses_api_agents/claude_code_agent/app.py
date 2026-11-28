@@ -204,7 +204,8 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: copy Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects, one JSONL file for each session
     # and for each subagent, with per-call token counts and timestamps) into <sandbox_logs_dir>/sessions/projects
     # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
-    # server collects, such as /logs/agent for Harbor-format tasks.
+    # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
+    # which ends the copy at its limit.
     sandbox_logs_dir: str | None = None
 
     @field_validator("sandbox_logs_dir")

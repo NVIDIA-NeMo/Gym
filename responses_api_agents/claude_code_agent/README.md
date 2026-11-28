@@ -390,7 +390,9 @@ container runs it, for benchmarks that grade such a harness.
 - `sandbox_logs_dir` (sandbox sessions): after Claude Code stops, copy its transcripts
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
-  before the session directory is removed, as Harbor does with `/logs/agent`. Default `null` (not copied).
+  before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
+  which the sandbox image must provide, so that it has ended in the sandbox when the session is released.
+  Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's

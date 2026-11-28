@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -276,6 +277,11 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), 
     return state, commands
 
 
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host.
+requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
+
+
+@requires_timeout
 @pytest.mark.asyncio
 async def test_transcripts_are_copied_to_the_logs_dir_after_the_artifacts(tmp_path, monkeypatch):
     logs = tmp_path / "logs" / "agent"
@@ -302,14 +308,33 @@ async def test_failed_copy_keeps_the_artifacts(tmp_path, monkeypatch):
 async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch):
     logs = tmp_path / "logs"
     # The cancelled copy takes longer to end than the capture budget has left.
-    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=0.5)
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=3)
+    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
     monkeypatch.setattr(adapter, "_COPY_RESERVE_S", 0.2)
-    state.capture_budget_s = 0.5
+    state.capture_budget_s = 3
     # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.
     async with asyncio.timeout(state.capture_budget_s):
         artifacts = await state.collect_artifacts()
     assert artifacts.events == RESULT + "\n" and artifacts.transcripts
-    assert not logs.exists()
+    assert "cp -R" in commands[-1] and not logs.exists()
+
+
+@requires_timeout
+@pytest.mark.asyncio
+async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    # A cp that is still running at the limit, and that would write to the logs directory after it.
+    cp = tmp_path / "bin" / "cp"
+    cp.parent.mkdir()
+    cp.write_text(f'#!/bin/sh\nsleep 3\ntouch "{logs}/late"\n')
+    cp.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{cp.parent}{os.pathsep}{os.environ['PATH']}")
+    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs))
+    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
+    artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    # The local command returns when it has ended: the copy was ended, and wrote nothing afterwards.
+    assert logs.exists() and not (logs / "late").exists()
 
 
 @pytest.mark.asyncio

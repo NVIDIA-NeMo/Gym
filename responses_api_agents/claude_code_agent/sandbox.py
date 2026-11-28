@@ -109,8 +109,9 @@ def parse_artifact_observations(
     return observations
 
 
-# The longest the optional copy of the transcripts may take, and the part of the capture budget kept free after it.
-_COPY_TIMEOUT_S = 120.0
+# The longest the optional copy of the transcripts may run in the sandbox.
+_COPY_TIMEOUT_S = 120
+# The time kept free after that limit for the copy's command to return, and once more after it for the capture to end.
 _COPY_RESERVE_S = 1.0
 
 
@@ -222,19 +223,24 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         ``deadline`` (``time.monotonic()``); never fails collection."""
         if not self.logs_dir:
             return
-        budget = _COPY_TIMEOUT_S if deadline is None else min(_COPY_TIMEOUT_S, deadline - time.monotonic())
-        if budget <= 0:
+        # timeout(1) ends the copy inside the sandbox, where a provider's command timeout may end only its client.
+        # The limit is in whole seconds, which every timeout(1) accepts, and 0 would set no limit.
+        limit = _COPY_TIMEOUT_S
+        if deadline is not None:
+            limit = min(limit, int(deadline - time.monotonic() - _COPY_RESERVE_S))
+        if limit < 1:
             LOG.warning("Claude Code transcripts not copied: no capture time left")
             return
         projects = f"{self.session.session_dir}/config/projects"
         target = f"{self.logs_dir}/sessions/projects"
         command = (
             f"if [ -d {quote(projects)} ]; then mkdir -p {quote(target)} && "
-            f"cp -R {quote(projects)}/. {quote(target)}/; fi"
+            f"timeout -s KILL {limit} cp -R {quote(projects)}/. {quote(target)}/; fi"
         )
-        copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=budget))
+        wait = limit + _COPY_RESERVE_S
+        copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=wait))
         try:
-            async with asyncio.timeout(budget):
+            async with asyncio.timeout(wait):
                 result = await asyncio.shield(copy)
             if result.return_code != 0 or result.error_type:
                 LOG.warning("Claude Code transcripts not copied: %s", result.stderr or result.stdout)
