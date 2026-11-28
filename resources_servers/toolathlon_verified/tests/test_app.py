@@ -262,6 +262,25 @@ async def test_an_evaluation_that_cannot_run_masks_the_rollout(world: World) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_sandbox_that_fails_to_start_is_started_again_before_the_rollout_is_masked(world: World) -> None:
+    world.failing_starts = 2
+    await seed(world)
+    assert len(world.specs) == 3 and world.running == 1
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample) == (1.0, False)
+
+    world.failing_starts = 3
+    await seed(world, "session-2")
+    assert len(world.specs) == 6 and world.running == 0
+    result = await verify(world, [message("Done.")], "session-2")
+    assert result.mask_sample and result.failure_kind == "toolathlon_verified:sandbox_start_failed"
+    assert "Too many open files" in result.failure_reason
+    # The slot of the failed rollout is free again.
+    await seed(world, "session-3")
+    await seed(world, "session-4")
+
+
+@pytest.mark.asyncio
 async def test_a_task_the_checkout_does_not_have_is_refused_at_seed(world: World) -> None:
     with pytest.raises(ResourcesSeedRejectedError):
         await seed(world, task_id="no-such-task")

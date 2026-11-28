@@ -38,12 +38,13 @@ been run so far.
   decoupled host loop does not. A model that fills its context window fails its rollout instead of compacting.
 - **Static prompts.** The system prompt is rendered when the rows are prepared, so the one task that puts the
   current time in its prompt (`course-assistant`) sees the preparation time.
-- **Time zone.** Every command in the task container, the tool bridge and the MCP servers run with `TZ=UTC`,
-  the zone of the upstream reference image. The harness records the launch time without a zone, and the
-  evaluation scripts of `live-transactions`, `ab-testing` and `academic-warning` at the pinned commit label it
-  as UTC when they filter cloud logs. In another zone they miss the rollout's own log entries and fail a
-  correct rollout. Some providers give the container the host's zone (enroot mounts the host's
-  `/etc/localtime`), so the zone is fixed here and `sandbox_config.env` cannot change it.
+- **Time zone.** Every command in the task container, the tool bridge and the MCP servers run with
+  `TZ=Etc/GMT`: UTC offset zero, as in the upstream reference image. The harness records the launch time
+  without a zone, and the evaluation scripts of `live-transactions`, `ab-testing` and `academic-warning` at the
+  pinned commit label it as UTC when they filter cloud logs. In another zone they miss the rollout's own log
+  entries and fail a correct rollout. The zone is not named `UTC` because enroot mounts the host's zone file
+  over the image's `Etc/UTC` file, so `UTC` reads as the host's zone there. `sandbox_config.env` cannot change
+  the zone.
 - **Steps.** `simple_agent` counts model calls (`max_steps: 100`), as the upstream single-turn mode does.
 
 ## Scoring and failures
@@ -57,7 +58,7 @@ agent ended the task itself: its last reply called no tool, or called `local_cla
 | Evaluation failed | 0 | false | |
 | Ran out of steps, or the last reply was cut off (`agent_status: max_turns_reached`) | 0 | false | |
 | A tool call arrived after `task_time_limit_s` | 0 | false | `toolathlon_verified:task_time_limit` |
-| Sandbox did not start, or no slot or account lock in time | 0 | true | `toolathlon_verified:sandbox_start_failed`, `sandbox_queue_timeout`, `account_lock_timeout` |
+| Sandbox did not start in `sandbox_start_attempts` tries, or no slot or account lock in time | 0 | true | `toolathlon_verified:sandbox_start_failed`, `sandbox_queue_timeout`, `account_lock_timeout` |
 | Checkout could not be copied, or grading files could not be hidden | 0 | true | `toolathlon_verified:sandbox_setup_failed` |
 | Preprocess failed | 0 | true | `toolathlon_verified:preprocess_failed`, or the account failure its log names |
 | An MCP server of the task did not connect, or a tool the row offers is not served | 0 | true | `toolathlon_verified:tools_unavailable` |

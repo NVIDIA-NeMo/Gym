@@ -47,16 +47,20 @@ TASK_ROOT = f"{WORKSPACE}/dumps"
 AGENT_WORKSPACE = f"{TASK_ROOT}/workspace"
 TRAJECTORY_LOG = f"{TASK_ROOT}/traj_log.json"
 EVAL_RESULT = f"{TASK_ROOT}/eval_res.json"
-SCRIPT_NAMES = ("bridge.py", "bridge_request.py", "grading_files.py", "list_server_tools.py")
+SCRIPT_NAMES = ("bridge.py", "bridge_request.py", "grading_files.py", "list_server_tools.py", "start_background.py")
 POLL_INTERVAL_S = 2.0
 # The checkout's harness needs a model endpoint in its environment to build its config, and never calls it.
 HARNESS_ENV = {"TOOLATHLON_OPENAI_BASE_URL": "http://127.0.0.1:9/v1", "TOOLATHLON_OPENAI_API_KEY": "unused"}
 # The harness records a task's launch time as a clock reading without a zone, and three evaluation scripts at
 # the pinned commit (live-transactions, ab-testing, academic-warning) label that reading as UTC when they
 # filter the task's cloud logs. In any other zone the filter misses the rollout's own log entries and a correct
-# rollout is graded as a failure. A provider may hand the container the host's zone, so every command, the
-# tool bridge and the MCP servers it starts run in UTC, the zone of the upstream reference image.
-CONTAINER_ENV = {"TZ": "UTC"}
+# rollout is graded as a failure. So every command, the tool bridge and the MCP servers it starts run at UTC
+# offset zero, as the upstream reference image does.
+#
+# The zone is named Etc/GMT, not UTC, on purpose. The image's /etc/localtime points at the Etc/UTC zone file,
+# and a provider that gives the container the host's zone (enroot) mounts the host's zone file over that
+# target. "UTC" then reads as the host's zone. Etc/GMT has the same offset and a zone file of its own.
+CONTAINER_ENV = {"TZ": "Etc/GMT"}
 # The harness's Google MCP servers read their OAuth files from the home directory.
 SETUP_COMMAND = """
 set -e
@@ -221,6 +225,9 @@ class TaskSandbox:
         remote_bundle = await self._upload_bundle()
         launch = shlex.join(
             [
+                "python3",
+                f"{SCRIPTS_DIR}/start_background.py",
+                BRIDGE_LOG,
                 "uv",
                 "run",
                 "python",
@@ -231,11 +238,7 @@ class TaskSandbox:
                 BRIDGE_SOCKET,
             ]
         )
-        started = await self._exec(
-            f"nohup {launch} > {BRIDGE_LOG} 2>&1 < /dev/null & echo $!",
-            timeout_s=60,
-            preserve_background_services=True,
-        )
+        started = await self._exec(launch, timeout_s=120, preserve_background_services=True)
         bridge_pid = (started.stdout or "").strip()
         if started.error_type or started.return_code != 0 or not bridge_pid.isdigit():
             raise self._fail("tools_unavailable", "start bridge", started)

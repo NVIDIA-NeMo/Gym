@@ -93,6 +93,10 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
     max_active_sandboxes: int = Field(default=8, ge=1)
     sandbox_queue_timeout_s: float = Field(default=7200, gt=0)
     sandbox_ready_timeout_s: float = Field(default=600, gt=0)
+    sandbox_start_attempts: int = Field(
+        default=3, ge=1, description="Starts of a task sandbox before the rollout is masked as sandbox_start_failed."
+    )
+    sandbox_start_retry_delay_s: float = Field(default=15, ge=0)
     setup_timeout_s: float = Field(default=600, gt=0)
     preprocess_timeout_s: float = Field(default=1800, gt=0)
     bridge_ready_timeout_s: float = Field(default=600, gt=0)
@@ -325,9 +329,20 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             provider_options=copy.deepcopy(config.sandbox_config.get("provider_options", {})),
             metadata=metadata,
         )
-        sandbox = AsyncSandbox(create_provider(provider_config))
-        state.box = TaskSandbox(sandbox=sandbox, task=task.task_id, scratch=state.scratch)
-        await sandbox.start(spec)
+        # A start can fail for reasons a moment's wait clears, such as a host that briefly runs out of file
+        # handles while it unpacks the image. Nothing of the task has run yet, so a fresh sandbox is safe.
+        for attempt in range(1, config.sandbox_start_attempts + 1):
+            sandbox = AsyncSandbox(create_provider(provider_config))
+            state.box = TaskSandbox(sandbox=sandbox, task=task.task_id, scratch=state.scratch)
+            try:
+                await sandbox.start(spec)
+                break
+            except Exception as error:
+                state.box = None
+                if attempt == config.sandbox_start_attempts:
+                    raise
+                LOGGER.warning("Toolathlon task %s: sandbox start %d failed: %s", task.task_id, attempt, error)
+                await asyncio.sleep(config.sandbox_start_retry_delay_s * attempt)
         await state.box.copy_checkout(project_archive, task_archive, timeout_s=config.setup_timeout_s)
         task_archive.unlink(missing_ok=True)
         try:

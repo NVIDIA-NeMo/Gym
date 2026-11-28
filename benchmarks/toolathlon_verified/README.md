@@ -15,9 +15,9 @@ through 33 MCP servers. Each task's own evaluation script checks the resulting w
 
 ## Status
 
-Experimental. One smoke rollout has run end to end on the enroot provider (see the pull request that added this
-benchmark). No score has been compared with the upstream harness yet, so do not report numbers from it as
-Toolathlon results.
+Experimental. Smoke rollouts have run end to end on the enroot provider: three tasks that need no external
+account and one Google Cloud task, each graded by its own evaluation script. No score has been compared with the
+upstream harness yet, so do not report numbers from it as Toolathlon results.
 
 ## What you need
 
@@ -104,4 +104,5 @@ the web-search key has credits, and confirm the model endpoint answers.
   not offered; see the resources server README.
 - The 35 local-service tasks need those services deployed for the task container. Gym does not deploy them.
 - There is no preflight command; the account checks above are manual.
+- `gym env publish` refuses the manifest's `licensing: unknown`, which stays until upstream states a license.
 - Nothing limits the request rate of a shared account across runs.

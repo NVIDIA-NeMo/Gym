@@ -174,7 +174,7 @@ async def test_the_bridge_is_polled_until_ready_and_its_tools_are_listed(box: Ta
     sandbox = box.sandbox
     box.bundle = box.scratch / "bundle.json"
     box.bundle.write_text("{}")
-    sandbox.on("nohup", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
+    sandbox.on("start_background.py", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
     sandbox.bridge_replies = [
         {"status": 0, "body": {"error": "FileNotFoundError"}},
         {"status": 503, "body": {"ready": False}},
@@ -183,7 +183,7 @@ async def test_the_bridge_is_polled_until_ready_and_its_tools_are_listed(box: Ta
     ]
     await box.start_bridge(timeout_s=60)
     assert box.tools == [{"name": "filesystem_read_file"}]
-    launch = next(command for command in sandbox.commands if command.startswith("nohup"))
+    launch = next(command for command in sandbox.commands if "start_background.py" in command)
     assert f"{SCRIPTS_DIR}/bridge.py" in launch and f"--socket {BRIDGE_SOCKET}" in launch
     assert sandbox.options[sandbox.commands.index(launch)]["preserve_background_services"] is True
     assert [request["path"] for request in sandbox.bridge_requests] == ["/health"] * 3 + ["/list-tools"]
@@ -208,7 +208,7 @@ async def test_a_bridge_that_cannot_serve_the_tasks_tools_fails_at_once_with_its
     sandbox = box.sandbox
     box.bundle = box.scratch / "bundle.json"
     box.bundle.write_text("{}")
-    sandbox.on("nohup", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
+    sandbox.on("start_background.py", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
     sandbox.on("kill -0", SandboxExecResult(stdout="", stderr="", return_code=alive))
     sandbox.on("tail -c", SandboxExecResult(stdout="github: 401 Bad credentials", stderr="", return_code=0))
     sandbox.bridge_replies = [reply]
@@ -245,14 +245,14 @@ async def test_a_bridge_that_does_not_answer_a_tool_call_is_an_environment_failu
 
 
 @pytest.mark.asyncio
-async def test_every_command_in_the_container_runs_in_utc(box: TaskSandbox) -> None:
+async def test_every_command_in_the_container_runs_at_utc_offset_zero(box: TaskSandbox) -> None:
     sandbox = box.sandbox
     sandbox.on(
         "scripts.decoupled.container_preprocess",
         lambda command: sandbox.files.update({remote_bundle(command): b"{}"}) or OK,
     )
     sandbox.on("grading_files.py stash", lambda command: sandbox.files.update({shlex.split(command)[-1]: b"x"}) or OK)
-    sandbox.on("nohup", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
+    sandbox.on("start_background.py", SandboxExecResult(stdout="4242\n", stderr="", return_code=0))
     sandbox.on("container_eval", lambda command: sandbox.files.update({EVAL_RESULT: b'{"pass": true}'}) or OK)
     sandbox.bridge_replies = [
         {"status": 200, "body": {"ready": True}},
@@ -265,16 +265,16 @@ async def test_every_command_in_the_container_runs_in_utc(box: TaskSandbox) -> N
     await box.call_tool("terminal_run_command", {"command": "date"}, timeout_s=30)
     await box.evaluate({"status": "success"}, agent_succeeded=True, timeout_s=60)
     # The launch time preprocess records and the time the evaluation reads it in must be the same zone, and
-    # the upstream cloud-log checkers are only right when that zone is UTC.
-    assert sandbox.commands and all(options["env"]["TZ"] == "UTC" for options in sandbox.options)
+    # the upstream cloud-log checkers are only right when that zone has no offset from UTC.
+    assert sandbox.commands and all(options["env"]["TZ"] == "Etc/GMT" for options in sandbox.options)
 
 
 def test_the_container_time_zone_cannot_be_overridden_by_configuration() -> None:
     spec = task_sandbox_spec(
         image="task.sqsh", ttl_s=100, ready_timeout_s=10, env={"TZ": "America/Los_Angeles", "A": "b"}
     )
-    assert spec.env == {"TZ": "UTC", "A": "b"}
-    assert task_sandbox_spec(image="task.sqsh", ttl_s=100, ready_timeout_s=10).env == {"TZ": "UTC"}
+    assert spec.env == {"TZ": "Etc/GMT", "A": "b"}
+    assert task_sandbox_spec(image="task.sqsh", ttl_s=100, ready_timeout_s=10).env == {"TZ": "Etc/GMT"}
 
 
 def test_the_sandbox_spec_carries_the_scripts_and_keeps_the_container_alive() -> None:

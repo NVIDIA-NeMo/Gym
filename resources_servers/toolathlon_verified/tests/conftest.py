@@ -56,6 +56,9 @@ class FakeSandbox:
 
     async def start(self, spec: Any) -> None:
         self.world.specs.append(spec)
+        if self.world.failing_starts:
+            self.world.failing_starts -= 1
+            raise RuntimeError("enroot create failed: Too many open files in system")
         self.world.running += 1
         self.world.peak_running = max(self.world.peak_running, self.world.running)
 
@@ -121,6 +124,7 @@ class World:
         self.served_tools: list[str] = list(TOOLS)
         self.evaluation: dict[str, Any] = {"pass": True, "details": "All evaluation checks passed"}
         self.stop_error: Exception | None = None
+        self.failing_starts = 0
         self.running = 0
         self.peak_running = 0
         self.stopped = 0
@@ -144,6 +148,7 @@ def world(tmp_path, monkeypatch) -> World:
         task_image="toolathlon-task-image.sqsh",
         require_pinned_commit=False,
         max_active_sandboxes=2,
+        sandbox_start_retry_delay_s=0,
         account_lock_dir=str(tmp_path / "locks"),
     )
     client = MagicMock(spec=ServerClient)

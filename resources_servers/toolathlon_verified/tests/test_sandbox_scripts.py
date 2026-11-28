@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import UnixStreamServer
@@ -141,3 +142,25 @@ def test_stash_refuses_a_task_without_an_evaluation_folder(workspace) -> None:
     failed = grading_files(workspace, "stash", check=False)
     assert failed.returncode != 0 and "evaluation" in failed.stderr
     assert (workspace / "task" / "README.md").exists()
+
+
+def test_a_background_command_outlives_its_launcher_and_holds_none_of_its_streams(tmp_path) -> None:
+    log = tmp_path / "service.log"
+    marker = tmp_path / "finished"
+    service = (
+        f"import time, pathlib; print('started', flush=True); time.sleep(1); pathlib.Path({str(marker)!r}).touch()"
+    )
+    # The launcher's output is a pipe, as a sandbox exec's is: it must reach end-of-file while the service still runs.
+    launched = subprocess.run(
+        [sys.executable, str(SCRIPTS / "start_background.py"), str(log), sys.executable, "-c", service],
+        capture_output=True,
+        text=True,
+        timeout=0.9,
+        check=True,
+    )
+    assert launched.stdout.strip().isdigit() and not marker.exists()
+    for _ in range(100):
+        if marker.exists():
+            break
+        time.sleep(0.05)
+    assert marker.exists() and log.read_text() == "started\n"
