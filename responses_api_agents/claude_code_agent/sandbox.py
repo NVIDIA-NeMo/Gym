@@ -15,14 +15,23 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
-from nemo_gym.base_responses_api_agent import AgentSessionState
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.rollout_observability import AgentObservationBundle, ObservationGap
-from nemo_gym.sandbox.utils import read_text, upload_text
-from nemo_gym.skills import stage_skills
-from responses_api_agents.claude_code_agent.observability import extract_claude_code_observations
+from nemo_gym.agents import (
+    HARNESS_RUNNER_FILE,
+    AgentSessionState,
+    SandboxCommand,
+    SandboxSession,
+    shell_assignments,
+    stage_skills,
+)
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.sandbox import read_text, upload_text
+from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
+from responses_api_agents.claude_code_agent.observability import (
+    ClaudeCodeTranscripts,
+    extract_claude_code_observations,
+    read_transcripts,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -34,7 +43,6 @@ class HarnessProcessInfo(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     hostname: str
     pid: int
-    python: str | None = None
 
 
 def parse_runtime_info(payload: object) -> HarnessProcessInfo | None:
@@ -54,8 +62,24 @@ class ClaudeCodeArtifacts:
     transcripts: bytes | None = None
 
 
+def read_artifact_transcripts(artifacts: ClaudeCodeArtifacts) -> ClaudeCodeTranscripts | None:
+    """The run's transcripts from the captured archive, read once for token usage and observations; None without
+    an archive or when it cannot be read."""
+    if artifacts.transcripts is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="gym-claude-transcripts-") as temporary:
+            path = Path(temporary)
+            with tarfile.open(fileobj=io.BytesIO(artifacts.transcripts)) as archive:
+                archive.extractall(path, filter="data")
+            return read_transcripts(path)
+    except Exception:
+        LOG.warning("Could not read Claude native transcripts", exc_info=True)
+        return None
+
+
 def parse_artifact_observations(
-    artifacts: ClaudeCodeArtifacts,
+    transcripts: ClaudeCodeTranscripts | None,
     *,
     model_ref: ModelServerRef | None,
     status: str,
@@ -64,20 +88,16 @@ def parse_artifact_observations(
 ) -> AgentObservationBundle:
     """Extract native observations off the event loop after capture completes."""
     try:
-        if artifacts.transcripts is None:
+        if transcripts is None:
             raise ValueError("Claude native transcripts are unavailable")
-        with tempfile.TemporaryDirectory(prefix="gym-claude-observations-") as temporary:
-            path = Path(temporary)
-            with tarfile.open(fileobj=io.BytesIO(artifacts.transcripts)) as archive:
-                archive.extractall(path, filter="data")
-            observations = extract_claude_code_observations(
-                path,
-                model_ref=model_ref,
-                root_status=status,
-                root_duration_ms=run_metadata.get("duration_ms"),
-                root_error_type=error_type,
-                compaction_attempts=run_metadata.get("compaction_attempts"),
-            )
+        observations = extract_claude_code_observations(
+            transcripts=transcripts,
+            model_ref=model_ref,
+            root_status=status,
+            root_duration_ms=run_metadata.get("duration_ms"),
+            root_error_type=error_type,
+            compaction_attempts=run_metadata.get("compaction_attempts"),
+        )
     except Exception:
         LOG.warning("Could not parse Claude native observations", exc_info=True)
         observations = AgentObservationBundle(
@@ -94,6 +114,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
 
     session: SandboxSession[ClaudeCodeArtifacts]
     runtime: str
+    sandbox_id: str | None = None
     task: asyncio.Task[NeMoGymResponse] | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     runtime_info: HarnessProcessInfo | None = None
@@ -165,16 +186,24 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         skills_path = payload.pop("skills_path")
         if skills_path:
             await self.stage_skills(skills_path)
-        await self.upload_json("input.json", payload)
-        return SandboxCommand(
-            python="python3",
-            argv=[
-                "python3",
-                "-I",
-                f"{self.session.session_dir}/sandbox_runner.py",
-                f"{self.session.session_dir}/input.json",
-            ],
-        )
+        directory = self.session.session_dir
+        # An optional prompt reaches the CLI on stdin; otherwise stdin is empty.
+        stdin = "/dev/null"
+        prompt = payload.pop("prompt", None)
+        if prompt is not None:
+            stdin = f"{directory}/prompt.txt"
+            await upload_text(self.session.sandbox, path=stdin, text=prompt)
+        # Regular files avoid waiting for detached task services to close inherited pipes.
+        params = {
+            "cwd": payload["cwd"],
+            "command": payload["command"],
+            "env": payload["env"],
+            "stdin": stdin,
+            "stdout": f"{directory}/events.jsonl",
+            "stderr": f"{directory}/stderr.log",
+        }
+        await upload_text(self.session.sandbox, path=f"{directory}/params.sh", text=shell_assignments(params))
+        return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
 
     async def collect_artifacts(self) -> ClaudeCodeArtifacts:
         """Copy dedicated stdout and transcripts after confirmed harness termination."""

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: partner_if
+version: 0.4.0
+experimental: true
+kind: benchmark
+integration_profile: external-agent-loop
+domain: instruction_following
+description: Internal instruction-following tasks as text, tool, SWE and bounded recorded-context
+  Gymnasium episodes. Stock gymnasium_agent with PartnerIF Resources simulation and shared
+  verification; private registry rows and frozen assets.
+modality: text
+licensing: internal
+authors:
+- Katherine Huang
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+resources_server: partner_if
+agent_server: partner_if_dispatcher
+sandbox: opensandbox
+datasets:
+- name: partner_if
+  type: benchmark
+  jsonl_fpath: benchmarks/partner_if/data/partner_if_benchmark.jsonl
+  prepare_script: benchmarks/partner_if/prepare.py
+  num_repeats: 3
+canonical_split: benchmark
+prompt_source: prepared
+lifecycle: active

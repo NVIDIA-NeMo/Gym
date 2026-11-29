@@ -12,48 +12,70 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
-from dataclasses import dataclass
-from time import perf_counter, time
-from typing import Any
+from dataclasses import dataclass, field
+from functools import partial
+from time import monotonic, perf_counter, time
+from typing import Any, ClassVar
+from uuid import uuid4
 
-from fastapi import Request, Response
+from aiohttp import ClientResponseError
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
-from nemo_gym._checkpoint.agent import (
-    Activation,
-    ActivationOutOfOrderError,
-    LegacyRun,
-    RestoredAgentSession,
-    require_rollout,
-)
-from nemo_gym._checkpoint.errors import RolloutIdRequiredError
-from nemo_gym._checkpoint.steps import CHECKPOINT_CLOSE_FOLLOWS_HEADER, StepMode, seed_restarts, seed_verify_mode
-from nemo_gym.base_resources_server import (
-    AggregateMetrics,
-    AggregateMetricsRequest,
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-    ResourcesCloseSessionRequest,
-)
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
+    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionResponse,
+    AgentContinuationCapabilities,
+    AgentOutcome,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    OutcomeAction,
+    OutcomePolicyConfig,
     SimpleResponsesAPIAgent,
+    confirmed_policy_response_timeout,
+    failure_outcome_policy,
 )
-from nemo_gym.config_types import ROLLOUT_PATH_PREFIX, ModelServerRef, ResourcesServerRef
-from nemo_gym.episode_types import EpisodeId
-from nemo_gym.openai_utils import (
+from nemo_gym.agents.agent_outcome import POLICY_TIMEOUT_OPERATION, policy_timeout_failure
+from nemo_gym.client import get_response_json, raise_for_status, rollout_path_prefix
+from nemo_gym.client import request as http_request
+from nemo_gym.config import (
+    ROLLOUT_PATH_PREFIX,
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    ModelServerRef,
+    ResourcesServerRef,
+)
+from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    MODEL_POLICY_RESPONSE_TIMEOUT,
+    MODEL_REQUEST_ERROR,
+    TOOL_OUTPUT_IMAGES_KEY,
+    EpisodeId,
+    FailureBoundary,
+    FailureClassificationConfig,
+    FailureHeader,
+    FailureReportRow,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -62,9 +84,39 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseInput,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseUsage,
+    NgFailureEvent,
+    RequestFailureLog,
+    ToolOutputImage,
     accumulate_response_usage,
+    report_for_current_request,
+    split_tool_output_images,
 )
-from nemo_gym.rollout_observability import (
+from nemo_gym.rollouts.health.timeouts import TimeoutEvent
+from nemo_gym.server_runtime import (
+    CHECKPOINT_CLOSE_FOLLOWS_HEADER,
+    END_ACTIVATION_HEADER,
+    SESSION_OWNER_HEADER,
+    TOOL_CALL_ID_HEADER,
+    TOOL_ERROR_HEADER,
+    Activation,
+    ActivationOutOfOrderError,
+    BaseRunRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    DirectHTTPToolAccess,
+    LegacyRun,
+    MCPToolAccess,
+    ResourcesCloseSessionRequest,
+    RestoredAgentSession,
+    RolloutIdRequiredError,
+    StepType,
+    is_retryable_dependency_status,
+    require_rollout,
+    seed_resources_session_id,
+    seed_restarts,
+    seed_verify_step_type,
+)
+from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
     ModelCallRef,
@@ -72,15 +124,9 @@ from nemo_gym.rollout_observability import (
     TrajectoryRecord,
     TrajectoryToolCall,
     TrajectoryTurn,
+    failure_observations,
 )
-from nemo_gym.server_utils import (
-    get_response_json,
-    is_nemo_gym_fastapi_entrypoint,
-    raise_for_status,
-    rollout_path_prefix,
-)
-from nemo_gym.server_utils import request as http_request
-from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.utils import explicit_causes, is_nemo_gym_fastapi_entrypoint
 
 
 LOG = logging.getLogger(__name__)
@@ -89,6 +135,8 @@ _INTERNAL_TRAJECTORY_KEY = "_ng_trajectory"
 RESOURCE_ONLY_METADATA_KEYS = frozenset(
     {"baseline_response", "baseline_model", "baseline_dataset_file", "baseline_row_index"}
 )
+# A continuation activation runs in this process, so a cancelled one stops at its next await.
+_CONTINUATION_CLOSE_TIMEOUT_SECONDS = 30.0
 
 # Legacy /run episodes are checkpointed under their logical rollout ID so a replacement attempt finds them.
 _LEGACY_SESSION_PREFIX = "run:"
@@ -135,10 +183,21 @@ class SimpleAgentSessionState(AgentSessionState):
     activations: int = 0
     # With checkpointing, the last activation that finished and the reply it gave:
     # an environment server restored from a checkpoint before that reply invokes it again and gets the same reply.
-    # The reply's response is kept as the object the activation returned, and serialized only to replay or export it;
+    # The saved reply's response is kept as the object the activation returned,
+    # and serialized only to return or export it;
     # a restored reply holds the JSON it was exported as.
     completed_activation: int = 0
     completed_reply: dict[str, Any] | None = None
+    # A continuation session keeps its conversation as JSON input items, so each activation sends only new input.
+    history: list[dict[str, Any]] = field(default_factory=list)
+    # The first activation's request without its input. Later activations keep its tools and instructions.
+    settings: NeMoGymResponseCreateParamsNonStreaming | None = None
+    # Where a continuation activation sends its model calls, read from the route of its request.
+    model_url_path: str = "/v1/responses"
+    # The model server's cookies, so every activation stays on one model-server session (and conversation ID).
+    model_server_cookies: dict[str, str] = field(default_factory=dict)
+    # The turns of every continuation activation, returned at close.
+    trajectory: TrajectoryRecord | None = None
 
 
 def _dump_reply(reply: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -160,10 +219,25 @@ class _LegacyLoopReply:
     completed_reply: dict[str, Any] | None = None
 
 
+class SimpleAgentOutcomePolicyConfig(OutcomePolicyConfig):
+    """The legacy /run boundary can retry or stop; it has no output to verify after a timeout."""
+
+    supported_actions: ClassVar[frozenset[OutcomeAction]] = frozenset(
+        {OutcomeAction.RETRY, OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO}
+    )
+    classification: FailureClassificationConfig = Field(default_factory=FailureClassificationConfig)
+    default_action: OutcomeAction = OutcomeAction.RETRY
+
+
 class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     max_steps: int = None
+    max_model_retries: int = Field(
+        default=2,
+        ge=0,
+        description="Additional attempts for model HTTP 408, 425, 429 and 5xx responses, with bounded exponential backoff.",
+    )
     execute_tools: bool = Field(
         default=True,
         description=(
@@ -171,6 +245,106 @@ class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
             "requests, where unresolved function calls are returned to the Environment Server."
         ),
     )
+    outcome_policy: SimpleAgentOutcomePolicyConfig = Field(default_factory=SimpleAgentOutcomePolicyConfig)
+    final_on_model_timeout: bool = Field(
+        default=False,
+        exclude=True,
+        description="Compatibility alias for the confirmed policy-response timeout rule in outcome_policy.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_timeout_alias(cls, value: Any) -> Any:
+        """Resolve the old opt-in once; conflicting explicit policy is rejected instead of silently overridden."""
+        if not isinstance(value, Mapping) or "final_on_model_timeout" not in value:
+            return value
+        value = dict(value)
+        enabled = TypeAdapter(bool).validate_python(value["final_on_model_timeout"])
+        action = OutcomeAction.COUNT_AS_ZERO if enabled else OutcomeAction.RETRY
+        supplied = value.get("outcome_policy") or {}
+        if isinstance(supplied, OutcomePolicyConfig):
+            supplied = supplied.model_dump(exclude_unset=True)
+        policy = dict(supplied)
+        rules = dict(policy.get("by_failure_kind") or {})
+        selected = rules.get(MODEL_POLICY_RESPONSE_TIMEOUT, policy.get("default_action"))
+        if selected is not None and selected != action:
+            raise ValueError("final_on_model_timeout conflicts with the explicit outcome_policy timeout action")
+        policy["by_failure_kind"] = rules | {MODEL_POLICY_RESPONSE_TIMEOUT: action}
+        value["outcome_policy"] = policy
+        return value
+
+
+def _selected_model_body_failure(error: ClientResponseError) -> bool:
+    """Whether the reply's selected failure chain holds a model request that failed after successful headers.
+
+    The provider may have generated that answer, so neither a resend nor a session reply may give the model another
+    chance. An omitted, missing or cyclic chain is not proof of one; it keeps its existing handling.
+    """
+    report = FailureHeader.decode(error.headers)
+    if report is None:
+        return False
+    current, seen = report.failure_id, set()
+    while current is not None and current not in seen:
+        seen.add(current)
+        event = report.events.get(current)
+        if event is None:
+            return False
+        if (
+            event.boundary == FailureBoundary.MODEL
+            and event.failure_kind == MODEL_REQUEST_ERROR
+            and event.operation == "model_request"
+            and event.http_status is not None
+            and 200 <= event.http_status < 300
+        ):
+            return True
+        current = event.cause_id
+    return False
+
+
+def _selected_failure_unknown(error: ClientResponseError) -> bool:
+    """Whether the reply carries a failure report whose selected failure cannot be read.
+
+    An omitted or invalid report, or a selected chain with a missing or repeated event, may hide a model body
+    failure, so it gives no resend and no session reply either. A reply without a report, or with only recovered
+    observations and no selected failure, keeps its existing handling.
+    """
+    report = FailureHeader.decode(error.headers)
+    if report is None:
+        return False
+    if report.omitted:
+        return True
+    current, seen = report.failure_id, set()
+    while current is not None:
+        if current in seen or current not in report.events:
+            return True
+        seen.add(current)
+        current = report.events[current].cause_id
+    return False
+
+
+def _policy_request_timed_out(error: ClientResponseError) -> bool:
+    """Whether the policy model server's failed reply shows that its final model call timed out on every attempt.
+
+    The reply's ``failure_id`` names the model attempt the failure ended on. Only that call's attempts count, so an
+    earlier call or a recovered attempt is not taken for the final failure, and each must have timed out waiting for
+    the model's response rather than while connecting. A reply that names no model attempt, or whose report was
+    omitted, is not a known request timeout.
+    """
+    report = FailureHeader.decode(error.headers)
+    return confirmed_policy_response_timeout(report)
+
+
+def _policy_timeout_failure(error: ClientResponseError) -> NgFailureEvent | None:
+    """The agent's policy-timeout failure among ``error``'s explicit causes, or ``None``."""
+    for cause in explicit_causes(error):
+        if (
+            isinstance(cause, NgFailureEvent)
+            and cause.boundary == FailureBoundary.AGENT
+            and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT
+            and cause.operation == POLICY_TIMEOUT_OPERATION
+        ):
+            return cause
+    return None
 
 
 class SimpleAgentRunRequest(BaseRunRequest):
@@ -185,9 +359,32 @@ class SimpleAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
 
 
+def mark_missing_assistant_output(response: NeMoGymResponse) -> str:
+    """Share the ordinary agent's reasoning-only/empty-output termination semantics."""
+    termination_message = (
+        "Ending trajectory: model returned no assistant message or tool calls "
+        "(reasoning-only or empty output) without reported truncation. "
+        "This is the stop-token case (finish_reason='stop'), not length truncation "
+        "(finish_reason='length', handled separately via incomplete_details). "
+        "This indicates either a badly trained model requiring training-level fixes "
+        "or a bug in the inference engine."
+    )
+    termination_reason = "incomplete_reasoning" if response.output else "empty_output"
+    response.status = "incomplete"
+    response.metadata = {
+        **(response.metadata or {}),
+        "ng_termination_reason": termination_reason,
+        "ng_termination_message": termination_message,
+    }
+    return termination_message
+
+
 class SimpleAgent(SimpleResponsesAPIAgent):
-    checkpoint_sessions_supported = True
+    checkpoint_mode = "exported"
     config: SimpleAgentConfig
+    # Continuation runs this class's turn loop on the session's history. A subclass can replace that loop, as
+    # DeepAgentsAgent replaces responses(), so only a class that sets this in its own body supports continuation.
+    continuation_supported: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)
@@ -208,16 +405,17 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     def _new_session_state(self, body: AgentSeedSessionRequest) -> SimpleAgentSessionState:
         """Validate a seed request's grants and build its session state; a restore rebuilds sessions the same way."""
         if body.sandbox_access is not None:
-            raise ValueError("Simple Agent does not support sandbox access")
-
+            raise AgentSeedRejectedError("Simple Agent does not support sandbox access")
         accesses = self.effective_tool_accesses(body)
         unsupported = [access.name for access in accesses if isinstance(access, MCPToolAccess) and access.required]
         if unsupported:
-            raise ValueError(f"Simple Agent does not support required MCP tool access: {', '.join(unsupported)}")
+            raise AgentSeedRejectedError(
+                f"Simple Agent does not support required MCP tool access: {', '.join(unsupported)}"
+            )
 
         direct_accesses = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
         if len(direct_accesses) > 1:
-            raise ValueError("Simple Agent supports at most one direct HTTP tool access per session")
+            raise AgentSeedRejectedError("Simple Agent supports at most one direct HTTP tool access per session")
         direct_access = direct_accesses[0] if direct_accesses else None
         return SimpleAgentSessionState(
             request=body,
@@ -225,7 +423,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             resources_cookies=dict(direct_access.cookies) if direct_access is not None else None,
         )
 
-    async def export_agent_sessions(self, session_keys: list[str]) -> dict[str, dict[str, JsonValue]]:
+    async def export_agent_sessions(
+        self, session_keys: list[str], *, checkpoint_id: str
+    ) -> dict[str, dict[str, JsonValue]]:
         return {session_key: self._export_agent_session(session_key) for session_key in session_keys}
 
     def _export_agent_session(self, session_key: str) -> dict[str, JsonValue]:
@@ -279,7 +479,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
     async def retire_agent_session(self, session_key: str) -> None:
         self._legacy_replies.pop(session_key, None)
-        self._free_session(session_key)
+        self._release_retired_session(session_key)
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, SimpleAgentSessionState):
@@ -288,6 +488,172 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=state.observations,
             resources_cookies=state.resources_cookies,
+            trajectory=state.trajectory,
+        )
+
+    def _seed_restarts(self, body: AgentSeedSessionRequest) -> bool:
+        # A checkpoint does not export a continuation session's conversation, so its episode starts over after a
+        # restore.
+        return body.continuation is not None
+
+    def _agent_continuation_capabilities(self) -> AgentContinuationCapabilities | None:
+        if not type(self).__dict__.get("continuation_supported", False):
+            return None
+        return AgentContinuationCapabilities(observations=["trajectory", "timing"])
+
+    def _continuation_close_timeout(self) -> float:
+        return _CONTINUATION_CLOSE_TIMEOUT_SECONDS
+
+    def _validate_agent_activation(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming
+    ) -> None:
+        if not isinstance(state, SimpleAgentSessionState):
+            raise TypeError("Expected Simple Agent session state")
+        if not body.input:
+            raise HTTPException(422, "A continuation activation requires new input")
+        if state.settings is None:
+            if state.activations > 0:
+                # A session restored from a checkpoint has no conversation; its episode starts over instead.
+                raise AgentSessionConflictError("Simple Agent continuation session lost its conversation in a restore")
+            return
+        # Every activation runs with the first activation's settings, so a changed one would be silently dropped.
+        changed = sorted(
+            name
+            for name in body.model_fields_set - {"input", "metadata"}
+            if getattr(body, name) != getattr(state.settings, name)
+        )
+        if changed:
+            raise HTTPException(422, f"Simple Agent continuation cannot change session {', '.join(changed)}")
+
+    async def _activate_agent_session_state(
+        self, state: AgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming, *, activation_id: int
+    ) -> NeMoGymResponse:
+        """Run the turn loop on the session's conversation plus this activation's new input.
+
+        ``max_steps`` bounds each activation, as it bounds one ``/v1/responses`` call; the Environment Server bounds
+        how many activations an episode has.
+        """
+        if not isinstance(state, SimpleAgentSessionState):
+            raise TypeError("Expected Simple Agent session state")
+        new_input = [
+            _to_json(item)
+            for item in (
+                [NeMoGymEasyInputMessage(role="user", content=body.input)]
+                if isinstance(body.input, str)
+                else body.input
+            )
+        ]
+        if state.settings is None:
+            state.settings = body.model_copy(update={"input": []})
+        conversation = _INPUT_ITEMS_ADAPTER.validate_python([*state.history, *new_input])
+        request_body = state.settings.model_copy(update={"input": conversation, "metadata": body.metadata})
+        state.activations = activation_id
+        invocation_id = "root" if activation_id == 1 else f"activation-{activation_id}"
+        started = perf_counter()
+        try:
+            # Through the session hook, as an activation without continuation does, so a subclass's task context applies.
+            (
+                model_response,
+                trajectory,
+                model_server_cookies,
+                resources_server_cookies,
+            ) = await self._create_session_episode(
+                state,
+                request_body,
+                model_url_path=state.model_url_path,
+                model_server_cookies=state.model_server_cookies,
+                resources_server_cookies=state.resources_cookies,
+                tool_access=state.tool_access,
+                in_session=True,
+                execute_tools=self.config.execute_tools,
+                invocation_id=invocation_id,
+                task_id=state.request.task_id.task_id,
+                rollout_id=state.request.episode_id.capture_key,
+                # The seed confirms the trajectory and timing, so a continuation session always collects them.
+                collect_trajectory=True,
+            )
+        except BaseException as error:
+            # Record a failed invocation and a gap. The activation's finished turns and tool calls are not kept.
+            failed = AgentInvocation(
+                invocation_id=invocation_id,
+                activation_id=activation_id,
+                in_session=True,
+                status="failed" if isinstance(error, Exception) else "incomplete",
+                error_type=type(error).__name__,
+                duration_ms=(perf_counter() - started) * 1000,
+                conversation=_INPUT_ITEMS_ADAPTER.validate_python(new_input),
+            )
+            gap = ObservationGap(code="agent_activation_interrupted", invocation_id=invocation_id)
+            self._record_activation(
+                state,
+                TrajectoryRecord(
+                    task_id=state.request.task_id.task_id,
+                    rollout_id=state.request.episode_id.capture_key,
+                    invocations=[failed],
+                    gaps=[gap],
+                ),
+            )
+            raise
+        duration_ms = (perf_counter() - started) * 1000
+        output = [_to_json(item) for item in model_response.output]
+        if self.config.execute_tools:
+            # A reply cut off after a function call stops the turn before its tools run. Without its output the call
+            # is not valid input for the next activation, so it is dropped. With execute_tools off, the Environment
+            # Server sends the outputs in the next activation, so every call stays.
+            answered = {item.get("call_id") for item in output if item.get("type") == "function_call_output"}
+            output = [
+                item for item in output if item.get("type") != "function_call" or item.get("call_id") in answered
+            ]
+        state.history = [*state.history, *new_input, *output]
+        state.model_server_cookies = _cookie_values(model_server_cookies) or state.model_server_cookies
+        if state.tool_access is not None:
+            state.resources_cookies = dict(resources_server_cookies or {})
+        if trajectory is not None:
+            # The session's conversation is its activations' conversations in order, so each invocation keeps only
+            # this activation's new input and output. Each turn's question still holds the model-visible prefix, as in
+            # a single activation.
+            self._record_activation(
+                state,
+                trajectory.model_copy(
+                    update={
+                        "invocations": [
+                            invocation.model_copy(
+                                update={
+                                    "activation_id": activation_id,
+                                    "duration_ms": duration_ms,
+                                    "conversation": _INPUT_ITEMS_ADAPTER.validate_python(
+                                        [*new_input, *(_to_json(item) for item in model_response.output)]
+                                    ),
+                                }
+                            )
+                            for invocation in trajectory.invocations
+                        ],
+                        "turns": [
+                            turn.model_copy(update={"activation_id": activation_id}) for turn in trajectory.turns
+                        ],
+                    }
+                ),
+            )
+        return model_response
+
+    @staticmethod
+    def _record_activation(state: SimpleAgentSessionState, activation: TrajectoryRecord) -> None:
+        """Add one activation's evidence to the session's observations and trajectory."""
+        previous = state.observations
+        state.observations = AgentObservationBundle(
+            source="simple_agent",
+            records=[*(previous.records if previous else []), *activation.invocations, *activation.tool_calls],
+            gaps=[*(previous.gaps if previous else []), *activation.gaps],
+        )
+        so_far = state.trajectory or TrajectoryRecord(task_id=activation.task_id, rollout_id=activation.rollout_id)
+        state.trajectory = so_far.model_copy(
+            update={
+                "invocations": [*so_far.invocations, *activation.invocations],
+                "turns": [*so_far.turns, *activation.turns],
+                "model_calls": [*so_far.model_calls, *activation.model_calls],
+                "tool_calls": [*so_far.tool_calls, *activation.tool_calls],
+                "gaps": [*so_far.gaps, *activation.gaps],
+            }
         )
 
     async def _create_episode(
@@ -295,6 +661,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
         *,
         model_url_path: str,
+        model_server_cookies: Any = None,
         resources_server_cookies: Any = None,
         tool_access: DirectHTTPToolAccess | None = None,
         resources_prefix: str = "",
@@ -321,7 +688,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         usage = None
         step = 0
         invocation_status = "completed"
-        model_server_cookies = None
+        invocation_error_type = None
         # A restored boundary after a model response resumes with that response's tool calls.
         pending_tools = False
         model_response: NeMoGymResponse | None = None
@@ -389,19 +756,93 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 if collect_trajectory:
                     turn_timestamp = time()
 
-                model_response = await self._call_policy(
-                    activation,
-                    lambda: self.server_client.post(
-                        server_name=self.config.model_server.name,
-                        url_path=model_url_path,
-                        json=new_body,
-                        cookies=model_server_cookies,
-                    ),
-                )
-                # We raise for status here since we expect model calls to always work.
-                await raise_for_status(model_response)
-                model_response_json = await get_response_json(model_response)
-                model_server_cookies = model_response.cookies
+                async def call_model() -> tuple[Any, Any]:
+                    retry = 0
+                    while True:
+                        response = await self.server_client.post(
+                            server_name=self.config.model_server.name,
+                            url_path=model_url_path,
+                            json=new_body,
+                            cookies=model_server_cookies,
+                            **({"headers": {"x-session-id": invocation_id}} if collect_trajectory else {}),
+                        )
+                        try:
+                            await raise_for_status(response)
+                        except ClientResponseError as error:
+                            # A report of every attempt timing out is final: the model server spent its own attempts.
+                            if (
+                                retry == self.config.max_model_retries
+                                or not is_retryable_dependency_status(error.status)
+                                or _policy_request_timed_out(error)
+                                or _selected_model_body_failure(error)
+                                or _selected_failure_unknown(error)
+                            ):
+                                raise
+                            LOG.warning(
+                                "Retrying model HTTP %s (%s/%s) model_server=%s rollout_id=%s",
+                                error.status,
+                                retry + 1,
+                                self.config.max_model_retries,
+                                self.config.model_server.name,
+                                rollout_id,
+                            )
+                            await asyncio.sleep(0.5 * 2 ** min(retry, 4))
+                            retry += 1
+                            continue
+                        return await get_response_json(response), response.cookies
+
+                try:
+                    model_response_json, model_server_cookies = await self._call_policy(activation, call_model)
+                except ClientResponseError as error:
+                    if _selected_model_body_failure(error) or _selected_failure_unknown(error):
+                        raise  # The reply's report travels on unchanged; it is not another session chance.
+                    failure = policy_timeout_failure(error)
+                    if not in_session:
+                        if failure is not None:
+                            raise failure from error
+                        raise
+                    # The session reply is checkpointed. Keep its selected cause in that reply, not
+                    # only in request-local observations, whose selected ID is deliberately absent.
+                    log = RequestFailureLog.current()
+                    report = (
+                        log.reply_report(failure or error) if log else report_for_current_request(failure or error)
+                    )
+                    forwarded = FailureHeader.decode(error.headers)
+                    if forwarded is not None:
+                        report = report.merged(forwarded)
+                    reported_kind = failure.failure_kind if failure is not None else MODEL_REQUEST_ERROR
+                    # Return the cause and partial work; the Environment Server owns grading and retry policy.
+                    content = getattr(error, "response_content", b"")
+                    detail = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
+                    invocation_status = "failed"
+                    invocation_error_type = reported_kind
+                    model_response = NeMoGymResponse(
+                        id=f"resp_{uuid4().hex}",
+                        created_at=time(),
+                        model=body.model or self.config.model_server.name,
+                        object="response",
+                        output=[],
+                        status="failed",
+                        failure_report=report.model_dump(mode="json"),
+                        error={
+                            "code": "server_error",
+                            "message": f"Model HTTP {error.status}: {detail or error.message}",
+                        },
+                        tools=body.tools,
+                        tool_choice=body.tool_choice,
+                        parallel_tool_calls=body.parallel_tool_calls,
+                        metadata={
+                            **(body.metadata or {}),
+                            AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                                failure_kind=reported_kind,
+                                status_code=error.status if reported_kind == MODEL_REQUEST_ERROR else None,
+                            ).model_dump_json(),
+                        },
+                    )
+                    # No successful model response means known zero aggregate usage, not invented per-call usage.
+                    if step == 1:
+                        usage = NeMoGymResponseUsage.sum_from_list([])
+                    break
                 try:
                     model_response = NeMoGymResponse.model_validate(model_response_json)
                 except ValidationError as e:
@@ -459,21 +900,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 if not all_fn_calls:
                     if not all_output_messages:
                         invocation_status = "incomplete"
-                        termination_message = (
-                            "Ending trajectory: model returned no assistant message or tool calls "
-                            "(reasoning-only or empty output) without reported truncation. "
-                            "This is the stop-token case (finish_reason='stop'), not length truncation "
-                            "(finish_reason='length', handled separately via incomplete_details). "
-                            "This indicates either a badly trained model requiring training-level fixes "
-                            "or a bug in the inference engine."
-                        )
-                        termination_reason = "incomplete_reasoning" if output else "empty_output"
-                        model_response.status = "incomplete"
-                        model_response.metadata = {
-                            **(model_response.metadata or {}),
-                            "ng_termination_reason": termination_reason,
-                            "ng_termination_message": termination_message,
-                        }
+                        termination_message = mark_missing_assistant_output(model_response)
                         LOG.warning(
                             "%s model_server=%s response_id=%s rollout_id=%s step=%s",
                             termination_message,
@@ -491,6 +918,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 await commit_boundary()
 
             all_fn_calls = [o for o in model_response.output if o.type == "function_call"]
+            tool_images: list[ToolOutputImage] = []
+            # The environment server ends the activation after this step's tool calls (END_ACTIVATION_HEADER).
+            ends_activation = False
             for output_function_call in all_fn_calls:
                 if collect_trajectory:
                     started_at = time()
@@ -510,7 +940,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                             url=f"{_tools_base_url(tool_access, resources_prefix)}/{output_function_call.name}",
                             json=parsed_arguments,
                             cookies=resources_server_cookies,
-                            headers=dict(tool_access.headers),
+                            # The call's ID lets the server join its record to this trajectory and recognize the
+                            # client's resend of a call whose connection dropped.
+                            headers=dict(tool_access.headers) | {TOOL_CALL_ID_HEADER: output_function_call.call_id},
                             _internal=True,
                         )
                     else:
@@ -532,13 +964,18 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                             json=parsed_arguments,
                             cookies=resources_server_cookies,
                         )
-                    tool_output = (await api_response.content.read()).decode()
+                    tool_output, images = _split_tool_output_images((await api_response.content.read()).decode())
+                    tool_images.extend(images)
                     resources_server_cookies = dict(resources_server_cookies or {})
                     resources_server_cookies.update(_cookies(api_response))
+                    ends_activation |= api_response.headers.get(END_ACTIVATION_HEADER) == "true"
                     if collect_trajectory:
                         completed = 200 <= api_response.status < 400
-                        tool_status = "completed" if completed else "failed"
-                        error_type = None if completed else f"http_{api_response.status}"
+                        error_result = api_response.headers.get(TOOL_ERROR_HEADER) == "true"
+                        tool_status = "completed" if completed and not error_result else "failed"
+                        error_type = (
+                            f"http_{api_response.status}" if not completed else "tool_error" if error_result else None
+                        )
 
                 if collect_trajectory:
                     tool_records.append(
@@ -564,10 +1001,15 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     )
                 )
 
+            # Images follow all of the turn's tool outputs, one user message each.
+            new_outputs.extend(_tool_image_message(image) for image in tool_images)
+
             if collect_trajectory and all_fn_calls:
                 turns[-1].step_count = len(tool_records)
             pending_tools = False
 
+            if ends_activation:
+                break
             # Check if max steps is not None and if we have exhausted it.
             if self.config.max_steps and step >= self.config.max_steps:
                 invocation_status = "incomplete"
@@ -580,7 +1022,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         if collect_trajectory:
             invocation = AgentInvocation(
                 invocation_id=invocation_id,
+                in_session=in_session,
                 status=invocation_status,
+                error_type=invocation_error_type,
                 model_calls=model_calls,
                 conversation=[*body.input, *new_outputs],
             )
@@ -607,6 +1051,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state = self._require_agent_session(agent_session_id) if agent_session_id is not None else None
         if state is not None and not isinstance(state, SimpleAgentSessionState):
             raise TypeError("Expected Simple Agent session state")
+        if state is not None and state.request.continuation is not None:
+            # Every activation of the session arrives on the same rollout route.
+            state.model_url_path = self.url_path_for_request("/v1/responses", request)
+            return await self.activate_agent_session(request, body)
         if state is None and not self.config.execute_tools:
             raise ValueError(
                 "Simple Agent execute_tools=false is supported only for agent-session requests; "
@@ -626,8 +1074,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             while index is not None:
                 if index == loop.completed_activation:
                     # The caller's checkpoint precedes the reply this activation already gave: give it again.
-                    participant.replayed(session_key, episode_id)
-                    return self._completed_activation_reply(loop, session_key)
+                    participant.answered_from_saved_reply(session_key, episode_id)
+                    return self._saved_reply(loop, session_key)
                 if index != loop.completed_activation + 1:
                     raise ActivationOutOfOrderError(
                         f"activation {index} of agent session {session_key!r} is out of order: "
@@ -647,22 +1095,39 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     state.activations = index if index is not None else state.activations + 1
                 if state.activations > 1:
                     invocation_id = f"activation-{state.activations}"
-            model_response, trajectory, model_server_cookies, resources_server_cookies = await self._create_episode(
-                body,
-                model_url_path=self.url_path_for_request("/v1/responses", request),
-                resources_server_cookies=state.resources_cookies if state is not None else request.cookies,
-                tool_access=state.tool_access if state is not None else None,
-                # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt.
-                # Each call names the attempt of the activation it serves,
-                # which after a restore is the replacement, not the attempt that seeded the session.
-                resources_prefix=rollout_path_prefix(rollout_id) if participant is not None else "",
-                in_session=state is not None,
-                execute_tools=self.config.execute_tools,
-                invocation_id=invocation_id,
-                rollout_id=rollout_id or "unscoped",
-                collect_trajectory=collect_trajectory,
-                activation=activation,
-            )
+            observed_invocation = None
+            if collect_trajectory:
+                observed_invocation = AgentInvocation(invocation_id=invocation_id, in_session=state is not None)
+                request.state.nemo_gym_agent_observations = AgentObservationBundle(
+                    source="simple_agent", records=[observed_invocation]
+                )
+            try:
+                (
+                    model_response,
+                    trajectory,
+                    model_server_cookies,
+                    resources_server_cookies,
+                ) = await (self._create_episode if state is None else partial(self._create_session_episode, state))(
+                    body,
+                    model_url_path=self.url_path_for_request("/v1/responses", request),
+                    resources_server_cookies=state.resources_cookies if state is not None else request.cookies,
+                    tool_access=state.tool_access if state is not None else None,
+                    # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt.
+                    # Each call names the attempt of the activation it serves,
+                    # which after a restore is the replacement, not the attempt that seeded the session.
+                    resources_prefix=rollout_path_prefix(rollout_id) if participant is not None else "",
+                    in_session=state is not None,
+                    execute_tools=self.config.execute_tools,
+                    invocation_id=invocation_id,
+                    rollout_id=rollout_id or "unscoped",
+                    collect_trajectory=collect_trajectory,
+                    activation=activation,
+                )
+            except BaseException as error:
+                if observed_invocation is not None:
+                    observed_invocation.status = "failed" if isinstance(error, Exception) else "incomplete"
+                    observed_invocation.error_type = type(error).__name__
+                raise
             if state is not None:
                 # Only a session with a direct tool grant holds the resources cookie jar.
                 if state.tool_access is not None:
@@ -672,7 +1137,11 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     previous = state.observations
                     state.observations = AgentObservationBundle(
                         source="simple_agent",
-                        records=[*(previous.records if previous else []), *trajectory.invocations],
+                        records=[
+                            *(previous.records if previous else []),
+                            *trajectory.invocations,
+                            *trajectory.tool_calls,
+                        ],
                         gaps=[*(previous.gaps if previous else []), *trajectory.gaps],
                     )
 
@@ -684,7 +1153,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             for k, v in downstream_cookies:
                 response.set_cookie(k, v)
             # A session caller that sends the activation index takes the session's evidence at close,
-            # so its reply carries no trajectory, and neither does the copy kept to replay it.
+            # so its reply carries no trajectory, and neither does the saved reply.
             # Other callers, and a legacy /run, read the trajectory from the reply.
             if trajectory is not None and (state is None or index is None):
                 model_response = model_response.model_copy(
@@ -705,11 +1174,16 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 )
         return model_response
 
+    async def _create_session_episode(
+        self, state: SimpleAgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming, **kwargs: Any
+    ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
+        """Create a session activation's episode. A subclass whose task context lives in its session state, such as
+        a document to put in the request, overrides this; the agent loop stays ``_create_episode``'s."""
+        return await self._create_episode(body, **kwargs)
+
     @staticmethod
-    def _completed_activation_reply(
-        loop: SimpleAgentSessionState | _LegacyLoopReply, session_key: str
-    ) -> JSONResponse:
-        """The reply of the session's last completed activation, without running anything again."""
+    def _saved_reply(loop: SimpleAgentSessionState | _LegacyLoopReply, session_key: str) -> JSONResponse:
+        """The saved reply of the session's last completed activation, without running anything again."""
         if loop.completed_reply is None:
             raise ActivationOutOfOrderError(f"agent session {session_key!r} has completed no activation to reply with")
         reply = JSONResponse(content=_to_json(loop.completed_reply["response"]))
@@ -719,7 +1193,12 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
     @staticmethod
     async def _call_policy(activation: Activation | None, call: Callable[[], Awaitable[Any]]) -> Any:
-        """Issue a policy call from the latest boundary; a checkpoint may hold its reply."""
+        """Issue a policy call from the latest boundary; a checkpoint may hold its reply.
+
+        ``call`` must read the whole reply, body included.
+        The model server's checkpoint gate can send a held reply's headers and hold its body until resume,
+        so a session that left its boundary on the headers alone would wait on the body and hold up prepare.
+        """
         if activation is None:
             return await call()
         async with activation.awaiting_model():
@@ -741,7 +1220,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             # The session's own episode cannot stand in for a missing rollout path.
             # A restore rewrites it to the replacement attempt,
             # so a late call from the replaced attempt's harness, with only the session's cookie,
-            # would pass as the replacement and could replay its reply or start its next activation.
+            # would pass as the replacement and could get its saved reply or start its next activation.
             if path_episode is None:
                 raise RolloutIdRequiredError(
                     f"checkpointing requires the /ng-rollout/<id> prefix on every activation of agent session "
@@ -756,6 +1235,31 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         if not participant.has_session(session_key):
             return None
         return session_key, path_episode, self._legacy_replies.setdefault(session_key, _LegacyLoopReply())
+
+    def _model_timeout_row(self, failure: NgFailureEvent, *, elapsed_s: float) -> dict[str, Any]:
+        """Translate a recorded timeout and the boundary's policy into existing Collection failure fields."""
+        action = failure_outcome_policy(
+            failure, config=self.config.outcome_policy, classification=self.config.outcome_policy.classification
+        )
+        report = report_for_current_request(failure)
+        return {
+            "_ng_failure_class": AGENT_RUN_ERROR,
+            "_ng_failure_terminal": action != OutcomeAction.RETRY,
+            "_ng_failure_counts_as_zero": action == OutcomeAction.COUNT_AS_ZERO,
+            "failure_kind": failure.failure_kind,
+            "failure_reason": failure.failure_reason,
+            "_ng_failure_message": failure.failure_reason,
+            "timeouts": [
+                TimeoutEvent(
+                    event_id=failure.event_id,
+                    limit="model_request",
+                    enforcer=self.config.model_server.name,
+                    evidence="internal",
+                    elapsed_s=elapsed_s,
+                ).model_dump(mode="json", exclude_none=True)
+            ],
+            **FailureReportRow.fields(report),
+        }
 
     async def run(self, request: Request, body: SimpleAgentRunRequest) -> SimpleAgentVerifyResponse:
         if not self.config.execute_tools:
@@ -788,7 +1292,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         stage = continuation.get("next", "seed")
         cookies: Any = continuation.get("cookies", request.cookies)
         # Whether the resources server's /verify may be replayed, as its seed reply reported.
-        verify_mode: StepMode = continuation.get("verify_mode", "wait")
+        resources_verify_step_type: StepType = continuation.get("resources_verify_step_type", "wait")
+        resources_session_id: str | None = continuation.get("resources_session_id")
 
         async def boundary(state: dict[str, Any]) -> None:
             if legacy_run is None:
@@ -799,10 +1304,12 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 # Dropped with no await before the boundary is recorded, so no export sees both or neither.
                 # The completed activation stays, so a late duplicate of the loop request is refused, not run again.
                 loop.completed_reply = None
+            if resources_session_id is not None:
+                state = {**state, "resources_session_id": resources_session_id}
             await legacy_run.boundary(state)
 
-        def step(mode: StepMode) -> AbstractAsyncContextManager[None]:
-            return legacy_run.step(mode) if legacy_run is not None else nullcontext()
+        def step(step_type: StepType) -> AbstractAsyncContextManager[None]:
+            return legacy_run.step(step_type) if legacy_run is not None else nullcontext()
 
         if stage == "seed":
             await boundary({"next": "seed"})
@@ -816,26 +1323,50 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 )
                 await raise_for_status(seed_session_response)
             cookies = _cookie_values(seed_session_response.cookies)
-            verify_mode = seed_verify_mode(seed_session_response.headers)
+            resources_session_id = seed_resources_session_id(seed_session_response.headers)
+            resources_verify_step_type = seed_verify_step_type(seed_session_response.headers)
             if legacy_run is not None and seed_restarts(seed_session_response.headers):
                 # The resources server cannot capture its session, so this episode starts over after a crash.
                 await legacy_run.mark_restart()
             stage = "loop"
 
         if stage == "loop":
-            await boundary({"next": "loop", "cookies": _cookie_values(cookies), "verify_mode": verify_mode})
+            await boundary(
+                {
+                    "next": "loop",
+                    "cookies": _cookie_values(cookies),
+                    "resources_verify_step_type": resources_verify_step_type,
+                }
+            )
             # The turn loop parks at its own boundaries and continues from them after a restore.
             # It is the /run's one activation: a restore after its reply invokes it again and gets the same reply.
-            async with step("replay"):
-                response = await self.server_client.post(
-                    server_name=self.config.name,
-                    url_path=self.url_path_for_run("/v1/responses", body),
-                    json=self._strip_resource_only_metadata(body.responses_create_params),
-                    cookies=cookies,
-                    headers={AGENT_ACTIVATION_HEADER: "1"} if legacy_run is not None else {},
-                )
-                await raise_for_status(response)
-                model_response_json = await get_response_json(response)
+            # Its activation is tracked by this worker, which holds the episode, so the call comes back here.
+            owner = getattr(request.app.state, "nemo_gym_routing_id", None) if legacy_run is not None else None
+            headers = {AGENT_ACTIVATION_HEADER: "1"} if legacy_run is not None else {}
+            if owner is not None:
+                headers[SESSION_OWNER_HEADER] = owner
+            loop_started = monotonic()
+            try:
+                async with step("replay"):
+                    response = await self.server_client.post(
+                        server_name=self.config.name,
+                        url_path=self.url_path_for_run("/v1/responses", body),
+                        json=self._strip_resource_only_metadata(body.responses_create_params),
+                        cookies=cookies,
+                        headers=headers,
+                    )
+                    await raise_for_status(response)
+                    model_response_json = await get_response_json(response)
+            except ClientResponseError as error:
+                failure = _policy_timeout_failure(error)
+                if failure is None:
+                    raise
+                result = self._model_timeout_row(failure, elapsed_s=monotonic() - loop_started)
+                try:
+                    result.update(failure_observations(json.loads(getattr(error, "response_content", None))))
+                except (TypeError, ValueError):
+                    pass
+                return JSONResponse(result, status_code=200)
             cookies = _cookie_values(response.cookies)
         elif stage in ("verify", "return"):
             model_response_json = continuation["response"]
@@ -872,10 +1403,14 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 }
             )
 
+        if trajectory is not None:
+            request.state.nemo_gym_agent_trajectory = trajectory
+        verification_skipped: bool | None = None
         if stage == "return":
             # A /run restored at its return step returns the result it recorded, whether or not it verified.
             result = continuation["result"]
         elif self.config.skip_verification:
+            verification_skipped = True
             result = body.model_dump() | {
                 "response": model_response_json,
                 "reward": float(self.config.skip_verification_reward),
@@ -890,7 +1425,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     "response": boundary_response_json,
                     "result": result,
                     "cookies": _cookie_values(cookies),
-                    "verify_mode": verify_mode,
+                    "resources_verify_step_type": resources_verify_step_type,
                 }
             )
         else:
@@ -899,11 +1434,15 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     "next": "verify",
                     "response": boundary_response_json,
                     "cookies": _cookie_values(cookies),
-                    "verify_mode": verify_mode,
+                    "resources_verify_step_type": resources_verify_step_type,
                 }
             )
+            verification_skipped = False
+            if trajectory is not None:
+                for invocation in trajectory.invocations:
+                    invocation.verification_skipped = False
             verify_payload = body.model_dump() | {"response": model_response_json}
-            async with step(verify_mode):
+            async with step(resources_verify_step_type):
                 verify_response = await self.server_client.post(
                     server_name=self.config.resources_server.name,
                     url_path="/verify",
@@ -913,7 +1452,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     # The resources server then keeps the session until the close below, so a restore can verify again.
                     headers=(
                         {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
-                        if self._closes_after_verify(legacy_run, verify_mode)
+                        if self._closes_after_verify(legacy_run, resources_verify_step_type)
                         else {}
                     ),
                 )
@@ -926,12 +1465,14 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     "response": boundary_response_json,
                     "result": result,
                     "cookies": _cookie_values(cookies),
-                    "verify_mode": verify_mode,
+                    "resources_verify_step_type": resources_verify_step_type,
                 }
             )
-        if self._closes_after_verify(legacy_run, verify_mode) and not self.config.skip_verification:
-            await self._close_legacy_resources_session(body, cookies)
+        if self._closes_after_verify(legacy_run, resources_verify_step_type) and not self.config.skip_verification:
+            await self._close_legacy_resources_session(body, cookies, resources_session_id=resources_session_id)
         if trajectory is not None:
+            for invocation in trajectory.invocations:
+                invocation.verification_skipped = verification_skipped
             resolved = result.get("resolved")
             if isinstance(resolved, bool) and trajectory.turns:
                 trajectory.turns[-1].resolved = resolved
@@ -941,15 +1482,18 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         return SimpleAgentVerifyResponse.model_validate(result)
 
     @staticmethod
-    def _closes_after_verify(legacy_run: LegacyRun | None, verify_mode: StepMode) -> bool:
+    def _closes_after_verify(legacy_run: LegacyRun | None, resources_verify_step_type: StepType) -> bool:
         """Whether a legacy /run closes its resources session after a verification a checkpoint does not wait for."""
-        return legacy_run is not None and verify_mode == "replay"
+        return legacy_run is not None and resources_verify_step_type == "replay"
 
-    async def _close_legacy_resources_session(self, body: SimpleAgentRunRequest, cookies: Any) -> None:
+    async def _close_legacy_resources_session(
+        self, body: SimpleAgentRunRequest, cookies: Any, *, resources_session_id: str | None = None
+    ) -> None:
         """Close the resources session a legacy /run seeded, keeping the run's verdict if the close fails.
 
-        The session cookie names the session.
-        A legacy seed assigns no resources session ID, so the close names the /run's own session key.
+        The seed reply reports the resources session ID bound to the session cookie, and the close names that ID.
+        A seed reply or restored boundary without one falls back to the /run's own session key. Session routing
+        refuses that close with HTTP 409, so it cannot release the session.
         """
         episode_id = EpisodeId.from_capture_key(require_rollout(self.rollout_id_from_run(body)))
         try:
@@ -957,7 +1501,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 server_name=self.config.resources_server.name,
                 url_path="/close_session",
                 json=ResourcesCloseSessionRequest(
-                    resources_session_id=f"{_LEGACY_SESSION_PREFIX}{episode_id.capture_key}", episode_id=episode_id
+                    resources_session_id=resources_session_id or f"{_LEGACY_SESSION_PREFIX}{episode_id.capture_key}",
+                    episode_id=episode_id,
                 ).model_dump(mode="json"),
                 cookies=cookies,
             )
@@ -988,6 +1533,28 @@ def _cookies(response: Any) -> dict[str, str]:
 _ROLLOUT_PREFIX_SUFFIX = re.compile(rf"/{re.escape(ROLLOUT_PATH_PREFIX)}/[^/]+$")
 
 
+def _split_tool_output_images(tool_output: str) -> tuple[str, list[ToolOutputImage]]:
+    """Move the images out of a JSON tool reply, so the tool output keeps only the rest of the reply."""
+    if TOOL_OUTPUT_IMAGES_KEY not in tool_output:
+        return tool_output, []
+    try:
+        payload = json.loads(tool_output)
+    except json.JSONDecodeError:
+        return tool_output, []
+    if not isinstance(payload, dict) or TOOL_OUTPUT_IMAGES_KEY not in payload:
+        return tool_output, []
+    rest, images = split_tool_output_images(payload)
+    # The JSON format FastAPI sends, so the text matches a reply without images and the MCP tool result.
+    return json.dumps(rest, ensure_ascii=False, separators=(",", ":")), images
+
+
+def _tool_image_message(image: ToolOutputImage) -> NeMoGymEasyInputMessage:
+    """Show one tool image to the model as a user message, after its label."""
+    content = [{"type": "input_text", "text": image.label}] if image.label else []
+    content.append({"type": "input_image", "image_url": image.image_url, "detail": "auto"})
+    return NeMoGymEasyInputMessage(type="message", role="user", content=content)
+
+
 def _tools_base_url(tool_access: DirectHTTPToolAccess, resources_prefix: str) -> str:
     """The grant's base URL, under ``resources_prefix`` in place of the rollout prefix the grant carries, if any."""
     base_url = str(tool_access.base_url).rstrip("/")
@@ -999,4 +1566,5 @@ def _tools_base_url(tool_access: DirectHTTPToolAccess, resources_prefix: str) ->
 if __name__ == "__main__":
     SimpleAgent.run_webserver()
 elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
     app = SimpleAgent.run_webserver()  # noqa: F401

@@ -15,38 +15,65 @@
 
 import base64
 import json
+import logging
 import zlib
 from asyncio import Semaphore
 from time import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
 
-from lcb_integration.compute_code_generation_metrics import check_correctness_remote
 from lcb_integration.extraction_utils import LMStyle, extract_code
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
+from sandbox_execution import check_assertions_in_sandbox, check_correctness_in_sandbox, task_deadline_s
+from task_data import AssertionTests, ResourceLimits
 
-from nemo_gym.base_resources_server import (
-    BaseResourcesServerConfig,
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-    SimpleResourcesServer,
-)
-from nemo_gym.reward_profile import (
+from nemo_gym.config import get_global_config_dict
+from nemo_gym.metrics import (
     add_avg_sample_std_dev,
     compute_pass_majority_metrics,
     compute_subset_metrics,
     highest_k_metrics,
 )
+from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
+from nemo_gym.server_runtime import (
+    BaseResourcesServerConfig,
+    BaseRunRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ReverifyMode,
+    SimpleResourcesServer,
+    observe_programmatic_grading,
+)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
+
+
+LOG = logging.getLogger(__name__)
+
+# Assertion tests without a task memory limit get 4 GB by default.
+_ASSERTION_MEMORY_LIMIT_MB = 4096
 
 
 # ----------------------------
 # Config
 # ----------------------------
 class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
+
     num_processes: int
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = 0.0
+    # Run unit tests in a fresh provider sandbox per verification.
+    # Names a top-level sandbox block, such as `sandbox` from
+    # nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml, or is an inline provider mapping.
+    sandbox_provider: Union[str, Dict[str, Any]]
+    sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
+
+    @model_validator(mode="after")
+    def _require_sandbox_image(self) -> "CompCodingResourcesServerConfig":
+        if not self.sandbox_config.image:
+            raise ValueError("sandbox_config.image is required for code verification")
+        return self
 
 
 # ----------------------------
@@ -56,6 +83,7 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
 
 # This is LiveCodeBench format
 class UnitTests(BaseModel):
+    type: Literal["unit-tests"] = "unit-tests"
     inputs: List[str]
     outputs: List[str]
     fn_name: Optional[str] = None
@@ -77,6 +105,8 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
     unit_tests_time_taken: Optional[float] = None
     reasoning_format_violation_rate: float = 0.0
     difficulty: Optional[str] = None
+    # The limits applied; a None memory limit is the fixed 4 GB guard.
+    limits: ResourceLimits | None = None
 
 
 # ----------------------------
@@ -87,11 +117,24 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
-    ray_enabled = True
+    ray_enabled = False
     config: CompCodingResourcesServerConfig
 
     def model_post_init(self, context):
         self._semaphore: Semaphore = Semaphore(value=self.config.num_processes)
+        self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
+
+    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Provider config and sandbox metadata, resolved once from the global config."""
+        if self._sandbox_target is None:
+            global_config_dict = get_global_config_dict()
+            provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
+            metadata = {
+                **resolve_provider_metadata(self.config.sandbox_provider, global_config_dict),
+                "nemo_gym_server": self.config.name,
+            }
+            self._sandbox_target = (provider, metadata)
+        return self._sandbox_target
 
     @staticmethod
     def _has_reasoning_format_violation(response) -> bool:
@@ -158,10 +201,12 @@ class CompCodingResourcesServer(SimpleResourcesServer):
 
         if not model_out or not model_out.strip():
             # A response existed but had no usable text -> model failure
-            return CompCodingVerifyResponse(
-                **body.model_dump(),
-                reward=0.0,
-                difficulty=difficulty,
+            return observe_programmatic_grading(
+                lambda: CompCodingVerifyResponse(
+                    **body.model_dump(),
+                    reward=0.0,
+                    difficulty=difficulty,
+                )
             )
 
         # Tests are stored compressed by benchmarks/livecodebench/prepare_utils.py
@@ -170,26 +215,44 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         # for this verification instead of for the whole run. Falls back to the
         # old plaintext shape so pre-patch artifacts still verify.
         _raw_tests = body.verifier_metadata["unit_tests"]
-        if isinstance(_raw_tests, dict) and "packed" in _raw_tests:
+        if (
+            isinstance(_raw_tests, dict)
+            and "packed" in _raw_tests
+            and _raw_tests.get("type", "unit-tests") == "unit-tests"
+        ):
             _decoded = json.loads(zlib.decompress(base64.b64decode(_raw_tests["packed"])))
             _raw_tests = {
                 "inputs": _decoded["inputs"],
                 "outputs": _decoded["outputs"],
                 "fn_name": _raw_tests.get("fn_name"),
             }
-        tests = UnitTests.model_validate(_raw_tests)
+        if isinstance(_raw_tests, dict) and _raw_tests.get("type") == "assertions":
+            tests = AssertionTests.model_validate(_raw_tests)
+        else:
+            tests = UnitTests.model_validate(_raw_tests)
+        raw_limits = body.verifier_metadata.get("resource_limits")
+        task_limits = ResourceLimits.model_validate({} if raw_limits is None else raw_limits)
+        timeout = (
+            task_limits.time_limit_s if task_limits.time_limit_s is not None else self.config.unit_test_timeout_secs
+        )
+        memory_limit_mb = task_limits.memory_limit_mb
+        if isinstance(tests, AssertionTests) and memory_limit_mb is None:
+            memory_limit_mb = _ASSERTION_MEMORY_LIMIT_MB
+        limits = ResourceLimits(time_limit_s=timeout or None, memory_limit_mb=memory_limit_mb)
 
         # 3) extract code (code fence or raw)
         code = extract_code(model_out, LMStyle.OpenAIChat)
         if not code:
-            return CompCodingVerifyResponse(
-                **body.model_dump(),
-                reward=0.0,
-                extracted_model_output=model_out,
-                difficulty=difficulty,
+            return observe_programmatic_grading(
+                lambda: CompCodingVerifyResponse(
+                    **body.model_dump(),
+                    reward=0.0,
+                    extracted_model_output=model_out,
+                    difficulty=difficulty,
+                )
             )
 
-        # 4) run (no sandbox)
+        # 4) run in a fresh provider sandbox
         async with self._semaphore:
             """
             Sample looks like this:
@@ -217,36 +280,79 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             # We can directly measure here since we are inside the semaphore.
             start_time = time()
 
-            task_args = (
-                {"input_output": tests.model_dump_json()},  # sample
-                code,  # generation
-                self.config.unit_test_timeout_secs,  # timeout
-                self.config.debug,  # debug
-            )
-
-            future = check_correctness_remote.remote(*task_args)
-            result, metadata = await future
+            provider, sandbox_metadata = self._resolve_sandbox_target()
+            try:
+                if isinstance(tests, AssertionTests):
+                    result, metadata = await check_assertions_in_sandbox(
+                        code,
+                        tests.tests,
+                        time_limit_s=timeout,
+                        memory_limit_mb=memory_limit_mb,
+                        provider=provider,
+                        config=self.config.sandbox_config,
+                        metadata=sandbox_metadata,
+                    )
+                else:
+                    task_args = (
+                        {"input_output": tests.model_dump_json()},  # sample
+                        code,  # generation
+                        timeout,
+                        self.config.debug,  # debug
+                    )
+                    # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
+                    deadline_s = (
+                        task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
+                    )
+                    result, metadata = await check_correctness_in_sandbox(
+                        *task_args,
+                        num_tests=len(tests.inputs),
+                        provider=provider,
+                        config=self.config.sandbox_config,
+                        metadata=sandbox_metadata,
+                        memory_limit_mb=memory_limit_mb,
+                        deadline_s=deadline_s,
+                    )
+            except SandboxVerificationError as e:
+                # The environment failed, not the policy: exclude the sample rather than score it.
+                LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
+                return CompCodingVerifyResponse(
+                    **body.model_dump(),
+                    reward=0.0,
+                    mask_sample=True,
+                    failure_kind=e.failure_kind,
+                    failure_reason=str(e),
+                    extracted_model_output=model_out,
+                    extracted_model_code=code,
+                    difficulty=difficulty,
+                    limits=limits,
+                )
 
             unit_tests_time_taken = time() - start_time
 
-        has_violation = self._has_reasoning_format_violation(body.response)
+        def _grade() -> CompCodingVerifyResponse:
+            has_violation = self._has_reasoning_format_violation(body.response)
+            return CompCodingVerifyResponse(
+                **body.model_dump(),
+                reward=(
+                    self.config.reasoning_format_penalty
+                    if has_violation
+                    else (1.0 if all(r == True for r in result) else 0.0)
+                ),
+                extracted_model_output=model_out,
+                extracted_model_code=code,
+                result=result,
+                metadata=metadata,
+                unit_tests_time_taken=unit_tests_time_taken,
+                reasoning_format_violation_rate=1.0 if has_violation else 0.0,
+                difficulty=difficulty,
+                limits=limits,
+            )
 
-        return CompCodingVerifyResponse(
-            **body.model_dump(),
-            reward=(
-                self.config.reasoning_format_penalty
-                if has_violation
-                else (1.0 if all(r == True for r in result) else 0.0)
-            ),
-            extracted_model_output=model_out,
-            extracted_model_code=code,
-            result=result,
-            metadata=metadata,
-            unit_tests_time_taken=unit_tests_time_taken,
-            reasoning_format_violation_rate=1.0 if has_violation else 0.0,
-            difficulty=difficulty,
-        )
+        return observe_programmatic_grading(_grade)
 
 
 if __name__ == "__main__":
     CompCodingResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = CompCodingResourcesServer.run_webserver()  # noqa: F401

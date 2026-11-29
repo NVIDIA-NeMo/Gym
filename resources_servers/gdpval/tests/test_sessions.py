@@ -7,17 +7,24 @@ import functools
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
-from nemo_gym.base_resources_server import ResourcesCloseSessionRequest, ResourcesSeedSessionRequest
-from nemo_gym.episode_types import EpisodeId, TaskId
-from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.client import ServerClient
+from nemo_gym.core import SESSION_LOST, EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
-from nemo_gym.server_utils import ServerClient
-from nemo_gym.testing.session_conformance import check_resources_session_contract
+from nemo_gym.server_runtime import (
+    ResourcesCloseSessionRequest,
+    ResourcesSeedSessionRequest,
+    ResourcesSessionConflictError,
+    check_resources_session_contract,
+    install_session_routing,
+)
+from resources_servers.gdpval import app as gdpval_app
 from resources_servers.gdpval import persisted_layout, task_sandbox
 from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, GDPValVerifyRequest
 
@@ -42,9 +49,9 @@ def stopped(monkeypatch) -> list[AsyncSandbox]:
     stopped: list[AsyncSandbox] = []
     real_stop = AsyncSandbox.stop
 
-    async def stop(self: AsyncSandbox) -> None:
+    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
         stopped.append(self)
-        await real_stop(self)
+        await real_stop(self, **kwargs)
 
     monkeypatch.setattr(AsyncSandbox, "stop", stop)
     return stopped
@@ -189,6 +196,8 @@ def test_unjudged_deliverables_are_persisted_and_masked(server, root, tmp_path, 
     verified = _verify(client, rubric_json=[{"criterion": "clarity", "score": 1}])
 
     assert (verified["reward"], verified["mask_sample"]) == (0.0, True)
+    assert verified["failure_kind"] == "gdpval:judging_disabled"
+    assert verified["failure_reason"] == "judge_deliverables is false, so the deliverables were saved without judging"
     assert verified["judge_response"] is None
     assert (Path(verified["deliverables_dir"]) / "report.md").read_text() == "the report"
 
@@ -237,7 +246,7 @@ def test_tasks_without_submitted_files_record_how_they_ended(server, root, tmp_p
     assert sorted(p.name for p in task_dir.iterdir()) == ["finish_params.json", "reference_files"]
 
 
-def test_an_agent_that_ran_out_of_wall_time_is_a_masked_timeout_and_persists_nothing(
+def test_an_agent_that_ran_out_of_wall_time_is_a_scored_zero_and_persists_nothing(
     server, root, tmp_path, stopped, references
 ):
     client = TestClient(server.setup_webserver())
@@ -248,8 +257,11 @@ def test_an_agent_that_ran_out_of_wall_time_is_a_masked_timeout_and_persists_not
 
     verified = _verify(client, response_metadata={"stop_reason": "wall_time"})
 
-    assert verified["_ng_failure_class"] == "agent_timeout"
-    assert (verified["failure_kind"], verified["mask_sample"], verified["reward"]) == ("agent_timeout", True, 0.0)
+    # The model's own result: a zero that stays in the denominator, typed with model attribution. No outcome action,
+    # so a timeout whose window held a server-side fault is still run again by recovery.
+    assert "_ng_failure_class" not in verified
+    assert (verified["failure_kind"], verified["mask_sample"], verified["reward"]) == ("agent_timeout", False, 0.0)
+    assert verified["failure_outcome_attribution"] == "model"
     assert "_ng_failure_terminal" not in verified
     assert not (tmp_path / "persist").exists(), "the partial work is not collected or judged"
     assert _close(client, seed).status_code == 200
@@ -353,7 +365,7 @@ def test_a_reference_file_that_cannot_be_fetched_fails_the_seed(server, root, tm
     assert response.status_code == 500
     assert not root.exists(), "no sandbox is started for a task that cannot be staged"
     assert list(references.iterdir()) == []
-    assert client.post("/finish", json={"reason": "done", "paths": []}).status_code == 400
+    assert client.post("/finish", json={"reason": "done", "paths": []}).status_code == 404
 
 
 def test_a_failed_reference_upload_stops_the_sandbox(server, root, tmp_path, monkeypatch, stopped):
@@ -378,19 +390,78 @@ def test_a_seed_for_another_task_than_its_data_is_rejected(server, root, tmp_pat
     seed = _seed(tmp_path)
     seed.task_data["task_id"] = "task-2"
 
-    with pytest.raises(ValueError, match="TaskId does not match"):
-        _post_seed(TestClient(server.setup_webserver()), seed)
+    refused = _post_seed(TestClient(server.setup_webserver()), seed)
+
+    assert refused.status_code == 422, "a task row that no retry can fix is refused as final"
+    assert "TaskId does not match" in refused.json()["detail"]
 
     assert not root.exists()
 
 
-def test_a_seed_whose_rollout_id_names_no_rollout_index_is_rejected(server, root, tmp_path):
-    seed = _seed(tmp_path).model_copy(update={"episode_id": EpisodeId(rollout_id="explicit")})
+def test_task_data_that_is_not_a_task_is_refused_as_final(server, root, tmp_path):
+    client = TestClient(server.setup_webserver())
+    seed = _seed(tmp_path)
+    del seed.task_data["task_id"]
 
-    with pytest.raises(ValueError, match="is not '<task_index>-<rollout_index>' with two integers"):
-        _post_seed(TestClient(server.setup_webserver()), seed)
+    refused = _post_seed(client, seed)
 
-    assert not root.exists()
+    assert refused.status_code == 422, "task_data that no retry can fix is final, not a retried 500"
+    assert "task_data is not a GDPVal task" in refused.json()["detail"]
+    assert not root.exists(), "no sandbox is started for a row that is not a task"
+    assert (server._sessions, server._claimed_directories) == ({}, {})
+    # A refusal does not fence the ID: it was never seeded, so a corrected seed can still use it.
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+
+
+def _app(server: GDPValResourcesServer, *, routed: bool):
+    app = server.setup_webserver()
+    if routed:
+        # As run_webserver does, even for one worker: the router names an episode seed's session by its
+        # resources_session_id before the handler runs.
+        key = server.get_session_middleware_key()
+        install_session_routing(
+            app, socket_dir=None, session_cookie=key, secret_key=key, **server.owned_session_routing()
+        )
+    return app
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["unrouted", "routed"])
+def test_a_refused_seed_does_not_hand_out_the_cookie_of_the_live_session(server, root, tmp_path, routed):
+    app = _app(server, routed=routed)
+    seed = _seed(tmp_path)
+    assert _post_seed(TestClient(app), seed).status_code == 200
+    intruder = TestClient(app)
+
+    refused = _post_seed(intruder, seed.model_copy(update={"episode_id": EpisodeId(rollout_id="0-2")}))
+
+    assert refused.status_code == 409
+    # The refused caller's cookie does not name the live session, so its tools and verify cannot reach it.
+    assert intruder.post("/abandon_task_finish", json={"reason": "stolen"}).status_code == 404
+    assert server._sessions[seed.resources_session_id].finish_call is None
+    assert _verify(intruder)["failure_kind"] == SESSION_LOST
+
+
+def test_sessions_with_rollout_ids_another_orchestrator_assigned_keep_their_files_apart(server, root, tmp_path):
+    """Rollouts named per trial attempt: concurrent samples of one task must not share a directory."""
+    app = server.setup_webserver()
+    first, second = TestClient(app), TestClient(app)
+    first_id, second_id = "trial-trial_01aaa-attempt-0", "trial-trial_01bbb-attempt-0"
+    for client, session_id, rollout_id in ((first, "first", first_id), (second, "second", second_id)):
+        seed = _seed(tmp_path, session_id=session_id).model_copy(
+            update={"episode_id": EpisodeId(rollout_id=rollout_id)}
+        )
+        assert _post_seed(client, seed).status_code == 200
+    (root / "a.md").write_text("a")
+    (root / "b.md").write_text("b")
+    first.post("/finish", json={"reason": "first", "paths": ["a.md"]})
+    second.post("/finish", json={"reason": "second", "paths": ["b.md"]})
+
+    first_dir, second_dir = (Path(_verify(client)["deliverables_dir"]) for client in (first, second))
+
+    assert (first_dir.name, second_dir.name) == (f"repeat_id_{first_id}", f"repeat_id_{second_id}")
+    assert first_dir.parent == second_dir.parent == tmp_path / "persist" / "task_task-1"
+    assert "a.md" in _files(first_dir) and "b.md" not in _files(first_dir)
+    assert "b.md" in _files(second_dir) and "a.md" not in _files(second_dir)
 
 
 def test_a_second_live_session_for_the_same_task_and_repeat_is_refused_until_the_first_closes(
@@ -461,10 +532,12 @@ def test_a_session_is_bound_to_its_episode_and_task(server, root, tmp_path):
         resources_session_id=seed.resources_session_id, episode_id=other_episode.episode_id
     )
 
-    with pytest.raises(ValueError, match="already bound to another episode or task"):
-        _post_seed(client, other_episode)
-    with pytest.raises(ValueError, match="does not match the seeded resources session"):
-        client.post("/close_session", json=other_close.model_dump(mode="json"))
+    rebound = _post_seed(client, other_episode)
+    assert rebound.status_code == 409
+    assert "already bound to another episode or task" in rebound.json()["detail"]
+    wrong_close = client.post("/close_session", json=other_close.model_dump(mode="json"))
+    assert wrong_close.status_code == 409
+    assert "does not match the seeded resources session" in wrong_close.json()["detail"]
 
 
 def test_close_releases_the_session_and_follows_the_session_contract(server, root, tmp_path, stopped, references):
@@ -478,12 +551,18 @@ def test_close_releases_the_session_and_follows_the_session_contract(server, roo
 
     assert len(stopped) == 1
     assert list(references.iterdir()) == []
-    assert client.post("/finish", json={"reason": "done", "paths": []}).status_code == 400
+    assert client.post("/finish", json={"reason": "done", "paths": []}).status_code == 404
     after_close = _verify(client, deliverables_dir=str(tmp_path / "stored"))
     assert after_close["deliverables_dir"] == str(tmp_path / "stored"), (
         "without a session /verify scores the request's"
     )
-    check_resources_session_contract(app, _seed(tmp_path, session_id="contract"), keeps_state=True)
+    check_resources_session_contract(
+        app,
+        _seed(tmp_path, session_id="contract"),
+        keeps_state=True,
+        holds_state=lambda resources_session_id: resources_session_id in server._sessions,
+        verify_body=_verify_body().model_dump(mode="json"),
+    )
 
 
 def test_shutdown_stops_the_sandboxes_of_open_sessions(server, root, tmp_path, stopped):
@@ -509,26 +588,37 @@ def test_a_session_that_is_gone_is_not_judged_on_the_transcript(server, root, tm
     _post_seed(client, _seed(tmp_path))
     client = _restart(client, tmp_path)
 
-    response = client.post("/verify", json=_verify_body().model_dump(mode="json"))
+    verified = _verify(client)
 
-    assert response.status_code == 409
-    assert "nothing to judge" in response.json()["detail"]
-
-
-def test_a_request_with_no_session_and_no_deliverables_is_refused(server):
-    response = TestClient(server.setup_webserver()).post("/verify", json=_verify_body().model_dump(mode="json"))
-
-    assert response.status_code == 409
+    assert (verified["reward"], verified["mask_sample"], verified["failure_kind"]) == (0.0, True, SESSION_LOST)
+    assert "nothing to judge" in verified["failure_reason"]
 
 
-def test_a_request_with_a_gone_session_and_an_explicit_deliverables_dir_is_judged(server, root, tmp_path):
+def test_a_request_with_no_session_and_no_deliverables_is_masked(server):
+    verified = _verify(TestClient(server.setup_webserver()))
+
+    assert (verified["reward"], verified["mask_sample"], verified["failure_kind"]) == (0.0, True, SESSION_LOST)
+
+
+def test_a_request_with_a_gone_session_and_an_explicit_deliverables_dir_is_judged(server, root, tmp_path, monkeypatch):
+    async def judge(**_kwargs):
+        return 1.0, {"score": 1.0}
+
+    for scorer in ("score_with_rubric", "score_with_rubric_visual"):
+        monkeypatch.setattr(f"resources_servers.gdpval.scoring.{scorer}", judge)
+    monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
+    stored = tmp_path / "stored"
+    stored.mkdir()
+    (stored / "report.md").write_text("the report")
     client = TestClient(server.setup_webserver())
     _post_seed(client, _seed(tmp_path))
     client = _restart(client, tmp_path)
 
-    verified = _verify(client, deliverables_dir=str(tmp_path / "stored"))
+    verified = _verify(client, deliverables_dir=str(stored), rubric_json=[{"criterion": "clarity", "score": 1}])
 
-    assert verified["deliverables_dir"] == str(tmp_path / "stored")
+    # Only a gone session with nothing to judge is a lost session; stored deliverables are a real measurement.
+    assert verified["deliverables_dir"] == str(stored)
+    assert (verified["reward"], verified["mask_sample"], verified["failure_kind"]) == (1.0, False, None)
 
 
 def test_a_reuse_request_without_a_session_scores_the_persisted_deliverable(server, tmp_path):
@@ -625,8 +715,9 @@ def test_a_closed_session_cannot_be_seeded_again(server, root, tmp_path, referen
     _post_seed(client, seed)
     assert _close(client, seed).status_code == 200
 
-    with pytest.raises(ValueError, match="already closed"):
-        _post_seed(client, seed)
+    late = _post_seed(client, seed)
+    assert late.status_code == 409
+    assert "already closed" in late.json()["detail"]
 
 
 def test_closing_a_closed_session_is_idempotent_only_for_its_own_episode(server, root, tmp_path, stopped, references):
@@ -637,14 +728,16 @@ def test_closing_a_closed_session_is_idempotent_only_for_its_own_episode(server,
 
     assert _close(client, seed).status_code == 200
     assert len(stopped) == 1
-    with pytest.raises(ValueError, match="does not match the closed resources session"):
-        _close(client, seed, episode_id=EpisodeId(rollout_id="0-2"))
+    wrong_close = _close(client, seed, episode_id=EpisodeId(rollout_id="0-2"))
+    assert wrong_close.status_code == 409
+    assert "does not match the closed resources session" in wrong_close.json()["detail"]
 
 
 def test_abandoning_without_a_session_is_refused(server):
     response = TestClient(server.setup_webserver()).post("/abandon_task_finish", json={"reason": "no inputs"})
 
-    assert response.status_code == 400
+    assert response.status_code == 404
+    assert response.json()["detail"]["failure_kind"] == SESSION_LOST
 
 
 def test_a_directory_is_not_a_submittable_file(server, root, tmp_path):
@@ -695,9 +788,9 @@ def failing_stop(monkeypatch) -> list[AsyncSandbox]:
     attempted: list[AsyncSandbox] = []
     real_stop = AsyncSandbox.stop
 
-    async def stop(self: AsyncSandbox) -> None:
+    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
         attempted.append(self)
-        await real_stop(self)
+        await real_stop(self, **kwargs)
         raise OSError("stop failed")
 
     monkeypatch.setattr(AsyncSandbox, "stop", stop)
@@ -721,3 +814,187 @@ def test_a_close_whose_stop_fails_is_an_error_and_can_be_retried(server, root, t
     assert _close(client, seed).status_code == 500
     assert _close(client, seed).status_code == 200
     assert list(references.iterdir()) == []
+
+
+def test_a_failed_seed_whose_stop_fails_keeps_its_sandbox_until_the_close_stops_it(
+    server, root, tmp_path, monkeypatch, references
+):
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops: list[AsyncSandbox] = []
+    real_stop = AsyncSandbox.stop
+
+    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
+        stops.append(self)
+        if len(stops) == 1:
+            raise RuntimeError("provider unreachable")
+        await real_stop(self, **kwargs)
+
+    monkeypatch.setattr(AsyncSandbox, "stop", stop)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+
+    assert _post_seed(client, seed).status_code == 500
+    assert len(stops) == 1
+
+    assert _close(client, seed).status_code == 200
+    assert stops == [stops[0], stops[0]], "the close stops the sandbox whose stop failed at the seed"
+    # Once stopped, it is forgotten: a second close stops nothing.
+    assert _close(client, seed).status_code == 200
+    assert len(stops) == 2
+
+
+def test_a_failed_upload_whose_stop_fails_keeps_its_sandbox_until_the_close_stops_it(
+    server, root, tmp_path, monkeypatch, references
+):
+    monkeypatch.setattr(AsyncSandbox, "upload", AsyncMock(side_effect=RuntimeError("upload refused")))
+    stops: list[AsyncSandbox] = []
+    real_stop = AsyncSandbox.stop
+
+    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
+        stops.append(self)
+        if len(stops) == 1:
+            raise RuntimeError("provider unreachable")
+        await real_stop(self, **kwargs)
+
+    monkeypatch.setattr(AsyncSandbox, "stop", stop)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+
+    assert _post_seed(client, seed).status_code == 500
+    assert len(stops) == 1
+
+    assert _close(client, seed).status_code == 200
+    assert stops == [stops[0], stops[0]], "the close stops the sandbox whose stop failed at the upload"
+
+
+def _stops_that_fail(monkeypatch, failures: int) -> list[AsyncSandbox]:
+    """Every sandbox stop, in order; the first ``failures`` of them fail."""
+    stops: list[AsyncSandbox] = []
+    real_stop = AsyncSandbox.stop
+
+    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
+        stops.append(self)
+        if len(stops) <= failures:
+            raise RuntimeError("provider unreachable")
+        await real_stop(self, **kwargs)
+
+    monkeypatch.setattr(AsyncSandbox, "stop", stop)
+    return stops
+
+
+def test_a_failed_seed_whose_stops_keep_failing_stays_owned_until_one_succeeds(
+    server, root, tmp_path, monkeypatch, references
+):
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops = _stops_that_fail(monkeypatch, failures=2)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+
+    assert _post_seed(client, seed).status_code == 500
+    assert _close(client, seed).status_code == 500, "a close whose stop fails again is retried"
+    assert _close(client, seed).status_code == 200
+    assert len(stops) == 3 and stops[2] is stops[0]
+
+
+def test_the_shutdown_stops_a_failed_seeds_sandbox(server, root, tmp_path, monkeypatch, references):
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops = _stops_that_fail(monkeypatch, failures=1)
+
+    with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
+        assert _post_seed(client, _seed(tmp_path)).status_code == 500
+
+    assert len(stops) == 2 and stops[1] is stops[0]
+
+
+def test_a_reseed_stops_the_failed_seeds_sandbox_first(server, root, tmp_path, monkeypatch, references):
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops = _stops_that_fail(monkeypatch, failures=1)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+
+    assert _post_seed(client, seed).status_code == 500
+    _post_seed(client, seed)
+
+    assert stops[1] is stops[0], "the re-seed stops the sandbox the failed seed left before starting another"
+
+
+def test_only_its_own_episode_can_close_a_failed_seeds_sandbox(server, root, tmp_path, monkeypatch, references):
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops = _stops_that_fail(monkeypatch, failures=1)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+    assert _post_seed(client, seed).status_code == 500
+
+    other_episode = _seed(tmp_path, repeat=2).episode_id
+    assert _close(client, seed, episode_id=other_episode).status_code == 409
+    assert len(stops) == 1, "another episode's close neither stops nor fences the failed seed's sandbox"
+
+    assert _close(client, seed).status_code == 200
+    assert len(stops) == 2 and stops[1] is stops[0]
+
+
+@pytest.mark.parametrize("other", ["episode", "task"])
+def test_only_its_own_episode_and_task_can_reseed_over_a_failed_seed(
+    server, root, tmp_path, monkeypatch, references, other
+):
+    serialize = AsyncSandbox.serialize
+    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(side_effect=RuntimeError("descriptor unavailable")))
+    stops = _stops_that_fail(monkeypatch, failures=1)
+    started = []
+    real_start = gdpval_app.start_task_sandbox
+
+    async def start(*args, **kwargs):
+        started.append(kwargs["task_id"])
+        return await real_start(*args, **kwargs)
+
+    monkeypatch.setattr(gdpval_app, "start_task_sandbox", start)
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    seed = _seed(tmp_path)
+    assert _post_seed(client, seed).status_code == 500
+
+    if other == "episode":
+        intruder = seed.model_copy(update={"episode_id": _seed(tmp_path, repeat=2).episode_id})
+    else:
+        intruder = seed.model_copy(update={"task_id": TaskId(taskset="gdpval:benchmark", task_id="task-2")})
+    assert _post_seed(client, intruder).status_code == 409
+    assert len(stops) == 1 and len(started) == 1, "the refused seed neither stops nor starts a sandbox"
+
+    monkeypatch.setattr(AsyncSandbox, "serialize", serialize)
+    assert _post_seed(client, seed).status_code == 200
+    assert stops[1] is stops[0], "the failed seed's own retry stops its sandbox before starting another"
+    assert len(started) == 2
+
+
+async def test_a_close_cut_short_by_a_disconnect_still_drops_the_record_and_fences_the_session(
+    server, root, tmp_path, monkeypatch, references
+):
+    seed = _seed(tmp_path)
+    await server.seed_session(SimpleNamespace(session={}), seed)
+    sandbox = server._sessions[seed.resources_session_id].sandbox
+    stopping = asyncio.Event()
+    real_close = sandbox.provider.close
+
+    async def slow_close(handle):
+        stopping.set()
+        await asyncio.sleep(0.05)
+        await real_close(handle)
+
+    monkeypatch.setattr(sandbox.provider, "close", slow_close)
+    close = ResourcesCloseSessionRequest(resources_session_id=seed.resources_session_id, episode_id=seed.episode_id)
+
+    # A client that disconnects cancels the request's cancel scope while the sandbox stops.
+    with anyio.fail_after(5):
+        with anyio.CancelScope() as request_scope:
+
+            async def disconnect() -> None:
+                await stopping.wait()
+                request_scope.cancel()
+
+            disconnecting = asyncio.create_task(disconnect())
+            await server.close_resources_session(SimpleNamespace(session={}), close)
+        await disconnecting
+
+    assert seed.resources_session_id not in server._sessions, "the record of the stopped sandbox is dropped"
+    assert list(references.iterdir()) == []
+    with pytest.raises(ResourcesSessionConflictError, match="already closed"):
+        await server.seed_session(SimpleNamespace(session={}), seed)

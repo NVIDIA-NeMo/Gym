@@ -13,11 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import json
+import sys
+import zlib
 from typing import Generator
 from unittest.mock import MagicMock
 
+import app as code_gen_app
 import pytest
-import ray
 from app import (
     CompCodingResourcesServer,
     CompCodingResourcesServerConfig,
@@ -27,17 +31,19 @@ from app import (
 from fastapi.testclient import TestClient
 from lcb_integration.testing_util import MockStdinWithBuffer
 from pydantic import ValidationError
+from task_data import TaskData
 
-from nemo_gym.base_resources_server import AggregateMetricsRequest
-from nemo_gym.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
-from nemo_gym.openai_utils import NeMoGymResponse
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
+from nemo_gym.core import VERIFIER_ERROR, NeMoGymResponse
+from nemo_gym.server_runtime import verifier_observability
+from nemo_gym.trajectory import VerifierInvocation
+from nemo_gym.verification import SandboxVerificationError
 
 
 class TestApp:
     @pytest.fixture(scope="module")
     def code_gen_resources_server_client(self) -> Generator[TestClient, None, None]:
-        ray.init(num_cpus=1)
         server = CompCodingResourcesServer(
             config=CompCodingResourcesServerConfig(
                 host="0.0.0.0",
@@ -47,16 +53,15 @@ class TestApp:
                 num_processes=1,
                 unit_test_timeout_secs=10,
                 debug=False,
+                sandbox_provider={"local": {}},
+                sandbox_config={"image": "unused-local", "python": sys.executable},
             ),
             server_client=MagicMock(spec=ServerClient),
         )
+        server._sandbox_target = ({"local": {}}, {})
         app = server.setup_webserver()
-        try:
-            with TestClient(app) as client:
-                yield client
-        finally:
-            # Stop the local Ray cluster this fixture started instead of leaving it to interpreter exit.
-            ray.shutdown()
+        with TestClient(app) as client:
+            yield client
 
     async def test_verify_pass_via_response(self, code_gen_resources_server_client: TestClient) -> None:
         # Assistant returns a python code block that squares the input
@@ -277,7 +282,11 @@ class TestApp:
         assert res.reward == 0.0 and res.metadata["error_message"] == "Runtime Error"
 
 
-def _make_server():
+def _make_server(**config_overrides):
+    config_overrides = {
+        "sandbox_provider": "sandbox",
+        "sandbox_config": {"image": "code-gen-verifier:test"},
+    } | config_overrides
     return CompCodingResourcesServer(
         config=CompCodingResourcesServerConfig(
             host="127.0.0.1",
@@ -287,9 +296,309 @@ def _make_server():
             num_processes=1,
             unit_test_timeout_secs=10,
             debug=False,
+            **config_overrides,
         ),
         server_client=MagicMock(spec=ServerClient),
     )
+
+
+def _verify_request(code: str) -> CompCodingVerifyRequest:
+    response = NeMoGymResponse(
+        id="resp_sandbox",
+        created_at=0.0,
+        model="dummy",
+        object="response",
+        output=[
+            {
+                "id": "msg_sandbox",
+                "content": [{"annotations": [], "text": f"```python\n{code}\n```", "type": "output_text"}],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+    )
+    return CompCodingVerifyRequest(
+        responses_create_params={"input": [{"role": "user", "content": "square n"}]},
+        response=response,
+        verifier_metadata={"unit_tests": {"inputs": ["3\n", "5\n"], "outputs": ["9", "25"]}},
+    )
+
+
+class TestSandboxVerify:
+    """verify() wiring for sandbox_provider; the sandbox path itself is covered in test_sandbox_execution.py."""
+
+    def _sandbox_server(self) -> CompCodingResourcesServer:
+        server = _make_server(sandbox_provider="sandbox", sandbox_config={"image": "code-gen-verifier:test"})
+        # Skip global-config resolution; check_correctness_in_sandbox is replaced in these tests.
+        server._sandbox_target = ({"local": {}}, {"nemo_gym_server": "code_gen"})
+        return server
+
+    def test_sandbox_provider_requires_image(self) -> None:
+        with pytest.raises(ValidationError, match="sandbox_config.image is required"):
+            _make_server(sandbox_provider="sandbox", sandbox_config={})
+
+    async def test_sandbox_results_are_scored(self, monkeypatch) -> None:
+        calls = []
+
+        async def _passing(*args, **kwargs):
+            calls.append(kwargs)
+            return [True, True], {"execution time": 0.01}
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        res = await self._sandbox_server().verify(_verify_request("n=int(input())\nprint(n*n)"))
+
+        assert res.reward == 1.0 and not res.mask_sample
+        assert res.result == [True, True]
+        assert calls[0]["num_tests"] == 2
+        assert calls[0]["metadata"] == {"nemo_gym_server": "code_gen"}
+
+    @pytest.mark.parametrize(
+        "resource_limits, timeout, memory_limit_mb, deadline_s",
+        [
+            (None, 10, None, None),
+            ({}, 10, None, None),
+            ({"time_limit_s": 1.5}, 1.5, None, 1.5 + (1.5 + 1) * 2 + 5),
+            ({"memory_limit_mb": 256}, 10, 256, None),
+            ({"time_limit_s": 1.5, "memory_limit_mb": 256}, 1.5, 256, 1.5 + (1.5 + 1) * 2 + 5),
+        ],
+    )
+    async def test_task_limits_apply_independently(
+        self, monkeypatch, resource_limits, timeout, memory_limit_mb, deadline_s
+    ) -> None:
+        calls = []
+
+        async def _passing(*args, **kwargs):
+            calls.append((args, kwargs))
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        request = _verify_request("n=int(input())\nprint(n*n)")
+        request.verifier_metadata["difficulty"] = "hard"
+        if resource_limits is not None:
+            request.verifier_metadata["unit_tests"]["type"] = "unit-tests"
+            request.verifier_metadata["resource_limits"] = resource_limits
+        res = await self._sandbox_server().verify(request)
+
+        ((args, kwargs),) = calls
+        assert args[2] == timeout
+        assert (kwargs["memory_limit_mb"], kwargs["deadline_s"]) == (memory_limit_mb, deadline_s)
+        assert res.limits.model_dump() == {"time_limit_s": timeout, "memory_limit_mb": memory_limit_mb}
+        assert res.difficulty == "hard"
+
+    async def test_null_task_limits_keep_the_server_defaults(self, monkeypatch) -> None:
+        async def _passing(*args, **kwargs):
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        request = _verify_request("n=int(input())\nprint(n*n)")
+        request.verifier_metadata["resource_limits"] = None
+        res = await self._sandbox_server().verify(request)
+
+        assert res.limits.model_dump() == {"time_limit_s": 10, "memory_limit_mb": None}
+
+    async def test_disabled_server_timer_keeps_the_outer_deadline(self, monkeypatch) -> None:
+        async def _passing(sample, generation, timeout, debug, **kwargs):
+            assert timeout == 0
+            assert kwargs["deadline_s"] is None
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        server = self._sandbox_server()
+        server.config.unit_test_timeout_secs = 0
+        res = await server.verify(_verify_request("print(9)"))
+
+        assert res.reward == 1
+        assert res.limits.time_limit_s is None
+
+    @pytest.mark.parametrize("format_tag", [None, "unit-tests", "unknown-format"])
+    async def test_packed_unit_tests_respect_the_format_tag(self, monkeypatch, format_tag) -> None:
+        async def _passing(sample, *args, **kwargs):
+            assert json.loads(sample["input_output"])["inputs"] == ["3\n", "5\n"]
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        request = _verify_request("print(9)")
+        original = json.dumps(request.verifier_metadata["unit_tests"]).encode()
+        packed = {"packed": base64.b64encode(zlib.compress(original)).decode()}
+        if format_tag is not None:
+            packed["type"] = format_tag
+        request.verifier_metadata["unit_tests"] = packed
+        server = self._sandbox_server()
+
+        if format_tag == "unknown-format":
+            with pytest.raises(ValidationError):
+                await server.verify(request)
+        else:
+            assert (await server.verify(request)).reward == 1
+
+    @pytest.mark.parametrize(
+        "resource_limits",
+        [
+            [],
+            "",
+            False,
+            0,
+            {"time_limit_secs": 0.5},
+            {"time_limit_s": 0},
+            {"time_limit_s": -1.0},
+            {"time_limit_s": float("inf")},
+            {"time_limit_s": float("nan")},
+            {"memory_limit_mb": 0},
+            {"memory_limit_mb": -256},
+        ],
+    )
+    async def test_invalid_task_limits_are_rejected_before_grading(self, monkeypatch, resource_limits) -> None:
+        calls = []
+
+        async def _passing(*args, **kwargs):
+            calls.append(kwargs)
+            return [True, True], None
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
+        request = _verify_request("n=int(input())\nprint(n*n)")
+        request.verifier_metadata["resource_limits"] = resource_limits
+        with pytest.raises(ValidationError):
+            TaskData.model_validate(request.verifier_metadata)
+        with pytest.raises(ValidationError):
+            await self._sandbox_server().verify(request)
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "resource_limits, time_limit_s, memory_limit_mb",
+        [(None, 10, 4096), ({"time_limit_s": 1.5, "memory_limit_mb": 256}, 1.5, 256)],
+    )
+    async def test_assertion_tests_use_the_assertion_harness(
+        self, monkeypatch, resource_limits, time_limit_s, memory_limit_mb
+    ) -> None:
+        calls = []
+
+        async def _passing(generation, tests, **kwargs):
+            calls.append((tests, kwargs))
+            return [True], None
+
+        monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", _passing)
+        request = _verify_request("def f(x):\n    return x")
+        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert f(1) == 1"]}
+        if resource_limits is not None:
+            request.verifier_metadata["resource_limits"] = resource_limits
+        res = await self._sandbox_server().verify(request)
+
+        ((tests, kwargs),) = calls
+        assert tests == ["assert f(1) == 1"]
+        assert (kwargs["time_limit_s"], kwargs["memory_limit_mb"]) == (time_limit_s, memory_limit_mb)
+        assert res.reward == 1.0
+        assert res.limits.model_dump() == {"time_limit_s": time_limit_s, "memory_limit_mb": memory_limit_mb}
+
+    @pytest.mark.parametrize(
+        "unit_tests",
+        [
+            {"type": "assertions", "tests": ["assert f(1) == 1"], "unexpected": 1},
+            {"type": "assertions", "tests": ["assert f(1) == 1"], "packed": ""},
+            {"type": "assertions", "tests": ["assert f(1) == 1"], "inputs": ["1"], "outputs": ["1"]},
+            {"type": "assertions", "tests": []},
+            {"type": "assertions"},
+        ],
+    )
+    async def test_invalid_assertion_tests_are_rejected_before_grading(self, monkeypatch, unit_tests) -> None:
+        calls = []
+
+        async def _passing(generation, tests, **kwargs):
+            calls.append(tests)
+            return [True], None
+
+        monkeypatch.setattr(code_gen_app, "check_assertions_in_sandbox", _passing)
+        request = _verify_request("def f(x):\n    return x")
+        request.verifier_metadata["unit_tests"] = unit_tests
+        with pytest.raises(ValidationError):
+            await self._sandbox_server().verify(request)
+        assert calls == []
+
+    async def test_invalid_assertion_syntax_masks_the_sample(self, tmp_path) -> None:
+        # Exercise the actual local provider, runner, and server error translation.
+        server = self._sandbox_server()
+        server._sandbox_target = ({"local": {}}, {})
+        server.config.sandbox_config.python = sys.executable
+        request = _verify_request("answer = 42")
+        request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert False", "assert answer =="]}
+        response = await server.verify(request)
+        assert response.mask_sample is True
+        assert response.failure_kind == VERIFIER_ERROR
+        assert "Invalid assertion test at index 1" in response.failure_reason
+
+    @pytest.mark.parametrize("test_format", ["unit-tests", "assertions"])
+    async def test_infrastructure_failure_masks_the_sample(self, monkeypatch, test_format) -> None:
+        async def _failing(*args, **kwargs):
+            raise SandboxVerificationError(VERIFIER_ERROR, "runner failed (exit=137)")
+
+        harness = "check_assertions_in_sandbox" if test_format == "assertions" else "check_correctness_in_sandbox"
+        monkeypatch.setattr(code_gen_app, harness, _failing)
+        request = _verify_request("print(9)")
+        if test_format == "assertions":
+            request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert True"]}
+        res = await self._sandbox_server().verify(request)
+
+        assert res.mask_sample is True
+        assert res.failure_kind == VERIFIER_ERROR
+        assert res.failure_reason == "runner failed (exit=137)"
+        assert res.reward == 0.0
+        assert res.extracted_model_code == "print(9)"
+
+
+class TestProgrammaticGrading:
+    """A scored verify is one programmatic grade of the saved answer; an infrastructure failure grades nothing."""
+
+    @staticmethod
+    async def _verify_under_invocation(server, request) -> tuple[CompCodingVerifyResponse, VerifierInvocation]:
+        invocation = VerifierInvocation(invocation_id="verify-test")
+        token = verifier_observability._active_verifier.set(invocation)
+        try:
+            response = await server.verify(request)
+        finally:
+            verifier_observability._active_verifier.reset(token)
+        return response, invocation
+
+    @staticmethod
+    def _sandbox_server(result) -> CompCodingResourcesServer:
+        server = _make_server(sandbox_provider="sandbox", sandbox_config={"image": "code-gen-verifier:test"})
+        server._sandbox_target = ({"local": {}}, {"nemo_gym_server": "code_gen"})
+        return server
+
+    @pytest.mark.parametrize("result,reward", [([True, True], 1.0), ([True, -2], 0.0)], ids=["passed", "failed"])
+    async def test_a_unit_test_run_records_one_programmatic_grading_operation(self, monkeypatch, result, reward):
+        async def _run(*args, **kwargs):
+            return result, {"execution time": 0.01}
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _run)
+        response, invocation = await self._verify_under_invocation(
+            self._sandbox_server(result), _verify_request("print(int(input()) ** 2)")
+        )
+        assert response.reward == reward and response.result == result
+        [operation] = invocation.grading_operations
+        assert operation.kind == "programmatic_calculation"
+        assert operation.outcome == "completed" and operation.dependencies == []
+
+    async def test_an_answer_without_code_records_one_programmatic_grading_operation(self) -> None:
+        request = _verify_request("x")
+        request.response.output[0].content[0].text = "no code here"
+        response, invocation = await self._verify_under_invocation(_make_server(), request)
+        assert response.reward == 0.0 and response.result is None
+        [operation] = invocation.grading_operations
+        assert operation.outcome == "completed"
+
+    async def test_an_infrastructure_failure_records_no_grading_operation(self, monkeypatch) -> None:
+        async def _failing(*args, **kwargs):
+            raise SandboxVerificationError(VERIFIER_ERROR, "runner failed (exit=137)")
+
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _failing)
+        response, invocation = await self._verify_under_invocation(
+            self._sandbox_server(None), _verify_request("print(9)")
+        )
+        assert response.mask_sample is True
+        assert invocation.grading_operations is None
 
 
 class TestComputeMetrics:

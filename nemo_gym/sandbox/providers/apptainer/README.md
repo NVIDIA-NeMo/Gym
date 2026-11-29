@@ -159,7 +159,7 @@ The spec is provider-neutral; the Apptainer provider uses these fields:
 | Step | Apptainer command |
 |---|---|
 | Create | `apptainer instance start --bind <staging>:<mount_point> [...] <image> <name>` |
-| Exec | `apptainer exec [flags] instance://<name> sh -c <command>` |
+| Exec | `apptainer exec [flags] instance://<name> sh -c <command>`; an argument list as `... instance://<name> <program> <args...>` |
 | Status | `apptainer instance list --json` |
 | Close | `apptainer instance stop <name>` |
 
@@ -205,7 +205,7 @@ The neutral `user` argument to `exec` maps onto Apptainer like this:
 |---|---|
 | `None` | Run as the default (launching) user. |
 | `"root"` or `0` | Add `--fakeroot` (gated by `exec.fakeroot_for_root`). |
-| other name / uid | Add `--fakeroot` and wrap the command in `su -s /bin/sh -c '<cmd>' <user>`. |
+| other name / uid | Add `--fakeroot` and wrap the command in `su -s /bin/sh -c '<cmd>' <user>`; an argument list raises `SandboxExecArgvUnsupportedError`, since `su` runs a shell. |
 
 ### Piping input via `stdin`
 
@@ -247,6 +247,9 @@ are unaffected.
 `exec` never raises for command failure; it returns a `SandboxExecResult`:
 
 - **Normal** — the command's real `return_code`, `error_type=None`.
+- **Program of an argument list that cannot be started** — Apptainer's own `FATAL:` line for a program it cannot
+  find or execute (exit code 255) is a command failure like a shell's: `return_code=127` (not found) or `126`
+  (not executable), `error_type=None`. For shell text the program is `sh`, so that stays a runtime failure.
 - **Timeout** — `return_code=125`, `error_type="timeout"`.
 - **Apptainer runtime failure** (instance gone, etc., detected via Apptainer's own
   stderr lines: a line starting with `FATAL:`, a missing-instance message, or an
@@ -278,12 +281,12 @@ and is registered under the name `apptainer` in [`../registry.py`](../registry.p
 ### Running the tests
 
 The unit tests live in
-[`tests/unit_tests/test_apptainer_provider.py`](../../../../tests/unit_tests/test_apptainer_provider.py)
+[`tests/unit_tests/sandbox/test_apptainer_provider.py`](../../../../tests/unit_tests/sandbox/test_apptainer_provider.py)
 and run as part of the core library test suite — no `apptainer` binary required:
 
 ```bash
 uv venv && uv sync --extra dev      # one-time environment setup
-pytest tests/unit_tests/test_apptainer_provider.py -q
+pytest tests/unit_tests/sandbox/test_apptainer_provider.py -q
 ```
 
 Async tests need no decorator because the repo sets `asyncio_mode = "auto"` in
@@ -300,7 +303,7 @@ The suite mocks at the **subprocess boundary** so it is fully hermetic:
   canned `(return_code, stdout, stderr)`. Tests then assert the exact command line built
   for `create` / `exec` / `upload` / `download` / `status` / `close`.
 
-This mirrors how [`test_opensandbox_provider.py`](../../../../tests/unit_tests/test_opensandbox_provider.py)
+This mirrors how [`test_opensandbox_provider.py`](../../../../tests/unit_tests/sandbox/test_opensandbox_provider.py)
 works: that suite mocks at the **SDK boundary** instead — it calls
 `pytest.importorskip("tenacity")` to skip when the optional dependency is absent, then
 monkeypatches `_require_opensandbox_sdk` to hand back fake `Sandbox` classes, so no real

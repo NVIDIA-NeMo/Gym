@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import os
 import re
 import warnings
@@ -25,11 +26,17 @@ from pydantic import (
     Field,
     PrivateAttr,
     SerializationInfo,
+    SerializerFunctionWrapHandler,
     Tag,
+    ValidationInfo,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
+
+from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
+from nemo_gym.orchestration.executors.script_templates import bash_var
 
 
 # Reject unknown fields on all config models so typos in YAML surface immediately.
@@ -38,6 +45,19 @@ class _StrictModel(BaseModel):
 
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# The node_exporter metrics the collector's local `metrics.jsonl` keeps by default: CPU time, load, memory, pressure
+# stall and network/InfiniBand byte totals, plus `up` to tell a filtered exporter from an unreachable one. The rest of
+# node_exporter's output (per-port InfiniBand error counters, systemd unit states, NFS mount statistics, hardware
+# sensors and the like) is node health rather than benchmark performance, and was about 90% of the file's bytes.
+LOCAL_NODE_METRICS = (
+    "up",
+    "node_cpu_seconds_total",
+    "node_load(1|5|15)",
+    "node_memory_(MemTotal|MemAvailable|MemFree|Cached|Buffers|Shmem|SwapTotal|SwapFree)_bytes",
+    "node_pressure_.*",
+    "node_network_(receive|transmit)_bytes_total",
+    "node_infiniband_port_data_(received|transmitted)_bytes_total",
+)
 # Canonical marker left on a resolved `env` value for `runtime:VAR` entries. Executors
 # (e.g. slurm_script.py) detect this prefix and emit an unquoted shell reference instead
 # of a literal, so the value is picked up from the job's actual environment at run time.
@@ -47,6 +67,9 @@ RUNTIME_ENV_PREFIX = "runtime:"
 # `model_dump` context flag: write each `host:` env value as its `host:VAR` reference, so a
 # record meant for other readers never holds the submitter's resolved secrets.
 HOST_ENV_REFS = "host_env_refs"
+# `model_validate` context flag for reading a config that `persist()` saved. Records written before
+# `lit:` was kept on the dump hold literals without a prefix; this reads such a value as `lit:`.
+SAVED_CONFIG = "saved_config"
 
 
 class _HostEnvRefs(BaseModel):
@@ -66,13 +89,19 @@ class _HostEnvRefs(BaseModel):
     @field_serializer("env", check_fields=False)
     def _serialize_env(self, env: dict[str, str], info: SerializationInfo) -> dict[str, str]:
         if info.context and info.context.get(HOST_ENV_REFS):
-            return {k: self._host_env_refs.get(k, v) for k, v in env.items()}
+            # Every value keeps a prefix so the record validates again. A resolved `runtime:` value already
+            # carries its own; anything else that did not come from `host:` is a literal.
+            return {
+                k: self._host_env_refs.get(k) or (v if v.startswith(RUNTIME_ENV_PREFIX) else f"lit:{v}")
+                for k, v in env.items()
+            }
         return env
 
 
-def resolve_env_dict(env: dict[str, str]) -> dict[str, str]:
+def resolve_env_dict(env: dict[str, str], *, saved_config: bool = False) -> dict[str, str]:
     """Resolve `lit:`/`host:`/`runtime:` prefixes on `env` values. Every value must use one
     of these prefixes; a missing or misspelled prefix raises rather than being guessed at.
+    `saved_config` reads a value without a prefix as `lit:` (see SAVED_CONFIG).
 
     - `lit:VALUE` -> literal VALUE.
     - `host:VAR` -> read from os.environ[VAR] on the machine running `gym eval submit`;
@@ -99,6 +128,8 @@ def resolve_env_dict(env: dict[str, str]) -> dict[str, str]:
             if not _ENV_VAR_NAME_RE.match(var):
                 raise ValueError(f"env[{key!r}]: {var!r} is not a valid environment variable name for runtime:{var}")
             resolved[key] = f"{RUNTIME_ENV_PREFIX}{var}"
+        elif saved_config:
+            resolved[key] = raw
         else:
             raise ValueError(
                 f"env[{key!r}]: {raw!r} must start with one of the prefixes 'lit:', 'host:', or 'runtime:'"
@@ -142,8 +173,8 @@ class BaseServiceConfig(_HostEnvRefs, _StrictModel):
 
     @field_validator("env")
     @classmethod
-    def _resolve_env_prefixes(cls, v: dict[str, str]) -> dict[str, str]:
-        return resolve_env_dict(v)
+    def _resolve_env_prefixes(cls, v: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
 
 
 class BaseModelServiceConfig(BaseServiceConfig):
@@ -182,6 +213,18 @@ class VllmServiceConfig(BaseModelServiceConfig):
         elif self.health_check.port is None:
             self.health_check.port = self.port
         return self
+
+
+class VllmNodeServiceConfig(VllmServiceConfig):
+    server_per_node: bool = False
+
+    def node_host_var(self, index: int) -> str:
+        """The env var the batch script exports with the host of one node of this service's pool."""
+        return f"GYM_POOL_{bash_var(self.node_pool)}_NODE_{index}"
+
+    def node_urls(self, count: int) -> list[str]:
+        """One base URL per node, with each host left for the driver to resolve from its env var."""
+        return [f"http://${{oc.env:{self.node_host_var(i)}}}:{self.port}/v1" for i in range(count)]
 
 
 def effective_ray_serve(service: "VllmServiceConfig", total_nodes: int, gpus_per_node_values: list[int]) -> bool:
@@ -321,7 +364,7 @@ class RayServiceConfig(BaseServiceConfig):
 
 # Discriminated union keyed on `type`; Pydantic rejects unknown type values at parse time.
 ServiceConfig = Annotated[
-    Annotated[VllmServiceConfig, Tag("vllm")]
+    Annotated[VllmNodeServiceConfig, Tag("vllm")]
     | Annotated[RayServiceConfig, Tag("ray")]
     | Annotated[VllmPDServiceConfig, Tag("vllm_pd")],
     Discriminator("type"),
@@ -361,6 +404,17 @@ class SlurmComputeConfig(BaseComputeConfig):
     walltime: str | None = None
     node_pools: dict[str, NodePool] = {}
     extra_args: dict[str, str] = {}  # Job-level #SBATCH directives (e.g. --comment, --mail-user).
+    # Snapshot every node's Lustre metadata request counters at each phase of a benchmark's job into
+    # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
+    lustre_md_stats: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_lustre_md_stats(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Off, the saved config is the one a launcher without the field writes and can read back.
+        data = handler(self)
+        if not self.lustre_md_stats:
+            data.pop("lustre_md_stats", None)
+        return data
 
 
 class KubernetesComputeConfig(BaseComputeConfig):
@@ -394,13 +448,69 @@ ComputeConfig = Annotated[
 
 
 class ResumeConfig(_StrictModel):
-    # Non-timeout failures (job script bugs, OOM, etc.) are resubmitted at most this many
-    # times, so a broken benchmark doesn't requeue forever.
-    max_retries: int = 3
+    # Infrastructure retries the chain admits, at most this many: preemption, node failure and boot failure, or a
+    # retry the saved evidence names after another stop. A generic FAILED, an out-of-memory kill or a deadline stops
+    # the chain instead.
+    # Scheduler TIMEOUT continues planned segments within max_walltime; it is not a model timeout.
+    max_retries: int = Field(default=3, ge=0)
     # Optional cap on the chain's total accumulated walltime, as a Slurm-style
     # duration string (e.g. "48:00:00"). None means resume until max_retries is
-    # hit on a non-timeout failure, or the job completes/is cancelled.
+    # spent on infrastructure failures, or the job completes/is cancelled.
     max_walltime: str | None = None
+    # Partial overrides of the recovery outcome policy (RecoveryOutcomePolicyConfig): `by_failure_kind`,
+    # `by_status_code` and `default_action` choose which saved failures recovery retries, re-judges (verify) or
+    # fails. Entries it does not name keep their defaults. It is validated as the Python API validates it, at
+    # config load: registered failure kinds, status codes 400-599, and no `count_as_zero`. Recovery and the
+    # in-job continuation read it from the run's saved config. Precedence: an explicit Python `outcome_policy`
+    # argument to `recover()` / `inspect_recovery()` replaces it, and it replaces the defaults; the budget flags
+    # (`--extend-retries`, `--max-walltime`) are separate and unchanged. There is no CLI flag for it.
+    recovery_outcome_policy: dict[str, Any] | None = None
+
+    @field_validator("recovery_outcome_policy")
+    @classmethod
+    def _validate_recovery_outcome_policy(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            # Imported here: recovery imports the executors, which import this module.
+            from nemo_gym.eval.recovery.policy import configured_outcome_policy
+
+            configured_outcome_policy(value)
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_recovery_outcome_policy(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A run without the section saves the same config, and the same resume_config accounting, as before it existed.
+        data = handler(self)
+        if self.recovery_outcome_policy is None:
+            data.pop("recovery_outcome_policy", None)
+        return data
+
+
+_COMMAND_AND_RUN = (
+    "sets both `command` and `run`, but `run` only configures `gym eval run`, which `command` replaces. "
+    "Fold those settings into the command, or drop it."
+)
+
+
+# `gym eval run` options for a task TARGET that exist only as command-line flags: a `run` key of that name is not
+# read, so a submitted target refuses it rather than run every task.
+_TARGET_FLAGS = frozenset({"only_tasks", "exclude_tasks", "skip_unloadable"})
+
+
+_REVERIFY_STEP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class ReverifyStepConfig(_StrictModel):
+    """One `gym eval reverify` the driver runs over a benchmark's rollouts after `gym eval run` succeeds.
+
+    The step re-judges every saved rollout with another resources server (a judge that labels rollouts, for
+    instance) and writes `<bench dir>/artifacts/rollouts_<step name>.jsonl`; the run's own rollouts and rewards are
+    not changed. It runs before the exports, and its failure does not fail the job.
+    """
+
+    # Config files of the resources server and of any judge model server it calls, relative to the Gym checkout.
+    config: list[str] = Field(min_length=1)
+    # Hydra overrides for `gym eval reverify`, flattened to +key=value tokens.
+    overrides: dict[str, Any] = {}
 
 
 class BenchmarkRunConfig(_StrictModel):
@@ -409,20 +519,69 @@ class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
+    # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
+    # harness (`agent`) and sandbox provider that run it. `gym eval run` receives them as its TARGET, `--agent` and
+    # `--sandbox`, ahead of the `run` overrides, which are `+key=value` tokens and can carry neither a positional
+    # argument nor a command-line flag. The run prepares the target itself; `prepare`, when set, still runs exactly
+    # as configured before it (for example a dataset adapter that writes the task folders the target names).
+    target: str | None = Field(default=None, min_length=1)
+    agent: str | None = Field(default=None, min_length=1)
+    sandbox: str | None = Field(default=None, min_length=1)
     # Shell script the driver runs INSTEAD of `gym eval run`, for a benchmark whose
     # harness is not Gym's own runner -- one that provisions external machines and
     # drives Gym from there, for instance. `prepare` still runs first, and the
-    # driver exports NEMO_GYM_BENCH_DIR plus the policy's base URL, model name and
+    # driver exports NEMO_GYM_BENCH_DIR for both native and command benchmarks, using
+    # the bound run directory rather than the host working-directory alias. Command
+    # benchmarks additionally receive the policy's base URL, model name and
     # API key (when driver.policy_model is set) so the script can reach the served
     # model without repeating its address.
     command: str | None = None
+    # Post-run exports of this benchmark's rollouts, by exporter name (see `gym eval export`). Each value is that
+    # exporter's settings; they override `job.export` setting by setting, and `null` drops an inherited export.
+    export: dict[str, dict[str, Any] | None] = {}
+    # Reverify steps over this benchmark's rollouts, by step name, run after `gym eval run` succeeds and before
+    # the exports (see ReverifyStepConfig).
+    reverify: dict[str, ReverifyStepConfig] = {}
 
     @model_validator(mode="after")
-    def _validate_command(self) -> "BenchmarkRunConfig":
-        if self.command is not None and self.run:
+    def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
+        if unnamed := [name for name in self.reverify if not _REVERIFY_STEP_NAME_RE.fullmatch(name)]:
+            raise ValueError(f"Reverify step names must be lowercase snake_case: {', '.join(unnamed)}.")
+        if "materialized_inputs" in self.reverify:
+            raise ValueError("Reverify step name 'materialized_inputs' would overwrite the run's input file.")
+        if self.command is not None and self.reverify:
             raise ValueError(
-                "A benchmark sets both `command` and `run`, but `run` only configures `gym eval run`, which "
-                "`command` replaces. Fold those settings into the command, or drop it."
+                "A benchmark sets both `command` and `reverify`, but a reverify step reads the rollouts file "
+                "`gym eval run` writes, which `command` replaces. Drop `reverify`, or run through `gym eval run`."
+            )
+        if self.command is not None and any(settings is not None for settings in self.export.values()):
+            raise ValueError(
+                "A benchmark sets both `command` and `export`, but an export reads the rollouts file `gym eval run` "
+                "writes, which `command` replaces. Drop `export`, or run through `gym eval run`."
+            )
+        # A saved config holds the policy keys driver.policy_model wrote into a command's run at submit, which
+        # the command reads as NEMO_GYM_POLICY_*. SubmitConfig checks a saved command, where the policy is known.
+        if self.command is not None and self.run and not (info.context and info.context.get(SAVED_CONFIG)):
+            raise ValueError(f"A benchmark {_COMMAND_AND_RUN}")
+        if self.target is None and (self.agent is not None or self.sandbox is not None):
+            raise ValueError(
+                "A benchmark sets `agent` or `sandbox` without a `target`; they apply to a task `target`."
+            )
+        if self.target is not None and self.agent is None:
+            raise ValueError(
+                "A benchmark sets a `target` without an `agent`; a task target needs a harness to run it."
+            )
+        if self.target is not None and (flags := sorted(_TARGET_FLAGS & set(self.run))):
+            # `gym eval run` reads these from its command line, not its config: under `run` they would be ignored.
+            raise ValueError(
+                f"A benchmark with a `target` sets {', '.join(f'`{flag}`' for flag in flags)} under `run`, where "
+                "`gym eval run` does not read them: it takes task selection and the unloadable waiver only as "
+                "command-line flags, which a submitted target does not pass."
+            )
+        if self.target is not None and self.command is not None:
+            raise ValueError(
+                "A benchmark sets both `command` and `target`, but a target runs through `gym eval run`, "
+                "which `command` replaces. Drop one."
             )
         if self.command is not None and self.resume_config is not None:
             raise ValueError(
@@ -431,6 +590,15 @@ class BenchmarkRunConfig(_StrictModel):
                 "Drop `resumable`, or run through `gym eval run`."
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_target(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A benchmark without a task target saves the same config as before the fields existed.
+        data = handler(self)
+        for key in ("target", "agent", "sandbox"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     # True enables auto-resume with ResumeConfig defaults; pass a ResumeConfig to tune
     # max_retries/max_walltime. False (default) leaves fire-and-forget submission unchanged.
@@ -443,6 +611,25 @@ class BenchmarkRunConfig(_StrictModel):
         if self.resumable is False:
             return None
         return ResumeConfig() if self.resumable is True else self.resumable
+
+
+# A query parameter's value in a URL, which may carry a credential (`?api_key=...`).
+_URL_QUERY_VALUE = re.compile(r"(?P<name>[?&][^=&#\s]*=)[^&#\s]*")
+
+
+def _without_url_credentials(value: Any) -> Any:
+    """`value` with the user-info password and every query value of each URL in it masked, also inside a list."""
+    if isinstance(value, str):
+        return _URL_QUERY_VALUE.sub(rf"\g<name>{MASKED_VALUE}", mask_url_passwords(value))
+    if isinstance(value, (list, tuple)):
+        return [_without_url_credentials(item) for item in value]
+    return value
+
+
+def _shown_policy_value(key: str, value: Any) -> str:
+    """A policy run value as a conflict message shows it, with no credential: an API key is never printed, and a
+    URL keeps neither its password nor its query values."""
+    return "<redacted>" if key == "policy_api_key" else repr(_without_url_credentials(value))
 
 
 class GymInstallConfig(_StrictModel):
@@ -480,23 +667,28 @@ class DriverConfig(_HostEnvRefs, _StrictModel):
 
     @field_validator("env")
     @classmethod
-    def _resolve_env_prefixes(cls, v: dict[str, str]) -> dict[str, str]:
-        return resolve_env_dict(v)
+    def _resolve_env_prefixes(cls, v: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
 
 
 class JobConfig(_StrictModel):
     # Remote base directory. Each submit creates a timestamped subdirectory here.
     output_path: str
+    # Post-run exports every benchmark runs by default, by exporter name; a benchmark's own `export` override
+    # them. Benchmarks that run a `command` take none of them.
+    export: dict[str, dict[str, Any] | None] = {}
 
 
 class OtelConfig(_StrictModel):
     """An OpenTelemetry collector beside every benchmark job: scrapes each model service's
     Prometheus `/metrics`, receives OTLP from the job's own processes on :4317/:4318, and ships
     both to an OTLP/HTTP backend while keeping a copy under `<job dir>/otel/`. On by default, so
-    a run is observable unless it opts out; `endpoint` and `service_name` come from the
-    deployment's own config (a cluster fragment, typically) and are required while enabled."""
+    a run is observable unless it opts out. Remote export needs `endpoint`, `service_name` and
+    a token from the submitting shell; without the token, only the local copies are written."""
 
     enabled: bool = True
+    # Keep local JSONL collection when remote export is off. A missing token forces this false.
+    remote_export: bool = True
     # Collector binary: a path on the compute nodes (the release tarball's static `otelcol-contrib`
     # on shared storage) when `container` is unset, else a path inside `container`.
     binary: str = "otelcol-contrib"
@@ -526,8 +718,23 @@ class OtelConfig(_StrictModel):
     # node_exporter gives CPU/memory/network/disk. A closed port only logs scrape errors.
     gpu_metrics_port: int | None = 9400
     node_metrics_port: int | None = 9100
+    # node_exporter metrics kept in the local `metrics.jsonl`, as regular expressions matched against the whole
+    # metric name; the remote export keeps all of them. null keeps every node_exporter metric locally too.
+    local_node_metrics: list[str] | None = Field(default_factory=lambda: list(LOCAL_NODE_METRICS))
+    # More patterns kept on top of `local_node_metrics`, so a run can add a family without restating the list.
+    local_node_metrics_extra: list[str] = Field(default_factory=list)
     scrape_interval_seconds: int = 15
     health_check_timeout_seconds: int = 300
+
+    @field_validator("local_node_metrics", "local_node_metrics_extra")
+    @classmethod
+    def _validate_metric_patterns(cls, v: list[str] | None) -> list[str] | None:
+        for pattern in v or ():
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"{pattern!r} is not a valid regular expression: {e}") from e
+        return v
 
     @field_validator("token_env")
     @classmethod
@@ -562,7 +769,7 @@ class SubmitConfig(_StrictModel):
         return deployed
 
     @model_validator(mode="after")
-    def _resolve_and_validate_placements(self) -> "SubmitConfig":
+    def _resolve_and_validate_placements(self, info: ValidationInfo) -> "SubmitConfig":
         compute_names = set(self.compute)
 
         if len(compute_names) > 1:
@@ -636,6 +843,23 @@ class SubmitConfig(_StrictModel):
                     )
                 # Each node serves on its own, so size it as a single-node deployment.
                 service_nodes = 1
+            if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
+                if service.number_of_instances != 1:
+                    raise ValueError(
+                        f"Service '{service_name}' runs one server per node (server_per_node), so each node is one "
+                        f"instance; number_of_instances must be 1, got {service.number_of_instances}."
+                    )
+                if service.node_pool is None:
+                    raise ValueError(
+                        f"Service '{service_name}' runs one server per node (server_per_node) but has no node_pool. "
+                        "Pin it to the pool whose nodes should each run a server."
+                    )
+                if service.use_ray_serve:
+                    raise ValueError(
+                        f"Service '{service_name}' runs one server per node (server_per_node), which leaves no "
+                        "instances for the Ray Serve gateway to route; drop use_ray_serve."
+                    )
+                service_nodes = 1
             if isinstance(compute, SlurmComputeConfig):
                 service_gpus = [p.gpus_per_node for p in service_pools.values() if p.gpus_per_node is not None]
             else:
@@ -662,6 +886,18 @@ class SubmitConfig(_StrictModel):
 
         self._validate_pd_services(compute)
 
+        # A saved command may keep only the keys the policy block below derived at submit, from a model service.
+        saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
+        policy_service = self.services.get(self.driver.policy_model or "")
+        derived_policy_keys = (
+            {"policy_base_url", "policy_model_name", "policy_api_key"}
+            if saved_config and isinstance(policy_service, BaseModelServiceConfig)
+            else set()
+        )
+        for bench_name, benchmark in self.driver.benchmarks.items():
+            if benchmark.command is not None and benchmark.run.keys() - derived_policy_keys:
+                raise ValueError(f"Benchmark '{bench_name}' {_COMMAND_AND_RUN}")
+
         if self.driver.policy_model is not None:
             if self.driver.policy_model not in self.services:
                 raise ValueError(
@@ -670,20 +906,40 @@ class SubmitConfig(_StrictModel):
                 )
             service = self.services[self.driver.policy_model]
             if isinstance(service, BaseModelServiceConfig):
+                if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
+                    policy_base_url = service.node_urls(compute.node_pools[service.node_pool].nodes)
+                else:
+                    policy_base_url = f"http://{self.driver.policy_host}:{service.port}/v1"
+                policy_run = {
+                    "policy_base_url": policy_base_url,
+                    "policy_model_name": service.served_model_name or service.model,
+                    # vLLM doesn't require auth; dummy key satisfies clients that require the header.
+                    "policy_api_key": "dummy",  # pragma: allowlist secret
+                }
+                # A config that went through this block once (a saved config, or a resolved one submitted again)
+                # holds the keys it wrote; a key with the value it would write again is accepted as it is, and only
+                # a value that differs conflicts.
                 for bench_name, benchmark in self.driver.benchmarks.items():
-                    conflicts = [
-                        k for k in ("policy_base_url", "policy_model_name", "policy_api_key") if k in benchmark.run
-                    ]
+                    conflicts = [k for k, v in policy_run.items() if k in benchmark.run and benchmark.run[k] != v]
                     if conflicts:
+                        differing = "; ".join(
+                            f"{k}={_shown_policy_value(k, benchmark.run[k])} in the run, "
+                            f"{_shown_policy_value(k, policy_run[k])} from driver.policy_model"
+                            for k in conflicts
+                        )
                         raise ValueError(
                             f"Benchmark '{bench_name}' run config already sets {conflicts} "
-                            f"but driver.policy_model is also set. Remove one."
+                            f"but driver.policy_model is also set ({differing}). Remove one."
                         )
-                    benchmark.run["policy_base_url"] = f"http://{self.driver.policy_host}:{service.port}/v1"
-                    benchmark.run["policy_model_name"] = service.served_model_name or service.model
-                    # vLLM doesn't require auth; dummy key satisfies clients that require the header.
-                    benchmark.run["policy_api_key"] = "dummy"  # pragma: allowlist secret
+                    benchmark.run.update(copy.deepcopy(policy_run))
 
+        return self
+
+    @model_validator(mode="after")
+    def _validate_exports(self) -> "SubmitConfig":
+        from nemo_gym.orchestration.exports import validate_exports
+
+        validate_exports(self)
         return self
 
     def _validate_pd_services(self, compute: "ComputeConfig") -> None:
