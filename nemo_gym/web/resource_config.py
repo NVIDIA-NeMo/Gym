@@ -35,6 +35,11 @@ class WebResourcesServerConfig(BaseResourcesServerConfig):
     site_pool_mode: Literal["unmanaged", "local_locks", "site_limits"] = "unmanaged"
     # site_limits: concurrent sessions allowed per site (task.sites), see SiteConcurrencyLimitPool.
     max_sessions_per_site: int = Field(default=4, ge=1)
+    # Optional per-replica concurrency cap for local_locks (waits instead of rejecting).
+    local_locks_max_sessions_per_site: int | None = Field(default=None, ge=1)
+    max_sessions_by_site: dict[str, int] = Field(default_factory=dict)
+    # Optional multi-replica site URLs (e.g. {"shopping": ["http://127.0.0.1:7770", ...]}).
+    site_replicas: dict[str, list[str]] = Field(default_factory=dict)
     allowed_benchmarks: list[WebBenchmark] = Field(default_factory=lambda: list(WebBenchmark))
 
     @model_validator(mode="after")
@@ -49,6 +54,21 @@ class WebResourcesServerConfig(BaseResourcesServerConfig):
             raise ValueError("browser heartbeat interval must be shorter than the provider lease TTL")
         if self.browser_heartbeat_timeout_seconds >= self.browser_lease_ttl_seconds:
             raise ValueError("browser heartbeat timeout must be shorter than the provider lease TTL")
+        normalized_limits: dict[str, int] = {}
+        for site, limit in self.max_sessions_by_site.items():
+            key = str(site).strip().lower()
+            if not key or limit < 1:
+                raise ValueError("max_sessions_by_site keys must be non-empty and limits must be at least 1")
+            normalized_limits[key] = int(limit)
+        self.max_sessions_by_site = normalized_limits
+        normalized_replicas: dict[str, list[str]] = {}
+        for site, urls in self.site_replicas.items():
+            key = str(site).strip().lower()
+            cleaned = [str(url).strip().rstrip("/") for url in urls if str(url).strip()]
+            if not key or not cleaned:
+                raise ValueError("site_replicas keys and URL lists must be non-empty")
+            normalized_replicas[key] = cleaned
+        self.site_replicas = normalized_replicas
         return self
 
     def resolved_artifact_dir(self) -> str:

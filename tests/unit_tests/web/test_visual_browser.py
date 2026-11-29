@@ -1031,3 +1031,80 @@ def test_wait_detects_browser_closure_without_sleeping_entire_duration(monkeypat
     with pytest.raises(RuntimeError, match="browser closed during requested wait"):
         driver._execute_computer({"action": "wait", "duration": 60})
     assert sleeps == [1.0]
+
+
+def test_reuse_browser_process_reuses_connected_chromium_and_closes_on_shutdown(monkeypatch, tmp_path: Path) -> None:
+    from nemo_gym.web.visual_browser import _REUSABLE_BROWSERS, close_reusable_browsers
+
+    _install_pyautogui(monkeypatch)
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr("PIL.ImageGrab.grab", lambda **_kwargs: b"png")
+
+    launches: list[Any] = []
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.connected = True
+            self.closed = False
+            self.contexts: list[_Context] = []
+
+        def is_connected(self) -> bool:
+            return self.connected
+
+        def new_context(self, **_kwargs: Any) -> _Context:
+            ctx = _Context()
+            orig_close = ctx.close
+            ctx.was_closed = False
+
+            def _close() -> None:
+                ctx.was_closed = True
+                orig_close()
+
+            ctx.close = _close
+            self.contexts.append(ctx)
+            return ctx
+
+        def close(self) -> None:
+            self.closed = True
+            self.connected = False
+
+    class _FakePlaywright:
+        def __init__(self) -> None:
+            self.stopped = False
+            self.chromium = types.SimpleNamespace(launch=self._launch)
+
+        def _launch(self, **_kwargs: Any) -> _FakeBrowser:
+            browser = _FakeBrowser()
+            launches.append(browser)
+            return browser
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    sync_api = types.ModuleType("playwright.sync_api")
+    sync_api.Error = _PlaywrightError
+    sync_api.sync_playwright = lambda: types.SimpleNamespace(start=lambda: _FakePlaywright())
+    pkg = types.ModuleType("playwright")
+    pkg.sync_api = sync_api
+    monkeypatch.setitem(sys.modules, "playwright", pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+
+    try:
+        first = _driver(tmp_path, reuse_browser_process=True, action_delay_seconds=0)
+        first.reset(_task(task_id="t1"))
+        first.close()
+        assert len(launches) == 1
+        assert not launches[0].closed
+        assert len(launches[0].contexts) == 1 and launches[0].contexts[0].was_closed
+
+        second = _driver(tmp_path, reuse_browser_process=True, action_delay_seconds=0)
+        second.reset(_task(task_id="t2"))
+        second.close()
+        assert len(launches) == 1
+        assert len(launches[0].contexts) == 2 and launches[0].contexts[1].was_closed
+
+        close_reusable_browsers()
+        assert launches[0].closed
+        assert not _REUSABLE_BROWSERS
+    finally:
+        close_reusable_browsers()

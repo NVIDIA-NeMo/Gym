@@ -76,6 +76,7 @@ def test_nano_omni_profile_composes_without_output_repair() -> None:
     assert "nano_omni_tool_alias_recovery" not in agent
     assert agent.max_parse_retries == 2
     assert agent.nano_omni_max_tool_calls is None
+    assert agent.nano_omni_max_scroll_amount is None
     assert agent.nano_omni_retry_invalid_tool_calls is False
     # Reference parse retries repeat the same request after one second. They
     # do not inject correction messages or raise the sampling temperature.
@@ -89,6 +90,8 @@ def test_nano_omni_profile_composes_without_output_repair() -> None:
     resource = resolved.webarena_environment.resources_servers.webarena_browser
     assert resource.terminate_on_action_error is True
     assert resource.max_tool_calls is None
+    assert resource.max_scroll_amount is None
+    assert resource.reuse_browser_process is True
     assert resource.max_computer_actions == agent.nano_omni_max_computer_actions
 
 

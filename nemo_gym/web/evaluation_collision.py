@@ -238,3 +238,113 @@ def has_collision_mitigation(plan: dict[str, Any] | None) -> bool:
     if not plan:
         return False
     return bool(plan.get("snapshot_adapters"))
+
+
+_READ_ONLY_SITES = frozenset({"wikipedia", "map", "homepage"})
+_PLACEHOLDER_TO_SITE = (
+    ("__SHOPPING_ADMIN__", "shopping_admin"),
+    ("__SHOPPING__", "shopping"),
+    ("__REDDIT__", "reddit"),
+    ("__CLASSIFIEDS__", "classifieds"),
+    ("__GITLAB__", "gitlab"),
+    ("__WIKIPEDIA__", "wikipedia"),
+    ("__MAP__", "map"),
+    ("__HOMEPAGE__", "homepage"),
+)
+
+
+def _site_from_url(url: Any, fallback_sites: tuple[str, ...]) -> str | None:
+    if isinstance(url, str):
+        for placeholder, site in _PLACEHOLDER_TO_SITE:
+            if placeholder in url:
+                return site
+    mutable = [site for site in fallback_sites if site not in _READ_ONLY_SITES]
+    if len(mutable) == 1:
+        return mutable[0]
+    return fallback_sites[0] if fallback_sites else None
+
+
+def derive_resource_site_locks(
+    task_config: dict[str, Any],
+    collision_plan: dict[str, Any] | None = None,
+    *,
+    sites: list[str] | tuple[str, ...] = (),
+    task_id: str | None = None,
+) -> list[str]:
+    """Derive fine-grained per-resource lock keys from collision plans and fixed eval URLs.
+
+    Tasks that share a mutable surface (such as Magento's shared cart/orders,
+    the same product SKU reviews, or the same fixed program_html/image target)
+    receive the same ``<site>:<resource>`` lock key and serialize on that site
+    replica. Independent mutating tasks receive distinct resource keys so they
+    can execute concurrently under per-site concurrency limits.
+    """
+
+    normalized_sites = tuple(sorted({str(site).strip().lower() for site in sites if str(site).strip()}))
+    if not normalized_sites:
+        raw_sites = task_config.get("sites") or task_config.get("web_name") or ()
+        if isinstance(raw_sites, str):
+            raw_sites = (raw_sites,)
+        normalized_sites = tuple(
+            sorted(
+                {str(site).strip().lower().replace("__", "").split("/")[0] for site in raw_sites if str(site).strip()}
+            )
+        )
+
+    locks: set[str] = set()
+    covered_sites: set[str] = set()
+    adapters = (collision_plan or {}).get("snapshot_adapters") or {}
+
+    if "shopping_orders" in adapters:
+        locks.add("shopping:orders")
+        covered_sites.add("shopping")
+
+    reviews = adapters.get("shopping_reviews")
+    if isinstance(reviews, dict):
+        skus = [str(sku).strip() for sku in reviews.get("skus") or () if str(sku).strip()]
+        if skus:
+            for sku in skus:
+                locks.add(f"shopping:reviews:{sku}")
+        else:
+            locks.add("shopping:reviews")
+        covered_sites.add("shopping")
+
+    for spec in (adapters.get("program_html") or {}).get("targets", ()):
+        target = spec.get("target") or {}
+        site = _site_from_url(target.get("url"), normalized_sites)
+        key = str(spec.get("key") or snapshot_target_key(target))
+        if site:
+            locks.add(f"{site}:target:{key}")
+            covered_sites.add(site)
+        else:
+            locks.add(f"target:{key}")
+
+    for spec in (adapters.get("page_image_query") or {}).get("queries", ()):
+        query = spec.get("query") or {}
+        site = _site_from_url(query.get("eval_image_url"), normalized_sites)
+        key = str(spec.get("key") or snapshot_target_key(query))
+        if site:
+            locks.add(f"{site}:image:{key}")
+            covered_sites.add(site)
+        else:
+            locks.add(f"image:{key}")
+
+    eval_config = task_config.get("eval") or {}
+    for target in eval_config.get("program_html") or ():
+        url = target.get("url")
+        if not _is_fixed_url(url):
+            continue
+        site = _site_from_url(url, normalized_sites)
+        if not site or site in _READ_ONLY_SITES:
+            continue
+        url_digest = hashlib.sha256(str(url).strip().rstrip("/").encode("utf-8")).hexdigest()[:16]
+        locks.add(f"{site}:url:{url_digest}")
+        covered_sites.add(site)
+
+    resolved_id = str(task_id if task_id is not None else task_config.get("task_id", task_config.get("id", "task")))
+    for site in normalized_sites:
+        if site in _READ_ONLY_SITES or site in covered_sites:
+            continue
+        locks.add(f"{site}:task:{resolved_id}")
+
+    return sorted(locks) if locks else list(normalized_sites)

@@ -9,6 +9,7 @@ from functools import partial
 from nemo_gym.web import WebActionProfile, WebBenchmark, WebRuntimeProfile, WebSessionManager, WebTask, ensure_chromium
 from resources_servers.webarena_browser.backend import webarena_backend_factory
 from resources_servers.webarena_browser.config import WebArenaBrowserResourcesServerConfig
+from resources_servers.webarena_browser.site_auth import configured_site_replicas
 
 
 WEBARENA_VERIFIER_PROFILES = {
@@ -26,6 +27,10 @@ class WebArenaBrowserSessionManager(WebSessionManager):
                 ensure_chromium, channel=config.browser_channel, allow_install=config.browser_auto_install
             ),
         )
+
+    @staticmethod
+    def _resolve_site_replicas(config: WebArenaBrowserResourcesServerConfig) -> dict[str, list[str]]:
+        return configured_site_replicas(config.site_replicas)
 
     def _validate_task(self, task: WebTask) -> None:
         super()._validate_task(task)

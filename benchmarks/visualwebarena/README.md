@@ -149,12 +149,21 @@ the private state root; rollout verifier metadata carries the receipt hash.
 Direct collection of these nine tasks without their coordinator context fails
 as infrastructure instead of silently grading a contaminated site.
 
-By default `webarena_browser` sets `site_pool_mode: local_locks`, which
-serializes writers per site (at most one active writer per site) and prioritizes
-isolation over throughput during the 407 ordinary mutating tasks. Operators
-reproducing concurrent-writer schedules that rely on before/after collision
-snapshots can explicitly override `site_pool_mode: unmanaged` (or `site_limits`)
-while retaining the exclusive coordinator lease and protected reset epochs.
+By default `webarena_browser` sets `site_pool_mode: local_locks` and the
+VisualWebArena coordinator defaults to `--lock-granularity resource` (use
+`--lock-granularity site` for strict whole-site writer serialization). Under
+`resource` granularity, ordinary mutating tasks that share a mutable surface
+(such as Magento's shared cart/orders `shopping:orders`, the same product SKU
+review, or the same fixed `program_html`/image target) serialize per replica
+while independent writers run concurrently up to `max_sessions_by_site`
+(`shopping: 6`, `reddit: 4`, `classifieds: 6`). To parallelize the serialized
+`shopping:orders` queue horizontally without cross-task cart contamination,
+configure multiple Shopping replicas via `site_replicas` or
+`WA_SHOPPING_REPLICAS="http://host:7770,http://host:7771,..."` (protected
+clean-state epochs remain pinned to replica `0`). Operators reproducing
+unrestricted concurrent-writer schedules can still override
+`site_pool_mode: unmanaged` while retaining the exclusive coordinator lease and
+protected reset epochs.
 
 The VisualWebArena profile allows three hours for session seeding within the
 existing four-hour rollout deadline. Same-site writers can wait behind other

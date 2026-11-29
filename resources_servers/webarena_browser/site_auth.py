@@ -49,16 +49,45 @@ DEFAULT_BENCHMARK_CREDENTIALS = {
 }
 
 
-def configured_site_urls(task: WebTask) -> dict[str, str]:
-    """Resolve only the site URLs required by this task."""
+def configured_site_replicas(configured: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    """Resolve multi-replica site URLs from explicit config and WA_<SITE>_REPLICAS env vars."""
 
+    replicas: dict[str, list[str]] = {}
+    for site, env_name in SITE_URL_ENVS.items():
+        raw = os.environ.get(f"{env_name}_REPLICAS", "").strip()
+        if not raw:
+            continue
+        urls = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        if urls:
+            replicas[site] = urls
+    for site, urls in (configured or {}).items():
+        key = str(site).strip().lower()
+        cleaned = [str(url).strip().rstrip("/") for url in urls if str(url).strip()]
+        if key and cleaned:
+            replicas[key] = cleaned
+    return replicas
+
+
+def configured_site_urls(task: WebTask) -> dict[str, str]:
+    """Resolve only the site URLs required by this task, honoring per-session replica overrides."""
+
+    raw_overrides = (task.task_kwargs or {}).get("site_url_overrides")
+    overrides = (
+        {
+            str(site).strip().lower(): str(url).strip().rstrip("/")
+            for site, url in raw_overrides.items()
+            if str(site).strip() and str(url).strip()
+        }
+        if isinstance(raw_overrides, dict)
+        else {}
+    )
     urls: dict[str, str] = {}
     missing: list[str] = []
     for site in sorted(_required_sites(task)):
         env_name = SITE_URL_ENVS.get(site)
         if env_name is None:
             continue
-        value = os.environ.get(env_name, "").strip().rstrip("/")
+        value = overrides.get(site) or os.environ.get(env_name, "").strip().rstrip("/")
         if value:
             urls[site] = value
         else:

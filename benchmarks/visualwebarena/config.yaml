@@ -27,6 +27,12 @@ visualwebarena_environment:
       terminate_on_action_error: true
       max_tool_calls: null
       max_scroll_amount: null
+      reuse_browser_process: true
+      # Cap per-replica concurrency so fine-grained writers do not overload local site containers.
+      max_sessions_by_site:
+        shopping: 6
+        reddit: 4
+        classifieds: 6
       # The maintained population includes task images larger than 25 MiB.
       # Both the agent reader and resource/evaluator reader must admit them.
       max_task_image_bytes: 33554432

@@ -152,6 +152,8 @@ def test_nano_omni_profile_composes_without_output_repair(tmp_path) -> None:
     assert resource.terminate_on_action_error is True
     assert resource.max_tool_calls is None
     assert resource.max_scroll_amount is None
+    assert resource.reuse_browser_process is True
+    assert dict(resource.max_sessions_by_site) == {"shopping": 6, "reddit": 4, "classifieds": 6}
     assert resource.max_task_image_bytes == agent.max_task_image_bytes
     model = resolved.policy_model.responses_api_models.vllm_model
     assert model.base_url == "http://127.0.0.1:8000/v1"

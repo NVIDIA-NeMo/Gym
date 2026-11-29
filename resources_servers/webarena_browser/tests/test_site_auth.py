@@ -10,6 +10,7 @@ from nemo_gym.web import WebTask
 from resources_servers.webarena_browser.site_auth import (
     _verify_reddit_login,
     _verify_shopping_login,
+    configured_site_replicas,
     configured_site_urls,
     login_sites,
     resolve_site_templates,
@@ -221,3 +222,25 @@ def test_reddit_failed_auth_uses_bounded_setup_retries_and_closes_pages(monkeypa
     assert sum("webarena_site_login_complete" in r.message for r in caplog.records) == int(recover)
     assert sum("webarena_site_login_verified" in r.message for r in caplog.records) == int(recover)
     assert task.model_dump() == original
+
+
+def test_configured_site_replicas_and_per_session_url_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("WA_SHOPPING", "http://sites.test:7770")
+    monkeypatch.setenv("WA_SHOPPING_REPLICAS", "http://sites.test:7770/, http://sites.test:7771/")
+    monkeypatch.setenv("WA_REDDIT", "http://sites.test:9999")
+
+    assert configured_site_replicas() == {
+        "shopping": ["http://sites.test:7770", "http://sites.test:7771"],
+    }
+    assert configured_site_replicas({"shopping": ["http://override.test:8000/"]}) == {
+        "shopping": ["http://override.test:8000"],
+    }
+
+    task = _task(
+        sites=["shopping", "reddit"],
+        start_urls=["__SHOPPING__/cart", "__REDDIT__"],
+        task_kwargs={"site_url_overrides": {"shopping": "http://sites.test:7771/"}},
+    )
+    urls = configured_site_urls(task)
+    assert urls == {"shopping": "http://sites.test:7771", "reddit": "http://sites.test:9999"}
+    assert resolve_start_urls(task, urls) == ["http://sites.test:7771/cart", "http://sites.test:9999"]

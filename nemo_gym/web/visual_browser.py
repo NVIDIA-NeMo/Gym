@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import shutil
 import signal
 import socket
 import subprocess
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -38,6 +40,32 @@ from nemo_gym.web.scroll_process import run_scroll
 
 LOG = logging.getLogger("nemo_gym.web.visual_browser")
 
+_REUSABLE_BROWSERS: dict[tuple[int, str, str | None], tuple[Any, Any]] = {}
+
+
+def close_reusable_browsers() -> None:
+    """Close any cached Chromium processes owned by the current thread."""
+
+    current_thread = threading.get_ident()
+    for key in [candidate for candidate in list(_REUSABLE_BROWSERS) if candidate[0] == current_thread]:
+        entry = _REUSABLE_BROWSERS.pop(key, None)
+        if entry is None:
+            continue
+        playwright, browser = entry
+        for owner in (browser, playwright):
+            if owner is None:
+                continue
+            try:
+                if owner is browser:
+                    owner.close()
+                else:
+                    owner.stop()
+            except Exception:  # noqa: BLE001 - best-effort shutdown cleanup.
+                LOG.warning("event=visual_browser_reusable_shutdown_failed key=%s", key)
+
+
+atexit.register(close_reusable_browsers)
+
 
 class VisualBrowserDriverConfig(WebResourcesServerConfig):
     browser_auto_install: bool = True
@@ -57,6 +85,7 @@ class VisualBrowserDriverConfig(WebResourcesServerConfig):
     action_limits: WebActionLimits = Field(default_factory=WebActionLimits)
     record_video: bool = False
     browser_channel: str | None = None
+    reuse_browser_process: bool = False
     task_image_root: str | None = None
     max_task_image_bytes: int = Field(default=25 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
     max_evidence_screenshots: int = Field(default=200, ge=1, le=500)
@@ -232,6 +261,7 @@ class VisualBrowserDriver:
         self.browser_lease = browser_lease
         self._playwright: Any = None
         self._browser: Any = None
+        self._reusable_key: tuple[int, str, str | None] | None = None
         self._context: Any = None
         self._page: Any = None
         self._task: WebTask | None = None
@@ -267,7 +297,6 @@ class VisualBrowserDriver:
 
         self._configure_pyautogui()
 
-        self._playwright = sync_playwright().start()
         launch: dict[str, Any] = {
             "headless": False,
             "args": CHROME_ARGS,
@@ -276,17 +305,18 @@ class VisualBrowserDriver:
             launch["channel"] = self.config.browser_channel
         proxy = self._proxy_for_task(task)
         self._proxy_origin = _url_origin(proxy) if proxy else "direct_unverified"
+        reused = self._acquire_browser(sync_playwright, launch)
         LOG.info(
             "event=visual_browser_launch session=%s task=%s proxy_enabled=%s proxy_origin=%s "
-            "access_helpers_enabled=%s browser_channel=%s",
+            "access_helpers_enabled=%s browser_channel=%s reused=%s",
             self.session_id,
             task.task_id,
             bool(proxy),
             _url_origin(proxy) if proxy else "none",
             self._access_helpers_enabled(),
             self.config.browser_channel or "bundled",
+            reused,
         )
-        self._browser = self._playwright.chromium.launch(**launch)
         context_kwargs: dict[str, Any] = {
             "viewport": {"width": self.config.viewport_width, "height": self.config.viewport_height}
         }
@@ -297,7 +327,15 @@ class VisualBrowserDriver:
             # reports every non-empty file under this directory.
             context_kwargs["record_video_dir"] = str(self.artifacts.session_dir(self.session_id) / "video")
             context_kwargs["record_video_size"] = dict(context_kwargs["viewport"])
-        self._context = self._browser.new_context(**context_kwargs)
+        try:
+            self._context = self._browser.new_context(**context_kwargs)
+        except Exception:
+            if not reused:
+                raise
+            LOG.warning("event=visual_browser_reused_context_failed session=%s relaunching=true", self.session_id)
+            self._teardown_browser_process()
+            self._acquire_browser(sync_playwright, launch)
+            self._context = self._browser.new_context(**context_kwargs)
         # One context-wide deadline, as the reference runner sets, instead of a
         # per-navigation override. Every Playwright operation is then bounded.
         self._context.set_default_timeout(self.config.default_timeout_ms)
@@ -481,29 +519,50 @@ class VisualBrowserDriver:
             artifact_dir=self.artifacts.session_dir(self.session_id),
         )
 
-    def close(self) -> None:
-        had_runtime = any(owner is not None for owner in (self._context, self._browser, self._playwright))
-        task_id = self._task.task_id if self._task is not None else "unknown"
-        started = time.monotonic()
+    def _acquire_browser(self, sync_playwright: Any, launch: dict[str, Any]) -> bool:
+        if self.config.reuse_browser_process:
+            key = (threading.get_ident(), os.environ.get("DISPLAY", ""), self.config.browser_channel)
+            cached = _REUSABLE_BROWSERS.get(key)
+            if cached is not None:
+                playwright, browser = cached
+                is_connected = getattr(browser, "is_connected", None)
+                if is_connected is None or is_connected():
+                    self._playwright, self._browser, self._reusable_key = playwright, browser, key
+                    return True
+                _REUSABLE_BROWSERS.pop(key, None)
+                self._playwright, self._browser, self._reusable_key = playwright, browser, None
+                self._teardown_browser_process()
+            self._playwright = sync_playwright().start()
+            self._browser = self._playwright.chromium.launch(**launch)
+            _REUSABLE_BROWSERS[key] = (self._playwright, self._browser)
+            self._reusable_key = key
+            return False
+        self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(**launch)
+        self._reusable_key = None
+        return False
+
+    def _teardown_browser_process(self) -> list[Exception]:
         errors: list[Exception] = []
-        for attribute in ("_context", "_browser"):
-            owner = getattr(self, attribute)
-            if owner is not None:
-                try:
-                    owner.close()
-                    setattr(self, attribute, None)
-                except Exception as exc:
-                    errors.append(exc)
-                    LOG.warning(
-                        "event=visual_browser_close_failed session=%s component=%s error_type=%s",
-                        self.session_id,
-                        attribute,
-                        type(exc).__name__,
-                    )
+        if self._reusable_key is not None:
+            cached = _REUSABLE_BROWSERS.get(self._reusable_key)
+            if cached is not None and cached[1] is self._browser:
+                _REUSABLE_BROWSERS.pop(self._reusable_key, None)
+            self._reusable_key = None
+        if self._browser is not None:
+            try:
+                self._browser.close()
+                self._browser = None
+            except Exception as exc:
+                errors.append(exc)
+                LOG.warning(
+                    "event=visual_browser_close_failed session=%s component=_browser error_type=%s",
+                    self.session_id,
+                    type(exc).__name__,
+                )
         if self._playwright is not None:
             try:
                 self._playwright.stop()
-                # The driver has reaped its owned browser and its contexts.
                 self._playwright = self._browser = self._context = None
             except Exception as exc:
                 errors.append(exc)
@@ -512,6 +571,34 @@ class VisualBrowserDriver:
                     self.session_id,
                     type(exc).__name__,
                 )
+        return errors
+
+    def close(self) -> None:
+        had_runtime = any(owner is not None for owner in (self._context, self._browser, self._playwright))
+        task_id = self._task.task_id if self._task is not None else "unknown"
+        started = time.monotonic()
+        errors: list[Exception] = []
+        if self._context is not None:
+            try:
+                self._context.close()
+                self._context = None
+            except Exception as exc:
+                errors.append(exc)
+                LOG.warning(
+                    "event=visual_browser_close_failed session=%s component=_context error_type=%s",
+                    self.session_id,
+                    type(exc).__name__,
+                )
+        keep_browser = False
+        if self._reusable_key is not None and not errors and self._browser is not None:
+            is_connected = getattr(self._browser, "is_connected", None)
+            keep_browser = is_connected is None or bool(is_connected())
+        if keep_browser:
+            self._browser = None
+            self._playwright = None
+            self._reusable_key = None
+        else:
+            errors.extend(self._teardown_browser_process())
         if any(owner is not None for owner in (self._context, self._browser, self._playwright)):
             raise RuntimeError("visual browser cleanup is incomplete; retained handles require retry") from errors[-1]
         self._page = None
@@ -519,9 +606,10 @@ class VisualBrowserDriver:
         self._observation = None
         if had_runtime:
             LOG.info(
-                "event=visual_browser_close session=%s task=%s elapsed_seconds=%.3f",
+                "event=visual_browser_close session=%s task=%s reused_browser=%s elapsed_seconds=%.3f",
                 self.session_id,
                 task_id,
+                keep_browser,
                 time.monotonic() - started,
             )
 

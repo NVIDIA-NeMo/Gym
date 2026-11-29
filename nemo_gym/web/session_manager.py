@@ -263,7 +263,8 @@ class WebSessionManager:
             browser_lease = await self._acquire_browser_lease(session_id, body.task)
             backend = self._backend_factory(self.config, session_id, self._artifacts, browser_lease)
             operation_runner = self._shared_operation_runner or self._make_operation_runner(session_id)
-            observation, seed_info = await self._reset_backend(operation_runner, backend, body.task)
+            effective_task = self._task_with_site_lease(body.task, lease)
+            observation, seed_info = await self._reset_backend(operation_runner, backend, effective_task)
             now = time.time()
             state = WebSessionState(
                 session_id=session_id,
@@ -346,10 +347,11 @@ class WebSessionManager:
                     body.task.task_id,
                 )
                 try:
+                    effective_task = self._task_with_site_lease(body.task, state.site_lease)
                     observation, seed_info = await self._reset_backend(
                         state.operation_runner,
                         state.backend,
-                        body.task,
+                        effective_task,
                     )
                     state.task = body.task
                     state.observation = observation
@@ -968,12 +970,29 @@ class WebSessionManager:
         return ThreadAffineWebOperationRunner(thread_name_prefix=f"web-playwright-{session_id[:8]}")
 
     @staticmethod
-    def _make_site_pool(config: WebResourcesServerConfig) -> SitePool:
+    def _resolve_site_replicas(config: WebResourcesServerConfig) -> dict[str, list[str]]:
+        return dict(config.site_replicas)
+
+    @classmethod
+    def _make_site_pool(cls, config: WebResourcesServerConfig) -> SitePool:
         if config.site_pool_mode == "local_locks":
-            return LocalSiteLockPool()
+            return LocalSiteLockPool(
+                max_sessions_per_site=config.local_locks_max_sessions_per_site,
+                max_sessions_by_site=config.max_sessions_by_site,
+                site_replicas=cls._resolve_site_replicas(config),
+            )
         if config.site_pool_mode == "site_limits":
             return SiteConcurrencyLimitPool(config.max_sessions_per_site)
         return UnmanagedSitePool()
+
+    @staticmethod
+    def _task_with_site_lease(task: WebTask, lease: SiteLease) -> WebTask:
+        site_urls = lease.metadata.get("site_urls")
+        if not isinstance(site_urls, dict) or not site_urls:
+            return task
+        task_kwargs = dict(task.task_kwargs)
+        task_kwargs["site_url_overrides"] = {str(site): str(url) for site, url in site_urls.items()}
+        return task.model_copy(update={"task_kwargs": task_kwargs})
 
     def _validate_task(self, task: WebTask) -> None:
         if task.benchmark not in self.config.allowed_benchmarks:

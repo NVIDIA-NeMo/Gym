@@ -108,3 +108,80 @@ async def test_site_limits_cap_each_site_independently() -> None:
     health = await pool.health()
     assert health["sessions_by_site"] == {"github": 2, "huggingface": 1}
     assert health["rejected_seeds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_local_site_pool_fine_grained_locks_and_per_site_cap() -> None:
+    pool = LocalSiteLockPool(max_sessions_by_site={"shopping": 2})
+
+    def _res_task(tid: str, lock: str) -> WebTask:
+        return WebTask(
+            benchmark=WebBenchmark.VISUALWEBARENA,
+            task_id=tid,
+            sites=["shopping"],
+            site_locks=[lock],
+            mutation_class="state_changing",
+        )
+
+    # Distinct resource locks on shopping run concurrently up to max_sessions_by_site=2.
+    first = await pool.acquire("s1", _res_task("1", "shopping:orders"))
+    second = await pool.acquire("s2", _res_task("2", "shopping:task:2"))
+    # Same resource lock blocks even if capacity weren't full; third also blocked by cap=2.
+    same_order = asyncio.create_task(pool.acquire("s3", _res_task("3", "shopping:orders")))
+    other_task = asyncio.create_task(pool.acquire("s4", _res_task("4", "shopping:task:4")))
+    await asyncio.sleep(0)
+    assert not same_order.done() and not other_task.done()
+
+    # Releasing s2 frees a concurrency slot for s4, while s3 still waits on shopping:orders.
+    await pool.release(second, healthy=True)
+    fourth = await asyncio.wait_for(other_task, timeout=1)
+    await asyncio.sleep(0)
+    assert not same_order.done()
+
+    await pool.release(first, healthy=True)
+    third = await asyncio.wait_for(same_order, timeout=1)
+    await pool.release(fourth, healthy=True)
+    await pool.release(third, healthy=True)
+    assert (await pool.health())["active_leases"] == 0
+
+
+@pytest.mark.asyncio
+async def test_local_site_pool_distributes_across_replicas_and_pins_protected_to_primary() -> None:
+    pool = LocalSiteLockPool(
+        max_sessions_by_site={"shopping": 2},
+        site_replicas={"shopping": ["http://127.0.0.1:7770", "http://127.0.0.1:7771"]},
+    )
+
+    def _order(tid: str, *, protected: bool = False) -> WebTask:
+        return WebTask(
+            benchmark=WebBenchmark.VISUALWEBARENA,
+            task_id=tid,
+            sites=["shopping"],
+            site_locks=["shopping:orders"],
+            mutation_class="state_changing",
+            task_kwargs={"shared_state": {"run_id": "a" * 32, "epoch": 1}} if protected else {},
+        )
+
+    # Two shopping:orders writers run concurrently on distinct Shopping replicas.
+    r0 = await pool.acquire("s0", _order("1"))
+    r1 = await pool.acquire("s1", _order("2"))
+    assert {r0.metadata["site_urls"]["shopping"], r1.metadata["site_urls"]["shopping"]} == {
+        "http://127.0.0.1:7770",
+        "http://127.0.0.1:7771",
+    }
+    health = await pool.health()
+    assert health["replica_counts"] == {"shopping": 2}
+    assert health["sessions_by_site_replica"] == {"shopping#r0": 1, "shopping#r1": 1}
+
+    # Protected tasks must always bind to replica 0, even if replica 1 frees up first.
+    prot_wait = asyncio.create_task(pool.acquire("sp", _order("346", protected=True)))
+    await asyncio.sleep(0)
+    assert not prot_wait.done()
+    await pool.release(r1, healthy=True)
+    await asyncio.sleep(0)
+    assert not prot_wait.done()
+    await pool.release(r0, healthy=True)
+    prot = await asyncio.wait_for(prot_wait, timeout=1)
+    assert prot.metadata["site_urls"] == {"shopping": "http://127.0.0.1:7770"}
+    assert prot.metadata["replicas"] == {"shopping": 0}
+    await pool.release(prot, healthy=True)

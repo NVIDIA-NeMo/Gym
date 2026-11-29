@@ -21,7 +21,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from nemo_gym.web import WebTask
+from nemo_gym.web import WebTask, build_collision_plans, derive_resource_site_locks
 from resources_servers.webarena_browser.shared_state import (
     STATE_EPOCHS,
     STATE_INTENTS,
@@ -281,6 +281,49 @@ def _collect_phase(
     raise RuntimeError("phase output has missing or extra task IDs after bounded native resumes")
 
 
+def _mutating_schedule(
+    by_id: dict[str, dict[str, Any]],
+    ids: set[str],
+    *,
+    lock_granularity: Literal["resource", "site"],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Derive lock keys and LPT dispatch order for ordinary mutating tasks."""
+    if lock_granularity == "site":
+        return sorted(ids, key=int), {}
+
+    ordered_all = sorted(by_id, key=int)
+    raw_configs = [dict(by_id[tid]["web_task"].get("original_metadata") or {}) for tid in ordered_all]
+    for tid, cfg in zip(ordered_all, raw_configs, strict=True):
+        cfg.setdefault("id", tid)
+    plans = {tid: plan for tid, plan in zip(ordered_all, build_collision_plans(raw_configs), strict=True)}
+
+    locks_by_id: dict[str, list[str]] = {}
+    for tid in ids:
+        web_task = by_id[tid]["web_task"]
+        meta = web_task.get("original_metadata")
+        sites = list(web_task.get("sites") or ())
+        if isinstance(meta, dict) and meta:
+            plan = web_task.get("task_kwargs", {}).get("collision_plan") or plans.get(tid)
+            locks_by_id[tid] = derive_resource_site_locks(meta, plan, sites=sites, task_id=tid)
+        elif sites:
+            locks_by_id[tid] = sites
+
+    def priority(tid: str) -> tuple[int, int]:
+        sites = by_id[tid]["web_task"].get("sites") or ()
+        locks = locks_by_id.get(tid) or ()
+        # Longest-processing-time first: cross-site tasks (~70-90 avg steps),
+        # then serialized shopping:orders queue, then remaining mutating tasks.
+        if len(sites) > 1:
+            tier = 0
+        elif "shopping:orders" in locks:
+            tier = 1
+        else:
+            tier = 2
+        return (tier, int(tid))
+
+    return sorted(ids, key=priority), locks_by_id
+
+
 def run(
     *,
     config: Path,
@@ -293,6 +336,7 @@ def run(
     phase_timeout_seconds: float = 86400,
     phase_max_attempts: int = 3,
     stage: Literal["all", "read-only", "mutating", "protected"] = "all",
+    lock_granularity: Literal["resource", "site"] = "resource",
 ) -> Path:
     """Collect normal waves then protected epochs, retaining all native Gym artifacts."""
     by_id, read_only = _population(_read_jsonl(input_path))
@@ -321,6 +365,7 @@ def run(
     manifest = {
         "protocol": "visualwebarena-clean-state-v1",
         "stage": stage,
+        "lock_granularity": lock_granularity,
         "requested_concurrency": concurrency,
         "phase_max_attempts": phase_max_attempts,
         "run_id": run_id,
@@ -376,10 +421,16 @@ def run(
                         lease.seek(0)
                         if json.load(lease).get("run_id") != run_id:
                             raise RuntimeError("site reset ownership changed before ordinary collection")
+                if name == "mutating":
+                    ordered_ids, site_locks_by_id = _mutating_schedule(by_id, ids, lock_granularity=lock_granularity)
+                else:
+                    ordered_ids, site_locks_by_id = sorted(ids, key=int), {}
                 inputs = []
-                for task_id in sorted(ids, key=int):
+                for task_id in ordered_ids:
                     row = copy.deepcopy(by_id[task_id])
                     row["web_task"]["mutation_class"] = "read_only" if name == "read-only" else "state_changing"
+                    if task_id in site_locks_by_id:
+                        row["web_task"]["site_locks"] = site_locks_by_id[task_id]
                     if epoch:
                         row["web_task"].setdefault("task_kwargs", {})["shared_state"] = {
                             "run_id": run_id,
@@ -482,6 +533,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--phase-max-attempts", type=int, default=3)
     parser.add_argument("--stage", choices=["all", "read-only", "mutating", "protected"], default="all")
+    parser.add_argument("--lock-granularity", choices=["resource", "site"], default="resource")
     args = parser.parse_args()
     control = SiteControl(
         reset_url=args.reset_url,
@@ -500,6 +552,7 @@ def main() -> None:
         concurrency=args.concurrency,
         phase_max_attempts=args.phase_max_attempts,
         stage=args.stage,
+        lock_granularity=args.lock_granularity,
     )
 
 
