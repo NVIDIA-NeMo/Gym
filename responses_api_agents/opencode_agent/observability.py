@@ -11,7 +11,6 @@ from sqlite3 import Row
 from typing import Any, NamedTuple
 
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import NeMoGymResponseOutputItem, NeMoGymResponseOutputMessage
 from nemo_gym.models.token_capture import terminal_text_metadata
 from nemo_gym.trajectory import (
     AgentInvocation,
@@ -93,24 +92,21 @@ def split_gym_reasoning(text: str) -> tuple[str | None, str]:
     return match.group(1), text[match.end() :].lstrip()
 
 
-def split_reply_metadata(parts: list[dict], output: list[NeMoGymResponseOutputItem]) -> dict[str, str]:
-    """Fingerprint the original text only when it represents the complete terminal step."""
-    if not output or not isinstance(output[-1], NeMoGymResponseOutputMessage):
+def split_reply_metadata(parts: list[dict], answer_index: int, scored_text: str) -> dict[str, str]:
+    """Use the step that emitted this message, even if later steps emitted only reasoning."""
+    original = parts[answer_index]["text"]
+    if split_gym_reasoning(original)[0] is None:
         return {}
-    original = None
-    for part in reversed(parts):
-        kind = part.get("type")
-        if kind == "step-start":
-            break
-        if kind in {"step-finish", "reasoning", "snapshot", "patch"}:
-            continue
-        if kind != "text" or original is not None:
-            # A single part cannot identify a call that also emitted other content.
-            return {}
-        original = part.get("text")
-    if not isinstance(original, str) or split_gym_reasoning(original)[0] is None:
-        return {}
-    return terminal_text_metadata(served_text=original, scored_text=output[-1].content[0].text)
+    # Only a complete text reply can match a captured call's own output. A known
+    # split in a mixed step must not fall back to matching the stripped answer.
+    for neighbors in (reversed(parts[:answer_index]), parts[answer_index + 1 :]):
+        for part in neighbors:
+            kind = part.get("type")
+            if kind in {"step-start", "step-finish"}:
+                break
+            if kind not in {"reasoning", "snapshot", "patch"}:
+                return terminal_text_metadata(served_text=None, scored_text=scored_text)
+    return terminal_text_metadata(served_text=original, scored_text=scored_text)
 
 
 def append_opencode_turns(

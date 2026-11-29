@@ -612,13 +612,10 @@ def parse_opencode_session(
         if gym_reasoning
         else set()
     )
-    last_answer_message_id = None
+    answer_row = None
     for row in rows:
         part = _load_json(row["data"])
         ptype = part.get("type")
-        if ptype == "step-start" and row["message_id"] == last_answer_message_id:
-            # The next step may emit no scored message. Do not bind its text to the previous answer.
-            last_answer_message_id = None
         if ptype == "step-finish":
             tokens = part.get("tokens") or {}
             cache = tokens.get("cache") or {}
@@ -633,7 +630,7 @@ def parse_opencode_session(
         elif roles.get(row["message_id"]) == "assistant" and ptype == "text" and (part.get("text") or "").strip():
             text = split_gym_reasoning(part["text"])[1] if gym_reasoning else part["text"]
             if text or row["id"] in empty_answer_part_ids:
-                last_answer_message_id = row["message_id"]
+                answer_row = row
                 output_items.append(
                     NeMoGymResponseOutputMessage(
                         id=f"msg-{len(output_items)}",
@@ -672,9 +669,17 @@ def parse_opencode_session(
                     )
                 )
 
-    if gym_reasoning and terminal_metadata is not None and last_answer_message_id is not None:
-        parts = [_load_json(r["data"]) for r in rows if r["message_id"] == last_answer_message_id]
-        terminal_metadata.update(split_reply_metadata(parts, output_items))
+    if (
+        gym_reasoning
+        and terminal_metadata is not None
+        and answer_row is not None
+        and output_items[-1].type == "message"
+    ):
+        message_rows = [r for r in rows if r["message_id"] == answer_row["message_id"]]
+        parts = [_load_json(r["data"]) for r in message_rows]
+        terminal_metadata.update(
+            split_reply_metadata(parts, message_rows.index(answer_row), output_items[-1].content[0].text)
+        )
 
     return output_items, {
         "input_tokens": input_tokens,

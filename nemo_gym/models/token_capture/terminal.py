@@ -108,9 +108,10 @@ from nemo_gym.models.token_capture.records import (
 _TERMINAL_TEXT_KEY = "ng_terminal_text_fingerprint"
 
 
-def terminal_text_metadata(*, served_text: str, scored_text: str) -> dict[str, str]:
-    """Bind a text-only call's original content to the final message the harness scores."""
-    scored, served = (assistant_fingerprint([{"role": "assistant", "content": t}]) for t in (scored_text, served_text))
+def terminal_text_metadata(*, served_text: str | None, scored_text: str) -> dict[str, str]:
+    """Bind the scored message to the original reply. An absent source rules out a bare-text match."""
+    scored = assistant_fingerprint([{"role": "assistant", "content": scored_text}])
+    served = assistant_fingerprint([{"role": "assistant", "content": served_text}]) if served_text is not None else ""
     return {_TERMINAL_TEXT_KEY: f"{FINGERPRINT_VERSION}:{scored}:{served}"}
 
 
@@ -525,12 +526,15 @@ def _content_witness(
         # The bare answer may also be the entire output of an unrelated call. Once bound to
         # the final message, the original text identifies an own output, never a continuation.
         hint = metadata[_TERMINAL_TEXT_KEY]
-        last = items[-1]
+        last = next((item for item in reversed(items) if item.get("type") != "reasoning"), {})
         prefix = f"{FINGERPRINT_VERSION}:{assistant_fingerprint([last])}:"
         if last.get("type") != "message" or not isinstance(hint, str) or not hint.startswith(prefix):
             reasons.append("terminal_text_mismatch")
             return None
         target = hint[len(prefix) :]
+        if not target:
+            reasons.append("terminal_text_source_unknown")
+            return None
         tail = ""
     cumulative_hit = False
     custody_hit = False

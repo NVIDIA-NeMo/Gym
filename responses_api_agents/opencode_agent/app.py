@@ -2540,20 +2540,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     ) -> list[NeMoGymResponseOutputItem]:
         output = []
         gym_reasoning = self.config.model_server is not None
-        parts = []
-        start = 0
+        answer_source = None
         for message in export.get("messages", []):
             if message.get("info", {}).get("role") != "assistant":
                 continue
             if self.config.exclude_compaction_summaries and _is_compaction_summary(message["info"]):
                 continue
             parts = message.get("parts", [])
-            start = len(output)
             # The empty-answer decision needs the whole message; each part still converts on its own.
             empty_answer = _empty_answer_part(parts) if gym_reasoning else None
             for index, part in enumerate(parts):
-                if part.get("type") == "step-start":
-                    start = len(output)
                 if part.get("type") in (
                     "step-start",
                     "step-finish",
@@ -2575,13 +2571,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             if isinstance(item, NeMoGymFunctionCallOutput):
                                 item.output = state.get("output") or state.get("error") or ""
                     output.extend(items)
+                    if items and isinstance(items[-1], NeMoGymResponseOutputMessage):
+                        answer_source = parts, index, items[-1].content[0].text
+                    elif part.get("type") == "tool":
+                        answer_source = None
                 except Exception:
                     # A malformed or newer artifact must not discard already captured turns.
                     observations.gaps.append(
                         ObservationGap(code="agent_artifact_record_unparseable", detail=str(part.get("type")))
                     )
-        if gym_reasoning and terminal_metadata is not None:
-            terminal_metadata.update(split_reply_metadata(parts, output[start:]))
+        if gym_reasoning and terminal_metadata is not None and answer_source is not None:
+            terminal_metadata.update(split_reply_metadata(*answer_source))
         return output
 
     @staticmethod

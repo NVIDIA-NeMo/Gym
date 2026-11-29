@@ -1641,10 +1641,15 @@ def test_session_ending_on_an_unavailable_tool_attributes_the_served_call(
         assert built[MASK_SAMPLE_KEY] is True
 
 
-@pytest.mark.parametrize("auxiliary", ["title", "4"])
-async def test_split_reply_delivers_the_scored_root(tmp_path, auxiliary):
+@pytest.mark.parametrize(("auxiliary", "later_step"), [("title", False), ("4", False), ("4", True)])
+async def test_split_reply_delivers_the_scored_root(tmp_path, auxiliary, later_step):
     reply = "<think>r</think>\n\n4"
-    db = _session_db(tmp_path, [("assistant", [{"type": "text", "text": reply}])])
+    parts = [{"type": "text", "text": reply}]
+    if later_step:
+        parts.extend(
+            [{"type": "step-finish"}, {"type": "step-start"}, {"type": "text", "text": "<think>later</think>"}]
+        )
+    db = _session_db(tmp_path, [("assistant", parts)])
     agent = _make_agent(workspace_root=str(tmp_path / "work"), model_server=POLICY_REF, token_id_capture=True)
     agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True}}
 
@@ -1675,22 +1680,40 @@ async def test_split_reply_delivers_the_scored_root(tmp_path, auxiliary):
 
 
 @pytest.mark.parametrize(
-    "parts",
+    ("parts", "unknown_source"),
     [
-        [{"type": "text", "text": "earlier"}, {"type": "step-start"}, {"type": "text", "text": "<think>r</think>"}],
-        [{"type": "text", "text": GYM_REPLY}, {"type": "text", "text": GYM_REPLY}],
-        [EARLIER_TURNS[1][1], {"type": "text", "text": GYM_REPLY}],
-        [{"type": "text", "text": " <think>literal</think>"}],
+        (
+            [
+                {"type": "text", "text": "earlier"},
+                {"type": "step-start"},
+                {"type": "text", "text": "<think>r</think>"},
+            ],
+            False,
+        ),
+        ([{"type": "text", "text": GYM_REPLY}, {"type": "text", "text": GYM_REPLY}], True),
+        ([EARLIER_TURNS[1][1], {"type": "text", "text": GYM_REPLY}], True),
+        ([{"type": "text", "text": " <think>literal</think>"}], False),
     ],
     ids=["next-step-without-answer", "two-text-parts", "tool-and-text", "literal"],
 )
-def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts) -> None:
+def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts, unknown_source) -> None:
     db = _session_db(tmp_path, [("assistant", parts)])
     metadata = {}
     output, _ = parse_opencode_session(db, gym_reasoning=True, terminal_metadata=metadata)
-    assert output and not metadata
+    host = output, metadata
     export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
+    metadata = {}
     output = _make_agent(model_server=POLICY_REF)._session_output(
         export, AgentObservationBundle(source="opencode"), terminal_metadata=metadata
     )
-    assert output and not metadata
+    for items, hint in (host, (output, metadata)):
+        if not unknown_source:
+            assert items and not hint
+            continue
+        bare = _token_entry("bare", [1], [2], {"role": "assistant", "content": "the answer is 4"})
+        fragment = _token_entry("fragment", [3], [4], {"role": "assistant", "content": GYM_REPLY})
+        response = {"output": [i.model_dump() for i in items], "metadata": hint}
+        built = _assemble("r", [bare, fragment], "prefix_merging", "m", verified_response=response)
+        attribution = built["metrics"]["terminal_attribution"]
+        assert "terminal_text_source_unknown" in attribution["reason"]
+        assert attribution["call_id"] is None and built[MASK_SAMPLE_KEY]

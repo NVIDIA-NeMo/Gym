@@ -1234,10 +1234,10 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         self, opencode_export: dict[str, Any], *, terminal_metadata: dict[str, str] | None = None
     ) -> list[NeMoGymResponseOutputItem]:
         messages = []
-        parts = []
-        start = 0
+        answer_source = None
         for message in opencode_export["messages"]:
             if message["info"]["role"] == "user":
+                answer_source = None
                 message_parts = []
                 for part in message["parts"]:
                     if part["type"] != "text":
@@ -1260,8 +1260,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
                 converter = ChatCompletionsConverter(return_token_id_information=True)
                 parts = message["parts"]
-                start = len(messages)
-                for part in parts:
+                for index, part in enumerate(parts):
                     if part["type"] == "text":
                         output_items = converter.postprocess_assistant_message_dict(
                             message_dict={
@@ -1270,6 +1269,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                             }
                         )
                         messages.extend(output_items)
+                        if isinstance(output_items[-1], NeMoGymResponseOutputMessage):
+                            answer_source = parts, index, output_items[-1].content[0].text
                     elif part["type"] == "reasoning":
                         output_items = converter.postprocess_assistant_message_dict(
                             message_dict={
@@ -1279,6 +1280,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                         )
                         messages.extend(output_items)
                     elif part["type"] == "tool":
+                        answer_source = None
                         messages.append(
                             NeMoGymResponseFunctionToolCall(
                                 arguments=json.dumps(part["state"]["input"]),
@@ -1293,9 +1295,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                                 output=part["state"].get("output", ""),
                             )
                         )
-                    elif part["type"] == "step-start":
-                        start = len(messages)
-                    elif part["type"] in ("step-finish", "patch"):
+                    elif part["type"] in ("step-start", "step-finish", "patch"):
                         pass
                     else:
                         # @bxyu-nvidia: Defensive raise in case we're missing something.
@@ -1304,8 +1304,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 # @bxyu-nvidia: Defensive raise in case we're missing something.
                 raise NotImplementedError(message)
 
-        if terminal_metadata is not None:
-            terminal_metadata.update(split_reply_metadata(parts, messages[start:]))
+        if terminal_metadata is not None and answer_source is not None:
+            terminal_metadata.update(split_reply_metadata(*answer_source))
         return messages
 
     async def _upload_plugin_verified(self, sandbox: Any, local: Path, remote: str, attempts: int = 3) -> None:

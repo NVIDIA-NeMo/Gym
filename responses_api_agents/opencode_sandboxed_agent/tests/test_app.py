@@ -257,10 +257,17 @@ class TestOpenCodeSandboxedAgent:
         from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
 
         original = "<think>work</think>\n\nanswer"
-        export = {"messages": [{"info": {"role": "assistant"}, "parts": [{"type": "text", "text": original}]}]}
+        parts = [
+            {"type": "text", "text": original},
+            {"type": "step-finish"},
+            {"type": "step-start"},
+            {"type": "text", "text": "<think>later</think>"},
+        ]
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
         metadata = {}
         output = OpenCodeSandboxedAgent._opencode_export_to_output_items(None, export, terminal_metadata=metadata)
-        assert output[-1].content[0].text == "\n\nanswer"
+        assert [item.type for item in output] == ["reasoning", "message", "reasoning"]
+        assert output[1].content[0].text == "\n\nanswer"
         entry = TokenEntry(
             capture_key="r",
             model_call_id="kept",
