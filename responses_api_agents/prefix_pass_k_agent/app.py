@@ -818,8 +818,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         request: Request,
         messages: List[Dict[str, Any]],
         body: NeMoGymResponseCreateParamsNonStreaming,
-    ) -> tuple[str, bool]:
-        """One model turn. Returns (assistant text, whether the generation was cut off at max_output_tokens)."""
+    ) -> tuple[Optional[str], bool]:
+        """One model turn. Returns (assistant text, whether the generation was cut off at max_output_tokens),
+        or (None, False) when the transcript no longer fits the model."""
         params = body.model_copy(update={"input": messages})
         model_response = await self.server_client.post(
             server_name=self.config.model_server.name,
@@ -827,7 +828,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             json=params,
             cookies=request.cookies,
         )
-        await raise_for_status(model_response)
+        try:
+            await raise_for_status(model_response)
+        except ClientResponseError as error:
+            content = getattr(error, "response_content", None) or b""
+            if CONTEXT_OVERFLOW.search(content.decode(errors="replace")):
+                return None, False
+            raise
         parsed = NeMoGymResponse.model_validate(await get_response_json(model_response))
         text = ""
         for item in parsed.output or []:
@@ -949,6 +956,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 for _ in range(budget):
                     text, truncated = await self._generate(request, messages, body)
                     stats["forwards"] += 1
+                    if text is None:
+                        # As on the function-calling wire: the rollout ends on its current
+                        # state, which is still graded.
+                        stats["candidate_turns"].append({"context_overflow": True})
+                        stats["context_overflow"] = True
+                        break
                     stats["candidate_turns"].append({"content": text})
                     messages.append({"role": "assistant", "content": text})
                     action = parse_action(text)

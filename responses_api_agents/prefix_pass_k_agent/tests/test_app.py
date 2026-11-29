@@ -616,6 +616,109 @@ class TestFunctionCallingReplay:
             asyncio.run(agent.responses(request, body))
 
 
+class TestBacktickContextOverflow:
+    """The backticks wire ends a rollout whose transcript outgrows the model as the function-calling wire does."""
+
+    @staticmethod
+    def _refusal(content):
+        async def refuse(response):
+            error = AGENT.ClientResponseError(request_info=None, history=(), status=400)
+            error.response_content = content
+            raise error
+
+        return refuse
+
+    @staticmethod
+    def _request():
+        return SimpleNamespace(
+            session={AGENT.SESSION_ID_KEY: "s"},
+            cookies={},
+            state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
+        )
+
+    @staticmethod
+    def _body():
+        return AGENT.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+
+    def test_context_overflow_ends_the_rollout(self, monkeypatch):
+        agent = _bare_agent(wire="backticks", relay=True)
+        sandbox = FakeSandbox(_result())
+        agent._session_id_to_sandbox["s"] = sandbox
+        posts = []
+
+        async def post(**kwargs):
+            posts.append(kwargs)
+            return SimpleNamespace()
+
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
+        monkeypatch.setattr(
+            AGENT, "raise_for_status", self._refusal(b"This model's maximum context length is 128000 tokens.")
+        )
+        asyncio.run(agent.responses(self._request(), self._body()))
+
+        stats = agent._session_id_to_stats["s"]
+        assert len(posts) == 1 and sandbox.commands == []
+        assert (stats["forwards"], stats["context_overflow"], stats["unparsed_forwards"]) == (1, True, 0)
+        assert stats["candidate_turns"] == [{"context_overflow": True}]
+
+    def test_other_model_errors_still_fail_the_rollout(self, monkeypatch):
+        # An outage must surface, not be scored as a quiet prefix-only 0.
+        agent = _bare_agent(wire="backticks", relay=True)
+        agent._session_id_to_sandbox["s"] = FakeSandbox(_result())
+
+        async def post(**kwargs):
+            return SimpleNamespace()
+
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
+        monkeypatch.setattr(AGENT, "raise_for_status", self._refusal(b"503 no active backend is ready"))
+        with pytest.raises(AGENT.ClientResponseError):
+            asyncio.run(agent.responses(self._request(), self._body()))
+
+    def test_overflowing_rollout_is_still_graded(self, monkeypatch):
+        """Through run(): the overflow reaches /verify with the rollout's patch instead of failing the attempt."""
+        helper = TestSandboxIsReleasedOnEveryExit()
+        verified = []
+
+        def verify(params):
+            verified.append(params)
+            return params | {"reward": 0.0}
+
+        agent, stops, request, body = helper._agent(monkeypatch, None, verify)
+        agent.config.wire = "backticks"
+        agent.config.relay = True
+        server_post = agent.server_client.post
+        refuse = self._refusal(b"the model's context length is only 8192 tokens")
+
+        async def worktree_patch(sandbox, base):
+            return "diff --git a/f b/f"
+
+        async def responses(req, params):
+            return await AGENT.PrefixPassKAgent.responses(agent, req, params)
+
+        async def post(server_name, url_path, json, cookies):
+            if url_path.endswith("/v1/responses"):
+                return "model"
+            return await server_post(server_name, url_path, json, cookies)
+
+        async def raise_for_status(response):
+            if response == "model":
+                await refuse(response)
+
+        object.__setattr__(agent, "_worktree_patch", worktree_patch)
+        object.__setattr__(agent, "responses", responses)
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
+        monkeypatch.setattr(AGENT, "raise_for_status", raise_for_status)
+        body = AGENT.PrefixPassKRunRequest.model_validate(
+            body.model_dump() | {"prefix_pass_k": {"target_turn": 1, "prefix": []}}
+        )
+        result = asyncio.run(agent.run(request, body))
+
+        assert len(verified) == 1
+        assert (result.context_overflow, result.forwards, result.mask_sample) == (True, 1, False)
+        assert result.worktree_patch == "diff --git a/f b/f"
+        helper._assert_released(agent, stops)
+
+
 class TestHandover:
     """Backticks rows whose prefix is turns 1..T-1 = 5 numbered actions and whose decisive turn T = 6."""
 
