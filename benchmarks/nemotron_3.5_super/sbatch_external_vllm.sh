@@ -165,6 +165,13 @@ if [[ ! "$mooncake_eviction_high_watermark" =~ ^(0([.][0-9]+)?|[.][0-9]+|1([.]0+
     exit 1
 fi
 MOONCAKE_DEFAULT_KV_LEASE_TTL=${MOONCAKE_DEFAULT_KV_LEASE_TTL:-$mooncake_default_lease_ttl}
+# Owner capacity is independent of the connector's smaller per-GET budget.
+MOONCAKE_OWNER_RESTORE_BUFFER_BYTES=${MOONCAKE_OWNER_RESTORE_BUFFER_BYTES:-8589934592}
+if [[ ! "$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES" =~ ^[1-9][0-9]*$ ]] || \
+    (( ${#MOONCAKE_OWNER_RESTORE_BUFFER_BYTES} > 18 )); then
+    echo "ERROR: MOONCAKE_OWNER_RESTORE_BUFFER_BYTES must be a positive integer of at most 18 digits." >&2
+    exit 1
+fi
 MOONCAKE_OFFLOAD_WRITE_WORKERS=${MOONCAKE_OFFLOAD_WRITE_WORKERS:-1}
 if [[ ! "$MOONCAKE_OFFLOAD_WRITE_WORKERS" =~ ^[1-9][0-9]*$ ]] || \
     (( ${#MOONCAKE_OFFLOAD_WRITE_WORKERS} > 10 )) || \
@@ -796,13 +803,13 @@ DISK_CHECK
         export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES="\$disk_quota_bytes"
-        # Match the connector's 1280 MiB DirectIO staging budget.
-        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1342177280
+        # Shared owner capacity; retain the connector's 1280 MiB batch budget.
+        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES
         export MOONCAKE_OFFLOAD_WRITE_WORKERS=$MOONCAKE_OFFLOAD_WRITE_WORKERS
         owner_ip=\$(python3 -c 'from vllm.utils.network_utils import get_ip; print(get_ip())')
         # The preferred segment is the TransferEngine address, NOT the client RPC port.
         export MOONCAKE_PREFERRED_SEGMENT="\$owner_ip:50053"
-        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes, write_workers=$MOONCAKE_OFFLOAD_WRITE_WORKERS"
+        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes, restore_buffer=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES bytes, write_workers=$MOONCAKE_OFFLOAD_WRITE_WORKERS"
         mooncake_client \\
             --host="\$MOONCAKE_PREFERRED_SEGMENT" \\
             --port=50052 \\
