@@ -1,0 +1,27 @@
+# MolDraft (evaluation only): from a 2D chemical drawing to answer.xyz with every atom, scored by the released
+# MolDraft verifier in a separate grading sandbox. Not runnable yet: startup refuses every agent_runtime until a
+# boxed agent runtime is integrated (see README.md). Chain a provider config that binds `sandbox` to OpenSandbox with
+# an https connection, tls_verify: true and networking.enforces_network_policy: true. Startup refuses anything else.
+# MOLDRAFT_IMAGE: the image built from resources_servers/moldraft/Dockerfile, by digest.
+# MOLDRAFT_DATA_DIR: the absolute path of your local MolDraft-data copy (see benchmarks/moldraft/README.md).
+moldraft_resources_server:
+  resources_servers:
+    moldraft:
+      entrypoint: app.py
+      domain: other
+      verified: false
+      description: Build the 3D structure a 2D chemical drawing depicts (every atom, stereo, coordination geometry) in a sandbox with RDKit and xTB, scored by the MolDraft verifier
+      value: Measures reading chemical structure drawings and building correct 3D molecules, including metal complexes
+      sandbox_provider: sandbox
+      image: ${oc.env:MOLDRAFT_IMAGE,null}
+      data_dir: ${oc.env:MOLDRAFT_DATA_DIR,null}
+      agent_sandbox:
+        network: no_network
+        ttl_s: 14400
+        ready_timeout_s: 2400
+        resources: {cpu: 4, memory_mib: 16384, disk_gib: 20}
+      grader_sandbox:
+        network: no_network
+        ttl_s: 3600
+        ready_timeout_s: 2400
+        resources: {cpu: 4, memory_mib: 16384, disk_gib: 20}
