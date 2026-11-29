@@ -48,8 +48,12 @@ def test_schema_is_selected_not_mutated():
         action = next(t for t in tools if t["name"] == "computer")["parameters"]["properties"]["actions"]["items"]
         return action["properties"]["scroll_parameters"]["anyOf"][0]["properties"]["scroll_amount"]
 
-    assert "maximum" not in amount(nano_omni_tools(max_scroll_amount=None))
-    assert amount(nano_omni_tools())["maximum"] == 50
+    uncapped = amount(nano_omni_tools(max_scroll_amount=None))
+    assert "maximum" not in uncapped
+    assert "This value is uncapped." in uncapped["description"]
+    default_amount = amount(nano_omni_tools())
+    assert default_amount["maximum"] == 50
+    assert "This value is uncapped." not in default_amount["description"]
     assert amount(nano_omni_tools(max_scroll_amount=80))["maximum"] == 80
 
 

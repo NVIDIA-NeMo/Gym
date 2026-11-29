@@ -134,6 +134,8 @@ def test_nano_omni_profile_composes_without_output_repair(tmp_path) -> None:
     assert "nano_omni_tool_alias_recovery" not in agent
     assert agent.max_parse_retries == 2
     assert agent.nano_omni_max_tool_calls is None
+    assert agent.nano_omni_max_scroll_amount is None
+    assert agent.nano_omni_stop_at_step_budget is True
     assert agent.nano_omni_retry_invalid_tool_calls is False
     assert agent.nano_omni_parse_retry_feedback is False
     assert agent.nano_omni_parse_retry_temperature is None
@@ -149,6 +151,7 @@ def test_nano_omni_profile_composes_without_output_repair(tmp_path) -> None:
     resource = resolved.visualwebarena_environment.resources_servers.webarena_browser
     assert resource.terminate_on_action_error is True
     assert resource.max_tool_calls is None
+    assert resource.max_scroll_amount is None
     assert resource.max_task_image_bytes == agent.max_task_image_bytes
     model = resolved.policy_model.responses_api_models.vllm_model
     assert model.base_url == "http://127.0.0.1:8000/v1"

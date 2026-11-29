@@ -87,11 +87,14 @@ read at runtime and is not written into the protocol manifest. Repeat
 `--resource-health-url` for every resource worker using this site deployment.
 
 The coordinator verifies all 908 task identities against the maintained
-population before any reset. It runs 492 read-only tasks, then 408 ordinary
-mutating tasks, followed by eight protected tasks in six reset epochs:
-`346,678`; `345,751`; `336`; `335`; `340`; `92`. These are runtime row indices;
-their original source IDs include `visualwebarena-680` and
-`visualwebarena-753` for rows 678 and 751. The coordinator resets the owned
+population before any reset. It runs 492 read-only tasks, then 407 ordinary
+mutating tasks, followed by nine protected tasks in six reset epochs:
+`346,678`; `345,751`; `336`; `335`; `340`; `92,602`. These are runtime row
+indices; their original source IDs include `visualwebarena-604`,
+`visualwebarena-680`, and `visualwebarena-753` for rows 602, 678, and 751. Row
+602 renames the shared Reddit fixture account and shares the final reset epoch
+with the disjoint Shopping row 92 so ordinary mutating Reddit tasks keep their
+seed credentials. The coordinator resets the owned
 deployment under the exclusive lease before the first ordinary wave as well
 as before each protected epoch. A subset can be
 selected with `--task-ids`, while `--input` must still contain the full
@@ -139,12 +142,19 @@ dispatch all phases to sufficient isolated worker capacity. Overlapping site
 reset epochs with ordinary work requires independent site deployments.
 
 The resource server independently verifies the protected task's intent,
-active run/epoch lease and actual initial address/cart or classifieds state
-before model actions. Later resets must reproduce the first observed baseline
-for that site. Receipts and baseline observations live below the private state
-root; rollout verifier metadata carries the receipt hash. Direct collection of
-these eight tasks without their coordinator context fails as infrastructure
-instead of silently grading a contaminated site.
+active run/epoch lease and actual initial address/cart, classifieds, or reddit
+account state before model actions. Later resets must reproduce the first
+observed baseline for that site. Receipts and baseline observations live below
+the private state root; rollout verifier metadata carries the receipt hash.
+Direct collection of these nine tasks without their coordinator context fails
+as infrastructure instead of silently grading a contaminated site.
+
+By default `webarena_browser` sets `site_pool_mode: local_locks`, which
+serializes writers per site (at most one active writer per site) and prioritizes
+isolation over throughput during the 407 ordinary mutating tasks. Operators
+reproducing concurrent-writer schedules that rely on before/after collision
+snapshots can explicitly override `site_pool_mode: unmanaged` (or `site_limits`)
+while retaining the exclusive coordinator lease and protected reset epochs.
 
 The VisualWebArena profile allows three hours for session seeding within the
 existing four-hour rollout deadline. Same-site writers can wait behind other
@@ -200,18 +210,15 @@ and runtime results are comparable only when the source lock, site snapshot,
 viewport, action profile, evaluator, and judge configuration also match.
 
 The Nano Omni composition uses 100 steps, three recent browser screenshots,
-and no additional request-level output-token cap. Context exhaustion and
-terminal action errors end interaction but still invoke the evaluator on the
-live state before closing the browser. Model tool arguments are not repaired.
-Both task-image readers allow 32 MiB, including the maintained task image
-that exceeds the previous 25 MiB default; input images are not resized to
-work around that limit.
-
-This composition uses the shared agent's existing 100-step limit. If the model
-uses the entire budget without a terminal answer, the agent evaluates the
-observed state with no fabricated final answer before closing the session.
-The optional Nano budget prompt/template feature and automatic display
-allocation are reviewed in separate PRs; this integration uses the agent and
-browser runtime already available on `main`. Run records must retain the
-actual stop behavior and template options alongside the clean-state schedule.
+uncapped `scroll_amount` (`max_scroll_amount: null`, executed through the
+timeout-bounded scroll subprocess), `nano_omni_stop_at_step_budget: true`
+(disabling thinking on the final two turns and ending with
+`terminate(status="failure", answer="")` without fabricating `"N/A"`), and no
+additional request-level output-token cap. Context exhaustion and terminal
+action errors end interaction but still invoke the evaluator on the live state
+before closing the browser. Model tool arguments are not repaired. Both
+task-image readers allow 32 MiB, including the maintained task image that
+exceeds the previous 25 MiB default; input images are not resized to work
+around that limit. Run records must retain the actual stop behavior, scroll
+limit, site pool mode, and template options alongside the clean-state schedule.
 Historical scores retain their original configurations.

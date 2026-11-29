@@ -15,10 +15,22 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from nemo_gym.web import EvaluatorInfrastructureError, WebTask
+from resources_servers.webarena_browser.site_auth import benchmark_credentials
 
 
 # Runtime row indices and hashes of the maintained public population's intents.
-STATE_EPOCHS = (("346", "678"), ("345", "751"), ("336",), ("335",), ("340",), ("92",))
+STATE_EPOCHS = (("346", "678"), ("345", "751"), ("336",), ("335",), ("340",), ("92", "602"))
+STATE_SITES = {
+    "92": "shopping",
+    "335": "shopping",
+    "336": "shopping",
+    "340": "shopping",
+    "345": "shopping",
+    "346": "shopping",
+    "602": "reddit",
+    "678": "classifieds",
+    "751": "classifieds",
+}
 STATE_INTENTS = {
     "92": "16cad01b727f77383732e1468c7c15c189dd4b74656eb9ef2f8fc6ff0c9424fd",  # pragma: allowlist secret
     "335": "a574c7bcbb949e48bf91009f8043ab376c66c6bb7d78a5a9bd5d8bab2778dc1d",  # pragma: allowlist secret
@@ -26,6 +38,7 @@ STATE_INTENTS = {
     "340": "f10f69e2b03f5d1efbf2e6e35ae1ff6dad55b0e5fe025596c222df1890c8527e",  # pragma: allowlist secret
     "345": "99043d0eb46501a5524e5ebdbd25e06cc33038a1fc951fe6691e93941ae24b1f",  # pragma: allowlist secret
     "346": "0b584aad170d479939d5a914cabe6909cf624ca1f71178c49e9f54b6c8ba25e8",  # pragma: allowlist secret
+    "602": "61f72fbd8e65aef29041b669f2f8bd20d6c5848dba37a0760a6f20c72034847c",  # pragma: allowlist secret
     "678": "ab69a3d5ba396d09917dc423adeb7dd97507ad258dc4415e0c0b5652197295e3",  # pragma: allowlist secret
     "751": "c01f00c13340d4a80daab72ebc04eac4ec22e0c906469a1881c426898caa677c",  # pragma: allowlist secret
 }
@@ -75,8 +88,8 @@ def _active_epoch(root: Path, run_id: str, epoch: int) -> dict[str, Any]:
 
 
 def _observe_account_state(page: Any, task: WebTask, urls: dict[str, str]) -> tuple[str, dict[str, Any]]:
-    site = "shopping" if "shopping" in task.sites else "classifieds"
-    if site not in task.sites or not urls.get(site):
+    site = STATE_SITES.get(task.task_id)
+    if site is None or site not in task.sites or not urls.get(site):
         raise EvaluatorInfrastructureError("clean-state task has no configured audited site")
     probe = page.context.new_page()
 
@@ -116,7 +129,7 @@ def _observe_account_state(page: Any, task: WebTask, urls: dict[str, str]) -> tu
                 state["cart_quantities"]
             ):
                 raise EvaluatorInfrastructureError("clean-state shopping cart observation is incomplete")
-        else:
+        elif site == "classifieds":
             state = {}
             for item in (84144, 84145, 84146):
                 visit(f"/index.php?page=item&id={item}")
@@ -124,6 +137,17 @@ def _observe_account_state(page: Any, task: WebTask, urls: dict[str, str]) -> tu
                     "price": probe.locator(".price").first.inner_text(),
                     "description": probe.locator(".desc").first.inner_text(),
                 }
+        else:
+            credentials = benchmark_credentials("reddit")
+            if credentials is None or not credentials[0]:
+                raise EvaluatorInfrastructureError("clean-state reddit observation requires benchmark credentials")
+            username = credentials[0]
+            visit("/messages")
+            visit(f"/user/{username}")
+            profile_heading = probe.locator("h1").first.inner_text().strip()
+            if not profile_heading:
+                raise EvaluatorInfrastructureError("clean-state reddit profile observation is incomplete")
+            state = {"username": username, "profile_heading": profile_heading}
         return site, state
     finally:
         probe.close()
