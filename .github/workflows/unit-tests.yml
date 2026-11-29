@@ -261,3 +261,35 @@ jobs:
           fi
           echo "One or more server-suite shards failed (result: ${{ needs.server-suite.result }})."
           exit 1
+
+  Nemo_CICD_Test:
+    needs: [detect, test, server-suite, server-suite-result]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify the selected tests passed
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          RUN_FULL: ${{ needs.detect.outputs.run_full }}
+          RUN_SERVERS: ${{ needs.detect.outputs.run_servers }}
+          TEST_RESULT: ${{ needs.test.result }}
+          SHARDS_RESULT: ${{ needs.server-suite.result }}
+          SUMMARY_RESULT: ${{ needs.server-suite-result.result }}
+        run: |
+          echo "Change detection=$DETECT_RESULT, run_full=$RUN_FULL, run_servers=$RUN_SERVERS"
+          echo "Test=$TEST_RESULT, server shards=$SHARDS_RESULT, server suite summary=$SUMMARY_RESULT"
+          if [[ "$DETECT_RESULT" != success || "$SUMMARY_RESULT" != success ]]; then
+            echo "::error::Change detection and the server suite summary must both succeed."
+            exit 1
+          fi
+          case "$RUN_FULL/$RUN_SERVERS" in
+            true/false)  expected_test=success; expected_shards=success ;;
+            false/true)  expected_test=success; expected_shards=skipped ;;
+            false/false) expected_test=skipped; expected_shards=skipped ;;
+            *) echo "::error::Invalid test selection."; exit 1 ;;
+          esac
+          if [[ "$TEST_RESULT" != "$expected_test" || "$SHARDS_RESULT" != "$expected_shards" ]]; then
+            echo "::error::Expected Test=$expected_test and server shards=$expected_shards."
+            exit 1
+          fi
