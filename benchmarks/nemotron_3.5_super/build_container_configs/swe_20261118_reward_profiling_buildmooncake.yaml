@@ -7,7 +7,8 @@ config_paths:
 input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___rewardprofiling.sqsh
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___rewardprofiling___mooncake.sqsh
 
-# vllm: null
+vllm:
+  branch: bxyu/v0.32.0-dwdpnvfp4-rlrefit
 # mooncake: null
 flashinfer: null
 vllm_router: null
