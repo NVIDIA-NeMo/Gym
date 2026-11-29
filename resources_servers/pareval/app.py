@@ -24,6 +24,10 @@ ParEval's own model and benchmark drivers in a fresh OpenSandbox sandbox, which 
 thread or rank count. Reward is 1.0 when it builds and every run exits 0 and prints ``Validation: PASS``, and 0.0
 otherwise. A sandbox or runner failure is not the model's: the sample is masked, after
 ``inconclusive_verification_retries`` fresh sandboxes.
+
+The server fails closed: it starts only with a single OpenSandbox provider block that connects over HTTPS with
+certificate verification, on a deployment whose provider can apply the ``no_network`` rule. The provider itself
+writes the sandbox network policy from that rule.
 """
 
 import asyncio
@@ -32,13 +36,20 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field, PositiveInt, PrivateAttr
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.metrics import compute_pass_majority_metrics
-from nemo_gym.sandbox import get_provider_class, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    SupportsSandboxNetworkRules,
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -59,6 +70,8 @@ LOG = logging.getLogger(__name__)
 RUNNER = Path(__file__).parent / "sandbox" / RUNNER_FILE
 # Model-written code is compiled and run only in an OpenSandbox sandbox, never on the host.
 SANDBOX_PROVIDER = "opensandbox"
+# Submissions need no egress at all.
+NETWORK_RULE = "no_network"
 WORK_DIR = "/tmp/pareval"
 
 ParallelismModel = Literal["serial", "omp", "mpi", "mpi+omp", "kokkos"]
@@ -72,8 +85,9 @@ class PareValConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
     # A top-level sandbox block such as `sandbox` from nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml,
-    # or an inline {opensandbox: {...}} mapping. Any other provider is refused at startup.
+    # or an inline {opensandbox: {...}} mapping. Anything else is refused at startup (see grading_provider_options).
     sandbox_provider: str | dict[str, Any] = "sandbox"
+    # Its provider_options must not carry a network_policy: the provider writes it from NETWORK_RULE.
     sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
     build_timeout_s: PositiveInt = 300
     run_timeout_s: PositiveInt = 300
@@ -138,6 +152,49 @@ def patch_prompt(prompt: str) -> str:
     return "\n".join(lines[:-1] + [" ".join(parts)])
 
 
+def grading_provider_options(provider: Mapping[str, Any], provider_options: Mapping[str, Any]) -> dict[str, Any]:
+    """The sandbox ``provider_options`` grading uses: ``provider_options`` with ``NETWORK_RULE`` applied by the provider.
+
+    ``provider`` is the resolved ``{provider_name: config}`` mapping. Refuses, so no submission is ever built, a
+    mapping that is not exactly one OpenSandbox block, a connection that is not HTTPS with ``tls_verify: true``, a
+    deployment whose provider does not declare it can apply ``no_network`` (OpenSandbox does only with
+    ``networking.enforces_network_policy: true``, an operator's statement that egress is enforced), and a
+    ``network_policy`` already in ``provider_options``, which would compete with the rule.
+
+    Raises:
+        ValueError: For any of these, naming the setting to change.
+    """
+    if list(provider) != [SANDBOX_PROVIDER] or not isinstance(provider[SANDBOX_PROVIDER], Mapping):
+        raise ValueError(
+            f"pareval compiles and runs model-written code only in {SANDBOX_PROVIDER} sandboxes, but "
+            f"sandbox_provider resolves to {sorted(provider)}: give it exactly one {SANDBOX_PROVIDER} block"
+        )
+    block = provider[SANDBOX_PROVIDER]
+    connection = block.get("connection") or {}
+    domain = str(connection.get("domain") or "")
+    # As the provider reads it: a scheme in the domain takes precedence over `protocol`.
+    scheme = urlsplit(domain).scheme if "://" in domain else str(connection.get("protocol") or "")
+    if scheme.lower() != "https" or connection.get("tls_verify") is not True:
+        raise ValueError(
+            "pareval talks to OpenSandbox only over verified HTTPS: set connection.domain to an https:// endpoint "
+            "(or connection.protocol: https) and connection.tls_verify: true"
+        )
+    if "network_policy" in provider_options:
+        raise ValueError(
+            f"pareval applies the {NETWORK_RULE!r} network rule itself: remove network_policy from "
+            "sandbox_config.provider_options"
+        )
+    instance = get_provider_class(SANDBOX_PROVIDER)(**block)
+    if NETWORK_RULE not in provider_capabilities(instance).network_rules or not isinstance(
+        instance, SupportsSandboxNetworkRules
+    ):
+        raise ValueError(
+            f"this {SANDBOX_PROVIDER} deployment does not declare that it can apply the {NETWORK_RULE!r} network "
+            "rule (networking.enforces_network_policy), so pareval will not run submissions on it"
+        )
+    return instance.network_options(NETWORK_RULE, (), provider_options)
+
+
 def extract_function_body(prompt: str, reply: str) -> str | None:
     """The function body a reply gives, closed with the braces it leaves open, or None for a reply with no text.
 
@@ -165,33 +222,29 @@ def extract_function_body(prompt: str, reply: str) -> str | None:
 class PareValResourcesServer(SimpleResourcesServer):
     config: PareValConfig
     _semaphore: asyncio.Semaphore = PrivateAttr()
-    _sandbox: tuple[dict[str, Any], dict[str, str]] | None = PrivateAttr(default=None)
+    _sandbox: tuple[dict[str, Any], dict[str, str], SandboxVerificationConfig] | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent_sandboxes)
 
     def setup_webserver(self) -> FastAPI:
-        # Fail at startup rather than mask every sample: no image, a provider other than OpenSandbox, or a missing SDK.
+        # Fail at startup rather than at the first grade: no image, or an unsafe or unsupported sandbox provider.
         self._sandbox_target()
-        get_provider_class(SANDBOX_PROVIDER)
         return super().setup_webserver()
 
-    def _sandbox_target(self) -> tuple[dict[str, Any], dict[str, str]]:
-        """Provider config and sandbox metadata, resolved once. Any provider but OpenSandbox is refused."""
+    def _sandbox_target(self) -> tuple[dict[str, Any], dict[str, str], SandboxVerificationConfig]:
+        """Provider config, sandbox metadata and the sandbox settings with the network rule applied, resolved once."""
         if self._sandbox is None:
-            if not self.config.sandbox_config.image:
+            sandbox_config = self.config.sandbox_config
+            if not sandbox_config.image:
                 raise ValueError("pareval needs sandbox_config.image, the image built from sandbox/Dockerfile")
             reference = self.config.sandbox_provider
             named = None if isinstance(reference, Mapping) else get_global_config_dict()
             provider = resolve_provider_config(reference, named)
-            if next(iter(provider)) != SANDBOX_PROVIDER:
-                raise ValueError(
-                    f"pareval compiles and runs model-written code only in {SANDBOX_PROVIDER} sandboxes, "
-                    f"but sandbox_provider resolves to {next(iter(provider))!r}"
-                )
+            options = grading_provider_options(provider, sandbox_config.provider_options)
             metadata = {**resolve_provider_metadata(reference, named), "nemo_gym_server": self.config.name}
-            self._sandbox = (provider, metadata)
+            self._sandbox = (provider, metadata, sandbox_config.model_copy(update={"provider_options": options}))
         return self._sandbox
 
     def _run_configs(self, model: ParallelismModel) -> list[str]:
@@ -207,12 +260,12 @@ class PareValResourcesServer(SimpleResourcesServer):
         return [str(threads) for threads in c.kokkos_threads]
 
     async def _grade_once(self, request: dict[str, Any]) -> PareValRunnerResult:
-        provider, metadata = self._sandbox_target()
+        provider, metadata, sandbox_config = self._sandbox_target()
         c = self.config
         async with self._semaphore:
             return await run_verification_sandbox(
                 provider=provider,
-                config=c.sandbox_config,
+                config=sandbox_config,
                 files={RUNNER_FILE: RUNNER.read_text(encoding="utf-8")},
                 request=request,
                 exec_timeout_s=c.build_timeout_s + c.run_timeout_s * len(request["configs"]) + c.exec_grace_s,

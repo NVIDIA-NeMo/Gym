@@ -7,7 +7,9 @@ pareval:
       description: ParEval CPU prompts, a parallel C++ function body built and run with ParEval's drivers in a sandbox
       value: Measure parallel-programming correctness in serial C++, OpenMP, MPI, MPI+OpenMP and Kokkos
       # Needs the OpenSandbox provider block `sandbox`
-      # (nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml). Other providers are refused.
+      # (nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml). Other providers are refused, and so is
+      # that block until it names an https:// endpoint with connection.tls_verify: true on a deployment that sets
+      # networking.enforces_network_policy: true.
       sandbox_provider: sandbox
       sandbox_config:
         # The image built from resources_servers/pareval/sandbox/Dockerfile, pushed to a registry the provider
@@ -20,11 +22,8 @@ pareval:
           disk_gib: 20
         metadata:
           benchmark: pareval
-        provider_options:
-          # Submissions need no network.
-          network_policy:
-            defaultAction: deny
-            egress: []
+        # No network_policy here: the provider writes it from the server's no_network rule.
+        provider_options: {}
       build_timeout_s: 300
       run_timeout_s: 300
       exec_grace_s: 120

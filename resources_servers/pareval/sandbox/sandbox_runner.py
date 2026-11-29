@@ -24,7 +24,9 @@ Usage: ``python3 sandbox_runner.py REQUEST_JSON RESULT_JSON``
 Builds one submission, ``generated-code.hpp``, with ParEval's model driver and the problem's benchmark driver, then
 runs it once per run configuration and stops at the first run that fails, as ParEval's ``--early-exit-runs`` does. A
 run passes when it exits 0 and the last ``Validation:`` line of its standard output says ``PASS``, the rule of
-ParEval's ``RunOutput``. A build or run failure is a normal result. The runner exits nonzero only when grading itself
+ParEval's ``RunOutput``. The submission is compiled into the driver's executable and shares its standard output, so
+this verdict is ParEval's reference-compatible one, not independent of the submission's output (see the benchmark
+README). A build or run failure is a normal result. The runner exits nonzero only when grading itself
 could not run, which the server treats as an infrastructure failure.
 """
 

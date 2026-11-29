@@ -13,6 +13,13 @@ HIP prompts are left out.
 - **Harness**: `simple_agent`, one reply with no tools (`max_steps: 1`), behind the `legacy_agent` environment server.
 - **Grader**: `resources_servers/pareval`. Every answer is built and run in a fresh OpenSandbox sandbox with no
   network. No other sandbox provider is accepted, so model-written code never runs on the Gym host.
+- **Fail-closed startup**: the server refuses to start, so nothing is graded, unless `sandbox_provider` resolves to
+  exactly one OpenSandbox block that connects over `https://` with `connection.tls_verify: true`, and that
+  deployment's provider declares it can apply the `no_network` rule (`networking.enforces_network_policy: true`).
+  The provider writes the sandbox network policy from that rule, and a `network_policy` in
+  `sandbox_config.provider_options` is refused. Naming OpenSandbox is not taken as proof of enforcement: the
+  operator's declaration is required, and the shipped provider defaults (`http`, `tls_verify: false`, no
+  declaration) are refused.
 
 ## Provenance
 
@@ -85,21 +92,29 @@ exceeding it masks the sample.
    gym eval prepare --benchmark pareval
    ```
 
-3. Run a smoke with the image by digest, and the OpenSandbox endpoint in `OPENSANDBOX_DOMAIN` and
-   `OPENSANDBOX_API_KEY` (see `nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`). For an `https`
-   endpoint, also pass `++sandbox.opensandbox.connection.tls_verify=true`:
+3. Run a smoke with the image by digest, the OpenSandbox endpoint as `https://<host>` in `OPENSANDBOX_DOMAIN` and
+   its key in `OPENSANDBOX_API_KEY` (see `nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`).
+   Turn on certificate verification, and declare enforcement only for a deployment whose egress layer enforces
+   network policies:
 
    ```bash
    gym eval run --benchmark pareval --model-type vllm_model \
        --split benchmark --limit 5 --num-repeats 1 \
        --output results/pareval_smoke.jsonl \
-       +pareval_sandbox_image=<registry>/pareval-sandbox@sha256:<digest>
+       +pareval_sandbox_image=<registry>/pareval-sandbox@sha256:<digest> \
+       ++sandbox.opensandbox.connection.tls_verify=true \
+       ++sandbox.opensandbox.networking.enforces_network_policy=true
    ```
 
 Sampling settings, token budgets and repeats are set per run, not by the benchmark.
 
 ## Limitations
 
+- The verdict is ParEval's reference-compatible one, not independent of the submission. The submitted function is
+  compiled into the same executable as ParEval's driver and they share its standard output, from which the runner
+  reads the `Validation:` line. A verdict independent of candidate output would need a different protocol, such as
+  drivers that report through a channel the submission cannot write. That would change ParEval's drivers and is out
+  of scope here, so the benchmark keeps ParEval's semantics.
 - The submission runs inside the sandbox with the runner's privileges. The sandbox has no network and is discarded
   after one grade, but a submission that kills the runner or exhausts the sandbox gets a masked row rather than a
   `0.0`. Read masked counts in the run's health report.

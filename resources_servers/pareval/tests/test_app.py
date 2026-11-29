@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NeMoGymResponse
+from nemo_gym.sandbox import SandboxCapabilities
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationError
 from resources_servers.pareval import app as pareval_app
 from resources_servers.pareval.app import (
@@ -33,12 +34,17 @@ from resources_servers.pareval.app import (
     PareValRunnerResult,
     PareValVerifyRequest,
     extract_function_body,
+    grading_provider_options,
     patch_prompt,
 )
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "data" / "example.jsonl"
-OPENSANDBOX = {"opensandbox": {"connection": {"domain": "opensandbox.invalid"}}}
+REPO_ROOT = Path(__file__).resolve().parents[3]
+VERIFIED_HTTPS = {"domain": "https://opensandbox.invalid", "tls_verify": True}
+ENFORCED = {"enforces_network_policy": True}
+OPENSANDBOX = {"opensandbox": {"connection": VERIFIED_HTTPS, "networking": ENFORCED}}
+DENY_ALL = {"network_policy": {"defaultAction": "deny", "egress": []}}
 PROMPT = "/* Return the sum of x.\n   Use OpenMP to compute in parallel.\n*/\nint sum(std::vector<int> const& x) {"
 
 
@@ -154,6 +160,7 @@ async def test_full_reward_when_every_run_validates(monkeypatch: pytest.MonkeyPa
     )
     assert next(iter(kwargs["provider"])) == "opensandbox"
     assert kwargs["config"].image == "pareval-sandbox:test"
+    assert kwargs["config"].provider_options == DENY_ALL
     assert kwargs["exec_timeout_s"] == 300 + 300 * 3 + 120
     assert set(kwargs["files"]) == {RUNNER_FILE}
     assert kwargs["metadata"]["nemo_gym_server"] == "pareval"
@@ -253,25 +260,118 @@ async def test_every_model_runs_its_configurations(
     assert response.reward == 1.0
 
 
-def test_only_opensandbox_runs_submissions() -> None:
-    server = make_server(sandbox_provider={"local": {}})
-    with pytest.raises(ValueError, match="only in opensandbox sandboxes"):
-        server.setup_webserver()
-
-
-def test_startup_checks_the_opensandbox_provider_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider_class = MagicMock()
-    monkeypatch.setattr(pareval_app, "get_provider_class", provider_class)
+def test_a_safe_deployment_gets_the_providers_no_network_policy() -> None:
+    # The real OpenSandbox provider class writes the policy; nothing connects.
+    assert grading_provider_options(OPENSANDBOX, {}) == DENY_ALL
     assert make_server().setup_webserver() is not None
-    provider_class.assert_called_once_with("opensandbox")
 
 
-async def test_a_refused_provider_never_reaches_a_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("provider", "provider_options", "refusal"),
+    [
+        ({"local": {}}, {}, "only in opensandbox sandboxes"),
+        ({"docker": {}}, {}, "only in opensandbox sandboxes"),
+        ({"opensandbox": {}, "docker": {}}, {}, "exactly one provider key"),
+        ({"opensandbox": None}, {}, "exactly one opensandbox block"),
+        ({"opensandbox": {"connection": {"domain": "opensandbox.invalid", "tls_verify": True}}}, {}, "verified HTTPS"),
+        (
+            {"opensandbox": {"connection": {"domain": "http://opensandbox.invalid", "tls_verify": True}}},
+            {},
+            "verified HTTPS",
+        ),
+        (
+            {"opensandbox": {"connection": {"domain": "opensandbox.invalid", "protocol": "http", "tls_verify": True}}},
+            {},
+            "verified HTTPS",
+        ),
+        (
+            {
+                "opensandbox": {
+                    "connection": {"domain": "http://opensandbox.invalid", "protocol": "https", "tls_verify": True}
+                }
+            },
+            {},
+            "verified HTTPS",
+        ),
+        ({"opensandbox": {"connection": {**VERIFIED_HTTPS, "tls_verify": False}}}, {}, "verified HTTPS"),
+        ({"opensandbox": {"connection": {**VERIFIED_HTTPS, "tls_verify": "true"}}}, {}, "verified HTTPS"),
+        ({"opensandbox": {"connection": VERIFIED_HTTPS}}, {}, "does not declare"),
+        (
+            {"opensandbox": {"connection": VERIFIED_HTTPS, "networking": {"enforces_network_policy": False}}},
+            {},
+            "does not declare",
+        ),
+        (OPENSANDBOX, DENY_ALL, "remove network_policy"),
+        (OPENSANDBOX, {"network_policy": {"defaultAction": "allow"}}, "remove network_policy"),
+    ],
+)
+async def test_unsafe_sandbox_settings_are_refused_before_any_grade(
+    monkeypatch: pytest.MonkeyPatch, provider: dict, provider_options: dict, refusal: str
+) -> None:
     grade = AsyncMock()
     monkeypatch.setattr(pareval_app, "run_verification_sandbox", grade)
-    with pytest.raises(ValueError, match="only in opensandbox sandboxes"):
-        await make_server(sandbox_provider={"docker": {}}).verify(make_request(REPLY))
+    sandbox_config = {"image": "pareval-sandbox:test", "provider_options": provider_options}
+    with pytest.raises(ValueError, match=refusal):
+        make_server(sandbox_provider=provider, sandbox_config=sandbox_config).setup_webserver()
+    with pytest.raises(ValueError, match=refusal):
+        await make_server(sandbox_provider=provider, sandbox_config=sandbox_config).verify(make_request(REPLY))
     grade.assert_not_awaited()
+
+
+def test_the_shipped_opensandbox_defaults_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused-by-this-test")
+    monkeypatch.delenv("OPENSANDBOX_DOMAIN", raising=False)
+    shipped = OmegaConf.load(REPO_ROOT / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml")
+    block = OmegaConf.to_container(shipped.sandbox.opensandbox, resolve=True)
+    with pytest.raises(ValueError, match="verified HTTPS"):
+        grading_provider_options({"opensandbox": block}, {})
+    verified = {**block, "connection": {**block["connection"], **VERIFIED_HTTPS}}
+    with pytest.raises(ValueError, match="does not declare"):
+        grading_provider_options({"opensandbox": verified}, {})
+
+
+async def test_grading_runs_with_the_policy_the_provider_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple] = []
+
+    class RecordingProvider:
+        """Stands in for the OpenSandbox provider class and records what the server asks of it."""
+
+        def __init__(self, **config: object) -> None:
+            calls.append(("construct", config))
+            self.capabilities = SandboxCapabilities(network_rules=frozenset({"inherit", "no_network"}))
+
+        def network_options(self, rule: str, hosts: tuple, provider_options: dict) -> dict:
+            calls.append(("network_options", rule, tuple(hosts), dict(provider_options)))
+            return {**provider_options, "network_policy": {"written": "by the provider"}}
+
+    def provider_class(name: str) -> type:
+        calls.append(("provider_class", name))
+        return RecordingProvider
+
+    monkeypatch.setattr(pareval_app, "get_provider_class", provider_class)
+    grade = AsyncMock(return_value=runner_result(runs=[("1", 0, True)]))
+    monkeypatch.setattr(pareval_app, "run_verification_sandbox", grade)
+    configured = {"resource_requests": {"cpu": 2}}
+    server = make_server(sandbox_config={"image": "pareval-sandbox:test", "provider_options": configured})
+    server.setup_webserver()
+    for _ in range(2):
+        assert (await server.verify(make_request(REPLY, model="serial"))).reward == 1.0
+
+    # Resolved once, at startup, in this order; every grade then uses exactly what the provider returned.
+    assert calls == [
+        ("provider_class", "opensandbox"),
+        ("construct", OPENSANDBOX["opensandbox"]),
+        ("network_options", "no_network", (), configured),
+    ]
+    assert grade.await_count == 2
+    for awaited in grade.await_args_list:
+        assert awaited.kwargs["provider"] == OPENSANDBOX
+        assert awaited.kwargs["config"].provider_options == {
+            **configured,
+            "network_policy": {"written": "by the provider"},
+        }
+        assert awaited.kwargs["config"].image == "pareval-sandbox:test"
+    assert server.config.sandbox_config.provider_options == configured
 
 
 def test_an_image_is_required() -> None:
@@ -321,7 +421,7 @@ def test_shipped_config_keeps_the_protocol() -> None:
 
     assert config.sandbox_provider == "sandbox"
     assert config.sandbox_config.image is None  # set per run with +pareval_sandbox_image
-    assert config.sandbox_config.provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
+    assert config.sandbox_config.provider_options == {}  # the provider writes the network policy
     assert (config.build_timeout_s, config.run_timeout_s) == (300, 300)
     assert config.mpi_omp == [(1, 8), (2, 4)]
     server = PareValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
