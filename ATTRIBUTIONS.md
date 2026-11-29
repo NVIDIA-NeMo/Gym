@@ -105,6 +105,18 @@ is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENS
 for the inherited Gymnasium code. The source pin and installation checks prevent
 confusing the fork with the similarly named stock Gymnasium distribution.
 
+## ParEval prompt template and grading conventions
+
+`benchmarks/pareval/prepare.py` retains the chat template and CPU function-name pattern of
+`generate/generate-openai.py` from [parallelcodefoundry/ParEval](https://github.com/parallelcodefoundry/ParEval),
+revision `9e2a9afafa2c9686fdd3310defde0f9a8c3731c1`, under MIT (Copyright (c) 2023-2024, Parallel Software and
+Systems Group, University of Maryland), and `resources_servers/pareval/data/example.jsonl` packages five of its
+prompts. `resources_servers/pareval/app.py` (`patch_prompt`) and `resources_servers/pareval/sandbox/sandbox_runner.py`
+(compilers, flags, model macros and the `Validation:` rule) adapt `drivers/cpp/cpp_driver_wrapper.py`,
+`drivers/build-configs.json` and `drivers/driver_wrapper.py` at the same revision. The license and notice are in
+`benchmarks/pareval/third-party-notices.md`. ParEval's drivers are not vendored: the grading image fetches them while
+it builds.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |

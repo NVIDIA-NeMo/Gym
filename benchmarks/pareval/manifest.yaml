@@ -1,0 +1,47 @@
+name: pareval
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: coding
+description: ParEval CPU prompts (serial, OpenMP, MPI, MPI+OpenMP, Kokkos), a C++ function body built and run with
+  ParEval's drivers in an OpenSandbox sandbox.
+modality: text
+licensing: MIT
+authors:
+- cmunley1
+capabilities:
+- coding/code_generation
+- coding/systems_coding
+domains:
+- computer_science
+primary_metric: pass@1[avg-of-1]/accuracy
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+dataset_owner: pareval_benchmark_simple_agent
+resources_server: pareval
+agent_server: simple_agent
+datasets:
+- name: pareval
+  type: benchmark
+  jsonl_fpath: benchmarks/pareval/data/pareval_benchmark.jsonl
+  prepare_script: benchmarks/pareval/prepare.py
+  prompt_config: null
+  num_repeats: 1
+model_server: policy_model
+canonical_split: generation-prompts
+prompt_source: prepared
+state: none
+sandbox: opensandbox
+adopted_from:
+  source: https://github.com/parallelcodefoundry/ParEval
+  ref: 9e2a9afafa2c9686fdd3310defde0f9a8c3731c1
+  reconciled: '2026-11-28'
+lifecycle: active

@@ -1,0 +1,60 @@
+pareval:
+  resources_servers:
+    pareval:
+      entrypoint: app.py
+      domain: coding
+      verified: false
+      description: ParEval CPU prompts, a parallel C++ function body built and run with ParEval's drivers in a sandbox
+      value: Measure parallel-programming correctness in serial C++, OpenMP, MPI, MPI+OpenMP and Kokkos
+      # Needs the OpenSandbox provider block `sandbox`
+      # (nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml). Other providers are refused.
+      sandbox_provider: sandbox
+      sandbox_config:
+        # The image built from resources_servers/pareval/sandbox/Dockerfile, pushed to a registry the provider
+        # pulls from. Set it with +pareval_sandbox_image=<image>.
+        image: ${oc.select:pareval_sandbox_image,null}
+        ready_timeout_s: 1200
+        resources:
+          cpu: 8
+          memory_mib: 16384
+          disk_gib: 20
+        metadata:
+          benchmark: pareval
+        provider_options:
+          # Submissions need no network.
+          network_policy:
+            defaultAction: deny
+            egress: []
+      build_timeout_s: 300
+      run_timeout_s: 300
+      exec_grace_s: 120
+      max_concurrent_sandboxes: 32
+      inconclusive_verification_retries: 2
+      omp_threads: [1, 4, 8]
+      mpi_ranks: [1, 2, 4]
+      mpi_omp: [[1, 8], [2, 4]]
+      kokkos_threads: [1, 8]
+pareval_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      # One reply, no tools: the model writes the function body and verify grades it.
+      max_steps: 1
+      resources_server:
+        type: resources_servers
+        name: pareval
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/pareval/data/example.jsonl
+        license: MIT
+pareval_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: pareval_simple_agent
