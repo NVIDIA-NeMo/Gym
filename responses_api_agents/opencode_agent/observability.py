@@ -109,11 +109,11 @@ def split_reply_metadata(parts: list[dict], answer_index: int, scored_text: str)
     for neighbors in (reversed(parts[:answer_index]), parts[answer_index + 1 :]):
         for part in neighbors:
             kind = part.get("type")
-            if kind in {"step-start", "step-finish"}:
+            if kind in ("step-start", "step-finish"):
                 break
-            if kind in {"reasoning", "snapshot", "patch", "compaction", "agent", "retry"}:
+            if kind in ("reasoning", "snapshot", "patch", "compaction", "agent", "retry"):
                 continue
-            if kind == "text" and not _model_authored(part):
+            if kind == "text" and (part.get("text") == "" or not _model_authored(part)):
                 continue
             # The answer may be plain while another text part carried the reasoning block.
             complete = False

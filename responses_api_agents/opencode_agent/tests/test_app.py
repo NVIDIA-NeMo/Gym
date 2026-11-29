@@ -1734,18 +1734,38 @@ _PLAIN_FOUR = {"type": "text", "text": "4"}
         pytest.param([{**_REASON_ONLY, "synthetic": True}, _TAGGED_FOUR], "4", "tagged", id="synthetic-neighbor"),
         pytest.param([{"type": "retry"}, _TAGGED_FOUR], "title", "tagged", id="retry"),
         pytest.param([{"type": "unrecognized"}, _TAGGED_FOUR], "title", None, id="unknown-part"),
+        pytest.param([{"type": "text", "text": ""}, _TAGGED_FOUR], "4", "tagged", id="empty-prefix"),
+        pytest.param([{"type": ["bad"]}, _TAGGED_FOUR], "4", None, id="malformed-type"),
+        pytest.param([{"type": "text", "text": " "}, _TAGGED_FOUR], "4", None, id="space-prefix"),
+        pytest.param([{"type": "text"}, _TAGGED_FOUR], "4", None, id="missing-text"),
     ],
 )
-def test_session_attributes_only_model_text_from_the_scored_step(
-    parts: list[dict], other_text: str, winner: str | None
+@pytest.mark.parametrize("parser", ["host", "session"])
+def test_attribution_uses_only_model_text_from_the_scored_step(
+    tmp_path: Path, parser: str, parts: list[dict], other_text: str, winner: str | None
 ) -> None:
     step = [{"type": "step-start"}, *parts, {"type": "step-finish"}]
-    export = {"messages": [{"info": {"role": "assistant"}, "parts": step}]}
+    if parser == "host":
+        db = _session_db(tmp_path, [("assistant", step)])
+
+        def parse(collector):
+            return parse_opencode_session(db, gym_reasoning=True, terminal_metadata=collector)[0]
+    else:
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": step}]}
+        agent = _make_agent(model_server=POLICY_REF)
+
+        def parse(collector):
+            return agent._session_output(
+                export, AgentObservationBundle(source="opencode"), terminal_metadata=collector
+            )
+
+    uncaptured = parse(None)
+    assert uncaptured[-1].type == "message" and uncaptured[-1].content[0].text == "4"
     hint = {}
-    output = _make_agent(model_server=POLICY_REF)._session_output(
-        export, AgentObservationBundle(source="opencode"), terminal_metadata=hint
-    )
-    assert [item.content[0].text for item in output if item.type == "message"] == ["4"]
+    output = parse(hint)
+    assert [item.model_dump(exclude={"id"}) for item in output] == [
+        item.model_dump(exclude={"id"}) for item in uncaptured
+    ]
     entries = [
         _token_entry("other", [1], [2], {"role": "assistant", "content": other_text}),
         _token_entry("tagged", [3], [4], {"role": "assistant", "content": _TAGGED_FOUR["text"]}),
