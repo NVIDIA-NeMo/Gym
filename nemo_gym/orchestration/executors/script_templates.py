@@ -451,16 +451,22 @@ def render_driver_entrypoint(
     if prepare_cmd:
         preamble.append(prepare_cmd)
 
+    cleanup_checkout = bool(cleanup and repo and ref)
     if command is None:
         if not preamble and export_tail is None:
             return '"${GYM_CMD[@]}"'
-        preamble.append(export_tail if export_tail is not None else 'exec "$@"')
+        if export_tail is None:
+            export_tail = '"$@"' if cleanup_checkout else 'exec "$@"'
+        preamble.append(export_tail)
         body = "\n    ".join(["set -euo pipefail", *preamble])
         body = escape_for_single_quoted_block(body)
         return f"bash -c '\n    {body}\n' -- \"${{GYM_CMD[@]}}\""
 
     # No GYM_CMD array to hand over: the command IS the final statement, so there
     # is nothing to `exec "$@"` and no trailing `-- "${GYM_CMD[@]}"`.
+    if cleanup_checkout:
+        # A custom command may exec its program. Keep the shell that owns the EXIT trap alive.
+        command = f"(\n{command}\n)"
     body = "\n    ".join(["set -euo pipefail", *preamble, command])
     body = escape_for_single_quoted_block(body)
     return f"bash -c '\n    {body}\n'"

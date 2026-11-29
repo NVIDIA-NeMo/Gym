@@ -867,17 +867,14 @@ def test_render_driver_entrypoint_puts_uv_on_path_without_env_file():
     assert out.index('export PATH="$HOME/.local/bin:$PATH"') < out.index("uv venv --seed .venv")
 
 
-def _run_private_uv_entrypoint(
+def _stub_driver_install(
     tmp_path: Path,
     *,
-    shared_uv: str,
-    tmpdir: Path | None = None,
+    shared_uv: str = "working",
     uv_version: str = "0.0.0",
     required_version: str | None = None,
     fresh_uv_version: str | None = None,
-    check: bool = True,
-) -> tuple[str, Path, Path]:
-    """Run a private-uv reader entrypoint with stub git, uv and curl; return its report, the shared uv and curl log."""
+) -> tuple[Path, Path, Path, Path]:
     home, tools = tmp_path / "home", tmp_path / "tools"
     (home / ".local/bin").mkdir(parents=True)
     tools.mkdir()
@@ -913,6 +910,55 @@ def _run_private_uv_entrypoint(
     )
     for tool in ("git", "curl"):
         (tools / tool).chmod(0o755)
+    return home, tools, shared, curl_log
+
+
+@pytest.mark.parametrize("custom_command", [False, True], ids=["argv", "custom-exec"])
+def test_driver_cleanup_removes_checkout_and_keeps_command_status(tmp_path: Path, custom_command: bool) -> None:
+    home, tools, _, _ = _stub_driver_install(tmp_path)
+    # Keep even a leaked checkout under the test's own directory.
+    mktemp = tools / "mktemp"
+    mktemp.write_text('#!/bin/sh\nexec /usr/bin/mktemp -d "$TMPDIR/checkout.XXXXXX"\n')
+    mktemp.chmod(0o755)
+    entrypoint = render_driver_entrypoint(
+        "https://example.invalid/gym",
+        "main",
+        'printf "%s\\n" "$GYM_SRC"',
+        command="exec bash -c 'exit 23'" if custom_command else None,
+        cleanup=True,
+        private_uv=True,
+    )
+    result = subprocess.run(
+        ["bash", "-c", "GYM_CMD=(bash -c 'exit 23'); " + entrypoint],
+        env={"HOME": str(home), "PATH": f"{tools}:/usr/bin:/bin", "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 23, result.stderr
+    checkout = Path(result.stdout.strip())
+    assert checkout.parent == tmp_path
+    assert not checkout.exists()
+
+
+def _run_private_uv_entrypoint(
+    tmp_path: Path,
+    *,
+    shared_uv: str,
+    tmpdir: Path | None = None,
+    uv_version: str = "0.0.0",
+    required_version: str | None = None,
+    fresh_uv_version: str | None = None,
+    check: bool = True,
+) -> tuple[str, Path, Path]:
+    """Run a private-uv reader entrypoint with stub git, uv and curl; return its report, the shared uv and curl log."""
+    home, tools, shared, curl_log = _stub_driver_install(
+        tmp_path,
+        shared_uv=shared_uv,
+        uv_version=uv_version,
+        required_version=required_version,
+        fresh_uv_version=fresh_uv_version,
+    )
     report = (
         'echo "UV=$(command -v uv) CACHE=$UV_CACHE_DIR PYTHONS=$UV_PYTHON_INSTALL_DIR SRC=$GYM_SRC '
         'VENV_PREFERENCE=$(cat .venv/python-preference)"'
