@@ -298,3 +298,18 @@ def test_no_witness_reports_every_abstention():
     assert not att.attributed
     assert "response_id_no_match" in att.reason
     assert "response_has_no_output" in att.reason
+
+
+def test_split_text_joins_only_the_same_version_own_output():
+    from nemo_gym.models.token_capture.terminal import terminal_text_metadata
+
+    original = "<think>work</think>\n\nanswer"
+    response = _response([_assistant_item("earlier"), _assistant_item("answer")])
+    response["metadata"] = terminal_text_metadata(served_text=original, scored_text="answer")
+    winner = _row("kept", response_id="reply", text=original)
+    auxiliary = _row("aux", response_id="title", text="answer")
+    # A continuation digest is not evidence that the call itself returned the original text.
+    auxiliary.continuation_fingerprint = winner.output_fingerprint
+    assert resolve_terminal([auxiliary, winner], response).model_call_id == "kept"
+    winner.fingerprint_version -= 1
+    assert not resolve_terminal([auxiliary, winner], response).attributed

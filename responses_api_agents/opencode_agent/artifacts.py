@@ -47,6 +47,7 @@ from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
     opencode_tool_outcome,
     split_gym_reasoning,
+    split_reply_metadata,
 )
 
 
@@ -566,7 +567,11 @@ def last_assistant_message(db_path: Path) -> dict[str, Any]:
 
 
 def parse_opencode_session(
-    db_path: Path, *, root_session_only: bool = False, gym_reasoning: bool = False
+    db_path: Path,
+    *,
+    root_session_only: bool = False,
+    gym_reasoning: bool = False,
+    terminal_metadata: dict[str, str] | None = None,
 ) -> tuple[list[Any], dict[str, int | None]]:
     """Convert an OpenCode session database into the existing Gym response shape.
 
@@ -607,9 +612,13 @@ def parse_opencode_session(
         if gym_reasoning
         else set()
     )
+    last_answer_message_id = None
     for row in rows:
         part = _load_json(row["data"])
         ptype = part.get("type")
+        if ptype == "step-start" and row["message_id"] == last_answer_message_id:
+            # The next step may emit no scored message. Do not bind its text to the previous answer.
+            last_answer_message_id = None
         if ptype == "step-finish":
             tokens = part.get("tokens") or {}
             cache = tokens.get("cache") or {}
@@ -624,6 +633,7 @@ def parse_opencode_session(
         elif roles.get(row["message_id"]) == "assistant" and ptype == "text" and (part.get("text") or "").strip():
             text = split_gym_reasoning(part["text"])[1] if gym_reasoning else part["text"]
             if text or row["id"] in empty_answer_part_ids:
+                last_answer_message_id = row["message_id"]
                 output_items.append(
                     NeMoGymResponseOutputMessage(
                         id=f"msg-{len(output_items)}",
@@ -661,6 +671,10 @@ def parse_opencode_session(
                         status=status,
                     )
                 )
+
+    if gym_reasoning and terminal_metadata is not None and last_answer_message_id is not None:
+        parts = [_load_json(r["data"]) for r in rows if r["message_id"] == last_answer_message_id]
+        terminal_metadata.update(split_reply_metadata(parts, output_items))
 
     return output_items, {
         "input_tokens": input_tokens,

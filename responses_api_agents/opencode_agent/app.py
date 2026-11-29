@@ -132,6 +132,7 @@ from responses_api_agents.opencode_agent.continuation import (
     classify_opencode_run,
     opencode_error_event_error,
 )
+from responses_api_agents.opencode_agent.observability import split_reply_metadata
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_DIRECTORY as OPENCODE2_PLUGIN_DIRECTORY
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_SOURCE as OPENCODE2_PLUGIN_SOURCE
@@ -1173,6 +1174,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         collect_observations: bool = True,
         trajectory: Optional[TrajectoryRecord] = None,
         timeout: float | None = None,
+        terminal_metadata: dict[str, str] | None = None,
     ) -> tuple[list[Any], dict[str, int], str, AgentObservationBundle, Optional[_LocalRunFailure]]:
         """Run one headless OpenCode session and read its persisted artifact.
 
@@ -1253,7 +1255,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             output_items, usage = (
                 ([], {"input_tokens": 0, "output_tokens": 0, "cached_tokens": None})
                 if timed_out
-                else parse_opencode_session(db_path, gym_reasoning=self.config.model_server is not None)
+                else parse_opencode_session(
+                    db_path, gym_reasoning=self.config.model_server is not None, terminal_metadata=terminal_metadata
+                )
             )
             observations = AgentObservationBundle(schema_version="2.0", source="opencode")
             if collect_observations:
@@ -1358,6 +1362,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
 
+        terminal_metadata = {}
         output_items, usage, model_name, observations, failure = await self._run_opencode(
             user_message,
             system_prompt,
@@ -1365,6 +1370,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             collect_observations=collect_observations,
             trajectory=trajectory,
             timeout=timeout,
+            terminal_metadata=terminal_metadata if self._token_id_capture_enabled() else None,
         )
         if collect_observations:
             observations.gaps.append(ObservationGap(code="no_sandbox_runtime"))
@@ -1430,7 +1436,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 ),
                 total_tokens=input_tokens + output_tokens,
             ),
-            metadata={AGENT_TIMEOUT_METADATA_KEY: str(timeout)},
+            metadata={AGENT_TIMEOUT_METADATA_KEY: str(timeout), **terminal_metadata},
             **run_outcome,
         )
         if failure is not None and failure.status == "failed":
@@ -2526,19 +2532,28 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return texts[-1], system, media
 
     def _session_output(
-        self, export: dict[str, Any], observations: AgentObservationBundle
+        self,
+        export: dict[str, Any],
+        observations: AgentObservationBundle,
+        *,
+        terminal_metadata: dict[str, str] | None = None,
     ) -> list[NeMoGymResponseOutputItem]:
         output = []
         gym_reasoning = self.config.model_server is not None
+        parts = []
+        start = 0
         for message in export.get("messages", []):
             if message.get("info", {}).get("role") != "assistant":
                 continue
             if self.config.exclude_compaction_summaries and _is_compaction_summary(message["info"]):
                 continue
             parts = message.get("parts", [])
+            start = len(output)
             # The empty-answer decision needs the whole message; each part still converts on its own.
             empty_answer = _empty_answer_part(parts) if gym_reasoning else None
             for index, part in enumerate(parts):
+                if part.get("type") == "step-start":
+                    start = len(output)
                 if part.get("type") in (
                     "step-start",
                     "step-finish",
@@ -2565,6 +2580,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     observations.gaps.append(
                         ObservationGap(code="agent_artifact_record_unparseable", detail=str(part.get("type")))
                     )
+        if gym_reasoning and terminal_metadata is not None:
+            terminal_metadata.update(split_reply_metadata(parts, output[start:]))
         return output
 
     @staticmethod
@@ -3421,9 +3438,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 output_captured = False
         output = []
         usage = None
+        terminal_metadata = {}
         if export.get("messages"):
             try:
-                output = self._session_output(export, observations)
+                output = self._session_output(
+                    export,
+                    observations,
+                    terminal_metadata=terminal_metadata if self._token_id_capture_enabled() else None,
+                )
                 usage = self._session_usage(export)
                 if (
                     usage is None
@@ -3612,6 +3634,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
+        response.metadata.update(terminal_metadata)
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

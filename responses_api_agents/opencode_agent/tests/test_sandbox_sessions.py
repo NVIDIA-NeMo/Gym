@@ -892,6 +892,44 @@ def test_http_splits_the_reasoning_block_a_gym_reply_starts_with(setup, tmp_path
     assert persisted[4]["content"][0]["text"] == "Answer: /app"
 
 
+@pytest.mark.parametrize(("suffix", "answer"), [("\t\n<think>literal</think> ", "<think>literal</think> "), ("", "")])
+def test_split_reply_attributes_the_session_response(setup, suffix, answer):
+    from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
+
+    agent, sandbox = setup
+    agent.server_client.global_config_dict.token_id_capture = {"enabled": True, "all_agents": True}
+    original = "<think>line one\nline two</think>" + suffix
+    export = json.loads(sandbox.events)
+    export["messages"].append(
+        {
+            "info": {**export["messages"][-1]["info"], "finish": "stop"},
+            "parts": [{"type": "step-start"}, {"type": "text", "text": original}, {"type": "step-finish"}],
+        }
+    )
+    sandbox.events = json.dumps(export)
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
+        )
+        result.raise_for_status()
+        response = result.json()
+    assert response["output"][-2]["summary"][0]["text"] == "line one\nline two"
+    assert response["output"][-1]["content"][0]["text"] == answer
+    entries = [
+        TokenEntry(
+            capture_key="r",
+            model_call_id=call,
+            prompt_token_ids=[i],
+            generation_token_ids=[i + 1],
+            generation_log_probs=[-0.1],
+            output_items=[{"role": "assistant", "content": text}],
+        )
+        for i, (call, text) in enumerate([("bare", answer), ("scored", original)])
+    ]
+    assert resolve_terminal(entries, response).model_call_id == "scored"
+
+
 async def test_http_keeps_an_empty_answer_when_the_final_gym_reply_is_only_reasoning(setup, tmp_path):
     # Without the empty final message, the judge's backward search would grade the earlier answer "4".
     from responses_api_agents.opencode_agent.tests.test_app import judge_final_answer

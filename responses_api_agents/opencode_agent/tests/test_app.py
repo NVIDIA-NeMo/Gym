@@ -1639,3 +1639,58 @@ def test_session_ending_on_an_unavailable_tool_attributes_the_served_call(
     else:
         assert not verdict.attributed and "item_id_content_mismatch" in verdict.reason
         assert built[MASK_SAMPLE_KEY] is True
+
+
+@pytest.mark.parametrize("auxiliary", ["title", "4"])
+async def test_split_reply_delivers_the_scored_root(tmp_path, auxiliary):
+    reply = "<think>r</think>\n\n4"
+    db = _session_db(tmp_path, [("assistant", [{"type": "text", "text": reply}])])
+    agent = _make_agent(workspace_root=str(tmp_path / "work"), model_server=POLICY_REF, token_id_capture=True)
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True}}
+
+    async def run_opencode(*args, env, **kwargs):
+        database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(db.read_bytes())
+        return MagicMock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    with (
+        patch.object(agent, "_resolve_model_base_url", return_value="http://policy/v1"),
+        patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=run_opencode),
+    ):
+        episode = await agent._create_episode(
+            NeMoGymResponseCreateParamsNonStreaming(input="task"), rollout_id="r", collect_observations=False
+        )
+    response = episode.response.model_dump(mode="json")
+    assert [i["content"][0]["text"] for i in response["output"]] == ["4"]
+    entries = [
+        _token_entry("aux", [1], [2], {"role": "assistant", "content": auxiliary}),
+        _token_entry("scored", [3], [4], {"role": "assistant", "content": reply}),
+    ]
+    built = _assemble("r", entries, "prefix_merging", "m", verified_response=response)
+    attribution = built["metrics"]["terminal_attribution"]
+    assert attribution["call_id"] == "scored", attribution
+    assert attribution["chain"] == "delivered" and not built[MASK_SAMPLE_KEY]
+    assert [item["generation_token_ids"] for item in built["rebuilt_response"]["output"]] == [[4]]
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [{"type": "text", "text": "earlier"}, {"type": "step-start"}, {"type": "text", "text": "<think>r</think>"}],
+        [{"type": "text", "text": GYM_REPLY}, {"type": "text", "text": GYM_REPLY}],
+        [EARLIER_TURNS[1][1], {"type": "text", "text": GYM_REPLY}],
+        [{"type": "text", "text": " <think>literal</think>"}],
+    ],
+    ids=["next-step-without-answer", "two-text-parts", "tool-and-text", "literal"],
+)
+def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts) -> None:
+    db = _session_db(tmp_path, [("assistant", parts)])
+    metadata = {}
+    output, _ = parse_opencode_session(db, gym_reasoning=True, terminal_metadata=metadata)
+    assert output and not metadata
+    export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
+    output = _make_agent(model_server=POLICY_REF)._session_output(
+        export, AgentObservationBundle(source="opencode"), terminal_metadata=metadata
+    )
+    assert output and not metadata
