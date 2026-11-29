@@ -3793,11 +3793,14 @@ def _resume_world(
     resume_error: BaseException | None = None,
     *,
     check_error: BaseException | None = None,
+    check_result: SimpleNamespace | None = None,
+    export_result: SimpleNamespace | None = None,
     resume_reply: SimpleNamespace | None = None,
     **config_update: Any,
 ):
     """A server with idle_nudge, opencode_env and a required tool server, and a sandbox that stops idle once.
-    `check_error` fails the idle check's `session list`; `resume_reply` is the resume exec's result."""
+    `check_error` fails the idle check's `session list` by raising, `check_result` and `export_result` by returning
+    that result (as most providers report a failure); `resume_reply` is the resume exec's result."""
     commands: List[str] = []
     written: Dict[str, str] = {}
     checks = [
@@ -3809,11 +3812,16 @@ def _resume_world(
         commands.append(command)
         ok = lambda out="": SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)  # noqa: E731
         if "session list" in command:
-            if check_error is not None and not any("session list" in earlier for earlier in commands[:-1]):
+            first = not any("session list" in earlier for earlier in commands[:-1])
+            if check_error is not None and first:
                 raise check_error
+            if check_result is not None and first:
+                return check_result
             return ok('[{"id": "ses_main"}]')
         if "opencode export" in command:
             remote = command.rsplit("> ", 1)[1].strip()
+            if export_result is not None and "idle_check" in remote:
+                return export_result
             written[remote] = json.dumps(checks.pop(0) if "idle_check" in remote else _session("ses_main", [10], []))
             return ok()
         if "opencode run --session" in command and resume_error is not None:
@@ -3978,6 +3986,55 @@ async def test_a_typed_provider_failure_in_the_idle_check_is_not_graded_as_a_cle
     assert server._sandbox_id_to_run_result == {}
 
 
+@mark.parametrize("step", ["session_list", "export"])
+async def test_a_provider_failure_returned_by_the_idle_check_is_not_graded_as_a_clean_finish(
+    tmp_path: Path, monkeypatch: MonkeyPatch, step: str
+) -> None:
+    """Most providers return a failed exec as a result with error_type set, rather than raising it."""
+    failed = SimpleNamespace(stdout="", stderr="provider gone", return_code=-1, error_type="sandbox")
+    fields = {"check_result": failed} if step == "session_list" else {"export_result": failed}
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, **fields)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value.operation == f"opencode.{step}"
+    assert not any("opencode run --session" in c for c in commands)
+    assert server._sandbox_id_to_run_result == {}
+
+
+@mark.parametrize(
+    "reply",
+    [
+        SimpleNamespace(stdout="working", stderr="", return_code=1, error_type=None),
+        SimpleNamespace(stdout="working", stderr="", return_code=124, error_type="timeout"),
+    ],
+    ids=["non_zero_exit", "deadline"],
+)
+async def test_every_resume_that_ran_must_show_the_plugin_receipt(
+    tmp_path: Path, monkeypatch: MonkeyPatch, reply: SimpleNamespace
+) -> None:
+    """As on the first launch: a resume without the receipt is not graded on the first launch's."""
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_reply=reply, stuck_detector=True)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value.operation == "opencode.plugin"
+
+
+async def test_a_run_whose_last_resume_failed_is_not_reported_finished(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    reply = SimpleNamespace(stdout="working", stderr="", return_code=1, error_type=None)
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_reply=reply)
+
+    await server.responses(request=request, body=body)
+
+    row = server._sandbox_id_to_run_result[""]
+    assert row["opencode_finished"] is False  # the first launch finished; the last exec did not
+
+
 @mark.parametrize(
     "error",
     [sandbox_unavailable("provider down"), OSError("connection reset")],
@@ -3995,7 +4052,7 @@ async def test_a_failed_resume_is_an_attributed_failure_not_a_short_attempt(
         assert caught.value is error
     else:
         assert caught.value.operation == "opencode.execute" and caught.value.__cause__ is error
-    assert not any("TASK_COMPLETE" in c for c in commands)  # nothing after the failed resume ran
+    assert "opencode run --session" in commands[-1]  # nothing ran after the failed resume
     assert server._sandbox_id_to_run_result == {}  # no row was recorded, so there is nothing to send to /verify
 
 
