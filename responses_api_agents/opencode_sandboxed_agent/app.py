@@ -2009,7 +2009,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             object="response",
             output=output,
             tool_choice=body.tool_choice,
-            metadata=terminal_metadata or None,
+            **terminal_metadata,
             tools=body.tools,
             parallel_tool_calls=body.parallel_tool_calls,
             usage=usage,

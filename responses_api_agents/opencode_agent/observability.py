@@ -95,7 +95,7 @@ def split_gym_reasoning(text: str) -> tuple[str | None, str]:
 def split_reply_metadata(parts: list[dict], answer_index: int, scored_text: str) -> dict[str, str]:
     """Use the step that emitted this message, even if later steps emitted only reasoning."""
     original = parts[answer_index]["text"]
-    if split_gym_reasoning(original)[0] is None:
+    if not isinstance(original, str) or split_gym_reasoning(original)[0] is None:
         return {}
     # Only a complete text reply can match a captured call's own output. A known
     # split in a mixed step must not fall back to matching the stripped answer.

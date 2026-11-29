@@ -1436,7 +1436,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 ),
                 total_tokens=input_tokens + output_tokens,
             ),
-            metadata={AGENT_TIMEOUT_METADATA_KEY: str(timeout), **terminal_metadata},
+            metadata={AGENT_TIMEOUT_METADATA_KEY: str(timeout)},
+            **terminal_metadata,
             **run_outcome,
         )
         if failure is not None and failure.status == "failed":
@@ -3634,7 +3635,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
-        response.metadata.update(terminal_metadata)
+        if terminal_metadata:
+            response = response.model_copy(update=terminal_metadata)
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

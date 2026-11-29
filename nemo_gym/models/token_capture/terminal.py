@@ -520,12 +520,12 @@ def _content_witness(
             tail = ""
 
     matches: dict[str, TokenEntry] = {}
-    metadata = response.get("metadata")
-    split_text = isinstance(metadata, dict) and _TERMINAL_TEXT_KEY in metadata
+    # The adapter sets this response field. Ordinary response metadata can echo caller-supplied values.
+    split_text = _TERMINAL_TEXT_KEY in response
     if split_text:
         # The bare answer may also be the entire output of an unrelated call. Once bound to
         # the final message, the original text identifies an own output, never a continuation.
-        hint = metadata[_TERMINAL_TEXT_KEY]
+        hint = response[_TERMINAL_TEXT_KEY]
         last = next((item for item in reversed(items) if item.get("type") != "reasoning"), {})
         prefix = f"{FINGERPRINT_VERSION}:{assistant_fingerprint([last])}:"
         if last.get("type") != "message" or not isinstance(hint, str) or not hint.startswith(prefix):

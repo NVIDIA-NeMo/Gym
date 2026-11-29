@@ -1712,7 +1712,7 @@ def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts, u
             continue
         bare = _token_entry("bare", [1], [2], {"role": "assistant", "content": "the answer is 4"})
         fragment = _token_entry("fragment", [3], [4], {"role": "assistant", "content": GYM_REPLY})
-        response = {"output": [i.model_dump() for i in items], "metadata": hint}
+        response = {"output": [i.model_dump() for i in items], **hint}
         built = _assemble("r", [bare, fragment], "prefix_merging", "m", verified_response=response)
         attribution = built["metrics"]["terminal_attribution"]
         assert "terminal_text_source_unknown" in attribution["reason"]

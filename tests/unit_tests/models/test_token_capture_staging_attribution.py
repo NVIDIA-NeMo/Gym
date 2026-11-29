@@ -305,7 +305,7 @@ def test_split_text_joins_only_the_same_version_own_output():
 
     original = "<think>work</think>\n\nanswer"
     response = _response([_assistant_item("earlier"), _assistant_item("answer")])
-    response["metadata"] = terminal_text_metadata(served_text=original, scored_text="answer")
+    response.update(terminal_text_metadata(served_text=original, scored_text="answer"))
     winner = _row("kept", response_id="reply", text=original)
     auxiliary = _row("aux", response_id="title", text="answer")
     # A continuation digest is not evidence that the call itself returned the original text.
