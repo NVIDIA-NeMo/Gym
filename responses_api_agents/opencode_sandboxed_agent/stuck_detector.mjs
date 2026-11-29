@@ -3,7 +3,7 @@
 
 // OpenHands 0.56's StuckDetector (openhands/controller/stuck.py, headless mode) for an OpenCode session.
 // Adapted from https://github.com/OpenHands/OpenHands/blob/0.56.0/openhands/controller/stuck.py
-// (tag 0.56.0, commit 81f73ee91d4b4fb645b48ca99f1e559c6e058118), MIT License, Copyright (c) All Hands AI.
+// (tag 0.56.0, commit 81f73ee91d4b4fb645b48ca99f1e559c6e058118), MIT License, Copyright (c) 2025.
 // Where this port differs: scenario 5 needs ten compactions in a row; OpenHands fires when any two of its last ten
 // condensations are back to back, so this port fires less often. Only the root session is checked: a stuck subagent
 // (`task` tool) session does not end the run, and OpenHands ends only the stuck delegate.
