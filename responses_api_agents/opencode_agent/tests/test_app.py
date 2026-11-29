@@ -1717,3 +1717,47 @@ def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts, u
         attribution = built["metrics"]["terminal_attribution"]
         assert "terminal_text_source_unknown" in attribution["reason"]
         assert attribution["call_id"] is None and built[MASK_SAMPLE_KEY]
+
+
+_TAGGED_FOUR = {"type": "text", "text": "<think>r</think>\n\n4"}
+_REASON_ONLY = {"type": "text", "text": "<think>r</think>"}
+_PLAIN_FOUR = {"type": "text", "text": "4"}
+
+
+@pytest.mark.parametrize(
+    ("parts", "other_text", "winner"),
+    [
+        pytest.param([_REASON_ONLY, _PLAIN_FOUR], "4", None, id="split-fragment"),
+        pytest.param([_REASON_ONLY, {"type": "step-finish"}, _PLAIN_FOUR], "4", "other", id="plain-next-step"),
+        pytest.param([{**_TAGGED_FOUR, "synthetic": True}], "4", None, id="synthetic-answer"),
+        pytest.param([{**_TAGGED_FOUR, "ignored": True}], "4", None, id="ignored-answer"),
+        pytest.param([{**_REASON_ONLY, "synthetic": True}, _TAGGED_FOUR], "4", "tagged", id="synthetic-neighbor"),
+        pytest.param([{"type": "retry"}, _TAGGED_FOUR], "title", "tagged", id="retry"),
+        pytest.param([{"type": "unrecognized"}, _TAGGED_FOUR], "title", None, id="unknown-part"),
+    ],
+)
+def test_session_attributes_only_model_text_from_the_scored_step(
+    parts: list[dict], other_text: str, winner: str | None
+) -> None:
+    step = [{"type": "step-start"}, *parts, {"type": "step-finish"}]
+    export = {"messages": [{"info": {"role": "assistant"}, "parts": step}]}
+    hint = {}
+    output = _make_agent(model_server=POLICY_REF)._session_output(
+        export, AgentObservationBundle(source="opencode"), terminal_metadata=hint
+    )
+    assert [item.content[0].text for item in output if item.type == "message"] == ["4"]
+    entries = [
+        _token_entry("other", [1], [2], {"role": "assistant", "content": other_text}),
+        _token_entry("tagged", [3], [4], {"role": "assistant", "content": _TAGGED_FOUR["text"]}),
+    ]
+    response = {"output": [item.model_dump() for item in output], **hint}
+    built = _assemble("r", entries, "prefix_merging", "m", verified_response=response)
+    attribution = built["metrics"]["terminal_attribution"]
+    assert attribution["call_id"] == winner, attribution
+    if winner is None:
+        assert "terminal_text_source_unknown" in attribution["reason"]
+        assert built[MASK_SAMPLE_KEY] and attribution["chain"] != "delivered"
+    else:
+        assert not built[MASK_SAMPLE_KEY] and attribution["chain"] == "delivered"
+        tokens = [item["generation_token_ids"] for item in built["rebuilt_response"]["output"]]
+        assert tokens == ([[4]] if winner == "tagged" else [[2]])

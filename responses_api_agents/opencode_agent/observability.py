@@ -92,21 +92,35 @@ def split_gym_reasoning(text: str) -> tuple[str | None, str]:
     return match.group(1), text[match.end() :].lstrip()
 
 
+def _model_authored(part: dict) -> bool:
+    return part.get("synthetic") is not True and part.get("ignored") is not True
+
+
+def _has_reasoning_block(part: dict) -> bool:
+    text = part.get("text")
+    return part.get("type") == "text" and isinstance(text, str) and _GYM_REASONING_BLOCK.match(text) is not None
+
+
 def split_reply_metadata(parts: list[dict], answer_index: int, scored_text: str) -> dict[str, str]:
-    """Use the step that emitted this message, even if later steps emitted only reasoning."""
-    original = parts[answer_index]["text"]
-    if not isinstance(original, str) or split_gym_reasoning(original)[0] is None:
-        return {}
-    # Only a complete text reply can match a captured call's own output. A known
-    # split in a mixed step must not fall back to matching the stripped answer.
+    """Bind a split step only when the scored part represents its complete model output."""
+    answer = parts[answer_index]
+    split = _has_reasoning_block(answer)
+    complete = _model_authored(answer)
     for neighbors in (reversed(parts[:answer_index]), parts[answer_index + 1 :]):
         for part in neighbors:
             kind = part.get("type")
             if kind in {"step-start", "step-finish"}:
                 break
-            if kind not in {"reasoning", "snapshot", "patch"}:
-                return terminal_text_metadata(served_text=None, scored_text=scored_text)
-    return terminal_text_metadata(served_text=original, scored_text=scored_text)
+            if kind in {"reasoning", "snapshot", "patch", "compaction", "agent", "retry"}:
+                continue
+            if kind == "text" and not _model_authored(part):
+                continue
+            # The answer may be plain while another text part carried the reasoning block.
+            complete = False
+            split = split or _has_reasoning_block(part)
+    if not split:
+        return {}
+    return terminal_text_metadata(served_text=answer["text"] if complete else None, scored_text=scored_text)
 
 
 def append_opencode_turns(
@@ -186,7 +200,7 @@ def append_opencode_turns(
             if not isinstance(kind, str):
                 unavailable.add(message_id)
                 continue
-            if kind in ("text", "reasoning") and part.get("synthetic") is not True and part.get("ignored") is not True:
+            if kind in ("text", "reasoning") and _model_authored(part):
                 if not isinstance(part.get("text"), str):
                     unavailable.add(message_id)
                     continue
