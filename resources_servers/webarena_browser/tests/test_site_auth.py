@@ -258,3 +258,51 @@ def test_scoped_site_env_temporarily_binds_replica_urls_and_restores(monkeypatch
         assert os.environ["WA_REDDIT"] == "http://sites.test:10000"
     assert os.environ["WA_SHOPPING"] == "http://sites.test:7770"
     assert "WA_REDDIT" not in os.environ
+
+
+def test_webarena_driver_aborts_external_hosts_and_allows_local_sites(tmp_path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from nemo_gym.web import BrowserSessionHandle, WebArtifactStore
+    from resources_servers.webarena_browser.backend import WebArenaBrowserDriver
+    from resources_servers.webarena_browser.config import WebArenaBrowserResourcesServerConfig
+
+    cfg = WebArenaBrowserResourcesServerConfig(
+        name="webarena-browser",
+        host="localhost",
+        port=8010,
+        entrypoint="app.py",
+        domain="agent",
+        headless=False,
+        block_external_hosts=True,
+    )
+    driver = WebArenaBrowserDriver(
+        cfg,
+        "s-ext",
+        WebArtifactStore(tmp_path),
+        BrowserSessionHandle(session_id="s-ext", provider_name="local_process", owner_pid=1),
+    )
+    registered = {}
+
+    class _Ctx:
+        def route(self, pattern, handler):
+            registered[pattern] = handler
+
+    driver._context = _Ctx()
+    driver._install_external_host_blocker({"reddit": "http://127.0.0.1:10000"})
+    handler = registered["**/*"]
+
+    local_route = SimpleNamespace(
+        request=SimpleNamespace(url="http://127.0.0.1:10000/f/memes"), abort=Mock(), continue_=Mock()
+    )
+    handler(local_route)
+    local_route.continue_.assert_called_once()
+    local_route.abort.assert_not_called()
+
+    ext_route = SimpleNamespace(
+        request=SimpleNamespace(url="https://imgur.com/a/deadlink"), abort=Mock(), continue_=Mock()
+    )
+    handler(ext_route)
+    ext_route.abort.assert_called_once_with("connectionrefused")
+    ext_route.continue_.assert_not_called()

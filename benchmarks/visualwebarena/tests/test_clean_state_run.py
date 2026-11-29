@@ -490,3 +490,13 @@ def test_mutating_schedule_applies_resource_locks_and_lpt_priority() -> None:
 
     ordered_site, locks_site = runner._mutating_schedule(by_id, {"1", "2", "3"}, lock_granularity="site")
     assert ordered_site == ["1", "2", "3"] and locks_site == {}
+
+
+def test_read_only_schedule_interleaves_sites_round_robin() -> None:
+    by_id = {
+        "1": {"web_task": {"sites": ["shopping"]}},
+        "2": {"web_task": {"sites": ["shopping"]}},
+        "3": {"web_task": {"sites": ["reddit", "wikipedia"]}},
+        "4": {"web_task": {"sites": ["classifieds"]}},
+    }
+    assert runner._read_only_schedule(by_id, {"1", "2", "3", "4"}) == ["1", "4", "3", "2"]

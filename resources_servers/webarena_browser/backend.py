@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from nemo_gym.web import (
     NAVIGATION_WAIT_UNTIL,
@@ -23,7 +25,13 @@ from nemo_gym.web import (
 )
 from nemo_gym.web.visual_browser import _paste_unicode, _type_browser_text, _url_origin
 from resources_servers.webarena_browser.config import WebArenaBrowserResourcesServerConfig
-from resources_servers.webarena_browser.site_auth import configured_site_urls, login_sites, resolve_start_urls
+from resources_servers.webarena_browser.site_auth import (
+    SITE_URL_ENVS,
+    configured_site_replicas,
+    configured_site_urls,
+    login_sites,
+    resolve_start_urls,
+)
 
 
 LOG = logging.getLogger("nemo_gym.resources_servers.webarena_browser")
@@ -46,8 +54,43 @@ class WebArenaBrowserDriver(VisualBrowserDriver):
     def _should_retry_navigation(self, exc: Exception) -> bool:
         return is_retryable_navigation_transport_error(exc)
 
+    def _allowed_local_hosts(self, site_urls: dict[str, str]) -> frozenset[str]:
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        candidates = list(site_urls.values())
+        for env_name in SITE_URL_ENVS.values():
+            val = os.environ.get(env_name, "").strip()
+            if val:
+                candidates.append(val)
+        for urls in configured_site_replicas(self.config.site_replicas).values():
+            candidates.extend(urls)
+        for url in candidates:
+            host = (urlparse(url).hostname or "").strip().lower()
+            if host:
+                hosts.add(host)
+        return frozenset(hosts)
+
+    def _install_external_host_blocker(self, site_urls: dict[str, str]) -> None:
+        if not self.config.block_external_hosts or self._context is None:
+            return
+        route_fn = getattr(self._context, "route", None)
+        if not callable(route_fn):
+            return
+        allowed = self._allowed_local_hosts(site_urls)
+
+        def _handle(route: Any) -> None:
+            parsed = urlparse(str(route.request.url))
+            if parsed.scheme in {"http", "https"}:
+                host = (parsed.hostname or "").strip().lower()
+                if host and host not in allowed:
+                    route.abort("connectionrefused")
+                    return
+            route.continue_()
+
+        route_fn("**/*", _handle)
+
     def _prepare_task(self, task: WebTask) -> list[str]:
         site_urls = configured_site_urls(task)
+        self._install_external_host_blocker(site_urls)
         login_sites(
             task,
             context=self._context,

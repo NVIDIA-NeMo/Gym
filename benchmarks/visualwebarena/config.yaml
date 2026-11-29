@@ -28,8 +28,14 @@ visualwebarena_environment:
       max_tool_calls: null
       max_scroll_amount: null
       reuse_browser_process: true
-      # Cap per-replica concurrency so fine-grained writers do not overload local site containers.
+      block_external_hosts: true
+      # Cap per-replica concurrency separately for readers vs writers so read-only
+      # waves saturate browser pools while writers avoid overloading local sites.
       max_sessions_by_site:
+        shopping: 12
+        reddit: 16
+        classifieds: 16
+      max_writers_by_site:
         shopping: 6
         reddit: 4
         classifieds: 6

@@ -38,6 +38,8 @@ class WebResourcesServerConfig(BaseResourcesServerConfig):
     # Optional per-replica concurrency cap for local_locks (waits instead of rejecting).
     local_locks_max_sessions_per_site: int | None = Field(default=None, ge=1)
     max_sessions_by_site: dict[str, int] = Field(default_factory=dict)
+    # Optional stricter per-replica cap applied only to state-changing writers.
+    max_writers_by_site: dict[str, int] = Field(default_factory=dict)
     # Optional multi-replica site URLs (e.g. {"shopping": ["http://127.0.0.1:7770", ...]}).
     site_replicas: dict[str, list[str]] = Field(default_factory=dict)
     allowed_benchmarks: list[WebBenchmark] = Field(default_factory=lambda: list(WebBenchmark))
@@ -61,6 +63,13 @@ class WebResourcesServerConfig(BaseResourcesServerConfig):
                 raise ValueError("max_sessions_by_site keys must be non-empty and limits must be at least 1")
             normalized_limits[key] = int(limit)
         self.max_sessions_by_site = normalized_limits
+        normalized_writer_limits: dict[str, int] = {}
+        for site, limit in self.max_writers_by_site.items():
+            key = str(site).strip().lower()
+            if not key or limit < 1:
+                raise ValueError("max_writers_by_site keys must be non-empty and limits must be at least 1")
+            normalized_writer_limits[key] = int(limit)
+        self.max_writers_by_site = normalized_writer_limits
         normalized_replicas: dict[str, list[str]] = {}
         for site, urls in self.site_replicas.items():
             key = str(site).strip().lower()

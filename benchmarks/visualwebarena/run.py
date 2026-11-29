@@ -281,13 +281,40 @@ def _collect_phase(
     raise RuntimeError("phase output has missing or extra task IDs after bounded native resumes")
 
 
+def _interleave_buckets(buckets: list[list[str]]) -> list[str]:
+    """Round-robin interleave non-empty task buckets to avoid head-of-line blocking."""
+    active = [list(bucket) for bucket in buckets if bucket]
+    ordered: list[str] = []
+    idx = 0
+    while active:
+        idx %= len(active)
+        ordered.append(active[idx].pop(0))
+        if not active[idx]:
+            active.pop(idx)
+        else:
+            idx += 1
+    return ordered
+
+
+def _read_only_schedule(by_id: dict[str, dict[str, Any]], ids: set[str]) -> list[str]:
+    """Interleave read-only tasks across sites so every site pool stays busy."""
+    by_site: dict[str, list[str]] = {}
+    for tid in sorted(ids, key=int):
+        sites = [str(s).strip().lower() for s in (by_id[tid]["web_task"].get("sites") or ()) if str(s).strip()]
+        primary = next((s for s in sites if s != "wikipedia"), sites[0] if sites else "other")
+        by_site.setdefault(primary, []).append(tid)
+    # Largest site buckets first for balanced round-robin draining.
+    ordered_buckets = [by_site[site] for site in sorted(by_site, key=lambda s: (-len(by_site[s]), s))]
+    return _interleave_buckets(ordered_buckets)
+
+
 def _mutating_schedule(
     by_id: dict[str, dict[str, Any]],
     ids: set[str],
     *,
     lock_granularity: Literal["resource", "site"],
 ) -> tuple[list[str], dict[str, list[str]]]:
-    """Derive lock keys and LPT dispatch order for ordinary mutating tasks."""
+    """Derive lock keys and site/resource-interleaved LPT dispatch order."""
     if lock_granularity == "site":
         return sorted(ids, key=int), {}
 
@@ -308,20 +335,26 @@ def _mutating_schedule(
         elif sites:
             locks_by_id[tid] = sites
 
-    def priority(tid: str) -> tuple[int, int]:
-        sites = by_id[tid]["web_task"].get("sites") or ()
+    # Longest-processing-time cross-site tasks lead, then interleave serialized
+    # shopping:cart tasks with independent Shopping/Reddit/Classifieds writers so
+    # browser slots never starve waiting behind a contiguous cart block.
+    cross_site: list[str] = []
+    buckets: dict[str, list[str]] = {}
+    for tid in sorted(ids, key=int):
+        sites = [str(s).strip().lower() for s in (by_id[tid]["web_task"].get("sites") or ()) if str(s).strip()]
         locks = locks_by_id.get(tid) or ()
-        # Longest-processing-time first: cross-site tasks (~70-90 avg steps),
-        # then serialized shopping:cart (orders + cart) queue, then remaining mutating tasks.
         if len(sites) > 1:
-            tier = 0
+            cross_site.append(tid)
         elif "shopping:cart" in locks:
-            tier = 1
+            buckets.setdefault("shopping:cart", []).append(tid)
         else:
-            tier = 2
-        return (tier, int(tid))
+            primary = next((s for s in sites if s != "wikipedia"), sites[0] if sites else "other")
+            buckets.setdefault(primary, []).append(tid)
 
-    return sorted(ids, key=priority), locks_by_id
+    ordered_buckets = [
+        buckets[k] for k in sorted(buckets, key=lambda k: (0 if k == "shopping:cart" else 1, -len(buckets[k]), k))
+    ]
+    return cross_site + _interleave_buckets(ordered_buckets), locks_by_id
 
 
 def run(
@@ -423,6 +456,8 @@ def run(
                             raise RuntimeError("site reset ownership changed before ordinary collection")
                 if name == "mutating":
                     ordered_ids, site_locks_by_id = _mutating_schedule(by_id, ids, lock_granularity=lock_granularity)
+                elif name == "read-only" and lock_granularity == "resource":
+                    ordered_ids, site_locks_by_id = _read_only_schedule(by_id, ids), {}
                 else:
                     ordered_ids, site_locks_by_id = sorted(ids, key=int), {}
                 inputs = []

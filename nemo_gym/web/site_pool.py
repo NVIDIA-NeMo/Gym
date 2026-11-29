@@ -138,6 +138,7 @@ class LocalSiteLockPool:
         *,
         max_sessions_per_site: int | None = None,
         max_sessions_by_site: dict[str, int] | None = None,
+        max_writers_by_site: dict[str, int] | None = None,
         site_replicas: dict[str, list[str]] | None = None,
     ) -> None:
         if max_sessions_per_site is not None and max_sessions_per_site < 1:
@@ -149,6 +150,12 @@ class LocalSiteLockPool:
             if not key or limit < 1:
                 raise ValueError("max_sessions_by_site keys must be non-empty and limits must be at least 1")
             self._site_limits[key] = int(limit)
+        self._writer_limits: dict[str, int] = {}
+        for site, limit in (max_writers_by_site or {}).items():
+            key = str(site).strip().lower()
+            if not key or limit < 1:
+                raise ValueError("max_writers_by_site keys must be non-empty and limits must be at least 1")
+            self._writer_limits[key] = int(limit)
         self._replicas: dict[str, tuple[str, ...]] = {}
         for site, urls in (site_replicas or {}).items():
             key = str(site).strip().lower()
@@ -160,6 +167,7 @@ class LocalSiteLockPool:
         self._readers: Counter[str] = Counter()
         self._writers: set[str] = set()
         self._replica_sessions: Counter[tuple[str, int]] = Counter()
+        self._replica_writers: Counter[tuple[str, int]] = Counter()
         self._active: dict[str, _LocalLeaseState] = {}
 
     async def acquire(self, session_id: str, task: WebTask) -> SiteLease:
@@ -191,6 +199,8 @@ class LocalSiteLockPool:
                 self._writers.update(scoped_locks)
             replica_pairs = tuple(sorted(chosen.items()))
             self._replica_sessions.update(replica_pairs)
+            if access == "writer":
+                self._replica_writers.update(replica_pairs)
             self._active[lease_id] = _LocalLeaseState(locks=scoped_locks, replicas=replica_pairs, access=access)
 
         metadata: dict[str, Any] = {
@@ -223,6 +233,10 @@ class LocalSiteLockPool:
                 self._replica_sessions[replica_key] -= 1
                 if self._replica_sessions[replica_key] <= 0:
                     del self._replica_sessions[replica_key]
+                if state.access == "writer":
+                    self._replica_writers[replica_key] -= 1
+                    if self._replica_writers[replica_key] <= 0:
+                        del self._replica_writers[replica_key]
             self._condition.notify_all()
 
     async def health(self) -> dict[str, Any]:
@@ -290,6 +304,7 @@ class LocalSiteLockPool:
             replicas = self._replicas.get(site, ())
             replica_count = len(replicas) if len(replicas) > 1 else 1
             limit = self._site_limit(site)
+            writer_limit = self._writer_limits.get(site) if access == "writer" else None
             candidates = (
                 [0]
                 if (pin_primary or replica_count == 1)
@@ -299,6 +314,8 @@ class LocalSiteLockPool:
             selected_replica: int | None = None
             for replica in candidates:
                 if limit is not None and self._replica_sessions[(site, replica)] >= limit:
+                    continue
+                if writer_limit is not None and self._replica_writers[(site, replica)] >= writer_limit:
                     continue
                 trial = {site: replica}
                 scoped = tuple(self._scope_lock(lock, trial, physical_sites) for lock in site_locks)

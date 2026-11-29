@@ -185,3 +185,48 @@ async def test_local_site_pool_distributes_across_replicas_and_pins_protected_to
     assert prot.metadata["site_urls"] == {"shopping": "http://127.0.0.1:7770"}
     assert prot.metadata["replicas"] == {"shopping": 0}
     await pool.release(prot, healthy=True)
+
+
+@pytest.mark.asyncio
+async def test_local_site_pool_decouples_reader_and_writer_limits() -> None:
+    pool = LocalSiteLockPool(max_sessions_by_site={"reddit": 3}, max_writers_by_site={"reddit": 1})
+
+    r1 = await pool.acquire(
+        "r1", WebTask(benchmark=WebBenchmark.VISUALWEBARENA, task_id="1", sites=["reddit"], mutation_class="read_only")
+    )
+    r2 = await pool.acquire(
+        "r2", WebTask(benchmark=WebBenchmark.VISUALWEBARENA, task_id="2", sites=["reddit"], mutation_class="read_only")
+    )
+    r3 = await pool.acquire(
+        "r3", WebTask(benchmark=WebBenchmark.VISUALWEBARENA, task_id="3", sites=["reddit"], mutation_class="read_only")
+    )
+    for lease in (r1, r2, r3):
+        await pool.release(lease, healthy=True)
+
+    w1 = await pool.acquire(
+        "w1",
+        WebTask(
+            benchmark=WebBenchmark.VISUALWEBARENA,
+            task_id="10",
+            sites=["reddit"],
+            site_locks=["reddit:task:10"],
+            mutation_class="state_changing",
+        ),
+    )
+    w2_wait = asyncio.create_task(
+        pool.acquire(
+            "w2",
+            WebTask(
+                benchmark=WebBenchmark.VISUALWEBARENA,
+                task_id="11",
+                sites=["reddit"],
+                site_locks=["reddit:task:11"],
+                mutation_class="state_changing",
+            ),
+        )
+    )
+    await asyncio.sleep(0)
+    assert not w2_wait.done()
+    await pool.release(w1, healthy=True)
+    w2 = await asyncio.wait_for(w2_wait, timeout=1)
+    await pool.release(w2, healthy=True)

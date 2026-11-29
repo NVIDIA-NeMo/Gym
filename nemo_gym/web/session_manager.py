@@ -979,6 +979,7 @@ class WebSessionManager:
             return LocalSiteLockPool(
                 max_sessions_per_site=config.local_locks_max_sessions_per_site,
                 max_sessions_by_site=config.max_sessions_by_site,
+                max_writers_by_site=config.max_writers_by_site,
                 site_replicas=cls._resolve_site_replicas(config),
             )
         if config.site_pool_mode == "site_limits":
