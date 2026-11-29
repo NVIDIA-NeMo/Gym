@@ -90,11 +90,10 @@ nl2repobench_opencode_sandboxed_agent:
       # OpenHands' StuckDetector (it ends a run whose agent repeats itself: same action and result 4 times, same
       # failing action 3 times, an A-B-A-B-A-B alternation, 3 identical replies, 10 compactions in a row).
       stuck_detector: true
-      # These two options exist for the published runs' task images: some carry a builder's proxy settings that OpenCode
-      # would honor (a dead proxy fails every model call), and some run as a user without a writable home. Both are off by
-      # default in the agent, so they are set here for this preset only.
+      # The published runs dropped the proxy variables on every run (some task images carry a builder's proxy that
+      # OpenCode would honor, and a dead proxy fails every model call). It is off by default in the agent, so it is set
+      # here; opencode_data_home_in_tmp stays off, as in those runs.
       opencode_unset_proxy_env: true
-      opencode_data_home_in_tmp: true
       # The prompt goes to `opencode run` on stdin: as an argument OpenCode wraps any text containing a space in
       # literal double quotes, so the model saw the task prompt quoted. Every nudge resume pipes its text the same way.
       opencode_query_via_stdin: true
