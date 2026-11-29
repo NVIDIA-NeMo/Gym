@@ -12,6 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# _monologue_stuck adapts StuckDetector._is_stuck_monologue from OpenHands 0.56.0
+# (https://github.com/OpenHands/OpenHands/blob/0.56.0/openhands/controller/stuck.py,
+# commit 81f73ee91d4b4fb645b48ca99f1e559c6e058118), MIT License, Copyright (c) 2025.
 
 import asyncio
 import base64
@@ -1376,12 +1380,15 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         return env
 
     def _require_resume_evidence(self, resumed: Any) -> None:
-        """A resume that exited cleanly is accepted on its own output, not on the first launch's: the combined text would
-        otherwise carry the first run's completion marker and plugin receipts over a resume that printed nothing."""
-        if getattr(resumed, "return_code", None) != 0 or getattr(resumed, "error_type", None) is not None:
-            return
+        """A resume is accepted on its own output, not on the first launch's: the combined text would otherwise carry the
+        first run's completion marker and plugin receipts over a resume that printed nothing. Every resume that ran (a
+        clean exit, a non-zero exit or its deadline) must show the plugin receipts, as the first launch must; a clean
+        exit must also print the completion marker."""
+        return_code, error_type = getattr(resumed, "return_code", None), getattr(resumed, "error_type", None)
+        if error_type not in (None, "timeout"):
+            return  # a provider failure: the caller reports it under the provider's failure kind
         stdout, stderr = getattr(resumed, "stdout", "") or "", getattr(resumed, "stderr", "") or ""
-        if "OpenCode run finished" not in stdout:
+        if return_code == 0 and error_type is None and "OpenCode run finished" not in stdout:
             raise NgFailureEvent(
                 boundary="harness",
                 failure_kind=AGENT_ROUTE_FAILED,
@@ -1449,6 +1456,13 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     command="export PATH=$HOME/.opencode/bin:$PATH && opencode session list --format json",
                     env=session_env,
                 )
+                if listed.error_type is not None:  # most providers return a failure instead of raising it
+                    raise NgFailureEvent(
+                        boundary="harness",
+                        failure_kind=AGENT_ROUTE_FAILED,
+                        operation="opencode.session_list",
+                        failure_reason=command_failure_reason("Failed to list OpenCode sessions", listed),
+                    )
                 session_id = _extract_opencode_session_id(listed.stdout or "")
                 exported = await sandbox.exec(
                     command=(
@@ -1457,6 +1471,13 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     ),
                     env=session_env,
                 )
+                if exported.error_type is not None:
+                    raise NgFailureEvent(
+                        boundary="harness",
+                        failure_kind=AGENT_ROUTE_FAILED,
+                        operation="opencode.export",
+                        failure_reason=command_failure_reason("Failed to export the OpenCode session", exported),
+                    )
                 if exported.return_code != 0:
                     break
                 with tempfile.TemporaryDirectory(prefix="nemo-gym-opencode-nudge-") as tmp:
@@ -2242,7 +2263,10 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         result_stderr = (result.stderr if result else "") or ""
         opencode_finished = False
         if len(stdout_parts) > 1:
-            opencode_finished = "OpenCode run finished" in stdout_parts[1]
+            # The last exec decides: a resume that failed after a finished first run is not a finished run.
+            opencode_finished = (
+                "OpenCode run finished" in stdout_parts[1] and result.return_code == 0 and result.error_type is None
+            )
 
         if collect_observations and observations is not None:
             agent_sandbox_observation = self._agent_sandbox_observation(
