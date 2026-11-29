@@ -62,6 +62,8 @@ finance_agent_v2_resources_server:
       # must_pass (1.0 only when every must_pass criterion passes), or
       # binary (judge the answer against expected_answer; rubric unused).
       reward_mode: partial_credit
+      # Training-only shaping for failed and repeated tool calls; see the README.
+      tool_error_penalty: null
       judge_prompt_template_fpath: prompt_templates/finance_agent_v2_judge.yaml
 
       # Caches raw upstream responses, so a hit is byte-identical to a live call.

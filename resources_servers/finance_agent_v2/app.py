@@ -40,9 +40,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from types import SimpleNamespace
-from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
+from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
 
 import yaml
 from fastapi import Body, FastAPI
@@ -58,7 +59,7 @@ from finance_agent.tools import (
     SubmitFinalResult,
     TavilyWebSearch,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.requests import Request
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json
@@ -120,6 +121,37 @@ _MAX_FAILED_REPLY_SAMPLES = 3
 _FAILED_REPLY_SAMPLE_CHARS = 600
 _SUBMIT_TOOL = "submit_final_result"
 _DATE_CAPPED_TOOLS = frozenset({"web_search", "edgar_search", "price_history"})
+_TRANSIENT_TOOL_ERROR = r"\b(?:429|5\d\d), message=|HTTP (?:429|5\d\d)\b|(?i:rate.?limit|timed? ?out)"
+
+
+class ToolErrorPenaltyConfig(BaseModel, extra="forbid"):
+    """Training-only reward shaping for failed and repeated tool calls."""
+
+    invalid_tool_call_penalty: float = Field(default=-0.05, le=0, allow_inf_nan=False)
+    duplicate_tool_call_penalty: float = Field(
+        default=-0.02,
+        le=0,
+        allow_inf_nan=False,
+        description="Applied when a successful call repeats the session's previous call exactly.",
+    )
+    invalid_tool_call_names: Optional[List[str]] = Field(
+        default=None, description="Tools whose failed calls are penalized; null means every tool."
+    )
+    exempt_error_pattern: Optional[str] = Field(
+        default=_TRANSIENT_TOOL_ERROR,
+        description="Regex searched in a failed call's error. Matching failures (rate limits, upstream "
+        "outages) are not penalized, and the call after one is never a duplicate.",
+    )
+
+    @field_validator("exempt_error_pattern")
+    @classmethod
+    def _valid_pattern(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            try:
+                re.compile(value)
+            except re.error as error:
+                raise ValueError(f"Invalid exempt_error_pattern: {error}") from error
+        return value
 
 
 class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
@@ -285,6 +317,12 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
         "criterion is still judged, and a rubric with no must_pass criteria is scored as all_pass. "
         "binary: ignores the rubric and judges the answer against the row's expected_answer as a "
         "single criterion, 1.0 when it matches, else 0.0.",
+    )
+    tool_error_penalty: Optional[ToolErrorPenaltyConfig] = Field(
+        default=None,
+        description="Training-only. When set, failed and repeated tool calls lower a judge-graded reward in "
+        "proportion to it: reward = score + score * max(-1, sum of penalties), so it never drops below 0. "
+        "Not applied with frontier_finance_grader.",
     )
 
     # --- FrontierFinance grading ---------------------------------------------
@@ -457,6 +495,11 @@ class FinanceAgentV2VerifyResponse(BaseVerifyResponse):
     # Set when scoring could not complete (no rubric, or an unresolved criterion), so
     # a judge failure is filterable rather than read as a genuine miss.
     judge_error: Optional[str] = None
+    # Set only with tool_error_penalty: the judge-graded score before shaping, and what shaping took off it.
+    base_reward: Optional[float] = None
+    tool_penalty: Optional[float] = None
+    tool_error_count: Optional[int] = None
+    duplicate_tool_call_count: Optional[int] = None
 
 
 # ============================================================================
@@ -505,6 +548,9 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         self._tools_running: Dict[str, int] = {}
         self._tools_busy_since: Dict[str, float] = {}
         self._tool_limits_hit: Dict[str, str] = {}
+        self._tool_errors: Dict[str, int] = {}
+        self._duplicate_tool_calls: Dict[str, int] = {}
+        self._last_tool_calls: Dict[str, str] = {}
         self._frontier_finance_grader: Optional[FrontierFinanceGrader] = (
             FrontierFinanceGrader(self, self.config.frontier_finance_grader)
             if self.config.frontier_finance_grader
@@ -720,6 +766,9 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             self._tools_running,
             self._tools_busy_since,
             self._tool_limits_hit,
+            self._tool_errors,
+            self._duplicate_tool_calls,
+            self._last_tool_calls,
         ):
             state.pop(session_id, None)
 
@@ -846,9 +895,47 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             output = await tool.execute(args, state, logger)
         except Exception as e:  # noqa: BLE001 — surface as a tool error, never 500 the agent
             logger.warning("Tool '%s' raised %s: %s", tool_name, type(e).__name__, e)
-            return {"results": json.dumps({"error": f"{type(e).__name__}: {e}"})}
+            error = f"{type(e).__name__}: {e}"
+            self._record_tool_outcome(session_id, tool_name, args, error)
+            return {"results": json.dumps({"error": error})}
 
+        self._record_tool_outcome(session_id, tool_name, args, getattr(output, "error", None))
         return {"results": output.output}
+
+    def _record_tool_outcome(self, session_id: str, tool_name: str, args: dict, error: Optional[str]) -> None:
+        penalty = self.config.tool_error_penalty
+        if penalty is None or session_id not in self._tool_call_counts:
+            return
+        call = f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}"
+        previous = self._last_tool_calls.get(session_id)
+        self._last_tool_calls[session_id] = call
+        if error:
+            if penalty.exempt_error_pattern and re.search(penalty.exempt_error_pattern, str(error)):
+                self._last_tool_calls.pop(session_id)
+            elif penalty.invalid_tool_call_names is None or tool_name in penalty.invalid_tool_call_names:
+                self._tool_errors[session_id] = self._tool_errors.get(session_id, 0) + 1
+        elif call == previous:
+            self._duplicate_tool_calls[session_id] = self._duplicate_tool_calls.get(session_id, 0) + 1
+
+    def _tool_outcomes(self, session_id: str) -> Optional[Tuple[int, int]]:
+        if self.config.tool_error_penalty is None or session_id not in self._tool_call_counts:
+            return None
+        return self._tool_errors.get(session_id, 0), self._duplicate_tool_calls.get(session_id, 0)
+
+    def _shape_reward(self, reward: float, outcomes: Optional[Tuple[int, int]]) -> Dict[str, Any]:
+        penalty = self.config.tool_error_penalty
+        if penalty is None or outcomes is None:
+            return {"reward": reward}
+        errors, duplicates = outcomes
+        cost = errors * penalty.invalid_tool_call_penalty + duplicates * penalty.duplicate_tool_call_penalty
+        tool_penalty = max(0.0, reward) * max(-1.0, cost)
+        return {
+            "reward": reward + tool_penalty,
+            "base_reward": reward,
+            "tool_penalty": tool_penalty,
+            "tool_error_count": errors,
+            "duplicate_tool_call_count": duplicates,
+        }
 
     # ------------------------------------------------------------------
     # Retrieval LLM call (used by RetrieveInformation via the shim)
@@ -1203,6 +1290,7 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         """
         session_id = request.session.get(SESSION_ID_KEY)
         tool_usage = self._tool_usage(session_id) if session_id else {}
+        tool_outcomes = self._tool_outcomes(session_id) if session_id else None
         if session_id:
             self._end_session(session_id)
 
@@ -1318,7 +1406,7 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
 
         return FinanceAgentV2VerifyResponse(
             **body.model_dump(),
-            reward=reward,
+            **self._shape_reward(reward, tool_outcomes),
             rubric_judgements=list(judgements),
             **scores,
             judge_error=judge_error,

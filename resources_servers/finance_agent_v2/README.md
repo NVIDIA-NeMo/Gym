@@ -383,6 +383,25 @@ final answer: a long worked solution invites the judge to grade intermediate
 steps. The `rubric_*` fields then describe that one criterion, and a row with no
 `expected_answer` scores 0 with `judge_error` set.
 
+For training, `tool_error_penalty` lowers the judge-graded reward for failed and
+repeated tool calls, following the tool-reward adapters'
+`invalid_tool_call_penalty` and `duplicate_tool_call_penalty`. Without it, a
+malformed call costs nothing: the tool returns an error, the model retries, and
+the answer scores the same. A call has failed when the tool reports an error or
+raises. A duplicate is a successful call identical to the session's previous one.
+The penalties are summed and scaled by the score, so the reward is
+`score + score * max(-1, sum)` and never drops below 0. Leave it unset (the
+default) for evaluation.
+
+```yaml
+tool_error_penalty:
+  invalid_tool_call_penalty: -0.05
+  duplicate_tool_call_penalty: -0.02
+  invalid_tool_call_names: null  # every tool; or a list such as [edgar_search, retrieve_information]
+  # Failures matching this regex (rate limits, upstream 5xx, timeouts) are not penalized.
+  exempt_error_pattern: '\b(?:429|5\d\d), message=|HTTP (?:429|5\d\d)\b|(?i:rate.?limit|timed? ?out)'
+```
+
 | Field | Meaning |
 |---|---|
 | `reward` | Partial Credit — the weighted pass fraction, zeroed by any failed dealbreaker; with `reward_mode: all_pass` or `binary`, `rubric_all_pass` as 1.0/0.0; with `must_pass`, 1.0 when `rubric_dealbreakers_failed` is 0 |
@@ -394,6 +413,8 @@ steps. The `rubric_*` fields then describe that one criterion, and a row with no
 | `rubric_unresolved` | criteria that never got enough parsable verdicts |
 | `rubric_judgements[]` | per-criterion votes, evidence, weights used, and sampled failed replies |
 | `judge_error` | set when scoring could not complete — **filter these out rather than reading them as zeros** |
+| `base_reward` / `tool_penalty` | with `tool_error_penalty`: the score before shaping, and the (negative) amount shaping added |
+| `tool_error_count` / `duplicate_tool_call_count` | with `tool_error_penalty`: the penalized failed calls and duplicates |
 
 A criterion the judge never resolved is a judge failure, not a miss, so it scores
 `null` rather than `0` and flags the row via `judge_error`. It still weighs as

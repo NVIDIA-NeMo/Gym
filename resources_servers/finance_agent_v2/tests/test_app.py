@@ -1391,3 +1391,84 @@ class TestAggregateMetrics:
         # Dealbreakers explain most of the gap between weighted and gated scores.
         assert key["rubric/dealbreakers_failed"] == 4
         assert "rubric/parse_failures" not in key
+
+
+# ============================================================================
+# Tool error penalty
+# ============================================================================
+
+
+class TestToolErrorPenalty:
+    @staticmethod
+    async def _seeded(script: dict, **penalty):
+        server, _ = _rubric_server(script, tool_error_penalty=penalty)
+        await server.seed_session(_mock_request(), MagicMock(as_of_date=None))
+        return server
+
+    @pytest.mark.asyncio
+    async def test_off_by_default(self) -> None:
+        server, _ = _rubric_server({_C1: [1, 1, 1], _C2: [1, 1, 1]})
+        await server.seed_session(_mock_request(), MagicMock(as_of_date=None))
+        await server._dispatch_tool("calculator", _mock_request(), {"expression": "1+"})
+        res = await server.verify(_mock_request(), _submitted_request(_rubric(_C1, _C2)))
+
+        assert res.reward == 1.0
+        assert (res.base_reward, res.tool_penalty, res.tool_error_count) == (None, None, None)
+
+    @pytest.mark.asyncio
+    async def test_failed_and_repeated_calls_scale_with_the_score(self) -> None:
+        server = await self._seeded({_C1: [1, 1, 1], _C2: [0, 0, 0], _C3: [1, 1, 1]})
+        req = _mock_request()
+        await server._dispatch_tool("retrieve_information", req, {"prompt": "no placeholder here"})
+        await server._dispatch_tool("calculator", req, {"expression": "1+"})
+        await server._dispatch_tool("calculator", req, {"expression": "2*3"})
+        await server._dispatch_tool("calculator", req, {"expression": "2*3"})
+        res = await server.verify(req, _submitted_request(_rubric(_C1, _C2, _C3)))
+
+        assert (res.tool_error_count, res.duplicate_tool_call_count) == (2, 1)
+        assert res.base_reward == pytest.approx(2 / 3)
+        assert res.tool_penalty == pytest.approx(2 / 3 * -0.12)
+        assert res.reward == pytest.approx(2 / 3 * 0.88)
+
+    @pytest.mark.asyncio
+    async def test_reward_never_drops_below_zero(self) -> None:
+        server = await self._seeded({_C1: [1, 1, 1]}, invalid_tool_call_penalty=-0.5)
+        for _ in range(3):
+            await server._dispatch_tool("calculator", _mock_request(), {"expression": "1+"})
+        res = await server.verify(_mock_request(), _submitted_request(_rubric(_C1)))
+
+        assert res.reward == 0.0
+        assert res.tool_penalty == -1.0
+
+    @pytest.mark.asyncio
+    async def test_only_listed_tools_are_penalized(self) -> None:
+        server = await self._seeded({_C1: [1, 1, 1]}, invalid_tool_call_names=["retrieve_information"])
+        await server._dispatch_tool("calculator", _mock_request(), {"expression": "1+"})
+        res = await server.verify(_mock_request(), _submitted_request(_rubric(_C1)))
+
+        assert res.tool_error_count == 0
+        assert res.reward == 1.0
+
+    @pytest.mark.asyncio
+    async def test_transient_failures_are_exempt_and_reset_duplicates(self) -> None:
+        server = await self._seeded({_C1: [1, 1, 1]})
+        args = {"query": "apple 10-k"}
+        server._record_tool_outcome(_TEST_SESSION_ID, "web_search", args, None)
+        server._record_tool_outcome(_TEST_SESSION_ID, "web_search", args, "429, message='Too Many Requests'")
+        server._record_tool_outcome(_TEST_SESSION_ID, "web_search", args, None)
+        server._record_tool_outcome(_TEST_SESSION_ID, "edgar_search", {}, "Retrieval LLM HTTP 503: busy")
+
+        assert server._tool_outcomes(_TEST_SESSION_ID) == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_invented_page_failures_are_penalized(self) -> None:
+        server = await self._seeded({_C1: [1, 1, 1]})
+        server._record_tool_outcome(
+            _TEST_SESSION_ID, "parse_html_page", {"url": "https://sec.gov/x"}, "404, message='Not Found'"
+        )
+
+        assert server._tool_outcomes(_TEST_SESSION_ID) == (1, 0)
+
+    def test_invalid_exempt_pattern_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            _make_server(tool_error_penalty={"exempt_error_pattern": "("})
