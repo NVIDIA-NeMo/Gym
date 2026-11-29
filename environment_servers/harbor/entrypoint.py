@@ -262,6 +262,8 @@ class HarborEntrypointMixin:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "run.sh"
             path.write_text(entrypoint_script(argv))
+            # Providers that copy the file keep its mode, which the host's umask may have made private.
+            path.chmod(0o644)
             await sandbox.upload(path, f"{ENTRYPOINT_DIR}/run.sh")
         command = f"sh {ENTRYPOINT_DIR}/run.sh >{ENTRYPOINT_LOG} 2>&1 </dev/null"
         if _is_root(user):

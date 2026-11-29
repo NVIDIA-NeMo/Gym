@@ -8,8 +8,10 @@ entrypoint log collection and the user the entrypoint runs as.
 
 import asyncio
 import json
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -267,6 +269,28 @@ class TestEntrypoint:
         # The entrypoint's exec was cancelled before the sandbox was stopped, and nothing stays owned.
         assert sandbox.launch_cancelled_before_stop is True and sandbox.stopped
         assert not server._sandboxes and not server._sessions
+
+    @pytest.mark.parametrize("restrictive_umask", [0o027, 0o077])
+    async def test_generated_run_script_is_world_readable_under_restrictive_umask(
+        self, tmp_path, monkeypatch, restrictive_umask
+    ):
+        recorded_modes: dict[str, int] = {}
+
+        class ModeRecordingSandbox(EntrypointSandbox):
+            async def upload(self, local_path, remote_path):
+                recorded_modes[str(remote_path)] = stat.S_IMODE(Path(local_path).stat().st_mode)
+                await super().upload(local_path, remote_path)
+
+        server, task, sandbox = self.entrypoint_server(
+            tmp_path, monkeypatch, sandbox=ModeRecordingSandbox(), toml=HEALTHCHECK_TOML
+        )
+        previous = os.umask(restrictive_umask)
+        try:
+            response = await run_episode(server, task)
+        finally:
+            os.umask(previous)
+        assert response.failure is None, response.failure
+        assert recorded_modes.get(f"{ENTRYPOINT_DIR}/run.sh") == 0o644
 
     @pytest.mark.parametrize(
         "record",
