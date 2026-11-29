@@ -426,7 +426,8 @@ _UPSTREAM_PACKAGE_FILES = (
 # Files at the workspace root that would run inside the grading session (PYTHONPATH=/workspace puts the root first on
 # sys.path, and pytest loads a root conftest.py): an agent-written pytest.py, sitecustomize.py, usercustomize.py,
 # *.pth or conftest.py could rewrite outcomes or print a summary line both parsers trust. Upstream's grader does not
-# delete them; this one does, so `reward` can differ from upstream's only for a run that wrote one.
+# delete them, and agents do write a root conftest.py for their own tests (about 1-2% of rows in our upstream runs), so
+# deleting them changes `reward` for those rows: it is opt-in (remove_agent_hook_files).
 _AGENT_HOOK_FILES = ("pytest.py", "sitecustomize.py", "usercustomize.py", "*.pth", "conftest.py")
 _UPSTREAM_STAGE_DIR = "/tmp/nl2repobench_agent_workspace"
 _UPSTREAM_PASSED_RE = re.compile(r"(\d+) passed")
@@ -440,6 +441,8 @@ def _upstream_restore_command(
     tar_path: str = "/tmp/workspace.tar.gz",
     workspace: str = "/workspace",
     stage: str = _UPSTREAM_STAGE_DIR,
+    *,
+    remove_agent_hook_files: bool = False,
 ) -> str:
     """Extract the agent tar to a staging dir, apply upstream's deletions, then overlay it onto the workspace.
 
@@ -460,7 +463,12 @@ def _upstream_restore_command(
         # `-type l` too: find does not follow links, so -delete removes the link itself. Left in, an agent's setup.py
         # symlink would replace the image's real packaging file in the overlay below.
         f"find {stage} \\( -type f -o -type l \\) \\( {names} \\) -delete; "
-        f"find {stage} -maxdepth 1 \\( -type f -o -type l \\) \\( {hooks} \\) -delete; {remove_tests}"
+        + (
+            f"find {stage} -maxdepth 1 \\( -type f -o -type l \\) \\( {hooks} \\) -delete; "
+            if remove_agent_hook_files
+            else ""
+        )
+        + f"{remove_tests}"
         f"tar -C {stage} -cf - . | tar -C {shlex.quote(workspace)} -xf -"
     )
 
@@ -548,6 +556,10 @@ class NL2RepoBenchResourcesServerConfig(BaseResourcesServerConfig):
     # Tasks whose clean_reward is None (left out of mean/clean_reward): targets no scrub can remove. Defaults to the
     # upstream tasks vendored inside pip/setuptools; set [] or another list for other task sets. Added 2026-11-02.
     clean_exclude_tasks: list[str] = Field(default_factory=lambda: list(_UPSTREAM_VENDORED_TARGETS))
+    # grading_protocol=upstream: also delete an agent-written root pytest.py, sitecustomize.py, usercustomize.py, *.pth
+    # or conftest.py before grading, so none runs inside the grading session (see _AGENT_HOOK_FILES). Off by default:
+    # upstream keeps them, and the official `reward` stays comparable with upstream and with earlier runs.
+    remove_agent_hook_files: bool = False
     # no_internet_preinstalled only: grade in verify_image_override instead of the agent's task image. Needed when the task
     # image ships the reference repo under /workspace (the verifier extracts the agent workspace over /workspace without
     # wiping it). Off by default. Added 2026-10-24.
@@ -1313,7 +1325,11 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         upstream = self.config.grading_protocol == "upstream"
         if upstream:
             extract_result = await sandbox.exec(
-                _upstream_restore_command(task.test_files.files), cwd="/", timeout_s=300
+                _upstream_restore_command(
+                    task.test_files.files, remove_agent_hook_files=self.config.remove_agent_hook_files
+                ),
+                cwd="/",
+                timeout_s=300,
             )
         else:
             extract_result = await sandbox.exec("tar xzf /tmp/workspace.tar.gz -C /workspace", timeout_s=300)

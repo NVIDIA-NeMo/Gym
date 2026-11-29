@@ -490,6 +490,27 @@ def test_upstream_restore_command_deletes_agent_packaging_and_tests_but_keeps_im
     assert not (image_ws / "pkg" / "setup.cfg").exists()
 
 
+def test_by_default_the_agents_root_files_are_kept_as_upstream_grades_them(tmp_path: Path) -> None:
+    """Off by default: an agent's own root conftest.py (agents write one for their tests) is graded as upstream does,
+    so the official reward stays comparable with upstream and with earlier runs."""
+    image_ws = tmp_path / "workspace"
+    image_ws.mkdir()
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    (agent / "conftest.py").write_text("agent fixtures", encoding="utf-8")
+    tar_path = tmp_path / "workspace.tar.gz"
+    subprocess.run(["tar", "czf", str(tar_path), "-C", str(agent), "."], check=True)
+
+    command = app_module._upstream_restore_command(
+        [], tar_path=str(tar_path), workspace=str(image_ws), stage=str(tmp_path / "stage")
+    )
+    result = subprocess.run(command, shell=True, capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+    assert (image_ws / "conftest.py").read_text(encoding="utf-8") == "agent fixtures"
+    assert "-maxdepth 1" not in command
+
+
 def test_upstream_restore_command_deletes_agent_hooks_that_would_run_inside_grading(tmp_path: Path) -> None:
     """With PYTHONPATH=/workspace, a root pytest.py, sitecustomize.py, usercustomize.py, *.pth or conftest.py of the
     agent would run inside the grading session. They are dropped; nested files and the image's own are untouched."""
@@ -506,7 +527,11 @@ def test_upstream_restore_command_deletes_agent_hooks_that_would_run_inside_grad
     subprocess.run(["tar", "czf", str(tar_path), "-C", str(agent), "."], check=True)
 
     command = app_module._upstream_restore_command(
-        [], tar_path=str(tar_path), workspace=str(image_ws), stage=str(tmp_path / "stage")
+        [],
+        tar_path=str(tar_path),
+        workspace=str(image_ws),
+        stage=str(tmp_path / "stage"),
+        remove_agent_hook_files=True,
     )
     result = subprocess.run(command, shell=True, capture_output=True, text=True)
 

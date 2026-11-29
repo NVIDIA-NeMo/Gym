@@ -62,9 +62,11 @@ snapshot instead of `git diff`:
    before the row is masked.
 4. The tarball is uploaded and restored into `/workspace`. With `grading_protocol: gym_strict` (the server's default; the shipped benchmark configs set `upstream`) it is
    extracted as is; with `upstream` the agent's packaging files and its files at the held-out test paths are deleted
-   first, as NL2RepoBench's own post-processor does. Unlike upstream, a `pytest.py`, `sitecustomize.py`,
-   `usercustomize.py`, `*.pth` or `conftest.py` at the workspace root is deleted too: with `PYTHONPATH=/workspace` they
-   would run inside the grading session and could rewrite outcomes.
+   first, as NL2RepoBench's own post-processor does. With `remove_agent_hook_files: true` (off by default, as upstream),
+   a `pytest.py`, `sitecustomize.py`, `usercustomize.py`, `*.pth` or `conftest.py` at the workspace root is deleted
+   too: with `PYTHONPATH=/workspace` they run inside the grading session and could rewrite outcomes. Agents do write a
+   root `conftest.py` for their own tests (about 1-2% of rows in our upstream runs), so turning it on changes `reward`
+   for those rows.
 5. The task's `test_commands.json` commands (e.g. `pip install -e .` followed by a `pytest` invocation) are run in
    `/workspace`. Under `gym_strict`, if a non-final command (typically an install step) fails, the remaining commands
    are skipped, `verifier_error` records which one failed, and the row is `evaluation_completed=True` with
@@ -81,6 +83,9 @@ snapshot instead of `git diff`:
   the reference project can pass the held-out tests, including under `no_internet_preinstalled` and `block_target_v2`.
   Treat every mode other than `official` as an upper bound that narrows the leak, not as leak-proof. Denying egress in
   the verifier needs a check that each task's install commands work offline; that has not been done.
+- By default, as upstream, an agent's root `conftest.py`, `pytest.py`, `sitecustomize.py`, `usercustomize.py` or
+  `*.pth` runs inside the grading session and could change outcomes; set `remove_agent_hook_files: true` to delete them
+  before grading (for training rewards, for example).
 - `reward` follows upstream's parser, which sums every "N passed" line, so tests that print pytest summaries inflate it.
   It is not safe as a training reward; use `clean_reward` for that, and note it is `None` for tasks whose implementation
   ships inside the task image's pip or setuptools.
