@@ -484,7 +484,7 @@ def test_mutating_schedule_applies_resource_locks_and_lpt_priority() -> None:
     }
     ordered, locks = runner._mutating_schedule(by_id, {"1", "2", "3"}, lock_granularity="resource")
     assert ordered == ["3", "2", "1"]
-    assert locks["2"] == ["shopping:orders"]
+    assert locks["2"] == ["shopping:cart"]
     assert locks["1"] == ["shopping:task:1"]
     assert locks["3"] == ["reddit:task:3", "shopping:task:3"]
 

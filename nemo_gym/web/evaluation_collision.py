@@ -296,7 +296,8 @@ def derive_resource_site_locks(
     adapters = (collision_plan or {}).get("snapshot_adapters") or {}
 
     if "shopping_orders" in adapters:
-        locks.add("shopping:orders")
+        # Orders check out from the same Magento cart mutated by /checkout/cart tasks.
+        locks.add("shopping:cart")
         covered_sites.add("shopping")
 
     reviews = adapters.get("shopping_reviews")
@@ -311,7 +312,12 @@ def derive_resource_site_locks(
 
     for spec in (adapters.get("program_html") or {}).get("targets", ()):
         target = spec.get("target") or {}
-        site = _site_from_url(target.get("url"), normalized_sites)
+        url = str(target.get("url") or "")
+        site = _site_from_url(url, normalized_sites)
+        if site == "shopping" and "/checkout/cart" in url:
+            locks.add("shopping:cart")
+            covered_sites.add("shopping")
+            continue
         key = str(spec.get("key") or snapshot_target_key(target))
         if site:
             locks.add(f"{site}:target:{key}")
@@ -336,6 +342,10 @@ def derive_resource_site_locks(
             continue
         site = _site_from_url(url, normalized_sites)
         if not site or site in _READ_ONLY_SITES:
+            continue
+        if site == "shopping" and "/checkout/cart" in str(url):
+            locks.add("shopping:cart")
+            covered_sites.add("shopping")
             continue
         url_digest = hashlib.sha256(str(url).strip().rstrip("/").encode("utf-8")).hexdigest()[:16]
         locks.add(f"{site}:url:{url_digest}")

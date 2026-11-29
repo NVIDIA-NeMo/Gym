@@ -212,7 +212,14 @@ def test_derive_resource_site_locks_groups_shared_surfaces_and_separates_indepen
         "eval": {"program_html": [{"url": "func:shopping_get_latest_order_url()", "locator": "document.body"}]},
     }
     order_plan = build_collision_plan(order_task)
-    assert derive_resource_site_locks(order_task, order_plan, sites=["shopping"], task_id="1") == ["shopping:orders"]
+    cart_task = {
+        "id": "1b",
+        "eval": {"program_html": [{"url": "__SHOPPING__/checkout/cart", "locator": ""}]},
+    }
+    assert derive_resource_site_locks(order_task, order_plan, sites=["shopping"], task_id="1") == ["shopping:cart"]
+    assert derive_resource_site_locks(
+        cart_task, build_collision_plan(cart_task), sites=["shopping"], task_id="1b"
+    ) == ["shopping:cart"]
 
     review_a = {
         "id": "2",

@@ -7,7 +7,8 @@ from __future__ import annotations
 import copy
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Protocol
 
 from nemo_gym.web import (
@@ -25,10 +26,31 @@ from nemo_gym.web import (
 )
 from resources_servers.webarena_browser.config import WebArenaBrowserResourcesServerConfig
 from resources_servers.webarena_browser.shared_state import verify_initial_state
-from resources_servers.webarena_browser.site_auth import configured_site_urls, resolve_site_templates
+from resources_servers.webarena_browser.site_auth import SITE_URL_ENVS, configured_site_urls, resolve_site_templates
 
 
 LOG = logging.getLogger("nemo_gym.resources_servers.webarena_browser")
+
+
+@contextmanager
+def _scoped_site_env(site_urls: Mapping[str, str]) -> Iterator[None]:
+    """Bind per-session replica URLs into WA_<SITE> env vars for reference helpers."""
+
+    previous: dict[str, str | None] = {}
+    for site, url in site_urls.items():
+        env_name = SITE_URL_ENVS.get(site)
+        if env_name is None or not url:
+            continue
+        previous[env_name] = os.environ.get(env_name)
+        os.environ[env_name] = url
+    try:
+        yield
+    finally:
+        for env_name, old_value in previous.items():
+            if old_value is None:
+                os.environ.pop(env_name, None)
+            else:
+                os.environ[env_name] = old_value
 
 
 class WebArenaFamilyEvaluator(Protocol):
@@ -150,6 +172,7 @@ class WebArenaFamilyReferenceEvaluator:
         self._task_key: tuple[WebBenchmark, str] | None = None
         self._task_config: dict | None = None
         self._collision_plan: dict | None = None
+        self._site_urls: dict[str, str] = {}
         self._before: dict | None = None
         self._shared_state: dict | None = None
 
@@ -165,11 +188,12 @@ class WebArenaFamilyReferenceEvaluator:
             raise EvaluatorConfigurationError(
                 f"{self.benchmark.value} evaluator received benchmark {task.benchmark.value!r}"
             )
+        site_urls = configured_site_urls(task)
         task_config, collision_plan = _reference_task_config(task, self.config)
         self._shared_state = verify_initial_state(
             task,
             browser_context.page,
-            configured_site_urls(task),
+            site_urls,
             state_root=self.config.visualwebarena_state_root,
             required=self.config.visualwebarena_require_clean_state,
         )
@@ -194,15 +218,17 @@ class WebArenaFamilyReferenceEvaluator:
             merge_snapshots,
         )
 
-        before = merge_snapshots(
-            collect_snapshots(collision_plan),
-            collect_browser_snapshots_sync(browser_context.page, collision_plan),
-        )
-        # Reject an unavailable/misdirected baseline before the agent can act.
-        build_snapshot_context(collision_plan, before, before)
+        with _scoped_site_env(site_urls):
+            before = merge_snapshots(
+                collect_snapshots(collision_plan),
+                collect_browser_snapshots_sync(browser_context.page, collision_plan),
+            )
+            # Reject an unavailable/misdirected baseline before the agent can act.
+            build_snapshot_context(collision_plan, before, before)
         self._task_key = (task.benchmark, task.task_id)
         self._task_config = task_config
         self._collision_plan = collision_plan
+        self._site_urls = site_urls
         self._before = before
         LOG.info(
             "event=webarena_evaluator_prepared benchmark=%s task=%s collision_mitigation=%s snapshot_groups=%d",
@@ -235,39 +261,40 @@ class WebArenaFamilyReferenceEvaluator:
             merge_snapshots,
         )
 
-        after = merge_snapshots(
-            collect_snapshots(self._collision_plan),
-            collect_browser_snapshots_sync(browser_context.page, self._collision_plan),
-        )
-        eval_context = build_snapshot_context(self._collision_plan, self._before, after)
-        judge_log_path = (
-            browser_context.artifact_dir / "webarena-evaluator-judge.jsonl"
-            if browser_context.artifact_dir is not None
-            else None
-        )
-        agent_result = {"answer": final_answer or ""}
-        if task.benchmark == WebBenchmark.WEBARENA:
-            score, message = evaluate_classic_task_sync(
-                self._task_config,
-                agent_result,
-                browser_context.page,
-                judge_log_path=judge_log_path,
-                eval_context=eval_context,
+        with _scoped_site_env(self._site_urls):
+            after = merge_snapshots(
+                collect_snapshots(self._collision_plan),
+                collect_browser_snapshots_sync(browser_context.page, self._collision_plan),
             )
-            verifier_version = "webarena-reference-3b775dc"
-        else:
-            score, message = evaluate_visualwebarena_task_sync(
-                self._task_config,
-                agent_result,
-                browser_context.page,
-                judge_log_path=judge_log_path,
-                eval_context=eval_context,
+            eval_context = build_snapshot_context(self._collision_plan, self._before, after)
+            judge_log_path = (
+                browser_context.artifact_dir / "webarena-evaluator-judge.jsonl"
+                if browser_context.artifact_dir is not None
+                else None
             )
-            # The reference wrapper reports exceptions as a zero plus an error
-            # message. An inconclusive evaluation must not become a valid miss.
-            if message.lstrip().startswith("VisualWebArena evaluation error:"):
-                raise EvaluatorInfrastructureError(message)
-            verifier_version = "visualwebarena-reference-3b775dc"
+            agent_result = {"answer": final_answer or ""}
+            if task.benchmark == WebBenchmark.WEBARENA:
+                score, message = evaluate_classic_task_sync(
+                    self._task_config,
+                    agent_result,
+                    browser_context.page,
+                    judge_log_path=judge_log_path,
+                    eval_context=eval_context,
+                )
+                verifier_version = "webarena-reference-3b775dc"
+            else:
+                score, message = evaluate_visualwebarena_task_sync(
+                    self._task_config,
+                    agent_result,
+                    browser_context.page,
+                    judge_log_path=judge_log_path,
+                    eval_context=eval_context,
+                )
+                # The reference wrapper reports exceptions as a zero plus an error
+                # message. An inconclusive evaluation must not become a valid miss.
+                if message.lstrip().startswith("VisualWebArena evaluation error:"):
+                    raise EvaluatorInfrastructureError(message)
+                verifier_version = "visualwebarena-reference-3b775dc"
         score = max(0.0, min(1.0, float(score)))
         LOG.info(
             "event=webarena_evaluator_complete benchmark=%s task=%s score=%.3f message=%r",

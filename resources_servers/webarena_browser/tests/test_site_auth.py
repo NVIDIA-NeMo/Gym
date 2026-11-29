@@ -244,3 +244,17 @@ def test_configured_site_replicas_and_per_session_url_overrides(monkeypatch) -> 
     urls = configured_site_urls(task)
     assert urls == {"shopping": "http://sites.test:7771", "reddit": "http://sites.test:9999"}
     assert resolve_start_urls(task, urls) == ["http://sites.test:7771/cart", "http://sites.test:9999"]
+
+
+def test_scoped_site_env_temporarily_binds_replica_urls_and_restores(monkeypatch) -> None:
+    import os
+
+    from resources_servers.webarena_browser.evaluators import _scoped_site_env
+
+    monkeypatch.setenv("WA_SHOPPING", "http://sites.test:7770")
+    monkeypatch.delenv("WA_REDDIT", raising=False)
+    with _scoped_site_env({"shopping": "http://sites.test:7775", "reddit": "http://sites.test:10000"}):
+        assert os.environ["WA_SHOPPING"] == "http://sites.test:7775"
+        assert os.environ["WA_REDDIT"] == "http://sites.test:10000"
+    assert os.environ["WA_SHOPPING"] == "http://sites.test:7770"
+    assert "WA_REDDIT" not in os.environ

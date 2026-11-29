@@ -312,10 +312,10 @@ def _mutating_schedule(
         sites = by_id[tid]["web_task"].get("sites") or ()
         locks = locks_by_id.get(tid) or ()
         # Longest-processing-time first: cross-site tasks (~70-90 avg steps),
-        # then serialized shopping:orders queue, then remaining mutating tasks.
+        # then serialized shopping:cart (orders + cart) queue, then remaining mutating tasks.
         if len(sites) > 1:
             tier = 0
-        elif "shopping:orders" in locks:
+        elif "shopping:cart" in locks:
             tier = 1
         else:
             tier = 2
