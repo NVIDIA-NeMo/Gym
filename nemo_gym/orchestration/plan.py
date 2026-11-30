@@ -59,6 +59,10 @@ class PlannedComponent(BaseModel):
     gpu_count: int = 0
     # GPU ids on each node; None where nothing restricts them.
     gpus: list[int] | None = None
+    # The node pool it is pinned to, when it is.
+    pool: str | None = None
+    # GPUs per node of the allocation, the capacity a launch description may need; None when no pool declares it.
+    gpus_per_node: int | None = None
     # Port field name to value.
     ports: dict[str, int] = {}
 
@@ -69,6 +73,55 @@ class Plan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     components: list[PlannedComponent]
+    # The supply: each node pool's allocation node indexes.
+    pools: dict[str, list[int]] = {}
 
     def component(self, path: str) -> PlannedComponent:
         return next(c for c in self.components if c.path == path)
+
+
+class Process(BaseModel):
+    """One command and where it runs: an executor starts it as one step across `nodes`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Allocation node indexes the command runs on.
+    nodes: list[int]
+    # The node pool these nodes are, when the process is pinned to a whole pool.
+    pool: str | None = None
+    # Processes started on each node; None: the executor's default for the allocation.
+    tasks_per_node: int | None = None
+    # Runs first, in the same shell (a Ray worker waits for the head here).
+    pre_command: str = ""
+    command: str
+
+
+class HealthTarget(BaseModel):
+    """The endpoint that says a launched component is up."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    port: int
+    timeout_seconds: int
+    # Index of the process whose first node answers.
+    serving_process: int = 0
+    # Also probe every node of the serving process, not only the first: one server per node.
+    every_node: bool = False
+
+
+class LaunchSpec(BaseModel):
+    """How to start one component, independent of the executor. Built by `launch()` from the component's own settings
+    and its slice of the plan; a renderer turns it into steps and never looks at the service type."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The component's path with `/` as `-`: the step name and the log source.
+    name: str
+    container: str | None = None
+    mounts: list[str] = []
+    # Values as the service config holds them (`lit:`, `host:` and `runtime:` resolved the same way as today).
+    env: dict[str, str] = {}
+    processes: list[Process]
+    ports: dict[str, int] = {}
+    health: HealthTarget | None = None

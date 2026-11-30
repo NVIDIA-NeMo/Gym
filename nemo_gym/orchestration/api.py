@@ -13,11 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
 import os
 import re
+import shlex
 import warnings
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -38,8 +41,21 @@ from pydantic import (
 )
 
 from nemo_gym.orchestration.deprecations import translate_deprecated
-from nemo_gym.orchestration.executors.script_templates import bash_var
-from nemo_gym.orchestration.plan import ResourceRequest
+from nemo_gym.orchestration.executors.script_templates import (
+    ENSURE_RAY_INSTALLED,
+    bash_var,
+    escape_for_single_quoted_block,
+    render_vllm_ray_symmetric_run,
+    render_write_file_from_base64,
+)
+from nemo_gym.orchestration.plan import (
+    HealthTarget,
+    LaunchSpec,
+    Plan,
+    PlannedComponent,
+    Process,
+    ResourceRequest,
+)
 from nemo_gym.orchestration.service_refs import (
     PLACEHOLDER_KEY,
     SERVER_TYPE_FIELDS,
@@ -151,6 +167,25 @@ def resolve_env_dict(env: dict[str, str], *, saved_config: bool = False) -> dict
     return resolved
 
 
+# vLLM refuses `--api-server-count` in headless mode ("no API servers are started in headless mode") and exits
+# before loading anything. The flag is legitimate on the head node and reaches a service through its own
+# extra_args, so it is stripped from the worker command rather than rejected. `--otlp-traces-endpoint` likewise.
+_HEADLESS_INCOMPATIBLE_FLAG = re.compile(r"\s--(?:api-server-count|otlp-traces-endpoint)(?:[= ]\S+)?")
+# Flags `ray start` refuses on a worker.
+_RAY_HEAD_ONLY_FLAG = re.compile(r"\s--(?:port|redis-shard-ports|include-dashboard)(?:[= ]\S+)?")
+_RAY_SERVE_GATEWAY_SOURCE_PATH = Path(__file__).resolve().parent / "ray_serve_gateway.py"
+
+
+def ray_head_address_var(ray_service: str) -> str:
+    """The env var the job script exports with a ray service's head host:port."""
+    return f"GYM_RAY_ADDRESS_{bash_var(ray_service)}"
+
+
+def ray_workers_var(ray_service: str, pool: str) -> str:
+    """The env var the job script exports with a ray service's worker hosts in one pool."""
+    return f"GYM_RAY_{bash_var(ray_service)}_{bash_var(pool)}_WORKERS"
+
+
 class HealthCheckConfig(_StrictModel):
     path: str = "/health"
     # port defaults to None so VllmServiceConfig can fill it from service.port when omitted.
@@ -205,6 +240,23 @@ class BaseServiceConfig(_HostEnvRefs, _StrictModel):
     def resource_request(self) -> ResourceRequest:
         """What this service needs from the allocation, from its own settings only. No GPUs unless it says so."""
         return ResourceRequest(pool=self.node_pool)
+
+    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+        """How to start this component, from its own settings and its slice of the plan: one spec per step.
+
+        `plan` is for a front that must read its components' slices.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot be launched")
+
+    def _health_target(self, *, every_node: bool = False) -> HealthTarget | None:
+        if self.health_check is None:
+            return None
+        return HealthTarget(
+            path=self.health_check.path,
+            port=self.health_check.port,
+            timeout_seconds=self.health_check.timeout_seconds,
+            every_node=every_node,
+        )
 
 
 def walk_components(name: str, service: "BaseServiceConfig") -> list[tuple[str, "BaseServiceConfig"]]:
@@ -274,6 +326,138 @@ class VllmServiceConfig(BaseModelServiceConfig):
             pool=self.node_pool,
         )
 
+    def _kv_transfer_flag(self) -> str:
+        """The `--kv-transfer-config` of a prefill/decode tier; none for a plain service."""
+        return ""
+
+    def _nixl_pre_command(self) -> str:
+        """Shell statements a prefill/decode tier needs before `vllm serve`; none for a plain service."""
+        return ""
+
+    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+        """One process on the nodes the plan gave it.
+
+        The command depends on the shape of the deployment: a gateway that creates the instances and routes to
+        them when there are more instances than vLLM can place itself, one `vllm serve` per node for data-parallel
+        ranks that span nodes, the Ray executor for one instance that spans nodes, and a plain `vllm serve` on one
+        node.
+        """
+        per_node = bool(getattr(self, "server_per_node", False))
+        # One server per node is a single-node command that runs on every node of the pool.
+        command_nodes = 1 if per_node else len(planned.nodes)
+        gpus_per_node_values = [] if planned.gpus_per_node is None else [planned.gpus_per_node]
+        # A pinned service's data-parallel ranks coordinate on its own pool's head. Pointing them at the
+        # allocation's head node instead would make two tiers of a prefill/decode pair coordinate through one rank 0.
+        head = f"${{gym_nodes[{planned.nodes[0]}]}}" if planned.pool is not None else '"$HEAD_NODE_IP"'
+        kv_transfer = self._kv_transfer_flag()
+        trust_remote_code = " --trust-remote-code" if self.trust_remote_code else ""
+        resource_flags = (
+            "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE} "
+            "--num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
+        )
+
+        serve = f"vllm serve {shlex.quote(self.model)} --port {self.port} --tensor-parallel-size {self.tensor_parallel_size}"
+        if self.served_model_name:
+            serve += f" --served-model-name {shlex.quote(self.served_model_name)}"
+        if self.pipeline_parallel_size > 1:
+            serve += f" --pipeline-parallel-size {self.pipeline_parallel_size}"
+        if self.extra_args:
+            serve += " " + self.extra_args
+
+        if effective_ray_serve(self, command_nodes, gpus_per_node_values):
+            # The gateway creates the instances and routes requests via ray.serve. Its source is embedded, so the
+            # vLLM container needs no Gym install.
+            gateway_args = (
+                f"--model {shlex.quote(self.model)} --port {self.port}"
+                f" --tensor-parallel-size {self.tensor_parallel_size}"
+                f" --pipeline-parallel-size {self.pipeline_parallel_size}"
+                f" --number-of-instances {self.number_of_instances}"
+            )
+            if gpus_per_node_values:
+                gateway_args += f" --gpus-per-node {max(gpus_per_node_values)}"
+            if self.trust_remote_code:
+                gateway_args += " --trust-remote-code"
+            if self.served_model_name:
+                gateway_args += f" --served-model-name {shlex.quote(self.served_model_name)}"
+            if self.extra_args:
+                gateway_args += f" --extra-args {shlex.quote(self.extra_args)}"
+            write_gateway = render_write_file_from_base64(
+                _RAY_SERVE_GATEWAY_SOURCE_PATH.read_text(), "ray_serve_gateway.py"
+            )
+            fetch_and_run = (
+                f"{write_gateway} && pip install --quiet aiohttp && ({ENSURE_RAY_INSTALLED})"
+                f" && python3 ray_serve_gateway.py {gateway_args}"
+            )
+            # Escaped for a double-quoted bash string, so the whole &&-chain stays one opaque token for
+            # `ray symmetric-run`'s entrypoint, immune to the outer `bash -lc` parsing its own && operators.
+            quoted = fetch_and_run.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+            if command_nodes <= 1:
+                # No multi-node Ray cluster to join: the gateway starts its own local Ray instance.
+                command = f'bash -lc "{quoted}"'
+            else:
+                command = render_vllm_ray_symmetric_run(f'bash -c "{quoted}"', command_nodes, resource_flags)
+        elif command_nodes > 1 and self.number_of_instances > 1:
+            # Data-parallel replicas span nodes. vLLM's Ray-based DP placement does not spread ranks across nodes, so
+            # real multi-node DP runs one `vllm serve` per node: the head node's serves the API and coordinates,
+            # the others run `--headless` with a start-rank offset. It does not use Ray; each node's tensor-parallel
+            # ranks stay local. number_of_instances divides evenly by the nodes here: the planner checks it.
+            dp_size_local = self.number_of_instances // command_nodes
+            common = serve + kv_transfer
+            dp_flags = (
+                f" --data-parallel-size {self.number_of_instances}"
+                f" --data-parallel-size-local {dp_size_local}"
+                f" --data-parallel-address {head}"
+                f" --data-parallel-rpc-port {self.data_parallel_rpc_port}"
+            )
+            head_command = common + dp_flags + trust_remote_code
+            # vLLM refuses `--api-server-count` in headless mode, and request spans come from the head's API
+            # server, so a worker's command drops both.
+            worker_command = (
+                _HEADLESS_INCOMPATIBLE_FLAG.sub("", common)
+                + dp_flags
+                + trust_remote_code
+                + " --headless"
+                + f" --data-parallel-start-rank $(( SLURM_NODEID * {dp_size_local} ))"
+            )
+            # Both branches go inside a single-quoted `bash -lc '...'`, and the command carries single-quoted JSON
+            # flags, so they are escaped or the block ends early and the invocation word-splits.
+            command = (
+                "bash -lc '\n"
+                '    if [ "$SLURM_NODEID" = "0" ]; then\n'
+                f"        {escape_for_single_quoted_block(head_command)}\n"
+                "    else\n"
+                f"        {escape_for_single_quoted_block(worker_command)}\n"
+                "    fi\n"
+                "'"
+            )
+        else:
+            plain = serve
+            if self.number_of_instances > 1:
+                plain += f" --data-parallel-size {self.number_of_instances}"
+            plain += trust_remote_code + kv_transfer
+            if command_nodes > 1:
+                # One instance whose parallel footprint spans nodes, on vLLM's own Ray core executor (not Ray
+                # Serve). The `ray` CLI is installed on the fly when the image lacks it.
+                command = render_vllm_ray_symmetric_run(
+                    plain + " --distributed-executor-backend ray", command_nodes, resource_flags
+                )
+            else:
+                command = plain
+
+        nixl = self._nixl_pre_command()
+        pre_command = (f"{nixl}\n{self.pre_command}" if self.pre_command else nixl) if nixl else self.pre_command
+        return [
+            LaunchSpec(
+                name=component_step_name(planned.path),
+                container=self.container,
+                mounts=self.mounts,
+                env=self.env,
+                processes=[Process(nodes=planned.nodes, pool=planned.pool, pre_command=pre_command, command=command)],
+                ports=planned.ports,
+                health=self._health_target(every_node=per_node and isinstance(self, VllmNodeServiceConfig)),
+            )
+        ]
+
     @model_validator(mode="after")
     def _default_health_check(self) -> "VllmServiceConfig":
         # vLLM always exposes /health on its serving port; set it automatically
@@ -322,6 +506,21 @@ class VllmPDTierConfig(VllmServiceConfig):
     nixl_side_channel_port: int
     server_per_node: bool
     kv_transfer_config: dict[str, str]
+
+    def _kv_transfer_flag(self) -> str:
+        # Single-quoted because it is JSON: it travels through the same single-quoted `bash -c` block as the rest
+        # of the command, and the escaping there handles it.
+        if not self.kv_transfer_config:
+            return ""
+        return f" --kv-transfer-config {shlex.quote(json.dumps(self.kv_transfer_config, separators=(',', ':')))}"
+
+    def _nixl_pre_command(self) -> str:
+        # The side-channel host is the node's own hostname, known only on the node, so it is a shell statement and
+        # not an `env` entry.
+        return (
+            "export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)\n"
+            f"export VLLM_NIXL_SIDE_CHANNEL_PORT={self.nixl_side_channel_port}"
+        )
 
 
 # Set on the vllm_pd service, never on a tier: the service derives each tier's value.
@@ -407,6 +606,44 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
     def components(self, name: str) -> dict[str, VllmPDTierConfig]:
         return dict(self._tiers)
 
+    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+        """The vllm-router in front of the two tiers, which it addresses at the nodes the plan gave each.
+
+        A tier's API rank runs on its head (the first of its nodes; the rest are headless), except a tier that runs
+        one server per node, which the router lists node by node.
+        """
+        endpoints = ""
+        for flag, key, tier in (("--prefill", "prefill", self.prefill), ("--decode", "decode", self.decode)):
+            tier_nodes = plan.component(f"{planned.path}/{key}").nodes
+            for node in tier_nodes if self.server_per_node else tier_nodes[:1]:
+                endpoints += f' {flag} "http://${{gym_nodes[{node}]}}:{tier.port}"'
+        command = (
+            "vllm-router"
+            f" --prefill-policy {shlex.quote(self.prefill_policy)}"
+            f" --decode-policy {shlex.quote(self.decode_policy)}"
+            " --vllm-pd-disaggregation"
+            f"{endpoints}"
+            # All interfaces: the driver and the health probe reach it over localhost.
+            " --host 0.0.0.0"
+            f" --port {self.port}"
+            f" --intra-node-data-parallel-size {self.intra_node_data_parallel_size}"
+            f" --request-timeout-secs {self.request_timeout_secs}"
+            f" --log-level {shlex.quote(self.log_level)}"
+        )
+        return [
+            LaunchSpec(
+                name=component_step_name(planned.path),
+                container=self.container,
+                mounts=self.mounts,
+                env=self.env,
+                processes=[
+                    Process(nodes=planned.nodes, pool=planned.pool, pre_command=self.pre_command, command=command)
+                ],
+                ports=planned.ports,
+                health=self._health_target(),
+            )
+        ]
+
 
 class RayServiceConfig(BaseServiceConfig):
     type: Literal["ray"]
@@ -422,6 +659,66 @@ class RayServiceConfig(BaseServiceConfig):
     num_gpus: int | None = None
     # Raw extra flags appended verbatim to `ray start` on every node (e.g. fixed ports).
     extra_args: str = ""
+
+    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+        """The head beside the driver, then one step per spanned pool's other nodes, which join the head."""
+        name = component_step_name(planned.path)
+        head = planned.nodes[0]
+        head_pool = next((pool for pool, nodes in plan.pools.items() if head in nodes), None)
+        address_var = ray_head_address_var(name)
+        # A worker only joins a running head, and the head may still be installing.
+        wait_for_head = f'until ray status --address "${address_var}" >/dev/null 2>&1; do sleep 5; done'
+        steps = [(name, [head], head_pool if head_pool in self.node_pools else None, False)]
+        steps += [
+            (f"{name}_{pool}_workers", [node for node in plan.pools[pool] if node != head], pool, True)
+            for pool in self.node_pools
+            if any(node != head for node in plan.pools[pool])
+        ]
+        specs = []
+        for step_name, nodes, pool, worker in steps:
+            # --block keeps the srun step alive: `ray start` daemonises and returns, so without it the step exits
+            # the moment the node is up and Slurm tears the service down again.
+            command = "ray start --block"
+            if worker:
+                command += f' --address "${address_var}"'
+            else:
+                # The head binds the address the workers and the driver dial.
+                command += f' --head --port {self.port} --node-ip-address "${{{address_var}%:*}}"'
+            if self.num_cpus is not None:
+                command += f" --num-cpus {self.num_cpus}"
+            if self.num_gpus is not None:
+                command += f" --num-gpus {self.num_gpus}"
+            resources = self.resources.get(pool, {}) if pool is not None else {}
+            if resources:
+                # Ray takes fractional custom resources, so the field is float-typed, but a whole number is
+                # written as one: {"extra_gpu": 4}, not 4.0.
+                resources = {k: int(v) if v.is_integer() else v for k, v in resources.items()}
+                command += " --resources=" + shlex.quote(json.dumps(resources, sort_keys=True))
+            # Flags `ray start` refuses on a worker reach it through the shared extra_args; Gym decides which
+            # nodes are workers, so Gym drops them there.
+            extra_args = _RAY_HEAD_ONLY_FLAG.sub("", " " + self.extra_args).strip() if worker else self.extra_args
+            if extra_args:
+                command += " " + extra_args
+            pre_command = f"{self.pre_command.rstrip()}\n{wait_for_head}".lstrip() if worker else self.pre_command
+            specs.append(
+                LaunchSpec(
+                    name=step_name,
+                    container=self.container,
+                    mounts=self.mounts,
+                    env=self.env,
+                    processes=[
+                        Process(
+                            nodes=nodes,
+                            tasks_per_node=1 if worker else None,
+                            pre_command=pre_command,
+                            command=command,
+                        )
+                    ],
+                    ports=planned.ports if not worker else {},
+                    health=self._health_target() if not worker else None,
+                )
+            )
+        return specs
 
     @model_validator(mode="after")
     def _validate_shape(self) -> "RayServiceConfig":

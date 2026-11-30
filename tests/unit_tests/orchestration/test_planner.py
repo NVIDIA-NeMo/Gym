@@ -114,3 +114,57 @@ def test_the_plan_is_empty_of_declarative_services():
         "hosted": {"type": "openai_compatible", "base_url": "https://h.example/v1", "model": "m"},
     }
     assert [c.path for c in _plan(_config(services)).components] == ["policy", DRIVER_COMPONENT]
+
+
+def _launch(config, name, path=None):
+    plan = _plan(config)
+    from nemo_gym.orchestration.api import walk_components
+
+    part = dict(walk_components(name, config.services[name]))[path or name]
+    return part.launch(plan.component(path or name), plan)
+
+
+def test_a_vllm_service_launches_one_process_on_the_nodes_of_its_pool_with_its_health_target():
+    config = _config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8, pipeline_parallel_size=2)})
+    (spec,) = _launch(config, "policy")
+    assert spec.name == "policy" and spec.container == "img" and spec.ports == {"port": 8000}
+    (process,) = spec.processes
+    assert process.nodes == [0, 1] and process.pool == "gpu"
+    assert "vllm serve /ckpt" in process.command and "--pipeline-parallel-size 2" in process.command
+    assert spec.health.port == 8000 and spec.health.path == "/health" and not spec.health.every_node
+
+
+def test_a_server_per_node_service_asks_for_a_probe_of_every_node():
+    config = _config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8, server_per_node=True)})
+    (spec,) = _launch(config, "policy")
+    assert spec.processes[0].nodes == [0, 1] and spec.health.every_node
+    assert "--tensor-parallel-size 8" in spec.processes[0].command and "ray" not in spec.processes[0].command
+
+
+def test_the_router_reads_the_nodes_of_its_tiers_from_the_plan():
+    pd = {
+        "type": "vllm_pd",
+        "container": "img",
+        "model": "/ckpt",
+        "prefill": {"node_pool": "gpu", "tensor_parallel_size": 8},
+        "decode": {"node_pool": "aux", "tensor_parallel_size": 8},
+    }
+    config = _config({"llm": pd})
+    (router,) = _launch(config, "llm")
+    assert router.name == "llm" and router.processes[0].command.startswith("vllm-router")
+    assert '--prefill "http://${gym_nodes[0]}:8001"' in router.processes[0].command
+    assert '--decode "http://${gym_nodes[2]}:8002"' in router.processes[0].command
+    (prefill,) = _launch(config, "llm", "llm/prefill")
+    assert prefill.name == "llm-prefill" and "kv_producer" in prefill.processes[0].command
+
+
+def test_a_ray_service_launches_a_head_on_the_driver_and_workers_on_the_other_nodes_of_its_pools():
+    ray = {"type": "ray", "container": "img", "node_pools": ["gpu", "aux"]}
+    config = _config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8, pipeline_parallel_size=2), "cluster": ray})
+    head, *workers = _launch(config, "cluster")
+    assert head.name == "cluster" and head.processes[0].nodes == [0]
+    assert [(w.name, w.processes[0].nodes, w.processes[0].tasks_per_node) for w in workers] == [
+        ("cluster_gpu_workers", [1], 1),
+        ("cluster_aux_workers", [2], 1),
+    ]
+    assert "ray status --address" in workers[0].processes[0].pre_command

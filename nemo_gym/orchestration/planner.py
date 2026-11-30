@@ -163,6 +163,8 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
     offsets = pool_offsets(compute)
     total_nodes = sum(count for _, count in offsets.values()) or 1
     driver = driver_node(config, compute)
+    gpu_values = [pool.gpus_per_node for pool in compute.node_pools.values() if pool.gpus_per_node is not None]
+    gpus_per_node = max(gpu_values) if gpu_values else None
     components: list[PlannedComponent] = []
     for name, service in config.services.items():
         if not hasattr(service, "components"):
@@ -181,6 +183,8 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
                     component=key,
                     nodes=_nodes_of(path, part, offsets, total_nodes, driver),
                     gpu_count=part.resource_request().gpu_total,
+                    pool=getattr(part, "node_pool", None),
+                    gpus_per_node=gpus_per_node,
                     ports=ports,
                 )
             )
@@ -189,4 +193,5 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
         components.append(
             PlannedComponent(path=COLLECTOR_SERVICE_NAME, service=COLLECTOR_SERVICE_NAME, nodes=[driver])
         )
-    return Plan(components=components)
+    pools = {name: list(range(start, start + count)) for name, (start, count) in offsets.items()}
+    return Plan(components=components, pools=pools)
