@@ -9,14 +9,12 @@ slurm_run:
   qos: n4_longeval
   partition: batch_long
 
-shared_run_warmup_env_vars:
-  NUM_PREFILL_NODES: 6
-  NUM_DECODE_NODES: 6
-
 num_samples_in_parallel: 5120
 
 run:
   env:
+    NUM_PREFILL_NODES: 6
+    NUM_DECODE_NODES: 6
     EXPERIMENT_NAME: swe_8n-11/super_3.5_GA-BF16-rewardprofiling
     SBATCH_TIMELIMIT: "04:00:00"
   args: |

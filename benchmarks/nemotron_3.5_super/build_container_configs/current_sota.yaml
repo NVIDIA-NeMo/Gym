@@ -54,8 +54,6 @@ flashinfer:
 shared_run_warmup_env_vars:
   MODEL: ${oc.env:PWD}/results/Nemotron-3.5-Super-VL-120B-A12B-GA-candidate-MTP-boosted-20261001
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh
-  NUM_PREFILL_NODES: 2
-  NUM_DECODE_NODES: 2
   SEGMENT: 1
   ENABLE_MOONCAKE: 1
   VLLM_PREFILL_ENGINES_PER_NODE: 4
@@ -79,6 +77,8 @@ shared_run_warmup_env_vars:
 warmup:
   env:
     _copy: shared_run_warmup_env_vars
+    NUM_PREFILL_NODES: 1
+    NUM_DECODE_NODES: 1
     ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS: 3600
     SBATCH_TIMELIMIT: "01:30:00"
     # Compilation
@@ -88,6 +88,8 @@ warmup:
 run:
   env:
     _copy: shared_run_warmup_env_vars
+    NUM_PREFILL_NODES: 2
+    NUM_DECODE_NODES: 2
     EXPERIMENT_NAME: opencode_swe_verified/super_3.5_GA-BF16-p2d2
     SBATCH_TIMELIMIT: "01:15:00"
   args: |
