@@ -36,6 +36,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
 )
 from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse
+from nemo_gym.trajectory import AgentObservationBundle, ToolCallObservation, normalize_operation_timing
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
@@ -490,11 +491,61 @@ class NeMoFabricAgentRunRequest(BaseRunRequest):
     model_config = ConfigDict(extra="allow")
 
 
+def _relay_tool_observations(trajectories: list[dict[str, Any]]) -> AgentObservationBundle | None:
+    records: dict[tuple[str, str], ToolCallObservation | None] = {}
+    pending = list(trajectories)
+    while pending:
+        trajectory = _mapping(pending.pop())
+        pending.extend(trajectory.get("subagent_trajectories") or [])
+        owner = trajectory.get("trajectory_id")
+        if not isinstance(owner, str) or not owner:
+            continue
+        for step in trajectory.get("steps") or []:
+            if not isinstance(step, dict) or step.get("is_copied_context"):
+                continue
+            calls = {
+                c["tool_call_id"]: c.get("function_name")
+                for c in step.get("tool_calls") or []
+                if isinstance(c, dict) and isinstance(c.get("tool_call_id"), str)
+            }
+            for invocation in _mapping(step.get("extra")).get("tool_invocations") or []:
+                value = _mapping(invocation)
+                call_id = value.get("invocation_id")
+                if not isinstance(call_id, str) or not call_id or call_id not in calls:
+                    continue
+                try:
+                    timing, _ = normalize_operation_timing(
+                        boundary="lifecycle",
+                        timing_source="nemo_relay",
+                        started_at=value.get("start_timestamp"),
+                        completed_at=value.get("end_timestamp"),
+                    )
+                except OverflowError:
+                    continue
+                if timing is None or timing.started_at is None or timing.completed_at is None:
+                    continue
+                record = ToolCallObservation(
+                    invocation_id=owner,
+                    tool_call_id=call_id,
+                    tool_name=calls[call_id] if isinstance(calls[call_id], str) else None,
+                    timings=[timing],
+                )
+                key = (owner, call_id)
+                # Multiple snapshots can repeat an interval, but cannot establish two different intervals for one call.
+                records[key] = record if records.get(key, record) == record else None
+    measured = [r for r in records.values() if r is not None]
+    return AgentObservationBundle(schema_version="2.0", source="nemo_relay", records=measured) if measured else None
+
+
 class NeMoFabricAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
     turns_used: int = 0
     finished_naturally: bool = False
     fabric_result: dict[str, Any] = Field(default_factory=dict)
+    ng_agent_observations: AgentObservationBundle | None = Field(
+        default_factory=lambda data: _relay_tool_observations(data["fabric_result"].get("relay_atif") or []),
+        exclude_if=lambda value: value is None,
+    )
 
 
 class NeMoFabricAgent(SimpleResponsesAPIAgent):

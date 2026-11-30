@@ -15,3 +15,10 @@ after the run. Adapters without Relay support, and Hermes without a Hermes Agent
 without it. Relay is experimental: in NeMo Fabric 0.6.1 several adapters record tool calls without their outputs,
 and mini-SWE-agent runs fail more often with it. Claude and Codex record through a Relay gateway that accepts a
 plain-HTTP model URL only on loopback, so give them an HTTPS or loopback model URL.
+
+Tool calls with Relay start and end timestamps also appear in `ng_agent_observations`
+as lifecycle timings with source `nemo_relay`. Each measurement must match a tool call
+in the same trajectory step; subagent trajectories retain separate invocation identities.
+Copied context, unmatched or invalid intervals, and conflicting measurements are omitted.
+Repeated identical measurements are emitted once. Runs without usable measurements omit
+`ng_agent_observations`; the full trajectories remain in `fabric_result.relay_atif`.
