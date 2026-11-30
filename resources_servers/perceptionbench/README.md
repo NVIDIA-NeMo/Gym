@@ -24,14 +24,17 @@ using an LLM judge, matching the upstream evaluator (`eval/eval.py` and `eval/ju
   `call_judge` (`/v1/chat/completions`), `record_rejected_judge_reply()` records unparseable retries, and
   `record_parsed_judge_verdict()` is called only after an unambiguous `True` or `False` verdict is parsed after
   `[judge]`.
-- **Empty / truncated policy replies:** an empty assistant answer, an `[error]` prefix, or an unclosed `<think>`
-  block scores `0.0` (`no_answer=1.0`, `evaluation_completed=True`) without calling the judge, matching upstream
-  `is_failed`. Context-window rejections (`nemo_gym_context_window_exceeded == "true"`) record
-  `failure_kind: model_context_limit` and score `0.0`.
+- **Empty / truncated policy replies:** an empty assistant answer, an `[error]` prefix, or a reply that opens with an
+  unclosed `<think>` block scores `0.0` (`no_answer=1.0`, `evaluation_completed=True`) without calling the judge,
+  matching upstream `is_failed`. A response with `status: incomplete` (for example, cut off at `max_output_tokens`)
+  also scores `0.0` without calling the judge, and `failure_reason` names the cause. Context-window rejections
+  (`nemo_gym_context_window_exceeded == "true"`) record `failure_kind: model_context_limit` and score `0.0`.
 - **Judge failures:** transport/HTTP failures in `call_judge` and judge replies without a valid
   `[reason] ... [judge] True|False` verdict after `judge_max_attempts` tries (default `3`) raise `JudgeError`.
-  `judge_failsafe` masks the row (`mask_sample: true`, `failure_kind: judge_failed`) so judge outages never count as
-  wrong model answers.
+  A verdict may carry emphasis, quotes or a closing `.` or `!` (`**True**`, `True.`). A reply that did not finish
+  (`finish_reason` other than `stop`) is not valid. When `content` is empty, the reply is read from the reasoning
+  field. `judge_failsafe` masks the row (`mask_sample: true`, `failure_kind: judge_failed`) so judge outages never
+  count as wrong model answers.
 - **Time contract and resume:** no episode deadline is enforced by this server; `simple_agent` runs one step bounded
   by the policy's `max_output_tokens`, and each judge call is bounded by `judge_chat_create_params.max_tokens` (4096).
   `REVERIFY_MODE = ReverifyMode.STATELESS` because `verify()` reads only the request payload.

@@ -41,12 +41,14 @@ EXPECTED_JUDGE_PROMPT_SHA256 = (
 )
 
 
-def _make_response(text: str, *, metadata: dict[str, str] | None = None) -> NeMoGymResponse:
+def _make_response(text: str, *, metadata: dict[str, str] | None = None, status: str | None = None) -> NeMoGymResponse:
     return NeMoGymResponse(
         id="resp_policy",
         created_at=0,
         model="test-vlm",
         object="response",
+        status=status,
+        incomplete_details={"reason": "max_output_tokens"} if status == "incomplete" else None,
         output=[
             {
                 "id": "msg_1",
@@ -71,11 +73,12 @@ def _make_request(
     category: str = "visual_counting_error",
     source_bmk: str = "DA-2K",
     metadata: dict[str, str] | None = None,
+    status: str | None = None,
 ) -> PerceptionbenchVerifyRequest:
     return PerceptionbenchVerifyRequest(
         task_id="perceptionbench_12",
         responses_create_params={"input": [{"role": "user", "content": question}]},
-        response=_make_response(text, metadata=metadata),
+        response=_make_response(text, metadata=metadata, status=status),
         verifier_metadata=PerceptionbenchVerifierMetadata(
             index=12,
             question=question,
@@ -183,6 +186,32 @@ class TestPromptAndVerdictParsing:
         assert normalize_escape(r"line1\nline2") == "line1\nline2"
         assert normalize_escape(r"\frac{1}{2}") == r"\frac{1}{2}"
 
+    def test_answer_that_mentions_a_think_tag_is_kept(self) -> None:
+        # Only a leading unclosed tag means the reply was cut off mid-reasoning.
+        assert strip_reasoning_block('The sign reads "<think>".') == 'The sign reads "<think>".'
+        assert strip_reasoning_block("<think>counting</think>Answer: 3 <think/>") == "Answer: 3 <think/>"
+        assert strip_reasoning_block("  <think>cut off mid-reasoning") == ""
+
+    @pytest.mark.parametrize(
+        ("decorated_verdict", "expected"),
+        [
+            ("True.", True),
+            ("**True**", True),
+            ("**False**.", False),
+            ('"false"', False),
+            ("`True`", True),
+            ("True!", True),
+        ],
+        ids=["full_stop", "bold", "bold_then_full_stop", "quoted", "code_span", "exclamation"],
+    )
+    def test_decorated_verdict_is_accepted(self, decorated_verdict: str, expected: bool) -> None:
+        # Formatting around a single boolean does not change the verdict. Prose verdicts still fail (test above).
+        assert parse_judge_verdict(f"[reason]\nExact.\n[judge]\n{decorated_verdict}") == (expected, "Exact.")
+
+    def test_closed_channel_thought_block_in_judge_reply_is_stripped(self) -> None:
+        reply = "<|channel>thought\nweighing it<channel|>[reason]\nExact.\n[judge]\nTrue"
+        assert parse_judge_verdict(reply) == (True, "Exact.")
+
 
 class TestVerify:
     async def test_true_verdict_scores_one_and_records_completed_judge_grading(self) -> None:
@@ -255,6 +284,41 @@ class TestVerify:
         assert result.mask_sample is False
         assert result.failure_kind == MODEL_CONTEXT_LIMIT
         client.post.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("cut_off_reply", "extracted", "no_answer"),
+        [("<think>1, 2, 3.</think>There are 3 cu", "There are 3 cu", 0.0), ("<think>1, 2, still counting", "", 1.0)],
+        ids=["after_reasoning", "inside_reasoning"],
+    )
+    async def test_incomplete_policy_response_scores_zero_without_calling_judge(
+        self, cut_off_reply: str, extracted: str, no_answer: float
+    ) -> None:
+        server, client = _make_server()
+        client.post = AsyncMock()
+        result, invocation = await _verify_observed(server, _make_request(cut_off_reply, status="incomplete"))
+        assert isinstance(result, PerceptionbenchVerifyResponse)
+        assert (result.reward, result.no_answer, result.mask_sample) == (0.0, no_answer, False)
+        assert result.extracted_answer == extracted
+        assert "max_output_tokens" in (result.failure_reason or "")
+        assert not invocation.grading_operations
+        client.post.assert_not_awaited()
+
+    async def test_cut_off_judge_reply_is_rejected_even_when_its_verdict_parses(self) -> None:
+        server, client = _make_server(max_attempts=3)
+        client.post = AsyncMock(
+            return_value=fixture_judge_reply("[reason]\nMatches.\n[judge]\nTrue", finish_reason="length")
+        )
+        row = await _verify_through_failsafe(server, _make_request("3"))
+        assert (row["reward"], row["mask_sample"], row["failure_kind"]) == (0.0, True, "judge_failed")
+        assert "finish_reason=length" in row["failure_reason"]
+        assert client.post.await_count == 3
+
+    @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+    async def test_judge_verdict_returned_as_reasoning_is_used_when_content_is_empty(self, field: str) -> None:
+        server, client = _make_server()
+        client.post = AsyncMock(return_value=fixture_judge_reply("", **{field: "[reason]\nExact.\n[judge]\nTrue"}))
+        result = await server.verify(_make_request("3"))
+        assert (result.reward, result.judge_attempts) == (1.0, 1)
 
     async def test_judge_retry_recovers_after_unparseable_first_reply(self) -> None:
         server, client = _make_server(max_attempts=3)

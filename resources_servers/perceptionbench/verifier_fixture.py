@@ -18,8 +18,10 @@ if TYPE_CHECKING:
     )
 
 
-def fixture_judge_reply(text: str, *, reply_id: str = "fixture_judge") -> MagicMock:
-    """Mock HTTP reply returning a single chat completion with ``text``."""
+def fixture_judge_reply(
+    text: str, *, reply_id: str = "fixture_judge", finish_reason: str = "stop", **message_fields: str
+) -> MagicMock:
+    """Mock HTTP reply returning a single chat completion with ``text`` and any extra ``message_fields``."""
     completion = NeMoGymChatCompletion.model_validate(
         {
             "id": reply_id,
@@ -29,8 +31,8 @@ def fixture_judge_reply(text: str, *, reply_id: str = "fixture_judge") -> MagicM
             "choices": [
                 {
                     "index": 0,
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": finish_reason,
+                    "message": {"role": "assistant", "content": text, **message_fields},
                 }
             ],
         }

@@ -12,8 +12,10 @@ Reproduces the upstream MoonshotAI/PerceptionBench evaluator (``eval/eval.py``):
 - The policy's final assistant answer (with ``<think>``/``<thinking>`` blocks stripped) is graded against the
   reference answer using the byte-identical teacher prompt in ``prompt_templates/judge_prompt.txt`` at
   temperature 0.3.
-- An empty reply, an ``[error]`` prefix, or an unclosed ``<think>`` block scores 0.0 (``no_answer=1.0``)
-  without calling the judge, matching upstream ``is_failed``.
+- An empty reply, an ``[error]`` prefix, or a reply that opens with an unclosed ``<think>`` block scores 0.0
+  (``no_answer=1.0``) without calling the judge, matching upstream ``is_failed``.
+- A response with status ``incomplete`` (for example, cut off at its output limit) scores 0.0 without calling
+  the judge.
 - A reply with ``[reason]`` and ``[judge]`` markers is parsed strictly from the boolean verdict after
   ``[judge]`` so ``true`` inside ``[reason]`` never flips a ``False`` verdict.
 - Unparseable judge replies retry up to ``judge_max_attempts`` times (default 3, matching upstream
@@ -66,9 +68,12 @@ _THINK_PAIR_RE = re.compile(
 )
 _UNCLOSED_THINK_RE = re.compile(r"<(?:think|thinking)\b|<\|channel>thought\b", re.IGNORECASE)
 _ORPHAN_CLOSE_THINK_RE = re.compile(r"</(?:think|thinking)\s*>|<channel\|>", re.IGNORECASE)
-_LEADING_THINK_RE = re.compile(r"^\s*<(think|thinking)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+# Built from _THINK_PAIR_RE so a judge reply accepts every reasoning form the policy side strips.
+_LEADING_THINK_RE = re.compile(rf"^\s*(?:{_THINK_PAIR_RE.pattern})", re.IGNORECASE | re.DOTALL)
 _PLACEHOLDER_RE = re.compile(r"\{(problem|assistant_answer|reference_answer)\}")
 _BOOLEAN_VERDICT_RE = re.compile(r"^(true|false)$", re.IGNORECASE)
+# Emphasis, quotes and closing punctuation a judge may wrap around an otherwise exact verdict.
+_VERDICT_DECORATION = "*_`\"'.! \t\r\n"
 
 
 class JudgeParseError(ValueError):
@@ -96,7 +101,8 @@ def render_judge_prompt(template: str, *, question: str, candidate: str, referen
 def strip_reasoning_block(text: str) -> str:
     """Strip ``<think>...</think>`` blocks; return empty string if reasoning was truncated mid-block."""
     cleaned = _THINK_PAIR_RE.sub("", text)
-    if _UNCLOSED_THINK_RE.search(cleaned):
+    # Only a leading unclosed tag means the reply was cut off mid-reasoning. A later one is part of the answer.
+    if _UNCLOSED_THINK_RE.match(cleaned.lstrip()):
         return ""
     if _ORPHAN_CLOSE_THINK_RE.search(cleaned):
         cleaned = _ORPHAN_CLOSE_THINK_RE.split(cleaned)[-1]
@@ -137,7 +143,8 @@ def parse_judge_verdict(raw_text: str) -> tuple[bool, str]:
     if "[reason]" not in before_judge:
         raise JudgeParseError("[reason] marker must precede [judge] marker")
     reason = before_judge.rsplit("[reason]", 1)[-1].strip()
-    verdict = verdict_part.strip()
+    # Formatting around a single True or False (`**True**`, `True.`) does not change the verdict.
+    verdict = verdict_part.strip().strip(_VERDICT_DECORATION)
     match = _BOOLEAN_VERDICT_RE.fullmatch(verdict)
     if match is None:
         raise JudgeParseError(f"expected exact True or False after [judge], got {verdict!r}")
@@ -217,6 +224,17 @@ class PerceptionbenchResourcesServer(SimpleResourcesServer):
             )
 
         candidate = extract_candidate_answer(body.response)
+        # `status` defaults to None, so only an explicit "incomplete" marks a cut-off reply.
+        if body.response.status == "incomplete":
+            cause = getattr(body.response.incomplete_details, "reason", None) or "cause not reported"
+            return PerceptionbenchVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                extracted_answer=candidate,
+                no_answer=float(not candidate),
+                evaluation_completed=True,
+                failure_reason=f"the policy response is incomplete: {cause}",
+            )
         if not candidate:
             return PerceptionbenchVerifyResponse(
                 **body.model_dump(),
@@ -266,7 +284,17 @@ class PerceptionbenchResourcesServer(SimpleResourcesServer):
             try:
                 if not completion.choices:
                     raise JudgeParseError("judge reply contained no choices")
-                raw = completion.choices[0].message.content or ""
+                choice = completion.choices[0]
+                if choice.finish_reason != "stop":
+                    raise JudgeParseError(f"judge reply did not finish (finish_reason={choice.finish_reason})")
+                # A reasoning judge can return its whole reply in a reasoning field and leave `content` empty.
+                message = choice.message
+                raw = (
+                    message.content
+                    or getattr(message, "reasoning_content", None)
+                    or getattr(message, "reasoning", None)
+                    or ""
+                )
                 passed, reason = parse_judge_verdict(raw)
             except JudgeParseError as error:
                 last_error = error
