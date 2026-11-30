@@ -185,7 +185,6 @@ def _sidecar_server(
             "network": "model_only",
             "model_server": "policy_model",
         },
-        "verifier": {"mode": "none"},
     }
     server_config = SingleAgentTurnEnvironmentServerConfig.model_validate(base.config.model_dump() | settings | config)
     client.global_config_dict = OmegaConf.merge(
@@ -334,17 +333,17 @@ async def test_each_attempt_gets_a_tool_sidecar_of_its_own_seeded_with_its_own_s
     assert provider.running() == []
 
 
-def _supporting(port: int, *modes: str) -> _Response:
-    """The seed's reply from a Resources Server whose ``/verify`` also runs in ``modes``."""
-    return _Response(_seed_body(port) | {"supported_verifier_modes": ["none", *modes]})
+def _declaring(port: int, mode: str) -> _Response:
+    """The seed's reply from a Resources Server whose ``/verify`` runs in ``mode`` (its ``verifier_mode``)."""
+    return _Response(_seed_body(port) | {"verifier_mode": mode})
 
 
 async def test_a_shared_verifier_reads_the_tool_state_and_borrows_the_same_group(
     tool_host: _ToolHostStandIn,
 ) -> None:
     provider = _SidecarProvider()
-    server, client = _sidecar_server(provider, _port(tool_host), verifier={"mode": "shared"})
-    client.responses[0] = _supporting(_port(tool_host), "shared")
+    server, client = _sidecar_server(provider, _port(tool_host))
+    client.responses[0] = _declaring(_port(tool_host), "shared")
     recorded = _recording(client, provider)
 
     result = await server.run_request(_request())
@@ -362,8 +361,8 @@ async def test_a_separate_verifier_gets_the_tool_state_copied_out_before_the_too
     tool_host: _ToolHostStandIn,
 ) -> None:
     provider = _SidecarProvider()
-    server, client = _sidecar_server(provider, _port(tool_host), verifier={"mode": "separate"})
-    client.responses[0] = _supporting(_port(tool_host), "separate")
+    server, client = _sidecar_server(provider, _port(tool_host))
+    client.responses[0] = _declaring(_port(tool_host), "separate")
     recorded = _recording(client, provider)
 
     result = await server.run_request(_request())
