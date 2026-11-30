@@ -45,9 +45,9 @@ when `model_server` is unset.
 
 OpenClaw removes `<think>` tags from an assistant reply before it returns the reply on later requests. It
 returns reasoning that arrived in a separate field (`reasoning_content`) instead. Gym's `vllm_model` sends a
-reasoning model's reasoning inline, as `<think>` tags, unless told otherwise, so by default the model never sees
-its earlier reasoning in an OpenClaw session. Set `separate_reasoning_in_chat_replies: true` on that model
-server to give OpenClaw the reasoning in the field it returns:
+reasoning model's reasoning inline, as `<think>` tags, unless told otherwise, so by default a model served that
+way does not see its earlier reasoning in an OpenClaw session. Set `separate_reasoning_in_chat_replies: true` on
+that model server to give OpenClaw the reasoning in the field it returns:
 
 ```yaml
 policy_model:
@@ -57,8 +57,10 @@ policy_model:
       separate_reasoning_in_chat_replies: true
 ```
 
-At the default `thinking: off`, OpenClaw discards a reply's reasoning as it arrives, so it has nothing to return.
-Set its compat flag on the agent as well; it keeps the reasoning and returns it as `reasoning_content`:
+Separately, at the default `thinking: off`, OpenClaw 2026.11.5 discards a reply's reasoning as it arrives, unless
+it recognizes the model ID as one that needs the reasoning returned. Set its compat flag on the agent for any
+model server whose replies carry `reasoning_content` (`vllm_model` with the setting above, or another server in
+front of such an endpoint); OpenClaw then keeps the reasoning and returns it as `reasoning_content`:
 
 ```yaml
 openclaw_agent:
