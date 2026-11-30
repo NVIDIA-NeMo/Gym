@@ -351,18 +351,109 @@ async def test_worker_stopped_at_its_budget_returns_saved_work_for_grading(setup
     assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
 
 
-async def test_worker_budget_failure_without_saved_work_is_not_a_retryable_dependency_outage(setup) -> None:
+def reported_outcome(response) -> dict:
+    """The cause a failed response carries for the environment's outcome policy."""
     import json
 
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
+
+    return json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+
+
+async def test_worker_at_its_budget_without_saved_work_returns_a_failed_response_with_its_limit(setup) -> None:
+    import json
+
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
     from responses_api_agents.nooa_agent.tests.test_sandbox_runner import cleanup_receipt
 
     instance, sandbox, _, _ = setup
     await instance.seed_agent_session(request(), seed(sandbox_access=access()))
     runner = instance._require_agent_session("session").runner
     sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    # Not an HTTPException(503): the environment must not retry an exhausted budget as an outage.
-    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline"):
+    # Not an HTTPException(503), and not an error either: the worker used its whole budget, so the response is
+    # returned with the harness's own limit as its cause and the environment decides.
+    response = await instance.responses(
+        request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
+    )
+    assert response.status == "failed"
+    assert "worker exceeded its execution deadline" in response.error.message
+    assert reported_outcome(response) == {"failure_kind": "agent_limit"}
+    # The shared default grades a harness limit.
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.VERIFY
+    await close(instance)
+
+
+@pytest.mark.parametrize("death", ["killed", "killed-without-saved-work", "crashed", "own-error"])
+async def test_worker_that_ran_and_died_returns_a_failed_response_with_its_cause(setup, death: str) -> None:
+    import json
+
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        checkpoint_artifact,
+        cleanup_receipt,
+    )
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    if death in ("killed", "killed-without-saved-work", "crashed"):
+        # No result published. A kill (an exit code above 128) is reported with or without a checkpoint; any
+        # other unsuccessful exit only with the checkpoint that shows the worker did work.
+        code = 1 if death == "crashed" else 137
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=code))
+        if death != "killed-without-saved-work":
+            sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+        message = f"worker did not exit successfully (exit {code})"
+    else:
+        # The worker's own report of an error that is not a dependency outage, with the work it did.
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
+        errored = artifact(RunnerError(kind="fatal", message="Generation failed after 10 errors"))
+        sandbox.files[runner.directory + "/result.json"] = errored.model_dump_json()
+        message = "Generation failed after 10 errors"
+    response = await instance.responses(
+        request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
+    )
+    assert response.status == "failed"
+    assert message in response.error.message
+    if death == "killed-without-saved-work":
+        assert not any(item.type == "function_call" for item in response.output)
+    else:
+        assert response.output == artifact().response.output
+    assert reported_outcome(response) == {"failure_kind": "agent_run_error"}
+    # The shared default neither grades nor repeats a harness run that broke; a deployment chooses otherwise.
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.FAIL
+    graded = AgentOutcomePolicyConfig(by_failure_kind={"agent_run_error": "verify"})
+    assert agent_outcome_policy(response, config=graded) is OutcomeAction.VERIFY
+    receipt = await close(instance)
+    assert NOOATerminationReason.INFRASTRUCTURE_ERROR in {gap.code for gap in receipt.agent_observations.gaps}
+
+
+@pytest.mark.parametrize("death", ["crashed", "own-error"])
+async def test_worker_that_ended_on_its_own_without_saved_work_stays_an_error(setup, death: str) -> None:
+    """Without saved work and without a kill the worker may never have started its task: no outcome is reported."""
+    import json
+
+    from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import artifact, cleanup_receipt
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    if death == "crashed":
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=1))
+        message = "worker did not exit successfully"
+    else:
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
+        errored = artifact(RunnerError(kind="fatal", message="worker setup failed"))
+        sandbox.files[runner.directory + "/result.json"] = errored.model_copy(
+            update={"response": None}
+        ).model_dump_json()
+        message = "worker setup failed"
+    with pytest.raises(RuntimeError, match=message) as caught:
         await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert not isinstance(caught.value, HTTPException)
     await close(instance)
 
 

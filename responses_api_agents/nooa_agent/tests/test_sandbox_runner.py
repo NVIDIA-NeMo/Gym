@@ -19,7 +19,7 @@ from responses_api_agents.nooa_agent.sandbox_entrypoint import (
     SandboxInput,
     SandboxResult,
 )
-from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner
+from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure_kind
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import payload, run_result
 
@@ -981,10 +981,14 @@ async def test_worker_deadline_without_a_saved_response_stays_a_non_retryable_fa
     with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
         await r.run(payload().request)
     assert not is_transient_infrastructure_error(caught.value)
-    if saved is not None:
-        assert isinstance(caught.value, NOOARunFailure)
-        assert caught.value.result.termination_reason is NOOATerminationReason.INFRASTRUCTURE_ERROR
-        assert caught.value.result.episode.response.status == "failed"
+    # Either way the run fails with a response and a cause for the environment's outcome policy: the worker's own
+    # error when it published one, otherwise the harness's limit, with no output when nothing was saved.
+    assert isinstance(caught.value, NOOARunFailure)
+    assert caught.value.result.termination_reason is NOOATerminationReason.INFRASTRUCTURE_ERROR
+    assert caught.value.result.episode.response.status == "failed"
+    assert worker_failure_kind(caught.value) == ("agent_limit" if saved is None else "agent_run_error")
+    if saved is None:
+        assert caught.value.result.episode.response.output == []
     await r.close()
 
 
