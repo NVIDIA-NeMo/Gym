@@ -135,7 +135,26 @@ class TestParseJudgeGrade:
     def test_letter_with_label_is_not_read_as_a(self) -> None:
         # "NOT_ATTEMPTED" contains a capital A; it must not grade CORRECT.
         assert parse_judge_grade("C: NOT_ATTEMPTED") == "C"
+        assert parse_judge_grade("**C**: NOT_ATTEMPTED") == "C"
         assert parse_judge_grade("Reasoning first.\nC: NOT_ATTEMPTED") == "C"
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ("B: The prediction gives the wrong year.", "B"),
+            ("C. The model declined to answer.", "C"),
+            ("B: A comparison shows the year differs.", "B"),
+            ("B: NOT_ATTEMPTED.", None),
+            ("C. I cannot decide between the options.", None),
+            ("B: possibly.", None),
+            ("A: CORRECT or INCORRECT.", None),
+            ("A: CORRECT\nB: INCORRECT", None),
+            ("B: INCORRECT\nA: CORRECT", None),
+            ("A: CORRECT\nThe grade is A.", "A"),
+        ],
+    )
+    def test_leading_grade_with_explanation(self, reply: str, expected: str | None) -> None:
+        assert parse_judge_grade(reply) == expected
 
     def test_label_words(self) -> None:
         assert parse_judge_grade("NOT_ATTEMPTED") == "C"
@@ -416,14 +435,16 @@ class TestAbstentionServer:
         assert result.extracted_answer == "The capital of France is Paris"
         assert result.reward == approx(1.0)
 
-    async def test_verify_masks_a_judge_reply_without_a_grade(self, config: AbstentionConfig) -> None:
+    @pytest.mark.parametrize(
+        "judge_text",
+        ["I need more context to decide.", "I cannot mark this CORRECT.", "The grade is B or C. I cannot decide."],
+    )
+    async def test_verify_masks_a_judge_reply_without_a_grade(self, config: AbstentionConfig, judge_text: str) -> None:
         # Before, a reply without a grade fell back to B (INCORRECT) and the row was trained at 0.
         server_mock = MagicMock(spec=ServerClient)
         server = AbstentionServer(config=config, server_client=server_mock)
         response_mock = AsyncMock()
-        response_mock.read = AsyncMock(
-            return_value=orjson.dumps(self._make_judge_response("I need more context to decide."))
-        )
+        response_mock.read = AsyncMock(return_value=orjson.dumps(self._make_judge_response(judge_text)))
         server_mock.post = AsyncMock(return_value=response_mock)
         request = AbstentionVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),

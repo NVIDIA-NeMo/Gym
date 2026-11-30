@@ -1,10 +1,3 @@
-"""
-LLM-as-judge resources server.
-
-Compares a model's generated answer to an expected answer using an LLM judge.
-The judge prompt is fully configurable via server config.
-"""
-
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -19,6 +12,14 @@ The judge prompt is fully configurable via server config.
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""
+LLM-as-judge resources server.
+
+Compares a model's generated answer to an expected answer using an LLM judge.
+The judge prompt is fully configurable via server config.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -526,14 +527,9 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
             generated_full = _extract_last_assistant_text(
                 body, extract_regex=None, extraction_failure_message=self.config.msg_extraction_failure
             )
-            try:
-                second_equal, second_eval = await self._judge_verdict(
-                    question=question, expected_answer=expected, generated_answer=generated_full
-                )
-            except JudgeError as error:
-                if error.failure_kind != JUDGE_UNPARSEABLE:
-                    raise
-                return self._make_response(body, expected, reward=0.0, evaluations=[first_eval])
+            second_equal, second_eval = await self._judge_verdict(
+                question=question, expected_answer=expected, generated_answer=generated_full
+            )
 
             reward = self.config.reward_if_full_generation_succeeds if second_equal else 0.0
             return self._make_response(body, expected, reward, [first_eval, second_eval])
@@ -642,9 +638,14 @@ class LLMJudgeResourcesServer(SimpleResourcesServer):
         )
         response = evaluation.response
         cut = response is not None and (response.status == "incomplete" or response.incomplete_details is not None)
-        # A reply cut before any output token means that the judge server refused the prompt for its length: the
-        # answer, which the policy controls, did not fit the judge's window. It scores as not equal.
-        if cut and response.usage is not None and response.usage.output_tokens == 0:
+        # A zero-token length stop scores not equal. A content filter can also stop before the first token.
+        if (
+            response is not None
+            and response.incomplete_details is not None
+            and response.incomplete_details.reason == "max_output_tokens"
+            and response.usage is not None
+            and response.usage.output_tokens == 0
+        ):
             return False, evaluation
         if cut or evaluation.verdict_label is None:
             try:

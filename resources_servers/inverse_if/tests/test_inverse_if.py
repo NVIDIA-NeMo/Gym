@@ -490,13 +490,14 @@ async def test_default_verification_masks_a_judge_reply_cut_at_its_output_limit(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_on_unparseable", [True, False])
-async def test_a_prompt_the_judge_refused_for_its_length_fails_the_criterion(monkeypatch, fail_on_unparseable):
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+async def test_zero_token_judge_stop_uses_its_reason(monkeypatch, fail_on_unparseable, reason):
     # vllm_model answers a prompt longer than the judge's window with an empty reply cut before any output token.
     refused = NeMoGymResponse.model_validate(
         _response("").model_dump()
         | {
             "status": "incomplete",
-            "incomplete_details": {"reason": "max_output_tokens"},
+            "incomplete_details": {"reason": reason},
             "usage": {
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -511,7 +512,15 @@ async def test_a_prompt_the_judge_refused_for_its_length_fails_the_criterion(mon
         return refused
 
     monkeypatch.setattr("resources_servers.inverse_if.app.call_judge", fake_call_judge)
-    result = await _server(fail_on_unparseable_judge_response=fail_on_unparseable).verify(_request("Yes. " * 200))
+    request = _request("Yes. " * 200)
+    server = _server(fail_on_unparseable_judge_response=fail_on_unparseable)
+    if reason == "content_filter" and fail_on_unparseable:
+        with pytest.raises(JudgeError) as error:
+            await server.verify(request)
+        assert error.value.failure_kind == JUDGE_UNPARSEABLE
+        return
+
+    result = await server.verify(request)
 
     assert (result.reward, result.mask_sample) == (0.0, False)
     [evaluation] = result.rubric_evaluations

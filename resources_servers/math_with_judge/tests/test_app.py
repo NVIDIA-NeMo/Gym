@@ -1124,15 +1124,16 @@ class TestApp:
         assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
         assert result.judge_evaluations[0].verdict_label == "[[A!=B]]"
 
-    async def test_a_prompt_the_judge_refused_for_its_length_scores_zero(
-        self, config: LibraryJudgeMathResourcesServerConfig
+    @mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+    async def test_zero_token_judge_stop_uses_its_reason(
+        self, config: LibraryJudgeMathResourcesServerConfig, reason: str
     ) -> None:
         # vllm_model answers a prompt longer than the judge's window with an empty reply cut before any output token.
         config.should_use_judge = True
         refused = self._judge_reply(
             [self._create_response_output_message("")],
             status="incomplete",
-            incomplete_details={"reason": "max_output_tokens"},
+            incomplete_details={"reason": reason},
             usage={
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -1152,6 +1153,11 @@ class TestApp:
             question="What is 2 + 2?",
             expected_answer="4",
         )
+
+        if reason == "content_filter":
+            row = json.loads((await judge_failsafe(resources_server.verify)(request)).body)
+            assert (row["mask_sample"], row["failure_kind"]) == (True, JUDGE_UNPARSEABLE)
+            return
 
         result = await judge_failsafe(resources_server.verify)(request)
 
