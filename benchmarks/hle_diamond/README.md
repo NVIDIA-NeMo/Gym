@@ -1509,17 +1509,18 @@ One row of each `*_hle_tools` preset has run on an OpenSandbox cell, where the p
 `network_access: model_and_tools`. These runs show that each preset starts, reaches the model and the web
 tools from inside the restricted sandbox, and gets judged. They are not scores.
 
-| Preset | Date | Judge | Result | Tool calls in the row |
-| --- | --- | --- | --- | --- |
-| `pi_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | not recorded here |
-| `opencode_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 7 `web_search`, 1 `web_fetch`, 1 `grep`, 1 `bash` |
-| `opencode2_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 5 `web_search`, 3 `shell`, 1 `write` |
-| `hermes_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 6 `web_search`, 2 `terminal`, 1 `write_file` |
-| `codex_hle_tools` | 2026-11-30 | `openai/openai/gpt-5.6-luna`, `medium` | completed, judged | 3 `web_search`, 3 `exec_command`, 1 `update_plan` |
-| `openclaw_hle_tools` | 2026-11-30 | `openai/openai/gpt-5.6-luna`, `medium` | completed, judged | 4 `web_search`, 1 `web_fetch`, 3 `exec` |
+| Preset | Result | Tool calls in the row |
+| --- | --- | --- |
+| `pi_hle_tools` | completed, judged | 2 `web_search`, 3 `bash`, 1 `write` |
+| `opencode_hle_tools` | completed, judged | 4 `web_search`, 1 `web_fetch`, 2 `bash`, 4 `todowrite` |
+| `opencode2_hle_tools` | completed, judged | 4 `web_search`, 1 `web_fetch`, 2 `shell`, 1 `write` |
+| `hermes_hle_tools` | completed, judged | 3 `web_search`, 2 `web_fetch`, 2 `terminal`, 1 `write_file` |
+| `codex_hle_tools` | completed, judged | 3 `web_search`, 3 `exec_command`, 1 `update_plan` |
+| `openclaw_hle_tools` | completed, judged | 4 `web_search`, 1 `web_fetch`, 3 `exec` |
 
-Common settings: GPT-6 Astra at `high` effort through `--model-type litellm_model`, `judge_openai.yaml`,
-`--limit 1`, each image pulled by digest from a private registry, a 1,800 s run budget in place of the
+All six rows ran on 2026-11-30 at one commit. Common settings: GPT-6 Astra at `high` effort through
+`--model-type litellm_model`, `judge_openai.yaml` with its default judge (`openai/openai/gpt-5.6-luna` at
+`medium`), `--limit 1`, each image pulled by digest from a private registry, a 1,800 s run budget in place of the
 preset's 14,400 s, and Gym launched from a cluster node the cell can reach (`++default_host=<node IP>`).
 A cell cannot connect back to a workstation behind the corporate network, so a run launched from one
 fails at the tool server with a connect timeout.
@@ -1527,6 +1528,9 @@ fails at the tool server with a connect timeout.
 Egress check, 2026-11-26, same cell: inside a sandbox created with `network_access: model_and_tools`, a
 direct fetch of a public site failed at name resolution, a connection to a raw public IP address on
 port 443 timed out, and `web_search` through `web_tools` returned results.
+
+The Pi, OpenCode 1, OpenCode 2 and Hermes rows had first run on 2026-11-26 with judge
+`azure/openai/o3-mini`, also completed and judged; the table shows the reruns.
 
 Not shown by these runs: any score, more than one row per preset, the image rows, `opencode_reference`
 and the full-set presets, and how each harness handles a `web_fetch` reply near the 60,000-character cap.
