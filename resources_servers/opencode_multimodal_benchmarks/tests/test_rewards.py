@@ -339,6 +339,95 @@ def test_unusable_tool_evidence_wins_over_a_tool_cut_by_the_rollout_timeout():
     assert not isinstance(raised.value, RolloutTimeoutToolEvidence)
 
 
+def _cut_response_and_trajectory(calls, records):
+    """A response with these function calls, and a deadline-cut root holding these (call ID, name, status) records."""
+    from nemo_gym.trajectory import TrajectoryRecord
+
+    response = tool_response()
+    output = [
+        item
+        for item in response.model_dump()["output"]
+        if item.get("type") not in ("function_call", "function_call_output")
+    ]
+    response = type(response).model_validate(
+        response.model_dump()
+        | {
+            "output": [
+                part
+                for call_id, name in calls
+                for part in (
+                    call(call_id, name=name),
+                    {"type": "function_call_output", "call_id": call_id, "output": "x"},
+                )
+            ]
+            + output
+        }
+    )
+    tool_calls = [
+        {
+            "invocation_id": "root",
+            "tool_call_id": call_id,
+            "native_tool_call_id": call_id,
+            "span_id": f"span-{call_id}-{i}",
+            "tool_name": name,
+            "status": status,
+        }
+        for i, (call_id, name, status) in enumerate(records)
+    ]
+    record = TrajectoryRecord.model_validate(
+        trajectory(root=_ROLLOUT_TIMEOUT).model_dump(mode="json") | {"tool_calls": tool_calls}
+    )
+    return response, record
+
+
+@pytest.mark.parametrize(
+    "calls,records",
+    [
+        # A call with no record at all, before or after the cut call.
+        ([("bash-0", "bash"), ("bash-1", "bash")], [("bash-0", "bash", "incomplete")]),
+        ([("bash-0", "bash"), ("bash-1", "bash")], [("bash-1", "bash", "incomplete")]),
+        # A completed record under another tool name, before or after the cut call.
+        (
+            [("bash-0", "bash"), ("bash-1", "bash")],
+            [("bash-0", "bash", "incomplete"), ("bash-1", "read", "completed")],
+        ),
+        (
+            [("bash-0", "bash"), ("bash-1", "bash")],
+            [("bash-0", "read", "completed"), ("bash-1", "bash", "incomplete")],
+        ),
+        # The cut record itself under another tool name.
+        ([("bash-0", "bash")], [("bash-0", "read", "incomplete")]),
+        # A repeated call ID in the response.
+        ([("bash-0", "bash"), ("bash-0", "bash")], [("bash-0", "bash", "incomplete")]),
+    ],
+)
+def test_inconsistent_tool_evidence_wins_over_a_tool_cut_by_the_rollout_timeout(calls, records):
+    """Evidence that score_opencode_tools refuses stays a verifier error, even next to a deadline-cut tool."""
+    from resources_servers.opencode_multimodal_benchmarks.rewards import (
+        RolloutTimeoutToolEvidence,
+        ToolEvidenceError,
+        trajectory_tool_reward,
+    )
+
+    response, record = _cut_response_and_trajectory(calls, records)
+    with pytest.raises(ToolEvidenceError) as raised:
+        trajectory_tool_reward(response, record, 0, bonus_config())
+    assert not isinstance(raised.value, RolloutTimeoutToolEvidence)
+
+
+def test_a_cut_tool_beside_complete_evidence_is_a_rollout_timeout():
+    from resources_servers.opencode_multimodal_benchmarks.rewards import (
+        RolloutTimeoutToolEvidence,
+        trajectory_tool_reward,
+    )
+
+    response, record = _cut_response_and_trajectory(
+        [("bash-0", "bash"), ("bash-1", "bash")], [("bash-0", "bash", "completed"), ("bash-1", "bash", "incomplete")]
+    )
+    with pytest.raises(RolloutTimeoutToolEvidence, match="bash-1"):
+        trajectory_tool_reward(response, record, 0, bonus_config())
+
+
 def test_child_tool_cannot_supply_missing_parent_evidence():
     from resources_servers.opencode_multimodal_benchmarks.rewards import trajectory_tool_reward
 

@@ -300,7 +300,7 @@ def trajectory_tool_reward(
         if inv.parent_invocation_id is None and inv.status == "incomplete" and inv.error_type == "timeout"
     }
     records = {}
-    cut_by_deadline = []
+    cut_by_deadline = {}  # call ID -> tool name
     for tool in tools:
         if tool.invocation_id not in roots:
             continue
@@ -312,11 +312,20 @@ def trajectory_tool_reward(
         if tool.status == "unknown" or (tool.status == "incomplete" and tool.invocation_id not in timed_out_roots):
             raise ToolEvidenceError(f"Unfinished tool evidence for {call_id}")
         if tool.status == "incomplete":
-            cut_by_deadline.append(call_id)
+            cut_by_deadline[call_id] = tool.tool_name
             continue
         success = tool.status == "completed"
         records[call_id] = (tool.tool_name, "completed" if success else "error", 0 if success else None)
     if cut_by_deadline:
+        # The deadline kind is only for a trace that is otherwise complete: the checks score_opencode_tools makes
+        # on every call (unique call IDs, a record with the call's tool name) come first.
+        calls = [item for item in output if item.get("type") == "function_call"]
+        if len({item["call_id"] for item in calls}) != len(calls):
+            raise ToolEvidenceError("Repeated call ID in the live OpenCode trajectory")
+        for item in calls:
+            name = cut_by_deadline.get(item["call_id"]) or (records.get(item["call_id"]) or (None,))[0]
+            if name != item["name"]:
+                raise ToolEvidenceError(f"Missing or unfinished OpenCode tool record: {item['call_id']}")
         raise RolloutTimeoutToolEvidence(f"Tool cut by the rollout timeout: {', '.join(cut_by_deadline)}")
     return score_opencode_tools(records, output, base_reward, config)
 
