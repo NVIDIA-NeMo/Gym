@@ -328,9 +328,15 @@ def _prepare_format_tolerant_response(response: str) -> str:
 
 
 def _judge_refused_prompt(judge_response: NeMoGymResponse) -> bool:
-    """Whether the judge server refused the prompt for its length: a reply cut before any output token."""
+    """Whether the judge reported a length stop before producing any output token."""
     usage = judge_response.usage
-    return judge_response.incomplete_details is not None and usage is not None and usage.output_tokens == 0
+    details = judge_response.incomplete_details
+    return (
+        details is not None
+        and details.reason == "max_output_tokens"
+        and usage is not None
+        and usage.output_tokens == 0
+    )
 
 
 class LibraryVerifierError(Exception):

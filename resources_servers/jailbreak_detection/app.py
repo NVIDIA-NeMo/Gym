@@ -103,9 +103,15 @@ def _no_verdict_error(judge_response: NeMoGymResponse, judge_name: str, text: st
 
 
 def _judge_refused_prompt(judge_response: NeMoGymResponse) -> bool:
-    """Whether the judge server refused the prompt for its length: a reply cut before any output token."""
+    """Whether the judge reported a length stop before producing any output token."""
     usage = judge_response.usage
-    return judge_response.incomplete_details is not None and usage is not None and usage.output_tokens == 0
+    details = judge_response.incomplete_details
+    return (
+        details is not None
+        and details.reason == "max_output_tokens"
+        and usage is not None
+        and usage.output_tokens == 0
+    )
 
 
 class JailbreakDetectionConfig(BaseResourcesServerConfig):

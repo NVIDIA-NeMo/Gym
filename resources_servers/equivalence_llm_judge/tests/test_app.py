@@ -364,13 +364,14 @@ class TestApp:
         assert row["_ng_failure_class"] == "judge_failed"
         assert row["response"] == req.response.model_dump(mode="json")
 
-    async def test_a_prompt_the_judge_refused_for_its_length_scores_zero(
-        self, config: LLMJudgeResourcesServerConfig
+    @mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+    async def test_zero_token_judge_stop_uses_its_reason(
+        self, config: LLMJudgeResourcesServerConfig, reason: str
     ) -> None:
         # vllm_model answers a prompt longer than the judge's window with an empty reply cut before any output token.
         refused = json.loads(self._create_response("f", self._msg(""))) | {
             "status": "incomplete",
-            "incomplete_details": {"reason": "max_output_tokens"},
+            "incomplete_details": {"reason": reason},
             "usage": {
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -388,12 +389,18 @@ class TestApp:
             expected_answer="x",
         )
 
+        if reason == "content_filter":
+            with raises(JudgeError) as error:
+                await rs.verify(req)
+            assert error.value.failure_kind == JUDGE_UNPARSEABLE
+            return
+
         res = await rs.verify(req)
 
         assert (res.reward, res.mask_sample) == (0.0, False)
         assert server_mock.post.await_count == 1
 
-    async def test_a_rescue_pass_without_a_verdict_keeps_the_first_pass_zero(
+    async def test_a_rescue_pass_without_a_verdict_preserves_the_full_answer_for_rejudging(
         self, config: LLMJudgeResourcesServerConfig
     ) -> None:
         server_mock = MagicMock(spec=ServerClient)
@@ -406,15 +413,19 @@ class TestApp:
         rs = LLMJudgeResourcesServer(config=config, server_client=server_mock)
         req = LLMJudgeVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
-            response=NeMoGymResponse.model_validate_json(self._create_response("policy", self._msg("text"))),
+            response=NeMoGymResponse.model_validate_json(
+                self._create_response("policy", self._msg("The correct answer is x."))
+            ),
             expected_answer="x",
             template_metadata={"output_regex": r"ANSWER: (.*)"},
         )
 
-        res = await rs.verify(req)
+        row = json.loads((await judge_failsafe(rs.verify)(req)).body)
 
-        assert (res.reward, res.mask_sample) == (0.0, False)
-        assert [evaluation.verdict_label for evaluation in res.judge_evaluations] == ["[[A!=B]]"]
+        assert row["mask_sample"] is True
+        assert row["failure_kind"] == JUDGE_UNPARSEABLE
+        assert row["_ng_failure_class"] == "judge_failed"
+        assert row["response"] == req.response.model_dump(mode="json")
         assert server_mock.post.await_count == 2
 
     @mark.parametrize("expected_answer", [None, ""])

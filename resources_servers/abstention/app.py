@@ -217,42 +217,45 @@ def extract_text_from_response(response: NeMoGymResponse) -> str:
     return ""
 
 
-# The judge is told to answer with a bare "A", "B" or "C" (A: CORRECT, B: INCORRECT, C: NOT_ATTEMPTED). A reply that is
-# not bare is read by explicit forms only. The earlier fallback, `if letter in cleaned` in A, B, C order, matched any
-# capital A anywhere: "C: NOT_ATTEMPTED" (the A inside ATTEMPTED) or "A" used as an article both graded CORRECT.
-_GRADE_LEADING = re.compile(r"^[*_`\"'(\[\s]*([ABC])[*_`\"')\]]*(?:\s*[:.)\-]|\s*$)")
-_GRADE_STATED = re.compile(r"\b(?i:grade)\s*(?:(?i:is)|:|=)?\s*(?:an?\s+)?\(?([ABC])\b")
-# Label words, longest first so INCORRECT and NOT_ATTEMPTED are not read as CORRECT.
-_GRADE_LABEL = re.compile(r"(?<![Nn][Oo][Tt]\s)(?<!n't\s)\b(NOT_ATTEMPTED|INCORRECT|CORRECT)\b")
 _LABEL_TO_GRADE = {"CORRECT": "A", "INCORRECT": "B", "NOT_ATTEMPTED": "C"}
+_GRADE_TOKEN = r"(?:[ABC]|CORRECT|INCORRECT|NOT_ATTEMPTED)"
+_GRADE_LINE = re.compile(
+    rf"(?:(?i:(?:the |my )?(?:final )?grade\s*(?:is|:|=)\s*(?:an? )?))?"
+    rf"(?P<grade>{_GRADE_TOKEN})(?:\s*(?:[:.)-]|(?i:\bbecause\b|\bbased on\b))\s*(?P<reason>.+))?"
+)
+_GRADE_ASSERTION = re.compile(
+    rf"(?:(?P<preamble>[^.?!]*)\b(?i:shows|confirms|indicates)\s+(?i:that\s+)?)?"
+    rf"(?i:(?:the (?:answer|prediction|response)|this|it) is )({_GRADE_TOKEN})"
+)
+_UNCERTAIN_PREAMBLE = re.compile(r"\b(?:no|not|nothing|whether|if|maybe|perhaps)\b", re.IGNORECASE)
+_UNCERTAIN_REASON = re.compile(
+    r"\?|^(?:maybe|perhaps|possibly)\b|\bI (?:cannot|can't|am not sure|am unsure|am uncertain)\b",
+    re.IGNORECASE,
+)
+# A followed by ordinary prose can be an article ("B: A comparison shows ...").
+_GRADE_MENTION = re.compile(r"\b(CORRECT|INCORRECT|NOT_ATTEMPTED|[BC]|A(?!\s+[a-z]))\b")
 
 
 def parse_judge_grade(judge_text: str) -> str | None:
-    """Parse the single-letter grade (A/B/C) from the judge's response.
-
-    Accepted, in order: the bare letter; a last or first line that starts with the letter ("C", "C: NOT_ATTEMPTED",
-    "(A)"); a stated grade ("The grade is A"); a single label word (CORRECT, INCORRECT, NOT_ATTEMPTED). Anything else,
-    including a reply that names two different labels, has no grade: None.
-    """
-    cleaned = judge_text.strip()
-    if cleaned in ("A", "B", "C"):
-        return cleaned
-
-    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
-    for line in (lines[-1:] + lines[:1]) if lines else []:
-        match = _GRADE_LEADING.match(line)
-        if match:
-            return match.group(1)
-
-    stated = _GRADE_STATED.findall(cleaned)
-    if stated:
-        return stated[-1].upper()
-
-    labels = set(_GRADE_LABEL.findall(cleaned))
-    if len(labels) == 1:
-        return _LABEL_TO_GRADE[labels.pop()]
-
-    return None
+    """Read an explicit grade on the last or first line; a mention of a label in prose gives no verdict."""
+    lines = [line.strip() for line in judge_text.splitlines() if line.strip()]
+    grades: set[str] = set()
+    for line in lines[:1] + lines[-1:]:
+        line = line.replace("**", "").replace("__", "").strip("*_`\"'()[] .")
+        if match := _GRADE_LINE.fullmatch(line):
+            token = match.group("grade")
+            grade = _LABEL_TO_GRADE.get(token, token)
+            reason = match.group("reason") or ""
+            if _UNCERTAIN_REASON.search(reason):
+                return None
+            if any(_LABEL_TO_GRADE.get(other, other) != grade for other in _GRADE_MENTION.findall(reason)):
+                return None
+            grades.add(grade)
+        elif match := _GRADE_ASSERTION.fullmatch(line):
+            if not _UNCERTAIN_PREAMBLE.search(match.group("preamble") or ""):
+                token = match.group(2)
+                grades.add(_LABEL_TO_GRADE.get(token, token))
+    return grades.pop() if len(grades) == 1 else None
 
 
 # ---------------------------------------------------------------------------

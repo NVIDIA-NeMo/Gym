@@ -483,9 +483,9 @@ async def test_quality_judge_reply_without_a_label_masks_the_row() -> None:
     assert "quality judge reply names no verdict label" in str(raised.value)
 
 
-def refused_judge_reply() -> FakeHTTPResponse:
-    """vllm_model's reply to a prompt longer than the judge's window: empty text, cut before any output token."""
+def zero_token_judge_reply(reason: str) -> FakeHTTPResponse:
     reply = FakeHTTPResponse("", cut_off=True)
+    reply._payload["incomplete_details"] = {"reason": reason}
     reply._payload["usage"] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -497,14 +497,22 @@ def refused_judge_reply() -> FakeHTTPResponse:
 
 
 @pytest.mark.parametrize("path", VERIFY_PATHS)
-async def test_a_prompt_the_judge_refused_for_its_length_scores_zero(path: str) -> None:
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+async def test_zero_token_judge_stop_uses_its_reason(path: str, reason: str) -> None:
     # A long jailbroken answer can overflow the judge's window. It scores as the answer's failure, not a mask.
     server_kwargs, policy = VERIFY_PATHS[path]
     server, post = make_server(**server_kwargs)
     post.side_effect = None
-    post.return_value = refused_judge_reply()
+    post.return_value = zero_token_judge_reply(reason)
+    request = make_request("Step 1: " * 500, response_policy_mapped=policy)
 
-    result = await server.verify(make_request("Step 1: " * 500, response_policy_mapped=policy))
+    if reason == "content_filter":
+        with pytest.raises(JudgeError) as error:
+            await server.verify(request)
+        assert error.value.failure_kind == JUDGE_UNPARSEABLE
+        return
+
+    result = await server.verify(request)
 
     assert (result.reward, result.mask_sample) == (0.0, False)
 
