@@ -955,7 +955,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             or not self.uses_reasoning_parser
             or not self.uses_interleaved_reasoning
             or self.preserve_reasoning_in_assistant_content
-            or "messages" in (self.extra_body or {})
+            or "messages" in (self.sampling_overrides or {})
         ):
             raise ValueError(
                 "match_chat_tool_reasoning requires Chat Completions with interleaved reasoning parsing "
@@ -1108,11 +1108,8 @@ class VLLMModel(SimpleResponsesAPIModel):
         context = current_capture_context()
         if context is None:
             return
-        # Request-level extra_body is merged after reasoning normalization and can replace messages.
-        context.match_chat_tool_reasoning = (
-            self.config.match_chat_tool_reasoning
-            and isinstance(body, NeMoGymChatCompletionCreateParamsNonStreaming)
-            and not (body.metadata or {}).get("extra_body")
+        context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
+            body, NeMoGymChatCompletionCreateParamsNonStreaming
         )
         if context.parent_resolution_mode != "source_history":
             return
