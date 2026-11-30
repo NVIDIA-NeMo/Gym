@@ -22,7 +22,13 @@ Executors render a plan and never size anything from a service type.
 import warnings
 
 from nemo_gym.orchestration.api import NodePool, SlurmComputeConfig, SubmitConfig
-from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME, otel_active
+from nemo_gym.orchestration.executors.otel import (
+    COLLECTOR_HEALTH_PORT,
+    COLLECTOR_SERVICE_NAME,
+    OTLP_GRPC_PORT,
+    OTLP_HTTP_PORT,
+    otel_active,
+)
 from nemo_gym.orchestration.plan import Plan, PlannedComponent
 from nemo_gym.orchestration.services import (
     RayServiceConfig,
@@ -156,6 +162,48 @@ def _nodes_of(
     return [driver]
 
 
+def _system_ports(config: SubmitConfig, total_nodes: int, driver: int) -> list[tuple[str, int, list[int]]]:
+    """The ports the job itself holds: (what holds it, the port, the nodes), when telemetry is on.
+
+    The collector listens for OTLP and answers its health probe on the driver's node; the GPU and node exporters
+    it scrapes answer on every node.
+    """
+    if not otel_active(config):
+        return []
+    held = [
+        ("the telemetry collector (OTLP gRPC)", OTLP_GRPC_PORT, [driver]),
+        ("the telemetry collector (OTLP HTTP)", OTLP_HTTP_PORT, [driver]),
+        ("the telemetry collector (health)", COLLECTOR_HEALTH_PORT, [driver]),
+    ]
+    everywhere = list(range(total_nodes))
+    if config.otel.gpu_metrics_port is not None:
+        held.append(("the GPU metrics exporter (otel.gpu_metrics_port)", config.otel.gpu_metrics_port, everywhere))
+    if config.otel.node_metrics_port is not None:
+        held.append(("the node metrics exporter (otel.node_metrics_port)", config.otel.node_metrics_port, everywhere))
+    return held
+
+
+def _check_ports(components: list[PlannedComponent], system: list[tuple[str, int, list[int]]]) -> None:
+    """Fail when two claims on one node name the same port: ports share one namespace per node, whatever the field
+    is called. Ports on different nodes never conflict."""
+    claims: dict[tuple[int, int], str] = {}
+
+    def claim(label: str, port: int, nodes: list[int]) -> None:
+        for node in nodes:
+            first = claims.setdefault((node, port), label)
+            if first != label:
+                raise ValueError(
+                    f"{first} and {label} both use port {port} on node {node}. "
+                    "Change one of them: components on one node share one port namespace."
+                )
+
+    for name, port, nodes in system:
+        claim(name, port, nodes)
+    for component in components:
+        for field, port in component.ports.items():
+            claim(f"'{component.path}' ({field})", port, component.nodes)
+
+
 def plan_kubernetes(config: SubmitConfig) -> Plan:
     """The minimal plan of a Kubernetes job: there is no allocation to carve up, so nothing is placed.
 
@@ -168,7 +216,7 @@ def plan_kubernetes(config: SubmitConfig) -> Plan:
             service=name,
             nodes=[],
             gpu_count=part.resource_request().gpu_total,
-            ports={"port": part.port} if hasattr(part, "port") else {},
+            ports=part.ports(),
         )
         for name, service in config.services.items()
         if hasattr(service, "components")
@@ -192,15 +240,14 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
             key = path.removeprefix(f"{name}/") if path != name else None
             if path == name and isinstance(service, VllmPDServiceConfig):
                 key = "router"
-            ports = {"port": part.port} if hasattr(part, "port") else {}
-            if hasattr(part, "nixl_side_channel_port"):
-                ports["nixl_side_channel_port"] = part.nixl_side_channel_port
+            nodes = _nodes_of(path, part, offsets, total_nodes, driver)
+            ports = part.ports(nodes=len(nodes))
             components.append(
                 PlannedComponent(
                     path=path,
                     service=name,
                     component=key,
-                    nodes=_nodes_of(path, part, offsets, total_nodes, driver),
+                    nodes=nodes,
                     gpu_count=part.resource_request().gpu_total,
                     pool=getattr(part, "node_pool", None),
                     gpus_per_node=gpus_per_node,
@@ -213,4 +260,5 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
             PlannedComponent(path=COLLECTOR_SERVICE_NAME, service=COLLECTOR_SERVICE_NAME, nodes=[driver])
         )
     pools = {name: list(range(start, start + count)) for name, (start, count) in offsets.items()}
+    _check_ports(components, _system_ports(config, total_nodes, driver))
     return Plan(components=components, pools=pools)
