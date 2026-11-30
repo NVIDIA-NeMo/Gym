@@ -19,7 +19,7 @@ from nemo_gym.eval.rollout_reverification import (
     due_judge_failures,
     read_settle_receipt,
 )
-from nemo_gym.rollouts import rollout_collection
+from nemo_gym.rollouts import batch_status, rollout_collection
 from nemo_gym.rollouts.rollout_collection import RolloutAggregationHelper, refresh_run_status
 from nemo_gym.rollouts.rollout_records import materialized_path_for
 from nemo_gym.rollouts.rollout_recovery import run_lock
@@ -284,6 +284,31 @@ def test_a_failed_recount_disables_the_status_after_an_aggregation_holding_it(tm
     refresh_run_status(output)
     aggregating.join(timeout=30)
 
+    assert json.loads(status.read_text())["tracking"] == "disabled"
+
+
+@pytest.mark.parametrize("recount_fails", [False, True], ids=["recount", "failed-recount"])
+def test_a_recount_stops_waiting_for_a_stalled_writer_and_disables_the_status(
+    tmp_path, monkeypatch, recount_fails
+) -> None:
+    """The re-judge recounts while it still holds the run lock, so a writer that stalls holding the status lock costs
+    it a bounded wait; the counts it could not write are outdated by the re-judge, so the status is disabled."""
+    output, _ = _run_with_judge_failures(tmp_path, judge_failures=1)
+    status = batch_status_path_for(output)
+    status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
+    refresh_run_status(output)
+    monkeypatch.setattr(batch_status, "RUN_STATUS_LOCK_TIMEOUT_SECONDS", 0.3)
+    if recount_fails:
+        monkeypatch.setattr(RolloutStore, "read", classmethod(lambda cls, *args, **kwargs: None))
+    recounting = threading.Thread(target=refresh_run_status, args=(output,))
+
+    with batch_status.run_status_lock(status):
+        recounting.start()
+        recounting.join(timeout=10)
+        stalled = recounting.is_alive()
+    recounting.join(timeout=10)
+
+    assert not stalled
     assert json.loads(status.read_text())["tracking"] == "disabled"
 
 
