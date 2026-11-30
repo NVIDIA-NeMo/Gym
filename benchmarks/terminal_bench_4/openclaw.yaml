@@ -1,0 +1,34 @@
+# Terminal-Bench 4.1 with OpenClaw, run through the Harbor environment server on the pinned task folders of
+# environments/harbor/terminal_bench_4, as terminal_bench_4/miniswe. The server owns
+# each task sandbox, its Compose group and the separate verifier, and lends the sandbox to openclaw_agent's agent
+# session. See README.md, "Run".
+harbor_target: terminal_bench_4
+config_paths:
+- responses_api_agents/openclaw_agent/configs/openclaw_agent.yaml
+
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      # The longest agent run, as terminal_bench_4/miniswe: the shipped 900 s would
+      # end a run long before the tasks' 8-hour agent budget does. A smaller value caps smoke runs.
+      timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
+      # The Agent Server host downloads Node.js and OpenClaw once per sandbox platform and uploads them at each
+      # seed, so a task image needs neither curl nor the npm registry (see the openclaw_agent README).
+      sandbox_runtime_upload: true
+      # Per model call (OpenClaw's maxTokens); OpenClaw requests less when the input leaves less room. The default
+      # of 32,768 cuts a long reasoning reply short.
+      max_output_tokens: 131072
+      # One model call; a long reasoning reply can take longer than the 600 s default.
+      model_timeout_seconds: 1800
+      # One worker runs every session; an admitted episode already holds its task sandbox.
+      concurrency: 1024
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # As terminal_bench_4/miniswe: an episode runs under its task's budget (harness setup, the 8-hour agent budget,
+      # the verifier's timeout and grace), capped here; the server's default cap (21600 s) would cut a long run short.
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      # OpenClaw's runtime upload and install may take up to its sandbox_install_timeout_seconds (600 s); the
+      # server's default allowance (300 s) would end a slow install as a task deadline.
+      harness_setup_allowance_s: 900
