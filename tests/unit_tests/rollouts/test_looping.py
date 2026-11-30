@@ -9,7 +9,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from nemo_gym.core.responses_api_types import NeMoGymResponseOutputMessage
 from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.metrics.looping import LoopingLimits, assess_text, collect_response_text
@@ -33,10 +32,9 @@ def test_paragraph_rules_and_work_exhaustion():
 
 
 def test_content_defaults_selection_and_unreadable_text():
-    item = NeMoGymResponseOutputMessage(id="m", content=[{"text": " a "}, {"refusal": "b"}], status="incomplete")
-    for message in (item, item.model_dump(exclude_defaults=True)):
-        response = {"output": [message, {"type": "reasoning", "content": [{"text": "think"}], "summary": []}]}
-        assert collect_response_text(response, LoopingLimits()) == (" a b", "think")
+    message = {"content": [{"text": " a "}, {"refusal": "b"}], "status": "incomplete"}
+    response = {"output": [message, {"type": "reasoning", "content": [{"text": "think"}], "summary": []}]}
+    assert collect_response_text(response, LoopingLimits()) == (" a b", "think")
     ignored = [{"role": "user", "content": "x"}, {"type": "function_call", "arguments": "x"}]
     assert collect_response_text({"output": ignored}, LoopingLimits()) == ()
     assert collect_response_text({"output": [{"content": [{"text": 3}]}]}, LoopingLimits()) is None

@@ -7,10 +7,8 @@ import re
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 from nemo_gym.core.responses_api_types import (
-    NeMoGymResponse,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputRefusal,
     NeMoGymResponseOutputText,
@@ -27,40 +25,36 @@ class LoopingLimits:
     search_work: int = 4_000_000
 
 
-def _get(value: Any, name: str, default: Any = None) -> Any:
-    return value.get(name, default) if isinstance(value, Mapping) else getattr(value, name, default)
-
-
-def collect_response_text(
-    response: NeMoGymResponse | Mapping[str, object] | None, limits: LoopingLimits
-) -> tuple[str, ...] | None:
+def collect_response_text(response: Mapping[str, object] | None, limits: LoopingLimits) -> tuple[str, ...] | None:
     """Read bounded text without copying response dictionaries or token/media metadata.
 
     Item/part defaults come from Gym's models. Strings and text parts concatenate directly;
     selected output items are separated by a blank line. Status does not discard retained text.
     None denotes unreadable or out-of-profile text; an empty tuple is observed empty output.
     """
-    output = _get(response, "output")
+    if response is None:
+        return None
+    output = response.get("output")
     if not isinstance(output, list) or len(output) > limits.max_items:
         return None
     chunks: list[str] = []
     size, items = 0, 0
     for item in output:
-        if not isinstance(item, Mapping) and not hasattr(item, "type"):
+        if not isinstance(item, Mapping):
             return None
-        model = NeMoGymResponseReasoningItem if _get(item, "summary") is not None else NeMoGymResponseOutputMessage
-        kind = _get(item, "type", model.model_fields["type"].default)
+        model = NeMoGymResponseReasoningItem if item.get("summary") is not None else NeMoGymResponseOutputMessage
+        kind = item.get("type", model.model_fields["type"].default)
         if kind == NeMoGymResponseOutputMessage.model_fields["type"].default:
-            role = _get(item, "role", NeMoGymResponseOutputMessage.model_fields["role"].default)
+            role = item.get("role", NeMoGymResponseOutputMessage.model_fields["role"].default)
             if role in {"user", "system", "developer"}:
                 continue
             if role != "assistant":
                 return None
-            content = _get(item, "content")
+            content = item.get("content")
         elif kind == NeMoGymResponseReasoningItem.model_fields["type"].default:
-            content = _get(item, "content")
+            content = item.get("content")
             if content is None or content == []:
-                content = _get(item, "summary")
+                content = item.get("summary")
             elif not isinstance(content, list):
                 return None
         elif isinstance(kind, str):
@@ -80,19 +74,21 @@ def collect_response_text(
         for part in parts:
             if isinstance(part, str):
                 text = part
-            else:
+            elif isinstance(part, Mapping):
                 default = (
-                    NeMoGymResponseOutputRefusal if _get(part, "refusal") is not None else NeMoGymResponseOutputText
+                    NeMoGymResponseOutputRefusal if part.get("refusal") is not None else NeMoGymResponseOutputText
                 )
-                part_type = _get(part, "type", default.model_fields["type"].default)
+                part_type = part.get("type", default.model_fields["type"].default)
                 if part_type in {"output_text", "input_text", "text", "reasoning_text", "summary_text"}:
-                    text = _get(part, "text")
+                    text = part.get("text")
                 elif part_type == "refusal":
-                    text = _get(part, "refusal")
+                    text = part.get("refusal")
                 elif part_type in {"input_image", "input_audio", "input_video", "input_file", "output_audio"}:
                     continue
                 else:
                     return None
+            else:
+                return None
             if not isinstance(text, str):
                 return None
             size += len(text)

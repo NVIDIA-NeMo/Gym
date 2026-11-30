@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
-from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.metrics.looping import (
     LoopingLimits,
     assess_text,
@@ -42,7 +41,7 @@ class LoopingAssessor:
         self._pool: ProcessPoolExecutor | None = None
         self._closed = False
 
-    async def assess(self, response: NeMoGymResponse | Mapping[str, object] | None) -> bool | None:
+    async def assess(self, response: Mapping[str, object] | None) -> bool | None:
         """Return whether episode text has severe repetition, or None when assessment cannot finish."""
         pool = None
         try:
