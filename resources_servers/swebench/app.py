@@ -167,11 +167,6 @@ class SWEBenchVerifyResponse(BaseVerifyResponse):
     resolved: bool
 
     # Misc metrics
-    seed_sandbox_start_time_taken: Optional[float] = Field(
-        default=None,
-        description="Seconds to create and set up the agent sandbox, excluding anti-cheating preparation.",
-        exclude_if=lambda value: value is None,
-    )
     eval_sandbox_start_time_taken: float
     patch_verification_time_taken: float
 
@@ -357,7 +352,6 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         super().model_post_init(context)
 
         self._session_id_to_seed_head: Dict[str, str] = dict()
-        self._session_id_to_sandbox_start_time: Dict[str, float] = dict()
 
     async def _create_sandbox(
         self,
@@ -472,10 +466,8 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         The agent works where verify later extracts the patch: the image's WORKDIR.
         """
         test_spec = self._make_test_spec(body)
-        sandbox_started_at = monotonic()
         eval_sandbox = await self._create_sandbox(test_spec, task_session_id=session_id)
         self._session_id_to_sandbox[session_id] = eval_sandbox
-        self._session_id_to_sandbox_start_time[session_id] = monotonic() - sandbox_started_at
 
         pwd = await eval_sandbox.exec("pwd")
         wd = (pwd.stdout or "").strip()
@@ -531,7 +523,6 @@ Stderr:
         session_id = request.session[SESSION_ID_KEY]
         test_spec = self._make_test_spec(body)
         patch_extraction_failed = False
-        seed_sandbox_start_time_taken = self._session_id_to_sandbox_start_time.pop(session_id, None)
         if self.config.is_verifying_golden_patch:
             model_patch = body.patch
         else:
@@ -652,7 +643,6 @@ Stderr:
             evaluation_completed=evaluation_completed,
             resolved=res["resolved"],
             reward=int(res["resolved"]),
-            seed_sandbox_start_time_taken=seed_sandbox_start_time_taken,
             eval_sandbox_start_time_taken=eval_sandbox_start_time_taken,
             patch_verification_time_taken=patch_verification_time_taken,
             model_patch=model_patch or None,
