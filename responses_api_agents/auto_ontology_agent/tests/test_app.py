@@ -873,38 +873,24 @@ def test_a_tool_call_the_server_does_not_answer_raises(
     assert failed.value.refused is refused
 
 
-@pytest.fixture
-def extra_tool_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Auto Ontology's ExtraTool, which the agent's own environment does not install."""
-    import sys
-    from dataclasses import dataclass
-
-    @dataclass
-    class ExtraTool:
-        definition: dict
-        run: Any
-
-    module = SimpleNamespace(ExtraTool=ExtraTool)
-    monkeypatch.setitem(sys.modules, "auto_ontology.retrieval.text_to_sql.react.loop", module)
+ASK_TOOL = {"definition": {"type": "function", "function": {"name": "ask_user"}}, "url": "http://env/ask_user"}
 
 
-def _ask_tool(monkeypatch: pytest.MonkeyPatch, error: Exception) -> tuple[Any, list[dict[str, Any]]]:
+def _ask_user(monkeypatch: pytest.MonkeyPatch, error: Exception) -> tuple[Any, list[dict[str, Any]]]:
     def urlopen(request, timeout):  # noqa: ANN001, ANN202
         raise error
 
     monkeypatch.setattr(episode_runner.urllib.request, "urlopen", urlopen)
     calls: list[dict[str, Any]] = []
-    tool = {"definition": {"type": "function", "function": {"name": "ask_user"}}, "url": "http://env/ask_user"}
-    [extra] = episode_runner.extra_tools({"tools": [tool]}, calls)
-    return extra.run, calls
+    return episode_runner.ask_user({"tools": [ASK_TOOL]}, calls), calls
 
 
-def test_a_refused_question_replies_with_the_refusal(monkeypatch: pytest.MonkeyPatch, extra_tool_module: None) -> None:
-    ask, calls = _ask_tool(
+def test_a_refused_question_replies_with_the_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    ask, calls = _ask_user(
         monkeypatch, urllib.error.HTTPError("http://env/ask_user", 422, "Unprocessable", {}, io.BytesIO(b"empty"))
     )
 
-    assert ask(question="") == "The tool call failed with HTTP 422: empty"
+    assert ask("") == "The tool call failed with HTTP 422: empty"
     assert calls == [
         {
             "name": "ask_user",
@@ -915,23 +901,19 @@ def test_a_refused_question_replies_with_the_refusal(monkeypatch: pytest.MonkeyP
     ]
 
 
-def test_an_unanswered_question_fails_the_episode_after_the_loop(
-    monkeypatch: pytest.MonkeyPatch, extra_tool_module: None
-) -> None:
-    ask, calls = _ask_tool(monkeypatch, urllib.error.URLError("connection refused"))
+def test_an_unanswered_question_fails_the_episode_after_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    ask, calls = _ask_user(monkeypatch, urllib.error.URLError("connection refused"))
 
-    # Auto Ontology's loop catches what a tool raises; run() raises the recorded failure once the loop returns.
+    # Auto Ontology's loop catches what ask_user raises; run() raises the recorded failure once the loop returns.
     with pytest.raises(episode_runner.ToolCallError):
-        ask(question="What is active?")
+        ask("What is active?")
     assert calls[0]["refused"] is False and "connection refused" in calls[0]["error"]
 
 
 @pytest.mark.parametrize(
     "error", [http.client.IncompleteRead(b'"A vis', 20), ConnectionResetError("reset by peer")], ids=type
 )
-def test_a_reply_cut_short_fails_the_episode_after_the_loop(
-    monkeypatch: pytest.MonkeyPatch, extra_tool_module: None, error: Exception
-) -> None:
+def test_a_reply_cut_short_fails_the_episode_after_the_loop(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
     """The server answered 200 and may have counted the question, but its reply did not arrive whole."""
 
     class Reply:
@@ -946,11 +928,10 @@ def test_a_reply_cut_short_fails_the_episode_after_the_loop(
 
     monkeypatch.setattr(episode_runner.urllib.request, "urlopen", lambda request, timeout: Reply())
     calls: list[dict[str, Any]] = []
-    tool = {"definition": {"type": "function", "function": {"name": "ask_user"}}, "url": "http://env/ask_user"}
-    [ask] = episode_runner.extra_tools({"tools": [tool]}, calls)
+    ask = episode_runner.ask_user({"tools": [ASK_TOOL]}, calls)
 
     with pytest.raises(episode_runner.ToolCallError):
-        ask.run(question="What is active?")
+        ask("What is active?")
     # Recorded as a call that got no reply, which run() raises once the loop returns, so the question is not repeated.
     assert calls == [
         {
@@ -960,6 +941,110 @@ def test_a_reply_cut_short_fails_the_episode_after_the_loop(
             "refused": False,
         }
     ]
+
+
+def _auto_ontology_stub(monkeypatch: pytest.MonkeyPatch, run_episode: Any) -> None:
+    """The Auto Ontology modules run() imports, which the agent's own environment does not install."""
+    import sys
+
+    connector = SimpleNamespace(database_name="crypto", dialect="postgres")
+    modules = {
+        "auto_ontology": {},
+        "auto_ontology.connectors": {"get_connectors": lambda: [connector]},
+        "auto_ontology.retrieval": {},
+        "auto_ontology.retrieval.text_to_sql": {},
+        "auto_ontology.retrieval.text_to_sql.react.loop": {
+            "run_episode": run_episode,
+            "invoke_with_retry": lambda *args, **kwargs: None,
+        },
+        "auto_ontology.retrieval.text_to_sql.react.context": {
+            "ToolContext": lambda **fields: SimpleNamespace(**fields)
+        },
+        "auto_ontology.retrieval.text_to_sql.react.run_sql": {"connector_for": lambda context: context.connectors[0]},
+        "auto_ontology.utils": {},
+        "auto_ontology.utils.llm_invoke": {"get_llm_client": lambda: "llm"},
+    }
+    stubs = {name: SimpleNamespace(**attributes) for name, attributes in modules.items()}
+    stubs["auto_ontology.retrieval.text_to_sql.react"] = SimpleNamespace(
+        loop=stubs["auto_ontology.retrieval.text_to_sql.react.loop"]
+    )
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    # run() sets Auto Ontology's settings in the environment of the sandbox's process; keep the test's own.
+    monkeypatch.setattr(episode_runner.os, "environ", dict(episode_runner.os.environ))
+    episode_runner.os.environ.pop("TEXT_TO_SQL_REACT_ASK_USER", None)
+
+
+def _episode_result(
+    question: str,
+    evidence: str | None = None,
+    dialect: str | None = None,
+    mode: str = "sql",
+    custom_prompts: str | None = None,
+    sql_examples: list[dict[str, str]] | None = None,
+    value_anchors: list[dict[str, str]] | None = None,
+    shorten_answer: bool = False,
+) -> Any:
+    """An episode that ends without a query, taking only the options of Auto Ontology's run_episode."""
+    return SimpleNamespace(submission=None, reason="answered", tool_calls=1, trajectory=[])
+
+
+def _task(**fields: Any) -> dict[str, Any]:
+    return {
+        "question": "Which coins?",
+        "database": "crypto",
+        "model_base_url": "http://model/v1",
+        "model": "m",
+        **fields,
+    }
+
+
+def test_an_episode_whose_user_can_be_asked_gets_auto_ontologys_ask_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = iter([b'"Only active ones."', b'"Done."'])
+
+    class Reply:
+        def __enter__(self) -> "Reply":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            return next(replies)
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", lambda request, timeout: Reply())
+    seen: dict[str, Any] = {}
+
+    def run_episode(llm: Any, context: Any, **options: Any) -> Any:
+        # Auto Ontology reads the setting when the episode starts.
+        seen["setting"] = episode_runner.os.environ.get("TEXT_TO_SQL_REACT_ASK_USER")
+        seen["reply"] = context.ask_user("Active coins only?")
+        return _episode_result(**options)
+
+    _auto_ontology_stub(monkeypatch, run_episode)
+
+    result = episode_runner.run(_task(tools=[ASK_TOOL]))
+
+    assert seen["setting"] == "true"
+    assert seen["reply"] == "Only active ones."
+    assert result["environment_tool_calls"] == [
+        {"name": "ask_user", "arguments": {"question": "Active coins only?"}, "reply": "Only active ones."}
+    ]
+
+
+def test_an_episode_with_no_user_to_ask_gets_no_ask_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def run_episode(llm: Any, context: Any, **options: Any) -> Any:
+        seen["ask_user"] = context.ask_user
+        seen["setting"] = episode_runner.os.environ.get("TEXT_TO_SQL_REACT_ASK_USER")
+        return _episode_result(**options)
+
+    _auto_ontology_stub(monkeypatch, run_episode)
+
+    episode_runner.run(_task())
+
+    assert seen == {"ask_user": None, "setting": None}
 
 
 def test_an_episode_that_raises_writes_its_error(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
