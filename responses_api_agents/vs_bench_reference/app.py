@@ -8,17 +8,14 @@ This prototype supports reasoning and invokes the original perception scorers.
 """
 
 import asyncio
-import json
 import math
-import os
-import struct
-from pathlib import Path
 from typing import Any
 
 from aiohttp import ClientError
 from fastapi import Body, Request, Response
 from pydantic import ConfigDict, PrivateAttr
 
+from benchmarks.vs_bench.author_transport import author_process, model_request, read_frame, write_frame
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES
 from benchmarks.vs_bench.reference_identity import validate_author_checkout
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
@@ -55,33 +52,6 @@ class VSBenchAgentResponse(BaseVerifyResponse):
     author_model_calls: int
     author_exception_types: list[str]
     author_source_variant: str
-
-
-def author_chat_to_gym(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result = []
-    for message in messages:
-        parts = []
-        for item in message["content"]:
-            if item["type"] == "text":
-                parts.append({"type": "input_text", "text": item["text"]})
-            elif item["type"] == "image_url":
-                image = item["image_url"]
-                parts.append({"type": "input_image", "image_url": image["url"], "detail": image["detail"]})
-            else:
-                raise ValueError("Unexpected author prompt content")
-        result.append({"role": message["role"], "content": parts})
-    return result
-
-
-async def write_frame(writer: asyncio.StreamWriter, value: dict[str, Any]) -> None:
-    payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-    writer.write(struct.pack("!I", len(payload)) + payload)
-    await writer.drain()
-
-
-async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
-    length = struct.unpack("!I", await reader.readexactly(4))[0]
-    return json.loads(await reader.readexactly(length))
 
 
 class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
@@ -201,113 +171,90 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
         }
         if meta["track"] == "reasoning":
             task["dataset_row"].update(next_action=meta["next_action"], next_legal_actions=meta["next_legal_actions"])
-        worker = Path(__file__).resolve().parents[2] / "benchmarks/vs_bench/reference_reasoning_agent.py"
-        env = {
-            "PATH": os.defpath,
-            "PYGAME_HIDE_SUPPORT_PROMPT": "1",
-            "MPLBACKEND": "Agg",
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-        }
-        async with self._author_processes:
-            process = await asyncio.create_subprocess_exec(
-                self.config.author_python,
-                str(worker),
-                self.config.author_root,
-                cwd=self.config.author_root,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+        async with (
+            self._author_processes,
+            author_process(
+                python=self.config.author_python, root=self.config.author_root, worker="reference_reasoning_agent.py"
+            ) as process,
+        ):
             last_response = None
             last_call_failed = False
             cookies = request.cookies
-            try:
-                await write_frame(process.stdin, task)
-                while True:
-                    frame = await asyncio.wait_for(
-                        read_frame(process.stdout), self.config.child_message_timeout_seconds
-                    )
-                    if frame["type"] == "complete":
-                        break
-                    if frame["type"] != "model_request":
-                        raise RuntimeError("Author process failed")
-                    author_call = frame["request"]
-                    model_call = dict(payload)
-                    model_call["input"] = author_chat_to_gym(author_call["messages"])
-                    model_call["temperature"] = author_call["temperature"]
-                    model_call["max_output_tokens"] = author_call["max_completion_tokens"]
-                    try:
-                        reply = await self.server_client.post(
-                            server_name=self.config.model_server.name,
-                            url_path=self.url_path_for_run("/v1/responses", body),
-                            json=NeMoGymResponseCreateParamsNonStreaming.model_validate(model_call),
-                            cookies=cookies,
-                        )
-                        await raise_for_status(reply)
-                        last_response = NeMoGymResponse.model_validate(await get_response_json(reply))
-                        cookies = reply.cookies
-                    except (ClientError, asyncio.TimeoutError):
-                        last_call_failed = True
-                        await write_frame(process.stdin, {"type": "model_error"})
-                        continue
-                    last_call_failed = False
-                    if last_response.status == "incomplete":
-                        details = last_response.incomplete_details
-                        if details is None or details.reason != "max_output_tokens":
-                            raise RuntimeError("Unknown incomplete model response")
-                        finish_reason = "length"
-                    elif last_response.status in (None, "completed"):
-                        finish_reason = "stop"
-                    else:
-                        raise RuntimeError("Model response did not complete")
-                    usage = last_response.usage
-                    await write_frame(
-                        process.stdin,
-                        {
-                            "type": "model_response",
-                            "finish_reason": finish_reason,
-                            "content": last_response.output_text,
-                            "prompt_tokens": usage.input_tokens if usage else None,
-                            "completion_tokens": usage.output_tokens if usage else None,
-                        },
-                    )
-                if await process.wait() != 0 or last_response is None or last_call_failed:
-                    raise RuntimeError("Author agent did not complete a model call")
-                if meta["track"] == "perception":
-                    if self.config.resources_server is None or not isinstance(frame.get("answer"), str):
-                        raise RuntimeError("Perception requires a scorer and a completed author answer")
-                    scorer_response = await self.server_client.post(
-                        server_name=self.config.resources_server.name,
-                        url_path=self.url_path_for_run("/verify", body),
-                        json={
-                            **body.model_dump(mode="json"),
-                            "response": last_response.model_dump(mode="json"),
-                            "author_answer": frame["answer"],
-                        },
+            await write_frame(process.stdin, task)
+            while True:
+                frame = await asyncio.wait_for(read_frame(process.stdout), self.config.child_message_timeout_seconds)
+                if frame["type"] == "complete":
+                    break
+                if frame["type"] != "model_request":
+                    raise RuntimeError("Author process failed")
+                author_call = frame["request"]
+                model_call = model_request(payload, author_call)
+                try:
+                    reply = await self.server_client.post(
+                        server_name=self.config.model_server.name,
+                        url_path=self.url_path_for_run("/v1/responses", body),
+                        json=NeMoGymResponseCreateParamsNonStreaming.model_validate(model_call),
                         cookies=cookies,
                     )
-                    await raise_for_status(scorer_response)
-                    scored = await get_response_json(scorer_response)
-                    if scored.get("author_source_variant") != self._author_source_variant:
-                        raise ValueError("Agent and perception scorer source variants differ")
-                    score = scored["reward"]
+                    await raise_for_status(reply)
+                    last_response = NeMoGymResponse.model_validate(await get_response_json(reply))
+                    cookies = reply.cookies
+                except (ClientError, asyncio.TimeoutError):
+                    last_call_failed = True
+                    await write_frame(process.stdin, {"type": "model_error"})
+                    continue
+                last_call_failed = False
+                if last_response.status == "incomplete":
+                    details = last_response.incomplete_details
+                    if details is None or details.reason != "max_output_tokens":
+                        raise RuntimeError("Unknown incomplete model response")
+                    finish_reason = "length"
+                elif last_response.status in (None, "completed"):
+                    finish_reason = "stop"
                 else:
-                    score = float(frame["correct"])
-                return VSBenchAgentResponse(
-                    **body.model_dump(),
-                    response=last_response,
-                    reward=score,
-                    action=frame.get("action"),
-                    author_model_calls=frame["model_calls"],
-                    author_exception_types=frame["exception_types"],
-                    author_source_variant=self._author_source_variant,
+                    raise RuntimeError("Model response did not complete")
+                usage = last_response.usage
+                await write_frame(
+                    process.stdin,
+                    {
+                        "type": "model_response",
+                        "finish_reason": finish_reason,
+                        "content": last_response.output_text,
+                        "prompt_tokens": usage.input_tokens if usage else None,
+                        "completion_tokens": usage.output_tokens if usage else None,
+                    },
                 )
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
+            if await process.wait() != 0 or last_response is None or last_call_failed:
+                raise RuntimeError("Author agent did not complete a model call")
+            if meta["track"] == "perception":
+                if self.config.resources_server is None or not isinstance(frame.get("answer"), str):
+                    raise RuntimeError("Perception requires a scorer and a completed author answer")
+                scorer_response = await self.server_client.post(
+                    server_name=self.config.resources_server.name,
+                    url_path=self.url_path_for_run("/verify", body),
+                    json={
+                        **body.model_dump(mode="json"),
+                        "response": last_response.model_dump(mode="json"),
+                        "author_answer": frame["answer"],
+                    },
+                    cookies=cookies,
+                )
+                await raise_for_status(scorer_response)
+                scored = await get_response_json(scorer_response)
+                if scored.get("author_source_variant") != self._author_source_variant:
+                    raise ValueError("Agent and perception scorer source variants differ")
+                score = scored["reward"]
+            else:
+                score = float(frame["correct"])
+            return VSBenchAgentResponse(
+                **body.model_dump(),
+                response=last_response,
+                reward=score,
+                action=frame.get("action"),
+                author_model_calls=frame["model_calls"],
+                author_exception_types=frame["exception_types"],
+                author_source_variant=self._author_source_variant,
+            )
 
 
 if __name__ == "__main__":

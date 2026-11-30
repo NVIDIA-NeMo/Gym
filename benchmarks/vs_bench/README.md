@@ -67,6 +67,12 @@ do not mix their records with the paper schedule. Rounded anchors are especially
 sensitive for Poker and cannot reproduce an exact leaderboard. Normalized scores
 can exceed 100 or be negative. Report hand count and individual game scores.
 
+The supported entrypoints are `vs_bench_reasoning`, `vs_bench_perception`, and
+`vs_bench_gameplay`. Experiment-specific Poker, Breakthrough, and suite shard
+entrypoints are retained only at their historical revisions; use those recorded
+revisions to reproduce the corresponding parallel experiments. The canonical
+gameplay entrypoint retains the full paper schedule and per-hand resume identity.
+
 ## Qualification and limitations
 
 The adapters have been exercised through real Gym and factory model calls.

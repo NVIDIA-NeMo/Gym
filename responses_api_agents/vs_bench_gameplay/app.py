@@ -9,7 +9,6 @@ returns and approximate normalized scores using rounded paper anchors.
 """
 
 import asyncio
-import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -20,6 +19,7 @@ from aiohttp import ClientError
 from fastapi import Body, Request, Response
 from pydantic import ConfigDict, PrivateAttr
 
+from benchmarks.vs_bench.author_transport import author_process, model_request, read_frame, write_frame
 from benchmarks.vs_bench.normalize_gameplay import normalized_gameplay_approx, normalized_pong_approx
 from benchmarks.vs_bench.paper_gameplay_schedule import paper_competitive_episodes
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, GAMES
@@ -30,7 +30,6 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, accumulate_response_usage
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.vs_bench_reference.app import author_chat_to_gym, read_frame, write_frame
 
 
 class GameplayConfig(BaseResponsesAPIAgentConfig):
@@ -212,25 +211,12 @@ class VSBenchGameplayAgent(SimpleResponsesAPIAgent):
             "max_reasoning_tokens": self.config.max_reasoning_tokens,
         }
         payload = body.responses_create_params.model_dump(mode="json", exclude_none=True)
-        worker = Path(__file__).resolve().parents[2] / "benchmarks/vs_bench/reference_gameplay_agent.py"
-        env = {
-            "PATH": os.defpath,
-            "PYGAME_HIDE_SUPPORT_PROMPT": "1",
-            "MPLBACKEND": "Agg",
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_NUM_THREADS": "1",
-        }
-        async with self._author_processes:
-            process = await asyncio.create_subprocess_exec(
-                self.config.author_python,
-                str(worker),
-                self.config.author_root,
-                cwd=self.config.author_root,
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+        async with (
+            self._author_processes,
+            author_process(
+                python=self.config.author_python, root=self.config.author_root, worker="reference_gameplay_agent.py"
+            ) as process,
+        ):
             writer_lock = asyncio.Lock()
             completed_calls = 0
             total_usage = None
@@ -239,10 +225,7 @@ class VSBenchGameplayAgent(SimpleResponsesAPIAgent):
             async def route(frame):
                 nonlocal completed_calls, total_usage, usage_complete
                 author_call = frame["request"]
-                params = dict(payload)
-                params["input"] = author_chat_to_gym(author_call["messages"])
-                params["temperature"] = author_call["temperature"]
-                params["max_output_tokens"] = author_call["max_completion_tokens"]
+                params = model_request(payload, author_call)
                 try:
                     reply = await self.server_client.post(
                         server_name=self.config.model_server.name,
@@ -279,69 +262,64 @@ class VSBenchGameplayAgent(SimpleResponsesAPIAgent):
                 async with writer_lock:
                     await write_frame(process.stdin, result)
 
-            try:
-                await write_frame(process.stdin, task)
-                async with asyncio.TaskGroup() as calls:
-                    while True:
-                        frame = await asyncio.wait_for(read_frame(process.stdout), self.config.frame_timeout_seconds)
-                        if frame["type"] == "complete":
-                            break
-                        if frame["type"] != "model_request":
-                            raise RuntimeError(
-                                f"Original gameplay runner failed: {frame.get('error_type')}: {frame.get('message')}"
-                            )
-                        calls.create_task(route(frame))
-                if await process.wait() != 0 or completed_calls == 0 or frame.get("transport_fallbacks", 0):
-                    raise RuntimeError("Gameplay run encountered a policy transport failure")
-                returns, seats, steps = frame["returns"], frame["model_seats"], frame["steps"]
-                if episode is not None:
-                    returns, steps = [returns], [steps]
-                if not returns or not seats or len(returns) != len(steps):
-                    raise ValueError("Original runner did not return complete episode results")
-                seat = seats[0]
-                reward = sum(float(row[seat]) for row in returns) / len(returns)
-                return GameplayResponse(
-                    **body.model_dump(),
-                    response=NeMoGymResponse.model_validate(
-                        {
-                            "id": f"vsbench-{uuid4().hex}",
-                            "object": "response",
-                            "created_at": time.time(),
-                            "model": self.config.model_server.name,
-                            "status": "completed",
-                            "output": [
-                                {
-                                    "id": "suite-summary",
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "status": "completed",
-                                    "content": [
-                                        {
-                                            "type": "output_text",
-                                            "annotations": [],
-                                            "text": f"Completed {len(returns)} {game} episode(s); results are in terminal_returns.",
-                                        }
-                                    ],
-                                }
-                            ],
-                            "parallel_tool_calls": False,
-                            "tool_choice": "auto",
-                            "tools": [],
-                            "usage": total_usage.model_dump() if usage_complete and total_usage is not None else None,
-                        }
-                    ),
-                    reward=reward,
-                    terminal_returns=returns,
-                    model_seats=seats,
-                    episode_steps=steps,
-                    author_model_calls=frame["model_calls"],
-                    source_results_path=frame["source_results_path"],
-                    reward_definition="mean return of first model-controlled seat; raw, not normalized",
-                )
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
+            await write_frame(process.stdin, task)
+            async with asyncio.TaskGroup() as calls:
+                while True:
+                    frame = await asyncio.wait_for(read_frame(process.stdout), self.config.frame_timeout_seconds)
+                    if frame["type"] == "complete":
+                        break
+                    if frame["type"] != "model_request":
+                        raise RuntimeError(
+                            f"Original gameplay runner failed: {frame.get('error_type')}: {frame.get('message')}"
+                        )
+                    calls.create_task(route(frame))
+            if await process.wait() != 0 or completed_calls == 0 or frame.get("transport_fallbacks", 0):
+                raise RuntimeError("Gameplay run encountered a policy transport failure")
+            returns, seats, steps = frame["returns"], frame["model_seats"], frame["steps"]
+            if episode is not None:
+                returns, steps = [returns], [steps]
+            if not returns or not seats or len(returns) != len(steps):
+                raise ValueError("Original runner did not return complete episode results")
+            seat = seats[0]
+            reward = sum(float(row[seat]) for row in returns) / len(returns)
+            return GameplayResponse(
+                **body.model_dump(),
+                response=NeMoGymResponse.model_validate(
+                    {
+                        "id": f"vsbench-{uuid4().hex}",
+                        "object": "response",
+                        "created_at": time.time(),
+                        "model": self.config.model_server.name,
+                        "status": "completed",
+                        "output": [
+                            {
+                                "id": "suite-summary",
+                                "type": "message",
+                                "role": "assistant",
+                                "status": "completed",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "annotations": [],
+                                        "text": f"Completed {len(returns)} {game} episode(s); results are in terminal_returns.",
+                                    }
+                                ],
+                            }
+                        ],
+                        "parallel_tool_calls": False,
+                        "tool_choice": "auto",
+                        "tools": [],
+                        "usage": total_usage.model_dump() if usage_complete and total_usage is not None else None,
+                    }
+                ),
+                reward=reward,
+                terminal_returns=returns,
+                model_seats=seats,
+                episode_steps=steps,
+                author_model_calls=frame["model_calls"],
+                source_results_path=frame["source_results_path"],
+                reward_definition="mean return of first model-controlled seat; raw, not normalized",
+            )
 
 
 if __name__ == "__main__":

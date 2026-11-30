@@ -7,6 +7,12 @@ the upstream scorer evaluates model output as Python. See the
 the separately identified KAZ correction, deployment prerequisites, and
 scoring limitations.
 
+The Factory reasoning recipe gets its final correctness result from the author's
+agent, including its retry loop; it does not call this one-shot reasoning verifier.
+The perception recipe does call this server. The reasoning fixtures below validate
+the separately exposed one-shot parser, not the complete agent or sandboxed
+perception path. Agent-route and sandbox tests cover those distinct contracts.
+
 The verifier fixtures use the real upstream Kuhn Poker action parser. Run:
 
 ```bash

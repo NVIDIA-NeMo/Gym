@@ -10,27 +10,15 @@ Only model transport and lightweight episode logging are supplied here.
 
 import asyncio
 import importlib
-import json
 import os
-import struct
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
+from author_transport import author_model, chat_response, send
+from author_transport import read_frame as receive
 from reference_reasoning import GAMES
-
-
-def send(stream, value):
-    data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-    stream.write(struct.pack("!I", len(data)))
-    stream.write(data)
-    stream.flush()
-
-
-async def receive(reader):
-    size = struct.unpack("!I", await reader.readexactly(4))[0]
-    return json.loads(await reader.readexactly(size))
 
 
 class PolicyTransportError(RuntimeError):
@@ -102,29 +90,10 @@ async def run(author_root, task, incoming, outgoing):
         pending[request_id] = future
         send(outgoing, {"type": "model_request", "request_id": request_id, "request": kwargs})
         reply = await future
-        usage = SimpleNamespace(
-            prompt_tokens=reply.get("prompt_tokens"), completion_tokens=reply.get("completion_tokens")
-        )
-        choice = SimpleNamespace(
-            finish_reason=reply["finish_reason"], message=SimpleNamespace(content=reply["content"])
-        )
-        return SimpleNamespace(choices=[choice], usage=usage)
+        return chat_response(reply)
 
     def create_author_model(_cls, _spec):
-        model = object.__new__(OpenAIModel)
-        model.name = "vs-bench-gym-policy"
-        model.version = "policy_model"
-        model.reasoning_model = task["reasoning_model"]
-        model.stream = False
-        model.temperature = task["temperature"]
-        model.response_tokens = 8192
-        model.reasoning_tokens = 16000
-        model.max_response_tokens = task["max_response_tokens"]
-        model.max_reasoning_tokens = task["max_reasoning_tokens"]
-        model.input_price_per_1M_tokens = 0.0
-        model.output_price_per_1M_tokens = 0.0
-        model.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        return model
+        return author_model(OpenAIModel, task, create)
 
     BaseModel.from_config = classmethod(create_author_model)
 

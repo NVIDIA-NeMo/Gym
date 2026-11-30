@@ -15,8 +15,9 @@ import struct
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
+from author_transport import author_model, chat_response, send
 from reference_reasoning import GAMES
 
 
@@ -29,13 +30,6 @@ def receive(stream):
     if len(data) != length:
         raise EOFError("Incomplete model bridge frame")
     return json.loads(data)
-
-
-def send(stream, value):
-    data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-    stream.write(struct.pack("!I", len(data)))
-    stream.write(data)
-    stream.flush()
 
 
 async def run(author_root, task, incoming, outgoing):
@@ -52,18 +46,6 @@ async def run(author_root, task, incoming, outgoing):
 
     importlib.import_module("envs." + task["game"])
     environment = object.__new__(BaseEnv._registry[task["game"]])
-    model = object.__new__(OpenAIModel)
-    model.name = "vs-bench-gym-policy"
-    model.version = "policy_model"
-    model.reasoning_model = task["reasoning_model"]
-    model.stream = False
-    model.temperature = task["temperature"]
-    model.response_tokens = 8192
-    model.reasoning_tokens = 16000
-    model.max_response_tokens = task["max_response_tokens"]
-    model.max_reasoning_tokens = task["max_reasoning_tokens"]
-    model.input_price_per_1M_tokens = 0.0
-    model.output_price_per_1M_tokens = 0.0
     calls = 0
 
     async def create(**kwargs):
@@ -73,15 +55,9 @@ async def run(author_root, task, incoming, outgoing):
         reply = receive(incoming)
         if reply.get("type") != "model_response":
             raise RuntimeError("Model bridge did not return a response")
-        usage = SimpleNamespace(
-            prompt_tokens=reply.get("prompt_tokens"), completion_tokens=reply.get("completion_tokens")
-        )
-        choice = SimpleNamespace(
-            finish_reason=reply["finish_reason"], message=SimpleNamespace(content=reply["content"])
-        )
-        return SimpleNamespace(choices=[choice], usage=usage)
+        return chat_response(reply)
 
-    model.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    model = author_model(OpenAIModel, task, create)
     agent = object.__new__(PromptAgent)
     agent.env_name = task["game"]
     agent.model = model

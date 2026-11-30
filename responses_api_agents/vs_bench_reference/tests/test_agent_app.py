@@ -31,6 +31,7 @@ pytestmark = pytest.mark.skipif(
 def test_gym_run_routes_author_calls_and_preserves_length_retry():
     raw = next(pq.ParquetFile(DATA / "reasoning/kuhn_poker.parquet").iter_batches(batch_size=1)).to_pylist()[0]
     prepared = convert_row("reasoning", "kuhn_poker", 0, raw)
+    prepared["responses_create_params"]["top_p"] = 0.75
     legal = json.loads(raw["next_legal_actions"])
     answer = json.dumps({"action": legal[str(raw["next_action"][0])]})
     model_calls = []
@@ -58,7 +59,7 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
             "tool_choice": "auto",
             "tools": [],
         }
-        reply = SimpleNamespace(ok=True, cookies={})
+        reply = SimpleNamespace(ok=True, cookies={"policy_session": str(len(model_calls))})
         reply.read = AsyncMock(return_value=json.dumps(result).encode())
         return reply
 
@@ -126,6 +127,8 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
     assert [req["max_output_tokens"] for req in requests] == [24192, 48384]
     assert requests[0]["input"] == requests[1]["input"]
     assert [req["temperature"] for req in requests] == [1.0, 1.0]
+    assert [req["top_p"] for req in requests] == [0.75, 0.75]
+    assert model_calls[1]["cookies"]["policy_session"] == "1"
 
 
 def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch):
