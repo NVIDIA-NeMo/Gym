@@ -67,9 +67,10 @@ Environment Server (bird_interact, c_interact)
 With `pipeline: interactive`, the agent runs Auto Ontology's interactive pipeline
 (`auto_ontology.retrieval.interactive`) in place of its ReAct agent: the pipeline auto-ontology-eval runs on
 BIRD-Interact, with checks that decide whether to ask, each answer merged into the question, and the follow-up
-rewritten to stand alone. It writes its SQL with Auto Ontology's text-to-SQL, which is the ReAct agent from Auto
-Ontology 1.3.0. The agent does what auto-ontology-eval's adapter (`ontology_sql_eval/bird_interact/server.py` at
-e727e4d6) does around it, in c-Interact and in a-Interact:
+rewritten to stand alone. It writes its SQL with Auto Ontology's text-to-SQL, which is its ReAct agent. Gym runs the
+Auto Ontology that `benchmarks/birdbench/auto_ontology/build_image.sh` pins, which is newer than the 1.3.0 that
+auto-ontology-eval runs. The agent does what auto-ontology-eval's adapter (`ontology_sql_eval/bird_interact/server.py`
+at e727e4d6) does around it, in c-Interact and in a-Interact:
 
 - **The session** is created as the adapter creates it: the schema and visible knowledge, the question budget,
   `skip_evidence_refinement` and `numeric_type_alignment`.
@@ -81,7 +82,7 @@ e727e4d6) does around it, in c-Interact and in a-Interact:
   BIRD-Interact ADK does not show agents that field; leave `knowledge_dir` unset to give the pipeline only what the
   ADK shows.
 - **Settings** the pipeline reads (`INTERACTIVE`) go in `environment`. The BIRD-Interact configs copy the flags
-  auto-ontology-eval's runs set; Auto Ontology 1.3.0 reads only `INTERACTIVE` of them.
+  auto-ontology-eval's runs set; the pinned Auto Ontology reads only `INTERACTIVE` of them.
 - **The models:** Auto Ontology's reasoning role runs on the policy, and its non-reasoning role on
   `non_reasoning_model_server` when it is set (auto-ontology-eval runs Claude Sonnet 5.5 there beside Claude Opus 5.5),
   else on the policy too. Both are Gym Model Servers, so Gym captures every call on the rollout's route.
