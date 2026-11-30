@@ -29,9 +29,9 @@ gym eval run --benchmark terminal_bench_2_1/terminus_2 --sandbox opensandbox --m
 ```
 
 - `--only-tasks` and `--exclude-tasks` select task folders; drop them, and `--num-repeats`, for the full run.
-- `--agent-type <harness>` runs another session-capable harness (for example `opencode_agent`, `pi_agent`,
+- `--agent <harness>` runs another session-capable harness (for example `opencode_agent`, `pi_agent`,
   `codex_agent` or `mini_swe_agent/mini_swe_agent_sandboxed`) on the same tasks; it uses that harness's shipped
-  settings. For OpenClaw, use `terminal_bench_2_1/openclaw`: `--agent-type openclaw_agent` runs the shipped 2026.11.5,
+  settings. For OpenClaw, use `terminal_bench_2_1/openclaw`: `--agent openclaw_agent` runs the shipped 2026.11.5,
   which refuses the two glibc 2.31 tasks.
 - `gym dataset validate terminal_bench_2_1 --sandbox opensandbox` runs each task's reference solution.
 - These presets need no `gym eval prepare`, and refuse `--no-serve` and `gym eval plan`. Results land where
