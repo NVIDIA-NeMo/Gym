@@ -103,9 +103,14 @@ def test_reject_unresolved_config():
 class LocalSidecarSandbox:
     """Run provider execs as local subprocesses with a separate capture directory."""
 
-    def __init__(self, *, config, hold_readiness=False):
+    def __init__(self, *, config, hold_readiness=False, lose_observation=False, drop_first_stop=False):
         self.config = config
         self.hold_readiness = hold_readiness
+        self.lose_observation = lose_observation
+        self.drop_first_stop = drop_first_stop
+        self.drop_stream = asyncio.Event()
+        self.observation_lost = asyncio.Event()
+        self.process_waiter = None
         self.ready = asyncio.Event()
         self.model_spawned = asyncio.Event()
         self.launch = None
@@ -121,6 +126,7 @@ class LocalSidecarSandbox:
     async def upload_sidecar_file(self, handle, sidecar, local, remote):
         assert sidecar == self.config.name
         assert Path(remote).parent.stat().st_mode & 0o777 == 0o700
+        self.capture_dir = Path(remote).parent / "capture"
         shutil.copyfile(local, remote)
 
     async def download_sidecar_file(self, handle, sidecar, remote, local):
@@ -128,6 +134,17 @@ class LocalSidecarSandbox:
         shutil.copyfile(remote, local)
 
     async def sidecar_exec(self, handle, sidecar, argv, *, timeout_s, on_stdout=None):
+        if model_sidecar._STOP in argv and self.drop_first_stop:
+            self.drop_first_stop = False
+            raise ConnectionError("stop request was not delivered")
+        if on_stdout is not None and self.lose_observation:
+            self.lose_observation = False
+            self.process_waiter = asyncio.create_task(
+                self.sidecar_exec(handle, sidecar, argv, timeout_s=timeout_s, on_stdout=on_stdout)
+            )
+            await self.drop_stream.wait()
+            self.observation_lost.set()
+            return SandboxExecResult(None, "synthetic exec observation reset", -1, error_type="sandbox")
         assert sidecar == "gym-model"
         assert "fake-test-secret" not in str(argv)
         env = os.environ | {NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME: "poisoned: true"}
@@ -377,9 +394,12 @@ async def test_forced_model_shutdown_is_reported(tmp_path, unused_tcp_port_facto
 
 
 @pytest.mark.asyncio
-async def test_expired_lifetime_is_reported_at_shutdown_not_as_a_clean_stop(tmp_path, unused_tcp_port_factory):
+@pytest.mark.parametrize("drop_stream", [False, True], ids=["intact-stream", "lost-stream"])
+async def test_expired_lifetime_is_reported_at_shutdown_not_as_a_clean_stop(
+    tmp_path, unused_tcp_port_factory, drop_stream
+):
     config = _local_config(tmp_path, unused_tcp_port_factory, max_lifetime_s=1)
-    sandbox = LocalSidecarSandbox(config=config)
+    sandbox = LocalSidecarSandbox(config=config, lose_observation=drop_stream)
     model = {
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
@@ -390,8 +410,13 @@ async def test_expired_lifetime_is_reported_at_shutdown_not_as_a_clean_stop(tmp_
     runtime = await start_model_sidecar(
         sandbox, {"policy_model": {"responses_api_models": {"vllm_model": model}}}, config, rollout_id="ep"
     )
+    if drop_stream:
+        sandbox.drop_stream.set()
+        await asyncio.wait_for(sandbox.observation_lost.wait(), 5)
     # The model server leaves at its lifetime, while an agent may still call it.
     await asyncio.wait_for(sandbox.launch.wait(), timeout=15)
+    if sandbox.process_waiter is not None:
+        await asyncio.wait_for(asyncio.shield(sandbox.process_waiter), 5)
     # The exec waiter must have received the terminal process status before the next activation.
     async with asyncio.timeout(2):
         while not runtime._run.done():
@@ -423,7 +448,18 @@ def test_local_url_keeps_every_segment_the_activation_carries():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shutdown", ["clean", "forced", "slow-disk", "cancel-export", "marker-failure"])
+@pytest.mark.parametrize(
+    "shutdown",
+    [
+        "clean",
+        "forced",
+        "slow-disk",
+        "cancel-export",
+        "marker-failure",
+        "lost-observation",
+        "lost-observation-failed-stop",
+    ],
+)
 async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
     tmp_path, unused_tcp_port_factory, monkeypatch, shutdown
 ):
@@ -460,7 +496,9 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
         "observability_enabled": True,
         "model_call_capture_dir": str(capture_dir),
     }
-    sandbox = LocalSidecarSandbox(config=config)
+    lost = shutdown.startswith("lost-observation")
+    failed_stop = shutdown == "lost-observation-failed-stop"
+    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost, drop_first_stop=failed_stop)
     runtime = None
     try:
         runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep.2")
@@ -484,10 +522,34 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
         assert [(call["temperature"], call["top_p"]) for call in sent] == [(0.3, 0.9)] * activations
         # The records are still in the sidecar; the run's capture directory gets them at shutdown.
         assert not list(capture_dir.glob("*"))
+        if lost:
+            sandbox.drop_stream.set()
+            await asyncio.wait_for(sandbox.observation_lost.wait(), 5)
+            runtime.check_running()
+
+            async def harness():
+                await asyncio.sleep(0.01)
+                return SandboxExecResult("settled answer", "", 0)
+
+            activation = asyncio.create_task(harness())
+            await runtime.wait_for_activation(activation)
+            assert (await activation).stdout == "settled answer"
+        if failed_stop:
+            with pytest.raises(ConnectionError, match="not delivered"):
+                await runtime.shutdown()
+            async with aiohttp.ClientSession() as client:
+                async with client.post(f"{runtime.local_url(host_url + '/v1')}/responses", json=body) as response:
+                    assert response.status == 200, await response.text()
+            assert not CaptureStore(capture_dir, create=False).read("ep.2")
     finally:
         try:
             if runtime is not None:
                 if shutdown in {"forced", "marker-failure"}:
+                    # Freeze a completed write, rather than racing the model's capture finalizer.
+                    remote_store = CaptureStore(sandbox.capture_dir, create=False)
+                    async with asyncio.timeout(5):
+                        while not remote_store.read("ep.2") or remote_store.has_pending("ep.2"):
+                            await asyncio.sleep(0.01)
                     if shutdown == "marker-failure":
 
                         def fail_marker(*args):
@@ -526,12 +588,15 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
                         await asyncio.gather(close, return_exceptions=True)
                 else:
                     await runtime.shutdown()
+                    if sandbox.process_waiter is not None:
+                        await asyncio.wait_for(asyncio.shield(sandbox.process_waiter), 5)
+                    await runtime.shutdown()
         finally:
             await runner.cleanup()
 
     store = CaptureStore(capture_dir, create=False)
-    assert len(store.read("ep.2")) == activations
-    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export"})
+    assert len(store.read("ep.2")) == activations + int(failed_stop)
+    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export"} or failed_stop)
     assert sandbox.launch.returncode == int(shutdown in {"forced", "marker-failure"}), sandbox.results
 
 
@@ -593,3 +658,16 @@ async def test_failed_stop_request_keeps_live_waiter_for_a_real_shutdown_retry(t
                 assert probe.connect_ex(("127.0.0.1", port)) != 0
     finally:
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_exec_status_is_not_reported_as_process_exit():
+    async def unavailable():
+        return SandboxExecResult(None, "synthetic status observation failure", -1, error_type="sandbox")
+
+    run = asyncio.create_task(unavailable())
+    await run
+    runtime = ModelSidecar("http://127.0.0.1:19001", 19000, "ep", AsyncMock(), _run=run)
+    with pytest.raises(NgFailureEvent, match="Model sidecar status unavailable") as failure:
+        runtime.check_running()
+    assert failure.value.failure_kind == MODEL_TRANSPORT_ERROR
