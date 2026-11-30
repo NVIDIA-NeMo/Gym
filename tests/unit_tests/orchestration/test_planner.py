@@ -168,3 +168,19 @@ def test_a_ray_service_launches_a_head_on_the_driver_and_workers_on_the_other_no
         ("cluster_aux_workers", [2], 1),
     ]
     assert "ray status --address" in workers[0].processes[0].pre_command
+
+
+def test_a_kubernetes_plan_places_nothing_and_counts_the_gpus_of_each_component():
+    from nemo_gym.orchestration.planner import plan_kubernetes
+
+    config = SubmitConfig.model_validate(
+        {
+            "services": {"policy": _vllm(8000, tensor_parallel_size=2, number_of_instances=2)},
+            "compute": {"k": {"type": "kubernetes", "namespace": "ns", "pvc_name": "pvc", "gpus_per_node": 8}},
+            "driver": {"container": "g", "benchmarks": {"b": {"run": {"policy_model": {}}}}},
+            "job": {"output_path": "/jobs"},
+        }
+    )
+    (component,) = plan_kubernetes(config).components
+    assert (component.path, component.nodes, component.gpus, component.gpu_count) == ("policy", [], None, 4)
+    assert component.ports == {"port": 8000}

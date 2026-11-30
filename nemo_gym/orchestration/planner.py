@@ -158,6 +158,27 @@ def _nodes_of(
     return [driver]
 
 
+def plan_kubernetes(config: SubmitConfig) -> Plan:
+    """The minimal plan of a Kubernetes job: there is no allocation to carve up, so nothing is placed.
+
+    The scheduler places each pod and the device plugin picks GPU ids, so `nodes` is empty and `gpus` unset; what
+    the executor needs is each component's GPU count and its ports. Not stored in the job record.
+    """
+    components = [
+        PlannedComponent(
+            path=path,
+            service=name,
+            nodes=[],
+            gpu_count=part.resource_request().gpu_total,
+            ports={"port": part.port} if hasattr(part, "port") else {},
+        )
+        for name, service in config.services.items()
+        if hasattr(service, "components")
+        for path, part in walk_components(name, service)
+    ]
+    return Plan(components=components)
+
+
 def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
     """The plan of a Slurm job: every deployed component, the driver and, when telemetry is on, the collector."""
     offsets = pool_offsets(compute)
