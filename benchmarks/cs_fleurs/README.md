@@ -16,15 +16,26 @@ test set is one profile; all four are prepared by default (49,297 rows, about 15
   the code-switched transcript, and every profile uses the fixed prompt "Produce a verbatim transcript of the audio."
   with the `greedy` request preset.
 - Scoring: the generic audio evaluator, task type `Multilingual-ASR` with the multilingual text normalizer (combining
-  marks are kept so Thai, Lao, Burmese and Khmer vowel signs and tone marks count) and the generation-loop cleanup.
+  marks are kept so Thai, Lao, Burmese and Khmer vowel signs and tone marks count). The original model output is
+  scored: generation-loop cleanup is off, so repeated words count as insertions.
   The mixed error rate counts one unit per character for scripts without word boundaries (Chinese, Japanese, Korean,
   Thai, Lao, Burmese, Khmer) and one per word for the rest, within the same utterance; Thai, Lao, Burmese and Khmer
   (as matrix or embedded language) are segmented by grapheme cluster instead of by code point.
-- Metrics, published as `audio/<profile>/pass@1/*` and `audio/<profile>-<pair>/pass@1/*` for each language pair such
-  as `ara-eng`: `wer` is the mixed error rate (pooled edit counts, stored under the `wer` key, so it is not a word
-  error rate), `wer::<pair>` the per-pair value, and `cer` a parallel character error rate over every row computed
-  after lowercasing and removing punctuation (`lower_nopunct`). `no_answer` is half the share of empty generations, as
-  in the other audio benchmarks. The overall number pools language pairs of very different sizes; compare per pair.
+- Metrics, published as `audio/<profile>/pass@1/<key>` and, for each language pair such as `ara-eng`,
+  `audio/<profile>-<pair>/pass@1/<key>`. `wer` is the mixed error rate (pooled edit counts, stored under the `wer`
+  key, so it is not a word error rate) and `cer` a parallel character error rate over every row, computed after
+  lowercasing and removing punctuation (`lower_nopunct`). `no_answer` is the share of empty generations divided by two:
+  the half-rate scaling convention that the audio benchmarks inherit (the base counter increments once per empty
+  answer, and no second increment exists). The overall number pools language pairs of very different sizes; compare
+  per pair. Keys of each group, exactly as returned:
+  `num_entries`, `avg_tokens`, `no_answer`, `correct`, `success_rate`,
+  `wer`, `substitutions`, `insertions`, `deletions`, `ref_words`, `wer_macro`,
+  `cer`, `cer_substitutions`, `cer_insertions`, `cer_deletions`, `cer_ref_chars`, `cer_macro`,
+  `wer::<pair>`, `wer::<pair>_errors`, `wer::<pair>_ref_words`, `wer::<pair>_substitutions`,
+  `wer::<pair>_insertions`, `wer::<pair>_deletions`, `wer::<pair>_num_entries`,
+  `cer::<pair>`, `cer::<pair>_errors`, `cer::<pair>_ref_chars`, `cer::<pair>_substitutions`,
+  `cer::<pair>_insertions`, `cer::<pair>_deletions`, `cer::<pair>_num_entries`.
+  `correct` and `success_rate` are inherited placeholders of the generic audio metrics, not quality measures.
 - Run: `gym eval prepare --benchmark cs_fleurs` (a smoke run, `+prepare_script_args.max_samples_per_profile=20`,
   downloads only the clips of the first rows of each test set), then see the
   [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).

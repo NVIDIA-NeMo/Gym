@@ -43,7 +43,8 @@ def test_profile_contracts_cover_the_four_test_sets() -> None:
         assert contract["skills"]["METRICS_TYPE"] == "audio"
         args = contract["skills"]["EVAL_ARGS"].split()
         assert "++eval_type=audio" in args and "++eval_config.normalization_mode=multilingual" in args
-        assert "++eval_config.cleanup_generation_loops=true" in args
+        # The original model output is scored: repetitions are insertions the benchmark has to count.
+        assert not any("cleanup_generation_loops" in arg for arg in args)
 
 
 def test_language_tables_are_consistent() -> None:
@@ -270,7 +271,7 @@ def test_the_server_accepts_the_profiles() -> None:
     pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
     from unittest.mock import MagicMock
 
-    from nemo_gym.client import ServerClient
+    from nemo_gym.client.server_client import ServerClient
     from resources_servers.audio_eval.app import AudioEvalConfig, AudioEvalResourcesServer
 
     server = AudioEvalResourcesServer(
@@ -314,3 +315,44 @@ def test_prepared_rows_are_scored_as_mixed_error_rate() -> None:
 def test_the_prompt_of_the_source_rows_is_the_prompt_of_the_profiles() -> None:
     for contract in audio_manifest.load_profiles(cs_fleurs.PROFILES)["profiles"].values():
         assert contract["prompt_override"] == {"system_prompt": "", "user_prompt": cs_fleurs.USER_PROMPT}
+
+
+def _scored_rows(generations: list[str], *, profile: str = "cs-fleurs.mms"):
+    from resources_servers.audio_eval.score import score_rows
+
+    contract = audio_manifest.load_profiles(cs_fleurs.PROFILES)["profiles"][profile]
+    rows = [
+        cs_fleurs.format_source_row(_metadata_row(index, "ara-eng") | {"text": "profit rose"}, profile, "/r")
+        | {"generation": generation, "sample_id": f"s{index}"}
+        for index, generation in enumerate(generations)
+    ]
+    return score_rows(rows, profile=profile, contract=contract)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_a_repeated_word_is_scored_as_insertions_not_cleaned_away(profile: str) -> None:
+    """Reference ``profit rose`` against 20 copies of ``profit`` and ``rose``: 19 insertions over 2 units (950%)."""
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    scored, metrics = _scored_rows(["profit " * 20 + "rose"], profile=profile)
+    assert (scored[0]["wer_insertions"], scored[0]["wer_errors"], scored[0]["wer_ref_words"]) == (19, 19, 2)
+    assert metrics[profile]["pass@1"]["wer"] == 950.0
+    assert metrics[f"{profile}-ara-eng"]["pass@1"]["wer"] == 950.0
+    assert "generation_raw" not in scored[0]
+
+
+def test_the_documented_metric_keys_are_the_returned_keys() -> None:
+    """The README lists exactly the keys ``get_metrics()`` returns for a group (language pair as ``<pair>``)."""
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    import re
+
+    _, metrics = _scored_rows(["profit rose", ""])
+    readme = (BENCHMARK / "README.md").read_text(encoding="utf-8")
+    keys_text = readme.split("Keys of each group, exactly as returned:", 1)[1].split("- Run:", 1)[0]
+    documented = set(re.findall(r"`([^`]+)`", keys_text.split("`correct` and `success_rate` are", 1)[0]))
+    assert set(metrics) == {"cs-fleurs.mms", "cs-fleurs.mms-ara-eng"}
+    for group, modes in metrics.items():
+        assert set(modes) == {"pass@1"}, group
+        assert {key.replace("ara-eng", "<pair>") for key in modes["pass@1"]} == documented, group
+    # One empty answer out of two: the share is 50%, halved to 25% (the documented half-rate scaling convention).
+    assert metrics["cs-fleurs.mms"]["pass@1"]["no_answer"] == 25.0
+    assert metrics["cs-fleurs.mms"]["pass@1"]["num_entries"] == 2
