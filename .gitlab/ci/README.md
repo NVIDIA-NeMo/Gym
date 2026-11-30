@@ -56,17 +56,17 @@ flowchart LR
 ```
 
 The GitLab adapter is pinned to
-`79a9ef871b7d56692a9598392e75101be3a18c26`
+`cfe398cabdc0e0125bfdfcdbd4d02ee2f7776c44`
 ([FW-CI-templates PR 632](https://github.com/NVIDIA-NeMo/FW-CI-templates/pull/632),
-which adds `--require-codeowners`). The adapter skips mapped users without active
+which adds `--require-codeowners`). The adapter reconciles the optional approval
+pools and the required code-owner pools and leaves reviewer selection to the
+MR participants and the CI-Events `gym-review-router`; it never writes the MR
+Reviewers field. It excludes the MR author, skips mapped users without active
 Developer-or-higher project membership and reports them in `warnings`. It manages
 only the rules it names (`github-review-pool:` and `github-codeowners:`) and never
-touches other required rules. The MR author is excluded. The adapter always
-reconciles the optional approval pools. When the MR has no reviewers, it also
-assigns eligible pool members as reviewers; an existing reviewer list stays unchanged.
-The adapter rechecks the reviewer list immediately before assignment and checks
-the current MR state and head before writes. GitLab has no atomic assign-if-empty
-operation, so a manual assignment in the remaining read/write window can race.
+touches other required rules. Missing identity mappings, empty pools, or collisions
+with required approval rules block writes on the affected side. The adapter checks
+the MR state and head before writes.
 
 The dispatcher accepts only open, reopen, or update events for non-draft MRs in
 project `191584` targeting `nv-internal-main`. Only a positive integer MR IID is
