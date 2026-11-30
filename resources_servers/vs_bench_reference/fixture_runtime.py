@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import tarfile
@@ -22,6 +23,7 @@ from benchmarks.vs_bench.reference_identity import AUTHOR_REVISION, validate_aut
 
 COMPONENT = Path(__file__).resolve().parent
 LOCK = COMPONENT / "tests/runtime/requirements.lock"
+BUILD_LOCK = COMPONENT / "tests/runtime/build-requirements.lock"
 SOURCE_SHA256 = "5a64486d89463f653e6d5ed73217b10d7f5c4efe82db67e028caa6573b8f5e81"
 PYTHON_VERSION = "3.10.19"
 
@@ -29,7 +31,9 @@ PYTHON_VERSION = "3.10.19"
 def runtime_cache() -> Path:
     """Use a provider-selected writable cache, or this checkout's ignored cache."""
     root = Path(os.environ.get("VS_BENCH_VERIFIER_CACHE", COMPONENT / ".cache/verifier"))
-    identity = hashlib.sha256(LOCK.read_bytes() + SOURCE_SHA256.encode() + PYTHON_VERSION.encode()).hexdigest()
+    identity = hashlib.sha256(
+        LOCK.read_bytes() + BUILD_LOCK.read_bytes() + SOURCE_SHA256.encode() + PYTHON_VERSION.encode()
+    ).hexdigest()
     return root.resolve() / identity
 
 
@@ -90,6 +94,28 @@ def prepare_verifier_runtime() -> tuple[Path, Path]:
             cwd=build,
             timeout=300,
         )
+        if platform.system() == "Linux" and platform.machine() == "aarch64":
+            # OpenSpiel 1.4 has no ARM64 wheel. Use the evaluator's compatible
+            # CMake and the system C++ compiler rather than assuming clang++.
+            subprocess.run(
+                [
+                    uv,
+                    "--no-config",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(python),
+                    "--require-hashes",
+                    "-r",
+                    str(BUILD_LOCK),
+                ],
+                check=True,
+                env=env,
+                timeout=300,
+            )
+            env["PATH"] = str(python.parent) + os.pathsep + env.get("PATH", "")
+            env.setdefault("CC", "cc")
+            env.setdefault("CXX", "c++")
         subprocess.run(
             [uv, "--no-config", "pip", "install", "--python", str(python), "--require-hashes", "-r", str(LOCK)],
             check=True,

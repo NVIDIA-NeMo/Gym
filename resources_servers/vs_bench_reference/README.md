@@ -18,6 +18,9 @@ checksum and source manifest, and installs a hash-locked minimal dependency set
 in an isolated Python 3.10.19 environment. Initial setup requires network access
 and `uv`; failures fail the test run. No dataset, model, or perception sandbox is
 needed for these reasoning fixtures. This does not provision the full evaluator.
+On Linux ARM64, OpenSpiel builds from source and needs a system C++17 compiler;
+setup supplies hash-locked CMake 3.29.6 and defaults to `cc`/`c++`, respecting
+explicit `CC`/`CXX` overrides. macOS and Linux x86-64 use the available wheels.
 
 The runtime is cached in this component's ignored `.cache/verifier` directory;
 set `VS_BENCH_VERIFIER_CACHE` to use a different writable directory. The verifier
