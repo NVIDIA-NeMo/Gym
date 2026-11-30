@@ -34,9 +34,9 @@ simpleqa_simple_agent:
         license: MIT
 
 # Nothing in this pairing runs in a sandbox, so it sets no sandbox_provider or sandbox_config and no group starts. The
-# task has no tools and Simple Agent runs its loop in the Agent Server process. verifier.mode is none: the judge call
-# runs in the Resources Server. resources_tool_transports stays empty: simpleqa has no tools, and with a sandbox
-# provider configured a granted tool would put the agent in a sandbox group.
+# task has no tools and Simple Agent runs its loop in the Agent Server process. SimpleQAServer's verifier_mode is
+# none, so the judge call runs in the Resources Server. resources_tool_transports stays empty: simpleqa has no tools,
+# and with a sandbox provider configured a granted tool would put the agent in a sandbox group.
 simpleqa_environment_server:
   environment_servers:
     single_agent_turn_legacy:
@@ -48,5 +48,3 @@ simpleqa_environment_server:
         type: responses_api_agents
         name: simpleqa_simple_agent
       resources_tool_transports: []
-      verifier:
-        mode: none
