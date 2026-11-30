@@ -2,29 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 config_paths:
-  - benchmarks/nemotron_3.5_super/build_container_configs/swe_8n-11.yaml
+- benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
 
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
-
-slurm_run:
-  account: nemotron_rl_algo
-  qos: short
-  partition: batch
 
 shared_run_warmup_env_vars:
   NUM_PREFILL_NODES: 2
   NUM_DECODE_NODES: 2
 
 num_samples_in_parallel: 1024
-
-warmup:
-  env:
-    _copy: shared_run_warmup_env_vars
-    ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS: 3600
-    SBATCH_TIMELIMIT: "01:30:00"
-    # Compilation
-    MAX_JOBS: 64
-    FLASHINFER_NVCC_THREADS: 1
 
 run:
   env:

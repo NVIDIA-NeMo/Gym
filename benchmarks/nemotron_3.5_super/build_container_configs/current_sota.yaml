@@ -1,4 +1,4 @@
-input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym.sqsh
+input_container_fpath: results/vllm/vllm-openai:v0.32.0
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___current_sota.sqsh
 
 slurm:
@@ -9,19 +9,27 @@ slurm:
   mem: "0"
   container-mounts: ${oc.env:PWD}:${oc.env:PWD}
 
+slurm_run:
+  account: nemotron_rl_algo
+  qos: short
+  partition: batch
+
 gym:
   repo: https://github.com/NVIDIA-NeMo/Gym
   branch: bxyu/harness-benchmark-agnostic
   # Host file mounted only during this build; it is not baked into the image.
   env_yaml: ${oc.env:PWD}/env.yaml
-  skip_prepare: true
+  skip_prepare: false
   # Same argument format as run.args: multiple --config flags and CLI overrides.
   args: |
     --config benchmarks/nemotron_3.5_super/batch_configs/swe_20261118.yaml
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_8n-11.yaml
+    --config benchmarks/swebench/verified/opencode.yaml
+    ++input_jsonl_fpath=null
 
 vllm:
   repo: https://github.com/bxyu-nvidia/vllm.git
-  branch: bxyu/v0.32.0-dwdpnvfp4
+  branch: bxyu/v0.32.0-dwdpnvfp4-rlrefit
   version: "0.32.0"
   precompiled_wheel_commit: v0.32.0
 
@@ -32,7 +40,7 @@ vllm_router:
 
 mooncake:
     repo: https://github.com/bxyu-nvidia/Mooncake.git
-    branch: bxyu/v0.3.13.post1-mooncakemetricstry2
+    branch: bxyu/v0.3.13.post1-rl
     cpus_per_task: 96
     build_parallel_level: 96
 
@@ -48,9 +56,20 @@ shared_run_warmup_env_vars:
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh
   NUM_PREFILL_NODES: 2
   NUM_DECODE_NODES: 2
+  SEGMENT: 1
   ENABLE_MOONCAKE: 1
   VLLM_PREFILL_ENGINES_PER_NODE: 4
   VLLM_DECODE_ENGINES_PER_NODE: 1
+  ENABLE_MOONCAKE_DISK_OFFLOAD: 1
+  MOONCAKE_SSD_PATH: "/tmp"
+  MOONCAKE_CPU_CACHE_GIB: 600
+  MOONCAKE_DISK_QUOTA_GIB: 16384
+  MOONCAKE_DEFAULT_KV_LEASE_TTL: 5000  # milliseconds
+  MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS: 10000
+  MOONCAKE_OFFLOAD_WRITE_IO_MODE: direct
+  MOONCAKE_OFFLOAD_WRITE_WORKERS: 4
+  MOONCAKE_OWNER_RESTORE_BUFFER_BYTES: 8589934592
+  VLLM_MOONCAKE_LOAD_RECV_THREADS: 2
   # Prefill APIs are DP1; decode's API balances its four DP ranks internally.
   ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
   FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE: 1

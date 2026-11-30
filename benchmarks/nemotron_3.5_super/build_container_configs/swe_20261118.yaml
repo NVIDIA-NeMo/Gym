@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 config_paths:
-  - benchmarks/nemotron_3.5_super/build_container_configs/swe_8n-11.yaml
+- benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
+
+slurm_run:
+  account: nemotron_n4_longeval
+  qos: n4_longeval
+  partition: batch_long
 
 shared_run_warmup_env_vars:
   NUM_PREFILL_NODES: 6
@@ -14,7 +19,6 @@ run:
   env:
     EXPERIMENT_NAME: swe_20261118/super_3.5_GA-BF16-p6d6-rewardprofiling
     SBATCH_TIMELIMIT: "24:00:00"
-  # Keep the build CLI's top-level concurrency override connected to the batch.
   args: |
     --config benchmarks/nemotron_3.5_super/batch_configs/swe_20261118.yaml \
     ++num_samples_in_parallel=${num_samples_in_parallel}
