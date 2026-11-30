@@ -14,8 +14,21 @@ authors:
 - NVIDIA NeMo Gym contributors
 maintainers:
 - JeffPengCoder
-capabilities: unknown
-domains: unknown
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/browser_and_web_tasks
+- tool_and_computer_use/env_feedback_interpretation
+- tool_and_computer_use/multi_step_tool_use
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+domains:
+- general
+- travel_hospitality
+- retail_ecommerce
 primary_metric: mean/reward
 requirements:
   gpu: false
