@@ -57,6 +57,17 @@ policy_model:
       separate_reasoning_in_chat_replies: true
 ```
 
+At the default `thinking: off`, OpenClaw discards a reply's reasoning as it arrives, so it has nothing to return.
+Set its compat flag on the agent as well; it keeps the reasoning and returns it as `reasoning_content`:
+
+```yaml
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      model_compat:
+        requiresReasoningContentOnAssistantMessages: true
+```
+
 The model's chat template must keep the returned reasoning too. For Super templates that default to dropping
 historical thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the same server.
 

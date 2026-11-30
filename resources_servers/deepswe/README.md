@@ -142,14 +142,17 @@ gym env start \
   --config benchmarks/deepswe/openclaw.yaml \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
   --config responses_api_models/vllm_model/configs/vllm_model.yaml \
-  ++policy_model.responses_api_models.vllm_model.separate_reasoning_in_chat_replies=true
+  ++policy_model.responses_api_models.vllm_model.separate_reasoning_in_chat_replies=true \
+  ++deepswe_openclaw_agent.responses_api_agents.openclaw_agent.model_compat.requiresReasoningContentOnAssistantMessages=true
 ```
 
-The last line is for a reasoning model served through `vllm_model` (`uses_reasoning_parser: true`). OpenClaw removes
-`<think>` tags from an assistant reply before it returns the reply on later requests, and returns reasoning that
-arrived in a separate field. `vllm_model` sends the reasoning inline unless `separate_reasoning_in_chat_replies` is
-set, so without that line the model never sees its earlier reasoning during a task. Leave the line out for a model
-without a reasoning parser or for another model server.
+The last two lines are for a reasoning model served through `vllm_model` (`uses_reasoning_parser: true`). OpenClaw
+removes `<think>` tags from an assistant reply before it returns the reply on later requests, and can return
+reasoning that arrived in a separate field. `vllm_model` sends the reasoning inline unless
+`separate_reasoning_in_chat_replies` is set. At the adapter's default `thinking: off`, OpenClaw also discards a
+reply's reasoning as it arrives unless the model entry sets `compat.requiresReasoningContentOnAssistantMessages`,
+which `model_compat` passes through. Without both lines the model never sees its earlier reasoning during a task.
+Leave them out for a model without a reasoning parser or for another model server.
 
 The model's chat template must keep that reasoning too. For Super templates that default to dropping historical
 thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the `vllm_model` server: such a
