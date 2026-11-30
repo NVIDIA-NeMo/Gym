@@ -1521,7 +1521,8 @@ async def test_caller_id_seed_retries_share_one_session_without_cookies(setup):
     first, second = await asyncio.gather(*(agent.seed_agent_session(request, body) for request in requests))
     assert first.agent_session_id == second.agent_session_id == body.agent_session_id
     assert len(agent._session_records) == 1
-    assert sandbox.exec.await_count == 2  # One path check and one installation.
+    # One path check, one installation and one read of the task's context file.
+    assert sandbox.exec.await_count == 3
     assert requests[0].session == requests[1].session
     await agent.close_agent_session(
         Request({"type": "http", "session": {}}),
