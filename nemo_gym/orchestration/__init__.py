@@ -17,6 +17,10 @@
 The modules, by role:
 
     api.py                     input schema: what to submit (SubmitConfig and its parts)
+    services.py                the service types a config declares, and how each one starts (`launch()`)
+    config_base.py             the strict model base and the `env` value resolution every config model shares
+    plan.py                    what a service asks for, where the planner put it, and how to start it (models)
+    planner.py                 which nodes and ports each component gets, and whether the compute is enough
     jobs.py                    output schema: what was submitted and what is happening (records, statuses)
     operations.py              what you do with a submission: status, info, cancel, logs (no executor imports)
     submit.py                  entry points: submit, resubmit and the wrappers the CLI calls; the only module

@@ -66,10 +66,8 @@ from nemo_gym.eval.recovery.policy import (
     RecoveryOutcomePolicyConfig,
     effective_outcome_policy,
 )
-from nemo_gym.orchestration.api import (
-    HOST_ENV_REFS,
-    SubmitConfig,
-)
+from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.config_base import HOST_ENV_REFS
 from nemo_gym.orchestration.executors.base import SchedulerRefusedError
 from nemo_gym.orchestration.executors.connection import (
     Connection,

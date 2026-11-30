@@ -14,48 +14,55 @@
 # limitations under the License.
 
 import logging
-import os
 import re
 import warnings
-from dataclasses import replace
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
 
 from pydantic import (
-    BaseModel,
-    ConfigDict,
     Discriminator,
     Field,
     PrivateAttr,
-    SerializationInfo,
     SerializerFunctionWrapHandler,
     Tag,
     ValidationInfo,
-    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
 )
 
+from nemo_gym.orchestration.config_base import (
+    ENV_VAR_NAME_RE,
+    SAVED_CONFIG,
+    HostEnvRefs,
+    StrictModel,
+    resolve_env_dict,
+)
 from nemo_gym.orchestration.deprecations import translate_deprecated
-from nemo_gym.orchestration.executors.script_templates import bash_var
+from nemo_gym.orchestration.executors.script_templates import (
+    bash_var,
+)
 from nemo_gym.orchestration.service_refs import (
-    PLACEHOLDER_KEY,
     SERVER_TYPE_FIELDS,
     SERVICE_REF_PREFIX,
-    ServiceAccessors,
     check_host_var_collisions,
     resolve_service_refs,
     service_host_env_var,
 )
+from nemo_gym.orchestration.services import (
+    BaseModelServiceConfig,
+    DeclarativeServiceConfig,
+    RayServiceConfig,
+    ServiceConfig,
+    VllmNodeServiceConfig,
+    VllmPDServiceConfig,
+    VllmPDTierConfig,
+    VllmServiceConfig,
+    component_step_name,
+    effective_ray_serve,
+    walk_components,
+)
 
 
-# Reject unknown fields on all config models so typos in YAML surface immediately.
-class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The node_exporter metrics the collector's local `metrics.jsonl` keeps by default: CPU time, load, memory, pressure
 # stall and network/InfiniBand byte totals, plus `up` to tell a filtered exporter from an unreachable one. The rest of
 # node_exporter's output (per-port InfiniBand error counters, systemd unit states, NFS mount statistics, hardware
@@ -69,460 +76,12 @@ LOCAL_NODE_METRICS = (
     "node_network_(receive|transmit)_bytes_total",
     "node_infiniband_port_data_(received|transmitted)_bytes_total",
 )
-# Canonical marker left on a resolved `env` value for `runtime:VAR` entries. Executors
-# (e.g. slurm_script.py) detect this prefix and emit an unquoted shell reference instead
-# of a literal, so the value is picked up from the job's actual environment at run time.
-RUNTIME_ENV_PREFIX = "runtime:"
 
 
 logger = logging.getLogger(__name__)
 
-# `model_dump` context flag: write each `host:` env value as its `host:VAR` reference, so a
-# record meant for other readers never holds the submitter's resolved secrets.
-HOST_ENV_REFS = "host_env_refs"
-# `model_validate` context flag for reading a config that `persist()` saved. Records written before
-# `lit:` was kept on the dump hold literals without a prefix; this reads such a value as `lit:`.
-SAVED_CONFIG = "saved_config"
 
-
-class _HostEnvRefs(BaseModel):
-    """Remembers which `env` values came from `host:` so a dump can write the reference back."""
-
-    _host_env_refs: dict[str, str] = PrivateAttr(default_factory=dict)
-
-    @model_validator(mode="wrap")
-    @classmethod
-    def _keep_host_env_refs(cls, data: Any, handler: Any) -> Any:
-        model = handler(data)
-        raw = data.get("env") if isinstance(data, dict) else None
-        if isinstance(raw, dict):
-            model._host_env_refs = {k: v for k, v in raw.items() if isinstance(v, str) and v.startswith("host:")}
-        return model
-
-    @field_serializer("env", check_fields=False)
-    def _serialize_env(self, env: dict[str, str], info: SerializationInfo) -> dict[str, str]:
-        if info.context and info.context.get(HOST_ENV_REFS):
-            # Every value keeps a prefix so the record validates again. A resolved `runtime:` value already
-            # carries its own; anything else that did not come from `host:` is a literal.
-            return {
-                k: self._host_env_refs.get(k) or (v if v.startswith(RUNTIME_ENV_PREFIX) else f"lit:{v}")
-                for k, v in env.items()
-            }
-        return env
-
-
-def resolve_env_dict(env: dict[str, str], *, saved_config: bool = False) -> dict[str, str]:
-    """Resolve `lit:`/`host:`/`runtime:` prefixes on `env` values. Every value must use one
-    of these prefixes; a missing or misspelled prefix raises rather than being guessed at.
-    `saved_config` reads a value without a prefix as `lit:` (see SAVED_CONFIG).
-
-    - `lit:VALUE` -> literal VALUE.
-    - `host:VAR` -> read from os.environ[VAR] on the machine running `gym eval submit`;
-      raises if VAR isn't set there.
-    - `runtime:VAR` -> left unresolved; canonicalized to `runtime:VAR` for executors to
-      pick up and reference from the job's own environment at run time.
-    """
-    resolved = {}
-    for key, raw in env.items():
-        if raw.startswith("lit:"):
-            resolved[key] = raw[len("lit:") :]
-        elif raw.startswith("host:"):
-            var = raw[len("host:") :]
-            if not _ENV_VAR_NAME_RE.match(var):
-                raise ValueError(f"env[{key!r}]: {var!r} is not a valid environment variable name for host:{var}")
-            value = os.environ.get(var)
-            if value is None:
-                raise ValueError(
-                    f"env[{key!r}] references host:{var}, but {var!r} is not set in the submitting shell's environment"
-                )
-            resolved[key] = value
-        elif raw.startswith(RUNTIME_ENV_PREFIX):
-            var = raw[len(RUNTIME_ENV_PREFIX) :]
-            if not _ENV_VAR_NAME_RE.match(var):
-                raise ValueError(f"env[{key!r}]: {var!r} is not a valid environment variable name for runtime:{var}")
-            resolved[key] = f"{RUNTIME_ENV_PREFIX}{var}"
-        elif saved_config:
-            resolved[key] = raw
-        else:
-            raise ValueError(
-                f"env[{key!r}]: {raw!r} must start with one of the prefixes 'lit:', 'host:', or 'runtime:'"
-            )
-    return resolved
-
-
-class HealthCheckConfig(_StrictModel):
-    path: str = "/health"
-    # port defaults to None so VllmServiceConfig can fill it from service.port when omitted.
-    port: int | None = None
-    timeout_seconds: int = 60
-    # On a service with components: `with_components` starts every step together; `after_components` starts the
-    # service's own step only once each component's health check passes. Needed when the front cannot start
-    # before the parts it routes to are up.
-    start: Literal["with_components", "after_components"] = "with_components"
-
-
-class BaseServiceConfig(_HostEnvRefs, _StrictModel):
-    container: str
-    # Resolved to the sole compute resource name at validation time when not set.
-    placement: str | None = None
-    # Name of a node pool in the placed compute's `node_pools`. Pins this service to
-    # that pool's slice of the allocation instead of letting it land wherever srun
-    # starts, which is how two services get nodes of their own -- a scorer or judge
-    # that cannot share a GPU with the policy, or a prefill/decode split. Pools take
-    # contiguous node ranges in declaration order. None means the whole allocation.
-    node_pool: str | None = None
-    health_check: HealthCheckConfig | None = None
-    # Values may be prefixed `lit:` (literal), `host:VAR` (read from the submitting
-    # machine's env), or `runtime:VAR` (resolved from the job's own env at run time).
-    # Every value must use one of these prefixes. See resolve_env_dict.
-    env: dict[str, str] = {}
-    # Pyxis-style bind mounts passed as --container-mounts.
-    # Each entry is "src", "src:dst", or "src:dst:flags" (e.g. "/data:/data:ro").
-    mounts: list[str] = []
-    # Raw shell statements run before the service command starts, in the same
-    # shell (so export/unset and dynamic values like $(hostname -I) work
-    # normally) -- e.g. working around an image or engine-version bug that
-    # needs an env var set to a real address or a stale one unset before the
-    # service binary runs. Unlike `env` (literal key=value pairs only) or a
-    # service-specific extra_args (appended to that service's own command
-    # line), this runs as its own statement(s) ahead of the command.
-    pre_command: str = ""
-
-    @field_validator("env")
-    @classmethod
-    def _resolve_env_prefixes(cls, v: dict[str, str], info: ValidationInfo) -> dict[str, str]:
-        return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
-
-    def components(self, name: str) -> dict[str, "BaseServiceConfig"]:
-        """The services this one declares, by key; none for a leaf service.
-
-        A component is itself a service, with its own settings and addresses. The composite is its own front:
-        the part callers talk to.
-        """
-        return {}
-
-
-def walk_components(name: str, service: "BaseServiceConfig") -> list[tuple[str, "BaseServiceConfig"]]:
-    """The parts of a service, then the service itself, as (path, config).
-
-    A path joins the service name and the component keys with `/`; a leaf service is its own single entry.
-    """
-    parts = [
-        entry for key, part in service.components(name).items() for entry in walk_components(f"{name}/{key}", part)
-    ]
-    return [*parts, (name, service)]
-
-
-def component_step_name(path: str) -> str:
-    """The name a component's srun step, log and health check carry: its path with `-` for `/`."""
-    return path.replace("/", "-")
-
-
-class BaseModelServiceConfig(BaseServiceConfig):
-    """Base for services that serve a model and can be wired as the policy model."""
-
-    model: str
-    port: int = 8000
-    served_model_name: str | None = None
-
-    def accessors(self, name: str) -> ServiceAccessors:
-        """The fields `service:` references can read. Without a node pool the service shares the driver's
-        node; a pinned one is on its pool's first node, which only the running job knows."""
-        deferred = self.node_pool is not None
-        host = f"${{oc.env:{service_host_env_var(name)}}}" if deferred else "localhost"
-        return ServiceAccessors(
-            url=f"http://{host}:{self.port}/v1",
-            host=host,
-            port=str(self.port),
-            model=self.served_model_name or self.model,
-            host_deferred=deferred,
-        )
-
-
-class VllmServiceConfig(BaseModelServiceConfig):
-    type: Literal["vllm"]
-    tensor_parallel_size: int = 1
-    pipeline_parallel_size: int = 1
-    trust_remote_code: bool = False
-    number_of_instances: int = 1
-    use_ray_serve: bool = False
-    # Raw extra flags appended verbatim to `vllm serve` (e.g. "--max-model-len 8192").
-    extra_args: str = ""
-    # Port the data-parallel ranks of a multi-node service coordinate on.
-    data_parallel_rpc_port: int = 13345
-
-    @field_validator("number_of_instances")
-    @classmethod
-    def _validate_number_of_instances(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError(f"number_of_instances must be >= 1, got {v}")
-        return v
-
-    @model_validator(mode="after")
-    def _default_health_check(self) -> "VllmServiceConfig":
-        # vLLM always exposes /health on its serving port; set it automatically
-        # so the sbatch script gets a health check without the user having to repeat the port.
-        if self.health_check is None:
-            self.health_check = HealthCheckConfig(port=self.port)
-        elif self.health_check.port is None:
-            self.health_check.port = self.port
-        return self
-
-
-class VllmNodeServiceConfig(VllmServiceConfig):
-    server_per_node: bool = False
-    _node_count: int = PrivateAttr(default=1)
-
-    def accessors(self, name: str) -> ServiceAccessors:
-        """With one server per node, `url` is the list of every node's URL, and `host` the first node's."""
-        accessors = super().accessors(name)
-        if not self.server_per_node:
-            return accessors
-        return replace(accessors, url=self.node_urls(self._node_count))
-
-    def node_host_var(self, index: int) -> str:
-        """The env var the batch script exports with the host of one node of this service's pool."""
-        return f"GYM_POOL_{bash_var(self.node_pool)}_NODE_{index}"
-
-    def node_urls(self, count: int) -> list[str]:
-        """One base URL per node, with each host left for the driver to resolve from its env var."""
-        return [f"http://${{oc.env:{self.node_host_var(i)}}}:{self.port}/v1" for i in range(count)]
-
-
-def effective_ray_serve(service: "VllmServiceConfig", total_nodes: int, gpus_per_node_values: list[int]) -> bool:
-    """Whether the Ray Serve gateway manages this service's instances/routing instead of vLLM's own DP."""
-    if service.use_ray_serve:
-        return True
-    if not gpus_per_node_values:
-        return False
-    max_gpus_per_node = max(gpus_per_node_values)
-    tp_pp = service.tensor_parallel_size * service.pipeline_parallel_size
-    return total_nodes > 1 and service.number_of_instances > 1 and tp_pp > max_gpus_per_node
-
-
-class VllmPDTierConfig(VllmServiceConfig):
-    """One tier of a `vllm_pd` service as deployed. Built by the service, never written by a user."""
-
-    nixl_side_channel_port: int
-    server_per_node: bool
-    kv_transfer_config: dict[str, str]
-
-
-# Set on the vllm_pd service, never on a tier: the service derives each tier's value.
-_PD_SERVICE_ONLY_FIELDS = ("server_per_node", "nixl_side_channel_port")
-_DECODE_NIXL_PORT_OFFSET = 1
-
-
-class VllmPDServiceConfig(BaseModelServiceConfig):
-    """Prefill/decode disaggregated vLLM: two tiers behind a vllm-router.
-
-    Its components are the `prefill` and `decode` tiers; the router is the service itself, its front, and
-    the one that serves the model. They run as steps named `<name>-prefill`, `<name>-decode` and `<name>`.
-    """
-
-    type: Literal["vllm_pd"]
-    prefill: VllmServiceConfig
-    decode: VllmServiceConfig
-    # Run an independent server on every node of each tier's pool instead of one data-parallel
-    # engine across them. The router then lists each node as its own endpoint.
-    server_per_node: bool = False
-    # Prefill's NIXL side-channel port; decode uses this plus 1.
-    nixl_side_channel_port: int = 5600
-    prefill_policy: str = "cache_aware"
-    decode_policy: str = "cache_aware"
-    intra_node_data_parallel_size: int = 1
-    # An agentic benchmark holds a request open for a long time; the router must not give up on it.
-    request_timeout_secs: int = 86400
-    log_level: str = "error"
-    kv_connector: str = "NixlConnector"
-    # "fail" surfaces a broken KV transfer instead of silently recomputing the prefill.
-    kv_load_failure_policy: str = "fail"
-    _tiers: dict[str, VllmPDTierConfig] = PrivateAttr(default_factory=dict)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _fill_tier_defaults(cls, data: Any) -> Any:
-        # A tier inherits the model identity and container, and takes the next ports after
-        # the router's and prefill's, unless it sets its own.
-        if not isinstance(data, dict) or not all(isinstance(data.get(t), dict) for t in ("prefill", "decode")):
-            return data
-        for tier in ("prefill", "decode"):
-            misplaced = [f for f in _PD_SERVICE_ONLY_FIELDS if f in data[tier]]
-            if misplaced:
-                raise ValueError(
-                    f"{', '.join(misplaced)} is set on the {tier} tier. Set it on the vllm_pd service itself; "
-                    "it applies to both tiers."
-                )
-        inherited = {"type": "vllm", **{k: data[k] for k in ("container", "model", "served_model_name") if k in data}}
-        port = data.get("port", cls.model_fields["port"].default)
-        prefill = {**inherited, "port": port + 1, **data["prefill"]}
-        decode = {**inherited, "port": port + 2, **data["decode"]}
-        rpc_port = prefill.get(
-            "data_parallel_rpc_port", VllmServiceConfig.model_fields["data_parallel_rpc_port"].default
-        )
-        decode.setdefault("data_parallel_rpc_port", rpc_port + 1)
-        return {**data, "prefill": prefill, "decode": decode}
-
-    @model_validator(mode="after")
-    def _build_tiers(self) -> "VllmPDServiceConfig":
-        # Built once and kept private: the deploy-only values stay out of the saved config.
-        for name, tier, role, nixl_port in (
-            ("prefill", self.prefill, "kv_producer", self.nixl_side_channel_port),
-            ("decode", self.decode, "kv_consumer", self.nixl_side_channel_port + _DECODE_NIXL_PORT_OFFSET),
-        ):
-            # model_construct: the tier is already validated, and env prefixes must not resolve twice.
-            self._tiers[name] = VllmPDTierConfig.model_construct(
-                _fields_set=tier.model_fields_set,
-                **dict(tier),
-                nixl_side_channel_port=nixl_port,
-                server_per_node=self.server_per_node,
-                kv_transfer_config={
-                    "kv_connector": self.kv_connector,
-                    "kv_role": role,
-                    "kv_load_failure_policy": self.kv_load_failure_policy,
-                },
-            )
-        if self.health_check is None:
-            self.health_check = HealthCheckConfig(port=self.port)
-        elif self.health_check.port is None:
-            self.health_check.port = self.port
-        return self
-
-    def components(self, name: str) -> dict[str, VllmPDTierConfig]:
-        return dict(self._tiers)
-
-
-class RayServiceConfig(BaseServiceConfig):
-    type: Literal["ray"]
-    # Node pools the cluster spans. The head starts on the driver's node and every
-    # other node of these pools joins it as a worker. Empty: a single-node cluster.
-    node_pools: list[str] = []
-    port: int = 6379
-    # Custom Ray resources advertised by each spanned pool's nodes, keyed by pool,
-    # e.g. {"aux": {"extra_gpu": 4}}. A benchmark asks for these by name when it
-    # manages device placement itself.
-    resources: dict[str, dict[str, float]] = {}
-    num_cpus: int | None = None
-    num_gpus: int | None = None
-    # Raw extra flags appended verbatim to `ray start` on every node (e.g. fixed ports).
-    extra_args: str = ""
-
-    @model_validator(mode="after")
-    def _validate_shape(self) -> "RayServiceConfig":
-        if self.node_pool is not None:
-            raise ValueError(
-                f"A ray service spans `node_pools`, not a single `node_pool`; use node_pools: [{self.node_pool}]."
-            )
-        if len(set(self.node_pools)) != len(self.node_pools):
-            raise ValueError(f"A ray service's node_pools lists a pool more than once: {self.node_pools}.")
-        unspanned = sorted(set(self.resources) - set(self.node_pools))
-        if unspanned:
-            raise ValueError(
-                f"A ray service sets resources for {', '.join(unspanned)}, which it does not span "
-                f"(node_pools: {self.node_pools}). Add the pool to node_pools or drop its resources."
-            )
-        return self
-
-
-_HYDRA_UNSAFE_CHARS = frozenset("$,[]{}#?='\"\\")
-
-
-class DeclarativeServiceConfig(_StrictModel):
-    """An OpenAI-compatible endpoint that already exists (a hosted judge, say): nothing is deployed
-    for it, so it has no container, placement or node pool. It is only addressed through `service:` references."""
-
-    type: Literal["openai_compatible"]
-    base_url: str
-    model: str
-    # `lit:`, `host:` or `runtime:`, like an `env` value. `host:` is read on the submitting machine and written
-    # into the job script; `runtime:` is read from the driver's own environment when the job runs. Without one,
-    # references to `api_key` get a placeholder, which is what vLLM-style endpoints accept.
-    api_key: str | None = None
-
-    _host_api_key_ref: str | None = PrivateAttr(default=None)
-
-    @model_validator(mode="wrap")
-    @classmethod
-    def _keep_host_api_key_ref(cls, data: Any, handler: Any) -> Any:
-        model = handler(data)
-        raw = data.get("api_key") if isinstance(data, dict) else None
-        if isinstance(raw, str) and raw.startswith("host:"):
-            model._host_api_key_ref = raw
-        return model
-
-    @field_validator("api_key")
-    @classmethod
-    def _resolve_api_key(cls, v: str | None, info: ValidationInfo) -> str | None:
-        if v is None:
-            return None
-        try:
-            return resolve_env_dict(
-                {"api_key": v}, saved_config=bool(info.context and info.context.get(SAVED_CONFIG))
-            )["api_key"]
-        except ValueError as e:
-            raise ValueError(str(e).replace("env['api_key']", "api_key")) from None
-
-    @field_serializer("api_key")
-    def _serialize_api_key(self, api_key: str | None, info: SerializationInfo) -> str | None:
-        if api_key is None or not (info.context and info.context.get(HOST_ENV_REFS)):
-            return api_key
-        if self._host_api_key_ref:
-            return self._host_api_key_ref
-        return api_key if api_key.startswith(RUNTIME_ENV_PREFIX) else f"lit:{api_key}"
-
-    @property
-    def runtime_api_key_var(self) -> str | None:
-        """The driver env var a `runtime:` key is read from when the job runs."""
-        if self.api_key is not None and self.api_key.startswith(RUNTIME_ENV_PREFIX):
-            return self.api_key[len(RUNTIME_ENV_PREFIX) :]
-        return None
-
-    @field_validator("base_url", "model")
-    @classmethod
-    def _validate_hydra_safe(cls, v: str) -> str:
-        # Both are written into a Hydra override for `gym eval run`, which rejects or interprets these.
-        bad = sorted(set(v) & _HYDRA_UNSAFE_CHARS)
-        if bad or any(c.isspace() for c in v):
-            raise ValueError(
-                f"{v!r} contains characters that cannot go into a Hydra override: {''.join(bad) or 'whitespace'}"
-            )
-        return v
-
-    def accessors(self, name: str) -> ServiceAccessors:
-        parsed = urlparse(self.base_url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if (var := self.runtime_api_key_var) is not None:
-            api_key = f"${{oc.env:{var}}}"
-        else:
-            api_key = self.api_key or PLACEHOLDER_KEY
-        return ServiceAccessors(
-            url=self.base_url, host=parsed.hostname or "", port=str(port), model=self.model, api_key=api_key
-        )
-
-    @field_validator("base_url")
-    @classmethod
-    def _validate_base_url(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"base_url must be an http(s) URL with a host, like 'https://host/v1', got {v!r}")
-        try:
-            parsed.port
-        except ValueError:
-            raise ValueError(f"base_url has an invalid port: {v!r}") from None
-        return v
-
-
-# Discriminated union keyed on `type`; Pydantic rejects unknown type values at parse time.
-ServiceConfig = Annotated[
-    Annotated[VllmNodeServiceConfig, Tag("vllm")]
-    | Annotated[RayServiceConfig, Tag("ray")]
-    | Annotated[VllmPDServiceConfig, Tag("vllm_pd")]
-    | Annotated[DeclarativeServiceConfig, Tag("openai_compatible")],
-    Discriminator("type"),
-]
-
-
-class NodePool(_StrictModel):
+class NodePool(StrictModel):
     partition: str
     nodes: int = 1
     ntasks_per_node: int = 1
@@ -532,7 +91,7 @@ class NodePool(_StrictModel):
     extra_args: dict[str, str] = {}
 
 
-class BaseComputeConfig(_StrictModel):
+class BaseComputeConfig(StrictModel):
     pass
 
 
@@ -598,7 +157,7 @@ ComputeConfig = Annotated[
 ]
 
 
-class ResumeConfig(_StrictModel):
+class ResumeConfig(StrictModel):
     # Infrastructure retries the chain admits, at most this many: preemption, node failure and boot failure, or a
     # retry the saved evidence names after another stop. A generic FAILED, an out-of-memory kill or a deadline stops
     # the chain instead.
@@ -650,7 +209,7 @@ _TARGET_FLAGS = frozenset({"only_tasks", "exclude_tasks", "skip_unloadable"})
 _REVERIFY_STEP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
-class ReverifyStepConfig(_StrictModel):
+class ReverifyStepConfig(StrictModel):
     """One `gym eval reverify` the driver runs over a benchmark's rollouts after `gym eval run` succeeds.
 
     The step re-judges every saved rollout with another resources server (a judge that labels rollouts, for
@@ -664,7 +223,7 @@ class ReverifyStepConfig(_StrictModel):
     overrides: dict[str, Any] = {}
 
 
-class BenchmarkRunConfig(_StrictModel):
+class BenchmarkRunConfig(StrictModel):
     # Hydra overrides forwarded to `gym eval prepare`. Flattened to +key=value tokens.
     prepare: dict[str, Any] = {}
     # Hydra overrides forwarded to `gym eval run`. The policy model's wiring is injected here at
@@ -780,12 +339,12 @@ _POLICY_WIRING = (
 )
 
 
-class GymInstallConfig(_StrictModel):
+class GymInstallConfig(StrictModel):
     repo: str = "https://github.com/NVIDIA-NeMo/gym"
     ref: str  # Git tag or commit hash.
 
 
-class DriverConfig(_HostEnvRefs, _StrictModel):
+class DriverConfig(HostEnvRefs, StrictModel):
     container: str = "python:3.12"
     gym_install: GymInstallConfig | None = None
     benchmarks: dict[str, BenchmarkRunConfig] = Field(min_length=1)
@@ -803,7 +362,7 @@ class DriverConfig(_HostEnvRefs, _StrictModel):
         return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
 
 
-class JobConfig(_StrictModel):
+class JobConfig(StrictModel):
     # Remote base directory. Each submit creates a timestamped subdirectory here.
     output_path: str
     # Post-run exports every benchmark runs by default, by exporter name; a benchmark's own `export` override
@@ -811,7 +370,7 @@ class JobConfig(_StrictModel):
     export: dict[str, dict[str, Any] | None] = {}
 
 
-class OtelConfig(_StrictModel):
+class OtelConfig(StrictModel):
     """An OpenTelemetry collector beside every benchmark job: scrapes each model service's
     Prometheus `/metrics`, receives OTLP from the job's own processes on :4317/:4318, and ships
     both to an OTLP/HTTP backend while keeping a copy under `<job dir>/otel/`. On by default, so
@@ -871,7 +430,7 @@ class OtelConfig(_StrictModel):
     @field_validator("token_env")
     @classmethod
     def _validate_token_env(cls, v: str) -> str:
-        if not _ENV_VAR_NAME_RE.match(v):
+        if not ENV_VAR_NAME_RE.match(v):
             raise ValueError(f"otel.token_env: {v!r} is not a valid environment variable name")
         return v
 
@@ -883,7 +442,7 @@ class OtelConfig(_StrictModel):
         return v
 
 
-class SubmitConfig(_StrictModel):
+class SubmitConfig(StrictModel):
     services: dict[str, ServiceConfig]
     compute: dict[str, ComputeConfig]
     driver: DriverConfig
@@ -1053,9 +612,9 @@ class SubmitConfig(_StrictModel):
                     "deployment - each node hosts an equal share of the data-parallel replicas."
                 )
 
-            self._validate_vllm_gpu_footprint(
-                service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve
-            )
+            from nemo_gym.orchestration.planner import check_capacity
+
+            check_capacity(service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve)
 
         self._validate_pd_services(compute)
 
@@ -1262,75 +821,3 @@ class SubmitConfig(_StrictModel):
                     f"vllm_pd service '{name}' pins its router to node_pool '{pd.node_pool}', but the driver reaches "
                     f"it over localhost and runs on the first node. Pin it to '{pools[0]}' or leave node_pool unset."
                 )
-
-    def _validate_vllm_gpu_footprint(
-        self,
-        service_name: str,
-        service: "VllmServiceConfig",
-        total_nodes: int,
-        node_pools: dict[str, "NodePool"],
-        gpus_per_node_values: list[int],
-        is_ray_serve: bool,
-    ) -> None:
-        if not gpus_per_node_values:
-            return
-
-        max_gpus_per_node = max(gpus_per_node_values)
-        tp_pp = service.tensor_parallel_size * service.pipeline_parallel_size
-
-        if total_nodes > 1 and is_ray_serve:
-            # Ray Serve's placement-group scheduler packs the aggregate footprint across the cluster.
-            gpus_needed = tp_pp * service.number_of_instances
-            gpus_available = sum(pool.nodes * pool.gpus_per_node for pool in node_pools.values() if pool.gpus_per_node)
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size} x "
-                f"number_of_instances={service.number_of_instances} (ray_serve gateway)"
-            )
-            scope = f"the total GPUs across all nodes ({gpus_available})"
-        elif total_nodes > 1 and service.number_of_instances > 1:
-            # Multi-node data-parallel: each node runs its own equal share of the replicas with
-            # local tensor/pipeline parallelism (see _build_vllm_multi_instance_multi_node_command);
-            # the per-node share, not the total footprint, has to fit in that node's GPU count.
-            instances_per_node = service.number_of_instances // total_nodes
-            gpus_needed = tp_pp * instances_per_node
-            gpus_available = max_gpus_per_node
-            footprint = (
-                f"{instances_per_node} local replica(s) per node (number_of_instances="
-                f"{service.number_of_instances} / {total_nodes} nodes) x tensor_parallel_size="
-                f"{service.tensor_parallel_size} x pipeline_parallel_size={service.pipeline_parallel_size}"
-            )
-            scope = f"a single node's gpus_per_node ({max_gpus_per_node})"
-        elif total_nodes > 1:
-            # Single instance's TP/PP footprint spans the whole allocation via the ray backend.
-            gpus_needed = tp_pp
-            gpus_available = sum(pool.nodes * pool.gpus_per_node for pool in node_pools.values() if pool.gpus_per_node)
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size}"
-            )
-            scope = f"the total GPUs across all nodes ({gpus_available})"
-        else:
-            gpus_needed = tp_pp * service.number_of_instances
-            gpus_available = max_gpus_per_node
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size} x "
-                f"number_of_instances={service.number_of_instances}"
-            )
-            scope = f"the node pool's gpus_per_node ({max_gpus_per_node})"
-
-        if gpus_needed > gpus_available:
-            raise ValueError(
-                f"Service '{service_name}' requires {gpus_needed} GPUs ({footprint}), which exceeds {scope} "
-                f"on compute '{service.placement}'. Reduce number_of_instances/tensor_parallel_size/"
-                "pipeline_parallel_size, or add more nodes/GPUs."
-            )
-        elif gpus_needed < gpus_available:
-            warnings.warn(
-                f"Service '{service_name}' requires {gpus_needed} GPUs ({footprint}) but compute "
-                f"'{service.placement}' provides {scope}, leaving {gpus_available - gpus_needed} GPU(s) idle. "
-                "Increase number_of_instances/tensor_parallel_size or reduce gpus_per_node to use the full "
-                "allocation.",
-                stacklevel=2,
-            )

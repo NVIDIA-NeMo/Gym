@@ -33,7 +33,7 @@ from nemo_gym.orchestration.executors.slurm.scheduler import (
     _parse_sbatch_results,
     _sbatch_command,
 )
-from nemo_gym.orchestration.jobs import MANIFEST_NAME, RESOLVED_CONFIG_NAME, SubmissionRecord
+from nemo_gym.orchestration.jobs import MANIFEST_NAME, PLAN_NAME, RESOLVED_CONFIG_NAME, SubmissionRecord
 
 
 def test_sbatch_command_captures_the_status_of_sbatch_not_the_pipeline():
@@ -575,3 +575,31 @@ def test_the_planned_log_sources_reach_the_manifest_and_the_local_index(tmp_path
     )
     assert [s.name for s in manifest.benchmarks[0].log_sources] == ["driver", "policy"]
     assert [s.name for s in index.benchmarks[0].log_sources] == ["driver", "policy"]
+
+
+def test_the_plan_reaches_the_record_the_manifest_and_plan_yaml(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_config_with_a_service(tmp_path, ["bench_a", "bench_b"]))
+
+    expected = [("policy", [0], {"port": 8000}), ("driver", [0], {})]
+    for benchmark in record.benchmarks:
+        assert [(c.path, c.nodes, c.ports) for c in benchmark.plan.components] == expected
+    manifest = SubmissionRecord.load(json.loads((Path(record.run_dir) / MANIFEST_NAME).read_text()))
+    assert manifest.benchmarks[0].plan == record.benchmarks[0].plan
+    dumped = yaml.safe_load((Path(record.run_dir) / PLAN_NAME).read_text())
+    assert [c["path"] for c in dumped["components"]] == ["policy", "driver"]
+
+
+def test_a_record_written_before_the_plan_existed_still_loads(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    record = SlurmExecutor().run(_config_with_a_service(tmp_path, ["bench_a"]))
+
+    raw = json.loads(record.dumps())
+    del raw["benchmarks"][0]["plan"]
+
+    assert SubmissionRecord.load(raw).benchmarks[0].plan is None

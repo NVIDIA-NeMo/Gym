@@ -32,9 +32,7 @@ from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
     _managed_trial_metadata,
 )
-from nemo_gym.orchestration.api import (
-    SubmitConfig,
-)
+from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.connection import (
     READER_PROGRESS_PREFIX,
     Connection,

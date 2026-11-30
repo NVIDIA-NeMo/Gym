@@ -30,7 +30,8 @@ services:
     type: vllm
     container: vllm/vllm-openai:v0.9.0
     model: my-org/policy-model
-    tensor_parallel_size: 16
+    tensor_parallel_size: 8
+    pipeline_parallel_size: 2
     node_pool: policy
   judge:
     type: vllm

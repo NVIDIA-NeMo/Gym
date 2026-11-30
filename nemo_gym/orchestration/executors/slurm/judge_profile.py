@@ -44,16 +44,10 @@ import shlex
 from dataclasses import dataclass
 from typing import Any
 
-from nemo_gym.orchestration.api import (
-    NodePool,
-    RayServiceConfig,
-    ServiceConfig,
-    SlurmComputeConfig,
-    SubmitConfig,
-    VllmPDServiceConfig,
-)
+from nemo_gym.orchestration.api import NodePool, SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.slurm.resume_script import _walltime_to_seconds
 from nemo_gym.orchestration.executors.slurm.scheduler import _slurm_duration
+from nemo_gym.orchestration.services import RayServiceConfig, ServiceConfig, VllmPDServiceConfig
 
 
 # The profile kinds: one CPU node without any service, or the run's own judge services on their saved node pools.
