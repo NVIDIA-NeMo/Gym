@@ -51,10 +51,11 @@ Environment Server (bird_interact, c_interact)
 - **The task** comes in the ADK's texts. The first request's system message names the database, the visible
   knowledge and how many questions the agent may ask; each turn's user message is the request, the debug message or
   the follow-up question. The agent reads them and refuses a request that does not hold them.
-- **Each turn is one Auto Ontology episode**, with Auto Ontology's prompts and tools, `ask_user` added through the hook
-  that Auto Ontology's `run_episode` has for extra tools, and a section on asking in its system prompt. The evidence
-  carries the visible knowledge, the user's earlier answers and the earlier queries, with the server's reply to the
-  last. A turn that ends without an accepted query submits nothing.
+- **Each turn is one Auto Ontology episode**, with Auto Ontology's prompts and tools, its own `ask_user` tool (which
+  the agent turns on with `TEXT_TO_SQL_REACT_ASK_USER` and answers through the Environment Server's `ask_user`), and a
+  section on asking in its system prompt. The evidence carries the visible knowledge, the user's earlier answers and
+  the earlier queries, with the server's reply to the last. A turn that ends without an accepted query submits
+  nothing.
 - **The sandbox calls the Environment Server's tools**, so the grant's URL must be reachable from the sandbox, as the
   Model Server's must. A call the server fails or refuses replies with its error, which the model reads as the tool's
   result; the episode goes on.

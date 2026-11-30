@@ -14,10 +14,10 @@ point at the Model Server, so every model call goes through Gym on the rollout's
 query, or none, Auto Ontology's record of the episode, and the model call that ended it when the loop gave up on one
 (``model_failure``).
 
-An Environment Server's tools can take part, for a benchmark such as BIRD-Interact whose user the agent asks.
-``tools`` are offered to the model beside Auto Ontology's own, each called over HTTP at its ``url``; ``submit`` is where
-the query Auto Ontology accepts goes, as ``{"sql": ...}``. ``custom_prompts`` extends the system prompt. RESULT_JSON
-then also gets each call of those tools and the reply to the submission. A tool call the server fails or refuses
+An Environment Server can take part, for a benchmark such as BIRD-Interact whose user the agent asks. Its
+``ask_user`` in ``tools``, called over HTTP at its ``url``, becomes Auto Ontology's own ``ask_user`` tool; ``submit`` is
+where the query Auto Ontology accepts goes, as ``{"sql": ...}``. ``custom_prompts`` extends the system prompt.
+RESULT_JSON then also gets each question and the reply to the submission. A question the server fails or refuses
 replies with the error, which the model reads as the tool's result.
 
 An episode that raises writes RESULT_JSON with ``error`` and exits 1, so the agent reports the cause.
@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from string import Template
-from typing import Any
+from typing import Any, Callable
 
 
 # Auto Ontology's client needs a key; the Model Server holds the provider's.
@@ -120,34 +120,32 @@ def call_tool(endpoint: dict[str, Any], arguments: dict[str, Any]) -> str:
     return output if isinstance(output, str) else reply
 
 
-def extra_tools(task: dict[str, Any], calls: list[dict[str, Any]]) -> list[Any]:
-    """The task's Environment Server tools, as Auto Ontology's extra tools that record each call in ``calls``.
+def ask_user(task: dict[str, Any], calls: list[dict[str, Any]]) -> Callable[[str], str] | None:
+    """The task's ``ask_user`` tool, as Auto Ontology's ``ToolContext.ask_user``: it takes the model's question and
+    returns the user's reply, and records each call in ``calls``. None when the task has no user to ask.
 
     A call the server refused replies with the refusal, which the model reads. A call that got no reply is recorded
-    with its error: Auto Ontology's loop catches what a tool raises, so ``run`` raises it once the loop returns.
+    with its error: Auto Ontology's loop catches what ``ask_user`` raises, so ``run`` raises it once the loop returns.
     """
-    if not task.get("tools"):
-        return []
-    # Only an episode with such tools needs an Auto Ontology that takes them.
-    from auto_ontology.retrieval.text_to_sql.react.loop import ExtraTool
+    tool = next(
+        (tool for tool in task.get("tools") or [] if tool["definition"]["function"]["name"] == "ask_user"), None
+    )
+    if tool is None:
+        return None
 
-    def runner(tool: dict[str, Any]) -> Any:
-        name = tool["definition"]["function"]["name"]
+    def ask(question: str) -> str:
+        arguments = {"question": question}
+        try:
+            reply = call_tool(tool, arguments)
+        except ToolCallError as error:
+            calls.append({"name": "ask_user", "arguments": arguments, "error": str(error), "refused": error.refused})
+            if error.refused:
+                return str(error)
+            raise
+        calls.append({"name": "ask_user", "arguments": arguments, "reply": reply})
+        return reply
 
-        def run(**arguments: Any) -> str:
-            try:
-                reply = call_tool(tool, arguments)
-            except ToolCallError as error:
-                calls.append({"name": name, "arguments": arguments, "error": str(error), "refused": error.refused})
-                if error.refused:
-                    return str(error)
-                raise
-            calls.append({"name": name, "arguments": arguments, "reply": reply})
-            return reply
-
-        return run
-
-    return [ExtraTool(definition=tool["definition"], run=runner(tool)) for tool in task["tools"]]
+    return ask
 
 
 def run(task: dict[str, Any]) -> dict[str, Any]:
@@ -166,12 +164,18 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
     connectors = {connector.database_name: connector for connector in get_connectors()}
     if database not in connectors:
         raise KeyError(f"No source database {database!r}; the catalog has {sorted(connectors)}")
+    calls: list[dict[str, Any]] = []
+    asker = ask_user(task, calls)
+    if asker is not None:
+        # Auto Ontology offers its ask_user tool only with this setting on, and only to a caller that sets ask_user.
+        os.environ["TEXT_TO_SQL_REACT_ASK_USER"] = "true"
     # The ReAct tools open the catalog's retrievers themselves.
     context = ToolContext(
         connectors=[connectors[database]],
         database_name=database,
         information_answers=False,
         question=task["question"],
+        ask_user=asker,
     )
     # The loop ends with "model_error" and keeps only the text of the model call it gave up on: keep the error itself.
     failures: list[BaseException] = []
@@ -185,8 +189,6 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
             raise
 
     loop.invoke_with_retry = invoke_with_retry
-    calls: list[dict[str, Any]] = []
-    options = {"extra_tools": tools} if (tools := extra_tools(task, calls)) else {}
     result = run_episode(
         get_llm_client(),
         context,
@@ -194,7 +196,6 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
         evidence=task.get("evidence") or None,
         dialect=getattr(connector_for(context), "dialect", None),
         custom_prompts=task.get("custom_prompts") or None,
-        **options,
     )
     if undelivered := [call for call in calls if "error" in call and not call["refused"]]:
         raise ToolCallError(undelivered[0]["error"], refused=False)
