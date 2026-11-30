@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
+import logging
 import os
 import re
 import warnings
@@ -37,9 +37,12 @@ from pydantic import (
     model_validator,
 )
 
-from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
+from nemo_gym.orchestration.deprecations import translate_deprecated
 from nemo_gym.orchestration.executors.script_templates import bash_var
 from nemo_gym.orchestration.service_refs import (
+    PLACEHOLDER_KEY,
+    SERVER_TYPE_FIELDS,
+    SERVICE_REF_PREFIX,
     ServiceAccessors,
     check_host_var_collisions,
     resolve_service_refs,
@@ -71,6 +74,8 @@ LOCAL_NODE_METRICS = (
 # of a literal, so the value is picked up from the job's actual environment at run time.
 RUNTIME_ENV_PREFIX = "runtime:"
 
+
+logger = logging.getLogger(__name__)
 
 # `model_dump` context flag: write each `host:` env value as its `host:VAR` reference, so a
 # record meant for other readers never holds the submitter's resolved secrets.
@@ -284,7 +289,7 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
     """Prefill/decode disaggregated vLLM: two tiers behind a vllm-router.
 
     Deployed as three services named `<name>-prefill`, `<name>-decode` and `<name>`
-    (the router); `driver.policy_model` names the router.
+    (the router); the router is the one that serves the model.
     """
 
     type: Literal["vllm_pd"]
@@ -401,6 +406,48 @@ class DeclarativeServiceConfig(_StrictModel):
     type: Literal["openai_compatible"]
     base_url: str
     model: str
+    # `lit:`, `host:` or `runtime:`, like an `env` value. `host:` is read on the submitting machine and written
+    # into the job script; `runtime:` is read from the driver's own environment when the job runs. Without one,
+    # references to `api_key` get a placeholder, which is what vLLM-style endpoints accept.
+    api_key: str | None = None
+
+    _host_api_key_ref: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _keep_host_api_key_ref(cls, data: Any, handler: Any) -> Any:
+        model = handler(data)
+        raw = data.get("api_key") if isinstance(data, dict) else None
+        if isinstance(raw, str) and raw.startswith("host:"):
+            model._host_api_key_ref = raw
+        return model
+
+    @field_validator("api_key")
+    @classmethod
+    def _resolve_api_key(cls, v: str | None, info: ValidationInfo) -> str | None:
+        if v is None:
+            return None
+        try:
+            return resolve_env_dict(
+                {"api_key": v}, saved_config=bool(info.context and info.context.get(SAVED_CONFIG))
+            )["api_key"]
+        except ValueError as e:
+            raise ValueError(str(e).replace("env['api_key']", "api_key")) from None
+
+    @field_serializer("api_key")
+    def _serialize_api_key(self, api_key: str | None, info: SerializationInfo) -> str | None:
+        if api_key is None or not (info.context and info.context.get(HOST_ENV_REFS)):
+            return api_key
+        if self._host_api_key_ref:
+            return self._host_api_key_ref
+        return api_key if api_key.startswith(RUNTIME_ENV_PREFIX) else f"lit:{api_key}"
+
+    @property
+    def runtime_api_key_var(self) -> str | None:
+        """The driver env var a `runtime:` key is read from when the job runs."""
+        if self.api_key is not None and self.api_key.startswith(RUNTIME_ENV_PREFIX):
+            return self.api_key[len(RUNTIME_ENV_PREFIX) :]
+        return None
 
     @field_validator("base_url", "model")
     @classmethod
@@ -416,7 +463,13 @@ class DeclarativeServiceConfig(_StrictModel):
     def accessors(self, name: str) -> ServiceAccessors:
         parsed = urlparse(self.base_url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        return ServiceAccessors(url=self.base_url, host=parsed.hostname or "", port=str(port), model=self.model)
+        if (var := self.runtime_api_key_var) is not None:
+            api_key = f"${{oc.env:{var}}}"
+        else:
+            api_key = self.api_key or PLACEHOLDER_KEY
+        return ServiceAccessors(
+            url=self.base_url, host=parsed.hostname or "", port=str(port), model=self.model, api_key=api_key
+        )
 
     @field_validator("base_url")
     @classmethod
@@ -586,7 +639,7 @@ class ReverifyStepConfig(_StrictModel):
 class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval prepare`. Flattened to +key=value tokens.
     prepare: dict[str, Any] = {}
-    # Hydra overrides forwarded to `gym eval run`. policy_model wiring is injected here at
+    # Hydra overrides forwarded to `gym eval run`. The policy model's wiring is injected here at
     # validation time so all executors see it uniformly via flatten_run_args.
     run: dict[str, Any] = {}
     # A Harbor task TARGET (a task folder, a folder of task folders, or a `harbor:<dataset>` reference) with the
@@ -597,13 +650,17 @@ class BenchmarkRunConfig(_StrictModel):
     target: str | None = Field(default=None, min_length=1)
     agent: str | None = Field(default=None, min_length=1)
     sandbox: str | None = Field(default=None, min_length=1)
+    # Settled by submit and kept in the saved config so a resumed job renders the same script; a config submitted
+    # again keeps them. Users write `run.policy_model` instead.
+    policy_service: str | None = None
+    policy_model_type: str | None = None
     # Shell script the driver runs INSTEAD of `gym eval run`, for a benchmark whose
     # harness is not Gym's own runner -- one that provisions external machines and
     # drives Gym from there, for instance. `prepare` still runs first, and the
     # driver exports NEMO_GYM_BENCH_DIR for both native and command benchmarks, using
     # the bound run directory rather than the host working-directory alias. Command
     # benchmarks additionally receive the policy's base URL, model name and
-    # API key (when driver.policy_model is set) so the script can reach the served
+    # API key (when the job has a policy model) so the script can reach the served
     # model without repeating its address.
     command: str | None = None
     # Post-run exports of this benchmark's rollouts, by exporter name (see `gym eval export`). Each value is that
@@ -683,23 +740,16 @@ class BenchmarkRunConfig(_StrictModel):
         return ResumeConfig() if self.resumable is True else self.resumable
 
 
-# A query parameter's value in a URL, which may carry a credential (`?api_key=...`).
-_URL_QUERY_VALUE = re.compile(r"(?P<name>[?&][^=&#\s]*=)[^&#\s]*")
+_POOL_VARIABLE = re.compile(r"GYM_POOL_(?P<pool>[A-Z0-9_]+?)_NODES?(?:_\d+)?\b")
 
-
-def _without_url_credentials(value: Any) -> Any:
-    """`value` with the user-info password and every query value of each URL in it masked, also inside a list."""
-    if isinstance(value, str):
-        return _URL_QUERY_VALUE.sub(rf"\g<name>{MASKED_VALUE}", mask_url_passwords(value))
-    if isinstance(value, (list, tuple)):
-        return [_without_url_credentials(item) for item in value]
-    return value
-
-
-def _shown_policy_value(key: str, value: Any) -> str:
-    """A policy run value as a conflict message shows it, with no credential: an API key is never printed, and a
-    URL keeps neither its password nor its query values."""
-    return "<redacted>" if key == "policy_api_key" else repr(_without_url_credentials(value))
+_POLICY_NODE = "policy_model"
+_POLICY_VARS = ("policy_base_url", "policy_model_name", "policy_api_key")
+_IMPLICIT_POLICY_TYPE = "openai_model"
+_POLICY_WIRING = (
+    "The policy is the server named `policy_model`, wired like any other: in a benchmark's `run`, write "
+    "`policy_model: {responses_api_models: {<type>: service:<name>}}`. With a single model service in `services` "
+    "it is bound without writing anything."
+)
 
 
 class GymInstallConfig(_StrictModel):
@@ -710,22 +760,6 @@ class GymInstallConfig(_StrictModel):
 class DriverConfig(_HostEnvRefs, _StrictModel):
     container: str = "python:3.12"
     gym_install: GymInstallConfig | None = None
-    # Name of a service in `services:` to use as the policy model. When set, injects
-    # policy_base_url/policy_model_name/policy_api_key into each benchmark's run config.
-    policy_model: str | None = None
-    # Host in the injected policy_base_url. localhost suits clients on the driver's
-    # node; an agent in a remote sandbox needs an address it can route to, e.g.
-    # "${oc.env:HEAD_NODE_IP}", resolved when the driver runs.
-    policy_host: str = "localhost"
-    # Which responses_api_models asset serves as the policy, passed as
-    # `--model-type`. Not every benchmark wants the same one: Gym permits exactly
-    # one entry under `policy_model.responses_api_models`, so composing
-    # openai_model against a benchmark that ships its own vllm_model policy (e.g.
-    # lmarena_v3) fails validation with "Dictionary should have at most 1 item
-    # after validation, not 2", and overrides keyed on `vllm_model.*` land on a
-    # server that was never composed. Set to "" to compose no policy model config
-    # at all, for a benchmark whose own config already declares a complete one.
-    policy_model_type: str = "openai_model"
     benchmarks: dict[str, BenchmarkRunConfig] = Field(min_length=1)
     # Values may be prefixed `lit:` (literal), `host:VAR` (read from the submitting
     # machine's env), or `runtime:VAR` (resolved from the job's own env at run time).
@@ -829,6 +863,21 @@ class SubmitConfig(_StrictModel):
     otel: OtelConfig = OtelConfig()
 
     _deferred_host_services: set[str] = PrivateAttr(default_factory=set)
+    _implicit_policies: list[str] = PrivateAttr(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _translate_deprecated_fields(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, dict):
+            return data
+        saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
+        data, notices = translate_deprecated(data, saved_config=saved_config)
+        for notice in notices:
+            if saved_config:
+                logger.info(notice)
+            else:
+                warnings.warn(notice, stacklevel=2)
+        return data
 
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:
@@ -961,59 +1010,22 @@ class SubmitConfig(_StrictModel):
 
         self._validate_pd_services(compute)
 
-        # A saved command may keep only the keys the policy block below derived at submit, from a model service.
+        # A saved config holds the policy binding, and the resolved references, that submit settled.
         saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
-        policy_service = self.services.get(self.driver.policy_model or "")
-        derived_policy_keys = (
-            {"policy_base_url", "policy_model_name", "policy_api_key"}
-            if saved_config and isinstance(policy_service, BaseModelServiceConfig)
-            else set()
-        )
+        if not saved_config:
+            self._reject_pool_variable_references()
         for bench_name, benchmark in self.driver.benchmarks.items():
+            self._bind_policy(bench_name, benchmark, saved_config=saved_config)
+            derived_policy_keys = set(_POLICY_VARS) if saved_config and benchmark.policy_service else set()
             if benchmark.command is not None and benchmark.run.keys() - derived_policy_keys:
                 raise ValueError(f"Benchmark '{bench_name}' {_COMMAND_AND_RUN}")
-
-        if self.driver.policy_model is not None:
-            if self.driver.policy_model not in self.services:
-                raise ValueError(
-                    f"driver.policy_model '{self.driver.policy_model}' does not match any service "
-                    f"({', '.join(sorted(self.services))})."
-                )
-            service = self.services[self.driver.policy_model]
-            if isinstance(service, BaseModelServiceConfig):
-                if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
-                    policy_base_url = service.node_urls(compute.node_pools[service.node_pool].nodes)
-                else:
-                    policy_base_url = f"http://{self.driver.policy_host}:{service.port}/v1"
-                policy_run = {
-                    "policy_base_url": policy_base_url,
-                    "policy_model_name": service.served_model_name or service.model,
-                    # vLLM doesn't require auth; dummy key satisfies clients that require the header.
-                    "policy_api_key": "dummy",  # pragma: allowlist secret
-                }
-                # A config that went through this block once (a saved config, or a resolved one submitted again)
-                # holds the keys it wrote; a key with the value it would write again is accepted as it is, and only
-                # a value that differs conflicts.
-                for bench_name, benchmark in self.driver.benchmarks.items():
-                    conflicts = [k for k, v in policy_run.items() if k in benchmark.run and benchmark.run[k] != v]
-                    if conflicts:
-                        differing = "; ".join(
-                            f"{k}={_shown_policy_value(k, benchmark.run[k])} in the run, "
-                            f"{_shown_policy_value(k, policy_run[k])} from driver.policy_model"
-                            for k in conflicts
-                        )
-                        raise ValueError(
-                            f"Benchmark '{bench_name}' run config already sets {conflicts} "
-                            f"but driver.policy_model is also set ({differing}). Remove one."
-                        )
-                    benchmark.run.update(copy.deepcopy(policy_run))
-
-        for bench_name, benchmark in self.driver.benchmarks.items():
             try:
                 benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
             except ValueError as e:
                 raise ValueError(f"Benchmark '{bench_name}' run config: {e}") from None
             self._deferred_host_services |= deferred
+            if not saved_config:
+                self._export_policy_vars(benchmark)
         # A saved config holds the resolved references, so the hosts a run needs are read back from its values.
         runs = repr([benchmark.run for benchmark in self.driver.benchmarks.values()])
         self._deferred_host_services |= {
@@ -1024,6 +1036,15 @@ class SubmitConfig(_StrictModel):
             and f"oc.env:{service_host_env_var(name)}" in runs
         }
         check_host_var_collisions(self._deferred_host_services)
+        if self._implicit_policies:
+            policy = self.driver.benchmarks[self._implicit_policies[0]].policy_service
+            warnings.warn(
+                f"No `policy_model` in the `run` of {', '.join(f'`{name}`' for name in self._implicit_policies)}, so "
+                f"submit bound the only model service, '{policy}', as the policy "
+                f"(run.policy_model.responses_api_models.<type>: service:{policy}). "
+                "Write `policy_model: {}` in a benchmark's `run` to bind none.",
+                stacklevel=2,
+            )
 
         return self
 
@@ -1033,6 +1054,137 @@ class SubmitConfig(_StrictModel):
 
         validate_exports(self)
         return self
+
+    @property
+    def policy_service(self) -> str | None:
+        """The service serving the policy model, taken from the first benchmark that has one."""
+        return next((b.policy_service for b in self.driver.benchmarks.values() if b.policy_service), None)
+
+    def _reject_pool_variable_references(self) -> None:
+        """Fail on a config that reads the `GYM_POOL_*` variables the batch script exports for node pools.
+
+        They were an internal interface; `service:NAME.host` replaces them. The URLs Gym writes for a
+        `server_per_node` policy name them too, and a resolved config submitted again holds those.
+        """
+        generated = [
+            re.compile(
+                rf"http://\$\{{oc\.env:GYM_POOL_{re.escape(bash_var(service.node_pool))}_NODE_\d+\}}:{service.port}/v1"
+            )
+            for service in self.services.values()
+            if isinstance(service, VllmNodeServiceConfig) and service.server_per_node and service.node_pool
+        ]
+        texts = {f"driver.env.{key}": value for key, value in self.driver.env.items()}
+        for bench_name, benchmark in self.driver.benchmarks.items():
+            texts[f"benchmark '{bench_name}' run"] = repr(benchmark.run)
+            texts[f"benchmark '{bench_name}' command"] = benchmark.command or ""
+        for where, text in texts.items():
+            for url in generated:
+                text = url.sub("", text)
+            if match := _POOL_VARIABLE.search(text):
+                pool = match["pool"]
+                on_pool = [
+                    name
+                    for name, service in self.services.items()
+                    if isinstance(service, BaseModelServiceConfig)
+                    and service.node_pool is not None
+                    and bash_var(service.node_pool) == pool
+                ]
+                replacement = f"service:{on_pool[0]}.host" if on_pool else "service:<name>.host"
+                raise ValueError(
+                    f"{where} uses {match[0]}, which was an internal variable of the job script and is no longer "
+                    f"available to configs. Reference the service by name instead, e.g. `{replacement}`."
+                )
+
+    def _bind_policy(self, bench_name: str, benchmark: BenchmarkRunConfig, *, saved_config: bool) -> None:
+        """Settle which service is the benchmark's policy, adding the implicit `policy_model` node if needed.
+
+        A saved config already settled it, except one written before the policy fields were deprecated: its policy
+        is found in the translated `policy_model` node.
+        """
+        if saved_config and benchmark.policy_service:
+            return
+        node = benchmark.run.get(_POLICY_NODE)
+        if node == {}:
+            del benchmark.run[_POLICY_NODE]
+            return
+        if node is not None:
+            if not isinstance(node, dict):
+                raise ValueError(
+                    f"Benchmark '{bench_name}' run config: policy_model must be a mapping, got {node!r}. "
+                    + _POLICY_WIRING
+                )
+            for model_type, value in (node.get("responses_api_models") or {}).items():
+                if (
+                    model_type in SERVER_TYPE_FIELDS
+                    and isinstance(value, str)
+                    and value.startswith(SERVICE_REF_PREFIX)
+                ):
+                    name = value[len(SERVICE_REF_PREFIX) :]
+                    if "." not in name:
+                        benchmark.policy_service, benchmark.policy_model_type = name, model_type
+                        break
+            return
+        if saved_config:
+            return
+        candidates = [n for n, s in self.services.items() if isinstance(s, BaseModelServiceConfig)]
+        if len(candidates) == 1:
+            benchmark.policy_service = candidates[0]
+            if benchmark.command is None:
+                # vllm_model takes a list of URLs, which is what a server_per_node service has.
+                policy = self.services[candidates[0]]
+                per_node = isinstance(policy, VllmNodeServiceConfig) and policy.server_per_node
+                benchmark.policy_model_type = "vllm_model" if per_node else _IMPLICIT_POLICY_TYPE
+                self._implicit_policies.append(bench_name)
+                benchmark.run[_POLICY_NODE] = {
+                    "responses_api_models": {benchmark.policy_model_type: f"{SERVICE_REF_PREFIX}{candidates[0]}"}
+                }
+        elif len(candidates) > 1 and benchmark.command is not None:
+            raise ValueError(
+                f"Benchmark '{bench_name}' runs a `command` and services has several model services "
+                f"({', '.join(candidates)}). A `command` benchmark has no `run` to name its policy, so keep one model "
+                "service in `services`, or run the benchmark through `gym eval run`."
+            )
+        elif len(candidates) > 1:
+            raise ValueError(
+                f"Benchmark '{bench_name}' has no policy_model and services has several model services "
+                f"({', '.join(candidates)}). Add run.policy_model.responses_api_models.<type>: service:<name>, "
+                "or `run.policy_model: {}` if the benchmark's own config declares a complete policy."
+            )
+
+    def _export_policy_vars(self, benchmark: BenchmarkRunConfig) -> None:
+        """Fill `policy_base_url`, `policy_model_name` and `policy_api_key` for the bound policy, unless set.
+
+        They stay available for configs that use them outside the policy node, and are what a `command`
+        benchmark exports as `NEMO_GYM_POLICY_*`. A deployed policy is addressed on localhost, because the
+        driver runs on its node; a declarative one by its own URL.
+        """
+        if benchmark.policy_service is None or benchmark.policy_service not in self.services:
+            return
+        service = self.services[benchmark.policy_service]
+        accessors = service.accessors(benchmark.policy_service)
+        per_node = isinstance(service, VllmNodeServiceConfig) and service.server_per_node
+        url = (
+            accessors.url
+            if per_node or isinstance(service, DeclarativeServiceConfig)
+            else f"http://localhost:{accessors.port}/v1"
+        )
+        for key, value in zip(_POLICY_VARS, (url, accessors.model, accessors.api_key)):
+            benchmark.run.setdefault(key, value)
+
+    @property
+    def runtime_api_key_vars(self) -> list[str]:
+        """Driver env vars that a `runtime:` api_key of a declarative service is read from, for the services a
+        benchmark's `run` uses; the executor exports each one to the driver from the job's own environment."""
+        runs = repr([benchmark.run for benchmark in self.driver.benchmarks.values()])
+        return sorted(
+            {
+                var
+                for service in self.services.values()
+                if isinstance(service, DeclarativeServiceConfig)
+                and (var := service.runtime_api_key_var) is not None
+                and f"oc.env:{var}" in runs
+            }
+        )
 
     @property
     def deferred_host_services(self) -> list[str]:

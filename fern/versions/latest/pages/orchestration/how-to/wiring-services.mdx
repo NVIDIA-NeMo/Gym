@@ -60,7 +60,7 @@ driver:
               openai_model: service:hosted_grader.model
 ```
 
-This is the dict form: each `service:NAME.field` fills one value, which suits a server with extra settings of its own. Declarative services carry no credentials yet, so this works for endpoints that need no API key.
+This is the dict form: each `service:NAME.field` fills one value, which suits a server with extra settings of its own. An endpoint that needs a key sets `api_key: host:OPENAI_API_KEY` on the service (`lit:` and `runtime:` work too) and the benchmark writes `openai_api_key: service:hosted_grader.api_key`. `host:` puts the key in `job.sh`; `runtime:OPENAI_API_KEY` keeps a `$OPENAI_API_KEY` reference, read from the job's environment.
 
 A complete config is in `examples/slurm_vllm_service_wiring.yaml`.
 

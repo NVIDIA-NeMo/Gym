@@ -137,7 +137,7 @@ def is_cpu_only_submission(config: SubmitConfig) -> bool:
     return (
         isinstance(compute, SlurmComputeConfig)
         and not config.services
-        and not config.driver.policy_model
+        and not config.policy_service
         and bool(compute.node_pools)
         and all(pool.gpus_per_node == 0 for pool in compute.node_pools.values())
     )
@@ -286,7 +286,7 @@ def judge_execution_profile(
     compute = config.compute[cluster]
     if served_judge_placement(config, cluster) is not None:
         raise JudgeProfileUnsupported(
-            f"{_NO_PROFILE}: it serves {', '.join(n for n in config.services if n != config.driver.policy_model)} "
+            f"{_NO_PROFILE}: it serves {', '.join(n for n in config.services if n != config.policy_service)} "
             "beside its policy, which only the served-judge profile starts"
         )
     walltime, bounds = bound_judge_walltime(compute.walltime, limit)
@@ -338,7 +338,7 @@ def served_judge_placement(config: SubmitConfig, cluster: str) -> tuple[tuple[st
     compute = config.compute[cluster]
     if not isinstance(compute, SlurmComputeConfig):
         raise JudgeProfileUnsupported(f"{_NO_SERVED_PROFILE}: the saved compute is not Slurm")
-    policy = config.driver.policy_model
+    policy = config.policy_service
     services = tuple(name for name in config.services if name != policy)
     if not services:
         return None
@@ -417,12 +417,22 @@ def judge_job_config(
     preparation, no resume chain, on the profile's compute. It starts the profile's services, the saved judge
     services of a served-judge profile, and none of a CPU profile."""
     original = config.driver.benchmarks[benchmark]
-    bench = original.model_copy(update={"prepare": {}, "run": {}, "command": command, "resumable": False})
+    bench = original.model_copy(
+        update={
+            "prepare": {},
+            "run": {},
+            "command": command,
+            "resumable": False,
+            "policy_service": None,
+            "policy_model_type": None,
+        }
+    )
     install = config.driver.gym_install
     if gym_ref is not None and install is not None:
         install = install.model_copy(update={"ref": gym_ref})
-    driver = config.driver.model_copy(
-        update={"benchmarks": {benchmark: bench}, "policy_model": None, "gym_install": install}
-    )
+    driver = config.driver.model_copy(update={"benchmarks": {benchmark: bench}, "gym_install": install})
     services = {name: config.services[name] for name in profile.services}
-    return config.model_copy(update={"services": services, "driver": driver, "compute": {cluster: profile.compute}})
+    job = config.model_copy(update={"services": services, "driver": driver, "compute": {cluster: profile.compute}})
+    # The run is empty, so no `service:` reference is left that needs a pinned service's host.
+    job._deferred_host_services = set()
+    return job

@@ -1,0 +1,58 @@
+---
+title: "Migration"
+description: "Changes to gym eval submit config that need an edit, and the process for making them."
+position: 9
+---
+
+`gym eval submit` is experimental, so its config can change. A change is never silent: you get an error or a warning that shows the new form with your own values, and an entry on this page.
+
+## Deprecations
+
+A deprecated field still works for a window. Submit translates it, warns once per run, and the field is removed in the release the warning names. `gym eval submit --resolve-only` prints the translated config, which is the new YAML to copy.
+
+### `policy_fields`: `driver.policy_model`, `policy_host` and `policy_model_type` (2026-11-30)
+
+**Affects.** Every config that sets `driver.policy_model`, `driver.policy_host` or `driver.policy_model_type`. Removed in 0.11.0.
+
+**Why.** The policy is the model server named `policy_model`, wired like every other server. One reference replaces three fields, and a service can be wired to any server, not only the policy.
+
+**Before.**
+
+```yaml
+driver:
+  policy_model: judge
+  policy_model_type: vllm_model
+  policy_host: localhost
+  benchmarks:
+    gsm8k: {}
+```
+
+**After.**
+
+```yaml
+driver:
+  benchmarks:
+    gsm8k:
+      run:
+        policy_model:
+          responses_api_models:
+            vllm_model: service:judge
+```
+
+- `policy_model_type` defaulted to `openai_model`; the translation keeps that default.
+- `policy_model_type: ""` becomes `policy_model: {}` in the benchmark's `run`: no policy is bound and `--model-type` is not passed.
+- `policy_host` is ignored, with a warning, unless it is `localhost`. For an address that callers outside the job can route to, set the policy server's URL field in `run.policy_model` yourself.
+- With no `driver.policy_model`, a config with one deployed model service now gets that service as its policy, with a warning. Write `policy_model: {}` in the benchmark's `run` to bind none.
+
+**Error users see.** The warning names the removal release and prints the `run.policy_model` snippet built from your values. A benchmark with a `command` and several model services cannot be translated, because `command` and `run` are exclusive; the error says to keep one model service or run the benchmark through `gym eval run`. If a benchmark's `run` already sets `policy_model` while `driver.policy_model` is set, the error asks you to remove one.
+
+## Process for a breaking change
+
+A change is breaking when a valid config becomes invalid or behaves differently: a removed or renamed field, a changed default, or a changed `NEMO_GYM_*` variable or file that user scripts read.
+
+1. Give a tailored error or warning that says what changed, why, and what to write instead, built from the user's values.
+2. Add an entry on this page with before and after YAML.
+3. Label the pull request, and add release notes if they are published.
+4. Test the message for each removed or changed field.
+
+The default while `submit` is experimental is to remove with the tailored error. A change opts into a deprecation window when many users are affected or the translation is not obvious: add an entry to `nemo_gym/orchestration/deprecations.py` that rewrites the raw config dict before validation, with the removal release. At the end of the window the entry's rewrite raises the tailored error, and a later cleanup deletes the entry.
