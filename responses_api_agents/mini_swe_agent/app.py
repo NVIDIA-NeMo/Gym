@@ -492,10 +492,14 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         observations = state.observations or AgentObservationBundle(
             source="mini_swe", gaps=[ObservationGap(code="observation_capture_failed")]
         )
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations = observations.model_copy(deep=True)
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
             cleanup_confirmed=state.session.cleanup_confirmed,
+            cleanup_pending=state.session.cleanup_pending,
         )
 
     @staticmethod

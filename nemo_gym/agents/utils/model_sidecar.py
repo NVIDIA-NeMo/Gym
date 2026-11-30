@@ -241,7 +241,10 @@ class ModelSidecar:
 
     async def shutdown(self) -> None:
         """Confirm sidecar shutdown once while the sandbox is still reachable."""
-        if self._shutdown_task is None:
+        if self._shutdown_task is None or (
+            self._shutdown_task.done()
+            and (self._shutdown_task.cancelled() or self._shutdown_task.exception() is not None)
+        ):
             self._shutdown_task = asyncio.create_task(self._stop())
         await asyncio.shield(self._shutdown_task)
 
@@ -268,6 +271,7 @@ async def start_model_sidecar(
     capture = _capture_config(resolved_config)
     host_store = CaptureStore(capture.model_call_capture_dir) if capture.observability_enabled else None
     serving = False
+    capture_exported = False
 
     async def quiesce() -> None:
         try:
@@ -282,8 +286,9 @@ async def start_model_sidecar(
             if run is not None:
                 if run.done() and not run.cancelled():
                     run.exception()
-                else:
-                    # This only releases the exec waiter. A lost stop request leaves a quiescence gap.
+                elif not serving:
+                    # Failed startup has no returned session to retry cleanup. A ready session keeps
+                    # its exec waiter so a later stop can still confirm the remote process's exit.
                     run.cancel()
 
     async def export_capture(*, incomplete: bool = False) -> None:
@@ -328,16 +333,18 @@ async def start_model_sidecar(
                 await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
 
     async def stop() -> None:
+        nonlocal capture_exported
         quiesce_error: BaseException | None = None
         try:
             await quiesce()
         except BaseException as error:
             quiesce_error = error
         try:
-            if serving and host_store is not None:
+            if serving and host_store is not None and not capture_exported:
                 if run is not None and run.done() and not run.cancelled():
                     # A failed serve exec can still have complete records of earlier model calls.
                     await export_capture(incomplete=quiesce_error is not None)
+                    capture_exported = True
                 else:
                     await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
         except BaseException:

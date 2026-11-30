@@ -357,6 +357,7 @@ class FakeAgentClient(ServerClient):
     slow_path: str | None = None
     slow_seconds: float = 0.5
     observations: dict | None = None
+    close_receipts: list[dict] = []
     trajectory: dict | None = None
     # What the seed response declares: a harness that reads the task's MCP servers and skills directory.
     supports_task_tool_context: bool = True
@@ -405,6 +406,7 @@ class FakeAgentClient(ServerClient):
                     "agent_session_id": body["agent_session_id"],
                     "agent_observations": self.observations,
                     "trajectory": self.trajectory,
+                    **(self.close_receipts.pop(0) if self.close_receipts else {}),
                 }
             )
         if url_path.endswith("/v1/responses"):
