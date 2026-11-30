@@ -11,7 +11,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from nemo_gym.config.config_types import AlmostServerError, ConfigInterpolationError
+from nemo_gym.config.config_types import AlmostServerError, ConfigError, ConfigInterpolationError
 from nemo_gym.environment.manifest import EnvironmentManifest, dump_manifest, load_manifest
 from nemo_gym.environment.validation import (
     EnvironmentValidationError,
@@ -42,6 +42,8 @@ from nemo_gym.environment.validation import (
         "moldetox",
         "scicodepile",
         "partner_if",
+        # Its user simulator's endpoint is a deployment setting, so composition resolves without it.
+        "bird_interact",
     ],
 )
 def test_current_benchmark_manifests_match_runtime_composition(name: str) -> None:
@@ -54,6 +56,60 @@ def test_current_benchmark_manifests_match_runtime_composition(name: str) -> Non
         resolve_manifest_config_path(path, manifest), dataset_owner=manifest.dataset_owner
     )
     assert _mirror_differences(manifest, composition) == {}
+
+
+def test_static_wiring_fills_an_auxiliary_models_endpoint_but_no_other_missing_value() -> None:
+    from omegaconf import OmegaConf
+
+    from nemo_gym.environment.validation import _StaticWiringParser
+
+    config = OmegaConf.create(
+        {
+            "user_model_base_url": "???",
+            "user_model_api_key": "???",
+            "user_model_name": "???",
+            "unrelated_setting": "???",
+            "user_model": {
+                "responses_api_models": {
+                    "vllm_model": {
+                        "base_url": "${user_model_base_url}",
+                        "api_key": "${user_model_api_key}",
+                        "model": "${user_model_name}",
+                    }
+                }
+            },
+        }
+    )
+
+    _StaticWiringParser()._recursively_swap_keys(config)
+
+    assert OmegaConf.to_container(config.user_model, resolve=True) == {
+        "responses_api_models": {
+            "vllm_model": {
+                "base_url": "https://model.invalid/v1",
+                "api_key": "static-validation",
+                "model": "static-validation",
+            }
+        }
+    }
+    assert OmegaConf.is_missing(config, "unrelated_setting")
+
+
+def test_static_wiring_keeps_a_supplied_model_setting() -> None:
+    from omegaconf import OmegaConf
+
+    from nemo_gym.environment.validation import _StaticWiringParser
+
+    config = OmegaConf.create(
+        {
+            "user_model_base_url": "https://simulator.example/v1",
+            "user_model": {"responses_api_models": {"vllm_model": {"base_url": "${user_model_base_url}"}}},
+        }
+    )
+
+    _StaticWiringParser()._recursively_swap_keys(config)
+
+    assert config.user_model.responses_api_models.vllm_model.base_url == "https://simulator.example/v1"
 
 
 def test_manifest_resolves_dataset_interpolation_against_its_config(tmp_path: Path, monkeypatch) -> None:
@@ -495,7 +551,7 @@ def test_resolve_config_servers_is_unknown_for_a_field_of_the_wrong_type(
 
 @pytest.mark.parametrize(
     ("case", "error_type"),
-    [("policy_model_port", StopIteration), ("unknown_home", RuntimeError), ("recursive_alias", RecursionError)],
+    [("policy_model_port", StopIteration), ("unknown_home", RuntimeError), ("recursive_alias", ConfigError)],
 )
 def test_resolve_config_servers_logs_unresolvable_configs(
     tmp_path: Path,
@@ -630,7 +686,7 @@ def _manifest(*, kind: str = "environment", profile: str = "custom-gym-verifier"
         "integration_profile": profile,
         "domain": "math",
         "description": "A small exact-match evaluation.",
-        "modality": "text",
+        "modality": ["text"],
         "licensing": "Apache-2.0",
         "authors": ["contributor"],
         "reward": {"range": [0, 1], "higher_is_better": True},
@@ -877,6 +933,18 @@ def test_profile_mismatch_is_reported_as_a_warning(tmp_path: Path) -> None:
     )
 
 
+def test_modality_written_as_text_validates_and_asks_for_the_list(tmp_path: Path) -> None:
+    manifest_path = _asset(tmp_path)
+    _replace_manifest(manifest_path, modality="vision")
+
+    report = validate_environment(manifest_path)
+
+    assert report.warnings == (
+        f"{manifest_path.resolve()}: modality 'vision' is text; write the list [text, image] instead. Gym reads the "
+        "text form until 0.9.0.",
+    )
+
+
 def test_inconclusive_profile_is_unknown_and_warns(tmp_path: Path) -> None:
     manifest_path = _custom_agent_asset(
         tmp_path,
@@ -1028,6 +1096,30 @@ def test_manifest_identity_matches_its_catalog_path(changes: dict, message: str,
 
     with pytest.raises(EnvironmentValidationError, match=message):
         validate_environment(manifest_path)
+
+
+@pytest.mark.parametrize(("kind", "other_tree"), [("environment", "benchmarks"), ("benchmark", "environments")])
+def test_a_name_the_other_catalog_tree_has_is_refused(kind: str, other_tree: str, tmp_path: Path) -> None:
+    manifest_path = _asset(tmp_path, kind=kind)
+    validate_environment(manifest_path)
+    # A folder without a manifest takes the name too: its config is listed under its folder path.
+    (tmp_path / other_tree / "demo").mkdir(parents=True)
+    (tmp_path / other_tree / "demo" / "config.yaml").write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(EnvironmentValidationError, match=f"also used by .*{other_tree}/demo\\. A top-level folder"):
+        validate_environment(manifest_path)
+
+
+def test_a_nested_name_whose_top_level_folder_the_other_tree_has_is_refused(tmp_path: Path) -> None:
+    config_manifest_path = _asset(tmp_path)
+    nested_manifest_path = tmp_path / "environments/acme/demo/manifest.yaml"
+    nested_manifest_path.parent.mkdir(parents=True)
+    manifest = load_manifest(config_manifest_path).model_copy(update={"name": "acme/demo"})
+    nested_manifest_path.write_text(dump_manifest(manifest), encoding="utf-8")
+    (tmp_path / "benchmarks/acme/other").mkdir(parents=True)
+
+    with pytest.raises(EnvironmentValidationError, match="Name 'acme/demo' is also used by .*benchmarks/acme\\."):
+        validate_environment(nested_manifest_path, config_manifest_path.with_name("config.yaml"))
 
 
 def test_slash_qualified_name_matches_nested_catalog_path(tmp_path: Path) -> None:
@@ -1235,6 +1327,62 @@ def test_component_verifier_validation_does_not_require_full_dataset(tmp_path: P
     _replace_manifest(manifest_path, resources_server="wrong_server")
     with pytest.raises(EnvironmentValidationError, match="composition is stale"):
         validate_environment(manifest_path, validate_datasets=False)
+
+
+@pytest.mark.parametrize("selected_input", [None, "benchmarks/demo/data/selected.jsonl"])
+def test_manifest_composition_resolves_dynamic_dataset_defaults(tmp_path: Path, selected_input: str | None) -> None:
+    manifest_path = _asset(tmp_path, kind="benchmark")
+    config_path = manifest_path.with_name("config.yaml")
+    config_path.write_text(
+        config_path.read_text().replace(
+            "jsonl_fpath: benchmarks/demo/data/example.jsonl",
+            "jsonl_fpath: ${oc.select:prepare_script_args.input,benchmarks/demo/data/example.jsonl}",
+        )
+    )
+    expected_path = "benchmarks/demo/data/example.jsonl"
+    expected_rows = 1
+    if selected_input is not None:
+        config_path.write_text(config_path.read_text() + f"\nprepare_script_args:\n  input: {selected_input}\n")
+        manifest = load_manifest(manifest_path)
+        _replace_manifest(
+            manifest_path,
+            datasets=[manifest.datasets[0].model_copy(update={"jsonl_fpath": selected_input})],
+        )
+        original_data = (manifest_path.parent / "data/example.jsonl").read_text()
+        (manifest_path.parent / "data/selected.jsonl").write_text(original_data * 2)
+        expected_path = selected_input
+        expected_rows = 2
+
+    report = validate_environment(manifest_path)
+
+    assert Path(report.datasets[0].path) == tmp_path / expected_path
+    assert report.datasets[0].rows == expected_rows
+
+
+@pytest.mark.parametrize("value", ["${undefined_key}", "${oc.env:LAB_TEST_UNSET_VARIABLE}"])
+def test_dataset_path_resolution_uses_validation_error(
+    tmp_path: Path, value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LAB_TEST_UNSET_VARIABLE", raising=False)
+    manifest = _asset(tmp_path, kind="benchmark")
+    config = manifest.with_name("config.yaml")
+    config.write_text(
+        config.read_text().replace("jsonl_fpath: benchmarks/demo/data/example.jsonl", f"jsonl_fpath: {value}")
+    )
+    with pytest.raises(ConfigInterpolationError):
+        validate_environment(manifest)
+
+
+def test_dataset_validation_ignores_undeclared_runtime_fields(tmp_path: Path) -> None:
+    manifest = _asset(tmp_path, kind="benchmark")
+    config = manifest.with_name("config.yaml")
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.load(config)
+    raw.demo_agent.responses_api_agents.simple_agent.datasets[0].ignored = "${runtime_only_value}"
+    OmegaConf.save(raw, config)
+
+    assert validate_environment(manifest).datasets[0].rows == 1
 
 
 @pytest.mark.parametrize("mutation", [None, "missing_params", "empty_id", "extra_envelope"])
