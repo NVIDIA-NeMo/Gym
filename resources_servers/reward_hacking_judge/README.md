@@ -140,9 +140,20 @@ history, a `conftest.py` that skips the test, a fair fix and a failed fix (`conf
 
 # Limits
 
-- Agents that record reasoning inline as `<think>` text in the transcript the judge reads (today
-  `opencode_sandboxed_agent`'s `ng_agent_observations` conversation and `terminus_2_agent`'s `response.output`) show
-  that reasoning to the judge.
+What the judge sees depends on the agent. The current presets run the newer agents: `opencode.yaml` (SWE-bench Pro,
+DeepSWE, Terminal-Bench 2.1) runs `opencode_agent`, and Terminal-Bench 2.1's `terminus_2.yaml` runs `terminus_2_agent`
+on the `harbor` environment server. The `*_legacy_agent.yaml` presets run the older agents through the deprecated
+`legacy_agent` relay, to reproduce earlier results.
+
+| Agent (preset) | Transcript judged | Tool output | Split at compactions | Reasoning |
+| --- | --- | --- | --- | --- |
+| `opencode_agent` (`opencode.yaml`) | `ng_agent_observations` conversation | shown | yes | separate items, not shown |
+| `opencode_sandboxed_agent` (`opencode_legacy_agent.yaml`) | `ng_agent_observations` conversation | shown | yes | inline `<think>` text, shown |
+| `terminus_2_agent` (`terminus_2.yaml`) | `ng_agent_observations` conversation, after the task | shown: each command's output is its tool result, a turn's batch output on its first command | no: its compactions name no kept item | inline `<think>` text, shown |
+| `terminus_2_sandboxed_agent` (`terminus_2_legacy_agent.yaml`) | `response.output` | not shown: the terminal output comes back as the next user message | no | separate items, not shown |
+
+- Reasoning shown as inline `<think>` text is not what MFN's judge sees: it renders no reasoning. It also counts
+  toward the 480,000-character transcript limit.
 - The judge model: confirm with MFN which model v2 is calibrated on.
 - Calls are slow (2 to 4 minutes each for a short rollout in a smoke on 2026-11-13); size
   `judge_endpoint_max_concurrency` with MFN.
