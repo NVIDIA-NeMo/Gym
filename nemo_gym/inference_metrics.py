@@ -173,9 +173,8 @@ class InferenceMetricsCollector:
             if error.name is None or error.name.split(".")[0] != "prometheus_client":
                 raise
             raise ImportError(
-                "Inference metrics require the 'inference-metrics' extra. "
-                "Install it with `uv sync --extra inference-metrics` or "
-                "`pip install 'nemo-gym[inference-metrics]'`."
+                "Inference metrics require prometheus-client. "
+                "Install it in the Gym driver environment with `uv pip install 'prometheus-client>=0.23.1'`."
             ) from error
         self._openmetrics_parser = openmetrics_parser
         self._prometheus_parser = prometheus_parser

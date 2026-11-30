@@ -81,6 +81,9 @@ git fetch origin $NEMO_GYM_GIT_REF
 git checkout $NEMO_GYM_GIT_REF
 
 uv sync --active --extra all
+# TODO before merge: enable the inference-metrics extra in all and refresh component lockfiles,
+# then remove this explicit install.
+uv pip install --python /opt/Gym_venv/bin/python 'prometheus-client>=0.23.1'
 
 ########################################
 # START Benchmark specific preparation

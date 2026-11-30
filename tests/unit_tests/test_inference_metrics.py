@@ -28,7 +28,7 @@ from nemo_gym.artifacts.exporters.wandb import WandbExporter
 from nemo_gym.inference_metrics import InferenceMetricsCollector, InferenceMetricsConfig, collect_inference_metrics
 
 
-pytest.importorskip("prometheus_client", reason="Requires the inference-metrics extra")
+pytest.importorskip("prometheus_client", reason="Requires prometheus-client in the Gym driver environment")
 from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
 
 

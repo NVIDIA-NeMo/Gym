@@ -257,13 +257,16 @@ dependencies = [
 
 [project.optional-dependencies]
 all = [
-    "nemo-gym[dev,inference-metrics,mlflow,ray,sandbox,wandb]",
+    # "nemo-gym[dev,inference-metrics,mlflow,ray,sandbox,wandb]",
+    "nemo-gym[dev,mlflow,ray,sandbox,wandb]",
 ]
 
-inference-metrics = [
-    # Prometheus text parser for optional inference metrics collection (Apache-2.0).
-    "prometheus-client>=0.23.1",
-]
+# TODO before merge: enable this extra and its inclusion in all, refresh component lockfiles,
+# and replace the explicit Prometheus install in build_eval_container.sh with the extra.
+# inference-metrics = [
+#     # Prometheus text parser for optional inference metrics collection (Apache-2.0).
+#     "prometheus-client>=0.23.1",
+# ]
 
 # Ray: optional. Install it where `gym` runs when a configured server declares `ray_enabled = True`; those
 # servers also request this extra in their own manifests so their venvs get Ray, pinned to the parent's version.
