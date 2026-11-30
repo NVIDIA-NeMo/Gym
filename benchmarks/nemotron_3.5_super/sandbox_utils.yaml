@@ -1,6 +1,20 @@
 config_paths:
 - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 
+# Apply to every pairing inheriting this agent, including sandboxes without internet access.
+opencode_sandboxed_agent:
+  responses_api_agents:
+    opencode_sandboxed_agent:
+      opencode_version: 1.17.11
+      opencode_max_context_window: 262144
+      sandbox_timeout: 3600
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+      opencode_config:
+        compaction:
+          auto: false
+          prune: false
+
 swebench_verified_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
@@ -60,63 +74,23 @@ terminal_bench_2_1_terminus_2_sandboxed_resources_server:
 swe_rebench_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
       datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 scale_swe_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
       datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 swemer_v1_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
       datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 swemer_v2_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
       datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 swe_next_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
       datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 swe_rebench_resources_server:
   resources_servers:
     swe_rebench:

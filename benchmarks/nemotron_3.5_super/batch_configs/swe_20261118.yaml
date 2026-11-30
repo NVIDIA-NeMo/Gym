@@ -22,18 +22,12 @@ num_repeats: 8
 retain_results_in_memory: false
 disable_aggregation: true
 
-# All eleven pairings inherit this agent. Keep each OpenCode run within one hour
-# and preserve its conversation prefix by disabling compaction and pruning.
+# Common runtime settings come from sandbox_utils.yaml; pin the prompt date for this batch.
 opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
-      sandbox_timeout: 3600
       # Keep the prompt's environment date stable across midnight and subagent calls.
       cache_prompt_date: true
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 
 deepswe_external1_opencode_sandboxed_agent:
   responses_api_agents:

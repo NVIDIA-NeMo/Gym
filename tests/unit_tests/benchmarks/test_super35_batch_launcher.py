@@ -356,6 +356,46 @@ def test_check_runs_real_preflight_without_submitting(checkout, batch: str, vali
     assert not (root / "results").exists()
 
 
+def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> None:
+    """Resolve runtime and context settings for all eleven pairings, including their explicit overrides."""
+    monkeypatch.chdir(ROOT)
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(
+                GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+                {"config_paths": [str(BENCHMARK / "batch_configs/swe_20261118.yaml")]},
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    for benchmark in (
+        "swe_rebench",
+        "scale_swe",
+        "swemer_v1",
+        "swemer_v2",
+        "swe_next",
+        "deepswe_external1",
+        "swemer_ultra",
+        "r2e_gym",
+        "swe_gym",
+        "swemer_oml",
+        "swe_internal_v1",
+    ):
+        agent = config[f"{benchmark}_opencode_sandboxed_agent"].responses_api_agents.opencode_sandboxed_agent
+        assert agent.opencode_version == "1.17.11", benchmark
+        assert agent.opencode_max_context_window == 262144, benchmark
+        assert agent.sandbox_timeout == 3600, benchmark
+        assert agent.opencode_config.compaction.auto is False, benchmark
+        assert agent.opencode_config.compaction.prune is False, benchmark
+        assert agent.cache_prompt_date is True, benchmark
+        assert agent.remote_opencode_install_script_path == "/mnt/s3-data/data/harness/opencode/install.sh", benchmark
+        assert agent.remote_opencode_binary_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
+            benchmark
+        )
+
+
 @pytest.mark.parametrize("batch, expected_members", [("core", 11), ("swe", 2)])
 def test_recipes_resolve_without_local_pilot_files_or_credentials(
     monkeypatch, batch: str, expected_members: int
