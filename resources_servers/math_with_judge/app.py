@@ -340,10 +340,15 @@ def _judge_refused_prompt(judge_response: NeMoGymResponse) -> bool:
 
 
 class LibraryVerifierError(Exception):
-    """math-verify gave no result: it raised or timed out, or its process crashed or ran past its deadline.
+    """math-verify returned no usable grade."""
 
-    The verifier failed, not the answer, so a grade that rests on math-verify alone is masked instead of scored 0.
-    """
+
+class LibraryVerifierTimeout(LibraryVerifierError):
+    """The parent stopped a running math-verify child at its grading deadline."""
+
+
+def _boxed_reference(expected_answer: str) -> str:
+    return "\\boxed{" + LibraryJudgeMathResourcesServer._strip_math_delimiters(expected_answer) + "}"
 
 
 def _run_math_verify(
@@ -352,8 +357,7 @@ def _run_math_verify(
     # This functionality is migrated from Nemo RL.
     # https://github.com/NVIDIA-NeMo/RL/blob/e1f56c42ae175d3863ccaf4e21b7de7e9c46c2e1/nemo_rl/environments/math_environment.py
     try:
-        stripped = LibraryJudgeMathResourcesServer._strip_math_delimiters(expected_answer)
-        ground_truth_parsable = "\\boxed{" + stripped + "}"
+        ground_truth_parsable = _boxed_reference(expected_answer)
         with LibraryJudgeMathResourcesServer._mute_output():
             ret_score, extracted_answer = library_verifier([ground_truth_parsable], [generated_answer])
 
@@ -389,7 +393,7 @@ def _run_math_verify(
 
 
 def _gold_grades_itself(library_verifier: Any, expected_answer: str) -> bool:
-    ground_truth = "\\boxed{" + LibraryJudgeMathResourcesServer._strip_math_delimiters(expected_answer) + "}"
+    ground_truth = _boxed_reference(expected_answer)
     try:
         with LibraryJudgeMathResourcesServer._mute_output():
             score, _ = library_verifier([ground_truth], [ground_truth])
@@ -538,9 +542,18 @@ Example output: "My final verdict is different [[A!=B]]"."""
             library_reward, extracted_answer = await self._verify_answer_with_library_async(
                 expected_answer, verification_response, raise_on_failure=True
             )
-        except LibraryVerifierError:
+        except LibraryVerifierError as error:
             if not self.config.should_use_judge:
-                raise
+                if not isinstance(error, LibraryVerifierTimeout):
+                    raise
+                # The timed-out child cannot check the reference. Use a fresh, equally bounded child.
+                gold = _boxed_reference(expected_answer)
+                gold_reward, gold_extracted = await self._verify_answer_with_library_async(expected_answer, gold)
+                if gold_reward != 1.0:
+                    raise
+                if verification_response == gold:
+                    return gold_reward, gold_extracted, gold_reward, None
+                return 0.0, None, 0.0, None
             # The judge grades the answer in math-verify's place.
             library_reward, extracted_answer = 0.0, None
         if not self.config.should_use_judge or library_reward > 0.5:
@@ -635,7 +648,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     process.join(timeout=0)
                     if operation is not None:
                         operation.outcome = "timeout"
-                    raise LibraryVerifierError(f"math-verify did not finish within {timeout_seconds} s")
+                    raise LibraryVerifierTimeout(f"math-verify did not finish within {timeout_seconds} s")
                 await asyncio.sleep(min(0.05, remaining))
 
             process.join(timeout=0)

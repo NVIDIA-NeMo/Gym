@@ -46,6 +46,7 @@ from resources_servers.math_with_judge.app import (
     LibraryJudgeMathResourcesServerConfig,
     LibraryJudgeMathVerifyRequest,
     LibraryVerifierError,
+    LibraryVerifierTimeout,
     _extract_last_boxed_answer,
     _extract_unboxed_answer_candidate,
     _prepare_format_tolerant_response,
@@ -638,7 +639,7 @@ class TestApp:
         process = ctx.Process(target=_verify_pathological_sympy_expression, args=(child_connection,))
         process.start()
         child_connection.close()
-        process.join(timeout=2.0)
+        process.join(timeout=4.0)  # Candidate and gold control each get a one-second deadline.
 
         if process.is_alive():
             process.terminate()
@@ -651,15 +652,14 @@ class TestApp:
         result = result_connection.recv()
         result_connection.close()
 
-        # Running past the verifier deadline is a verifier failure, which verify() masks; it still returns promptly.
         if isinstance(result, LibraryVerifierError):
+            # A child crash or an inconclusive gold control is still a verifier failure.
             return
         if isinstance(result, BaseException):
             raise result
 
         reward, extracted_answer, library_reward, judge_evaluations = result
-        # This is a real SymPy/math_verify pathological case, so the exact result
-        # depends on whether it finishes before the subprocess timeout. The
+        # A candidate timeout scores zero when a fresh child can grade the reference. The
         # regression is that either outcome returns promptly instead of hanging.
         assert reward == approx(0.0) or reward == approx(1.0)
         assert extracted_answer is None or isinstance(extracted_answer, str)
@@ -707,7 +707,7 @@ class TestApp:
 
         operation = ResourcesOperation()
         try:
-            with raises(LibraryVerifierError, match="did not finish within 0.01 s"):
+            with raises(LibraryVerifierTimeout, match="did not finish within 0.01 s"):
                 await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
                     process,
                     result_connection,
@@ -841,7 +841,7 @@ class TestApp:
             question="What is 2 + 2?",
             expected_answer="4",
         )
-        failure = LibraryVerifierError("math-verify did not finish within 10.0 s")
+        failure = LibraryVerifierError("math-verify process exited with code 1 and no result")
         with patch.object(resources_server, "_grade_with_library", new=AsyncMock(side_effect=failure)):
             result = await resources_server.verify(request)
 
@@ -851,9 +851,42 @@ class TestApp:
             assert server_mock.post.await_count == 2
         else:
             assert (result.reward, result.mask_sample, result.failure_kind) == (approx(0.0), True, VERIFIER_ERROR)
-            assert result.failure_reason == "math-verify did not finish within 10.0 s"
+            assert result.failure_reason == str(failure)
             assert result.response == request.response
             server_mock.post.assert_not_awaited()
+
+    @mark.parametrize(
+        ("answer", "control", "reward", "masked"),
+        [
+            (r"\boxed{5}", (1.0, "4"), 0.0, False),
+            (r"\boxed{4}", (1.0, "4"), 1.0, False),
+            (r"\boxed{5}", (0.0, None), 0.0, True),
+            (r"\boxed{5}", LibraryVerifierTimeout("control timed out"), 0.0, True),
+        ],
+    )
+    async def test_library_deadline_checks_the_reference_in_a_fresh_child(
+        self,
+        config: LibraryJudgeMathResourcesServerConfig,
+        answer: str,
+        control: tuple[float, Optional[str]] | LibraryVerifierTimeout,
+        reward: float,
+        masked: bool,
+    ) -> None:
+        config.should_use_judge = False
+        server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(**self._create_response("policy", self._create_response_output_message(answer))),
+            question="What is 2 + 2?",
+            expected_answer="$4$",
+        )
+        grade = AsyncMock(side_effect=[LibraryVerifierTimeout("candidate timed out"), control])
+        with patch.object(server, "_grade_with_library", new=grade):
+            result = await server.verify(request)
+
+        assert [call.args for call in grade.await_args_list] == [("$4$", answer), ("$4$", r"\boxed{4}")]
+        assert (result.reward, result.mask_sample) == (reward, masked)
+        assert result.failure_kind == (VERIFIER_ERROR if masked else None)
 
     async def test_verify_answer_with_judge(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)

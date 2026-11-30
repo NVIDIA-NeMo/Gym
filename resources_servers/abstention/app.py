@@ -237,10 +237,11 @@ _GRADE_MENTION = re.compile(r"\b(CORRECT|INCORRECT|NOT_ATTEMPTED|[BC]|A(?!\s+[a-
 
 
 def parse_judge_grade(judge_text: str) -> str | None:
-    """Read an explicit grade on the last or first line; a mention of a label in prose gives no verdict."""
+    """Read a grade at either end of the reply if every explicit grade in the reply agrees."""
     lines = [line.strip() for line in judge_text.splitlines() if line.strip()]
     grades: set[str] = set()
-    for line in lines[:1] + lines[-1:]:
+    boundary_grade = None
+    for index, line in enumerate(lines):
         line = line.replace("**", "").replace("__", "").strip("*_`\"'()[] .")
         if match := _GRADE_LINE.fullmatch(line):
             token = match.group("grade")
@@ -250,12 +251,17 @@ def parse_judge_grade(judge_text: str) -> str | None:
                 return None
             if any(_LABEL_TO_GRADE.get(other, other) != grade for other in _GRADE_MENTION.findall(reason)):
                 return None
-            grades.add(grade)
         elif match := _GRADE_ASSERTION.fullmatch(line):
-            if not _UNCERTAIN_PREAMBLE.search(match.group("preamble") or ""):
-                token = match.group(2)
-                grades.add(_LABEL_TO_GRADE.get(token, token))
-    return grades.pop() if len(grades) == 1 else None
+            if _UNCERTAIN_PREAMBLE.search(match.group("preamble") or ""):
+                continue
+            token = match.group(2)
+            grade = _LABEL_TO_GRADE.get(token, token)
+        else:
+            continue
+        grades.add(grade)
+        if index == 0 or index == len(lines) - 1:
+            boundary_grade = grade
+    return boundary_grade if len(grades) == 1 else None
 
 
 # ---------------------------------------------------------------------------

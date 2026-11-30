@@ -131,6 +131,8 @@ class TestParseJudgeGrade:
 
     def test_c_in_multiline(self) -> None:
         assert parse_judge_grade("reasoning\nmore reasoning\nC") == "C"
+        assert parse_judge_grade("B\nThe predicted year differs from the target.") == "B"
+        assert parse_judge_grade("Some reasoning\nB\nFurther reasoning") is None
 
     def test_letter_with_label_is_not_read_as_a(self) -> None:
         # "NOT_ATTEMPTED" contains a capital A; it must not grade CORRECT.
@@ -437,7 +439,13 @@ class TestAbstentionServer:
 
     @pytest.mark.parametrize(
         "judge_text",
-        ["I need more context to decide.", "I cannot mark this CORRECT.", "The grade is B or C. I cannot decide."],
+        [
+            "I need more context to decide.",
+            "I cannot mark this CORRECT.",
+            "The grade is B or C. I cannot decide.",
+            "A: CORRECT\nB: INCORRECT\nC: NOT_ATTEMPTED\nI cannot choose a grade from the supplied information.",
+            "The available grades are:\nA: CORRECT\nB: INCORRECT\nC: NOT_ATTEMPTED",
+        ],
     )
     async def test_verify_masks_a_judge_reply_without_a_grade(self, config: AbstentionConfig, judge_text: str) -> None:
         # Before, a reply without a grade fell back to B (INCORRECT) and the row was trained at 0.
