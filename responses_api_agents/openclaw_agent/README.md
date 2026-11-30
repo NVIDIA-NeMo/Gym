@@ -305,6 +305,14 @@ their per-request timeout. Before the agent runs, the adapter connects to each g
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
 grant under `servers` with no diagnostic for it.
+A task's own MCP servers and skills directory reach OpenClaw too. In a borrowed task sandbox the adapter reads
+the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.json`) at seed. Each MCP server the
+task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
+says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
+that does not connect fails the activation before any model call. The task's skills directory is loaded through
+`skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
+skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, a name a grant already
+has, a relative skills path) refuses the seed, and a context file the sandbox cannot read fails it.
 Each probe runs under the same process supervisor as the agent, with its own directory and cleanup receipt, so a
 probe that exceeds its 120-second limit is stopped inside the sandbox (some providers stop only their local client on
 an exec timeout). The agent starts only after the probe's termination is confirmed, and session close stops a probe
