@@ -9,6 +9,14 @@ modality: multimodal
 licensing: Apache-2.0
 authors:
   - Aroshan Ghias
+maintainers:
+- aroshanghias-nvd
+capabilities: unknown
+domains: unknown
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range: [0.0, 1.0]
   higher_is_better: true
