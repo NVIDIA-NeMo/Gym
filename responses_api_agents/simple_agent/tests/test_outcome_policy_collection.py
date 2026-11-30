@@ -58,6 +58,7 @@ def http_error(status: int, message: str = "boom", body: bytes | None = None) ->
 
 def install_fake_server_client(monkeypatch: pytest.MonkeyPatch, post: AsyncMock) -> MagicMock:
     """Route every dispatcher HTTP call through `post` and unwrap FakeResponse."""
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     server_client = MagicMock()
     server_client.post = post
     server_client.global_config_dict = OmegaConf.create(

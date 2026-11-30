@@ -40,9 +40,11 @@ runs it, so metrics and `gym env status` report what actually ran. Composing
 `terminus_2_sandboxed_agent` onto `terminal_bench_2_1_opencode_sandboxed_agent` produces
 `terminal_bench_2_1_terminus_2_sandboxed_agent`.
 
-That name is what you use to route rollouts when the servers are already up:
+That name routes rollouts when the servers are already up. This example uses the deprecated `legacy_agent`
+relay, so enable it in both command environments.
 
 ```bash
+export NEMO_GYM_ALLOW_LEGACY_RELAY=1
 gym env start \
     --benchmark terminal_bench_2_1/opencode_legacy_agent \
     --agent-type terminus_2_sandboxed_agent \

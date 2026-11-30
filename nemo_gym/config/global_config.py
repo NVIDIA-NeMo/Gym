@@ -17,6 +17,7 @@ import re
 import sys
 import textwrap
 import threading
+import warnings
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
@@ -281,6 +282,7 @@ HOST_RUN_SWAP_AGENT_TYPES = frozenset({"prime_agent", "simple_strands_agent"})
 # fallback through a legacy_agent relay.
 SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE = "single_agent_turn_legacy"
 LEGACY_AGENT_SERVER_TYPE = "legacy_agent"
+ALLOW_LEGACY_RELAY_ENV_VAR_NAME = "NEMO_GYM_ALLOW_LEGACY_RELAY"
 # Kept when a single_agent_turn_legacy server falls back to a legacy_agent relay; the rest only applies to sessions.
 _LEGACY_RELAY_KEPT_KEYS = (
     "entrypoint",
@@ -1440,7 +1442,7 @@ the check."""
         An agent that no environment server names gets a generated `legacy_agent` relay.
         The relay is the same block that scripts/add_legacy_agent_environment_servers.py declares.
         One deprecation warning lists every generated relay and how to declare it.
-        This keeps configs written before environment servers running.
+        Older configs still compose. Running a generated relay requires the explicit relay opt-in.
         With `error_on_agent_without_environment_server` set, such an agent is an error instead.
 
         Only agents with no environment server are touched.
@@ -2406,6 +2408,30 @@ def model_type_for(global_config_dict: DictConfig, model_server_name: Optional[s
 LEGACY_ENVIRONMENT_SERVER_SUFFIX = "_environment_server"
 
 
+def require_legacy_relay_opt_in(server_name: str) -> None:
+    """Require an explicit process-level opt-in before running the agent's whole episode through a relay."""
+    migration = (
+        f"Environment Server {server_name!r} uses the deprecated legacy_agent /run relay. "
+        "Migrate to an Environment Server that drives agent sessions: use harbor for Harbor task folders "
+        "(e.g. --benchmark terminal_bench_2_1/terminus_2), single_agent_turn for typed tasks, "
+        "or single_agent_turn_legacy for flat rows with a session-capable agent and resources server."
+    )
+    opt_in = f"{ALLOW_LEGACY_RELAY_ENV_VAR_NAME}=1"
+    if getenv(ALLOW_LEGACY_RELAY_ENV_VAR_NAME) != "1":
+        raise ConfigError(f"{migration} To run the legacy relay temporarily, set {opt_in}.")
+    warnings.warn(f"{migration} Continuing because {opt_in}.", FutureWarning, stacklevel=2)
+
+
+def check_legacy_relay_servers(global_config_dict: DictConfig) -> None:
+    """Check the composed server instances before preparing data or starting a deployment."""
+    for name, instance in global_config_dict.items():
+        if isinstance(instance, DictConfig):
+            servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+            relay = servers.get(LEGACY_AGENT_SERVER_TYPE) if isinstance(servers, DictConfig) else None
+            if isinstance(relay, DictConfig) and relay.get(ENTRYPOINT_KEY_NAME):
+                require_legacy_relay_opt_in(str(name))
+
+
 def legacy_environment_server_name(agent_name: str, agent_type: str) -> str:
     """Name an agent's legacy_agent relay after its environment, as the migration script does.
 
@@ -2440,10 +2466,10 @@ def agents_without_environment_server_deprecation(generated: Mapping[str, str]) 
     return f"""DEPRECATED: agents without an environment server: {agents}.
 Rollout collection reaches an agent only through an environment server.
 This run generated a legacy_agent environment server for each agent above.
-Each one relays /run to its agent unchanged, so results are not affected.
+Running these relays requires {ALLOW_LEGACY_RELAY_ENV_VAR_NAME}=1. To migrate off the relay, use an Environment Server that drives agent sessions.
 A future release will reject these configs with AgentWithoutEnvironmentServerError.
 
-To migrate, declare the environment servers in your config. Either:
+To declare the compatibility relays explicitly while migrating:
 
 1. Run the migration script from a NeMo Gym checkout on your config files or directories:
 

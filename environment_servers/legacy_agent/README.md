@@ -1,6 +1,18 @@
 # Legacy agent environment server
 
-This Environment Server provides backward compatibility support for Agent Servers that have not been migrated to Environment Server protocols.
+The `legacy_agent` relay is deprecated and disabled by default. To run a compatibility deployment, export
+`NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the environment that starts the servers and in any separate rollout collector
+that dispatches to the relay. Only the literal value `1` enables it. NeMo Gym emits a deprecation warning on use.
+The check applies to explicit relays, relays generated for an agent without an Environment Server, and relays selected
+when swapping agents. You can still inspect and prepare configs without running a relay.
+
+To migrate, bind a session-capable agent to [single_agent_turn](../single_agent_turn/README.md) for typed tasks or
+[single_agent_turn_legacy](../single_agent_turn_legacy/README.md) for flat rows. Both drive agent and resources
+sessions. For task folders, use [harbor](../harbor/README.md). For example, the
+[Terminal-Bench 2.1 run command](../../benchmarks/terminal_bench_2_1/README.md#run) uses
+`--benchmark terminal_bench_2_1/terminus_2` with Harbor and requires no opt-in.
+
+With the relay enabled, the agent owns its episode.
 It relays `/run` to the agent without reading either side's contract (body, cookies, status, and headers other than connection and framing headers) and forwards `/aggregate_metrics` to the agent, which aggregates its own rollouts.
 
 Use this server so rollout collection reaches an unmigrated agent through an Environment Server. It applies none of the base episode limits except `default_episode_timeout_seconds`, which is 21600 (six hours) by default, like the other Environment Servers; the agent keeps its own limits too. Set it to `null` to leave only the agent's limits. This server ends an episode whose `/run` outlives the deadline with a retryable deadline failure (`_ng_failure_class: environment_server_failed`, `_ng_failure_message: Episode timed out`), and the relay cancels its call to the agent.

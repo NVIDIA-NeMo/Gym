@@ -58,6 +58,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     _find_open_port_using_range,
+    check_legacy_relay_servers,
     get_global_config_dict,
 )
 from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAILED
@@ -773,6 +774,8 @@ class ServerSupervisor:  # pragma: no cover
         # Fail fast before starting Ray if nothing is configured to run (covers env run and the
         # e2e rollout-collection path, which both start servers via this method).
         GlobalConfigDictParser().raise_on_no_server_instances(global_config_dict)
+        if not global_config_dict.get(DRY_RUN_KEY_NAME):
+            check_legacy_relay_servers(global_config_dict)
         self._server_spinup_timeout_seconds = _server_spinup_timeout_seconds(global_config_dict)
         self._head_server_spinup_timeout_seconds = _head_server_spinup_timeout_seconds(global_config_dict)
         self._server_shutdown_timeout_seconds = _server_shutdown_timeout_seconds(global_config_dict)

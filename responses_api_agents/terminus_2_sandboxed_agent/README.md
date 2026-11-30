@@ -4,7 +4,7 @@
 > **The legacy `/run` path is deprecated.** With `resources_server` set, as in the benchmark presets
 > (for example [`benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml`](../../benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml)),
 > this agent runs each episode through its own `/run` behind a `legacy_agent` environment server.
-> That path will be removed after the environment-server migration, and the agent logs a deprecation
+> Running the relay requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`. The agent also logs a deprecation
 > warning when it starts with a `resources_server`. Do not build new benchmarks, agents or configs on it.
 >
 > Episode sessions under an environment server are not deprecated: Harbor task folders run this agent

@@ -47,6 +47,7 @@ async def test_actual_deadline_collection_resume(tmp_path, monkeypatch, expired,
         try:
             servers.append(await _serve(agent))
             config["agent"] = {"responses_api_agents": {"scripted": {"host": "127.0.0.1", "port": servers[-1][2]}}}
+            monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
             env = LegacyAgentEnvironmentServer(
                 config=LegacyAgentEnvironmentServerConfig(
                     name="environment",

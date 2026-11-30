@@ -895,6 +895,7 @@ class TestCollectorRoundTrip:
         import nemo_gym.rollouts.rollout_collection
         from nemo_gym.rollouts import RolloutCollectionConfig, RolloutCollectionHelper
 
+        monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
         # The collector reads the global config for model-call capture dirs; neutralize the
         # Hydra CLI parse it would otherwise attempt under pytest (same as the core tests).
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "get_global_config_dict", MagicMock(return_value={}))

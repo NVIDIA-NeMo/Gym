@@ -9,10 +9,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.cli.eval as cli_eval
-from nemo_gym.config import GlobalConfigDictParser
+import nemo_gym.cli.main as cli_main
+import nemo_gym.config.global_config as global_config
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config.global_config import check_legacy_relay_servers
 from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.data.tasks.harbor.prepare import PreparedTaskset, build_run, harbor_benchmark
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_task
@@ -44,8 +47,8 @@ def test_model_server_reads_the_harness_header_without_its_app(harness: str) -> 
     assert result.returncode == 0, result.stderr
 
 
-def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, overrides: list[str]) -> int:
-    """The run config's ``num_repeats`` for ``preset``, from its config files merged as Gym merges them."""
+def _merged_run_config(tmp_path: Path, preset: str, agent_type: str | None, overrides: list[str]) -> DictConfig:
+    """Merge the config files and CLI overrides produced for this Harbor run."""
     args = argparse.Namespace(target=None, agent=None, agent_type=agent_type)
     agent, _, _ = cli_eval._benchmark_agent(args, [], harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml"))
     folder = tmp_path / "ds"
@@ -62,7 +65,7 @@ def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, ove
     _, configs = GlobalConfigDictParser().load_extra_config_paths(paths)
     # The command-line overrides `build_run` passes on apply after every config file.
     dotlist = [token.lstrip("+") for token in tokens if not token.startswith("+config_paths=")]
-    return OmegaConf.merge(*configs, OmegaConf.from_dotlist(dotlist)).num_repeats
+    return OmegaConf.merge(*configs, OmegaConf.from_dotlist(dotlist))
 
 
 @pytest.mark.parametrize("preset", ["terminus_2", "opencode"])
@@ -70,8 +73,74 @@ def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, ove
 def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, preset: str, agent_type) -> None:
     """The run config's `num_repeats` is the entry's default (1); the preset's 8 follows it, for its own harness and
     a swapped-in one, and the command line still wins."""
-    assert _merged_num_repeats(tmp_path / "default", preset, agent_type, []) == 8
-    assert _merged_num_repeats(tmp_path / "override", preset, agent_type, ["+num_repeats=1"]) == 1
+    assert _merged_run_config(tmp_path / "default", preset, agent_type, []).num_repeats == 8
+    assert _merged_run_config(tmp_path / "override", preset, agent_type, ["+num_repeats=1"]).num_repeats == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "preset"), [(("eval", "run"), "terminus_2_legacy_agent"), (("env", "start"), "inkling_small")]
+)
+def test_relay_cli_fails_before_preparing_data_or_starting_servers(
+    command: tuple[str, str],
+    preset: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    from nemo_gym.data.dataset_preparation import TrainDataProcessor
+    from nemo_gym.server_runtime.registry_server import HeadServer
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("relay preflight must run before dataset or server startup")
+
+    monkeypatch.setattr(TrainDataProcessor, "run", unexpected_work)
+    monkeypatch.setattr(HeadServer, "run_webserver", unexpected_work)
+    monkeypatch.setattr("nemo_gym.server_runtime.supervisor.server_supervisor.initialize_ray", unexpected_work)
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    for name in ("NEMO_GYM_CONFIG_DICT", "NEMO_GYM_CONFIG_DICT_FILE", "NEMO_GYM_ALLOW_LEGACY_RELAY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gym",
+            *command,
+            "--benchmark",
+            f"terminal_bench_2_1/{preset}",
+            "--model-type",
+            "vllm_model",
+            "--model-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "local",
+            "--model-api-key",
+            "dummy",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        cli_main.main()
+    assert error.value.code == 1
+    stdout, stderr = capsys.readouterr()
+    assert "NEMO_GYM_ALLOW_LEGACY_RELAY=1" in stdout + stderr
+
+
+def test_terminus_harbor_runs_without_the_relay_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY", raising=False)
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(
+                GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+                _merged_run_config(tmp_path, "terminus_2", None, []),
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    environment = config[config.environment_server_routes.ds].environment_servers.harbor
+    assert "terminus_2_agent" in config[environment.agent_server.name].responses_api_agents
+    check_legacy_relay_servers(config)
 
 
 @pytest.mark.parametrize(

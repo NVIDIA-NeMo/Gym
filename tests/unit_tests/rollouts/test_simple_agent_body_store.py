@@ -159,6 +159,7 @@ async def test_body_failure_survives_actual_simple_agent_environment_store(tmp_p
             )
             if legacy == "agent_run":
                 kind = "legacy_agent"
+                monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
                 env = LegacyAgentEnvironmentServer(
                     config=LegacyAgentEnvironmentServerConfig(
                         host="127.0.0.1",

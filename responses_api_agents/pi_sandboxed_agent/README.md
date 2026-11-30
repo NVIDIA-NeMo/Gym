@@ -6,7 +6,7 @@
 > Do not build new benchmarks, agents or configs on this harness. Use
 > [`pi_agent`](../pi_agent/README.md#configure-and-run) with sandbox sessions under an environment server instead.
 > The HLE search presets (`pi_search.yaml`), which use `tool_servers`, have no session path yet and stay on this
-> agent until they do. Existing configs keep working; the agent logs a deprecation warning when it starts.
+> agent until they do. Running a relay config requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`.
 
 Runs the native Pi CLI inside a provider-managed sandbox, with Gym handling model
 requests, MCP tools, transcript export, and verification.

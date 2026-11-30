@@ -63,6 +63,7 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
+    check_legacy_relay_servers,
     get_global_config_dict,
 )
 from nemo_gym.data.tasks.harbor.build_options import (
@@ -372,6 +373,8 @@ def e2e_rollout_collection():  # pragma: no cover
     )
 
     global_config_dict = get_global_config_dict()
+
+    check_legacy_relay_servers(global_config_dict)
 
     # Ensure we have the right config first thing
     e2e_rollout_collection_config = E2ERolloutCollectionConfig.model_validate(global_config_dict)

@@ -258,6 +258,7 @@ async def test_collected_policy_turns_and_tool_attempts_are_observed(tmp_path: P
     ]
     agent, _ = make_agent(replies, observability_enabled=True)
     client = agent.server_client
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     capture = CaptureStore(tmp_path / "model_calls")
     client.global_config_dict = OmegaConf.create(
         {

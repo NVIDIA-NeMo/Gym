@@ -11,7 +11,7 @@
 >
 > Some setups have no session path yet and stay on this agent until they do: the SWE resources servers that
 > return only a `sandbox_handle` (such as `swebench`, `swe_gym` and `r2e_gym`) and the HLE search presets
-> (`tool_servers`). Existing configs keep working; the agent logs a deprecation warning when it starts.
+> (`tool_servers`). Running a relay config requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`.
 
 ```bash
 # In terminal 1

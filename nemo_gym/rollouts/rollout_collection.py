@@ -83,6 +83,7 @@ from nemo_gym.config.global_config import (
     ENVIRONMENT_SERVER_ROUTES_KEY_NAME,
     ENVIRONMENT_SERVER_STAMP_KEY_NAME,
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
+    LEGACY_AGENT_SERVER_TYPE,
     MODEL_SAMPLING_KEY_NAME,
     RESPONSES_CREATE_PARAMS_KEY_NAME,
     ROLLOUT_ID_KEY_NAME,
@@ -98,6 +99,7 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
     label_runs,
     pairing_override_enabled,
+    require_legacy_relay_opt_in,
     resolve_dataset_agent,
 )
 from nemo_gym.core.episode_context import (
@@ -6156,6 +6158,14 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             for name, block in server_client.global_config_dict.items()
             if isinstance(block, DictConfig) and isinstance(block.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME), DictConfig)
         }
+        # A no-serve or training client may attach to an existing deployment. Only the servers this
+        # batch will actually call need the opt-in, even when the deployment also hosts other relays.
+        if LEGACY_AGENT_SERVER_TYPE in server_types.values():
+            destinations = set(server_for_agent.values())
+            destinations.update(row[NG_ENVIRONMENT_SERVER_KEY] for row in examples if NG_ENVIRONMENT_SERVER_KEY in row)
+            for name in sorted(destinations):
+                if server_types[name] == LEGACY_AGENT_SERVER_TYPE:
+                    require_legacy_relay_opt_in(name)
         semaphore = semaphore or nullcontext()
         observer = driver_metrics()
         if observer is not None:

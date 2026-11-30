@@ -191,6 +191,7 @@ async def services(config, monkeypatch, request):
         entrypoint="app.py",
         agent_server=AgentServerRef(type="responses_api_agents", name="agent"),
     )
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     environment = LegacyAgentEnvironmentServer(config=environment_config, server_client=client)
     try:
         async with AsyncExitStack() as stack:

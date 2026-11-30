@@ -16,7 +16,7 @@
 >   `swe_atlas_qa` resources server does not lend its task sandbox yet.
 > - `rna_design` forwards its MCP tools to Claude Code, and `claude_code_agent` does not accept required remote tools.
 >
-> Existing configs keep working; the agent logs a deprecation warning when it starts.
+> Running a relay config requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`.
 
 Runs any gym agent harness in a sandbox with any resources server.
 

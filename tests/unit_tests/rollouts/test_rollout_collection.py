@@ -275,6 +275,7 @@ def install_fake_server_client(
     monkeypatch: pytest.MonkeyPatch, post: AsyncMock, *, agent_names: tuple[str, ...] = ()
 ) -> MagicMock:
     """Route every dispatcher HTTP call through `post` and unwrap FakeResponse."""
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     server_client = MagicMock()
     server_client.post = post
     server_client.global_config_dict = OmegaConf.create(
@@ -311,6 +312,33 @@ def install_fake_server_client(
     monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "raise_for_status", raise_for_status)
     monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "get_response_json", get_response_json)
     return server_client
+
+
+@pytest.mark.parametrize("by_agent", [True, False])
+async def test_dispatch_requires_opt_in_only_for_selected_relays(
+    monkeypatch: pytest.MonkeyPatch, by_agent: bool
+) -> None:
+    post = AsyncMock(return_value=FakeResponse(200, {"reward": 1.0}))
+    client = install_fake_server_client(monkeypatch, post, agent_names=("old", "modern"))
+    client.global_config_dict.modern_environment_server = {
+        "environment_servers": {"single_agent_turn_legacy": {"agent_server": {"name": "modern"}}}
+    }
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    helper = RolloutCollectionHelper()
+    row = {"agent_ref": {"name": "old"}} if by_agent else {"_ng_environment_server": "old_environment_server"}
+    with pytest.raises(ConfigError, match="old_environment_server.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        next(helper.run_examples([row]))
+    post.assert_not_awaited()
+
+    _, result = await next(helper.run_examples([{"agent_ref": {"name": "modern"}}]))
+    assert result["reward"] == 1.0
+    assert post.await_args.kwargs["server_name"] == "modern_environment_server"
+
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+    with pytest.warns(FutureWarning, match="deprecated legacy_agent"):
+        _, result = await next(helper.run_examples([row]))
+    assert result["reward"] == 1.0
+    assert post.await_args.kwargs["server_name"] == "old_environment_server"
 
 
 def failing_row(task_index: int = 7) -> dict:
@@ -2905,7 +2933,7 @@ class TestRolloutCollection:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -5462,7 +5490,7 @@ class TestRolloutCollection:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -5522,7 +5550,7 @@ class TestRolloutCollection:
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "other_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
                 "other_legacy_server": {
                     "environment_servers": {"legacy_agent": {"agent_server": {"name": "other_agent"}}}
@@ -5561,7 +5589,7 @@ class TestRolloutCollection:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -6656,7 +6684,7 @@ class TestRolloutCollection:
         client.global_config_dict = OmegaConf.create(
             {
                 "agent": {"responses_api_agents": {"impl": {}}},
-                "environment": {"environment_servers": {"legacy_agent": {"agent_server": {"name": "agent"}}}},
+                "environment": {"environment_servers": {"test_environment": {"agent_server": {"name": "agent"}}}},
             }
         )
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "setup_server_client_utils", lambda *a, **k: client)
@@ -6740,7 +6768,7 @@ class TestRolloutCollection:
         client.global_config_dict = OmegaConf.create(
             {
                 "agent": {"responses_api_agents": {"impl": {}}},
-                "environment": {"environment_servers": {"legacy_agent": {"agent_server": {"name": "agent"}}}},
+                "environment": {"environment_servers": {"test_environment": {"agent_server": {"name": "agent"}}}},
             }
         )
         monkeypatch.setattr(
@@ -9558,7 +9586,7 @@ class TestRunExamplesAclose:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -9755,7 +9783,7 @@ class TestRunExamplesAclose:
                         "my_agent": {"responses_api_agents": {"impl": {}}},
                         "environment": {
                             "environment_servers": {
-                                "legacy_agent": {
+                                "test_environment": {
                                     "agent_server": {"name": "my_agent"},
                                     "host": "127.0.0.1",
                                     "port": port,
@@ -9816,7 +9844,7 @@ class TestDispatchBudget:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -10322,7 +10350,7 @@ class TestDispatchOrderReachesTheServer:
             {
                 "my_agent": {"responses_api_agents": {"impl": {}}},
                 "my_environment_server": {
-                    "environment_servers": {"legacy_agent": {"agent_server": {"name": "my_agent"}}}
+                    "environment_servers": {"test_environment": {"agent_server": {"name": "my_agent"}}}
                 },
             }
         )
@@ -12440,7 +12468,7 @@ class TestFanOut:
                     (agent, {"responses_api_agents": {"impl": {}}}),
                     (
                         f"{agent}_environment_server",
-                        {"environment_servers": {"legacy_agent": {"agent_server": {"name": agent}}}},
+                        {"environment_servers": {"test_environment": {"agent_server": {"name": agent}}}},
                     ),
                 )
             }

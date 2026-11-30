@@ -218,6 +218,7 @@ class RecordedContextPair:
             with (
                 patch("nemo_gym.client.http_client.get_global_aiohttp_client", return_value=transport),
                 patch("nemo_gym.client.http_client.get_global_aiohttp_control_client", return_value=transport),
+                patch.dict("os.environ", NEMO_GYM_ALLOW_LEGACY_RELAY="1"),
                 patch("resources_servers.partner_if.app.grade", side_effect=self._fixture_grade),
             ):
                 urls = {}

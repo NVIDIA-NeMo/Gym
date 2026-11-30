@@ -60,6 +60,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     _openai_version_matches_nemo_gym_constraint,
+    check_legacy_relay_servers,
     find_open_port,
     get_first_server_config_dict,
     get_global_config_dict,
@@ -2334,8 +2335,11 @@ class TestConfigLoadErrors:
             }
         )
 
-    def test_agent_without_environment_server_gets_a_legacy_relay(self, caplog: LogCaptureFixture) -> None:
-        # A config written before environment servers keeps running.
+    def test_agent_without_environment_server_gets_a_legacy_relay(
+        self, caplog: LogCaptureFixture, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY", raising=False)
+        # A config written before environment servers still resolves.
         # Collection reaches the agent through a generated relay, never directly.
         # The warning tells the user exactly how to migrate.
         config = self._agent_without_environment_server_config()
@@ -2358,6 +2362,8 @@ class TestConfigLoadErrors:
         assert "mcqa_environment_server:\n" in caplog.text
         assert "name: mcqa_simple_agent" in caplog.text
         assert "error_on_agent_without_environment_server: true" in caplog.text
+        with raises(ConfigError, match="mcqa_environment_server.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+            check_legacy_relay_servers(config)
 
     def test_agent_without_environment_server_is_rejected_when_strict(self) -> None:
         config = self._agent_without_environment_server_config(error_on_agent_without_environment_server=True)
@@ -3636,13 +3642,18 @@ class TestComposeUnboundAgent:
         return config
 
     @mark.parametrize("harness_type", ["opencode_sandboxed_agent", "non_executing_simple_agent"])
-    def test_swap_to_agent_without_sessions_falls_back_to_legacy_relay(self, harness_type: str) -> None:
+    def test_swap_to_agent_without_sessions_falls_back_to_legacy_relay(
+        self, harness_type: str, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY", raising=False)
         config = self._session_environment_config(harness_type)
 
         GlobalConfigDictParser().compose_unbound_agent(config)
 
         servers = config["gpqa_mcqa_environment_server"]["environment_servers"]
         assert list(servers) == ["legacy_agent"]
+        with raises(ConfigError, match="gpqa_mcqa_environment_server.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+            check_legacy_relay_servers(config)
         assert OmegaConf.to_container(servers["legacy_agent"]) == {
             "entrypoint": "app.py",
             "agent_server": {"type": "responses_api_agents", "name": f"gpqa_mcqa_{harness_type}"},

@@ -18,7 +18,7 @@ from pydantic import ConfigDict, PositiveFloat, PositiveInt, model_validator
 from typing_extensions import Self
 
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import AgentServerRef, AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.config import AgentServerRef, AggregateMetrics, AggregateMetricsRequest, require_legacy_relay_opt_in
 from nemo_gym.core import (
     BaseEpisodeRequest,
     BaseEpisodeResponse,
@@ -89,6 +89,10 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
     """Relay `/run` to one agent server without reading either side's contract."""
 
     config: LegacyAgentEnvironmentServerConfig
+
+    def model_post_init(self, context: object, /) -> None:
+        require_legacy_relay_opt_in(self.config.name)
+        super().model_post_init(context)
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()
