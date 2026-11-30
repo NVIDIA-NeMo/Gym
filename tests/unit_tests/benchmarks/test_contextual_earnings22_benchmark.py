@@ -54,7 +54,7 @@ def test_profiles_cover_every_mode_and_keep_the_scorer_contract() -> None:
         assert contract["skills"]["METRICS_TYPE"] == "contextual_earnings22"
         assert evaluator_settings(contract) == (
             "contextual_earnings22",
-            {"normalization_mode": "open_asr", "cleanup_generation_loops": True},
+            {"normalization_mode": "open_asr"},
         )
         assert resolve("evaluators", "contextual_earnings22").__name__ == "ContextualEarnings22Evaluator"
         assert resolve("metrics", "contextual_earnings22").__name__ == "ContextualEarnings22Metrics"
@@ -77,14 +77,31 @@ def test_source_rows_carry_the_context_of_their_mode() -> None:
     assert contextless["messages"][0]["content"] == ce22.PROMPT_CONTEXTLESS
     assert local["messages"][0]["content"].startswith("This audio may contain the following words or phrases: Anna. ")
     assert "(some may not be present in the clip): Anna, Boris." in context["messages"][0]["content"]
-    # Keyword scoring always uses the clip's own dictionary, whatever the prompt lists.
-    assert contextless["keyword_list"] == local["keyword_list"] == context["keyword_list"] == ["Anna"]
+    # The scored vocabulary is the clip's dictionary, plus the prompted distractors in global mode.
+    assert contextless["keyword_list"] == local["keyword_list"] == ["Anna"]
+    assert context["keyword_list"] == ["Anna", "Boris"]
+    assert context["local_keywords"] == ["Anna"] and context["global_keywords"] == ["Anna", "Boris"]
     assert local["id"] == "contextual-earnings22-local-111_chunk1:15.00:0"
     assert local["messages"][0]["audio"] == {"path": "/a/111_chunk1__000015.00__0.wav", "duration": 15.0}
     assert local["expected_answer"] == "hello anna" and local["expected_answer_cased"] == "Hello, Anna."
-    assert local["subset_for_metrics"] == "111_chunk1"
+    assert local["file_id"] == "111_chunk1"
+    assert local["subset_for_metrics"] == local["call_id"] == "111"
     with pytest.raises(ValueError, match="Unknown mode"):
         ce22.format_source_row(_sample(), "other", "/a")
+
+
+def test_call_id_strips_only_the_chunk_suffix() -> None:
+    assert ce22.call_id("4469291_chunk82") == "4469291"
+    assert ce22.call_id("4468919_trimmed_chunk0") == "4468919_trimmed"
+    assert ce22.call_id("4469291") == "4469291"
+    assert ce22.call_id("12_chunk3_extra") == "12_chunk3_extra"
+
+
+def test_global_candidates_extend_the_local_dictionary_without_duplicates() -> None:
+    local, everything = ["Anna", "Eve"], ["Katerina", "Anna", "Boris", "Eve"]
+    assert ce22.candidate_keywords(local, everything, "global") == ["Anna", "Eve", "Katerina", "Boris"]
+    assert ce22.candidate_keywords(local, everything, "local") == local
+    assert ce22.candidate_keywords(local, everything, "contextless") == local
 
 
 def test_audio_name_decode_and_wav_checks(tmp_path: Path) -> None:
@@ -118,7 +135,7 @@ def offline_prepare(tmp_path: Path, monkeypatch) -> Path:
     table = pa.table(
         {
             "audio": [{"bytes": sine_wav_bytes(), "path": None} for _ in range(3)],
-            "file_id": ["10_a", "10_a", "11_b"],
+            "file_id": ["10_chunk0", "10_chunk1", "11_chunk0"],
             "transcript": [["hello"], ["bye"], ["yes"]],
             "text": ["Hello.", "Bye.", "Yes."],
             "norm_text": ["hello", "bye", "yes"],
@@ -151,13 +168,16 @@ def test_prepare_writes_every_mode_with_existing_audio(offline_prepare: Path) ->
     ]
     first = rows[0]
     audio_path = Path(first["responses_create_params"]["metadata"]["audio_path"])
-    assert audio_path == (offline_prepare / "audio" / "10_a__000000.00__0.wav").resolve() and audio_path.is_file()
+    assert audio_path == (offline_prepare / "audio" / "10_chunk0__000000.00__0.wav").resolve() and audio_path.is_file()
     assert first["responses_create_params"]["input"] == [{"role": "user", "content": ce22.PROMPT_CONTEXTLESS}]
     assert first["duration"] == 0.5 and first["ng_source_row_sha256"] == audio_manifest.source_hash(
         first["ng_source_row"]
     )
     assert rows[8]["keyword_list"] == ["Boris", "Eve"]
     assert "Boris, Eve" in rows[8]["responses_create_params"]["input"][0]["content"]
+    # Global row of the second clip of call 10: its own dictionary is empty, the prompted call list is scored.
+    assert rows[7]["keyword_list"] == ["Anna", "Eve"] and rows[1]["keyword_list"] == []
+    assert [row["subset_for_metrics"] for row in rows[:3]] == ["10", "10", "11"], "chunk suffix not in the group"
 
     assert ce22.is_prepared_data_current(output)
     assert not ce22.is_prepared_data_current(offline_prepare / "other.jsonl")
@@ -167,9 +187,13 @@ def test_prepare_narrowing_audio_root_and_row_cap(offline_prepare: Path) -> None
     output = ce22.prepare(modes="local", audio_root="/data/ce22", max_samples_per_profile=2)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     assert [row["benchmark_profile"] for row in rows] == ["contextual-earnings22.local"] * 2
-    assert rows[0]["responses_create_params"]["metadata"]["audio_path"] == "/data/ce22/audio/10_a__000000.00__0.wav"
-    assert (offline_prepare / "audio" / "10_a__000000.00__0.wav").is_file()
-    assert not (offline_prepare / "audio" / "11_b__000000.00__2.wav").exists(), "rows beyond the cap are not written"
+    assert (
+        rows[0]["responses_create_params"]["metadata"]["audio_path"] == "/data/ce22/audio/10_chunk0__000000.00__0.wav"
+    )
+    assert (offline_prepare / "audio" / "10_chunk0__000000.00__0.wav").is_file()
+    assert not (offline_prepare / "audio" / "11_chunk0__000000.00__2.wav").exists(), (
+        "rows beyond the cap are not written"
+    )
     assert not ce22.is_prepared_data_current(output), "narrowed data must be prepared again by default"
 
 
@@ -182,8 +206,8 @@ def test_prepare_rejects_a_drifted_source(offline_prepare: Path, monkeypatch) ->
         ce22.prepare()
 
 
-def test_prepare_rejects_a_non_positive_row_cap(offline_prepare: Path) -> None:
-    for bad in (0, -1):
-        with pytest.raises(ValueError, match="positive integer"):
-            ce22.prepare(max_samples_per_profile=bad)
+@pytest.mark.parametrize("bad", [True, 1.5, 0, -1, "2"])
+def test_prepare_rejects_an_invalid_row_cap(offline_prepare: Path, bad) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        ce22.prepare(max_samples_per_profile=bad)
     assert not (offline_prepare / "audio").exists(), "the cap is checked before any download or audio write"

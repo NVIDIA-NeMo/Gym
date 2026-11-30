@@ -7,7 +7,7 @@
 # `dataclass`; the `open_asr` normalization mode
 # (Open ASR English normalizer from `resources_servers/asr_with_pc`, applied to hypothesis, cased reference and
 # keywords) is added to the sample function and the evaluator config; an unknown mode is rejected when the evaluator
-# is constructed; the rest is unchanged.
+# is constructed; keywords that normalize to the same tokens are scored once; the rest is unchanged.
 
 """Contextual Earnings-22 evaluator: WER + keyword Precision / Recall / F1.
 
@@ -205,10 +205,14 @@ def evaluate_contextual_earnings22_sample(data_point: dict, normalization_mode: 
     wer, wer_errors, ref_to_hyp = calculate_wer_with_alignment(hyp_tokens, ref_tokens)
     wer_ref_words = len(ref_tokens)
 
+    # The candidate vocabulary is a set: spellings that normalize to the same tokens ("GWENT" and "Gwent" in a
+    # call-wide list) are one keyword, so their occurrences are not counted twice.
     norm_keywords = []
+    seen_keywords: set[str] = set()
     for kw in keyword_list:
         nk = normalize(kw)
-        if nk:
+        if nk and nk not in seen_keywords:
+            seen_keywords.add(nk)
             norm_keywords.append(nk.split())
 
     tp = 0

@@ -4,8 +4,8 @@
 # Adapted from NVIDIA-NeMo/Skills (Apache-2.0), nemo_skills/evaluation/metrics/contextual_earnings22_metrics.py
 # at commit da85a881d972e6fec847b90cf553a0bf9bf10638: https://github.com/NVIDIA-NeMo/Skills
 # Modifications: imports point at this repository's `audio_eval` scorer package; the console-display methods
-# (`evaluations_to_print`, `metrics_to_print`) and `get_incorrect_sample` are removed; `no_answer` is halved, as in
-# the other audio_eval metrics; the rest is unchanged.
+# (`evaluations_to_print`, `metrics_to_print`) and `get_incorrect_sample` are removed; `no_answer` is scaled by the
+# legacy half-rate convention of the other audio_eval metrics; the rest is unchanged.
 
 """Metrics aggregation for Contextual Earnings-22 evaluation.
 
@@ -106,7 +106,10 @@ class ContextualEarnings22Metrics(BaseMetrics):
             if "correct" in agg_metrics:
                 agg_metrics["success_rate"] = agg_metrics["correct"]
             if "no_answer" in agg_metrics:
-                # The base metrics double-count empty answers; halve as the other audio_eval metrics do.
+                # Legacy half-rate scaling convention of the audio_eval metrics (inherited from NeMo Skills): the base
+                # counter adds an empty answer to ``pass@1`` once (there is no ``majority@1`` increment at k=1), and
+                # the published value is that share divided by two. Keep the division explicit; it does not
+                # compensate for a double count in the base class.
                 agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
 
             if self.wer_total_ref_words > 0:

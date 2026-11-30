@@ -16,7 +16,7 @@ prompt. Every clip is used in three conditions, all prepared by default (2,316 r
 ## Profiles
 
 One profile per prompt context (`greedy` request preset, one repeat, at most 256 output tokens, empty system prompt;
-generation loops are collapsed before scoring):
+the original model output is scored, without generation-loop cleanup, so repeated words count as insertions):
 
 | Profile | Prompt context |
 | --- | --- |
@@ -24,7 +24,10 @@ generation loops are collapsed before scoring):
 | `contextual-earnings22.local` | the clip's own keyword dictionary |
 | `contextual-earnings22.global` | the keyword list of the whole call, which may include words absent from the clip |
 
-Keyword scoring always uses the clip's own dictionary, whatever the prompt lists. `modes` narrows the set:
+Keyword scoring uses the clip's own dictionary. In `global` mode it also includes the other keywords of the call
+that the prompt lists, so a prompted but unspoken name that the model writes is a false positive (in `contextless` and
+`local` mode the candidate vocabulary is the clip's dictionary); spellings that normalize to the same tokens (for
+example `GWENT` and `Gwent`) are one keyword. `modes` narrows the set:
 
 ```bash
 gym eval prepare --benchmark contextual_earnings22 '+prepare_script_args.modes=[contextless,local]'
@@ -38,10 +41,12 @@ positive only if its reference occurrence aligns, by minimum edit distance, to i
 reference occurrences are false negatives and unmatched hypothesis occurrences are false positives. Counts are pooled
 over the corpus.
 
-Metrics are published as `audio/<profile>/pass@1/*` and, per call (`file_id`), as `audio/<profile>-<file_id>/pass@1/*`:
+Metrics are published as `audio/<profile>/pass@1/*` and, per call, as `audio/<profile>-<call_id>/pass@1/*`, where the
+call is the released `file_id` without its `_chunkNN` suffix (the full `file_id` stays in each row for clip provenance):
 `wer` and `keyword_precision`, `keyword_recall`, `keyword_f1` (all in percent), plus `success_rate` (share of clips
-with WER below 50%) and `no_answer`, which as in the other audio benchmarks is half the share of empty generations
-(see the [audio_eval README](../../resources_servers/audio_eval/README.md)). A keyword metric is absent when its
+with WER below 50%), `no_answer`, `num_entries`, `avg_tokens` and `gen_seconds`. `no_answer` follows the documented
+legacy half-rate convention of the audio_eval metrics: the share of empty generations, divided by two (see the
+[audio_eval README](../../resources_servers/audio_eval/README.md)). A keyword metric is absent when its
 denominator is zero. Only one generation per clip is supported.
 
 ## Run

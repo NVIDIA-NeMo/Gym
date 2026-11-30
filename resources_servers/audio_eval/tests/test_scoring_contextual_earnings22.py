@@ -3,6 +3,7 @@
 """Contextual Earnings-22 scorer: alignment, keyword TP/FP/FN, normalization modes and corpus metrics."""
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -103,6 +104,64 @@ def test_open_asr_mode_uses_cased_reference_and_normalizer():
     assert evaluate_contextual_earnings22_sample(row)["wer"] > 0
 
 
+def test_global_distractor_is_a_false_positive():
+    """A prompted but unspoken name written by the model lowers precision when it is in the scored vocabulary."""
+    spoken = ["Anna", "Boris", "Eve", "Carl"]
+    reference = "anna and boris and eve and carl joined"
+    hypothesis = reference + " katerina"
+    local_only = evaluate_contextual_earnings22_sample(
+        {"expected_answer": reference, "generation": hypothesis, "keyword_list": spoken}
+    )
+    assert (local_only["keyword_tp"], local_only["keyword_fp"]) == (4, 0)
+    with_distractor = evaluate_contextual_earnings22_sample(
+        {"expected_answer": reference, "generation": hypothesis, "keyword_list": spoken + ["Katerina"]}
+    )
+    assert (with_distractor["keyword_tp"], with_distractor["keyword_fp"], with_distractor["keyword_fn"]) == (4, 1, 0)
+    metrics = ContextualEarnings22Metrics()
+    metrics.update([{**with_distractor, "generation": hypothesis}])
+    assert metrics.get_metrics()["pass@1"]["keyword_precision"] == 80.0
+
+
+def test_keyword_spellings_that_normalize_alike_are_one_keyword():
+    row = {
+        "expected_answer": "we use gwent daily",
+        "generation": "we use gwent daily",
+        "keyword_list": ["GWENT", "Gwent"],
+    }
+    out = evaluate_contextual_earnings22_sample(row)
+    assert (out["keyword_tp"], out["keyword_fp"], out["keyword_fn"], out["keyword_total_ref"]) == (1, 0, 0, 1)
+
+
+def test_repeated_words_are_scored_as_insertions():
+    """The original output is scored: `profit` x20 + `rose` against `profit rose` is 19 insertions (950%)."""
+    row = {"expected_answer": "profit rose", "generation": "profit " * 20 + "rose", "keyword_list": []}
+    out = evaluate_contextual_earnings22_sample(row)
+    assert (out["wer_errors"], out["wer_ref_words"]) == (19, 2)
+    _, metrics = score_rows(
+        [row],
+        profile="ce",
+        contract={
+            "skills": {
+                "EVAL_ARGS": "++eval_type=contextual_earnings22 ++eval_config.normalization_mode=basic",
+                "METRICS_TYPE": "contextual_earnings22",
+            }
+        },
+    )
+    assert metrics["ce"]["pass@1"]["wer"] == 950.0
+
+
+def test_empty_reference_and_empty_hypothesis_never_raise():
+    empty_ref = evaluate_contextual_earnings22_sample({"expected_answer": "", "generation": "um", "keyword_list": []})
+    assert (empty_ref["wer_errors"], empty_ref["wer_ref_words"]) == (1, 0)
+    empty_hyp = evaluate_contextual_earnings22_sample({"expected_answer": "a b", "generation": "", "keyword_list": []})
+    assert (empty_hyp["wer_errors"], empty_hyp["wer_ref_words"]) == (2, 2)
+    metrics = ContextualEarnings22Metrics()
+    metrics.update([_pred(wer_errors=1, wer_ref_words=0)])
+    assert "wer" not in metrics.get_metrics()["pass@1"], "WER is omitted where the denominator is zero"
+    metrics.update([_pred(wer_errors=1, wer_ref_words=2)])
+    assert metrics.get_metrics()["pass@1"]["wer"] == 100.0, "a mixed group still aggregates"
+
+
 def test_unknown_normalization_mode():
     with pytest.raises(ValueError, match="Unknown normalization_mode"):
         evaluate_contextual_earnings22_sample({}, "fancy")
@@ -193,6 +252,20 @@ def test_no_answer_is_half_the_empty_share():
     metrics.update([_pred(generation="")])
     metrics.update([_pred(generation="hello")])
     assert metrics.get_metrics()["pass@1"]["no_answer"] == 25.0
+
+
+def test_published_metric_keys_match_the_readme():
+    metrics = ContextualEarnings22Metrics()
+    metrics.update([_pred(wer_errors=1, wer_ref_words=4, keyword_tp=1, keyword_fp=1, keyword_fn=1)])
+    keys = set(metrics.get_metrics()["pass@1"])
+    documented = {
+        "wer", "keyword_precision", "keyword_recall", "keyword_f1", "success_rate", "no_answer", "num_entries",
+        "avg_tokens",
+    }  # fmt: skip
+    assert documented <= keys
+    readme = (Path(__file__).resolve().parents[3] / "benchmarks" / "contextual_earnings22" / "README.md").read_text()
+    for key in keys - {"correct", "gen_seconds"}:
+        assert f"`{key}`" in readme, key
 
 
 def test_update_common_metrics_timing():
