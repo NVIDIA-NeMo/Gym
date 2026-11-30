@@ -37,7 +37,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     config_identity_path_for,
     manifest_path_for,
 )
-from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
+from nemo_gym.rollouts.rollout_store import RolloutStore, dumps_rollout, incomplete_run_export_error
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
 from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 
@@ -137,6 +137,37 @@ def test_an_unstarted_row_is_saved_without_inline_media(prepared_run):
 
     [line] = failures_path_for(output).read_bytes().splitlines()
     assert orjson.loads(line)["responses_create_params"] == request_with(REFERENCE)
+
+
+def test_outcomes_orjson_cannot_encode_are_saved_readable(prepared_run):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        success, failure = store.pending(3)
+        store.record_dispatch(success)
+        store.record_outcome(success | {"reward": 0.0, "response": {"arguments": {"timeout_ms": 2**70 + 1}}})
+        store.record_dispatch(failure)
+        store.record_outcome(
+            failure | {"_ng_failure_class": "provider_unavailable", "detail": [-(10**400), "a\ud83d"]}
+        )
+
+    reread = RolloutStore.read(output)
+    timeout_ms = reread.selected("success")[0]["response"]["arguments"]["timeout_ms"]
+    assert type(timeout_ms) is float and timeout_ms == float(2**70 + 1)
+    assert orjson.loads(failures_path_for(output).read_bytes())["detail"] == ["-1" + "0" * 400, "a\ufffd"]
+
+
+def test_dumps_rollout_keeps_orjson_bytes_and_other_errors():
+    assert (
+        dumps_rollout({"x": 1e-7, "ids": [2**64 - 1, -(2**63)]})
+        == b'{"x":1e-7,"ids":[18446744073709551615,-9223372036854775808]}'
+    )
+    assert dumps_rollout({"x": 1e-7, "n": 2**64, "nan": float("nan"), "s": "\u00e9"}) == (
+        '{"x":1e-7,"n":1.8446744073709552e+19,"nan":null,"s":"\u00e9"}'.encode()
+    )
+    with pytest.raises(TypeError, match="Dict key must be str"):
+        dumps_rollout({"n": 2**64, 1: "a"})
+    with pytest.raises(TypeError, match="Type is not JSON serializable: set"):
+        dumps_rollout({"n": 2**64, "values": {1}})
 
 
 def test_a_fresh_run_does_not_inherit_an_earlier_runs_rerun_approvals(prepared_run):
@@ -2119,3 +2150,14 @@ class TestIncompleteRunExportError:
 
     def test_a_run_without_a_store_is_not_judged(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         assert incomplete_run_export_error(self._run(monkeypatch, tmp_path, None, require_complete=True)) is None
+
+
+def test_dumps_rollout_keeps_keys_that_differ_only_in_lone_surrogates():
+    # A key's lone surrogate is saved as its escape text, so it cannot become an existing key's U+FFFD.
+    record = {"args": {"a\udc80": 1, "a�": 2, "\ud83d": "\udc80"}}
+    assert orjson.loads(dumps_rollout(record)) == {"args": {"a\\udc80": 1, "a�": 2, "\\ud83d": "�"}}
+
+
+def test_dumps_rollout_refuses_keys_that_would_be_saved_alike():
+    with pytest.raises(ValueError, match="would both be saved as"):
+        dumps_rollout({"args": {"a\udc80": 1, "a\\udc80": 2}})
