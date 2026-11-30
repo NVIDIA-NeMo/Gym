@@ -79,6 +79,7 @@ _GLOBAL_AIOHTTP_CLIENT_CONFIG: Optional["GlobalAIOHTTPAsyncClientConfig"] = None
 
 
 _GLOBAL_AIOHTTP_CONTROL_CLIENT: Union[None, ClientSession] = None
+_GLOBAL_AIOHTTP_LONG_POLL_CLIENT: ClientSession | None = None
 
 
 _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG: bool = False
@@ -238,6 +239,24 @@ def _make_keepalive_socket_factory(
     return factory
 
 
+def _new_client(cfg: GlobalAIOHTTPAsyncClientConfig, *, limit: int, limit_per_host: int) -> ClientSession:
+    connector = build_connection_pool_connector(
+        limit=limit,
+        limit_per_host=limit_per_host,
+        keepalive_timeout=15.0,
+        socket_factory=_make_keepalive_socket_factory(
+            idle_seconds=cfg.global_aiohttp_tcp_keepalive_idle_seconds,
+            interval_seconds=cfg.global_aiohttp_tcp_keepalive_interval_seconds,
+            probes=cfg.global_aiohttp_tcp_keepalive_probes,
+        ),
+    )
+    return ClientSession(
+        connector=connector,
+        timeout=ClientTimeout(sock_connect=cfg.global_aiohttp_sock_connect_timeout_seconds),
+        cookie_jar=DummyCookieJar(),
+    )
+
+
 def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSession:  # pragma: no cover
     assert not is_global_aiohttp_client_setup(), (
         "There is already a global aiohttp client setup. Please refactor your code or call `global_aiohttp_client_exit` if you want to explicitly re-make the client!"
@@ -247,21 +266,7 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
     capacity = connection_pool_capacity(cfg, num_workers)
     if not is_nemo_gym_fastapi_worker():
         report_connection_pool_capacity(cfg, capacity)
-    connector = build_connection_pool_connector(
-        limit=capacity.total,
-        limit_per_host=capacity.per_host,
-        keepalive_timeout=15.0,
-        socket_factory=_make_keepalive_socket_factory(
-            idle_seconds=cfg.global_aiohttp_tcp_keepalive_idle_seconds,
-            interval_seconds=cfg.global_aiohttp_tcp_keepalive_interval_seconds,
-            probes=cfg.global_aiohttp_tcp_keepalive_probes,
-        ),
-    )
-    client_session = ClientSession(
-        connector=connector,
-        timeout=ClientTimeout(sock_connect=cfg.global_aiohttp_sock_connect_timeout_seconds),
-        cookie_jar=DummyCookieJar(),
-    )
+    client_session = _new_client(cfg, limit=capacity.total, limit_per_host=capacity.per_host)
 
     global _GLOBAL_AIOHTTP_CLIENT, _GLOBAL_AIOHTTP_CLIENT_CONFIG, _GLOBAL_AIOHTTP_CLIENT_LOOP
     _GLOBAL_AIOHTTP_CLIENT = client_session
@@ -272,7 +277,7 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
     _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG = cfg.global_aiohttp_client_request_debug
 
     global _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY
-    _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY = isinstance(connector, QueueTimedTCPConnector)
+    _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY = isinstance(client_session.connector, QueueTimedTCPConnector)
 
     return _GLOBAL_AIOHTTP_CLIENT
 
@@ -283,21 +288,23 @@ def get_global_aiohttp_control_client() -> ClientSession:  # pragma: no cover
     if _GLOBAL_AIOHTTP_CONTROL_CLIENT is None or _GLOBAL_AIOHTTP_CONTROL_CLIENT.closed:
         get_global_aiohttp_client()
         cfg = _GLOBAL_AIOHTTP_CLIENT_CONFIG or GlobalAIOHTTPAsyncClientConfig()
-        _GLOBAL_AIOHTTP_CONTROL_CLIENT = ClientSession(
-            connector=build_connection_pool_connector(
-                limit=cfg.global_aiohttp_control_connector_limit,
-                limit_per_host=cfg.global_aiohttp_control_connector_limit_per_host,
-                keepalive_timeout=15.0,
-                socket_factory=_make_keepalive_socket_factory(
-                    idle_seconds=cfg.global_aiohttp_tcp_keepalive_idle_seconds,
-                    interval_seconds=cfg.global_aiohttp_tcp_keepalive_interval_seconds,
-                    probes=cfg.global_aiohttp_tcp_keepalive_probes,
-                ),
-            ),
-            timeout=ClientTimeout(sock_connect=cfg.global_aiohttp_sock_connect_timeout_seconds),
-            cookie_jar=DummyCookieJar(),
+        _GLOBAL_AIOHTTP_CONTROL_CLIENT = _new_client(
+            cfg,
+            limit=cfg.global_aiohttp_control_connector_limit,
+            limit_per_host=cfg.global_aiohttp_control_connector_limit_per_host,
         )
     return _GLOBAL_AIOHTTP_CONTROL_CLIENT
+
+
+def _get_long_poll_client() -> ClientSession:
+    """Long polls must progress beside active runs and leave capacity for stop and release calls."""
+    global _GLOBAL_AIOHTTP_LONG_POLL_CLIENT
+    get_global_aiohttp_client()  # Detaches the pools together if the event loop has changed.
+    if _GLOBAL_AIOHTTP_LONG_POLL_CLIENT is None or _GLOBAL_AIOHTTP_LONG_POLL_CLIENT.closed:
+        cfg = _GLOBAL_AIOHTTP_CLIENT_CONFIG or GlobalAIOHTTPAsyncClientConfig()
+        capacity = connection_pool_capacity(cfg, get_nemo_gym_fastapi_num_workers())
+        _GLOBAL_AIOHTTP_LONG_POLL_CLIENT = _new_client(cfg, limit=capacity.total, limit_per_host=capacity.per_host)
+    return _GLOBAL_AIOHTTP_LONG_POLL_CLIENT
 
 
 def is_global_aiohttp_client_setup() -> bool:  # pragma: no cover
@@ -309,18 +316,19 @@ def is_global_aiohttp_client_request_debug_enabled() -> bool:
 
 
 def _detach_global_aiohttp_clients() -> list[ClientSession]:
-    """Clear the process-wide data and control clients and return the ones still open."""
+    """Clear all process-wide HTTP clients and return the ones still open."""
 
     global _GLOBAL_AIOHTTP_CLIENT, _GLOBAL_AIOHTTP_CLIENT_LOOP, _GLOBAL_AIOHTTP_CONTROL_CLIENT
-    global _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY
+    global _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY, _GLOBAL_AIOHTTP_LONG_POLL_CLIENT
     clients = [
         client
-        for client in (_GLOBAL_AIOHTTP_CLIENT, _GLOBAL_AIOHTTP_CONTROL_CLIENT)
+        for client in (_GLOBAL_AIOHTTP_CLIENT, _GLOBAL_AIOHTTP_CONTROL_CLIENT, _GLOBAL_AIOHTTP_LONG_POLL_CLIENT)
         if client is not None and not client.closed
     ]
     _GLOBAL_AIOHTTP_CLIENT = None
     _GLOBAL_AIOHTTP_CLIENT_LOOP = None
     _GLOBAL_AIOHTTP_CONTROL_CLIENT = None
+    _GLOBAL_AIOHTTP_LONG_POLL_CLIENT = None
     _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY = False
     return clients
 
@@ -347,7 +355,7 @@ def _close_detached_clients(owner_loop: asyncio.AbstractEventLoop, clients: list
 
 
 def global_aiohttp_client_exit():  # pragma: no cover
-    # The control pool is created on demand from requests running on the data client's loop.
+    # The auxiliary pools share the data client's event loop.
     owner_loop = _GLOBAL_AIOHTTP_CLIENT_LOOP
     clients = _detach_global_aiohttp_clients()
     if not clients:
@@ -377,7 +385,7 @@ def global_aiohttp_client_exit():  # pragma: no cover
 
 
 async def close_global_aiohttp_client() -> None:
-    """Close the process-wide data and control clients on their owning event loop."""
+    """Close all process-wide HTTP clients on their owning event loop."""
 
     for client in _detach_global_aiohttp_clients():
         await client.close()
@@ -422,10 +430,13 @@ async def request(
     _read_body: bool = False,
     _retry_other_errors: bool = True,
     *,
+    _long_poll: bool = False,
     _connection_retry_window: Optional["ConnectionRetryWindow"] = None,
     **kwargs: Unpack[_RequestOptions],
 ) -> ClientResponse:  # pragma: no cover
     """Make an outbound HTTP call through Gym's shared aiohttp client.
+
+    ``_long_poll=True`` reserves separate connections for watches that must progress while data calls are active.
 
     The private transport-failure observer runs before retry decisions and must not raise. It is not
     forwarded to aiohttp; cancellation bypasses it.
@@ -500,6 +511,7 @@ async def request(
             _max_connection_retries=_max_connection_retries,
             _server_name=_server_name,
             _control=_control,
+            _long_poll=_long_poll,
             _resend_after_disconnect=_resend_after_disconnect,
             _on_transport_failure=_on_transport_failure,
             _read_body=_read_body,
@@ -522,6 +534,7 @@ async def request(
             _max_connection_retries=_max_connection_retries,
             _server_name=_server_name,
             _control=_control,
+            _long_poll=_long_poll,
             _resend_after_disconnect=_resend_after_disconnect,
             _on_transport_failure=_on_transport_failure,
             _read_body=_read_body,
@@ -550,6 +563,7 @@ async def _traced_request(
     _read_body: bool = False,
     _retry_other_errors: bool = True,
     *,
+    _long_poll: bool = False,
     _connection_retry_window: Optional["ConnectionRetryWindow"] = None,
     **kwargs: Unpack[_RequestOptions],
 ) -> ClientResponse:  # pragma: no cover
@@ -593,6 +607,7 @@ async def _traced_request(
             _max_connection_retries=_max_connection_retries,
             _server_name=_server_name,
             _control=_control,
+            _long_poll=_long_poll,
             _resend_after_disconnect=_resend_after_disconnect,
             _on_transport_failure=_on_transport_failure,
             _read_body=_read_body,
@@ -743,10 +758,16 @@ async def _request_with_retries(
     _read_body: bool = False,
     _retry_other_errors: bool = True,
     *,
+    _long_poll: bool = False,
     _connection_retry_window: Optional["ConnectionRetryWindow"] = None,
     **kwargs: Unpack[_RequestOptions],
 ) -> ClientResponse:  # pragma: no cover
-    client = get_global_aiohttp_control_client() if _control else get_global_aiohttp_client()
+    if _long_poll:
+        client = _get_long_poll_client()
+    elif _control:
+        client = get_global_aiohttp_control_client()
+    else:
+        client = get_global_aiohttp_client()
     # Initialization stays inside the client span and sets the metrics flag before it is read.
     token = set_server_name(_server_name or "external") if _GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY else None
     try:
