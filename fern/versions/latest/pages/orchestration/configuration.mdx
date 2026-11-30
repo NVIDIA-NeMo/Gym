@@ -47,7 +47,7 @@ Every deployed service takes the fields below, plus those of its type.
 | `container` | required | Container image the service runs in (`srun --container-image`). |
 | `placement` | the only compute resource | Name of the `compute` entry to run on. Filled in automatically; there can only be one compute resource. |
 | `node_pool` | `null` | Name of a pool in the compute's `node_pools`. Pins the service to that pool's nodes. `null` means the whole allocation. See [Node pools](#node-pools). |
-| `health_check` | see per type | `path` (default `/health`), `port`, and `timeout_seconds` (default `60`). The job waits for this endpoint before starting the driver, polling every 5 seconds. |
+| `health_check` | see per type | `path` (default `/health`), `port`, and `timeout_seconds` (default `60`), and `start` (`with_components`, the default, or `after_components`). The job waits for this endpoint before starting the driver, polling every 5 seconds. On a service with components (`vllm_pd`), `after_components` makes the router's own step wait for each tier's health check before it starts; use it when the router fails if its backends are not up yet. |
 | `env` | `{}` | Environment for the service. See [env values](#env-values). |
 | `mounts` | `[]` | Pyxis bind mounts, each `src`, `src:dst`, or `src:dst:flags` (for example `/data:/data:ro`). Source paths are checked for existence before anything is copied. |
 | `pre_command` | `""` | Shell statements run in the same shell, before the service command. Use it for `export`/`unset` or values like `$(hostname -I)` that `env` cannot express. |
@@ -73,7 +73,7 @@ If `health_check` is not set, it defaults to `/health` on `port`. If it is set w
 
 #### type: vllm_pd
 
-Prefill/decode disaggregated vLLM: two vLLM tiers behind a `vllm-router`. A single `vllm_pd` entry named `X` deploys three services: `X-prefill`, `X-decode`, and the router `X`. The router `X` is the model service the policy binds to. The router's `container` must provide `vllm-router`. See the [Prefill/Decode Disaggregation how-to](/orchestration/how-to/prefill-decode-disaggregation).
+Prefill/decode disaggregated vLLM: two vLLM tiers behind a `vllm-router`. A single `vllm_pd` entry named `X` deploys three services: the components `X-prefill` and `X-decode`, and the router `X`, which is its front. The router `X` is the model service the policy binds to. The router's `container` must provide `vllm-router`. See the [Prefill/Decode Disaggregation how-to](/orchestration/how-to/prefill-decode-disaggregation).
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -376,3 +376,11 @@ Schema validation runs when the config is composed, before anything is rendered 
 - **Pool agreement** (checked at render time, not by `--resolve-only`). Pools used together by one job must agree on `partition`, tasks, GPUs, and extra directives. A mismatch fails `--dry-run` and the real submit.
 
 Mount source existence, SSH reachability, and OTel destination checks happen later, at submit time.
+
+## Job script exports
+
+When the job script places services (several nodes, or a `node_pool`), it builds `gym_nodes[]` and, right after it, exports one commented section that every step sees:
+
+- `GYM_NODE_<i>`: the hostname of allocation node `i`.
+- `GYM_SERVICE_<PATH>_HOST` and `GYM_SERVICE_<PATH>_PORT` for every component of every deployed service. `<PATH>` is the service name, with the component key for a part (`GYM_SERVICE_LLM_PREFILL_HOST` for the `prefill` tier of `llm`), upper-cased with non-alphanumerics replaced by `_`. The host is the first node of the component's `node_pool`, or the driver's node when it has none. Two components whose names map to the same variable are refused.
+- `GYM_OTEL_COLLECTOR_HOST`: the collector's node, when telemetry is on.
