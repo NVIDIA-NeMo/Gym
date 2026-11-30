@@ -18,8 +18,9 @@ speaker turn with `<spk:N>`. Scoring is the session-level concatenated minimum-p
 ## Profile
 
 One profile, `aishell4-sot`: the `greedy` request preset (temperature 0, top-p 1, seed 0, thinking off) with at most
-16,384 output tokens, one repeat, and a prompt that asks for a distinct `<spk:N>` tag before every speaker turn. Generation
-loops are collapsed before scoring (`cleanup_generation_loops`). A 40-minute meeting can exceed the output limit; a
+16,384 output tokens, one repeat, and a prompt that asks for a distinct `<spk:N>` tag before every speaker turn. The
+primary scores read the original model output (no loop cleanup), so repetitions count as insertions. Loop-cleaned auxiliary
+scores come with the generic `audio_eval` server option that scores the cleaned text next to the primary group. A 40-minute meeting can exceed the output limit; a
 transcript cut at the limit is scored as it stands, so the missing tail counts as deletions.
 
 ## Scoring
@@ -27,8 +28,8 @@ transcript cut at the limit is scored as it stands, so the missing tail counts a
 Reference and answer are split into one text stream per speaker tag. Each stream keeps only Han characters (U+4E00 to
 U+9FA5, the released AISHELL-4 rule) and is split into characters. The reference and answer speakers are then matched
 one to one (padding with empty streams when their numbers differ) to give the fewest character errors, so the numbering
-the model chose does not matter, but a merged or split speaker costs errors. A reference that has no Han character after
-normalization is rejected.
+the model chose does not matter, but a merged or split speaker costs errors. A session whose reference has no Han character after
+normalization keeps its error counts and has no rate (it is left out of `cpcer` and `cpcer_macro`).
 
 ## Metrics
 
@@ -40,7 +41,8 @@ Published as `audio/aishell4-sot/pass@1/*`:
 | `cpcer_macro` | Mean of the per-meeting rates, in percent |
 | `cpcer_errors`, `cpcer_substitutions`, `cpcer_insertions`, `cpcer_deletions`, `cpcer_ref_chars` | The pooled counts |
 | `success_rate` | Percent of meetings scored without a single error |
-| `no_answer` | Half of the share of empty generations, as in the other audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `num_entries` | Number of meetings scored |
+| `no_answer` | Share of empty generations under the documented legacy half-rate scaling: `pass@1` counts an empty answer once and the published value is divided by two (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
 
 ## Run
 

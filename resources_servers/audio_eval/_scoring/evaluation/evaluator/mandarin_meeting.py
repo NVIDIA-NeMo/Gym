@@ -40,14 +40,11 @@ def evaluate_mandarin_meeting_sample(
     corpus = normalization or _resolve_corpus(data_point)
     normalized_reference = {speaker: cpcer_token_string(text, corpus) for speaker, text in reference_streams.items()}
     normalized_hypothesis = {speaker: cpcer_token_string(text, corpus) for speaker, text in hypothesis_streams.items()}
-    if not normalized_reference or not any(normalized_reference.values()):
-        raise ValueError("Mandarin meeting reference is empty after corpus-specific normalization")
     counts = session_cpwer_counts(normalized_reference, normalized_hypothesis)
-    return {
+    result = {
         "generation": generation,
         "text": " ".join(normalized_reference.values()),
         "pred_text": " ".join(normalized_hypothesis.values()),
-        "cpcer": counts["cpwer"],
         "cpcer_errors": counts["errors"],
         "cpcer_substitutions": counts["substitutions"],
         "cpcer_insertions": counts["insertions"],
@@ -59,6 +56,9 @@ def evaluate_mandarin_meeting_sample(
         "mandarin_corpus": corpus,
         "is_correct": counts["errors"] == 0,
     }
+    if counts["ref_words"]:  # the rate is undefined without reference characters; the counts are kept
+        result["cpcer"] = counts["cpwer"]
+    return result
 
 
 @dataclass(kw_only=True)

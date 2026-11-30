@@ -93,11 +93,61 @@ def test_corpus_comes_from_the_row_unless_the_config_overrides_it():
         evaluate_mandarin_meeting_sample({**base, "mandarin_corpus": "other"})
 
 
-def test_reference_that_normalizes_to_nothing_is_rejected():
-    with pytest.raises(ValueError, match="empty after corpus-specific normalization"):
-        evaluate_mandarin_meeting_sample(
-            {"expected_answer": "<spk:1> ，。", "generation": "<spk:1> 你好"}, normalization="aishell4-sot"
-        )
+def test_reference_that_normalizes_to_nothing_keeps_the_counts_and_omits_the_rate():
+    result = evaluate_mandarin_meeting_sample(
+        {"expected_answer": "<spk:1> ，。", "generation": "<spk:1> 你好"}, normalization="aishell4-sot"
+    )
+    assert (result["cpcer_errors"], result["cpcer_insertions"], result["cpcer_ref_chars"]) == (2, 2, 0)
+    assert "cpcer" not in result
+
+
+def test_a_session_without_reference_characters_does_not_break_the_corpus_aggregate():
+    empty = evaluate_mandarin_meeting_sample(
+        {"expected_answer": "<spk:1> ，。", "generation": "<spk:1> 你好"}, normalization="aishell4-sot"
+    )
+    normal = evaluate_mandarin_meeting_sample(
+        {"expected_answer": "<spk:1> 你好吗", "generation": "<spk:1> 你好", "mandarin_corpus": "aishell4-sot"}
+    )
+    for rows in ([empty], [empty, normal]):
+        metrics = MandarinMeetingMetrics()
+        for row in rows:
+            metrics.update([row])
+        values = metrics.get_metrics()["pass@1"]
+        assert values["cpcer_errors"] == sum(row["cpcer_errors"] for row in rows)
+    only_empty = MandarinMeetingMetrics()
+    only_empty.update([empty])
+    assert "cpcer" not in only_empty.get_metrics()["pass@1"]
+    assert "cpcer_macro" not in only_empty.get_metrics()["pass@1"]
+    assert values["cpcer"] == round(100.0 * 3 / 3, 2)  # 2 insertions + 1 deletion over 3 reference characters
+    assert values["cpcer_macro"] == round(100.0 / 3, 2)  # the empty session has no rate and is left out
+
+
+def test_repeated_output_is_scored_as_insertions_without_loop_cleanup():
+    result = evaluate_mandarin_meeting_sample(
+        {"expected_answer": "<spk:1> 好", "generation": "<spk:1> " + "好" * 21, "mandarin_corpus": "aishell4-sot"}
+    )
+    assert (result["cpcer_errors"], result["cpcer_insertions"], result["cpcer_ref_chars"]) == (20, 20, 1)
+    assert result["cpcer"] == 20.0  # 2000 percent
+
+
+def test_get_metrics_returns_exactly_the_documented_keys():
+    row = evaluate_mandarin_meeting_sample(
+        {"expected_answer": "<spk:1> 你好", "generation": "<spk:1> 你好", "mandarin_corpus": "aishell4-sot"}
+    )
+    metrics = MandarinMeetingMetrics()
+    metrics.update([row])
+    assert set(metrics.get_metrics()["pass@1"]) == {
+        "num_entries",
+        "success_rate",
+        "no_answer",
+        "cpcer",
+        "cpcer_macro",
+        "cpcer_errors",
+        "cpcer_substitutions",
+        "cpcer_insertions",
+        "cpcer_deletions",
+        "cpcer_ref_chars",
+    }
 
 
 def test_mandarin_meeting_evaluator_applies_its_config():
@@ -173,7 +223,8 @@ def test_empty_generation_is_all_deletions_and_counts_as_no_answer():
     metrics = MandarinMeetingMetrics()
     metrics.update([result])
     values = metrics.get_metrics()["pass@1"]
-    assert values["no_answer"] == 50.0  # one empty answer out of one: halved, as in the other audio benchmarks
+    # one empty answer out of one: pass@1 counts it once and the legacy half-rate scaling halves it
+    assert values["no_answer"] == 50.0
     assert values["cpcer"] == 100.0
 
 
@@ -201,7 +252,7 @@ def test_aishell4_profile_resolves_through_the_server():
     contract = json.loads(path.read_text())["profiles"]["aishell4-sot"]
     assert evaluator_settings(contract) == (
         "mandarin_meeting",
-        {"speaker_token": "spk", "normalization": "aishell4-sot", "cleanup_generation_loops": True},
+        {"speaker_token": "spk", "normalization": "aishell4-sot"},
     )
     assert resolve("evaluators", "mandarin_meeting").__name__ == "MandarinMeetingEvaluator"
     assert resolve("metrics", contract["skills"]["METRICS_TYPE"]).__name__ == "MandarinMeetingMetrics"

@@ -10,7 +10,7 @@
         "max_output_tokens": 16384
       },
       "skills": {
-        "EVAL_ARGS": "++eval_type=mandarin_meeting ++eval_config.speaker_token=spk ++eval_config.normalization=aishell4-sot ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=mandarin_meeting ++eval_config.speaker_token=spk ++eval_config.normalization=aishell4-sot",
         "METRICS_TYPE": "mandarin_meeting"
       }
     }

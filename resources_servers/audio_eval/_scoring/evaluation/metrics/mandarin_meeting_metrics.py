@@ -37,7 +37,8 @@ class MandarinMeetingMetrics(BaseMetrics):
         self.insertions += int(prediction["cpcer_insertions"])
         self.deletions += int(prediction["cpcer_deletions"])
         self.ref_chars += int(prediction["cpcer_ref_chars"])
-        self.session_scores.append(float(prediction["cpcer"]))
+        if prediction.get("cpcer") is not None:  # no rate for a session without reference characters
+            self.session_scores.append(float(prediction["cpcer"]))
         answer = (prediction.get("generation") or "").strip() or None
         self._compute_pass_at_k(predictions, [answer])
         self._compute_majority_at_k(predictions, [answer])
@@ -47,11 +48,13 @@ class MandarinMeetingMetrics(BaseMetrics):
         for values in metrics.values():
             values["success_rate"] = values.pop("correct", 0.0)
             if "no_answer" in values:
-                # The base class counts an empty answer twice (pass@1 and majority@1); halve it as the other
-                # audio benchmarks do.
+                # Legacy half-rate scaling convention shared by the audio benchmarks: BaseMetrics increments pass@1
+                # once per empty answer (there is no majority@1 increment for one greedy generation), and the
+                # published value divides that share by two. Do not change the base counter without this division.
                 values["no_answer"] /= 2.0
             if self.ref_chars:
                 values["cpcer"] = round(100.0 * self.errors / self.ref_chars, 2)
+            if self.session_scores:
                 values["cpcer_macro"] = round(100.0 * sum(self.session_scores) / len(self.session_scores), 2)
             values["cpcer_errors"] = self.errors
             values["cpcer_substitutions"] = self.substitutions

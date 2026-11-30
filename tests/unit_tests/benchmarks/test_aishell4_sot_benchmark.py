@@ -64,6 +64,8 @@ def test_profile_contract_values() -> None:
     controls = audio_manifest.request_controls(contract)
     assert controls["max_output_tokens"] == 16384 and controls["temperature"] == 0.0
     assert "++eval_config.normalization=aishell4-sot" in contract["skills"]["EVAL_ARGS"]
+    # the primary cpCER scores the original model output: loop cleanup is not enabled
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"]
 
 
 def test_session_contract() -> None:
