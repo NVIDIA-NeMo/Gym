@@ -33,6 +33,7 @@ from collections.abc import Collection, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from itertools import combinations
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Any, BinaryIO, Literal, cast, get_args
 from uuid import uuid4
 
@@ -72,6 +73,7 @@ from nemo_gym.utils.path_utils import (
     rerun_masked_journal_path_for,
     resubmit_offset_path_for,
 )
+from nemo_gym.utils.tqdm import tqdm
 
 
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
@@ -823,13 +825,22 @@ def manifest_path_for(output: Path) -> Path:
     return output.with_name(output.stem + "_manifest.json")
 
 
-def _digest(value: Any) -> str:
-    # Preserve the saved manifest's JSON representation without materializing the
-    # entire repeated dataset as both a JSON string and a UTF-8 bytes buffer.
+def _digest(value: Any, *, progress_desc: str | None = None) -> str:
+    # Encode one row at a time with the C encoder. iterencode walks every nested
+    # field in Python; encoding the whole dataset instead needs an enormous buffer.
+    # Keep the original JSON representation so existing manifests still resume.
     encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     digest = hashlib.sha256()
-    for chunk in encoder.iterencode(value):
-        digest.update(chunk.encode("utf-8"))
+    if isinstance(value, (list, tuple)):
+        digest.update(b"[")
+        with tqdm(value, desc=progress_desc, disable=progress_desc is None, unit="row", mininterval=1) as rows:
+            for index, row in enumerate(rows):
+                if index:
+                    digest.update(b",")
+                digest.update(encoder.encode(row).encode("utf-8"))
+        digest.update(b"]")
+    else:
+        digest.update(encoder.encode(value).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -1322,8 +1333,16 @@ def _record_resume_drift(path: Path, saved: "RunManifest", current: "RunManifest
 def _file_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
+        with tqdm(
+            total=os.fstat(source.fileno()).st_size,
+            desc="Hashing source input",
+            unit="B",
+            unit_scale=True,
+            mininterval=1,
+        ) as progress:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+                progress.update(len(chunk))
     return digest.hexdigest()
 
 
@@ -1392,6 +1411,8 @@ class RunManifest(BaseModel):
 
     @classmethod
     def create(cls, source: Path, rows: list[dict], config: dict, global_config: dict) -> "RunManifest":
+        started = perf_counter()
+        logger.info("Fingerprinting configuration for the recovery manifest (%s expanded rollouts)", len(rows))
         identity = _configuration_identity(config, global_config, rows)
         config_digest = _digest(_without_null_defaults(identity))
         legacy = _legacy_config_digests(identity, config)
@@ -1403,15 +1424,17 @@ class RunManifest(BaseModel):
         if earlier is not None:
             legacy = {_digest(_without_null_defaults(earlier)): ()} | _legacy_config_digests(earlier, config) | legacy
         _LEGACY_CONFIG_DIGESTS[config_digest] = _LEGACY_CONFIG_DIGESTS.get(config_digest, {}) | legacy
+        logger.info("Configuration fingerprint completed in %.1fs", perf_counter() - started)
         manifest = cls(
             max_rollout_attempts=_get_max_rollout_attempts(),
             run_id=uuid4().hex,
             retry_terminal_timeouts=config.get("retry_terminal_timeouts", False),
             source_digest=_file_digest(source),
-            materialized_digest=_digest(rows),
+            materialized_digest=_digest(rows, progress_desc="Hashing materialized inputs"),
             config_digest=config_digest,
         )
         _CONFIG_IDENTITIES[config_digest] = _without_null_defaults(identity)
+        logger.info("Recovery manifest prepared in %.1fs", perf_counter() - started)
         return manifest
 
     def matches_config(self, saved_digest: str) -> bool:

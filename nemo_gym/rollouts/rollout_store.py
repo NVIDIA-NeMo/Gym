@@ -79,6 +79,7 @@ from nemo_gym.utils.path_utils import (
     resubmit_offset_path_for,
     task_selection_path_for,
 )
+from nemo_gym.utils.tqdm import tqdm
 
 
 logger = logging.getLogger(__name__)
@@ -272,10 +273,14 @@ class RolloutStore:
 
         materialize_started = perf_counter()
         rows, manifest = prepare_inputs()
+        logger.info("Indexing %s expanded rollouts", len(rows))
         state = RolloutRecords(manifest, rows, classification=saved_failure_classification(output))
+        write_started = perf_counter()
+        logger.info("Writing materialized inputs to %s", materialized)
         with materialized.open("wb") as file:
-            for row in rows:
+            for row in tqdm(rows, desc="Writing materialized inputs", unit="row", mininterval=1):
                 file.write(orjson.dumps(row) + b"\n")
+        logger.info("Materialized inputs written in %.1fs", perf_counter() - write_started)
         observer = driver_metrics()
         if observer is not None:
             observer.materialize.record((perf_counter() - materialize_started) * 1000.0)

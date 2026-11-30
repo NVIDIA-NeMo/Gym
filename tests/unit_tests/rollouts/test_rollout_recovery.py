@@ -208,9 +208,10 @@ def test_typed_api_requires_identity():
         [{"z": [None, False, {}], "a": {"é": "雪😀", "empty": []}}] * 3,
     ],
 )
-def test_digest_matches_existing_manifest_encoding(value):
+@pytest.mark.parametrize("progress_desc", [None, "Hashing test inputs"])
+def test_digest_matches_existing_manifest_encoding(value, progress_desc):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    assert _digest(value) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    assert _digest(value, progress_desc=progress_desc) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
@@ -226,7 +227,8 @@ def test_digest_rejects_circular_inputs():
         _digest(value)
 
 
-def test_digest_does_not_allocate_the_whole_repeated_dataset():
+@pytest.mark.parametrize("progress_desc", [None, "Hashing test inputs"])
+def test_digest_does_not_allocate_the_whole_repeated_dataset(progress_desc):
     rows = [{"prompt": "x" * 4096}] * 2048
     encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     expected = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -234,7 +236,7 @@ def test_digest_does_not_allocate_the_whole_repeated_dataset():
 
     tracemalloc.start()
     try:
-        actual = _digest(rows)
+        actual = _digest(rows, progress_desc=progress_desc)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

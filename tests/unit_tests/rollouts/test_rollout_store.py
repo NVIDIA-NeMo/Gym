@@ -16,6 +16,9 @@
 """Exercise artifact ownership and interruption at persistence boundaries."""
 
 import gc
+import hashlib
+import json
+import logging
 import tracemalloc
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -56,6 +59,26 @@ def prepared_run(tmp_path):
 
 def snapshot(output):
     return {path.name: path.read_bytes() for path in output.parent.iterdir() if path.is_file()}
+
+
+def test_materialization_reports_progress_and_preserves_saved_inputs(prepared_run, capsys, caplog):
+    output, prepare = prepared_run
+    with caplog.at_level(logging.INFO):
+        store = RolloutStore.start_or_resume(output, prepare, resume=False)
+
+    materialized = materialized_path_for(output)
+    assert materialized.read_bytes() == (output.parent / "source.jsonl").read_bytes()
+    rows = list(read_records(materialized))
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    assert store.manifest.materialized_digest == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    assert len(store.pending()) == len(rows) == 2
+    progress = capsys.readouterr().err
+    assert "Hashing source input" in progress
+    assert "Hashing materialized inputs" in progress
+    assert "Writing materialized inputs" in progress
+    assert "Configuration fingerprint completed in" in caplog.text
+    assert "Recovery manifest prepared in" in caplog.text
+    assert "Materialized inputs written in" in caplog.text
 
 
 def test_reservations_do_not_rewrite_the_configuration_identity(prepared_run):

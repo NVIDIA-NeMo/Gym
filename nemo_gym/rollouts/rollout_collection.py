@@ -4548,6 +4548,8 @@ executions → not run again (left to recovery)
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
             input_rows = self._preprocess_rows_from_config(config, selection)
+            started = time.perf_counter()
+            logger.info("Preparing routing and run status for %s expanded rollouts", len(input_rows))
             # Materialized inputs must contain resolved agent routing for custom
             # drivers and for reproducible identity checks on resume.
             direct_source_rows = [row for row in input_rows if NG_ENVIRONMENT_SERVER_KEY not in row]
@@ -4559,6 +4561,7 @@ executions → not run again (left to recovery)
             if environment_server_client is not None:
                 self._stamp_environment_server_agent_refs(input_rows, environment_server_client.global_config_dict)
             validate_batch(input_rows)
+            logger.info("Routing and run status prepared in %.1fs", time.perf_counter() - started)
             manifest = RunManifest.create(
                 _resolve_under_cwd_or_install(config.input_jsonl_fpath),
                 input_rows,
