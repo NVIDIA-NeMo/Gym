@@ -42,7 +42,7 @@ Published as `audio/aishell4-sot/pass@1/*`:
 | `cpcer_errors`, `cpcer_substitutions`, `cpcer_insertions`, `cpcer_deletions`, `cpcer_ref_chars` | The pooled counts |
 | `success_rate` | Percent of meetings scored without a single error |
 | `num_entries` | Number of meetings scored |
-| `no_answer` | Share of empty generations under the documented legacy half-rate scaling: `pass@1` counts an empty answer once and the published value is divided by two (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `no_answer` | Share (%) of empty generations |
 
 ## Run
 

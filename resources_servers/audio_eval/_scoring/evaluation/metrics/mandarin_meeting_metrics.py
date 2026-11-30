@@ -47,11 +47,6 @@ class MandarinMeetingMetrics(BaseMetrics):
         metrics = super().get_metrics()
         for values in metrics.values():
             values["success_rate"] = values.pop("correct", 0.0)
-            if "no_answer" in values:
-                # Legacy half-rate scaling convention shared by the audio benchmarks: BaseMetrics increments pass@1
-                # once per empty answer (there is no majority@1 increment for one greedy generation), and the
-                # published value divides that share by two. Do not change the base counter without this division.
-                values["no_answer"] /= 2.0
             if self.ref_chars:
                 values["cpcer"] = round(100.0 * self.errors / self.ref_chars, 2)
             if self.session_scores:

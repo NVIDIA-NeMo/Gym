@@ -223,8 +223,8 @@ def test_empty_generation_is_all_deletions_and_counts_as_no_answer():
     metrics = MandarinMeetingMetrics()
     metrics.update([result])
     values = metrics.get_metrics()["pass@1"]
-    # one empty answer out of one: pass@1 counts it once and the legacy half-rate scaling halves it
-    assert values["no_answer"] == 50.0
+    # one empty answer out of one: the published share is the true 100 percent
+    assert values["no_answer"] == 100.0
     assert values["cpcer"] == 100.0
 
 
