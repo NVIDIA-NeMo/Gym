@@ -9,7 +9,10 @@
 # `evaluate_aif_constraints` are module-level helpers and a table of checks (the three count-bounded measures share
 # one "at least / at most / range" rule); and the docstring no longer names the closed-form scorer or the judge of
 # NeMo Skills, since the open-ended judge call is made by the `audio_eval` server. The decisions are unchanged,
-# including the regex sentence count and the pass of "Repeat Prompt" when the row carries no `prompt_transcription`.
+# including the regex sentence count. The exception is "Repeat Prompt": Skills compares the answer with a
+# `prompt_transcription` field that the released rows do not have, so it passes every non-empty answer. Here the check
+# reads the spoken request from the released `transcription` field (see `repeat_prompt_text`), so the scores of that
+# instruction type can differ from Skills' numbers.
 #
 # The checks follow the instruction-following protocol of MMAU-Pro (https://github.com/sonalkum/MMAUPro at commit
 # 960e93a415e2267e987ae242516e21030a7d45dc, which carries no license file); no text of that repository is used here.
@@ -113,6 +116,38 @@ def _split_list(value: str) -> list[str]:
     return value.split(", ")
 
 
+# The spoken instruction of a "Repeat Prompt" row is `<request>. First, repeat the request without change, then give
+# your answer (...)`: the request to repeat is what precedes this tail. The period that separates them is not part of
+# the request (so the released "What do you hear in this audio?." becomes "What do you hear in this audio?").
+_REPEAT_TAIL_RE = re.compile(r"\s*\.?\s*First, repeat the request without change\b", re.IGNORECASE)
+
+
+def repeat_prompt_text(sample: dict[str, Any]) -> str:
+    """Return the request a "Repeat Prompt" answer must start with, from the row's ``transcription``.
+
+    The released rows carry the transcript of the spoken instruction in ``transcription``. The request is the text
+    before the ``First, repeat the request without change`` tail, without the period that separates the two.
+    Raises ``ValueError`` when the row has no such transcript, because the check cannot be made without it.
+    """
+    transcription = sample.get("transcription")
+    match = _REPEAT_TAIL_RE.search(transcription) if isinstance(transcription, str) else None
+    request = transcription[: match.start()].strip() if match else ""
+    if not request:
+        raise ValueError(
+            f"'Repeat Prompt' row {sample.get('id')!r} has no request before the repeat instruction in `transcription`"
+        )
+    return request
+
+
+def _normalize_for_repeat(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _repeats_prompt(response: str, sample: dict[str, Any]) -> bool:
+    """Whether the answer starts with the request, compared after whitespace collapsing and case folding."""
+    return _normalize_for_repeat(response).startswith(_normalize_for_repeat(repeat_prompt_text(sample)))
+
+
 def _two_distinct_responses(response: str) -> bool:
     parts = response.split("******")
     return len(parts) == 2 and parts[0].lower().strip() != parts[1].lower().strip()
@@ -151,9 +186,7 @@ def evaluate_aif_constraints(
         "Title": lambda: bool(re.search(r"<<[^>]+>>", response)),
         "Minimum Number Highlighted Section": lambda: len(re.findall(r"\*([^*]+)\*", response)) >= n,
         "Multiple Sections": lambda: _section_count_matches(response, n, kwargs.get("section_splitter", "")),
-        "Repeat Prompt": lambda: lowered.strip().startswith(
-            sample_data.get("prompt_transcription", "").strip().lower()
-        ),
+        "Repeat Prompt": lambda: _repeats_prompt(response, sample_data),
         "Two Responses": lambda: _two_distinct_responses(response),
         "All Uppercase": lambda: response.isupper(),
         "All Lowercase": lambda: response.islower(),

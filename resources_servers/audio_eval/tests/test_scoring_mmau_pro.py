@@ -10,6 +10,7 @@ from resources_servers.audio_eval._scoring.evaluation.evaluator.mmau_pro import 
     eval_mmau_pro,
     evaluate_aif_constraints,
     evaluate_instruction_following_sample,
+    repeat_prompt_text,
 )
 from resources_servers.audio_eval._scoring.evaluation.metrics.mmau_pro_metrics import (
     MMAUProMetrics,
@@ -18,8 +19,15 @@ from resources_servers.audio_eval._scoring.evaluation.metrics.mmau_pro_metrics i
 from resources_servers.audio_eval.score import score_rows
 
 
+REPEAT_TAIL = (
+    ". First, repeat the request without change, then give your answer (do not say anything before repeating the "
+    "request. The request you need to repeat does not include this sentence)."
+)
+REPEAT_TRANSCRIPTION = "Tell me a story" + REPEAT_TAIL
+
+
 def check(task, response, **kwargs):
-    sample = {"prompt_transcription": "Tell me a story"}
+    sample = {"transcription": REPEAT_TRANSCRIPTION}
     return evaluate_aif_constraints(response, task, kwargs, sample)
 
 
@@ -114,7 +122,7 @@ def test_every_constraint_of_the_released_data_is_known_to_the_evaluator():
         "All-capital Words (at most)": "A b",
         "All-capital Words (range)": "A b",
         "Two Responses": "x ****** y",
-        "Repeat Prompt": "Tell me a story",
+        "Repeat Prompt": "Tell me a story. Once upon a time",
         "Quotation": '"a"',
         "Title": "<<t>> a b",
         "Number Bullets": "* a",
@@ -136,9 +144,13 @@ def test_instruction_following_sample():
     scored = evaluate_instruction_following_sample(sample)
     assert scored["is_correct"] is True
     assert "is_correct" not in sample
-    # The released rows carry no ``prompt_transcription`` (documented in the README), so "Repeat Prompt" passes.
-    no_prompt = {"generation": "anything", "task_identifier": "Repeat Prompt", "kwargs": {}}
-    assert evaluate_instruction_following_sample(no_prompt)["is_correct"] is True
+    repeat = {"generation": "anything", "task_identifier": "Repeat Prompt", "kwargs": {}}
+    assert (
+        evaluate_instruction_following_sample({**repeat, "transcription": REPEAT_TRANSCRIPTION})["is_correct"] is False
+    )
+    # A row without the spoken-instruction transcript cannot be checked: it raises instead of passing.
+    with pytest.raises(ValueError, match="Repeat Prompt"):
+        evaluate_instruction_following_sample(repeat)
 
 
 def test_eval_mmau_pro_rewrites_file(tmp_path):
@@ -243,3 +255,54 @@ def test_get_score_dict_branches():
     assert metrics._get_score_dict({"judgement": "CORRECTNESS: 3"}) == {"correct": True}
     assert metrics._get_score_dict({"is_correct": True}) == {"correct": True}
     assert metrics._get_score_dict({}) == {"correct": False}
+
+
+@pytest.mark.parametrize(
+    "transcription,expected",
+    [
+        ("Describe the audio" + REPEAT_TAIL, "Describe the audio"),
+        ("Describe the audio." + REPEAT_TAIL, "Describe the audio."),
+        # The released text has a stray period after the question mark.
+        ("What do you hear in this audio?" + REPEAT_TAIL, "What do you hear in this audio?"),
+        ("Tell me   more\n now. first, REPEAT the request without change, then answer", "Tell me   more\n now"),
+    ],
+)
+def test_repeat_prompt_text_is_the_request_before_the_repeat_instruction(transcription, expected):
+    assert repeat_prompt_text({"transcription": transcription}) == expected
+
+
+@pytest.mark.parametrize(
+    "sample", [{}, {"transcription": None}, {"transcription": "No instruction here"}, {"transcription": REPEAT_TAIL}]
+)
+def test_repeat_prompt_text_rejects_rows_without_a_request(sample):
+    with pytest.raises(ValueError, match="Repeat Prompt"):
+        repeat_prompt_text(sample)
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ("Tell me a story. It was dark.", True),
+        ("  TELL ME   A\nSTORY and then more", True),  # whitespace collapsed, case folded
+        ("tell me a story", True),  # the answer may end right after the request
+        ("Sure! Tell me a story. Once upon", False),  # the request appears only later
+        ("Once upon a time. Tell me a story", False),
+        ("Tell a story", False),
+        ("Tell me a", False),  # only part of the request
+        ("Tell me a stor y", False),  # a split word is not whitespace-equal
+        ("", False),
+    ],
+)
+def test_repeat_prompt_requires_the_answer_to_start_with_the_request(response, expected):
+    assert check("Repeat Prompt", response) is expected
+    sample = {"generation": response, "task_identifier": "Repeat Prompt", "kwargs": {}}
+    assert (
+        evaluate_instruction_following_sample({**sample, "transcription": REPEAT_TRANSCRIPTION})["is_correct"]
+        is expected
+    )
+
+
+def test_repeat_prompt_with_a_question_request_drops_the_separating_period():
+    row = {"transcription": "What do you hear in this audio?" + REPEAT_TAIL}
+    assert evaluate_aif_constraints("What do you hear in this audio? A violin.", "Repeat Prompt", {}, row) is True
+    assert evaluate_aif_constraints("A violin.", "Repeat Prompt", {}, row) is False

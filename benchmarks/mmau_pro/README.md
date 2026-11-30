@@ -45,8 +45,14 @@ benchmark is the MMAU-Pro overall score.
   OpenAI-compatible endpoint). Use a judge that answers directly: a reply that is empty or did not finish (for example
   cut off at the server's output limit) masks the row, and a judge that thinks at length will mask many. The request is
   sampled at temperature 0 with seed 0. A masked row is left out of the metrics (`num_entries` shows how many remain).
-- Limits: the "Repeat Prompt" check compares the answer with a `prompt_transcription` field that the released rows do
-  not have, so it passes for any non-empty answer (3 of the 87 questions); sentence counts use a regular-expression split, not the
-  NLTK tokenizer of the official script. Both follow NeMo Skills, so numbers match that implementation and can differ
-  slightly from the official script.
+- "Repeat Prompt" (3 of the 87 instruction-following questions): the audio is a spoken instruction whose released
+  transcript (the row's `transcription`) reads `<request>. First, repeat the request without change, then give your
+  answer (...)`. The check takes `<request>` (the text before `First, repeat the request without change`, without the
+  separating period) and passes when the answer starts with it, compared after collapsing whitespace and ignoring case
+  (as in IFEval's repeat-prompt check). Anything before the request, a partial request or an empty answer fails; a row
+  without a usable `transcription` raises an error instead of passing. The official script and NeMo Skills
+  compare with a `prompt_transcription` field that the released rows do not have, so there every non-empty answer
+  passes: scores for this instruction type can differ from Skills' numbers (the questions are 3.4% of `instruction_following`).
+- Limits: sentence counts use a regular-expression split, not the NLTK tokenizer of the official script, as in NeMo
+  Skills, so numbers can differ slightly from the official script.
 - Run: see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).
