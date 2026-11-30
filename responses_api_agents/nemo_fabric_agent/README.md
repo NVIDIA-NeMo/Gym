@@ -22,3 +22,5 @@ in the same trajectory step; subagent trajectories retain separate invocation id
 Copied context, unmatched or invalid intervals, and conflicting measurements are omitted.
 Repeated identical measurements are emitted once. Runs without usable measurements omit
 `ng_agent_observations`; the full trajectories remain in `fabric_result.relay_atif`.
+The `/run` output uses only the current Fabric result, replacing observations echoed by
+verifiers. Non-list `tool_invocations` metadata supplies no timing evidence.

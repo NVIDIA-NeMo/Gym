@@ -508,7 +508,10 @@ def _relay_tool_observations(trajectories: list[dict[str, Any]]) -> AgentObserva
                 for c in step.get("tool_calls") or []
                 if isinstance(c, dict) and isinstance(c.get("tool_call_id"), str)
             }
-            for invocation in _mapping(step.get("extra")).get("tool_invocations") or []:
+            invocations = _mapping(step.get("extra")).get("tool_invocations")
+            if not isinstance(invocations, list):
+                continue
+            for invocation in invocations:
                 value = _mapping(invocation)
                 call_id = value.get("invocation_id")
                 if not isinstance(call_id, str) or not call_id or call_id not in calls:
@@ -875,6 +878,8 @@ class NeMoFabricAgent(SimpleResponsesAPIAgent):
                     "turns_used": _turns_used(fabric_output),
                     "finished_naturally": finished_naturally,
                     "fabric_result": fabric_result,
+                    # Verifiers may echo request extras; only this run can supply its measurements.
+                    "ng_agent_observations": _relay_tool_observations(fabric_result.get("relay_atif") or []),
                 }
             )
 

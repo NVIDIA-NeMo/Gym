@@ -453,13 +453,45 @@ def test_relay_off_leaves_telemetry_unset(tmp_path: Path) -> None:
     assert "relay" not in (config.get("telemetry") or {}).get("providers", {})
 
 
-def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"ng_agent_observations": None},
+        {
+            "ng_agent_observations": {
+                "schema_version": "2.0",
+                "source": "stale",
+                "records": [
+                    {
+                        "kind": "tool_call",
+                        "invocation_id": "stale",
+                        "tool_call_id": "stale",
+                        "timings": [
+                            {"boundary": "lifecycle", "timing_source": "stale", "started_at": 1.0, "completed_at": 2.0}
+                        ],
+                    }
+                ],
+            }
+        },
+    ],
+    ids=["omitted", "null", "stale"],
+)
+@pytest.mark.parametrize("has_timing", [False, True])
+def test_relay_run_builds_response_from_atif(tmp_path: Path, extra: dict, has_timing: bool) -> None:
     agent = _agent(cwd=str(tmp_path), relay=True, adapter_id="nvidia.fabric.mini-swe-agent")
     agent.server_client.global_config_dict = {
         "policy_model": {"responses_api_models": {"policy_model": {"host": "127.0.0.1", "port": 9002}}}
     }
     agent.server_client._build_server_base_url.side_effect = lambda config: f"http://{config['host']}:{config['port']}"
-    agent.server_client.post = AsyncMock(side_effect=lambda *, json, **_: _FakeHttpResponse(json | {"reward": 1.0}))
+    verified_responses = []
+
+    async def post(*, url_path, json, **kwargs):
+        if url_path == "/verify":
+            verified_responses.append(json["response"])
+        return _FakeHttpResponse(json | {"reward": 1.0})
+
+    agent.server_client.post = AsyncMock(side_effect=post)
     trajectory = {
         "trajectory_id": "default",
         "schema_version": "ATIF-v1.7",
@@ -483,6 +515,10 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
         ],
     }
 
+    if not has_timing:
+        del trajectory["steps"][1]["extra"]
+    raw_results = []
+
     async def run(config, **kwargs):
         relay_dir = Path(config.to_mapping()["relay"]["output_dir"])
         relay_dir.mkdir(parents=True)
@@ -490,13 +526,14 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
         path.write_text(json.dumps(trajectory))
         result = _FakeResult()
         result.output["relay_artifacts"] = [{"kind": "atif", "path": str(path)}, {"kind": "otel", "path": "x"}]
+        raw_results.append(result.to_mapping())
         return result
 
     fabric = MagicMock()
     fabric.plan.return_value.to_mapping.return_value = {"adapter": {"telemetry": {"providers": {"relay": {}}}}}
     fabric.run = AsyncMock(side_effect=run)
     with patch("responses_api_agents.nemo_fabric_agent.app.Fabric", return_value=fabric):
-        body = NeMoFabricAgentRunRequest(responses_create_params={"input": "question"})
+        body = NeMoFabricAgentRunRequest(responses_create_params={"input": "question"}, **extra)
         reply = asyncio.run(agent.run(MagicMock(cookies={}), body))
     response = reply.response
 
@@ -513,7 +550,14 @@ def test_relay_run_builds_response_from_atif(tmp_path: Path) -> None:
     assert response.output[3].call_id == "call_1"
     assert response.output[3].output == "README.txt"
     assert response.output[-1].content[0].text == "fabric answer"
+    assert reply.reward == 1.0
+    assert reply.finished_naturally and reply.turns_used == 2
+    assert response.model_dump(mode="json") == verified_responses[0]
+    assert {k: v for k, v in reply.fabric_result.items() if k != "relay_atif"} == raw_results[0]
     assert reply.fabric_result["relay_atif"] == [trajectory]
+    if not has_timing:
+        assert "ng_agent_observations" not in reply.model_dump(mode="json")
+        return
     (observation,) = reply.ng_agent_observations.records
     (timing,) = observation.timings
     assert (observation.invocation_id, observation.tool_call_id) == ("default", "call_1")
@@ -1219,3 +1263,27 @@ def test_relay_timing_rejects_unattributable_or_conflicting_evidence(kind: str) 
 def test_fabric_without_relay_timing_keeps_the_response_shape() -> None:
     reply = _relay_observation_response([])
     assert "ng_agent_observations" not in reply
+
+
+@pytest.mark.parametrize("metadata", [True, 1, 1.5])
+@pytest.mark.parametrize("keep_valid", [False, True])
+def test_relay_timing_ignores_scalar_metadata_without_losing_other_evidence(
+    metadata: object, keep_valid: bool
+) -> None:
+    malformed = _timed_relay_trajectory("malformed")
+    malformed["steps"][0]["extra"]["tool_invocations"] = metadata
+    trajectories = [malformed]
+    if keep_valid:
+        trajectories.append(_timed_relay_trajectory())
+    reply = _relay_observation_response(trajectories)
+    assert reply["reward"] == 1.0
+    assert reply["response"]["id"] == "resp_default"
+    assert reply["response"]["output"] == []
+    assert reply["fabric_result"]["relay_atif"] == trajectories
+    if keep_valid:
+        (record,) = reply["ng_agent_observations"]["records"]
+        assert (record["invocation_id"], record["tool_call_id"]) == ("default", "call_1")
+        (timing,) = record["timings"]
+        assert (timing["started_at"], timing["completed_at"]) == (10.125, 14.5)
+    else:
+        assert "ng_agent_observations" not in reply
