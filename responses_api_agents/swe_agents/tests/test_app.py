@@ -710,6 +710,20 @@ class TestOpenHandsSetupDirResolution:
             assert self._processor(self.SHA).setup() == cache.with_name(f"{self.SHA}.1")
         build_mock.assert_not_called()
 
+    def test_setup_removes_a_fresh_tree_that_fails_its_probe(self, tmp_path: Path) -> None:
+        cache = tmp_path / "cache" / "swe_openhands_setup" / swe_app._repo_slug(None) / self.SHA
+        with (
+            self._patched_roots(tmp_path / "cache", tmp_path / "legacy"),
+            patch.object(
+                OpenHandsHarnessProcessor,
+                "_run_setup_command",
+                side_effect=lambda command: self._make_tree(cache, "#!/bin/sh\nexit 1\n"),
+            ),
+            pytest.raises(RuntimeError, match="failed its runtime probe"),
+        ):
+            self._processor(self.SHA).setup()
+        assert not cache.exists()
+
     @pytest.mark.parametrize(
         ("probe_script", "mode", "failure"),
         [

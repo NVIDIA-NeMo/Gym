@@ -1912,6 +1912,17 @@ AGENT_FRAMEWORK_COMMIT={commit} \\
     {script_fpath}"""
             self._run_setup_command(command)
 
+            # Building again cannot repair a fresh tree that fails the probe, and every later start
+            # would build one more beside it.
+            if self._openhands_tree_valid(setup_dir):
+                probe_failure = self._probe_openhands_venv(openhands_dir)
+                if probe_failure is not None:
+                    rmtree(setup_dir, ignore_errors=True)
+                    raise RuntimeError(
+                        f"OpenHands built at {setup_dir} failed its runtime probe ({probe_failure}): "
+                        f"agent_framework_commit {commit} does not provide what the probe requires"
+                    )
+
             return setup_dir
 
     def get_run_command(self) -> ExecuteContainerCommandArgs:
