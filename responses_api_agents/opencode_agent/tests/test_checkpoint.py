@@ -816,7 +816,7 @@ async def _relaunch_after_a_stop(monkeypatch: pytest.MonkeyPatch, conversation: 
     async def execute(payload: dict, **_: Any) -> None:
         launched.append(payload)
 
-    session = SimpleNamespace(cleanup=None, session_dir="/s/launch-2")
+    session = SimpleNamespace(cleanup=None, session_dir="/s/launch-2", expire_reason=None, expire_completed=False)
     state = SimpleNamespace(
         launch_count=1,
         harness_session_id="ses_old",
@@ -1723,7 +1723,12 @@ def _agent_and_stopped_launch(**state: Any) -> tuple[OpenCodeAgent, SimpleNamesp
         )
     )
     session = SimpleNamespace(
-        cleanup=dict(_STOPPED_RECEIPT), artifacts='{"messages": []}', session_dir="/s/launch-1", launch_started=True
+        cleanup=dict(_STOPPED_RECEIPT),
+        artifacts='{"messages": []}',
+        session_dir="/s/launch-1",
+        launch_started=True,
+        expire_reason=None,
+        expire_completed=False,
     )
 
     async def prepare_launch(launch: int, *, timeout: float) -> None:
@@ -1741,6 +1746,8 @@ def _agent_and_stopped_launch(**state: Any) -> tuple[OpenCodeAgent, SimpleNamesp
         "inspect_conversation": AsyncMock(return_value=None),
         "set_conversation_aside": AsyncMock(),
         "execute": AsyncMock(),
+        # No rollout stop's marker is in the stopped launch's directory.
+        "rollout_stop_requested": AsyncMock(return_value=False),
         "require_session": lambda: session,
         "reprompted_conversation": True,
         "harness_session_id": "ses_1",
@@ -1864,4 +1871,37 @@ async def test_a_preparation_that_fails_within_the_budget_still_fails_the_activa
         await agent._run_launches(
             state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=time.monotonic() + 60
         )
+    state.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [{"expire_reason": "task_ended", "expire_completed": True}, {"expire_reason": "budget"}, {"marker": True}],
+    ids=["task-ended", "with-reason", "marker-only"],
+)
+async def test_a_launch_a_checkpoint_stopped_is_not_relaunched_after_a_rollout_stop(stop: dict) -> None:
+    # A rollout stop (POST /rollouts/{rollout_id}/stop) that reached the launch a checkpoint stopped: a relaunch would
+    # rearm the session and forget it, so the run ends with that launch, as at its time limit.
+    named = {key: value for key, value in stop.items() if key != "marker"}
+    agent, state, session = _agent_and_stopped_launch(
+        rollout_stop_requested=AsyncMock(return_value=stop.get("marker", False))
+    )
+    vars(session).update(named)
+
+    await agent._run_launches(state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=None)
+
+    state.prepare_launch.assert_not_awaited()
+    state.inspect_conversation.assert_not_awaited()
+    _assert_reported_as_a_timeout_of_the_stopped_launch(state, session)
+    # A stop that names its reason is known without looking for its marker.
+    assert state.rollout_stop_requested.await_count == (0 if named else 1)
+
+
+async def test_a_rollout_stop_while_a_checkpoint_stopped_a_launch_before_its_harness_started_fails_it() -> None:
+    agent, state, session = _agent_and_stopped_launch()
+    vars(session).update(cleanup=None, expire_reason="task_ended", expire_completed=True)
+
+    with pytest.raises(RuntimeError, match="not relaunched past the stop"):
+        await agent._run_launches(state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=None)
+    state.prepare_launch.assert_not_awaited()
     state.execute.assert_not_awaited()

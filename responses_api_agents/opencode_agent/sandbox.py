@@ -31,6 +31,7 @@ from nemo_gym.agents import (
     prefer_oom_kill_setup,
     shell_assignments,
 )
+from nemo_gym.agents.utils.supervisor_client import EXPIRE_REQUEST_FILE
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult, read_text, stage_media, upload_text
@@ -61,6 +62,9 @@ MODEL_RELAY_SCRIPT = HARNESS_RUNNER_SCRIPT.with_name("model_relay.mjs")
 RELAY_RUNTIME_ENV = {"BUN_BE_BUN": "1"}
 RELAY_ENDPOINT_FILE = "relay-endpoint.json"
 RELAY_STATUS_FILE = "relay-status.json"
+
+# What a launch a rollout stop ended before OpenCode saved a conversation leaves to report: a run with no messages.
+EMPTY_EXPORT = json.dumps({"messages": []})
 
 
 class UnparsableConversationError(Exception):
@@ -294,6 +298,23 @@ class OpenCodeSandboxSession(AgentSessionState):
                 "OpenCode session was restored from a checkpoint and has not been re-bound to a sandbox"
             )
         return self.session
+
+    async def rollout_stop_requested(self, *, timeout: float) -> bool:
+        """Whether the marker of a rollout stop (POST /rollouts/{rollout_id}/stop) is in the current launch's directory.
+
+        The supervisor never deletes the expire file, so it shows a stop that named neither a reason nor
+        ``completed`` until a relaunch moves to a new directory. A check that cannot answer says no.
+        """
+        marker = quote(f"{self.session.session_dir}/{EXPIRE_REQUEST_FILE}")
+        try:
+            async with asyncio.timeout(timeout):
+                result = await self.session.sandbox.exec(
+                    f"if [ -e {marker} ]; then echo present; else echo absent; fi", cwd="/", timeout_s=timeout
+                )
+        except Exception:
+            LOG.warning("Could not check the stopped OpenCode launch for a rollout stop", exc_info=True)
+            return False
+        return result.return_code == 0 and not result.error_type and (result.stdout or "").strip() == "present"
 
     async def prepare_launch(self, launch: int, *, timeout: float) -> None:
         """Rearm the supervisor in ``launch-K`` under the session root, keeping the conversation in the root."""
@@ -819,6 +840,9 @@ class OpenCodeSandboxSession(AgentSessionState):
         try:
             await self.snapshot(directory, timeout)
         except NoRootSessionError as error:
+            if self.session.expired:
+                # A rollout stop ended OpenCode before it saved a conversation: an empty run, as at its deadline.
+                return EMPTY_EXPORT
             if self._launch_failed():
                 raise await self._nothing_captured(str(error)) from None
             error = RuntimeError(f"OpenCode transcript capture failed: {error}")
@@ -830,6 +854,9 @@ class OpenCodeSandboxSession(AgentSessionState):
                 raise RuntimeError(format_error_message(str(error), stderr=self.stderr)) from error
             raise
         if self._launch_failed() and not (directory / "export.json").exists():
+            if self.session.expired:
+                # A rollout stop ended OpenCode, or kept it from starting, before it saved anything.
+                return EMPTY_EXPORT
             raise await self._nothing_captured("OpenCode sandbox runner returned no valid result: no session database")
         # Messages that predate this activation (earlier activations, an imported prefix) are history, not output.
         scoped = self.is_continuation or bool(self.message_ids)

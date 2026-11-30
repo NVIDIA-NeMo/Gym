@@ -129,6 +129,17 @@ create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
 task files must use a Resources-owned sandbox. Missing access and provider is an
 error, never a fallback to local execution.
 
+An EnvironmentServer can stop a run in flight with `POST /rollouts/{rollout_id}/stop`,
+as `single_agent_turn` does with `end_on_task_state` once the episode's task has ended.
+The supervisor ends OpenCode as at its time limit, and the reply is built from what
+OpenCode saved, as for a timeout, with `metadata.ng_rollout_stop` recording the stop;
+a stop that says the task has ended (`"completed": true`) answers `status: completed`.
+As at the time limit, a step the stop cut short (at a task's end, the step whose tool
+call ended it) has no stored usage, so the reply has none (see `model_call_usage_unavailable`
+below). A stop before OpenCode saved anything, or before its launch, answers with no output.
+With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
+checkpoint stopped is not relaunched after a rollout stop: its output is the reply.
+
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
 server's host; `model_and_tools` also allows the host of each MCP grant. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
