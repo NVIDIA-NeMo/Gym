@@ -949,6 +949,8 @@ class _CaptureMiddleware:
             capture_context = CaptureContext(
                 capture_key=rollout_id,
                 model_call_id=model_call_id,
+                client_session_id=session_id,
+                client_assistant_message_id=client_assistant_message_id,
                 token_sink=token_sink,
                 lineage_store=self._capture_ledger if self._external_staging else self._lineage_store,
                 delta_records=self._delta_records,

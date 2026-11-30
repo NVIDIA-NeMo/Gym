@@ -98,6 +98,7 @@ from responses_api_agents.codex_agent.observability import (
     parse_codex_observations,
     parse_codex_usage,
     read_codex_observations,
+    terminal_message_id,
 )
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
@@ -1665,7 +1666,29 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
             },
         )
+        native_id = terminal_message_id(
+            state.native_transcript,
+            rendered_messages=[
+                event["item"].get("text") or ""
+                for event in parse_events
+                if event.get("type") == "item.completed"
+                and isinstance(event.get("item"), dict)
+                and event["item"].get("type") == "agent_message"
+            ],
+        )
+        if native_id is not None:
+            from nemo_gym.agents import captured_terminal_response_id
 
+            identity = await captured_terminal_response_id(
+                server_client=self.server_client,
+                capture_key=state.request.episode_id.capture_key,
+                model_ref=self.config.model_server,
+                invocation_id=invocation_id,
+                native_message_id=native_id,
+                message_kind="output",
+            )
+            if identity is not None:
+                response = response.model_copy(update={"terminal_response_id": identity})
         response = self.report_rollout_stop(response, state.session)
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.

@@ -543,6 +543,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 )
             stage = "return"
 
+        if agent_response is not None and agent_response.terminal_response_id is not None:
+            # The adapter owns this identity. A verifier need not echo it and
+            # cannot substitute its own model call for the graded agent reply.
+            same_response = (
+                verification.response.id == agent_response.id and verification.response.output == agent_response.output
+            )
+            verification = verification.model_copy(
+                update={"terminal_response_id": agent_response.terminal_response_id if same_response else None}
+            )
+
         # Every path ends here, at the return stage.
         # Record the result so a restore never runs a state-changing verification twice,
         # and park before the final cleanup, so a replacement restored here does not end before resume.

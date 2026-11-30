@@ -3571,3 +3571,28 @@ def test_lineage_add_entry_indexes_responses_function_call_ids():
     ]
     resolved = lineage.resolve(echoed)
     assert resolved.status == ParentResolutionStatus.RESOLVED and resolved.match.model_call_id == "c-fc"
+
+
+def test_external_capture_keeps_request_message_labels_without_diagnostic_logging(tmp_path):
+    seen = []
+
+    class Peek(_CapturingModel):
+        async def responses(self, request: Request, body=Body()) -> NeMoGymResponse:
+            context = current_capture_context()
+            seen.append((context.client_session_id, context.client_assistant_message_id))
+            return _training_response("hi")
+
+    server_client = MagicMock(spec=ServerClient, global_config_dict=_external_mode(tmp_path))
+    server_client.assistant_message_header.return_value = b"x-assistant-message-id"
+    model = Peek(
+        config=BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name="srv"),
+        server_client=server_client,
+    )
+    with TestClient(model.setup_webserver()) as client:
+        response = client.post(
+            "/ng-rollout/labels-r0/training-token-capture/v1/responses",
+            json={"input": "hi"},
+            headers={"x-session-id": "session-root", "x-assistant-message-id": "message-root"},
+        )
+    assert response.status_code == 200, response.text
+    assert seen == [("session-root", "message-root")]

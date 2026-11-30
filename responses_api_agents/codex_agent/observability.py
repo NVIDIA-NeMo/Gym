@@ -169,6 +169,50 @@ def _parent_thread(metadata: dict) -> str | None:
     return None
 
 
+def terminal_message_id(transcript: str | None, *, rendered_messages: list[str]) -> str | None:
+    """The provider message ID retained by the root session, excluding child rollouts.
+
+    Codex 0.144.4 records OutputItemDone's ResponseItem in its native rollout
+    (core/src/stream_events_utils.rs at 8c68d4c87dc54d38861f5114e920c3de2efa5876).
+    CLI presentation IDs are a different namespace and cannot establish this join.
+    """
+    sessions = _session_transcripts(transcript)
+    if not sessions or len({metadata["id"] for metadata, _ in sessions}) != len(sessions):
+        return None
+    roots = [text for metadata, text in sessions if _parent_thread(metadata) is None]
+    if len(roots) != 1:
+        return None
+    messages = []
+    for line in _jsonl_lines(roots[0]):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        item = event.get("payload")
+        if event.get("type") == "response_item" and isinstance(item, dict):
+            if item.get("type") == "message" and item.get("role") == "assistant":
+                messages.append(item)
+    # Native identity chooses the provider reply. This comparison only rejects
+    # a stale/truncated CLI stream that did not render that same root history.
+    native_text = []
+    for message in messages:
+        parts = message.get("content")
+        if not isinstance(parts, list) or any(
+            not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts
+        ):
+            return None
+        native_text.append("".join(part["text"] for part in parts))
+    if not rendered_messages or native_text != rendered_messages:
+        return None
+    final = messages[-1] if messages else {}
+    identity = final.get("id")
+    if not isinstance(identity, str) or not identity or final.get("phase") not in (None, "final_answer"):
+        return None
+    return identity if sum(message.get("id") == identity for message in messages) == 1 else None
+
+
 def _child_status(transcript: str) -> Literal["completed", "incomplete", "unknown"]:
     status = "unknown"
     for line in _jsonl_lines(transcript):

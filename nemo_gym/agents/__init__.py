@@ -111,11 +111,13 @@ if TYPE_CHECKING:
         stop_and_confirm_cleanup,
     )
     from nemo_gym.agents.utils.task_timeout import AGENT_TIMEOUT_METADATA_KEY, resolve_agent_timeout
+    from nemo_gym.agents.utils.terminal_response import captured_terminal_response_id
 
 
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "captured_terminal_response_id": "utils.terminal_response",
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",
     "AGENT_EPISODE_STEP_LIMIT_HEADER": "base_responses_api_agent",

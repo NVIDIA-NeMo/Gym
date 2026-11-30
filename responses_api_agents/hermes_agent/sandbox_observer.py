@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from collections.abc import Iterable
 from contextvars import ContextVar
 from copy import deepcopy
@@ -103,8 +104,16 @@ class SandboxHermesObserver:
         self._summary_usage_unknown = False
         self._summary_details_unknown = False
         self._gaps: list[dict[str, Any]] = []
+        self._terminal_ids = False
+        # Retain only the current root message, not another copy of every turn
+        # or child transcript. Provider identity arrives through normalize_response.
+        self._stored_message: tuple[dict[str, Any], dict[str, Any], str] | None = None
+        self._response_counts: Counter[str] = Counter()
 
-    def instrument(self, agent: Any, *, capture_summaries: bool = False) -> "SandboxHermesObserver":
+    def instrument(
+        self, agent: Any, *, capture_summaries: bool = False, terminal_response_ids: bool = False
+    ) -> "SandboxHermesObserver":
+        self._terminal_ids = terminal_response_ids
         if capture_summaries:
             import agent.context_compressor as compressor
 
@@ -146,6 +155,8 @@ class SandboxHermesObserver:
         self._chain_callback(agent, "tool_complete_callback", self._tool_completed, invocation_id)
         self._wrap_tool_execution(agent, invocation_id)
         self._wrap_model_calls(agent, invocation_id)
+        if self._terminal_ids and invocation_id == "root":
+            agent._gym_on_assistant_message = self._remember_assistant_message
         self._wrap_compaction(agent, invocation_id)
 
         children = getattr(agent, "_active_children", None)
@@ -219,6 +230,8 @@ class SandboxHermesObserver:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
                             response_ids.append(response_id)
+                        if self._terminal_ids and invocation_id == "root":
+                            self._response_counts[response_id] += 1
                 else:
                     self._gap("model_response_id_unavailable", invocation_id)
             except Exception as error:
@@ -226,6 +239,22 @@ class SandboxHermesObserver:
             return response
 
         agent._interruptible_api_call = call
+
+    @staticmethod
+    def _answer_fields(message: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: message[key]
+            for key in ("content", "api_content", "reasoning", "reasoning_content", "reasoning_details", "tool_calls")
+            if key in message
+        }
+
+    def _remember_assistant_message(self, message: dict[str, Any], response_id: str | None) -> None:
+        with self._lock:
+            self._stored_message = (
+                (message, deepcopy(self._answer_fields(message)), response_id)
+                if isinstance(response_id, str) and response_id
+                else None
+            )
 
     def _wrap_compaction(self, agent: Any, invocation_id: str) -> None:
         original = getattr(agent, _COMPACTION_METHOD, None)
@@ -402,6 +431,22 @@ class SandboxHermesObserver:
             messages = result.get("messages") or []
             start = self._continuation_start(invocation_id, messages)
             result["messages"] = [*self._history[invocation_id][0], *messages[start:]]
+        if self._terminal_ids and invocation_id == "root":
+            result.pop("terminal_response_id", None)
+            final = next(
+                (message for message in reversed(result.get("messages") or []) if message.get("role") == "assistant"),
+                None,
+            )
+            with self._lock:
+                binding = self._stored_message
+                if binding is not None:
+                    message, snapshot, response_id = binding
+                    if (
+                        message is final
+                        and self._answer_fields(final) == snapshot
+                        and self._response_counts[response_id] == 1
+                    ):
+                        result["terminal_response_id"] = response_id
         return result
 
     def _continuation_start(self, invocation_id: str, messages: list[dict[str, Any]]) -> int:

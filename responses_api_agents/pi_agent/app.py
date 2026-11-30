@@ -277,6 +277,26 @@ fi
     return bootstrap + f"mkdir -p {paths}"
 
 
+def _terminal_response_id(terminal: dict[str, Any], *, rendered_message: dict[str, Any] | None) -> str | None:
+    """Keep the provider ID on Pi's final root assistant, never a retry or helper."""
+    messages = terminal.get("messages")
+    if terminal.get("willRetry") is True or not isinstance(messages, list):
+        return None
+    assistants = [message for message in messages if isinstance(message, dict) and message.get("role") == "assistant"]
+    if not assistants or assistants[-1].get("stopReason") in ("error", "aborted"):
+        return None
+    identity = assistants[-1].get("responseId")
+    if not isinstance(identity, str) or not identity:
+        return None
+    if (
+        rendered_message is None
+        or rendered_message.get("responseId") != identity
+        or rendered_message.get("content") != assistants[-1].get("content")
+    ):
+        return None
+    return identity if sum(message.get("responseId") == identity for message in assistants) == 1 else None
+
+
 def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | None]]:
     if isinstance(stdout, bytes):
         stdout = stdout.decode(errors="replace")
@@ -1462,6 +1482,12 @@ class PiAgent(SimpleResponsesAPIAgent):
             created_at=int(time()),
             model=self.config.model,
             object="response",
+            terminal_response_id=_terminal_response_id(
+                terminal,
+                rendered_message=next(
+                    (message for message in reversed(messages) if message.get("role") == "assistant"), None
+                ),
+            ),
             # Verifiers see Gym's MCP naming; the model's own names stay in the observations and model calls.
             output=[
                 item.model_copy(update={"name": _gym_mcp_tool_name(item.name, list(mcp_servers))})

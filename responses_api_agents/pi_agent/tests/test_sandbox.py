@@ -18,6 +18,7 @@ import sys
 import threading
 import zlib
 from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import monotonic
@@ -302,6 +303,34 @@ def activate_over_http(sandbox, client, items) -> dict:
 
 def staged_attachments(sandbox, payload) -> list[bytes]:
     return [sandbox.files[arg[1:]] for arg in payload["command"] if arg.startswith("@")]
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "ambiguous", "retry", "stale"])
+def test_sat_terminal_id_belongs_to_the_rendered_root_message(setup, damage):
+    agent, sandbox = setup
+    rows = [json.loads(line) for line in events().splitlines()]
+    messages = [event["message"] for _, event in rows if event["type"] == "message_end"]
+    rows[-1][1]["messages"] = deepcopy(messages)
+    if damage == "missing":
+        rows[-1][1]["messages"][-1].pop("responseId")
+    elif damage == "ambiguous":
+        rows[-1][1]["messages"].insert(0, deepcopy(messages[-1]))
+    elif damage == "retry":
+        rows[-1][1]["willRetry"] = True
+    elif damage == "stale":
+        rows[-1][1]["messages"][-1]["responseId"] = "different-root"
+    sandbox.events = "\n".join(json.dumps(row) for row in rows)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        response = client.post("/ng-rollout/pi-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        assert response.json().get("terminal_response_id") == ("call-2" if damage is None else None)
+        assert response.json()["id"] != "call-2"
+        assert response.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        assert (
+            client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).status_code
+            == 200
+        )
 
 
 def test_gzip_rejects_local_execution_before_calling_resources(setup):

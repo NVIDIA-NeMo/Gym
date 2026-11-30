@@ -239,3 +239,85 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     assert tool["timing_source"] == "executor"
     assert tool["completed_at"] == before_callback["completed_at"] and tool["duration_ms"] >= 0
     assert tool["status"] == "completed"
+
+
+@pytest.mark.parametrize("damage", [None, "child", "retry", "missing", "duplicate", "edited", "copied", "bookkeeping"])
+def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
+    from openai.types.chat import ChatCompletion
+
+    from responses_api_agents.hermes_agent.model_kwargs import configure_model_calls
+
+    def reply(identity, text):
+        return ChatCompletion.model_validate(
+            {
+                "id": identity,
+                "object": "chat.completion",
+                "created": 0,
+                "model": "policy",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+            }
+        )
+
+    class Agent(_Agent):
+        api_mode = "chat_completions"
+
+        def __init__(self):
+            super().__init__()
+            self.transport = SimpleNamespace(
+                normalize_response=lambda response: SimpleNamespace(
+                    content=response.choices[0].message.content,
+                    provider_data={},
+                )
+            )
+            self.response = reply("root-reply", "42")
+
+        def _build_api_kwargs(self, messages, tools_for_api=None):
+            return {}
+
+        def _build_assistant_message(self, normalized, finish_reason):
+            return {"role": "assistant", "content": normalized.content}
+
+        def _handle_max_iterations(self, messages, count):
+            return ""
+
+        def _get_transport(self, api_mode=None):
+            return self.transport
+
+        def _interruptible_api_call(self, kwargs):
+            return self.response
+
+    agent = Agent()
+    configure_model_calls(agent, preserve_reasoning_history=False)
+    observer = SandboxHermesObserver().instrument(agent, terminal_response_ids=True)
+    if damage == "retry":
+        agent.response = reply("discarded-retry", "discard me")
+        agent._interruptible_api_call({})
+        agent.response = reply("root-reply", "42")
+    response = agent._interruptible_api_call({})
+    if damage == "duplicate":
+        agent._interruptible_api_call({})
+    if damage == "missing":
+        response.id = ""
+    normalized = agent._get_transport().normalize_response(response)
+    assert normalized is not response.choices[0].message
+    message = agent._build_assistant_message(normalized, "stop")
+    if damage == "child":
+        child = Agent()
+        child.response = reply("later-child", "child answer")
+        agent._active_children.append(child)
+        child_response = child._interruptible_api_call({})
+        child._build_assistant_message(child._get_transport().normalize_response(child_response), "stop")
+    elif damage == "edited":
+        message["content"] = "A stitched answer"
+    elif damage == "copied":
+        message = dict(message)
+    elif damage == "bookkeeping":
+        message.update(timestamp=123, db_message_id=456)
+    result = {"messages": [message], "completed": True}
+    restored = observer.restore_messages(result)
+    assert restored.get("terminal_response_id") == (
+        None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply"
+    )
+    assert "gym_response_id" not in message
+    assert result == {"messages": [message], "completed": True}
+    assert observer._stored_message is None or observer._stored_message[0] is not response.choices[0].message

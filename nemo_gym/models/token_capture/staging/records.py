@@ -635,6 +635,11 @@ class CallRecord(_DigestWireModel, OmitsAbsentIdentity):
     # version: the manifest route serializes it on every row, and a framework whose Gym predates the
     # column rejects each row (``extra="forbid"``) as ``invalid_manifest_row``, as with ``source_capture_key``.
     finish_reason: StrictStr | None = None
+    # Native request labels preserve the reply-to-serving join without diagnostic
+    # request/response capture. Serving and consuming processes use the same schema.
+    client_session_id: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
+    client_assistant_message_id: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
+    response_message_ids: list[StrictStr] = Field(default_factory=list, exclude_if=lambda value: not value)
     # The agent instance the request URL named and its agent kind, omitted for an unnamed agent,
     # and the model server that served the call. None of them is part of the staging digest.
     agent_instance: Identifier | None = None

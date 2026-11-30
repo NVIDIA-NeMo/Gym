@@ -817,6 +817,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             rollout_id=state.request.episode_id.capture_key,
             mcp_accesses=mcp_accesses,
         )
+        payload["terminal_response_ids"] = True
         timeout = self._agent_timeout_sec(body)
         timed_out = False
         started = monotonic()
@@ -865,6 +866,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
+        terminal_response_id = result.get("terminal_response_id")
+        if isinstance(terminal_response_id, str) and terminal_response_id:
+            response = response.model_copy(update={"terminal_response_id": terminal_response_id})
         response = self.report_outcome(response, result)
         if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
             response = response.model_copy(update={"status": "incomplete", "error": None})

@@ -69,6 +69,37 @@ from nemo_gym.trajectory import AgentObservationBundle, TrajectoryRecord
 from tests.helpers.single_agent_turn import _agent_response, _Client, _environment_server, _request, _Response
 
 
+@pytest.mark.parametrize(
+    "verification", ["echo", "drops_declaration", "foreign_declaration", "replaces_id", "replaces_output"]
+)
+async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(verification):
+    environment, client = _environment_server()
+    agent_reply = _agent_response().model_copy(update={"terminal_response_id": "served-parent"})
+    client.responses[2] = _Response(agent_reply.model_dump(mode="json"))
+    payload = orjson.loads(client.responses[4].body)
+    payload["response"] = agent_reply.model_dump(mode="json")
+    if verification == "drops_declaration":
+        payload["response"].pop("terminal_response_id")
+    elif verification == "foreign_declaration":
+        payload["terminal_response_id"] = "verifier-helper"
+    elif verification == "replaces_id":
+        payload["response"]["id"] = "different-wrapper"
+    elif verification == "replaces_output":
+        payload["response"]["output"] = []
+    client.responses[4] = _Response(payload)
+    episode = await environment.run_request(_request())
+    wire = episode.model_dump(mode="json")["result"]
+    if verification.startswith("replaces"):
+        assert "terminal_response_id" not in wire
+    else:
+        assert wire["terminal_response_id"] == "served-parent"
+    assert wire["response"]["id"] == payload["response"]["id"]
+    assert wire["reward"] == 1.0
+    submitted = next(kwargs["json"] for _, path, kwargs in client.calls if path == "/verify")
+    assert submitted["response"]["id"] == agent_reply.id
+    assert submitted["response"]["output"] == agent_reply.model_dump(mode="json")["output"]
+
+
 def test_module_exports_app_for_multi_worker_import(monkeypatch: pytest.MonkeyPatch) -> None:
     worker_app = object()
     monkeypatch.setattr("nemo_gym.utils.server_process.is_nemo_gym_fastapi_entrypoint", lambda _: True)
