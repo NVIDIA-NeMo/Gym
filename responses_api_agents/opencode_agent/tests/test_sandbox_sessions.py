@@ -3054,7 +3054,7 @@ async def test_model_sidecar_rejects_unseeded_local_calls(setup):
 async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_capture):
     agent, sandbox = setup
     agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
-    from nemo_gym.core.episode_context import skip_token_capture_context
+    from nemo_gym.core import skip_token_capture_context
 
     agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
     with skip_token_capture_context(skip_capture):
