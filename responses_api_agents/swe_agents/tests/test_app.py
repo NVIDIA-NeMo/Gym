@@ -3959,23 +3959,26 @@ class TestNamedFailureOnTheResponse:
         assert result.failure_reason
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error_kind", "kind"), [("max_iteration", AGENT_LIMIT), ("context_window", MODEL_CONTEXT_LIMIT)]
+    )
     @pytest.mark.parametrize(("resolved", "reward"), [(False, 0.0), (True, 1.0)], ids=["unresolved", "resolved"])
-    async def test_agent_limit_masks_only_a_resolved_run(
-        self, tmp_path: Path, monkeypatch, resolved: bool, reward: float
+    async def test_agent_limit_counts_the_measured_reward(
+        self, tmp_path: Path, monkeypatch, error_kind: str, kind: str, resolved: bool, reward: float
     ) -> None:
         params = _make_instance_config(str(tmp_path), debug=False)
-        params.metrics_fpath.write_text(json.dumps({"agent_error_kind": "max_iteration", "patch_exists": True}))
+        params.metrics_fpath.write_text(json.dumps({"agent_error_kind": error_kind, "patch_exists": True}))
         report_path = tmp_path / "report.json"
         report_path.write_text(json.dumps({params.instance_id: {"resolved": resolved}}))
         _record_model_call(params)
 
         result = await _verify_response(monkeypatch, params, str(report_path))
 
-        # The run was graded: an unresolved one is a real zero that keeps its name.
+        # The run was graded: its reward counts, resolved or not, and it keeps its name.
         assert result.reward == reward
-        assert result.mask_sample is resolved
-        assert result.instance_config.mask_sample is resolved
-        assert result.failure_kind == AGENT_LIMIT
+        assert result.mask_sample is False
+        assert result.instance_config.mask_sample is False
+        assert result.failure_kind == kind
         assert result.failure_reason
 
 
@@ -3992,10 +3995,10 @@ class TestNamedFailureOnTheResponse:
         ({"agent_command_failed": True, "agent_timed_out": True}, (AGENT_TIMEOUT, True)),
         ({"agent_command_failed": True, "oom_killed": True}, (PROVIDER_OOM_KILLED, True)),
         ({"agent_command_failed": True}, (AGENT_COMMAND_FAILED, True)),
-        # A limit was measured: it masks a resolved run only, and an unresolved one keeps its name and its zero.
-        ({"agent_error_kind": "max_iteration", "resolved": True}, (AGENT_LIMIT, True)),
+        # A run that reached a limit was measured: it keeps its name, and its reward counts, resolved or not.
+        ({"agent_error_kind": "max_iteration", "resolved": True}, (AGENT_LIMIT, False)),
         ({"agent_error_kind": "max_iteration", "resolved": False}, (AGENT_LIMIT, False)),
-        ({"agent_error_kind": "context_window", "resolved": True}, (MODEL_CONTEXT_LIMIT, True)),
+        ({"agent_error_kind": "context_window", "resolved": True}, (MODEL_CONTEXT_LIMIT, False)),
         ({"agent_error_kind": "context_window", "resolved": False}, (MODEL_CONTEXT_LIMIT, False)),
         ({"agent_error_kind": "stuck_in_loop", "resolved": False}, None),
         ({"agent_error_kind": "other", "resolved": True}, None),

@@ -336,7 +336,7 @@ class SWEBenchMetrics(BaseModel):
     patch_exists: Optional[bool] = None
     model_patch: Optional[str] = None
 
-    # Failure-mode signals used to decide mask_sample downstream.
+    # Failure-mode signals that name the failure_kind and decide mask_sample.
     agent_error_kind: Optional[str] = None
     agent_timed_out: Optional[bool] = None
     eval_timed_out: Optional[bool] = None
@@ -380,8 +380,7 @@ def _named_failure(metrics: SWEBenchMetrics, *, model_acted: bool) -> tuple[str,
     A sample is masked when its reward was not measured. Those failures come first, so a run that also hit an
     agent limit is not reported as a measured policy failure. A failed agent command is the provider's when
     nothing the model chose had run (``model_acted`` is false), and has its own kind otherwise. A run that
-    reached its iteration limit or context window was measured: unresolved, its zero counts and keeps the name;
-    resolved, it is masked, because a resolved patch from an agent that never finished is accidental.
+    reached its iteration limit or context window was measured: it keeps the name, and its reward counts.
     """
     if metrics.eval_launch_failed:
         return PROVIDER_UNAVAILABLE, "The evaluation container failed before its startup marker", True
@@ -398,9 +397,9 @@ def _named_failure(metrics: SWEBenchMetrics, *, model_acted: bool) -> tuple[str,
     if metrics.agent_command_failed:
         return AGENT_COMMAND_FAILED, "The agent command failed after the model acted, and left no output", True
     if metrics.agent_error_kind == "max_iteration":
-        return AGENT_LIMIT, "The agent reached its maximum number of iterations", bool(metrics.resolved)
+        return AGENT_LIMIT, "The agent reached its maximum number of iterations", False
     if metrics.agent_error_kind == "context_window":
-        return MODEL_CONTEXT_LIMIT, "The conversation exceeded the model's context window", bool(metrics.resolved)
+        return MODEL_CONTEXT_LIMIT, "The conversation exceeded the model's context window", False
     return None
 
 

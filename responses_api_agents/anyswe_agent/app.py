@@ -157,17 +157,9 @@ def _classify_agent_error(error: str) -> Optional[str]:
     return "other" if text.strip() else None
 
 
-def _should_mask_sample(
-    resolved: bool,
-    agent_error_kind: Optional[str],
-    agent_timed_out: bool,
-    error_kind: Optional[str],
-) -> bool:
-    return bool(
-        (resolved and agent_error_kind in ("max_iteration", "context_window"))
-        or agent_timed_out
-        or error_kind in ("eval_timeout", "sandbox")
-    )
+def _should_mask_sample(agent_timed_out: bool, error_kind: Optional[str]) -> bool:
+    """Whether the reward does not count: the agent or the evaluation timed out, or the sandbox failed."""
+    return bool(agent_timed_out or error_kind in ("eval_timeout", "sandbox"))
 
 
 RUNTIME_MISSING = "anyswe_agent:runtime_missing"
@@ -193,16 +185,18 @@ def _setup_command_failed(result: Any) -> bool:
     return result.return_code != 0
 
 
-def _masked_failure_kind(
-    resolved: bool,
+def _failure_kind(
     agent_error_kind: Optional[str],
     agent_timed_out: bool,
     error_kind: Optional[str],
     sandbox_failure_kind: Optional[str] = None,
 ) -> Optional[str]:
-    """The ``failure_kind`` of a masked sample, or None when ``_should_mask_sample`` does not mask it.
+    """The ``failure_kind`` of a run, or None when it has no named failure.
 
-    A sandbox failure keeps the kind its event carried and is a ``provider_unavailable`` otherwise.
+    The failures ``_should_mask_sample`` masks come first, so a run that also hit an agent limit is not reported as
+    a measured policy failure. A sandbox failure keeps the kind its event carried and is a ``provider_unavailable``
+    otherwise. A run that reached its iteration limit or context window was measured: it keeps the name, and its
+    reward counts.
     """
     if error_kind == "sandbox":
         return sandbox_failure_kind or PROVIDER_UNAVAILABLE
@@ -210,9 +204,9 @@ def _masked_failure_kind(
         return AGENT_TIMEOUT
     if error_kind == "eval_timeout":
         return "anyswe_agent:eval_timeout"
-    if resolved and agent_error_kind == "max_iteration":
+    if agent_error_kind == "max_iteration":
         return AGENT_LIMIT
-    if resolved and agent_error_kind == "context_window":
+    if agent_error_kind == "context_window":
         return MODEL_CONTEXT_LIMIT
     return None
 
@@ -980,11 +974,9 @@ class AnySweAgent(SimpleResponsesAPIAgent):
                 (params.persistent_dir / "eval_error.txt").write_text(repr(exc))
 
         eval_timed_out = error_kind == "eval_timeout"
-        mask_sample = _should_mask_sample(resolved, agent_error_kind, agent_timed_out, error_kind)
-        failure_kind = _masked_failure_kind(
-            resolved, agent_error_kind, agent_timed_out, error_kind, sandbox_failure_kind
-        )
-        # The reason names the same failure as the kind, in the precedence _masked_failure_kind uses.
+        mask_sample = _should_mask_sample(agent_timed_out, error_kind)
+        failure_kind = _failure_kind(agent_error_kind, agent_timed_out, error_kind, sandbox_failure_kind)
+        # The reason names the same failure as the kind, in the precedence _failure_kind uses.
         if error_kind == "sandbox":
             failure_reason = sandbox_failure_reason or "the sandbox failed during the eval command"
         elif agent_timed_out:
@@ -992,7 +984,7 @@ class AnySweAgent(SimpleResponsesAPIAgent):
         elif error_kind == "eval_timeout":
             failure_reason = eval_timeout_reason or f"the eval run timed out after {params.swebench_tests_timeout}s"
         elif failure_kind is not None:
-            failure_reason = f"the resolved run ended with {agent_error_kind}"
+            failure_reason = f"the agent run ended with {agent_error_kind}"
         else:
             failure_reason = None
         update_metrics(
