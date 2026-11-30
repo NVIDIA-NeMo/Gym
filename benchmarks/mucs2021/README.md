@@ -65,7 +65,7 @@ that publishes them next to the primary group.
 | `wer`, `twer` | Normal and transliterated WER of the language, in percent: the summed errors over the summed reference words of the non-empty references (the release's utterance-weighted average). Omitted when the group has no reference words |
 | `wer_errors`, `twer_errors`, `ref_words` | The pooled counts behind them |
 | `scored_entries`, `skipped_empty_references` | Rows scored and rows skipped for an empty reference |
-| `no_answer` | Percent of rows with an empty generation, from this metric's own counter: the full share. The other `audio_eval` metrics publish `BaseMetrics`' `no_answer` divided by two, the documented legacy half-rate scaling convention; it is not applied here (the choice is open for review) |
+| `no_answer` | Percent of rows with an empty generation, from this metric's own counter: the true share |
 | `num_entries`, `avg_tokens`, `gen_seconds` | Common `BaseMetrics` fields; `avg_tokens` and `gen_seconds` appear only when the rollouts carry token counts and timestamps |
 
 ## Run

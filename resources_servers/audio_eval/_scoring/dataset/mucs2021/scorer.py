@@ -86,9 +86,7 @@ class MUCS2021Evaluator(BaseEvaluator):
 class MUCS2021Metrics(BaseMetrics):
     """Corpus WER/tWER matching the official per-utterance weighted sum.
 
-    ``no_answer`` is this class's own counter: the full percentage of empty generations. The other ``audio_eval``
-    metrics publish ``BaseMetrics``' ``no_answer`` divided by two (the documented legacy half-rate scaling
-    convention); that scaling is deliberately not applied here.
+    ``no_answer`` is this class's own counter: the percentage of empty generations.
     """
 
     def __init__(self, compute_no_answer: bool = True, max_k: int = 1):
