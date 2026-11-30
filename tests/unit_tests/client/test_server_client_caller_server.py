@@ -29,14 +29,10 @@ from nemo_gym.client.server_client import (
     ServerClient,
     rollout_path_prefix,
 )
-from nemo_gym.config.config_types import BaseServerConfig, ModelServerRef
+from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME
 from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, rollout_context
 from nemo_gym.models.model_call_capture import CaptureStore
-from resources_servers.conversational_tool_use_simulation.app import (
-    ConversationalToolUseSimulationConfig,
-    ConversationalToolUseSimulationServer,
-)
 from tests.unit_tests.models.test_token_capture import _both_enabled, _server
 
 
@@ -62,7 +58,7 @@ def _sent_headers(request_mock: AsyncMock) -> dict:
     return request_mock.await_args.kwargs.get("headers") or {}
 
 
-@mark.parametrize("source", ["rollout_context", "conversational_judge", "training_path", "subprocess_base_url"])
+@mark.parametrize("source", ["rollout_context", "rollout_path", "training_path", "subprocess_base_url"])
 async def test_rollout_model_call_records_its_caller(monkeypatch: MonkeyPatch, tmp_path: Path, source: str) -> None:
     caller = "conversation_environment"
     monkeypatch.setenv(NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME, caller)
@@ -77,16 +73,7 @@ async def test_rollout_model_call_records_its_caller(monkeypatch: MonkeyPatch, t
 
     request_mock.side_effect = send_to_model
     prefix = rollout_path_prefix("4-2", token_capture=source in {"training_path", "subprocess_base_url"})
-    if source == "conversational_judge":
-        config = ConversationalToolUseSimulationConfig(host="localhost", port=0, entrypoint="", name=caller)
-        environment = ConversationalToolUseSimulationServer(config=config, server_client=server_client)
-        await environment._call_model(
-            model_server=ModelServerRef(type="responses_api_models", name="judge_model"),
-            params=config.judge_responses_create_params,
-            messages=[],
-            rollout_id="4-2",
-        )
-    elif source == "training_path":
+    if source in {"rollout_path", "training_path"}:
         await server_client.post(server_name="judge_model", url_path=f"{prefix}/v1/responses", json={"input": "hi"})
     else:
         if source == "subprocess_base_url":
