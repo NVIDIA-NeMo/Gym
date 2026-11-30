@@ -718,9 +718,10 @@ class TestRolloutTimeout:
         assert result.mask_sample is True
         assert result.failure_kind == "provider_unavailable"
 
-    def test_mask_stop_reasons_rejects_an_unknown_reason(self) -> None:
-        with pytest.raises(ValueError):
-            _make_config(mask_stop_reasons=["max_step"])
+    @pytest.mark.parametrize("reason", ["max_step", "answered"])
+    def test_mask_stop_reasons_rejects_non_budget_reasons(self, reason: str) -> None:
+        with pytest.raises(ValueError, match="mask_stop_reasons"):
+            _make_config(mask_stop_reasons=[reason])
 
     @pytest.mark.parametrize("mask", [{"mask_stop_reasons": ["max_steps"]}, {"mask_agent_errors": True}])
     @pytest.mark.parametrize("run_off", [{"allow_host_execution": False}, {"resources_server": None}])

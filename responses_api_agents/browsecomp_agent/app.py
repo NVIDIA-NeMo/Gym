@@ -194,7 +194,6 @@ STOP_REASON_FAILURE_KINDS = {
     "timeout": AGENT_TIMEOUT,
     "context_full": MODEL_CONTEXT_LIMIT,
     "max_output_tokens": "browsecomp_agent:max_output_tokens",
-    "answered": "browsecomp_agent:answered",
 }
 
 
