@@ -442,6 +442,36 @@ class TestAnswerOptions:
         with raises(ValidationError, match="precision"):
             MathVerifyConfig(precision=precision)
 
+    @mark.parametrize("tokens,truncated,can_grade", [(16, False, True), (17, False, False), (12, True, False)])
+    async def test_three_way_judge_checks_completion_evidence(self, config, tokens, truncated, can_grade):
+        config.verdict_mode = "yes_no_unresolved"
+        config.judge_responses_create_params.max_output_tokens = 16
+        data = _response(_msg("Judgement: yes"), truncated=truncated).model_dump()
+        data.update(
+            status="completed",
+            usage={
+                "input_tokens": 3,
+                "output_tokens": tokens,
+                "total_tokens": 3 + tokens,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+        server = _server(config, NeMoGymResponse.model_validate(data))
+        result = await server.verify(_request(_split(r"\boxed{2}")))
+        assert result.evaluation_completed is can_grade
+        assert result.mask_sample is (not can_grade)
+        assert result.reward == float(can_grade)
+
+    async def test_three_way_unparsed_rubric_masks_training(self, config):
+        config.verdict_mode = "yes_no_unresolved"
+        result = await _server(config, "inconclusive").verify(
+            _request(_split("proof"), answer_format="free", rubric=RUBRIC)
+        )
+        assert result.grading_status == "judge_unparsed" and result.correctness is None
+        assert result.evaluation_completed is False
+        assert result.mask_sample and result.instance_config["mask_sample"]
+
     async def test_partial_judge_text_is_logged_without_grading_it(self, config, tmp_path):
         config.verdict_mode = "yes_no_unresolved"
         config.generation_log_dir = str(tmp_path)
