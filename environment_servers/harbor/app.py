@@ -96,6 +96,7 @@ from nemo_gym.agents import (
     AgentSessionCapabilitiesResponse,
     OutcomeAction,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -109,6 +110,7 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     EPISODE_FAILED,
+    PROVIDER_QUOTA_EXHAUSTED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
     FailureBoundary,
@@ -1376,11 +1378,15 @@ class HarborEnvironmentServer(
         handing test.sh a half-finished sandbox and recording a real 0. In a multi-step task this ends the
         episode at the turn that failed; a verify cause is graded as before."""
         action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
+        quota_exhausted = agent_outcome_quota_exhausted(agent_response)
+        if quota_exhausted:
+            action = OutcomeAction.FAIL
         if action != OutcomeAction.VERIFY:
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                 terminal=action == OutcomeAction.FAIL,
+                failure_kind=PROVIDER_QUOTA_EXHAUSTED if quota_exhausted else None,
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,

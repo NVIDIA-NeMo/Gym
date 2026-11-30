@@ -1982,7 +1982,7 @@ def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluation
 
 def _quota_exhausted_stop(failures: Sequence[Mapping[str, Any]]) -> IncompleteEvaluationError | None:
     """The end of a run whose grading provider's quota is exhausted: nothing can be graded until it resets."""
-    exhausted = [row for row in failures if row.get("failure_kind") == PROVIDER_QUOTA_EXHAUSTED]
+    exhausted = [row for row in failures if _status_failure_kind(row) == PROVIDER_QUOTA_EXHAUSTED]
     if not exhausted:
         return None
     resets = sorted({text for row in exhausted if (text := quota_reset_text(row.get("failure_reason")))})
@@ -5177,6 +5177,9 @@ executions → not run again (left to recovery)
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
+                if _status_failure_kind(result) == PROVIDER_QUOTA_EXHAUSTED:
+                    # A spent key fails every later call too: stop at the first one instead of running out the tasks.
+                    raise _quota_exhausted_stop(store.failures()) or _quota_exhausted_stop([result])
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)

@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
+from aiohttp import ClientResponseError
 from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER
@@ -82,6 +83,33 @@ class TestCallJudge:
         # would surface as an opaque pydantic ValidationError on the error payload.
         with pytest.raises(NgFailureEvent, match="HTTP 401"):
             await _call(_client(status=401, body=b'{"error": {"code": "401"}}'))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body", "kind"),
+        [
+            (
+                422,
+                b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","param":null,"code":"422"}}',
+                "provider_quota_exhausted",
+            ),
+            (429, b'{"error": {"code": "insufficient_quota"}}', "provider_quota_exhausted"),
+            (422, b'{"error": {"code": "unprocessable_entity", "message": "bad field"}}', "judge_failed"),
+        ],
+        ids=["422-budget-exceeded", "429-insufficient-quota", "422-validation"],
+    )
+    async def test_a_spent_key_reply_stops_the_judge_without_a_retry(self, status, body, kind) -> None:
+        client = _client(status=status, body=body)
+        # As aiohttp raises it, so raise_for_status attaches the reply body.
+        client.post.return_value.raise_for_status.side_effect = ClientResponseError(
+            request_info=MagicMock(), history=(), status=status
+        )
+        with pytest.raises(NgFailureEvent) as raised:
+            await _call(client)
+
+        assert raised.value.failure_kind == kind
+        if kind == "provider_quota_exhausted":
+            assert client.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_transport_error_becomes_judge_error(self) -> None:

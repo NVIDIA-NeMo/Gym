@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AgentSeedSessionResponse,
     OutcomeAction,
     agent_outcome_policy,
+    agent_outcome_quota_exhausted,
     confirmed_policy_response_timeout,
     verification_failure_fields,
 )
@@ -43,6 +44,7 @@ from nemo_gym.config import (
 from nemo_gym.core import (
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
+    PROVIDER_QUOTA_EXHAUSTED,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
@@ -383,6 +385,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
                     # An enclosing HTTP 500 is not a provider verdict or evidence of an unexecuted request.
                     action = action if self._model_request_not_sent(agent_response) else OutcomeAction.FAIL
+            quota_exhausted = agent_outcome_quota_exhausted(agent_response)
+            if quota_exhausted:
+                action = OutcomeAction.FAIL
             if action == OutcomeAction.COUNT_AS_ZERO:
                 # Explicit policy completion is not a verifier execution.
                 report = FailureReport.model_validate(agent_response.model_extra["failure_report"])
@@ -403,7 +408,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     stage="agent",
                     failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                     terminal=action == OutcomeAction.FAIL,
-                    failure_kind=cause.failure_kind if cause else None,
+                    failure_kind=PROVIDER_QUOTA_EXHAUSTED
+                    if quota_exhausted
+                    else cause.failure_kind
+                    if cause
+                    else None,
                     partial_response=agent_response,
                     agent_observations=observations,
                     trajectory=trajectory,

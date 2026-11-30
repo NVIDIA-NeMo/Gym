@@ -2480,6 +2480,35 @@ async def test_a_grading_provider_stop_ends_the_run_without_a_retry(
         assert "resets at 2026-11-07 21:33 UTC" in str(raised.value)
 
 
+async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(runner_config, monkeypatch):
+    """A spent key fails every later call too, so the collector stops dispatching, also without require_complete."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"])
+        # The row single_agent_turn_legacy returns for an episode it failed: the kind sits in _ng_failure_kind.
+        return FakeResponse(
+            200,
+            {
+                "_ng_failure_class": "provider_quota_exhausted",
+                "_ng_failure_kind": "provider_quota_exhausted",
+                "_ng_failure_terminal": True,
+                "_ng_failure_message": "Model HTTP 422: budget_exceeded",
+                "_ng_failure_stage": "agent",
+            },
+        )
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    with pytest.raises(IncompleteEvaluationError, match="quota is exhausted") as raised:
+        await RolloutCollectionHelper().run_from_config(runner_config)
+
+    assert raised.value.failure_kind == "provider_quota_exhausted" and raised.value.exit_code == 76
+    # Rows dispatch one at a time: the two tasks after the first are never sent.
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     ("failure_class", "kind"),
     [
