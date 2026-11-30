@@ -23,9 +23,13 @@ from omegaconf import DictConfig
 from pydantic import ValidationError
 
 import nemo_gym.client.http_client as server_utils
-import nemo_gym.inference_metrics as metrics_module
+import nemo_gym.metrics.inference_metrics as metrics_module
 from nemo_gym.artifacts.exporters.wandb import WandbExporter
-from nemo_gym.inference_metrics import InferenceMetricsCollector, InferenceMetricsConfig, collect_inference_metrics
+from nemo_gym.metrics.inference_metrics import (
+    InferenceMetricsCollector,
+    InferenceMetricsConfig,
+    collect_inference_metrics,
+)
 
 
 pytest.importorskip("prometheus_client", reason="Requires prometheus-client in the Gym driver environment")

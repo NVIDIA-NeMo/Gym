@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Rollout metrics: reward profiles, pass@k and majority statistics, and the metric definitions they share."""
+"""Rollout and inference metrics: reward profiles, pass@k, majority statistics, and Prometheus sampling."""
 
 # Public API
 from typing import TYPE_CHECKING
@@ -21,6 +21,11 @@ from nemo_gym._public_api import lazy_exports
 
 
 if TYPE_CHECKING:
+    from nemo_gym.metrics.inference_metrics import (
+        InferenceMetricsCollector,
+        InferenceMetricsConfig,
+        collect_inference_metrics,
+    )
     from nemo_gym.metrics.metrics_config import Stat
     from nemo_gym.metrics.reward_profile import (
         MASK_SAMPLE_FIELD,
@@ -40,11 +45,14 @@ if TYPE_CHECKING:
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
     "AggregateMetricsMixin": "reward_profile",
+    "InferenceMetricsCollector": "inference_metrics",
+    "InferenceMetricsConfig": "inference_metrics",
     "MASK_SAMPLE_FIELD": "reward_profile",
     "RewardProfiler": "reward_profile",
     "Stat": "metrics_config",
     "add_avg_sample_std_dev": "reward_profile",
     "add_perf_metrics": "reward_profile",
+    "collect_inference_metrics": "inference_metrics",
     "compute_aggregate_metrics": "reward_profile",
     "compute_pass_majority_metrics": "reward_profile",
     "compute_subset_metrics": "reward_profile",

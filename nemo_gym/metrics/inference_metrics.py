@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Optional Prometheus sampling during rollout collection."""
+"""Optional Prometheus inference metrics sampling during rollout collection."""
 
 import asyncio
 import logging

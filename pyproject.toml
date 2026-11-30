@@ -907,8 +907,8 @@ layers = [
     "nemo_gym.eval.recovery",
     # rollouts/
     "nemo_gym.rollouts",
-    # Prometheus sampling used by rollout collection.
-    "nemo_gym.inference_metrics",
+    # Inference sampling publishes through artifacts; reward calculations remain below them.
+    "nemo_gym.metrics.inference_metrics",
     # data/
     "nemo_gym.data",
     # agents/
@@ -923,7 +923,7 @@ layers = [
     # artifacts/
     "nemo_gym.artifacts",
     # metrics/
-    "nemo_gym.metrics",
+    "nemo_gym.metrics.metrics_config : nemo_gym.metrics.reward_profile",
     # verification/
     "nemo_gym.verification",
     # trajectory/
