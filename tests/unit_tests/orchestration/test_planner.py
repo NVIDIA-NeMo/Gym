@@ -316,7 +316,7 @@ def test_a_pin_restricts_the_nodes_a_service_may_use():
 
 
 def test_a_service_that_shares_its_node_sees_only_its_gpus_and_one_that_fills_it_sees_all():
-    from nemo_gym.orchestration.api import walk_components
+    from nemo_gym.orchestration.services import walk_components
 
     config = _config(
         {
@@ -337,7 +337,7 @@ def test_a_service_that_shares_its_node_sees_only_its_gpus_and_one_that_fills_it
 
 
 def test_a_user_set_cuda_visible_devices_wins():
-    from nemo_gym.orchestration.api import walk_components
+    from nemo_gym.orchestration.services import walk_components
 
     config = _config(
         {"policy": {**_vllm(8000, tensor_parallel_size=4), "env": {"CUDA_VISIBLE_DEVICES": "lit:7"}}},
