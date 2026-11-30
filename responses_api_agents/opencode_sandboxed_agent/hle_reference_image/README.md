@@ -85,7 +85,7 @@ Offline verification, run on 2026-11-26 against the local build (image id
 - `pip freeze` listed exactly the 34 distributions of `requirements.lock`; the twelve packages import.
 - None of `node npm npx pi opencode rg sage lean z3 stockfish tesseract gcc curl git wget` is on `PATH`.
 
-The OpenSandbox gate below applies to this target as well.
+The OpenSandbox section below applies to this target as well.
 
 ## OpenCode 2 target
 
@@ -101,7 +101,7 @@ Offline verification, run on 2026-11-26 against the local build (image id
 `python --version` printed `Python 3.11.16`; `pip freeze` listed exactly the 34 distributions of
 `requirements.lock`; none of `node npm curl git gcc opencode` is on `PATH`.
 
-The OpenSandbox gate below applies to this target as well.
+The OpenSandbox section below applies to this target as well.
 
 ## Codex target
 
@@ -117,7 +117,7 @@ Offline verification, run on 2026-11-30 against the local build (image id
 `python --version` printed `Python 3.11.16`; `pip freeze` listed 34 distributions, the count of
 `requirements.lock`; none of `node npm codex curl git gcc opencode rg` is on `PATH`.
 
-The OpenSandbox gate below applies to this target as well.
+The OpenSandbox section below applies to this target as well.
 
 ## Bare target
 
@@ -133,7 +133,7 @@ Offline verification, run on 2026-11-26 against the local build (image id
 listed exactly the 34 distributions of `requirements.lock`; none of
 `node npm opencode rg pi curl git gcc sage lean z3` is on `PATH`.
 
-The OpenSandbox gate below applies to this target as well.
+The OpenSandbox section below applies to this target as well.
 
 ## Refreshing the lock
 
@@ -149,12 +149,14 @@ uv --no-config pip compile requirements-tools.txt --python-version 3.11.16 \
 When upstream changes `requirements-tools.txt`, copy the new file verbatim, update the SHA-256 in
 this README and in `tests/test_hle_reference_image.py`, and re-resolve the lock.
 
-## Open gate: OpenSandbox
+## OpenSandbox
 
-The image has run only on the local Docker provider, where egress is not restricted, through the
-acknowledged `sandbox_docker_local.yaml` form (see the
-[benchmark README](../../../benchmarks/hle_diamond/README.md#reference-preset)). Only the
-OpenSandbox provider enforces `network_access: model_and_tools`; no OpenSandbox run of this image
-exists yet, so no run of it is protocol-grade. Before publishing: push to the authorised registry,
-pull into a fresh OpenSandbox sandbox, confirm a direct fetch is blocked while the tool servers are
-reachable, and adopt the immutable digest in `OPENCODE_REFERENCE_SANDBOX_IMAGE`.
+Each target has run one benchmark row in an OpenSandbox sandbox with `network_access: model_and_tools`
+enforced, pulled by digest from a private registry (2026-11-26 and 2026-11-30; see OpenSandbox cell runs
+in the [benchmark README](../../../benchmarks/hle_diamond/README.md#opensandbox-cell-runs)). In the same
+cell a direct fetch from the sandbox was blocked while the tool servers stayed reachable.
+
+Still open: no run beyond one row per target exists, so no number from this image is protocol-grade yet.
+On the local Docker provider egress is not restricted; that path needs the acknowledged
+`sandbox_docker_local.yaml` form. Select a pushed image by its immutable digest through the preset's image
+environment variable (for example `OPENCODE_REFERENCE_SANDBOX_IMAGE`).

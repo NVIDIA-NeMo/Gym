@@ -492,8 +492,9 @@ multipleChoice):
   the 220 excluded domains, the rest being enforced locally (Sandboxed agents (with tools), Search
   exclusions). A reproduction-grade with-tools run needs the OpenSandbox provider with
   `network_access: model_and_tools`; `opencode_reference.yaml` requests exactly that and refuses the
-  Docker override unless the run is acknowledged as egress-unrestricted (Reference preset), but no
-  OpenSandbox run of it exists yet.
+  Docker override unless the run is acknowledged as egress-unrestricted (Reference preset). The only
+  OpenSandbox runs so far are single rows of the `*_hle_tools` presets (OpenSandbox cell runs); none of
+  `opencode_reference.yaml` and no full set.
 - Gateway timeout: the LiteLLM gateway used for the pilot enforces a 360 s per-attempt limit
   (HTTP 408, `litellm.Timeout ... Timeout passed=360.0`) and the model server (`litellm_model`
   inherits `openai_model`'s retry layer) retries a 408 with a fresh generation, so an answer that
@@ -982,9 +983,10 @@ because Gym's `_inherit_from` is a single-step rename (a chained `_inherit_from`
 without an entrypoint), which is also why it appears in `gym list benchmarks`; a test holds its agent
 equal to `opencode_search`'s apart from the image and the note.
 
-**OpenSandbox gate: open.** No OpenSandbox run of this preset, of `opencode_hle_tools`, of `opencode_hle_tools_full` or of the image exists; the only run is the
-acknowledged local Docker pilot below, whose egress was not restricted. The reference image has been
-verified offline (`--network=none`) but not under a provider network policy.
+**OpenSandbox gate: open for this preset.** No OpenSandbox run of this preset or of
+`opencode_hle_tools_full` exists; its only run is the acknowledged local Docker pilot below, whose egress
+was not restricted. The reference image itself has run under the provider network policy, one row per
+`*_hle_tools` preset (OpenSandbox cell runs).
 
 **Acknowledged Docker pilot, 2026-10-26** (the command of Sandboxed presets on a local Docker host
 with `--model-type openai_model`, GPT-6 Astra `azure/openai/gpt-6-astra`, judge `azure/openai/o3-mini`,
@@ -1265,7 +1267,7 @@ that pilot ran another harness on another image with open egress, so its 3/5 say
 preset. The pilot below ran it on the session harness and the reference image, on local Docker with open
 egress, and differed from the preset as committed in two ways: the model read the local-Docker note in
 place of the preset's own, and each row had 2,400 s and 120 OpenCode steps (the preset: 14,400 s, no step
-cap). No OpenSandbox run exists.
+cap). The only OpenSandbox run is one row (OpenSandbox cell runs).
 
 **Acknowledged Docker pilot, 2026-11-18** (the acknowledged command of Sandboxed presets on a local Docker
 host with `--model-type litellm_model`, GPT-6 Astra `azure/openai/gpt-6-astra` with `reasoning_effort: high`
@@ -1376,7 +1378,8 @@ is exported.
 effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
 offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web_tools_web_fetch`; the
 rows made 1 and 4 `web_search` calls and no `web_fetch` call. This shows the preset runs; it is not a
-score. Not yet shown: an OpenSandbox run, how a 60,000-character `web_fetch` reply reaches the model
+score. One row has also run on an OpenSandbox cell
+(OpenSandbox cell runs). Not yet shown: how a 60,000-character `web_fetch` reply reaches the model
 through Pi, and the image rows.
 
 ### Upstream web tools on Hermes (`hermes_hle_tools`)
@@ -1411,7 +1414,8 @@ effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The 
 offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files` and the two
 `mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
-runs; it is not a score. Not yet shown: an OpenSandbox run, a large `web_fetch` reply, and the image rows.
+runs; it is not a score. One row has also run on an OpenSandbox cell
+(OpenSandbox cell runs). Not yet shown: a large `web_fetch` reply, and the image rows.
 
 ### Upstream web tools on Codex (`codex_hle_tools`)
 
@@ -1438,7 +1442,8 @@ The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` re
 **Evidence so far (2026-11-30):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
 effort, judge `openai/openai/gpt-5.6-luna` at `medium`). Both rows completed and were judged. The rows
 made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. This
-shows the preset runs; it is not a score. Not yet shown: an OpenSandbox run, whether Codex cuts a large
+shows the preset runs; it is not a score. One row has also run on an OpenSandbox cell
+(OpenSandbox cell runs). Not yet shown: whether Codex cuts a large
 `web_fetch` reply before the model reads it (the largest tool result in this run was about 13,700
 characters), and the image rows.
 
@@ -1473,7 +1478,8 @@ The agent is `hle_diamond_openclaw_reference_agent`; `sandbox_docker_local.yaml`
 effort, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed and was judged. The captured
 model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`, `write` and the two `web_tools__*`
 tools; the row made 5 `web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
-it is not a score. Not yet shown: an OpenSandbox run, a `web_fetch` reply of any size, and the image rows.
+it is not a score. One row has also run on an OpenSandbox cell
+(OpenSandbox cell runs). Not yet shown: a `web_fetch` reply of any size, and the image rows.
 
 ### Upstream web tools on OpenCode 2 (`opencode2_hle_tools`)
 
@@ -1492,9 +1498,38 @@ tools that OpenCode 1 does not. The granted tools keep the names `web_tools_web_
 effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
 offered `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `write` and the two `web_tools_*`
 tools; one row made a `web_search` call and neither a `web_fetch` call. This shows the preset runs; it
-is not a score. Not yet shown: an OpenSandbox run, how OpenCode 2 passes a large `web_fetch` reply to
+is not a score. One row has also run on an OpenSandbox cell
+(OpenSandbox cell runs). Not yet shown: how OpenCode 2 passes a large `web_fetch` reply to
 the model (OpenCode 1 hides a reply above 50 KiB), the image rows, and whether the `skill` tool offered
 despite `skill: deny` can do anything.
+
+### OpenSandbox cell runs
+
+One row of each `*_hle_tools` preset has run on an OpenSandbox cell, where the provider enforces
+`network_access: model_and_tools`. These runs show that each preset starts, reaches the model and the web
+tools from inside the restricted sandbox, and gets judged. They are not scores.
+
+| Preset | Date | Judge | Result | Tool calls in the row |
+| --- | --- | --- | --- | --- |
+| `pi_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | not recorded here |
+| `opencode_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 7 `web_search`, 1 `web_fetch`, 1 `grep`, 1 `bash` |
+| `opencode2_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 5 `web_search`, 3 `shell`, 1 `write` |
+| `hermes_hle_tools` | 2026-11-26 | `azure/openai/o3-mini` | completed, judged | 6 `web_search`, 2 `terminal`, 1 `write_file` |
+| `codex_hle_tools` | 2026-11-30 | `openai/openai/gpt-5.6-luna`, `medium` | completed, judged | 3 `web_search`, 3 `exec_command`, 1 `update_plan` |
+| `openclaw_hle_tools` | 2026-11-30 | `openai/openai/gpt-5.6-luna`, `medium` | completed, judged | 4 `web_search`, 1 `web_fetch`, 3 `exec` |
+
+Common settings: GPT-6 Astra at `high` effort through `--model-type litellm_model`, `judge_openai.yaml`,
+`--limit 1`, each image pulled by digest from a private registry, a 1,800 s run budget in place of the
+preset's 14,400 s, and Gym launched from a cluster node the cell can reach (`++default_host=<node IP>`).
+A cell cannot connect back to a workstation behind the corporate network, so a run launched from one
+fails at the tool server with a connect timeout.
+
+Egress check, 2026-11-26, same cell: inside a sandbox created with `network_access: model_and_tools`, a
+direct fetch of a public site failed at name resolution, a connection to a raw public IP address on
+port 443 timed out, and `web_search` through `web_tools` returned results.
+
+Not shown by these runs: any score, more than one row per preset, the image rows, `opencode_reference`
+and the full-set presets, and how each harness handles a `web_fetch` reply near the 60,000-character cap.
 
 ### Search exclusions
 
