@@ -122,7 +122,7 @@ def test_metric_keys_match_the_documented_contract():
     assert "`no_answer`" in readme and "`accuracy`" in readme
 
 
-def test_empty_answers_are_counted_once_not_halved():
+def test_no_answer_is_the_percentage_of_entries_with_an_empty_answer():
     metrics = SetTokenMCQMetrics()
     metrics.update([{"symbolic_correct": False, "predicted_answer": None}])
     metrics.update([{"symbolic_correct": True, "predicted_answer": "dog"}])
