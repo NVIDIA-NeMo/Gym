@@ -20,13 +20,16 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from omegaconf import DictConfig
-from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
 from pydantic import ValidationError
 
 import nemo_gym.client.http_client as server_utils
 import nemo_gym.inference_metrics as metrics_module
 from nemo_gym.artifacts.exporters.wandb import WandbExporter
 from nemo_gym.inference_metrics import InferenceMetricsCollector, InferenceMetricsConfig, collect_inference_metrics
+
+
+pytest.importorskip("prometheus_client", reason="Requires the inference-metrics extra")
+from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
 
 
 GAUGES = """# TYPE vllm:num_requests_running gauge

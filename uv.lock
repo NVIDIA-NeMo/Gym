@@ -3674,7 +3674,6 @@ dependencies = [
     { name = "openai" },
     { name = "orjson" },
     { name = "packaging" },
-    { name = "prometheus-client" },
     { name = "psutil" },
     { name = "pyasn1" },
     { name = "pydantic" },
@@ -3709,6 +3708,7 @@ all = [
     { name = "opensandbox" },
     { name = "opentelemetry-sdk" },
     { name = "pre-commit" },
+    { name = "prometheus-client" },
     { name = "pyarrow" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -3736,6 +3736,9 @@ dev = [
     { name = "requests-mock" },
     { name = "ruff" },
     { name = "tomlkit" },
+]
+inference-metrics = [
+    { name = "prometheus-client" },
 ]
 mlflow = [
     { name = "mlflow" },
@@ -3805,7 +3808,7 @@ requires-dist = [
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=3.18.0" },
     { name = "mlflow-skinny", marker = "extra == 'mlflow'", specifier = ">=3.18.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.8.0" },
-    { name = "nemo-gym", extras = ["dev", "mlflow", "ray", "sandbox", "wandb"], marker = "extra == 'all'" },
+    { name = "nemo-gym", extras = ["dev", "inference-metrics", "mlflow", "ray", "sandbox", "wandb"], marker = "extra == 'all'" },
     { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'telemetry'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=4d045c03186b90afdc815db46b671f6a21bc7e98" },
     { name = "omegaconf", specifier = ">=2.4.1rc2" },
     { name = "openai", specifier = "==2.45.0" },
@@ -3816,7 +3819,7 @@ requires-dist = [
     { name = "orjson", specifier = ">=3.11.6" },
     { name = "packaging", specifier = ">=24.2" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.6.0" },
-    { name = "prometheus-client", specifier = ">=0.23.1" },
+    { name = "prometheus-client", marker = "extra == 'inference-metrics'", specifier = ">=0.23.1" },
     { name = "psutil" },
     { name = "pyarrow", marker = "extra == 'mlflow'", specifier = ">=23.0.1" },
     { name = "pyasn1", specifier = ">=0.6.4" },
@@ -3847,7 +3850,7 @@ requires-dist = [
     { name = "wandb", marker = "extra == 'wandb'", specifier = ">=0.30.0" },
     { name = "yappi", specifier = ">=1.7.6" },
 ]
-provides-extras = ["all", "ray", "mlflow", "wandb", "vllm", "sandbox", "openshell", "telemetry", "dev"]
+provides-extras = ["all", "inference-metrics", "ray", "mlflow", "wandb", "vllm", "sandbox", "openshell", "telemetry", "dev"]
 
 [package.metadata.requires-dev]
 codec = [

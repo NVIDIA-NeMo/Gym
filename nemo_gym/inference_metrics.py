@@ -23,8 +23,6 @@ from typing import AsyncIterator
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiohttp import ClientTimeout
-from prometheus_client.openmetrics.parser import text_string_to_metric_families as openmetrics_to_metric_families
-from prometheus_client.parser import text_string_to_metric_families
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 from nemo_gym.artifacts.exporters import export_metrics, get_exporters
@@ -168,6 +166,19 @@ class InferenceMetricsCollector:
     """Collect independent replica snapshots and publish through active exporters."""
 
     def __init__(self, config: InferenceMetricsConfig) -> None:
+        try:
+            from prometheus_client.openmetrics.parser import text_string_to_metric_families as openmetrics_parser
+            from prometheus_client.parser import text_string_to_metric_families as prometheus_parser
+        except ModuleNotFoundError as error:
+            if error.name is None or error.name.split(".")[0] != "prometheus_client":
+                raise
+            raise ImportError(
+                "Inference metrics require the 'inference-metrics' extra. "
+                "Install it with `uv sync --extra inference-metrics` or "
+                "`pip install 'nemo-gym[inference-metrics]'`."
+            ) from error
+        self._openmetrics_parser = openmetrics_parser
+        self._prometheus_parser = prometheus_parser
         self.config = config
         self.previous: dict[str, tuple[float, float]] = {}
         self.failed: set[str] = set()
@@ -184,9 +195,9 @@ class InferenceMetricsCollector:
         # OpenMetrics declares counters without the sample's `_total` suffix.
         # The legacy parser classifies those samples as unknown and drops rates.
         parser = (
-            openmetrics_to_metric_families
+            self._openmetrics_parser
             if content_type.split(";", 1)[0].strip().lower() == "application/openmetrics-text"
-            else text_string_to_metric_families
+            else self._prometheus_parser
         )
         for family in parser(payload):
             if family.type not in {"gauge", "counter", "histogram"}:
