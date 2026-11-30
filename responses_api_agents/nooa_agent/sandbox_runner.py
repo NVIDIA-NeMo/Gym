@@ -239,12 +239,14 @@ class SandboxNOOARunner:
     async def _collect_artifacts(self) -> None:
         """Prefer terminal evidence; recovered checkpoints can never establish completion."""
         capture_error: Exception | None = None
+        result_not_found = False
         try:
             artifact = SandboxResult.model_validate_json(await self._read_artifact("result.json"))
         except (FileNotFoundError, ValidationError) as error:
             unavailable = f"missing or malformed ({type(error).__name__})"
         except Exception as error:
             capture_error = error
+            result_not_found = getattr(error, "http_status", None) == 404
             unavailable = f"unavailable ({type(error).__name__})"
         else:
             if artifact.response is not None or artifact.error is not None:
@@ -265,6 +267,13 @@ class SandboxNOOARunner:
         except Exception as error:
             capture_error = capture_error or error
             checkpoint = self.checkpoint
+        else:
+            if result_not_found:
+                # A provider that answers "not found" for the result and then serves the checkpoint from the same
+                # directory has no result file: a worker killed before it could publish one. That is a missing
+                # result, not a failed capture, so the checkpoint is read as it is for a provider that raises
+                # FileNotFoundError.
+                capture_error = None
         if checkpoint is None:
             self.observations = AgentObservationBundle(source="nooa", gaps=[gap])
         else:
