@@ -273,13 +273,22 @@ class TestTrajectoryOutput:
         assert output[0]["routed_experts"] == [[[3]]]
         assert output[1]["call_id"] == output[2]["call_id"] == "call_0_1"
 
-    def test_feedback_on_an_unparsed_reply_is_a_user_turn_the_atif_export_accepts(self) -> None:
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            '{"commands": [{"keystrokes": "ls\\n", "duration": 0.1}',
+            '{"commands":[{"keystrokes":"ls\\n"},{"keystrokes":"pwd\\n"}]}',
+        ],
+    )
+    def test_feedback_on_an_unparsed_reply_is_a_user_turn_the_atif_export_accepts(self, reply: str) -> None:
         trajectory = {
             "steps": [
                 {
                     "source": "agent",
-                    "message": '{"commands": [{"keystrokes": "ls\\n", "duration": 0.1}',
-                    "observation": {"results": [{"content": "Previous response had parsing errors: Invalid JSON"}]},
+                    "message": reply,
+                    "observation": {
+                        "results": [{"content": "Previous response had parsing errors:\nERROR: reply rejected"}]
+                    },
                 },
                 {
                     "source": "agent",

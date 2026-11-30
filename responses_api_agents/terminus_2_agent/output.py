@@ -81,8 +81,14 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
             )
         output_items.append(message.model_dump())
 
+        results = (step.get("observation") or {}).get("results", [])
         tool_calls = step.get("tool_calls") or []
-        if not tool_calls:
+        # Harbor keeps the raw reply on a parse error, including commands it refused to execute.
+        parse_feedback = results[0].get("content") if results else None
+        rejected = isinstance(parse_feedback, str) and parse_feedback.startswith(
+            "Previous response had parsing errors:\n"
+        )
+        if not tool_calls and not rejected:
             raw_message = step.get("message", "") or ""
             parsed = None
             for start, character in enumerate(raw_message):
@@ -117,9 +123,6 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
                         "arguments": {"keystrokes": command["keystrokes"], "duration": duration},
                     }
                 )
-
-        observation = step.get("observation", {})
-        results = observation.get("results", [])
 
         call_ids = []
         for tc in tool_calls:
