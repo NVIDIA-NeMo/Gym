@@ -1773,3 +1773,34 @@ class TestCategoryRewardMetrics:
         assert by_repeat[0]["mean/cid002/reward"] == pytest.approx(1.0)
         assert by_repeat[1]["mean/cid002/reward"] == pytest.approx(0.0)
         assert result.agent_metrics["mean_across_repeats/mean/cid002/reward"] == pytest.approx(0.5)
+
+    async def test_a_zero_without_category_counts_in_its_repeat(self):
+        rows = [
+            _scored_row(0, 0, 1.0, "cid002"),
+            _scored_row(0, 1, 1.0, "cid002"),
+            _scored_row(1, 0, 1.0, "cid002"),
+            _scored_row(1, 1, 0.0),
+        ]
+        result = await _make_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+
+        by_repeat = {row["_ng_rollout_index"]: row for row in result.repeat_level_metrics}
+        assert [by_repeat[0]["mean/cid002/reward"], by_repeat[1]["mean/cid002/reward"]] == pytest.approx([1.0, 0.5])
+        assert result.key_metrics["mean/cid002/reward"] == pytest.approx(0.75)
+        assert result.agent_metrics["mean_across_repeats/mean/cid002/reward"] == pytest.approx(0.75)
+        assert result.agent_metrics["std_across_repeats/mean/cid002/reward"] == pytest.approx(0.5 / 2**0.5)
+
+    async def test_a_task_named_only_by_its_metadata_keeps_its_zeros(self):
+        metadata = {"categories": ["cid002", "hard"]}
+        rows = [
+            _scored_row(0, 0, 1.0, "cid002"),
+            _scored_row(0, 1, 1.0, "cid002"),
+            {**_scored_row(1, 0, 0.0), "verifier_metadata": metadata},
+            {**_scored_row(1, 1, 0.0), "verifier_metadata": metadata},
+        ]
+        result = await _make_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+
+        assert result.key_metrics["mean/reward"] == pytest.approx(0.5)
+        assert result.key_metrics["mean/cid002/reward"] == pytest.approx(0.5)
+        by_repeat = {row["_ng_rollout_index"]: row for row in result.repeat_level_metrics}
+        assert [by_repeat[0]["mean/cid002/reward"], by_repeat[1]["mean/cid002/reward"]] == pytest.approx([0.5, 0.5])
+        assert result.agent_metrics["std_across_repeats/mean/cid002/reward"] == pytest.approx(0.0)
