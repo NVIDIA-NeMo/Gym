@@ -7,12 +7,9 @@ name: Suggest Reviewers
 # `# suggest:` entries are invisible to GitHub's own CODEOWNERS parser, since
 # it ignores comment lines entirely, so they can never become required.
 #
-# Triggers the same way cicd-main.yml does: on a push to the pull-request/N
-# mirror branch NVIDIA's copy-pr-bot creates only after a vetter has approved
-# the PR ("ok to test"). This is a deliberate human gate against prompt
-# injection via PR content (a crafted filename or CODEOWNERS entry) running
-# unreviewed. _suggest_reviewers.yml resolves the real PR number/base/head
-# sha from this branch name via nv-gha-runners/get-pr-info.
+# Mirror CI starts after copy-pr-bot publishes the approved PR head. GitHub
+# runs this listener from the default branch. The shared workflow checks the
+# original CI actor, repository, workflow, live mirror and current PR head.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates so any NeMo repo with a
 # CODEOWNERS file can reuse it the same way. See that repo's
@@ -26,9 +23,10 @@ name: Suggest Reviewers
 # The PR is read from the API; drafts are still skipped.
 
 on:
-  push:
-    branches:
-      - "pull-request/[0-9]+"
+  workflow_run:
+    workflows: ["CICD NeMo Gym"]
+    types: [in_progress]
+    branches: ["pull-request/**"]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -37,7 +35,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pr_number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || format('pull-request/{0}', inputs.pr_number) }}-${{ github.event.workflow_run.head_sha || 'manual' }}
   cancel-in-progress: true
 
 permissions:
@@ -46,10 +44,10 @@ permissions:
 
 jobs:
   suggest-reviewers:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
     with:
       pr_number: ${{ inputs.pr_number }}
-      app-id: ${{ vars.GYM_PR_APP_ID }}
+      protected-pr-app: true
     secrets:
-      BOT_KEY: ${{ secrets.GYM_PR_APP_PRIVATE_KEY }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

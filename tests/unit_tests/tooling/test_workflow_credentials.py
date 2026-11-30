@@ -78,7 +78,14 @@ def _credential_violations(node: dict | list | str, matrix: dict | str = "") -> 
                         if (
                             "PAT" in name.split("_")
                             or "PERSONAL_ACCESS_TOKEN" in name
-                            or name in {"BOT_KEY", "NVSKILLS_CI_DISPATCH_TOKEN"}
+                            or name
+                            in {
+                                "BOT_KEY",
+                                "GYM_PR_APP_PRIVATE_KEY",
+                                "PR_APP_PRIVATE_KEY",
+                                "PR_AUTOMATION_SIGNING_KEY",
+                                "NVSKILLS_CI_DISPATCH_TOKEN",
+                            }
                         ):
                             yield name
 
@@ -113,6 +120,26 @@ def test_workflow_credentials() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_reviewer_workflows_use_the_protected_app() -> None:
+    """Keep reviewer and membership signing in the shared protected workflows."""
+    workflows = ROOT / ".github/workflows"
+    reviewers = yaml.load((workflows / "suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
+    membership = yaml.load((workflows / "validate-codeowners-membership.yml").read_text(), Loader=yaml.BaseLoader)
+    ci_name = yaml.load((workflows / "cicd-main.yml").read_text(), Loader=yaml.BaseLoader)["name"]
+    assert set(reviewers["on"]) == {"workflow_run", "workflow_dispatch"}
+    assert reviewers["on"]["workflow_run"] == {
+        "workflows": [ci_name],
+        "types": ["in_progress"],
+        "branches": ["pull-request/**"],
+    }
+    assert set(membership["on"]) == {"schedule", "workflow_dispatch"}
+    assert reviewers["jobs"]["suggest-reviewers"]["with"] == {
+        "pr_number": "${{ inputs.pr_number }}",
+        "protected-pr-app": "true",
+    }
+    assert membership["jobs"]["validate-codeowners-membership"]["with"] == {"protected-pr-app": "true"}
+
+
 def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
     """Keep broader App credentials out of the Guardwords scanner."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/guardwords-check.yml").read_text())
@@ -128,6 +155,9 @@ def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
         ("secrets[matrix.name]", ["dynamic secret reference"]),
         ("secrets['GITHUB_PAT']", ["GITHUB_PAT"]),
         ("secrets.BOT_KEY", ["BOT_KEY"]),
+        ("secrets.GYM_PR_APP_PRIVATE_KEY", ["GYM_PR_APP_PRIVATE_KEY"]),
+        ("secrets.PR_APP_PRIVATE_KEY", ["PR_APP_PRIVATE_KEY"]),
+        ("secrets.PR_AUTOMATION_SIGNING_KEY", ["PR_AUTOMATION_SIGNING_KEY"]),
         ("secrets.NVSKILLS_CI_DISPATCH_TOKEN", ["NVSKILLS_CI_DISPATCH_TOKEN"]),
         ("secrets.DOCS_FERN_TOKEN || secrets['PROVIDER_PATH']", []),
     ],
