@@ -407,6 +407,16 @@ LISTED_BENCHMARKS = {
         "hle_diamond_hermes_reference_agent",
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
+    "hle_diamond/codex_hle_tools": (
+        "hle_diamond_text",
+        "hle_diamond_codex_reference_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
+    "hle_diamond/openclaw_hle_tools": (
+        "hle_diamond_text",
+        "hle_diamond_openclaw_reference_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
     # Restates the dataset (Gym's _inherit_from is a single-step rename), so it is listed unlike opencode_search.
     "hle_diamond/opencode_reference": (
         "hle_diamond_text",
@@ -449,6 +459,8 @@ JUDGE_SERVER = "hle_diamond_equivalence_llm_judge_resources_server"
 REFERENCE_AGENT = "hle_diamond_opencode_reference_agent"
 PI_REFERENCE_AGENT = "hle_diamond_pi_reference_agent"
 HERMES_REFERENCE_AGENT = "hle_diamond_hermes_reference_agent"
+CODEX_REFERENCE_AGENT = "hle_diamond_codex_reference_agent"
+OPENCLAW_REFERENCE_AGENT = "hle_diamond_openclaw_reference_agent"
 FULL_AGENT = "hle_diamond_opencode_full_agent"
 OPENCODE_SCIENCE_DOCKERFILE = (
     REPO_ROOT / "responses_api_agents" / "opencode_sandboxed_agent" / "offline_science_image" / "Dockerfile"
@@ -741,6 +753,8 @@ class TestConfigs:
             "opencode_hle_tools_full.yaml",
             "pi_hle_tools.yaml",
             "hermes_hle_tools.yaml",
+            "codex_hle_tools.yaml",
+            "openclaw_hle_tools.yaml",
         ],
     )
     def test_every_preset_shares_the_hle_judge_prompt_labels_and_partition_slices(self, config_file):
@@ -766,8 +780,13 @@ class TestConfigs:
             == "hle_diamond_judge_model"
         )
         assert (
-            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"] == "azure/openai/o3-mini"
+            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"]
+            == "openai/openai/gpt-5.6-luna"
         )
+        # The override adds the judge effort without dropping the preset's own judge request keys.
+        assert OmegaConf.to_container(
+            get_first_server_config_dict(resolved, JUDGE_SERVER)["judge_responses_create_params"], resolve=True
+        ) == {"input": [], "reasoning": {"effort": "medium"}}
 
         monkeypatch.setenv("HLE_DIAMOND_JUDGE_MODEL", "vendor/other-judge")
         resolved = _resolve(config_file, "judge_openai.yaml")
@@ -1092,6 +1111,8 @@ class TestLocalDockerOverride:
             "opencode_hle_tools_full.yaml",
             "pi_hle_tools.yaml",
             "hermes_hle_tools.yaml",
+            "codex_hle_tools.yaml",
+            "openclaw_hle_tools.yaml",
         }
 
 
@@ -1449,6 +1470,132 @@ class TestHermesHleToolsPreset:
         assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
 
 
+class TestCodexAndOpenClawHleToolsPresets:
+    """codex_hle_tools.yaml and openclaw_hle_tools.yaml: opencode_hle_tools' tool server, egress policy, judge
+    settings and note on Codex (in the codex target of the reference image) and on OpenClaw (in the
+    harness-free target, with the runtime uploaded from the Gym host)."""
+
+    CASES = [
+        # preset, agent, harness, image env var, default image, tool names as the harness shows them
+        (
+            "codex_hle_tools.yaml",
+            CODEX_REFERENCE_AGENT,
+            "codex_agent",
+            "CODEX_REFERENCE_SANDBOX_IMAGE",
+            "gym-codex-hle-reference:local",
+            "mcp__web_tools__web_search and mcp__web_tools__web_fetch",
+        ),
+        (
+            "openclaw_hle_tools.yaml",
+            OPENCLAW_REFERENCE_AGENT,
+            "openclaw_agent",
+            "OPENCLAW_REFERENCE_SANDBOX_IMAGE",
+            "gym-hle-reference-bare:local",
+            "web_tools__web_search and web_tools__web_fetch",
+        ),
+    ]
+
+    @staticmethod
+    def _config_type(harness):
+        if harness == "codex_agent":
+            from responses_api_agents.codex_agent.app import CodexAgentConfig
+
+            return CodexAgentConfig
+        from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
+
+        return OpenClawAgentConfig
+
+    @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)
+    def test_agent_is_bound_to_the_judge_with_opencode_hle_tools_settings(
+        self, preset, agent_name, harness, image_env, image, tool_names, monkeypatch
+    ):
+        monkeypatch.delenv(image_env, raising=False)
+        resolved, opencode = _resolve(preset), _resolve("opencode_hle_tools.yaml")
+        agent = get_first_server_config_dict(resolved, agent_name)
+        theirs = get_first_server_config_dict(opencode, REFERENCE_AGENT)
+
+        assert list(resolved[agent_name]["responses_api_agents"]) == [harness]
+        self._config_type(harness).model_validate(OmegaConf.to_container(agent, resolve=True) | {"name": agent_name})
+        assert agent["resources_server"]["name"] == JUDGE_SERVER
+        assert [dataset["name"] for dataset in agent["datasets"]] == ["hle_diamond_text"]
+        assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
+        assert [(t["type"], t["name"]) for t in agent["tool_servers"]] == [("resources_servers", "web_tools")]
+        # The tool server and judge are the OpenCode preset's; the note differs only in the tool names.
+        for instance in ("web_tools", JUDGE_SERVER):
+            assert OmegaConf.to_container(resolved[instance]) == OmegaConf.to_container(opencode[instance]), instance
+        assert agent["system_prompt"] == theirs["system_prompt"].replace(
+            "web_tools_web_search and web_tools_web_fetch", tool_names
+        )
+        assert tool_names in agent["system_prompt"]
+        assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
+        # The run budget and sandbox of the OpenCode preset, in this harness's image.
+        assert agent["timeout"] == theirs["timeout"]
+        assert agent["sandbox_config"]["image"] == image
+        for key in ("workdir", "entrypoint", "resources", "env"):
+            assert agent["sandbox_config"][key] == theirs["sandbox_config"][key], key
+        monkeypatch.setenv(image_env, "registry/reference@sha256:abc")
+        assert (
+            get_first_server_config_dict(_resolve(preset), agent_name)["sandbox_config"]["image"]
+            == "registry/reference@sha256:abc"
+        )
+        # Routed through the Environment Server on loopback, with no simple agent and no unbound agent left.
+        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
+        assert list(env_server) == ["single_agent_turn_legacy"]
+        assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == agent_name
+        assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
+        for absent in ("hle_diamond_equivalence_llm_judge_simple_agent", harness):
+            assert absent not in resolved or resolved[absent] is None
+
+    def test_codex_runs_the_pinned_release_from_the_image(self, monkeypatch):
+        monkeypatch.delenv("CODEX_REFERENCE_SANDBOX_IMAGE", raising=False)
+        agent = get_first_server_config_dict(_resolve("codex_hle_tools.yaml"), CODEX_REFERENCE_AGENT)
+
+        # A sandbox limited to the model and tool servers cannot download Codex: the image carries the release
+        # the preset names, at the path the preset names.
+        assert agent["sandbox_runtime_dir"] == "/opt/codex-runtime"
+        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        stage = dockerfile.split("FROM base AS codex\n")[1].split("\nFROM ")[0]
+        assert f"COPY --from=codex-runtime {agent['sandbox_runtime_dir']} {agent['sandbox_runtime_dir']}" in stage
+        assert f"= 'codex-cli {agent['codex_version']}'" in stage
+        assert "COPY --from=python-tools" in stage and "test \"$(python --version)\" = 'Python 3.11.16'" in stage
+        package = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package.json").read_text(encoding="utf-8"))
+        assert package["dependencies"] == {"@openai/codex": agent["codex_version"]}
+        lock = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package-lock.json").read_text(encoding="utf-8"))
+        assert lock["packages"]["node_modules/@openai/codex"]["version"] == agent["codex_version"]
+
+    def test_openclaw_uploads_its_runtime_and_sets_no_mcp_tool_timeout(self, monkeypatch):
+        monkeypatch.delenv("OPENCLAW_REFERENCE_SANDBOX_IMAGE", raising=False)
+        agent = get_first_server_config_dict(_resolve("openclaw_hle_tools.yaml"), OPENCLAW_REFERENCE_AGENT)
+
+        # The harness-free image holds no OpenClaw, so the runtime comes from the Gym host.
+        assert agent["sandbox_runtime_upload"] is True and agent["sandbox_runtime_dir"] is None
+        # A model call may run as long as the whole budget.
+        assert agent["model_timeout_seconds"] == agent["timeout"]
+        # With mcp_tool_timeout_seconds set, the adapter writes a `timeout` key OpenClaw 2026.11.5 rejects and
+        # every granted tool server fails to start (seen 2026-11-28), so the preset must leave it unset.
+        assert agent.get("mcp_tool_timeout_seconds") is None
+
+    @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)
+    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(
+        self, preset, agent_name, harness, image_env, image, tool_names, monkeypatch
+    ):
+        monkeypatch.delenv(ACK_ENV, raising=False)
+        resolved = _resolve(preset, "sandbox_docker_local.yaml")
+        refused = get_first_server_config_dict(resolved, agent_name)
+
+        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
+        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        with pytest.raises(ValidationError):
+            _network_access_type().validate_python(refused["network_access"])
+
+        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
+        acknowledged = get_first_server_config_dict(_resolve(preset, "sandbox_docker_local.yaml"), agent_name)
+        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
+        assert acknowledged["sandbox_provider"] == "sandbox_docker"
+        note = acknowledged["system_prompt"]
+        assert "NOT restricted" in note and "disabled" not in note
+
+
 README = HLE_DIAMOND_DIR / "README.md"
 OVERRIDE_FILES = ("judge_openai.yaml", "sandbox_docker_local.yaml")
 CONFIG_PATHS_PREFIX = "+config_paths=["
@@ -1612,7 +1759,8 @@ class TestDocumentedCommands:
         assert judge["judge_model_server"]["name"] == "hle_diamond_judge_model"
         assert judge["judge_labels_case_insensitive"] is True
         assert (
-            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"] == "azure/openai/o3-mini"
+            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"]
+            == "openai/openai/gpt-5.6-luna"
         )
         assert get_first_server_config_dict(resolved, "policy_model")["entrypoint"] == "app.py"
 

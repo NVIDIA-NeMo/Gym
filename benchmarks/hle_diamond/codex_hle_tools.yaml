@@ -1,0 +1,99 @@
+# Codex preset with upstream's two web tools on upstream's sandbox: the Codex counterpart of
+# opencode_hle_tools.yaml. Same tool server (resources_servers/hle_web_tools as web_tools: exactly web_search
+# and web_fetch behind the upstream docs/blocklist.json), same egress policy (network_access model_and_tools,
+# enforced only by the OpenSandbox provider), same judge settings, and the same environment note apart from the
+# tool names: Codex shows granted MCP tools to the model as mcp__<grant>__<tool>, and it sends the note as
+# developer instructions.
+#
+# Image: the `codex` target of the HLE-Diamond reference image
+# (responses_api_agents/opencode_sandboxed_agent/hle_reference_image, `docker build --target codex`): upstream's
+# Python 3.11.16 environment plus the Codex CLI and a private Node under /opt/codex-runtime, off PATH. A
+# sandbox limited to the model and tool servers cannot download Codex, so the image carries it.
+#
+# Composes codex_agent's benchmark profile with an explicit binding, as hermes_hle_tools.yaml does: the agent
+# (hle_diamond_codex_reference_agent) declares the dataset, so `gym list benchmarks` discovers this file as
+# hle_diamond/codex_hle_tools, and sandbox_docker_local.yaml refuses it unless
+# HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set.
+config_paths:
+- benchmarks/hle_diamond/config.yaml
+- responses_api_agents/codex_agent/configs/profiles/benchmark.yaml
+# The sandbox reaches web_tools' MCP tools by address, so the Resources servers leave loopback too (the judge
+# resources server keeps its own loopback host, config.yaml).
+absolute_ip_server_types: [responses_api_models, resources_servers]
+web_tools:
+  resources_servers:
+    hle_web_tools:
+      entrypoint: app.py
+      domain: agent
+      description: Upstream HLE web_search and web_fetch tools behind docs/blocklist.json (Tavily backend)
+      expose_tools_over_mcp: true
+      tavily_api_key: ${oc.env:TAVILY_API_KEY}
+      verified: false
+hle_diamond_codex_reference_agent:
+  _inherit_from: codex_agent
+  responses_api_agents:
+    codex_agent:
+      resources_server:
+        type: resources_servers
+        name: hle_diamond_equivalence_llm_judge_resources_server
+      datasets:
+      - name: hle_diamond_text
+        type: benchmark
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+        prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+        prepare_script: benchmarks/hle_diamond/prepare_text.py
+        num_repeats: 1
+      # Agent sessions live in the worker that seeded them.
+      num_workers: 1
+      concurrency: 512
+      network_access: model_and_tools
+      tool_servers:
+      - type: resources_servers
+        name: web_tools
+      # The release codex_agent tests, at the path the image's codex target installs it.
+      codex_version: 0.144.4
+      sandbox_runtime_dir: /opt/codex-runtime
+      # The run budget of the OpenCode and Pi presets.
+      timeout: 14400
+      # Covers a cold image pull.
+      sandbox_install_timeout_seconds: 1800
+      mcp_tool_timeout_seconds: 300  # as on opencode_hle_tools.yaml
+      # The served window of the Pi and Hermes presets.
+      model_context_window: 262144
+      # opencode_hle_tools.yaml's note with the tool names as Codex shows them (mcp__<grant>__<tool>).
+      system_prompt: |
+        Direct internet access is disabled on this machine: no downloads and no package installation. External information is available only through the web_search and web_fetch tools of the web_tools server (mcp__web_tools__web_search and mcp__web_tools__web_fetch).
+        Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
+      sandbox_config:
+        # The Codex target of the reference image.
+        image: ${oc.env:CODEX_REFERENCE_SANDBOX_IMAGE,gym-codex-hle-reference:local}
+        # The TTL starts at the seed and the run budget after it (up to the 1,200 s ready wait).
+        ttl_s: 16200
+        workdir: /workspace
+        entrypoint:
+        - sleep
+        - infinity
+        resources:
+          cpu: 2
+          memory_mib: 8192
+        env:
+          EXECD_API_GRACE_SHUTDOWN: 50ms
+equivalence_llm_judge_simple_agent: null
+hle_diamond_equivalence_llm_judge_simple_agent: null
+# The judge as on opencode_hle_tools.yaml (see the comment there): the bare dataset question, and a judge call
+# capped at 4096 output tokens.
+hle_diamond_equivalence_llm_judge_resources_server:
+  resources_servers:
+    equivalence_llm_judge:
+      question_extract_regex: '^(.*?)\n\nYour response should be in the following format:'
+      judge_responses_create_params:
+        input: []
+        max_output_tokens: 4096
+# The Environment Server stays on loopback, as on opencode_hle_tools.yaml: the sandbox must reach only the model
+# server and web_tools.
+hle_diamond_equivalence_llm_judge_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      host: 127.0.0.1
+      agent_server:
+        name: hle_diamond_codex_reference_agent

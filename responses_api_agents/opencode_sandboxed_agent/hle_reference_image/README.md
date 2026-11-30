@@ -103,11 +103,28 @@ Offline verification, run on 2026-11-26 against the local build (image id
 
 The OpenSandbox gate below applies to this target as well.
 
+## Codex target
+
+`docker build --platform linux/amd64 --target codex -t gym-codex-hle-reference:local .` builds the same
+environment with Codex CLI 0.144.4 for `benchmarks/hle_diamond/codex_hle_tools.yaml`. The CLI is installed
+with `npm ci --ignore-scripts` from the lock in `codex/` (its binary comes as a platform package), laid out
+as `codex_agent`'s `sandbox_runtime_dir` expects: `/opt/codex-runtime/node` and `/opt/codex-runtime/codex`.
+Node stays off `PATH`.
+
+Offline verification, run on 2026-11-30 against the local build (image id
+`sha256:567884207f1c95429f522ed92e90b44810212f8c9bd9b59ce2ffcf1234cc26ca`, <!-- pragma: allowlist secret -->
+1.11 GB, `docker run --rm --network=none`): the CLI's `--version` printed `codex-cli 0.144.4`;
+`python --version` printed `Python 3.11.16`; `pip freeze` listed 34 distributions, the count of
+`requirements.lock`; none of `node npm codex curl git gcc opencode rg` is on `PATH`.
+
+The OpenSandbox gate below applies to this target as well.
+
 ## Bare target
 
 `docker build --platform linux/amd64 --target bare -t gym-hle-reference-bare:local .` builds upstream's
-Python environment with no harness at all, for `benchmarks/hle_diamond/hermes_hle_tools.yaml`:
-`hermes_agent` uploads its own runtime into the sandbox. It adds nothing to the base image but the locked
+Python environment with no harness at all, for `benchmarks/hle_diamond/hermes_hle_tools.yaml` and
+`benchmarks/hle_diamond/openclaw_hle_tools.yaml`: `hermes_agent` and `openclaw_agent` upload their own
+runtime into the sandbox. It adds nothing to the base image but the locked
 Python packages and the provenance files.
 
 Offline verification, run on 2026-11-26 against the local build (image id

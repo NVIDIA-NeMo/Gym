@@ -69,6 +69,27 @@ USER root
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 
+# Codex variant (build with --target codex): the same environment with the Codex CLI release codex_agent pins,
+# from the lock in codex/ (npm ci, no install scripts; the CLI's binary comes as a platform package). Laid out
+# as codex_agent's sandbox_runtime_dir expects, /opt/codex-runtime/{node,codex}, with Node off PATH.
+FROM opencode-dependencies AS codex-runtime
+COPY codex/package.json codex/package-lock.json /opt/codex-runtime/codex/
+RUN cd /opt/codex-runtime/codex && npm ci --ignore-scripts --omit=dev --no-audit --no-fund && \
+    cp -a /opt/node /opt/codex-runtime/node
+
+FROM base AS codex
+COPY --from=codex-runtime /opt/codex-runtime /opt/codex-runtime
+COPY --from=python-tools /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+COPY --from=python-tools /usr/local/bin /usr/local/bin
+COPY requirements-tools.txt requirements.lock /opt/image-provenance/
+RUN test "$(python --version)" = 'Python 3.11.16' && \
+    test "$(/opt/codex-runtime/node/bin/node /opt/codex-runtime/codex/node_modules/@openai/codex/bin/codex.js --version)" = 'codex-cli 0.144.4' && \
+    pip freeze > /opt/image-provenance/python-installed.txt && \
+    dpkg-query -W > /opt/image-provenance/debian-installed.txt
+USER root
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
+
 # Harness-free variant (build with --target bare): upstream's Python environment and nothing else, for a
 # harness whose runtime the Agent Server uploads into the sandbox (hermes_agent).
 FROM base AS bare

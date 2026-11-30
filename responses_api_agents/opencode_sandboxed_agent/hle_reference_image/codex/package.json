@@ -1,0 +1,7 @@
+{
+  "name": "gym-hle-reference-codex",
+  "private": true,
+  "dependencies": {
+    "@openai/codex": "0.144.4"
+  }
+}

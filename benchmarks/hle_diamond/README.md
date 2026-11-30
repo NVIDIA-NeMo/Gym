@@ -232,9 +232,10 @@ gold sweep (Harness validation) o3-mini wrote `Judgement: Yes` on 1 of 1000 rows
 default scored 0 as `no_verdict`. The knob is off by default; `hle` and `hle_verified` turn it on as well.
 When it is on, labels that differ only in case or markup are rejected at config time.
 
-Judge request: the judge call carries no `max_output_tokens` and no reasoning parameter
-(`judge_responses_create_params: {input: []}`), so the judge model runs at its default effort and its
-verdict is never truncated. Upstream caps the judge at `max_completion_tokens=4096`. The divergence is
+Judge request: the presets' own judge call carries no `max_output_tokens` and no reasoning parameter
+(`judge_responses_create_params: {input: []}`), so its verdict is never truncated; the dedicated judge
+override adds `reasoning.effort` (medium by default, see Dedicated judge), and without that override the
+judge model runs at its default effort. Upstream caps the judge at `max_completion_tokens=4096`. The divergence is
 deliberate: a long reasoning trace from an o3-mini-class judge must not cut the verdict off and turn
 a graded row into a parsing failure. `opencode_hle_tools` (and `opencode_hle_tools_full`, which inherits its
 judge) is the exception: its judge runs as upstream's, `max_output_tokens: 4096` and a `question_extract_regex`
@@ -274,7 +275,8 @@ Upstream also reports a calibration error from the model's stated confidence; it
 `judge_openai.yaml` is a composable override, not a benchmark: it declares no dataset and does not
 appear in `gym list benchmarks`. It defines `hle_diamond_judge_model`, an `openai_model` on the
 policy gateway (`policy_base_url` / `policy_api_key` from `env.yaml`) serving
-`HLE_DIAMOND_JUDGE_MODEL` (default `azure/openai/o3-mini`; the GPT route returns well-formed
+`HLE_DIAMOND_JUDGE_MODEL` at reasoning effort `HLE_DIAMOND_JUDGE_EFFORT` (defaults
+`openai/openai/gpt-5.6-luna` and `medium`; the GPT route returns well-formed
 reasoning items, so the judge needs none of the repair the policy server does, Quickstart > Model
 server), and repoints the single
 `hle_diamond_equivalence_llm_judge_resources_server` that every preset shares:
@@ -284,10 +286,17 @@ gym eval run --benchmark hle_diamond --split benchmark '+config_paths=[benchmark
 ```
 
 Judge identity is a documented divergence, next to the `judge.txt` format adaptation and the uncapped
-judge call: upstream pins the judge to the snapshot `o3-mini-2025-01-31`, whereas `azure/openai/o3-mini`
-is a gateway alias whose served snapshot is not pinned and cannot be read from
-`judge_evaluations[*].response.model` (the gateway echoes the requested id). Record the alias and the
-run date next to every number.
+judge call: upstream pins the judge to the snapshot `o3-mini-2025-01-31`, which this gateway no longer
+serves. Until 2026-11-27 the default was the alias `azure/openai/o3-mini`; from 2026-11-28 that alias and
+`us/azure/openai/o3-mini` answer HTTP 410 ("The model associated with the deployment is deprecated and no
+longer available for use"). The default is now GPT-5.6 Luna at medium effort, the answer matcher
+Artificial Analysis uses for HLE-Diamond with the unchanged official judge prompt
+([Intelligence Index v5.0.2 methodology](https://artificialanalysis.ai/methodology/intelligence-benchmarking),
+read 2026-11-30; their runs are without tools, so only the judge is shared with theirs). Every run
+recorded in this README with judge o3-mini predates the change, and no row has been regraded with the new
+judge, so numbers from the two judges are not comparable. `openai/openai/gpt-5.6-luna` is a gateway alias
+whose served snapshot is not pinned and cannot be read from `judge_evaluations[*].response.model` (the
+gateway echoes the requested id). Record the alias, the effort and the run date next to every number.
 
 Composition order is load-bearing. The presets set `judge_model_server` directly and a later entry in
 `config_paths` overrides an earlier one (`GlobalConfigDictParser.load_extra_config_paths`), so the
@@ -577,8 +586,8 @@ Before treating a run as comparable, check on the pilot rows:
   "effort not controllable via this gateway (adaptive default)". `reasoning_tokens > 0` is not
   evidence either way.
 - The judge is the dedicated one: `judge_evaluations[*].response.model` echoes the requested alias
-  (`azure/openai/o3-mini` by default; the served snapshot is not verifiable, so record the alias and
-  the run date), and `judgement_parsing_issue_rate` is near zero.
+  (`openai/openai/gpt-5.6-luna` by default; the served snapshot is not verifiable, so record the alias,
+  the effort and the run date), and `judgement_parsing_issue_rate` is near zero.
 - Coverage: rows evaluated / 1000 (`coverage/scored`), with `coverage/imputed` and `coverage/failed/<class>`
   when not every row is scored (see Scoring).
 
@@ -1201,7 +1210,7 @@ all at upstream commit `22ed3074b1e7b134bcbc09028d0ba320839b0655`: <!-- pragma: 
 | §4 Run each model through its provider's harness (Claude Code 2.1.278/2.1.280, Codex CLI 0.155.1, Gemini CLI 0.60.0, Muse Code 1.3.0) | cannot match | OpenCode 1.17.11 (binary digest checked in the sandbox and at image build) for every model, with OpenCode's own system prompt ahead of the instruction. The harness mapping below says what each row would take in Gym. |
 | `run_model_predictions.py`: `SYSTEM_PROMPT` verbatim | matched (text) / cannot match (placement) | The text is byte-exact (tested). Upstream sends it as the system message with the bare question as the user message; here it follows the question in one user message behind OpenCode's native prompt. Upstream's with-tools runs went through vendor CLIs whose prompt delivery is undocumented, so no placement is provably theirs; this one is stated. |
 | `run_judge_results.py`: `JUDGE_PROMPT`, structured `correct: yes\|no` | matched (criteria) / cannot match (parse) | `benchmarks/hle/prompts/judge.txt` carries the same criteria with three label renames (`Judgement:`, `Reasoning:`, `Confidence:`), upstream's `0\|\%\|` / `100\|\%\|` spelled `0%` / `100%`, and one blank line fewer; the verdict is the last `Judgement: yes\|no` label in free text, case-insensitive, not a schema-enforced field. |
-| Judge model `o3-mini-2025-01-31` | cannot match (snapshot) | Compose `judge_openai.yaml` (every documented run line does); `HLE_DIAMOND_JUDGE_MODEL` defaults to the gateway alias `azure/openai/o3-mini`, whose served snapshot is neither pinned nor echoed. Record alias and run date. Without the override the policy grades itself. |
+| Judge model `o3-mini-2025-01-31` | cannot match (snapshot) | Compose `judge_openai.yaml` (every documented run line does); the gateway stopped serving o3-mini on 2026-11-28, so `HLE_DIAMOND_JUDGE_MODEL` defaults to the gateway alias `openai/openai/gpt-5.6-luna` at medium effort (the Artificial Analysis answer matcher), whose served snapshot is neither pinned nor echoed. Record alias, effort and run date. Without the override the policy grades itself. |
 | Judge call: `max_completion_tokens=4096`, one user message, no system message; `[question]` is `question['question']` | matched (this preset) | `judge_responses_create_params.max_output_tokens: 4096`, `judge_system_message: ""`, and `question_extract_regex` cuts the folded instruction so the judge sees the bare question. A reply cut off by the cap is not retried: with no label it scores 0 (`truncated_judge_output`, plus `no_verdict`, or `unparseable_judge_output` when the cut falls in the reasoning), and a label written before the cut counts. Upstream's structured parse raises on a length finish, so the row stays unjudged (wrong in that pass) until the judge is rerun. |
 | `[response]` is the model's whole completion | harness analogue | The last assistant message of the OpenCode session (upstream does not say what text was judged for the CLI harnesses). |
 | Confidence extracted by the judge; calibration error reported | cannot match | Not computed; `reward` is the accuracy only. |
@@ -1403,6 +1412,68 @@ offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `searc
 `mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
 runs; it is not a score. Not yet shown: an OpenSandbox run, a large `web_fetch` reply, and the image rows.
+
+### Upstream web tools on Codex (`codex_hle_tools`)
+
+`hle_diamond/codex_hle_tools` runs the same setup on Codex. A test holds the tool server, the judge
+settings and the server hosts equal to `opencode_hle_tools`, and the note equal apart from the tool names.
+
+What differs:
+
+- **Harness:** `codex_agent` at Codex CLI 0.144.4. Codex sends the note as developer instructions.
+- **Tool names:** Codex offers the grant as one namespace tool, `mcp__web_tools`, holding `web_search` and
+  `web_fetch`; the note names them `mcp__web_tools__web_search` and `mcp__web_tools__web_fetch`.
+- **Image:** the `codex` target of the reference image (`docker build --target codex`, selected with
+  `CODEX_REFERENCE_SANDBOX_IMAGE`): upstream's Python environment plus the Codex CLI and a private Node
+  under `/opt/codex-runtime`, off `PATH`. A sandbox limited to the model and tool servers cannot download
+  Codex, so the image carries it.
+- **Codex's own tools:** the model is also offered `exec_command`, `write_stdin`, `update_plan`,
+  `view_image`, goal tools, `request_user_input` and MCP resource tools, which upstream's setup does not
+  have.
+- **Rows:** the 728 text rows.
+
+The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
+`HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
+
+**Evidence so far (2026-11-30):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
+effort, judge `openai/openai/gpt-5.6-luna` at `medium`). Both rows completed and were judged. The rows
+made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. This
+shows the preset runs; it is not a score. Not yet shown: an OpenSandbox run, whether Codex cuts a large
+`web_fetch` reply before the model reads it (the largest tool result in this run was about 13,700
+characters), and the image rows.
+
+### Upstream web tools on OpenClaw (`openclaw_hle_tools`)
+
+`hle_diamond/openclaw_hle_tools` runs the same setup on OpenClaw. The same test holds the tool server, the
+judge settings and the server hosts equal to `opencode_hle_tools`, and the note equal apart from the tool
+names.
+
+What differs:
+
+- **Harness:** `openclaw_agent` at the release its package pins. OpenClaw prepends the note to the user
+  message instead of sending a system message.
+- **Tool names:** OpenClaw shows granted MCP tools as `<grant>__<tool>`, so the note names
+  `web_tools__web_search` and `web_tools__web_fetch`.
+- **Image:** the `bare` target of the reference image, as on Hermes (selected with
+  `OPENCLAW_REFERENCE_SANDBOX_IMAGE`). `sandbox_runtime_upload: true` makes the Agent Server prepare
+  OpenClaw's runtime (a pinned Node and the `openclaw` package) on the Gym host and upload it into each
+  sandbox under `/tmp`.
+- **Model-call deadline:** `model_timeout_seconds` equals the run budget, because OpenClaw applies it to
+  each model call and a long reasoning call can exceed the 600 s default.
+- **No MCP tool timeout:** the preset leaves `mcp_tool_timeout_seconds` unset. With it set, `openclaw_agent`
+  writes a `timeout` key that OpenClaw 2026.11.5 rejects, and every granted tool server fails to start with
+  "Required Gym MCP tools could not be initialized: web_tools: exit 1" (seen 2026-11-28; the adapter is
+  not changed here). A test keeps the setting unset.
+- **Rows:** the 728 text rows.
+
+The agent is `hle_diamond_openclaw_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
+`HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
+
+**Evidence so far (2026-11-30):** a 1-row run on local Docker with open egress (GPT-6 Astra, `high`
+effort, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed and was judged. The captured
+model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`, `write` and the two `web_tools__*`
+tools; the row made 5 `web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
+it is not a score. Not yet shown: an OpenSandbox run, a `web_fetch` reply of any size, and the image rows.
 
 ### Upstream web tools on OpenCode 2 (`opencode2_hle_tools`)
 
