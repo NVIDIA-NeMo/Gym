@@ -3109,3 +3109,29 @@ def test_sat_declares_only_the_served_reply_of_its_rendered_root(setup, damage):
         assert lookup.await_args.kwargs["invocation_id"] == "ses-root"
     else:
         lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_sat_terminal_identity_uses_the_native_cli_export_root(setup, conflict):
+    agent, sandbox = setup
+    export = json.loads(events())
+    export["info"] = {"id": "ses-root"}
+    assert "session_id" not in export
+    export["messages"][-1]["info"].update(id="msg-root", sessionID="ses-root")
+    if conflict:
+        export["session_id"] = "a-different-root"
+    sandbox.events = json.dumps(export)
+    lookup = AsyncMock(return_value="served-root")
+    with patch("responses_api_agents.opencode_agent.app.captured_terminal_response_id", lookup):
+        with TestClient(agent.setup_webserver()) as client:
+            created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+            assert created.status_code == 200, created.text
+            result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+            assert result.status_code == 200, result.text
+    assert result.json().get("terminal_response_id") == (None if conflict else "served-root")
+    assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+    if conflict:
+        lookup.assert_not_awaited()
+    else:
+        assert lookup.await_args.kwargs["invocation_id"] == "ses-root"
+        assert lookup.await_args.kwargs["native_message_id"] == "msg-root"

@@ -783,6 +783,16 @@ def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
     return passes >= steps
 
 
+def _export_session_id(export: dict[str, Any]) -> str | None:
+    """Read the root identity from a CLI export or Gym's database projection."""
+    info = export.get("info")
+    native = info.get("id") if isinstance(info, dict) else None
+    identities = [value for value in (native, export.get("session_id")) if value is not None]
+    if not identities or any(not isinstance(value, str) or not value for value in identities):
+        return None
+    return identities[0] if len(set(identities)) == 1 else None
+
+
 class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     resources_server: ResourcesServerRef | None = None
@@ -3632,7 +3642,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         root_messages = [info for info, _ in rendered_messages]
         final = root_messages[-1] if rendered_messages and rendered_messages[-1][1] else {}
         message_id = final.get("id")
-        root_session_id = export.get("session_id")
+        root_session_id = _export_session_id(export)
         if (
             isinstance(message_id, str)
             and message_id
