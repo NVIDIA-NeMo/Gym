@@ -134,6 +134,9 @@ sandbox:
       retries: 10
       retry_delay_s: 5.0
       retry_max_delay_s: 90.0
+      network_policy:
+        defaultAction: deny
+        egress: []
     probe:
       timeout_s: 60
       deadline_s: 180
@@ -238,7 +241,7 @@ The provider constructor accepts these optional config sections:
 | Section | Purpose |
 | --- | --- |
 | `connection` | OpenSandbox SDK connection settings: domain, API key, protocol, request timeout, server proxy mode, and `tls_verify`. |
-| `create` | Sandbox create timeout, retry, image pull policy, health-check behavior, and the lease (`renew_ttl_s`, `renew_interval_s`, `renew_timeout_s`). |
+| `create` | Sandbox create timeout, retry, image pull policy, health-check behavior, default `network_policy` (deny-all egress by default), and the lease (`renew_ttl_s`, `renew_interval_s`, `renew_timeout_s`). |
 | `probe` | Post-create command probe used to verify command execution before the sandbox is returned. |
 | `operations` | Runtime `outcome_policy`, retry bounds, command headroom, status-recovery window, close timeout and background polling. `status_poll_timeout_s` bounds each status read. `checkpoint_background_poll_interval_s` caps the command-poll interval while a harness is being stopped for a checkpoint. `snapshot_timeout_s` and `snapshot_lookup_grace_s` bound the snapshots of partial-rollout checkpoints, `snapshot_request_timeout_s` bounds each management API request for one, and `snapshot_list_timeout_s` and `snapshot_delete_timeout_s` bound one whole listing and one whole delete, retries included. |
 | `diagnostics` | `timeout_s` bounds active diagnostic I/O during one uninterrupted status-read recovery. Status requests and polling sleeps do not spend it; each lookup also respects the recovery and client-wait deadlines. A successful status read resets the diagnostic budget. `request_timeout_s` bounds each diagnostic request; `poll_interval_s` controls diagnostic polling. Recognized control-plane lifecycle reports can confirm OOM; `inspect_oom` enables a deployment-specific fallback and defaults to `false`. See [OOM evidence](./opensandbox-debugging#the-whole-sandbox-died). |
@@ -385,6 +388,8 @@ Unknown provider option keys raise `ValueError`; values with the wrong type rais
 
 ## Network Policy
 
+By default, `create.network_policy` applies a deny-all egress policy (`defaultAction: deny`, `egress: []`) to every sandbox when no per-sandbox `provider_options.network_policy` is set. Pass a per-sandbox `provider_options.network_policy` (or a typed `network` rule) to override the default, or set `create.network_policy: null` to omit the policy on deployments that do not configure an egress sidecar or for workloads that require unrestricted egress.
+
 OpenSandbox supports the typed `inherit` rule on every deployment. To enable `no_network`, `model_only`, `model_and_tools`, or `hosts_only`, the deployment operator must confirm that the control plane enforces default-deny policies at the packet level, including for direct IP connections, and that deployment-wide exceptions preserve the requested allowlist. For example, check the control plane's `dns+nft` mode and its egress configuration. After confirming enforcement, set the declaration in the shared provider configuration.
 
 ```yaml
@@ -481,7 +486,7 @@ SandboxSpec(
   `http://tools:8080`. Pass the port when the sidecar declares several. Take the URL from this call instead of
   writing a host name into a task: a provider whose sidecars share the sandbox's loopback answers with a loopback
   address. The URL is for code inside the main sandbox and does not resolve on the Gym host.
-- Each sandbox reaches only what it was granted. When the main sandbox has an [egress policy](#network-policy):
+- Each sandbox reaches only what it was granted. Because `create.network_policy` defaults to deny-all (unless set to `null`), the main sandbox has an [egress policy](#network-policy) by default:
   - A sidecar whose `provider_options` name no `network_policy` gets a deny-by-default policy with no rules. It does
     not inherit the main sandbox's grants, so a tool sidecar does not reach the Model Server. Give a sidecar its own
     policy to let it reach its own hosts:

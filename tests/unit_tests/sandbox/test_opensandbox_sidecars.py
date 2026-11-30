@@ -211,7 +211,11 @@ async def test_a_sidecar_is_its_own_sandbox_in_the_main_sandboxs_placement_group
     assert sidecar["timeout"] == main["timeout"]
     # The task's own provider options (mounts, a snapshot) describe the main sandbox only.
     assert main["extensions"]["pool"] == "tasks" and "pool" not in sidecar["extensions"]
-    assert "network_policy" not in main and "network_policy" not in sidecar
+    assert (
+        main["network_policy"].model_dump(by_alias=True, exclude_none=True)
+        == sidecar["network_policy"].model_dump(by_alias=True, exclude_none=True)
+        == {"defaultAction": "deny", "egress": []}
+    )
     group = main["metadata"][PLACEMENT_GROUP_KEY]
     assert group.startswith("sidecars-") and len(group) <= 63
     assert sidecar["metadata"][PLACEMENT_GROUP_KEY] == group
@@ -461,11 +465,30 @@ async def test_the_main_sandbox_reaches_only_the_ports_a_sidecar_names(provider,
 
 
 async def test_a_sandbox_without_a_policy_gives_its_sidecars_none(provider, monkeypatch) -> None:
-    _peers(provider, monkeypatch)
+    unrestricted_provider = opensandbox_provider.OpenSandboxProvider(
+        probe={"command": None},
+        operations={"retries": 0, "close_timeout_s": 1},
+        create={"retries": 0, "network_policy": None},
+    )
+    _peers(unrestricted_provider, monkeypatch)
 
-    await provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
+    await unrestricted_provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
 
     assert all("network_policy" not in created for created in FakeSandbox.created)
+
+
+async def test_default_deny_all_policy_applies_to_main_sandbox_and_sidecars(provider, monkeypatch) -> None:
+    _peers(provider, monkeypatch)
+    spec = SandboxSpec(
+        image="task:1",
+        sidecars=[_SERVICE, {"name": "grader", "image": "grader:3"}],
+    )
+
+    await provider.create(spec)
+
+    tools, grader, main = FakeSandbox.created
+    assert tools["network_policy"] == grader["network_policy"] == {"defaultAction": "deny", "egress": []}
+    assert main["network_policy"] == {"defaultAction": "deny", "egress": _reach("10.0.0.1", 8080)}
 
 
 @pytest.mark.parametrize(
@@ -477,6 +500,7 @@ async def test_a_sandbox_without_a_policy_gives_its_sidecars_none(provider, monk
         ({"enabled": True}, {**_SERVICE, "ports": [8080, 44772]}, None, r"control ports \[44772\]"),
         ({"enabled": True}, {**_SERVICE, "ports": [18080]}, None, r"control ports \[18080\]"),
         # An egress layer that drops a rule's ports would open every port of the sidecar.
+        ({"enabled": True}, _SERVICE, None, "networking.rule_ports_enforced=true"),
         ({"enabled": True}, _SERVICE, {"defaultAction": "deny"}, "networking.rule_ports_enforced=true"),
     ],
 )
@@ -522,10 +546,18 @@ async def test_an_sdk_that_drops_a_rules_ports_starts_no_sandbox(provider, monke
     # Such an SDK would send the rule without its ports, which opens every port of the sidecar.
     with pytest.raises(ValueError, match="installed opensandbox SDK drops a network rule's ports"):
         await provider.create(spec)
+    with pytest.raises(ValueError, match="installed opensandbox SDK drops a network rule's ports"):
+        await provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
     assert FakeSandbox.created == []
 
-    # A sandbox without a policy gets no rule, so the same SDK still creates it.
-    await provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
+    # A sandbox without a policy (create.network_policy=None) gets no rule, so the same SDK still creates it.
+    unrestricted_provider = opensandbox_provider.OpenSandboxProvider(
+        probe={"command": None},
+        operations={"retries": 0, "close_timeout_s": 1},
+        create={"retries": 0, "network_policy": None},
+    )
+    _peers(unrestricted_provider, monkeypatch)
+    await unrestricted_provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
     assert [created["image"] for created in FakeSandbox.created] == ["tools:2", "task:1"]
 
 

@@ -15,6 +15,7 @@
 """OpenSandbox provider implementation."""
 
 import asyncio
+import copy
 import functools
 import hashlib
 import importlib.metadata
@@ -287,6 +288,7 @@ DELETED_OUTPUT_NOTE = (
     "by a command that cleaned the temporary directory. The command's exit status is kept."
 )
 DEFAULT_IMAGE_PULL_POLICY = "IfNotPresent"
+DEFAULT_NETWORK_POLICY: dict[str, Any] = {"defaultAction": "deny", "egress": []}
 IMAGE_PULL_POLICY_EXTENSION_KEY = "imagePullPolicy"
 IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY = "opensandbox.extensions.image-pull-policy"
 VALID_IMAGE_PULL_POLICIES = {"Always", "IfNotPresent", "Never"}
@@ -947,6 +949,12 @@ class OpenSandboxCreateConfig:
     # Per-call budget of one renewal: a hung renew must not use up the TTL it extends.
     # Unset, the connection's request timeout applies (60 s without one).
     renew_timeout_s: float | None = None
+    # Default egress policy applied when a sandbox's provider_options omits network_policy.
+    # Defaults to deny-all; set None to omit network_policy from creates, or pass a mapping
+    # (for example {"defaultAction": "allow", "egress": []}) for a deployment-wide policy.
+    network_policy: Mapping[str, Any] | None = field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_NETWORK_POLICY), kw_only=True
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
@@ -955,6 +963,10 @@ class OpenSandboxCreateConfig:
             )
         if self.image_pull_policy is not None:
             validate_image_pull_policy(self.image_pull_policy)
+        if self.network_policy is not None:
+            if not isinstance(self.network_policy, Mapping):
+                raise TypeError("create.network_policy must be a mapping")
+            object.__setattr__(self, "network_policy", copy.deepcopy(dict(self.network_policy)))
         if self.timeout_s is not None and self.timeout_s <= 0:
             raise ValueError("create.timeout_s must be > 0")
         if self.renew_interval_s is not None and (
@@ -1557,6 +1569,13 @@ class OpenSandboxProvider:
         resolved.setdefault(IMAGE_PULL_POLICY_EXTENSION_KEY, image_pull_policy)
         resolved.setdefault(IMAGE_PULL_POLICY_ANNOTATION_EXTENSION_KEY, image_pull_policy)
         return resolved
+
+    def _resolve_network_policy(self, policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """Return the effective egress policy: per-sandbox option when set, else ``create.network_policy``."""
+        effective = policy if policy is not None else self._create.network_policy
+        if effective is None:
+            return None
+        return copy.deepcopy(dict(effective))
 
     def _connection_config(
         self,
@@ -2840,8 +2859,9 @@ class OpenSandboxProvider:
             kwargs["entrypoint"] = list(DEFAULT_KEEPALIVE_ENTRYPOINT)
         if options.platform is not None:
             kwargs["platform"] = _to_platform_spec(options.platform)
-        if options.network_policy is not None:
-            kwargs["network_policy"] = _to_network_policy(options.network_policy)
+        network_policy = options.network_policy if sidecar else self._resolve_network_policy(options.network_policy)
+        if network_policy is not None:
+            kwargs["network_policy"] = _to_network_policy(network_policy)
         if options.volumes:
             kwargs["volumes"] = _to_volumes(list(options.volumes))
         if self._create.skip_health_check:
@@ -3154,7 +3174,8 @@ class OpenSandboxProvider:
         # (mounts, a snapshot).
         group = spec.metadata.get(PLACEMENT_GROUP_KEY) or f"sidecars-{uuid.uuid4().hex}"
         spec = replace(spec, metadata={**spec.metadata, PLACEMENT_GROUP_KEY: group})
-        policy = spec.provider_options.get("network_policy")
+        main_options = OpenSandboxProviderOptions.from_mapping(spec.provider_options)
+        policy = self._resolve_network_policy(main_options.network_policy)
         # A sidecar that cannot be created as asked stops the create before any sandbox starts.
         for sidecar in spec.sidecars:
             OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
@@ -3196,7 +3217,7 @@ class OpenSandboxProvider:
                 if options.get("network_policy") is None and policy is not None:
                     # Each container reaches only what it was granted: the main sandbox's grants are not the
                     # sidecar's, so a sidecar that names no policy reaches nothing.
-                    options["network_policy"] = {"defaultAction": "deny", "egress": []}
+                    options["network_policy"] = copy.deepcopy(DEFAULT_NETWORK_POLICY)
                 sidecar_spec = SandboxSpec(
                     image=sidecar.image,
                     env=sidecar.env,

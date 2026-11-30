@@ -57,6 +57,12 @@ sandbox:
       retries: 10
       retry_delay_s: 5.0
       retry_max_delay_s: 90.0
+      # Default egress policy applied when a sandbox's provider_options omits network_policy.
+      # Denies all outbound traffic by default; set null to omit network_policy from creates,
+      # or supply a policy mapping (e.g. {defaultAction: allow, egress: []}) when egress is needed.
+      network_policy:
+        defaultAction: deny
+        egress: []
       # Optional lease, off by default: each sandbox is created with renew_ttl_s (capped by the spec's ttl_s)
       # and the creating process renews it every renew_interval_s, never past the spec's ttl_s.
       # With a lease, a sandbox whose creating process crashed is deleted within one renew_ttl_s instead of at
