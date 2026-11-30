@@ -228,10 +228,12 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
         result = await exec_idempotent(
             sandbox, hide_from_agent_command(), what="r2e_gym: hiding the held-out tests", timeout_s=120
         )
-        if result.return_code != 0:
+        if result.error_type is not None or result.return_code != 0:
+            # A command the provider ended without an exit status, such as a timeout, says why in error_type.
+            reason = result.error_type or f"rc={result.return_code}"
             raise RuntimeError(
-                f"[r2e_gym] {instance_id}: could not remove hidden-test artifacts (rc={result.return_code}): "
-                f"{result.stderr}"
+                f"[r2e_gym] {instance_id}: could not remove hidden-test artifacts ({reason}): "
+                f"{(result.stderr or '').strip()[-500:]}"
             )
 
     async def _extract_model_patch(self, session_id: str, workdir: str) -> PatchCapture:

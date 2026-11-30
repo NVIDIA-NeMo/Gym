@@ -16,6 +16,7 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
@@ -141,6 +142,14 @@ def test_agent_run_seed_still_returns_the_sandbox_handle(monkeypatch: MonkeyPatc
 def test_session_conformance(monkeypatch: MonkeyPatch) -> None:
     server, _ = _server(monkeypatch)
     check_resources_session_contract(server.setup_webserver(), _seed("conformance-session"), keeps_state=True)
+
+
+async def test_a_test_scrub_without_an_exit_status_says_why(monkeypatch: MonkeyPatch) -> None:
+    """A command that ran out of time has no exit status or output; its error type is the reason."""
+    timed_out = SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type="timeout")
+    monkeypatch.setattr(r2e_gym_app, "exec_idempotent", AsyncMock(return_value=timed_out))
+    with pytest.raises(RuntimeError, match=r"could not remove hidden-test artifacts \(timeout\)"):
+        await R2EGymResourcesServer._hide_tests_from_agent(MagicMock(), MagicMock(), "task")
 
 
 def test_a_failed_test_scrub_refuses_the_seed_and_stops_the_sandbox(monkeypatch: MonkeyPatch) -> None:
