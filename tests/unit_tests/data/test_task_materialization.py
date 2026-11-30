@@ -345,9 +345,14 @@ def test_collation_rejects_misplaced_fields_before_materialization(tmp_path, tas
     configs = GlobalConfigDictParser().filter_for_server_instance_configs(
         OmegaConf.create(_resources_server("resources", [dataset], implementation="code_gen"))
     )
+    # The named case routes its taskset, so the row is bound for materialization and must fail before conversion.
     with pytest.raises(ValueError, match=r"wire reads from verifier_metadata.*unit_tests \(1 rows\)"):
         TrainDataProcessor()._collate_samples_single_type(
-            "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared"
+            "example",
+            configs,
+            task_data_validation="error",
+            output_dir=tmp_path / "prepared",
+            routed_tasksets={"code"},
         )
 
 
@@ -376,6 +381,54 @@ def test_a_taskset_without_a_route_only_names_the_tasks(tmp_path, dataset_type):
     assert collated == [row | {"task_source": "resources", TASKSET_STAMP_KEY_NAME: "aime24"} for row in rows]
     routing = RolloutCollectionConfig(input_jsonl_fpath=str(path), output_jsonl_fpath="unused")
     assert [_environment_server_for_config_row(row, routing) for row in collated] == [None, None]
+
+
+class StrictAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str
+
+
+@pytest.mark.parametrize("routed_on_second_pass", [False, True])
+def test_named_flat_output_collates_again_under_a_strict_schema(tmp_path, monkeypatch, routed_on_second_pass):
+    # The taskset stamp is collation's own metadata, not a task field. A strict schema accepts collated output as a
+    # new source, and a route added on the second pass keeps the stamp out of the episode's task_input.
+    monkeypatch.setattr(
+        TrainDataProcessor,
+        "_task_data_validator_for",
+        classmethod(
+            lambda cls, c, d, configs, task_data_validation="warn": TaskDataValidator(
+                "strict", TypeAdapter(StrictAnswer), str(d.jsonl_fpath)
+            )
+        ),
+    )
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps({"responses_create_params": {"input": "2+2?"}, "answer": "4"}) + "\n")
+
+    def collate(path, routed_tasksets):
+        dataset = {"name": "tasks", "type": "example", "jsonl_fpath": str(path), "taskset": "aime24"}
+        configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+            OmegaConf.create(_resources_server("resources", [dataset]))
+        )
+        (collated,) = TrainDataProcessor()._collate_samples_single_type(
+            "example",
+            configs,
+            task_data_validation="error",
+            output_dir=tmp_path / f"{path.stem}_collated",
+            routed_tasksets=routed_tasksets,
+        )
+        return collated
+
+    first = collate(source, set())
+    assert json.loads(first.read_text())[TASKSET_STAMP_KEY_NAME] == "aime24"
+
+    second = json.loads(collate(first, {"aime24"} if routed_on_second_pass else set()).read_text())
+
+    if routed_on_second_pass:
+        assert second["task_id"]["taskset"] == "aime24"
+        assert second["task_input"]["answer"] == "4"
+        assert TASKSET_STAMP_KEY_NAME not in second["task_input"]
+    else:
+        assert second[TASKSET_STAMP_KEY_NAME] == "aime24"
 
 
 @pytest.mark.parametrize("routed, offending", [(set(), [0]), ({"custom"}, [])])

@@ -2513,6 +2513,16 @@ def resolve_dataset_agent(
     is_agent = isinstance(block, DictConfig) and "responses_api_agents" in block
 
     routes = global_config_dict.get(ENVIRONMENT_SERVER_ROUTES_KEY_NAME)
+    if (
+        taskset is not None
+        and ENVIRONMENT_SERVER_ROUTES_KEY_NAME in global_config_dict
+        and not isinstance(routes, DictConfig)
+    ):
+        # Only an absent key means no routes: collation and `gym eval run` refuse anything but a mapping, so a
+        # list, a string or null here must not fall back to flat rows.
+        raise ConfigError(
+            f"environment_server_routes must map each taskset to an Environment Server, not {type(routes).__name__}."
+        )
     if taskset is not None and isinstance(routes, DictConfig) and taskset in routes:
         environment_name = routes.get(taskset)
         if not isinstance(environment_name, str) or not environment_name:

@@ -1193,6 +1193,31 @@ class TestMaterializedTasksetBenchmark:
 
         assert resolve_dataset_agent(config, "resources", pin=pin, taskset="swe:test") == "agent"
 
+    @pytest.mark.parametrize("routes", ["absent", {}, {"other:test": "environment"}])
+    def test_routes_without_the_taskset_leave_its_dataset_flat(self, config, routes):
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        if routes == "absent":
+            del config["environment_server_routes"]
+        else:
+            config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        assert resolve_dataset_agent(config, "resources", taskset="swe:test") == "agent"
+
+    @pytest.mark.parametrize("routes", [["environment"], "environment", None])
+    def test_a_routes_value_that_is_not_a_mapping_is_refused(self, config, routes):
+        from nemo_gym.config.config_types import ConfigError
+        from nemo_gym.config.global_config import resolve_dataset_agent
+
+        # Only an absent key means no routes. Collation and rollout collection refuse a list, a string or null, so
+        # discovery and manifest validation must not accept it as a dataset without a route.
+        config.environment_server_routes = routes
+        config.agent.responses_api_agents.impl.resources_server = {"type": "resources_servers", "name": "resources"}
+
+        with pytest.raises(ConfigError, match="must map each taskset to an Environment Server"):
+            resolve_dataset_agent(config, "resources", taskset="swe:test")
+
     def test_an_unrouted_taskset_lists_collates_and_dispatches_as_flat_rows(self, config, tmp_path):
         import json
 
