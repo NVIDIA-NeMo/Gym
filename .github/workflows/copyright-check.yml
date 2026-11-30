@@ -22,4 +22,4 @@ permissions:
 
 jobs:
   copyright-check:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_copyright_check.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_copyright_check.yml@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd

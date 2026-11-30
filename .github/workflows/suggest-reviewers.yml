@@ -25,8 +25,8 @@ name: Suggest Reviewers
 on:
   workflow_run:
     workflows: ["CICD NeMo Gym"]
-    types: [in_progress]
-    branches: ["pull-request/**"]
+    types: [requested]
+    branches: ["pull-request/[0-9]+"]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -35,7 +35,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || format('pull-request/{0}', inputs.pr_number) }}-${{ github.event.workflow_run.head_sha || 'manual' }}
+  group: ${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}
   cancel-in-progress: true
 
 permissions:
@@ -45,9 +45,10 @@ permissions:
 jobs:
   suggest-reviewers:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd
     with:
       pr_number: ${{ inputs.pr_number }}
       protected-pr-app: true
     secrets:
+      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

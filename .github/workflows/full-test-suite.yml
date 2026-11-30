@@ -477,7 +477,7 @@ jobs:
           fi
       - name: Notify Gym alerts channel
         if: steps.ref_check.outputs.allowed == 'true'
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@cddd364c6a6254682f252f53fc8f7e15769bdfe0
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

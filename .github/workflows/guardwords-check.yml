@@ -73,7 +73,7 @@ jobs:
 
   guardwords-check:
     needs: pr_info
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_guardwords_check.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_guardwords_check.yml@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd
     with:
       base-sha: ${{ needs.pr_info.outputs.base_sha }}
       head-sha: ${{ github.sha }}

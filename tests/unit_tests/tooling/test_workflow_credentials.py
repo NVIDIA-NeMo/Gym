@@ -17,26 +17,30 @@ EXTERNAL_CREDENTIALS = {
     ".github/workflows/cicd-main.yml": (
         "pre-flight",
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
-        "NVIDIA_MANAGEMENT_ORG_PAT",
-        "NVIDIA_MANAGEMENT_ORG_PAT",
+        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
     ),
     ".github/workflows/community-bot.yml": (
         "community-bot",
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml",
-        "NVIDIA_MANAGEMENT_ORG_PAT",
-        "NVIDIA_MANAGEMENT_ORG_PAT",
+        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
+    ),
+    ".github/workflows/suggest-reviewers.yml": (
+        "suggest-reviewers",
+        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
+        {"PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY"},
     ),
     ".github/workflows/validate-codeowners-membership.yml": (
         "validate-codeowners-membership",
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
-        "ROSTER_TOKEN",
-        "NVIDIA_MANAGEMENT_ORG_PAT",
+        {
+            "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
+            "PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY",
+        },
     ),
     ".github/workflows/request-nvskills-ci.yml": (
         "request",
         "NVIDIA/skills/.github/workflows/team-request.yml",
-        "NVSKILLS_CI_DISPATCH_TOKEN",
-        "NVSKILLS_CI_DISPATCH_TOKEN",
+        {"NVSKILLS_CI_DISPATCH_TOKEN": "NVSKILLS_CI_DISPATCH_TOKEN"},
     ),
 }
 
@@ -93,16 +97,16 @@ def _credential_violations(node: dict | list | str, matrix: dict | str = "") -> 
 def _workflow_violations(path: str, definition: dict) -> Iterator[str]:
     """Exclude an explicitly approved binding only at its designated external call site."""
     if path in EXTERNAL_CREDENTIALS:
-        job_id, callee, parameter, secret = EXTERNAL_CREDENTIALS[path]
+        job_id, callee, allowed = EXTERNAL_CREDENTIALS[path]
         jobs = definition.get("jobs", {})
         job = jobs.get(job_id, {})
         bindings = job.get("secrets", {})
-        if (
-            job.get("uses", "").partition("@")[0] == callee
-            and isinstance(bindings, dict)
-            and bindings.get(parameter) == "${{ secrets." + secret + " }}"
-        ):
-            remaining = {key: value for key, value in bindings.items() if key != parameter}
+        if job.get("uses", "").partition("@")[0] == callee and isinstance(bindings, dict):
+            remaining = {
+                key: value
+                for key, value in bindings.items()
+                if key not in allowed or value != "${{ secrets." + allowed[key] + " }}"
+            }
             definition = {**definition, "jobs": {**jobs, job_id: {**job, "secrets": remaining}}}
     yield from _credential_violations(definition)
 
@@ -129,10 +133,19 @@ def test_reviewer_workflows_use_the_protected_app() -> None:
     assert set(reviewers["on"]) == {"workflow_run", "workflow_dispatch"}
     assert reviewers["on"]["workflow_run"] == {
         "workflows": [ci_name],
-        "types": ["in_progress"],
-        "branches": ["pull-request/**"],
+        "types": ["requested"],
+        "branches": ["pull-request/[0-9]+"],
+    }
+    assert reviewers["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}",
+        "cancel-in-progress": "true",
     }
     assert set(membership["on"]) == {"schedule", "workflow_dispatch"}
+    for workflow, name in [(reviewers, "suggest-reviewers"), (membership, "validate-codeowners-membership")]:
+        assert (
+            workflow["jobs"][name]["secrets"]["PR_AUTOMATION_SIGNING_KEY"]
+            == "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}"
+        )
     assert reviewers["jobs"]["suggest-reviewers"]["with"] == {
         "pr_number": "${{ inputs.pr_number }}",
         "protected-pr-app": "true",
@@ -176,10 +189,17 @@ def test_matrix_secret_candidates() -> None:
     assert list(_credential_violations(job)) == ["GITHUB_PAT"]
 
 
-@pytest.mark.parametrize("path", EXTERNAL_CREDENTIALS)
-def test_external_credential_is_limited_to_its_call_site(path: str) -> None:
+@pytest.mark.parametrize(
+    ("path", "parameter", "secret"),
+    [
+        (path, name, value)
+        for path, (_, _, bindings) in EXTERNAL_CREDENTIALS.items()
+        for name, value in bindings.items()
+    ],
+)
+def test_external_credential_is_limited_to_its_call_site(path: str, parameter: str, secret: str) -> None:
     """Other jobs, aliases, files and callees must not inherit an integration exception."""
-    job_id, callee, parameter, secret = EXTERNAL_CREDENTIALS[path]
+    job_id, callee, _ = EXTERNAL_CREDENTIALS[path]
     reference = "${{ secrets." + secret + " }}"
     other_parameter = secret if secret != parameter else "OTHER"
     job = {"uses": callee + "@main", "secrets": {parameter: reference, other_parameter: reference}}
