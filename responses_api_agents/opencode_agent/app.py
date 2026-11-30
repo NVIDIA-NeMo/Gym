@@ -158,9 +158,11 @@ from responses_api_agents.opencode_agent.runtime import (
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
     UNRESTRICTED_IMAGE_ATTACHMENT,
+    OpenCodeReleaseUnavailable,
     apply_observability_patch,
     command_failure_reason,
     opencode_major,
+    published_release_digests,
 )
 from responses_api_agents.opencode_agent.sandbox import (
     MODEL_RELAY_SCRIPT,
@@ -1699,6 +1701,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     root,
                     access.workdir,
                     state.runtime,
+                    release_digests=await self._release_digests(),
                     checkpointed=True,
                     ripgrep=self._pinned_file("ripgrep"),
                     plugin_dependencies=self._pinned_file("plugin_dependencies"),
@@ -1961,14 +1964,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     f"{', '.join(opencode1_only)} apply only to OpenCode 1; unset them for OpenCode 2"
                 )
-            if (
-                self.config.opencode_version not in OPENCODE_RELEASE_SHA256
-                and self.config.sandbox_executable_path is None
-            ):
-                raise AgentSeedRejectedError(
-                    f"OpenCode {self.config.opencode_version} has no pinned release digest; pin a binary with "
-                    "sandbox_executable_path and sandbox_executable_sha256"
-                )
+        release_digests = await self._release_digests()
         if self.config.context_window <= 0 or self.config.timeout <= 0:
             raise HTTPException(422, "OpenCode context window and execution timeout must be positive")
         if not 0 < self.config.max_output_tokens <= self.config.context_window:
@@ -2126,6 +2122,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 directory,
                 workdir,
                 runtime,
+                release_digests=release_digests,
                 checkpointed=checkpointed,
                 ripgrep=ripgrep,
                 plugin_dependencies=plugin_dependencies,
@@ -2307,6 +2304,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             return "Required Gym MCP tools could not be initialized: " + "; ".join(missing), None
         return None, None
 
+    async def _release_digests(self) -> dict[str, str]:
+        version = self.config.opencode_version
+        digests = OPENCODE_RELEASE_SHA256.get(version, {})
+        if digests or not self._opencode2 or self.config.sandbox_executable_path:
+            return digests
+        try:
+            return await asyncio.to_thread(published_release_digests, version)
+        except OpenCodeReleaseUnavailable as error:
+            raise AgentSeedRejectedError(
+                f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
+            ) from error
+
     async def _install_session_files(
         self,
         sandbox: AsyncSandbox,
@@ -2316,6 +2325,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         runtime: str,
         *,
         checkpointed: bool,
+        release_digests: dict[str, str],
         ripgrep: "_PinnedFile | None" = None,
         plugin_dependencies: "_PinnedFile | None" = None,
         model_relay: bool = False,
@@ -2356,10 +2366,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 self.config.sandbox_executable_path or "",
                 self.config.sandbox_executable_sha256 or "",
                 ":".join(self.config.sandbox_path_prefix),
-                " ".join(
-                    f"{arch}={digest}"
-                    for arch, digest in OPENCODE_RELEASE_SHA256.get(self.config.opencode_version, {}).items()
-                ),
+                " ".join(f"{arch}={digest}" for arch, digest in release_digests.items()),
             )
         )
         # The installer serializes concurrent runs and skips a runtime already in place, so running it again is safe.
@@ -2370,6 +2377,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             cwd=workdir,
             timeout_s=self.config.sandbox_install_timeout_seconds,
         )
+        if result.return_code == 78 and result.error_type is None:  # EX_CONFIG from the runtime installer.
+            reason = (result.stderr or "").rstrip().rpartition("\n")[2]
+            if reason.startswith("No pinned SHA-256 for opencode-linux-"):
+                raise AgentSeedRejectedError(
+                    f"{reason}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
+                )
         self._check_sandbox_setup(command, result)
         await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         if ripgrep is not None:

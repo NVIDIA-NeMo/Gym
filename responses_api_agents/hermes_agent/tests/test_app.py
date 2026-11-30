@@ -1049,6 +1049,21 @@ def test_host_and_sandbox_share_an_immutable_runtime_source():
     assert HERMES_SOURCE.endswith("@" + HERMES_COMMIT)
 
 
+def test_baked_hermes_manifest_rejects_another_requested_source(tmp_path, monkeypatch):
+    from responses_api_agents.hermes_agent import runtime
+
+    bundled = tmp_path / "hermes-runtime"
+    bundled.mkdir()
+    selected = "git+https://github.com/team/hermes.git@" + "b" * 40
+    (bundled / "hermes-source").write_text(
+        json.dumps({"default": runtime.HERMES_DEFAULT_SOURCE, "source": runtime.HERMES_DEFAULT_SOURCE})
+    )
+    monkeypatch.setattr(runtime.sys, "prefix", str(tmp_path))
+    monkeypatch.setenv("HERMES_SPEC", selected)
+    with pytest.raises(RuntimeError, match="different source"):
+        runtime._host_python.__wrapped__()
+
+
 class TestSplitInputToUserAndHistory:
     def test_string_input_is_the_user_message(self) -> None:
         assert _split_input_to_user_and_history("fix bug") == ("fix bug", [], None)

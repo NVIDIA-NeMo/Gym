@@ -615,9 +615,10 @@ The version is a setting of `opencode_agent`, like the permission profile, not a
 The session contract, the sandbox lifecycle, the settings and their checks are shared. What OpenCode 2 changed is
 handled in `opencode2/`:
 
-- **Installation.** The installer downloads the same release asset names and checks each download against the
-  release's SHA-256 (`OPENCODE_RELEASE_SHA256` in `runtime.py`); a 2.x version without pinned digests needs
-  `sandbox_executable_path`. OpenCode 2 prints `opencode v2.3.2` for `--version`. It installs no plugin
+- **Installation.** The installer verifies each OpenCode 2 download against its SHA-256. Gym includes digests for
+  2.2.7 and 2.3.2 and looks up other 2.x releases on GitHub. If the release has no published digest for the task
+  platform, supply a binary with `sandbox_executable_path` and `sandbox_executable_sha256`.
+  OpenCode 2 prints `opencode v2.3.2` for `--version`. It installs no plugin
   dependencies, so `sandbox_plugin_dependencies_path` is refused. ripgrep is found as in OpenCode 1. The
   OpenCode 1 provider and launch settings of [Task-container settings](#task-container-settings) are refused too.
 - **Processes.** Every command runs with `--standalone`: without it, OpenCode 2 joins (or, for `session export`
