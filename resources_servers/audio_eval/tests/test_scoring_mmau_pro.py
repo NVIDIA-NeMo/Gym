@@ -180,7 +180,7 @@ def test_extract_multicriteria_scores():
     assert scores["overall"] == (5 + 3 + 3 + 1) / 4
 
 
-def test_open_ended_metrics():
+def test_open_ended_metrics_report_true_no_answer_share():
     metrics = MMAUProMetrics()
     metrics.update(
         [
@@ -200,7 +200,7 @@ def test_open_ended_metrics():
     assert result["good_response_rate"] == 50.0
     assert result["poor_response_rate"] == 50.0
     assert result["num_entries"] == 2
-    assert result["no_answer"] == 25.0, "no_answer is the empty share (1 of 2 is 50%) under the half-rate convention"
+    assert result["no_answer"] == 50.0, "no_answer is the true share of empty answers (1 of 2 is 50%)"
     # The README lists exactly these open-ended keys.
     assert set(result) == {
         "num_entries",

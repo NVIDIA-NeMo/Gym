@@ -120,10 +120,6 @@ class MMAUProMetrics(BaseMetrics):
             # Ensure avg_tokens is present
             if "avg_tokens" not in agg_metrics:
                 agg_metrics["avg_tokens"] = 0
-            if "no_answer" in agg_metrics:
-                # BaseMetrics counts an empty answer once in pass@1 (there is no majority@1 increment); the division
-                # is the documented legacy half-rate scaling convention, kept for comparability.
-                agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
 
             # Add multi-criteria averages for open-ended (convert 1-5 scale to percentage)
             if self.multicriteria_scores["overall"]:
