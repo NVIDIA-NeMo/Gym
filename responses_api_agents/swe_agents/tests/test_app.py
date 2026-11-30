@@ -23,11 +23,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import venv
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import packaging
 import pytest
 
 import responses_api_agents.swe_agents.app as swe_app
@@ -672,7 +674,8 @@ class TestOpenHandsSetupDirResolution:
             # No remote to rebuild from: used anyway, with a warning.
             ("main", "prestaged", "#!/bin/sh\nexit 1\n", "prestaged", False),
             (SHA, "cache", "#!/bin/sh\nexit 0\n", "cache", False),
-            (SHA, "cache", "#!/bin/sh\nexit 1\n", "cache", True),
+            # Another agent server may be running from it: kept, and the next tree is built beside it.
+            (SHA, "cache", "#!/bin/sh\nexit 1\n", "next", True),
         ],
     )
     def test_setup_rebuilds_only_an_unhealthy_cache_tree(
@@ -682,6 +685,7 @@ class TestOpenHandsSetupDirResolution:
             "prestaged": tmp_path / "legacy" / "swe_openhands_setup",
             "cache": tmp_path / "cache" / "swe_openhands_setup" / swe_app._repo_slug(None) / self.SHA,
         }
+        trees["next"] = trees["cache"].with_name(f"{self.SHA}.1")
         python = self._make_tree(trees[tree], probe_script)
         with (
             self._patched_roots(tmp_path / "cache", tmp_path / "legacy"),
@@ -690,9 +694,21 @@ class TestOpenHandsSetupDirResolution:
         ):
             assert self._processor(ref).setup() == trees[returns]
         builds = [call.args[0].split()[0] for call in build_mock.call_args_list]
-        assert builds == ([f"SETUP_DIR={trees['cache']}"] if built else [])
-        assert python.exists() is not (built and tree == "cache")
+        assert builds == ([f"SETUP_DIR={trees[returns]}"] if built else [])
+        assert python.exists()
         assert ("WARNING" in capsys.readouterr().out) is (ref == "main")
+
+    def test_setup_reuses_the_tree_built_beside_an_unhealthy_one(self, tmp_path: Path) -> None:
+        cache = tmp_path / "cache" / "swe_openhands_setup" / swe_app._repo_slug(None) / self.SHA
+        self._make_tree(cache, "#!/bin/sh\nexit 1\n")
+        self._make_tree(cache.with_name(f"{self.SHA}.1"))
+        with (
+            self._patched_roots(tmp_path / "cache", tmp_path / "legacy"),
+            patch.object(OpenHandsHarnessProcessor, "_sync_openhands_to_commit"),
+            patch.object(OpenHandsHarnessProcessor, "_run_setup_command") as build_mock,
+        ):
+            assert self._processor(self.SHA).setup() == cache.with_name(f"{self.SHA}.1")
+        build_mock.assert_not_called()
 
     @pytest.mark.parametrize(
         ("probe_script", "mode", "failure"),
@@ -712,6 +728,33 @@ class TestOpenHandsSetupDirResolution:
         self._make_tree(tmp_path, probe_script, mode)
         result = self._processor(self.SHA)._probe_openhands_venv(tmp_path / "OpenHands")
         assert result is None if failure is None else re.fullmatch(failure, result)
+
+    @pytest.mark.parametrize(
+        ("below_floor", "has_datasets", "failure"),
+        [
+            ({}, True, None),
+            ({"jinja2": "3.1.2"}, True, "AssertionError"),
+            ({"pyjwt": "2.8.0"}, True, "AssertionError"),
+            ({"sqlalchemy": "2.0.39"}, True, "AssertionError"),
+            ({"flask": "2.1.3"}, True, "AssertionError"),
+            ({}, False, "ModuleNotFoundError: No module named 'datasets'"),
+        ],
+    )
+    def test_probe_checks_the_dependencies_of_a_real_venv(
+        self, tmp_path: Path, below_floor: dict[str, str], has_datasets: bool, failure: str | None
+    ) -> None:
+        venv_dir = tmp_path / "OpenHands" / ".venv"
+        venv.create(venv_dir, symlinks=True)
+        site_packages = next(venv_dir.glob("lib/python*/site-packages"))
+        shutil.copytree(Path(packaging.__file__).parent, site_packages / "packaging")
+        versions = {"jinja2": "3.1.3", "pyjwt": "2.9", "sqlalchemy": "2.0.40", "flask": "2.2"} | below_floor
+        for name, version in versions.items():
+            dist_info = site_packages / f"{name}-{version}.dist-info"
+            dist_info.mkdir()
+            (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        if has_datasets:
+            (site_packages / "datasets.py").touch()
+        assert self._processor(self.SHA)._probe_openhands_venv(tmp_path / "OpenHands") == failure
 
     def test_probe_raises_when_the_host_cannot_launch_it(self, tmp_path: Path) -> None:
         launch_error = OSError(errno.ENOMEM, "Cannot allocate memory")

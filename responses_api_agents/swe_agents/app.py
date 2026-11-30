@@ -1883,10 +1883,18 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
             setup_dir = self.setup_root / "swe_openhands_setup" / _repo_slug(repo) / commit
 
         with file_lock(setup_dir, "OpenHands setup"):
+            # The lock covers setup only: a tree with an interpreter may be serving another agent
+            # server's episodes. An unhealthy one is left in place and the next one is used.
+            generation = 0
+            while not (reusable := self._existing_setup_is_reusable(setup_dir / "OpenHands")):
+                if not self._openhands_tree_valid(setup_dir):
+                    break
+                generation += 1
+                setup_dir = setup_dir.with_name(f"{commit}.{generation}")
             openhands_dir = setup_dir / "OpenHands"
             miniforge_dir = setup_dir / "miniforge3"
 
-            if self._existing_setup_is_reusable(openhands_dir):
+            if reusable:
                 print(f"OpenHands already set up at {setup_dir}", flush=True)
                 self._sync_openhands_to_commit(openhands_dir, commit)
                 return setup_dir
