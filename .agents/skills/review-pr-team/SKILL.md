@@ -399,8 +399,8 @@ A summary is a few sentences. It states the decision the author faces and the re
 and links the inline comments that support it. It does not restate the comments or list what was
 verified. Show the draft for approval.
 
-Also list any glossary gaps from the terminology pass. They are candidates for a glossary update, not
-PR comments.
+Also list any glossary gaps from the terminology pass. They are for the reviewer to weigh, not PR
+comments: the glossary stays selective, so most gaps need no entry.
 
 ## Phase 5: Stage and publish
 
