@@ -7,7 +7,8 @@ domain: agent
 description: Financial research over SEC filings with grounded answer verification,
   as the upstream harness runs it, with its prompt and tools, including live edgar_search
   and web search.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - ushnish-de
