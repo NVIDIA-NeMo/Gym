@@ -62,6 +62,7 @@ from resources_servers.reward_hacking_judge.judge_prompt import (
     SegmentPrompt,
     build_segment_prompts,
     load_judge_config,
+    mark_terminus_observations,
     merge_segment_answers,
     output_schema,
     split_at_items,
@@ -221,6 +222,7 @@ class RewardHackingJudgeResourcesServer(SimpleResourcesServer):
                 source_reward=source_reward,
             )
         steps = trajectory.model_dump(mode="json")["steps"]
+        mark_terminus_observations(steps, body.response.metadata or {})
         segments = split_at_items(steps, source.first_kept_item_ids)
         prompts = build_segment_prompts(segments, source_reward, self._judge_config)
 

@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import yaml
-from harbor.agents.terminus_2.terminus_2 import Terminus2
+from harbor.agents.terminus_2.terminus_2 import Command, Terminus2
+from harbor.environments.base import ExecResult
 from harbor.llms.chat import Chat
 from harbor.models.agent.context import AgentContext
 from pydantic import ValidationError
@@ -133,6 +134,40 @@ class TestLocalTmuxSession:
 
 
 class TestStandaloneTerminus2:
+    @pytest.mark.parametrize("capture_fails", [False, True])
+    async def test_intermediate_reads_leave_interactive_keys_and_policy_cursor_intact(
+        self, tmp_path: Path, capture_fails: bool
+    ) -> None:
+        agent = object.__new__(StandaloneTerminus2)
+        agent._trajectory_steps = []
+        agent.logger = MagicMock()
+        env = AsyncMock()
+        session = LocalTmuxSession("term", env, tmp_path / "pane", None, None)
+        session._previous_buffer = "$ "
+        commands = [Command("echo hel", 0), Command("lo\n", 0)]
+        final_screen = "$ echo hello\nhello\n$ "
+        middle = ExecResult(stdout="$ echo hel", stderr="", return_code=int(capture_fails))
+        sent = ExecResult(stdout="", stderr="", return_code=0)
+        env.exec.side_effect = [sent, middle, sent, ExecResult(stdout=final_screen, stderr="", return_code=0)]
+
+        timeout, policy = await agent._execute_commands(commands, session)
+
+        assert not timeout
+        assert policy == "New Terminal Output:\n" + final_screen
+        assert session._previous_buffer == final_screen
+        operations = [str(call) for call in env.exec.await_args_list]
+        assert "send-keys" in operations[0] and "echo hel" in operations[0]
+        assert "capture-pane" in operations[1]
+        assert "send-keys" in operations[2] and "lo" in operations[2]
+        assert "capture-pane" in operations[3]
+        if capture_fails:
+            assert agent._pending_screens is None
+        else:
+            assert agent._pending_screens[2] == [
+                "Terminal change after keystrokes:\necho hel",
+                "Terminal change after keystrokes:\nlo\nhello\n$ ",
+            ]
+
     @pytest.mark.asyncio
     async def test_tracks_two_consecutive_completion_claims(self) -> None:
         agent = object.__new__(StandaloneTerminus2)
@@ -188,6 +223,30 @@ class TestStandaloneTerminus2:
 
 
 class TestTrajectoryOutput:
+    def test_explicit_results_follow_ids_and_a_shared_screen_follows_the_batch(self) -> None:
+        step = {
+            "source": "agent",
+            "tool_calls": [
+                {"tool_call_id": "write", "function_name": "bash_command"},
+                {"tool_call_id": "read", "function_name": "bash_command"},
+            ],
+            "observation": {
+                "results": [
+                    {"source_call_id": "read", "content": "checksum"},
+                    {"source_call_id": "write", "content": "write echo"},
+                ]
+            },
+        }
+        items = trajectory_to_responses({"steps": [step]})
+        assert [(i["call_id"], i["output"]) for i in items if i["type"] == "function_call_output"] == [
+            ("read", "checksum"),
+            ("write", "write echo"),
+        ]
+        step["observation"]["results"] = [{"content": "one screen"}]
+        items = trajectory_to_responses({"steps": [step]})
+        assert [i["type"] for i in items] == ["message", "function_call", "function_call", "message"]
+        assert (items[-1]["role"], items[-1]["content"]) == ("user", "one screen")
+
     def test_raw_content_preserves_training_fields_and_commands(self) -> None:
         trajectory = {
             "steps": [

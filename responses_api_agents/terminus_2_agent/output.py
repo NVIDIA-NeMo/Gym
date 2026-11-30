@@ -121,6 +121,7 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
         observation = step.get("observation", {})
         results = observation.get("results", [])
 
+        call_ids = []
         for tc in tool_calls:
             arguments = tc.get("arguments", {})
             fc = NeMoGymResponseFunctionToolCall(
@@ -131,17 +132,19 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
                 id=f"fc_{uuid4().hex[:8]}",
                 status="completed",
             )
+            call_ids.append(fc.call_id)
             output_items.append(fc.model_dump())
 
         for i, result in enumerate(results):
-            if i >= len(tool_calls):
-                # A step whose reply ran no command (Terminus could not parse it) still has an observation: the
-                # feedback Terminus sends back. No call is pending for it, so it is the next user turn, not a result.
+            call_id = result.get("source_call_id")
+            shared = len(call_ids) > 1 and len(results) < len(call_ids) and call_id is None
+            if shared or (call_id is None and i >= len(call_ids)):
+                # Model feedback for the whole turn has no individual call ID.
                 feedback = NeMoGymEasyInputMessage(role="user", content=result.get("content", ""), type="message")
                 output_items.append(feedback.model_dump())
                 continue
             fco = NeMoGymFunctionCallOutput(
-                call_id=tool_calls[i].get("tool_call_id", f"call_{uuid4().hex[:8]}"),
+                call_id=call_id or call_ids[i],
                 output=result.get("content", ""),
                 type="function_call_output",
                 id=f"fco_{uuid4().hex[:8]}",

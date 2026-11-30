@@ -6,11 +6,8 @@ JSON (or XML) reply and reads the terminal back. It uses no function calling.
 
 - Harness: Harbor at commit `9dddd797b57ab8a0f9d6352a20fce73abbb29573`, pinned in `pyproject.toml`.
 - Model API: Chat Completions, through the Gym Model Server named by `model_server`.
-- Capability level: Evaluation. Agent sessions report the invocation, its model calls by response ID, each
-  command batch with the terminal output Terminus recorded for it, summarizations, and the sandbox outcome, but the
-  evidence check's TE-5 (`tools.output`) fails on turns with several commands until
-  [#3520](https://github.com/NVIDIA-NeMo/Gym/pull/3520) lands. The level becomes Observability once it does and the
-  evidence is rerun.
+- Capability level: Evaluation. Agent sessions report the invocation, its model calls by response ID, the screen
+  changes observed after each command, summarizations, and the sandbox outcome.
 - Tool grants from Resources: none. A seed with a required grant is refused; keep `resources_tool_transports: []`.
 - Supported pairings: none declared. Smoke-tested: Terminal-Bench 2.1 with a borrowed sandbox (unsupported-pairing
   override), and `math_with_judge` through `single_agent_turn_legacy` with an agent-owned sandbox. Terminal-Bench
@@ -179,14 +176,14 @@ gym eval run \
 
 AnyTerminal runs this agent's host path inside each task container and sets `workspace_root: "."`.
 
-The agent converts the Terminus-2 trajectory to Responses API messages and presents each command batch as a
-`bash_command` function call with the terminal output as its result.
+Each `bash_command` result records what changed on the same tmux pane after sending those keystrokes and
+waiting the requested duration. Background output can appear after a later call. A redraw can produce a
+snapshot. The policy receives Harbor's usual whole-turn feedback. When only a batch observation is available,
+the converter exports it once as a user message following the calls.
 
 ## Limits
 
 - Harness conformance probes do not drive Terminus-2 yet: they expect a function-calling shell tool.
-- The evidence check's TE-5 (`tools.output`) fails on turns with several commands until
-  [#3520](https://github.com/NVIDIA-NeMo/Gym/pull/3520) lands, so the capability level is Evaluation.
 - Terminus-2 records no start or end time for a command batch, so tool timing is reported as unavailable.
 - The tmux server uses the default socket under `/tmp/tmux-<uid>`; a task that runs its own tmux server shares it.
 - Sandbox runs are tested on glibc images; musl images are untested. Installing `tmux` at setup needs root and

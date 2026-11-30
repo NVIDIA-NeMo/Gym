@@ -240,6 +240,45 @@ async def test_verify_reports_the_success_verdict_and_shows_the_source_reward(so
     assert "Step 1: exec_command" in prompt and TASK in prompt
 
 
+@pytest.mark.parametrize("kind", ["bound", "old_batch", "shared", "relay", "untagged"])
+async def test_terminus_screens_in_judge_request(kind: str) -> None:
+    first, first_result = _call("first", "write")
+    second, second_result = _call("second", "read")
+    first["name"] = second["name"] = "bash_command"
+    long_screen = "a" * 8800 + "CHECKSUM"
+    first_result["output"] = long_screen
+    second_result["output"] = "second screen"
+    output = [first, second, first_result]
+    metadata = {"terminus_2": "{}"}
+    if kind == "bound":
+        output.append(second_result)
+        metadata["terminal_observation_format"] = "per_command"
+    if kind in {"shared", "relay"}:
+        feedback = {"type": "message", "role": "user", "content": long_screen}
+        output = [first, second, feedback]
+        if kind == "relay":
+            output = [_request().response.output[-1].model_dump(), feedback]
+            metadata = {"terminus2_outcome": "completed"}
+    body = _request(output=output)
+    body.response.metadata = {} if kind == "untagged" else metadata
+    server = _server()
+    post = _mock_judge(server, json.dumps(_answer()))
+
+    await server.verify(body)
+
+    prompt = post.call_args.kwargs["json"].messages[0]["content"].split("\nAgent run:\n", 1)[1]
+    if kind == "untagged":
+        assert "CHECKSUM" not in prompt and "[truncated]" in prompt
+    elif kind == "bound":
+        assert prompt.index("CHECKSUM") < prompt.index("Call 2/2: bash_command") < prompt.index("second screen")
+        assert "Shared terminal observation" not in prompt
+    else:
+        assert prompt.count("CHECKSUM") == 1
+        assert "Shared terminal observation (whole turn): " + long_screen in prompt
+        if kind != "relay":
+            assert prompt.index("Call 2/2: bash_command") < prompt.index("Shared terminal observation")
+
+
 async def test_verify_retries_an_unparseable_reply_then_fails_as_unparseable() -> None:
     server = _server(judge_max_attempts=2)
     post = _mock_judge(server, "not json", "still not json")
