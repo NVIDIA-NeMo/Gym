@@ -2,6 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Resources Server's side of a tool sidecar: start its tool host in the group, and read its tool state back.
 
+Three roles share an attempt whose tools run in a sidecar:
+
+- the Resources Server, in its own process: seeds the episode's session and owns its lifecycle, starts the tool host
+  and seeds the same session in it, copies the tool state back before ``/verify``, and closes the session;
+- the tool host, in the tool sidecar: the Resources Server's own class serving only its tool routes, for that one
+  session (``tool_sidecar_host.py``);
+- the verifier: the Resources Server's ``/verify``, which grades the state copied back, where the verifier mode says.
+
 A Resources Server opts in by listing :class:`ToolSidecarResources` first among its bases and using a config that
 derives from :class:`ToolSidecarResourcesConfig`. With ``tool_sidecar`` set:
 
@@ -224,6 +232,9 @@ def _write_private(content: bytes, suffix: str) -> Path:
 class ToolSidecarResources:
     """Serve this Resources Server's tools from a sidecar of the attempt's group, when its config sets
     ``tool_sidecar``. List it before the Resources Server class among the bases.
+
+    This process stays the Resources Server: it seeds the session, keeps its lifecycle and serves ``/verify``. The same
+    class runs in the sidecar as the tool host, serving only its tool routes for the one session seeded there.
 
     The tool host gets the Python files of the server's own directory and of ``tool_sidecar_sources``, not their data
     files. Until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an

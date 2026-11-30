@@ -128,7 +128,9 @@ A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`
 
 A Resources Server whose config sets `tool_sidecar` serves its HTTP tools from a sidecar of the group instead of its
 own process (`ToolSidecarResources` in `nemo_gym.environment`). Its seed declares the sidecar, and at
-`/prepare_sandbox` it starts its own class there as the tool host. This server then:
+`/prepare_sandbox` it starts its own class there as the tool host and seeds the attempt's session in it. Three roles
+share the attempt: the Resources Server (seed, session lifecycle, copying the tool state back), its tool host (the
+tools, in the sidecar) and the verifier (`/verify`, where the verifier mode says). This server then:
 
 | Step | What it does |
 |------|------|

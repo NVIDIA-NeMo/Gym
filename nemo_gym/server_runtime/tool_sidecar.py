@@ -10,6 +10,10 @@ with the Resources session's cookies, which the tool host reads as its own, and 
 reaches it.
 After the agent closes and before ``/verify``, it asks the Resources Server to copy the session's tool state out of
 the sidecar (``/tool_sidecar/import_state``), then stops the group. No tool call of the agent reaches the Resources host.
+
+So three roles share the attempt: the Resources Server seeds the session, keeps its lifecycle and copies the tool state
+back; its tool host serves the tools in the sidecar; and the verifier, the Resources Server's ``/verify``, grades that
+state.
 """
 
 import ipaddress

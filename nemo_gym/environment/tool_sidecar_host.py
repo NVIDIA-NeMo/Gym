@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Serve a Resources Server's tool routes in its tool sidecar.
+"""Serve a Resources Server's tool routes in its tool sidecar: the tool host.
+
+The tool host is the Resources Server's own class, serving only its tool routes for the one session the Resources
+Server seeds there. The Resources Server keeps that session's lifecycle, and its ``/verify`` grades the tool state it
+copies back.
 
 The Resources Server unpacks ``nemo_gym`` and its own package beside this file and runs it with the sidecar's Python
 runtime:

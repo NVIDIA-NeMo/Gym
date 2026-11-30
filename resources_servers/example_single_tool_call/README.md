@@ -16,6 +16,14 @@ With the tool sidecar (`configs/example_single_tool_call_tool_sidecar.yaml`, whi
 |------|------|------|
 | attempt group | `none` | The task's tools run in a sidecar of the group; the verifier only reads the response. |
 
+With the tool sidecar, three roles share each attempt:
+
+| Role | Runs in | Does |
+|------|------|------|
+| Resources Server | its own process | Seeds the attempt's session and owns its lifecycle, then seeds the same session in the tool host. `get_weather` keeps no state, so nothing is copied back. |
+| Tool host | the tool sidecar | Runs this server's own class with only its tool route, `get_weather`, for that one session. |
+| Verifier | the Resources Server's process (`none`) | `/verify` grades the response's tool calls. |
+
 The rules are in the [single-agent-turn Environment Server's README](../../environment_servers/single_agent_turn/README.md#where-it-runs).
 
 ## Tutorial

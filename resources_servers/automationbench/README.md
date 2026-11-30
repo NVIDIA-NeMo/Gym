@@ -58,6 +58,14 @@ With the tool sidecar (`configs/automationbench_tool_sidecar.yaml`, which sets `
 |------|------|------|
 | attempt group | `none` | The task's tools run in a sidecar of the group; the verifier only reads the world copied out of the sidecar. |
 
+With the tool sidecar, three roles share each attempt:
+
+| Role | Runs in | Does |
+|------|------|------|
+| Resources Server | its own process | Seeds the attempt's session and owns its lifecycle, seeds the same session in the tool host without the answer key, and copies the world back before `/verify`. |
+| Tool host | the tool sidecar | Runs this server's own class with only its tool routes, the api toolset, for that one session. |
+| Verifier | the Resources Server's process (`none`) | `/verify` scores the world copied back. |
+
 The rules are in the [single-agent-turn Environment Server's README](../../environment_servers/single_agent_turn/README.md#where-it-runs).
 
 ## Licensing information
