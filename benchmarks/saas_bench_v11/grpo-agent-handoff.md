@@ -1,5 +1,15 @@
 # Agent handoff: sync and async SaaS GRPO on another cluster
 
+Wrapper harness v2 update: use Browser-Use 0.13.8 and fresh prepared bundles/rows
+with identity `opencode-browser-use-mcp-2.0.0`. Verified pilot38 releases bearing
+1.0.1 can be migrated by `prepare_pilot` into a new destination; source task and
+rubric bytes remain unchanged and the migration is recorded. The existing legacy
+and experimental GRPO budgets remain explicit; first-response capture, framework
+sampling and no history rewriting remain mandatory. Model-caused incomplete
+rollouts can reach judging; judge/capture failures remain masked. See the
+[wrapper v2 contract](README.md#wrapper-harness-v2) before using historical recipes.
+
+
 Set up the **OpenCode + browser-use MCP agent** for GRPO rollouts with the
 frozen-rubric LLM judge, using flat Gym JSONL and Slurm/Enroot. Dataset transfer
 and preparation are described separately in the

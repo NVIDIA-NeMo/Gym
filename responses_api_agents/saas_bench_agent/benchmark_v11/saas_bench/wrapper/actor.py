@@ -19,6 +19,7 @@ from pathlib import Path
 
 from saas_bench.wrapper import HARNESS_VERSION
 from saas_bench.wrapper.core import actor_environment, native_process_settings, outer_config, write_json
+from saas_bench.wrapper.outcomes import gradeable_actor
 
 
 async def run_task(
@@ -173,7 +174,7 @@ async def run_task(
         if process.returncode or receipt.get("status") != "completed":
             raise RuntimeError("OpenCode delegation did not complete; no score is admitted")
         native = json.loads((episode_dir / "inner_result.json").read_text())
-        if native.get("task_id") != task["task_id"] or native.get("status") != "completed":
+        if native.get("task_id") != task["task_id"] or not gradeable_actor(native):
             raise RuntimeError("Invalid native actor result")
         result.update(native)
         result.update(harness="wrapper", harness_version=HARNESS_VERSION, mask_sample=False)

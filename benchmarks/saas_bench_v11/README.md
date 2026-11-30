@@ -1,4 +1,4 @@
-# SaaS Bench v1.1 with the OpenCode + browser-use MCP agent
+# SaaS Bench v1.1 with wrapper harness v2
 
 This integration uses the same **flat Gym JSONL and shipped `legacy_agent`
 environment server** as [PR5969](https://github.com/NVIDIA-NeMo/Gym/pull/5969).
@@ -17,11 +17,54 @@ For another cluster, use the [GRPO agent handoff](grpo-agent-handoff.md) and
 [separate pilot38 dataset/preparation handoff](grpo-dataset-handoff.md). The
 pilot dataset is distributed as a checksummed S3 asset, outside the Git tree.
 
+## Wrapper harness v2
+
+Version `wrapper-2.0.0` (Gym identity `opencode-browser-use-mcp-2.0.0`) retains
+OpenCode 1.17.11 delegating once through MCP and upgrades Browser-Use to 0.13.8.
+The default `teammate` evaluation profile uses 65536 context, 4096 output tokens
+including reasoning, temperature 0.2, frequency penalty 0.3 and no explicit top-p.
+Its operating instructions match the teammate reference. Browser-Use owns
+compaction (40000 history characters, 25-step cadence, six recent items and
+6000-character summaries). Install `runtime-image/requirements-worker-v11.txt`;
+the child refuses Browser-Use 0.13.7 rather than silently changing behavior.
+
+`max_steps` caps both requested action entries and model steps. A bundled action
+list can cross the action cap on its final step, matching the reference's
+step-end accounting. The four-repeat watchdog and SDG DOM recovery are off.
+Evaluation permits one raw parser refetch after malformed output; output-token
+limits and provider failures do not trigger this refetch. API-forced JSON-schema
+decoding stays off. Output decoration normalization remains the existing strict
+parser, rather than the teammate's more permissive text extraction/action rewrite.
+Qualified isolated Chromium startup and exact local-origin checks remain in place.
+This is an alignment of behavior, not a claim of byte-identical teammate execution.
+
+A confirmed model stop is `incomplete` with an explicit termination and model
+attribution. MCP reports that the one actor invocation finished; it does not claim
+task success. Evaluation runs the unchanged task verifier against live state
+**before cleanup**, retaining measured zero or partial credit. Unknown runtime,
+app, provider, delegation, cancellation and verifier faults remain unscored;
+401/403/429/5xx responses never become measured model zeros. Typed model request
+rejections 400/413/422 proceed to verification, consistent with Gym's policy.
+
+GRPO uses the same action accounting and gradeable model-stop contract, but scores
+saved evidence with the configured frozen-rubric judge. Framework temperature=1,
+top_p=1, capture-bound response identities, no parser regeneration, no SDK retries,
+and no compaction/history rewriting remain required. A pending, failed or missing
+judge/capture is masked, including after a model stop. Evaluation and GRPO therefore
+share the harness protocol with explicitly different sampling/capture profiles.
+
+This is a behavior-changing release: prepare fresh bundles and datasets. Historical
+wrapper-1.0.1 results stay unchanged and must not be relabeled as v2. The alignment
+reference is `ads/cua_projects` fe5833b7609d5beebba945db59ce10839a952c9f,
+which pins official SaaS-Bench aaa042140b585f80ad531bc8c9af296581426873.
+Tasks, graders and app payloads retain the existing v1.1 pins in this PR.
+
 ## Configuration presets
 
 | Purpose | Profile | Config | Actor context / output | Actor compaction |
 |---|---|---|---|---|
-| Evaluation | legacy | `benchmarks/saas_bench_v11/config.yaml` | 65536 / 16384 | Named evaluation policy |
+| Evaluation | teammate (default) | `benchmarks/saas_bench_v11/config.yaml` | 65536 / 4096 | Browser-Use SDK defaults |
+| Evaluation | legacy | `benchmarks/saas_bench_v11/legacy.yaml` | 65536 / 16384 | Named evaluation policy |
 | Evaluation | experimental | `benchmarks/saas_bench_v11/experimental.yaml` | 131072 / 32768 | Named evaluation policy |
 | GRPO | legacy | `responses_api_agents/saas_bench_agent/configs/saas_v11_grpo.yaml` | 65536 / 16384 | Off |
 | GRPO | experimental | `responses_api_agents/saas_bench_agent/configs/saas_v11_grpo_experimental.yaml` | 131072 / 32768 | Off |

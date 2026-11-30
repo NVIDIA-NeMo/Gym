@@ -1,3 +1,4 @@
+// ARM ABI adaptations: https://gitlab-master.nvidia.com/pritamb/saas-bench/blob/afd209b/saas_bench/uid_shim.c; Apache-2.0.
 // Source: https://gitlab-master.nvidia.com/pritamb/saas-bench/blob/9b8b72b0c8950a9eb5ca50a7d75f26e072c56130/saas_bench/uid_shim.c; license Apache-2.0.
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
@@ -22,19 +23,42 @@ typedef unsigned int size_t;
 
 enum {
     FAKE_ROOT = 0,
-    SYS_READ = 0,
-    SYS_WRITE = 1,
-    SYS_OPEN = 2,
-    SYS_CLOSE = 3,
-    SYS_FSTAT = 5,
-    SYS_GETPID = 39,
-    SYS_NEWFSTATAT = 262,
-    SYS_STATX = 332,
+#if defined(__aarch64__)
+    SYS_READ = 63, SYS_WRITE = 64, SYS_OPENAT = 56, SYS_CLOSE = 57,
+    SYS_FSTAT = 80, SYS_GETPID = 172, SYS_NEWFSTATAT = 79, SYS_STATX = 291,
+    STAT_UID_OFFSET = 24, STAT_GID_OFFSET = 28,
+#elif defined(__x86_64__)
+    SYS_READ = 0, SYS_WRITE = 1, SYS_OPEN = 2, SYS_CLOSE = 3,
+    SYS_FSTAT = 5, SYS_GETPID = 39, SYS_NEWFSTATAT = 262, SYS_STATX = 332,
+    STAT_UID_OFFSET = 28, STAT_GID_OFFSET = 32,
+#else
+#error Unsupported UID shim architecture
+#endif
     AT_FDCWD = -100,
     AT_SYMLINK_NOFOLLOW = 0x100,
     AT_EMPTY_PATH = 0x1000
 };
 
+#if defined(__aarch64__)
+static long xsyscall6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ __volatile__("svc 0" : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
+    return x0;
+}
+static long xsyscall(long n, long a, long b, long c) {
+    return xsyscall6(n, a, b, c, 0, 0, 0);
+}
+static long xsyscall4(long n, long a, long b, long c, long d) {
+    return xsyscall6(n, a, b, c, d, 0, 0);
+}
+#else
 static long xsyscall(long n, long a, long b, long c) {
     long ret;
     __asm__ __volatile__("syscall"
@@ -64,6 +88,16 @@ static long xsyscall6(long n, long a, long b, long c, long d, long e, long f) {
                          : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
                          : "rcx", "r11", "memory");
     return ret;
+}
+
+#endif
+
+static long xopen(const char *path, long flags, long mode) {
+#if defined(__aarch64__)
+    return xsyscall4(SYS_OPENAT, AT_FDCWD, (long)path, flags, mode);
+#else
+    return xsyscall(SYS_OPEN, (long)path, flags, mode);
+#endif
 }
 
 static int xgetpid(void) {
@@ -114,7 +148,7 @@ static void save_id(unsigned val, int is_gid) {
      * child whose pid has no file of its own, and would otherwise see real root.
      */
     setenv(id_env(is_gid), num, 1);
-    fd = (int)xsyscall(SYS_OPEN, (long)path, 577 /* O_WRONLY|O_CREAT|O_TRUNC */, 0666);
+    fd = (int)xopen(path, 577 /* O_WRONLY|O_CREAT|O_TRUNC */, 0666);
     if (fd < 0) return;
     while (num[n]) n++;
     xsyscall(SYS_WRITE, fd, (long)num, n);
@@ -137,7 +171,7 @@ static int load_id(int is_gid, unsigned *out) {
     char num[16];
     int fd, n;
     id_path(path, is_gid);
-    fd = (int)xsyscall(SYS_OPEN, (long)path, 0 /* O_RDONLY */, 0);
+    fd = (int)xopen(path, 0 /* O_RDONLY */, 0);
     if (fd >= 0) {
         n = (int)xsyscall(SYS_READ, fd, (long)num, 15);
         xsyscall(SYS_CLOSE, fd, 0, 0);
@@ -330,14 +364,14 @@ static int path_owner_override(const char *path, uid_t *uid, gid_t *gid) {
     return changed;
 }
 
-/* x86_64 kernel struct stat: st_uid at +28, st_gid at +32. */
+/* Kernel struct stat ownership offsets depend on the host architecture. */
 static void patch_stat_owner_path(void *buf, const char *path) {
     uid_t uid = load_uid();
     gid_t gid = load_gid();
     if (!uid) (void)path_owner_override(path, &uid, &gid);
     if (!buf || (!uid && !gid)) return;
-    if (uid) *(unsigned *)((char *)buf + 28) = uid;
-    if (gid) *(unsigned *)((char *)buf + 32) = gid;
+    if (uid) *(unsigned *)((char *)buf + STAT_UID_OFFSET) = uid;
+    if (gid) *(unsigned *)((char *)buf + STAT_GID_OFFSET) = gid;
 }
 
 static void patch_stat_owner(void *buf) { patch_stat_owner_path(buf, 0); }

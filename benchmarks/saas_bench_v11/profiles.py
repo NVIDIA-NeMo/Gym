@@ -14,7 +14,7 @@ from typing import Literal
 class ActorProfile:
     """The Browser-Use policy's budgets and permitted history transformations."""
 
-    profile: Literal["legacy", "experimental"]
+    profile: Literal["teammate", "legacy", "experimental"]
     purpose: Literal["evaluation", "grpo"]
     context_tokens: int
     output_tokens: int
@@ -43,23 +43,23 @@ def actor_profile(*, profile: str, purpose: str) -> ActorProfile:
     complete leading reasoning block before enforcing the visible-summary cap.
     Rejected summaries must leave the previous history and memory untouched.
     """
-    if profile not in {"legacy", "experimental"}:
+    if profile not in {"teammate", "legacy", "experimental"}:
         raise ValueError(f"Unknown actor profile: {profile!r}")
     if purpose not in {"evaluation", "grpo"}:
         raise ValueError(f"Unknown purpose: {purpose!r}")
     experimental = profile == "experimental"
     evaluation = purpose == "evaluation"
     return ActorProfile(
-        profile="experimental" if experimental else "legacy",
+        profile=profile,
         purpose="evaluation" if evaluation else "grpo",
         context_tokens=131072 if experimental else 65536,
-        output_tokens=32768 if experimental else 16384,
+        output_tokens=32768 if experimental else 4096 if profile == "teammate" else 16384,
         reasoning=True,
         compaction=evaluation,
         pruning=None if evaluation else False,
         trigger_chars=40000 if evaluation and not experimental else None,
         trigger_tokens=65536 if evaluation and experimental else None,
-        summary_output_tokens=16384 if evaluation else None,
+        summary_output_tokens=(4096 if profile == "teammate" else 16384) if evaluation else None,
         summary_max_chars=6000 if evaluation and not experimental else None,
         summary_max_tokens=16384 if evaluation and experimental else None,
         compact_every_n_steps=25,

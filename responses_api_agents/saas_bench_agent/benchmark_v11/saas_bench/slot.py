@@ -720,7 +720,8 @@ class SlotManager:
                     file_settings.append((k, v))
             if any(token in image_repo for token in ("postgres", "mysql", "mariadb")):
                 envs.extend(["-e", "SAAS_FAKE_ID=1"])
-            if "postgres" in image_repo:
+            if "postgres" in image_repo or image_repo == "mw-owncloud-mariadb":
+                # ARM MariaDB requires the same non-root UID emulation as Postgres.
                 envs.extend(["-e", "SAAS_FORCE_UID=999"])
             if image_repo == "oo-bundle-ds":
                 # The bundled postgres init script refuses to start while its

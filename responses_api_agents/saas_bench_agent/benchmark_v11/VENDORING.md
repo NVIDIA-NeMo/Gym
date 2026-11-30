@@ -34,3 +34,16 @@ end-to-end score parity or qualification of historical campaigns.
 
 The current integration needs fresh model-rollout and training qualification.
 The manifest binds source bytes; it is not a substitute for those experiments.
+
+
+Wrapper harness v2 (2.0.0) independently implements the teammate grading/action
+termination contract assessed against https://gitlab-master.nvidia.com/ads/cua_projects
+at fe5833b7609d5beebba945db59ce10839a952c9f, upstream recipe pinned to
+https://github.com/UniPat-AI/SaaS-Bench/tree/aaa042140b585f80ad531bc8c9af296581426873
+(Apache-2.0). No task data or grader logic is copied from that reference.
+Model-caused incomplete runs proceed to native verification; the original verifier
+and point accounting remain authoritative. The v2 actor adds a step-end action cap
+and removes the default repetition cutoff. The SDK pin is 0.13.8. Evaluation's named
+teammate profile permits one malformed-output refetch; training preserves first-response
+capture with no parser regeneration. Strict normalization, origin checks and isolated
+Chrome startup are retained adaptations. See the benchmark README for exact differences.

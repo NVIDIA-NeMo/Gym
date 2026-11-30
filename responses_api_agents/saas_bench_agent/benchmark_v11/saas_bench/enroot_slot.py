@@ -36,6 +36,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sysconfig
 import tempfile
 import time
 from pathlib import Path
@@ -67,7 +68,7 @@ _ENROOT_RUNTIME_DIR = Path(
     )
 )
 _SLIRP_BIN = _ENROOT_RUNTIME_DIR / "usr/bin/slirp4netns"
-_SLIRP_LIB = _ENROOT_RUNTIME_DIR / "usr/lib/x86_64-linux-gnu"
+_SLIRP_LIB = _ENROOT_RUNTIME_DIR / "usr/lib" / sysconfig.get_config_var("MULTIARCH")
 _UID_SHIM = Path(
     os.environ.get(
         "SAAS_UID_SHIM",

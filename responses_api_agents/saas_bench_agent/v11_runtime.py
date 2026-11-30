@@ -16,7 +16,7 @@ from pathlib import Path
 RELEASE = Path(__file__).with_name("benchmark_v11")
 DEFAULT_RUNTIME = Path(__file__).with_name("data") / "runtime_v11"
 PUBLIC_HARNESS = "opencode_browser_use_mcp"
-PUBLIC_VERSION = "opencode-browser-use-mcp-1.0.1"
+PUBLIC_VERSION = "opencode-browser-use-mcp-2.0.0"
 
 
 def sha256(path: Path) -> str:

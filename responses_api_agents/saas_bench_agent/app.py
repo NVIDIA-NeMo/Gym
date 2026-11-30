@@ -417,8 +417,11 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
         health = [r["execution_health"] for r in rows if r.get("execution_health")]
         metrics["saas_bench/num_execution_health_unobserved"] = len(rows) - len(health)
         if health:
-            metrics["saas_bench/tool_calls"] = sum(h["tool_calls"] for h in health)
-            metrics["saas_bench/tool_errors"] = sum(h["tool_errors"] for h in health)
+            for field in ("tool_calls", "tool_errors"):
+                observed = [h[field] for h in health if type(h.get(field)) is int]
+                metrics[f"saas_bench/{field}_unobserved_total"] = len(rows) - len(observed)
+                if len(observed) == len(rows):
+                    metrics[f"saas_bench/{field}"] = sum(observed)
             metrics["saas_bench/execution_healthy_rate"] = sum(h["execution_healthy"] for h in health) / len(health)
             metrics["saas_bench/malformed_terminations"] = sum(
                 h["termination"] in {"malformed_tool_call", "model_protocol_error"} for h in health
@@ -426,7 +429,7 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
             metrics["saas_bench/incomplete_tasks"] = sum(h.get("task_success") is False for h in health)
         if valid:
             metrics["saas_bench/mean_score"] = sum(r["reward"] for r in valid) / len(valid)
-            metrics["saas_bench/pass_rate"] = sum(r["verify_status"] == "PASS" for r in valid) / len(valid)
+            metrics["saas_bench/pass_rate"] = sum(r["reward"] == 1.0 for r in valid) / len(valid)
             for domain in sorted({r["category_id"] for r in valid}):
                 subset = [r for r in valid if r["category_id"] == domain]
                 metrics[f"saas_bench/{domain}/mean_score"] = sum(r["reward"] for r in subset) / len(subset)

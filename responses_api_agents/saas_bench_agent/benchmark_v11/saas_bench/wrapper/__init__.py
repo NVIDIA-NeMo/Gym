@@ -3,4 +3,4 @@
 # SPDX-License-Identifier: Apache-2.0
 """OpenCode launches one native Browser-Use episode over MCP."""
 
-HARNESS_VERSION = "wrapper-1.0.1"
+HARNESS_VERSION = "wrapper-2.0.0"

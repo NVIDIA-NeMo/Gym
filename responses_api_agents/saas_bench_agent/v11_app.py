@@ -37,12 +37,12 @@ from responses_api_agents.saas_bench_agent.v11_runtime import (
 
 
 class SaasV11Config(SaasBenchConfig):
-    """Explicit version/profile/reward selection; existing evaluation presets are unchanged."""
+    """Select wrapper v2 actor profiles and evaluation or captured-GRPO rewards."""
 
     harness: Literal["opencode_browser_use_mcp"] = PUBLIC_HARNESS
     benchmark_version: Literal["v1.1"] = "v1.1"
     purpose: Literal["evaluation", "grpo"] = "evaluation"
-    token_profile: Literal["legacy", "experimental"] = "legacy"
+    token_profile: Literal["teammate", "legacy", "experimental"] = "teammate"
     source_root: str = str(DEFAULT_RUNTIME)
     app_images_dir: str
     enroot_helper_dir: str
@@ -51,7 +51,7 @@ class SaasV11Config(SaasBenchConfig):
     browser_libs_dir: str = ""
     playwright_browsers_path: str | None = None
     context_tokens: int = 65536
-    output_tokens: int = 16384
+    output_tokens: int = 4096
     viewport_height: int = 720
     training_capture_root: str | None = None
     llm_rubric_manifest: str | None = None
@@ -114,7 +114,7 @@ class SaasV11Agent(SaasBenchAgent):
             result.pop(name, None)
         result.update(
             harness="wrapper",
-            harness_version="wrapper-1.0.1",
+            harness_version="wrapper-2.0.0",
             environment_manifest_path=str(Path(self.config.source_root) / "environment-manifest.json"),
             training_reward_mode="llm_judge" if self.config.purpose == "grpo" else "native",
             opencode_compaction_auto=False,

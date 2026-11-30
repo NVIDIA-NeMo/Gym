@@ -82,6 +82,9 @@ def test_relocation_preserves_private_rubric_bytes_and_adds_explicit_routing(rel
         assert path.read_bytes() == old[path.name] and sha(path) == entry["sha256"]
     rows = [json.loads(line) for line in (result / "train.jsonl").read_text().splitlines()]
     assert len(rows) == 38 and all(row["task_source"] == "saas_bench_agent" for row in rows)
+    assert all(row["verifier_metadata"]["harness_version"] == "opencode-browser-use-mcp-2.0.0" for row in rows)
+    original = json.loads((release / "train.jsonl").read_text().splitlines()[0])
+    assert original["verifier_metadata"]["harness_version"] == "opencode-browser-use-mcp-1.0.1"
     assert all(row["agent_ref"]["name"] == "saas_bench_agent" for row in rows)
     judge = json.loads((result / "llm-judge-config.json").read_text())
     assert judge["request_limit_directory"] == str(result / "judge-request-slots")

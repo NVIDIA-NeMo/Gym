@@ -123,7 +123,7 @@ def install(config: dict, output: Path) -> None:
         return value
 
     def chrome(executable, port, initial_url="about:blank"):
-        return original_chrome(config["browser_executable"], port, initial_url=initial_url)
+        return original_chrome(config.get("browser_executable") or executable, port, initial_url=initial_url)
 
     native._build_llm = build
     native.Agent = agent
