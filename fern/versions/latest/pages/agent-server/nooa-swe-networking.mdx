@@ -1,15 +1,21 @@
 ---
 title: "Run NOOA SWE-bench Pro with restricted networking"
-description: "Prepare NOOA offline and restrict only the SWE-bench Pro task sandbox on OpenSandbox."
+description: "Prepare NOOA offline and allow only the Gym model server from the SWE-bench Pro task sandbox on OpenSandbox."
 position: 5
 ---
 
-The NOOA SWE-bench Pro recipe enables a task-only OpenSandbox network policy.
-The SWE Resources server applies default-deny egress when it creates the task
-sandbox, before handing the sandbox to NOOA. NOOA borrows that Resources-owned
-sandbox. Fresh grading sandboxes continue using the benchmark's original
-network settings, images, test artifacts, and dependency preparation.
-Other SWE harnesses keep their existing network behavior.
+The NOOA SWE-bench Pro recipe configures a task-specific OpenSandbox egress allowlist.
+The SWE Resources server applies a default-deny egress policy allowing only the Gym
+model server when it creates the task sandbox, before handing the sandbox to NOOA.
+NOOA borrows that Resources-owned sandbox. Fresh grading sandboxes do not receive the
+task's model-server allowlist: they keep the benchmark's images, test artifacts, and
+dependency preparation while inheriting the provider's egress default (deny-all under
+the shipped OpenSandbox config, `sandbox.opensandbox.create.network_policy`). If
+grading must download dependencies, supply an explicit allowlist in
+`sandbox.opensandbox.create.network_policy` (or deliberately opt out with
+`sandbox.opensandbox.create.network_policy: null`); the task sandbox retains its
+model-server-only policy either way. Other SWE harnesses keep their existing
+per-task configuration while inheriting the provider's egress default.
 
 ## Deployment requirements
 
@@ -109,9 +115,11 @@ gym eval run --no-serve --agent swebench_pro_nooa_agent \
 
 Before increasing concurrency, check a fresh task sandbox installs the offline
 runtime and reaches the model server. Confirm external hostname and literal-IP
-requests are denied, grading completes in a separate sandbox with its original
-network settings, and both sandboxes are cleaned up. Unit tests and successful
-policy creation do not establish live network enforcement.
+requests are denied, grading completes in a separate sandbox under the provider's
+default deny-all policy (or your explicit `sandbox.opensandbox.create.network_policy`
+allowlist / `null` opt-out if grading downloads dependencies), and both sandboxes
+are cleaned up. Unit tests and successful policy creation do not establish live
+network enforcement.
 
 The recipe uses the existing SWE verifier and retains its reward and failure
 semantics. NOOA execution, transport, worker, resource, and cleanup failures remain
