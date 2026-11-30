@@ -33,11 +33,12 @@ from nemo_gym.orchestration.api import (
     SlurmComputeConfig,
     SubmitConfig,
     VllmNodeServiceConfig,
-    VllmPDServiceConfig,
     VllmPDTierConfig,
-    VllmServiceConfig,  # used in _BUILDERS dispatch table
+    VllmServiceConfig,
     component_step_name,
     effective_ray_serve,
+    ray_head_address_var,
+    ray_workers_var,
     walk_components,
 )
 from nemo_gym.orchestration.executors.otel import (
@@ -58,18 +59,14 @@ from nemo_gym.orchestration.executors.otel import (
     vllm_traces_flag,
 )
 from nemo_gym.orchestration.executors.script_templates import (
-    ENSURE_RAY_INSTALLED,
     EVAL_SUCCEEDED_MARKER_ENV,
     bash_var,
-    escape_for_single_quoted_block,
     render_driver_entrypoint,
     render_export_tail,
     render_gym_cmd,
     render_health_check,
     render_lustre_md_stats_prelude,
     render_ray_prelude,
-    render_vllm_ray_symmetric_run,
-    render_write_file_from_base64,
 )
 from nemo_gym.orchestration.executors.slurm.lustre_md_stats import (
     DRIVER_END,
@@ -96,7 +93,8 @@ from nemo_gym.orchestration.jobs import (
     ROLLOUTS_FILENAME,
     LogSource,
 )
-from nemo_gym.orchestration.planner import driver_node, pool_offsets
+from nemo_gym.orchestration.plan import LaunchSpec, Plan, Process
+from nemo_gym.orchestration.planner import driver_node, plan_slurm, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 
 
@@ -284,264 +282,11 @@ def _render_service_command(
     )
 
 
-def _vllm_base_flags(service: VllmServiceConfig) -> str:
-    cmd = (
-        f"vllm serve {shlex.quote(service.model)}"
-        f" --port {service.port}"
-        f" --tensor-parallel-size {service.tensor_parallel_size}"
-    )
-    if service.served_model_name:
-        cmd += f" --served-model-name {shlex.quote(service.served_model_name)}"
-    if service.pipeline_parallel_size > 1:
-        cmd += f" --pipeline-parallel-size {service.pipeline_parallel_size}"
-    if service.extra_args:
-        cmd += " " + service.extra_args
-    return cmd
-
-
-def _kv_transfer_flag(service: VllmServiceConfig) -> str:
-    """The --kv-transfer-config for one tier of a prefill/decode pair.
-
-    Single-quoted because it is JSON: the value travels through the same
-    single-quoted `bash -c` block as everything else, and the escaping helper
-    handles it there.
-    """
-    if not isinstance(service, VllmPDTierConfig) or not service.kv_transfer_config:
-        return ""
-    config = json.dumps(service.kv_transfer_config, separators=(",", ":"))
-    return f" --kv-transfer-config {shlex.quote(config)}"
-
-
-def _build_vllm_command(service: VllmServiceConfig) -> str:
-    cmd = _vllm_base_flags(service)
-    if service.number_of_instances > 1:
-        cmd += f" --data-parallel-size {service.number_of_instances}"
-    if service.trust_remote_code:
-        cmd += " --trust-remote-code"
-    return cmd + _kv_transfer_flag(service)
-
-
-def _build_vllm_single_instance_multi_node_command(service: VllmServiceConfig, total_nodes: int) -> str:
-    # A single instance's tensor/pipeline-parallel footprint spans nodes. Uses vLLM's own Ray
-    # *core* executor (--distributed-executor-backend ray) - not the ray.serve library, no Serve
-    # deployment/ingress/HTTP proxy is involved.
-    inner_cmd = _build_vllm_command(service) + " --distributed-executor-backend ray"
-    resource_flags = (
-        "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE} --num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
-    )
-    # Model-serving images (e.g. vllm/vllm-openai) don't necessarily bundle the ray CLI - vLLM only
-    # needs ray as a runtime dependency when the ray executor backend is actually selected - so
-    # render_vllm_ray_symmetric_run installs it on the fly if it's missing. vLLM's Ray executor
-    # blocks on placement-group scheduling until every node's GPUs join, so the fallback path there
-    # needs no separate cluster-ready wait.
-    return render_vllm_ray_symmetric_run(inner_cmd, total_nodes, resource_flags)
-
-
-# vLLM refuses `--api-server-count` in headless mode ("no API servers are started in headless
-# mode") and exits before loading anything. The flag is legitimate on the head node and reaches us
-# through a service's own extra_args, so it is stripped from the worker command rather than
-# rejected: Gym decides which nodes run headless, so Gym keeps their command valid.
-# `--otlp-traces-endpoint` likewise: request spans come from the head's API server, not the workers.
-_HEADLESS_INCOMPATIBLE_FLAG = re.compile(r"\s--(?:api-server-count|otlp-traces-endpoint)(?:[= ]\S+)?")
-
-
-def _strip_headless_incompatible_flags(cmd: str) -> str:
-    return _HEADLESS_INCOMPATIBLE_FLAG.sub("", cmd)
-
-
-def _build_vllm_multi_instance_multi_node_command(
-    service: VllmServiceConfig, total_nodes: int, head: str = '"$HEAD_NODE_IP"'
-) -> str:
-    # Data-parallel replicas span nodes. vLLM's Ray-based DP auto-placement doesn't spread ranks
-    # across physical nodes - launching a single `vllm serve --data-parallel-size N` from one node
-    # only sees that node's own GPUs when placing DP ranks. Real multi-node DP instead needs one
-    # `vllm serve` invocation per node: the head node's serves the OpenAI API and coordinates,
-    # worker nodes run `--headless` with a --data-parallel-start-rank offset. This is vLLM's
-    # documented multi-node data-parallel deployment pattern and doesn't use Ray at all - each
-    # node's tensor-parallel ranks stay local via vLLM's default (mp) executor backend.
-    # number_of_instances is guaranteed evenly divisible by total_nodes here - api.py's
-    # SubmitConfig validation enforces this before build_sbatch_script is ever called.
-    dp_size_local = service.number_of_instances // total_nodes
-    common = _vllm_base_flags(service) + _kv_transfer_flag(service)
-    dp_flags = (
-        f" --data-parallel-size {service.number_of_instances}"
-        f" --data-parallel-size-local {dp_size_local}"
-        f" --data-parallel-address {head}"
-        f" --data-parallel-rpc-port {service.data_parallel_rpc_port}"
-    )
-    trust_flag = " --trust-remote-code" if service.trust_remote_code else ""
-    head_cmd = common + dp_flags + trust_flag
-    worker_cmd = (
-        _strip_headless_incompatible_flags(common)
-        + dp_flags
-        + trust_flag
-        + " --headless"
-        + f" --data-parallel-start-rank $(( SLURM_NODEID * {dp_size_local} ))"
-    )
-    # Both branches go inside a single-quoted `bash -lc '...'`, and this service's
-    # command carries JSON flags that are themselves single-quoted
-    # (--hf-overrides, --limit-mm-per-prompt, --media-io-kwargs). Unescaped they
-    # end the block early and the whole invocation word-splits; mmlu-prox died
-    # that way with "/usr/bin/env: Argument list too long".
-    return (
-        "bash -lc '\n"
-        '    if [ "$SLURM_NODEID" = "0" ]; then\n'
-        f"        {escape_for_single_quoted_block(head_cmd)}\n"
-        "    else\n"
-        f"        {escape_for_single_quoted_block(worker_cmd)}\n"
-        "    fi\n"
-        "'"
-    )
-
-
-def _build_vllm_ray_command(service: VllmServiceConfig, total_nodes: int, head: str | None = None) -> str:
-    if service.number_of_instances > 1:
-        if head is None:
-            return _build_vllm_multi_instance_multi_node_command(service, total_nodes)
-        return _build_vllm_multi_instance_multi_node_command(service, total_nodes, head)
-    return _build_vllm_single_instance_multi_node_command(service, total_nodes)
-
-
-def _escape_for_double_quoted_bash(text: str) -> str:
-    """Escape text for safe embedding inside a double-quoted bash string ("...")."""
-    return text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-
-
-_RAY_SERVE_GATEWAY_SOURCE_PATH = Path(__file__).resolve().parents[2] / "ray_serve_gateway.py"
-
-
-def _build_vllm_ray_serve_command(
-    service: VllmServiceConfig, total_nodes: int, gpus_per_node_values: list[int]
-) -> str:
-    # Launches ray_serve_gateway.py, which creates the instances and routes requests via ray.serve.
-    gateway_args = (
-        f"--model {shlex.quote(service.model)}"
-        f" --port {service.port}"
-        f" --tensor-parallel-size {service.tensor_parallel_size}"
-        f" --pipeline-parallel-size {service.pipeline_parallel_size}"
-        f" --number-of-instances {service.number_of_instances}"
-    )
-    if gpus_per_node_values:
-        gateway_args += f" --gpus-per-node {max(gpus_per_node_values)}"
-    if service.trust_remote_code:
-        gateway_args += " --trust-remote-code"
-    if service.served_model_name:
-        gateway_args += f" --served-model-name {shlex.quote(service.served_model_name)}"
-    if service.extra_args:
-        gateway_args += f" --extra-args {shlex.quote(service.extra_args)}"
-
-    # Embeds the gateway's source directly rather than git-cloning/installing nemo_gym into the
-    # vLLM container - no driver.gym_install needed for this path.
-    write_gateway = render_write_file_from_base64(_RAY_SERVE_GATEWAY_SOURCE_PATH.read_text(), "ray_serve_gateway.py")
-    fetch_and_run = (
-        f"{write_gateway}"
-        " && pip install --quiet aiohttp"
-        f" && ({ENSURE_RAY_INSTALLED})"
-        f" && python3 ray_serve_gateway.py {gateway_args}"
-    )
-    if total_nodes <= 1:
-        # No multi-node Ray cluster to join - the gateway starts its own local Ray instance.
-        return f'bash -lc "{_escape_for_double_quoted_bash(fetch_and_run)}"'
-    resource_flags = (
-        "--num-cpus=${SLURM_CPUS_PER_TASK:-$SLURM_CPUS_ON_NODE} --num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
-    )
-    # Double-quote escaping keeps the whole &&-chain as one opaque token for ray symmetric-run's
-    # entrypoint, immune to the outer bash -lc live-parsing its own && operators.
-    return render_vllm_ray_symmetric_run(
-        f'bash -c "{_escape_for_double_quoted_bash(fetch_and_run)}"', total_nodes, resource_flags
-    )
-
-
 # Resolves the allocation's node list so a router can address each tier's head by
 # the pool offset the tier is pinned to. `scontrol show hostnames` expands the
 # compact nodelist into one hostname per line, in allocation order -- the same
 # order --relative counts in.
 NODE_LIST_PRELUDE = 'gym_nodes=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))'
-
-
-def _pool_head(offset: int) -> str:
-    """Shell expansion for the first hostname of the pool starting at `offset`."""
-    return f"${{gym_nodes[{offset}]}}"
-
-
-def _nixl_pre_command(service: VllmServiceConfig) -> str:
-    """Exports NIXL needs before a tier's `vllm serve` starts.
-
-    The side-channel host is the node's own hostname and can only be known on the
-    node, so it is a shell statement rather than an `env` entry.
-    """
-    if not isinstance(service, VllmPDTierConfig):
-        return ""
-    return (
-        "export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)\n"
-        f"export VLLM_NIXL_SIDE_CHANNEL_PORT={service.nixl_side_channel_port}"
-    )
-
-
-def _build_router_command(router: VllmPDServiceConfig, offsets: dict[str, tuple[int, int]]) -> str:
-    """The vllm-router invocation fronting a prefill/decode pair.
-
-    Both tiers are addressed at their pool's head node, which is where each tier's
-    API rank runs (the remaining ranks in a tier are headless).
-    """
-    endpoints = ""
-    for flag, tier in (("--prefill", router.prefill), ("--decode", router.decode)):
-        start, count = offsets[tier.node_pool]
-        # A per-node tier is one server per node; otherwise the tier's API rank is its head.
-        for i in range(count if router.server_per_node else 1):
-            endpoints += f' {flag} "http://{_pool_head(start + i)}:{tier.port}"'
-    return (
-        "vllm-router"
-        f" --prefill-policy {shlex.quote(router.prefill_policy)}"
-        f" --decode-policy {shlex.quote(router.decode_policy)}"
-        " --vllm-pd-disaggregation"
-        f"{endpoints}"
-        # All interfaces: the driver and the health probe reach it over localhost.
-        " --host 0.0.0.0"
-        f" --port {router.port}"
-        f" --intra-node-data-parallel-size {router.intra_node_data_parallel_size}"
-        f" --request-timeout-secs {router.request_timeout_secs}"
-        f" --log-level {shlex.quote(router.log_level)}"
-    )
-
-
-# Flags `ray start` refuses on a worker. They reach a worker through the service's
-# shared extra_args; Gym decides which nodes are workers, so Gym drops them there.
-_RAY_HEAD_ONLY_FLAG = re.compile(r"\s--(?:port|redis-shard-ports|include-dashboard)(?:[= ]\S+)?")
-
-
-def _build_ray_command(
-    service: RayServiceConfig, *, pool: str | None = None, address_var: str | None = None, worker: bool = False
-) -> str:
-    """`ray start` for one node of a ray service: the head, or with `worker` a node joining it.
-
-    `address_var` names the env var holding the head's host:port (see ray_head_address_var).
-    """
-    # --block keeps the srun step alive. `ray start` daemonises and returns, so
-    # without it the step exits the moment the node is up and Slurm tears the
-    # service down again.
-    cmd = "ray start --block"
-    if worker:
-        cmd += f' --address "${address_var}"'
-    else:
-        cmd += f" --head --port {service.port}"
-        if address_var is not None:
-            # Bind the head to the address the workers and the driver dial.
-            cmd += f' --node-ip-address "${{{address_var}%:*}}"'
-    if service.num_cpus is not None:
-        cmd += f" --num-cpus {service.num_cpus}"
-    if service.num_gpus is not None:
-        cmd += f" --num-gpus {service.num_gpus}"
-    resources = service.resources.get(pool, {}) if pool is not None else {}
-    if resources:
-        # Ray takes fractional custom resources, so the field is float-typed, but a
-        # whole number is written as one: {"extra_gpu": 4}, not 4.0.
-        resources = {k: int(v) if v.is_integer() else v for k, v in resources.items()}
-        cmd += " --resources=" + shlex.quote(json.dumps(resources, sort_keys=True))
-    extra_args = _RAY_HEAD_ONLY_FLAG.sub("", " " + service.extra_args).strip() if worker else service.extra_args
-    if extra_args:
-        cmd += " " + extra_args
-    return cmd
 
 
 _NODE_ARRAY = NODE_LIST_PRELUDE
@@ -596,16 +341,6 @@ def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_mul
     return "\n".join(lines)
 
 
-def ray_head_address_var(ray_service: str) -> str:
-    """The env var build_sbatch_script exports with a ray service's head host:port."""
-    return f"GYM_RAY_ADDRESS_{bash_var(ray_service)}"
-
-
-def ray_workers_var(ray_service: str, pool: str) -> str:
-    """The env var build_sbatch_script exports with a ray service's worker hosts in one pool."""
-    return f"GYM_RAY_{bash_var(ray_service)}_{bash_var(pool)}_WORKERS"
-
-
 def _ray_worker_ranges(
     service: RayServiceConfig, compute: SlurmComputeConfig, head_node: int
 ) -> dict[str, tuple[int, int]]:
@@ -643,105 +378,110 @@ def _render_ray_head_addresses(config: SubmitConfig, compute: SlurmComputeConfig
     return "\n".join(lines)
 
 
-def _pool_of(compute: SlurmComputeConfig, node: int) -> str | None:
-    for name, (start, count) in _pool_offsets(compute).items():
-        if start <= node < start + count:
-            return name
-    return None
+def _launch_specs(
+    config: SubmitConfig, compute: SlurmComputeConfig, plan: Plan, driver_node: int | None
+) -> list[tuple[str, list[LaunchSpec]]]:
+    """Every deployed component's launch specs, as (component path, specs), in declaration order."""
+    launched = []
+    for name, service in config.services.items():
+        if isinstance(service, DeclarativeServiceConfig):
+            continue
+        for path, part in walk_components(name, service):
+            part = _with_vllm_traces(component_step_name(path), part, config, compute, driver_node)
+            launched.append((path, part.launch(plan.component(path), plan)))
+    return launched
 
 
-def _ray_steps(name: str, service: RayServiceConfig, config: SubmitConfig, compute: SlurmComputeConfig) -> list[str]:
-    """The srun step names of a ray service, as _render_ray_service names them."""
+def _ray_worker_vars(config: SubmitConfig, compute: SlurmComputeConfig) -> dict[tuple[int, int], str]:
+    """The variable each ray worker node range is exported as, by (first node, count)."""
     head_node = _driver_node(config, compute)
-    return [name] + [f"{name}_{pool}_workers" for pool in _ray_worker_ranges(service, compute, head_node)]
+    return {
+        (start, count): ray_workers_var(name, pool)
+        for name, service in config.deployed_services.items()
+        if isinstance(service, RayServiceConfig)
+        for pool, (start, count) in _ray_worker_ranges(service, compute, head_node).items()
+    }
 
 
-def _render_ray_service(
-    name: str,
-    service: RayServiceConfig,
-    config: SubmitConfig,
+def _step_nodes(
+    process: Process,
     compute: SlurmComputeConfig,
-    driver_node: int | None,
-) -> str:
-    """A ray service's srun steps: the head beside the driver, then one step per spanned pool's workers.
+    total_nodes: int,
+    total_ntasks: int,
+    worker_vars: dict[tuple[int, int], str],
+) -> tuple[int | None, int | None, str | None]:
+    """The `--nodes`, `--ntasks` and `--nodelist` of a process's step, from the nodes the plan gave it.
 
-    Every step uses the service's one container, env and mounts.
+    A whole pool is named by its pool variable. A process on every node of a multi-node job needs no list. A single
+    node of a multi-node job is named by its index. A single-node job places nothing.
     """
+    count = len(process.nodes)
+    if process.pool is not None:
+        pool = compute.node_pools[process.pool]
+        return count, count * (process.tasks_per_node or pool.ntasks_per_node), pool_nodes_var(process.pool)
+    if total_nodes > 1 and count == total_nodes:
+        return total_nodes, total_ntasks, None
+    if (worker_var := worker_vars.get((process.nodes[0], count))) is not None:
+        return count, count * (process.tasks_per_node or 1), worker_var
+    if total_nodes > 1:
+        return 1, 1, f"gym_nodes[{process.nodes[0]}]"
+    return None, None, None
+
+
+def _render_launch(
+    spec: LaunchSpec,
+    compute: SlurmComputeConfig,
+    worker_vars: dict[tuple[int, int], str],
+) -> str:
+    """One srun step per process of the spec."""
     total_nodes, total_ntasks = _node_totals(compute)
-    head_node = _driver_node(config, compute)
-    head_pool = _pool_of(compute, head_node)
-    address_var = ray_head_address_var(name)
-    steps = [
-        _render_service_command(
-            name,
-            service.container,
-            _build_ray_command(
-                service, pool=head_pool if head_pool in service.node_pools else None, address_var=address_var
-            ),
-            service.env or None,
-            service.mounts or None,
-            nodes=_srun_nodes(service, compute, total_nodes),
-            ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
-            pre_command=service.pre_command,
-            nodelist=_service_nodelist(service, driver_node, total_nodes),
-            account=compute.account,
-        )
-    ]
-    # A worker only joins a running head, and the head may still be installing.
-    wait_for_head = f'until ray status --address "${address_var}" >/dev/null 2>&1; do sleep 5; done'
-    for pool, (_, count) in _ray_worker_ranges(service, compute, head_node).items():
+    steps = []
+    for process in spec.processes:
+        nodes, ntasks, nodelist = _step_nodes(process, compute, total_nodes, total_ntasks, worker_vars)
         steps.append(
             _render_service_command(
-                f"{name}_{pool}_workers",
-                service.container,
-                _build_ray_command(service, pool=pool, address_var=address_var, worker=True),
-                service.env or None,
-                service.mounts or None,
-                nodes=count,
-                ntasks=count,
-                pre_command=f"{service.pre_command.rstrip()}\n{wait_for_head}".lstrip(),
-                nodelist=ray_workers_var(name, pool),
+                spec.name,
+                spec.container,
+                process.command,
+                spec.env or None,
+                spec.mounts or None,
+                nodes=nodes,
+                ntasks=ntasks,
+                pre_command=process.pre_command,
+                nodelist=nodelist,
                 account=compute.account,
             )
         )
     return "\n\n".join(steps)
 
 
-_BUILDERS = {
-    VllmServiceConfig: _build_vllm_command,
-    VllmNodeServiceConfig: _build_vllm_command,
-    VllmPDTierConfig: _build_vllm_command,
-    RayServiceConfig: _build_ray_command,
-}
-
-
-def _vllm_spans_multiple_nodes(service: ServiceConfig, total_nodes: int) -> bool:
-    # Node count alone determines this: multi-node compute always spans a vLLM service across
-    # nodes via Ray, regardless of number_of_instances (single instance's TP/PP, or DP replicas).
-    # Non-vLLM services (e.g. a plain Ray head) never span nodes this way.
-    return isinstance(service, VllmServiceConfig) and total_nodes > 1
-
-
-def _build_service_command(
-    service: ServiceConfig,
-    total_nodes: int,
-    gpus_per_node_values: list[int],
-    offsets: dict[str, tuple[int, int]] | None = None,
-) -> str:
-    if isinstance(service, VllmPDServiceConfig):
-        assert offsets is not None
-        return _build_router_command(service, offsets)
-    if isinstance(service, VllmServiceConfig) and effective_ray_serve(service, total_nodes, gpus_per_node_values):
-        return _build_vllm_ray_serve_command(service, total_nodes, gpus_per_node_values)
-    if _vllm_spans_multiple_nodes(service, total_nodes):
-        # A pinned service's data-parallel ranks coordinate on its own pool's head.
-        # Pointing them at the allocation's head node instead would make two tiers
-        # of a prefill/decode pair try to coordinate through the same rank 0.
-        head = None
-        if service.node_pool is not None and offsets is not None:
-            head = _pool_head(offsets[service.node_pool][0])
-        return _build_vllm_ray_command(service, total_nodes, head)
-    return _BUILDERS[type(service)](service)
+def _health_checks(specs: list[LaunchSpec]) -> list[str]:
+    """The waits for the specs' health targets, then the per-node probes of services that run one server per node."""
+    first = [
+        render_health_check(
+            spec.name,
+            spec.health.port,
+            spec.health.path,
+            spec.health.timeout_seconds,
+            _probe_host(spec.processes[spec.health.serving_process].nodes[0]),
+        )
+        for spec in specs
+        if spec.health is not None
+    ]
+    per_node = [
+        render_health_check(
+            f"{spec.name}-node{i}",
+            spec.health.port,
+            spec.health.path,
+            spec.health.timeout_seconds,
+            _probe_host(node),
+        )
+        for spec in specs
+        if spec.health is not None and spec.health.every_node
+        for i, node in enumerate(spec.processes[spec.health.serving_process].nodes)
+        if i > 0
+    ]
+    return first + per_node
 
 
 def _vllm_api_node(
@@ -1000,50 +740,6 @@ def _driver_node(config: SubmitConfig, compute: SlurmComputeConfig) -> int:
     return driver_node(config, compute)
 
 
-def _service_nodelist(service: ServiceConfig, driver_node: int | None, total_nodes: int) -> str | None:
-    """What a service's --nodelist names, as the shell variable it expands.
-
-    A pinned service names its pool. In a multi-node job an unpinned service that
-    fits on one node joins the driver, which reaches it on localhost; otherwise
-    Slurm could start it on any node.
-    """
-    if service.node_pool is not None:
-        return pool_nodes_var(service.node_pool)
-    if driver_node is not None and not _vllm_spans_multiple_nodes(service, total_nodes):
-        return f"gym_nodes[{driver_node}]"
-    return None
-
-
-def _build_nodes(service: ServiceConfig, compute: SlurmComputeConfig, total_nodes: int) -> int:
-    """Nodes the service command is written for; a per-node server is a single-node command."""
-    if isinstance(service, (VllmPDTierConfig, VllmNodeServiceConfig)) and service.server_per_node:
-        return 1
-    return _service_nodes(service, compute, total_nodes)
-
-
-def _srun_nodes(service: ServiceConfig, compute: SlurmComputeConfig, total_nodes: int) -> int | None:
-    nodes = _service_nodes(service, compute, total_nodes)
-    if service.node_pool is not None:
-        return nodes
-    if _vllm_spans_multiple_nodes(service, total_nodes):
-        return total_nodes
-    return 1 if total_nodes > 1 else None
-
-
-def _srun_ntasks(
-    service: ServiceConfig,
-    compute: SlurmComputeConfig,
-    total_nodes: int,
-    total_ntasks: int,
-) -> int | None:
-    if service.node_pool is not None:
-        pool = compute.node_pools[service.node_pool]
-        return pool.nodes * pool.ntasks_per_node
-    if _vllm_spans_multiple_nodes(service, total_nodes):
-        return total_ntasks
-    return 1 if total_nodes > 1 else None
-
-
 def _node_totals(compute: SlurmComputeConfig) -> tuple[int, int]:
     total_nodes = sum(pool.nodes for pool in compute.node_pools.values())
     total_ntasks = sum(pool.nodes * pool.ntasks_per_node for pool in compute.node_pools.values())
@@ -1114,36 +810,15 @@ def _command_env(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> dict[
     return env
 
 
+def _vllm_spans_multiple_nodes(service: ServiceConfig, total_nodes: int) -> bool:
+    # Node count alone determines this: multi-node compute always spans a vLLM service across nodes.
+    # Non-vLLM services (e.g. a plain Ray head) never span nodes this way.
+    return isinstance(service, VllmServiceConfig) and total_nodes > 1
+
+
 def _probe_host(node: int) -> str:
     """How the batch script, which runs on the allocation's first node, reaches `node`."""
-    return "localhost" if node == 0 else _pool_head(node)
-
-
-def _health_check_host(
-    service: ServiceConfig,
-    config: SubmitConfig,
-    compute: SlurmComputeConfig,
-    driver_node: int | None,
-    total_nodes: int,
-) -> str:
-    """Where this service answers its health probe: the node it runs on, as _service_nodelist places it."""
-    if isinstance(service, RayServiceConfig):
-        return _probe_host(_driver_node(config, compute))
-    if service.node_pool is not None:
-        return _probe_host(_pool_offsets(compute)[service.node_pool][0])
-    if driver_node is not None and not _vllm_spans_multiple_nodes(service, total_nodes):
-        return _probe_host(driver_node)
-    return "localhost"
-
-
-def _service_pre_command(service: ServiceConfig) -> str:
-    """The service's own pre_command, with any exports its role requires in front."""
-    if not isinstance(service, VllmServiceConfig):
-        return service.pre_command
-    nixl = _nixl_pre_command(service)
-    if not nixl:
-        return service.pre_command
-    return f"{nixl}\n{service.pre_command}" if service.pre_command else nixl
+    return "localhost" if node == 0 else f"${{gym_nodes[{node}]}}"
 
 
 def _with_resume_flag(run: dict[str, Any], resumable: bool) -> dict[str, Any]:
@@ -1165,8 +840,8 @@ def planned_log_sources(config: SubmitConfig, compute: SlurmComputeConfig) -> li
     and router, by its name in `deployed_services`. Locations keep the job id placeholder.
     """
     steps = [COLLECTOR_SERVICE_NAME] if otel_active(config) else []
-    for name, service in config.deployed_services.items():
-        steps += _ray_steps(name, service, config, compute) if isinstance(service, RayServiceConfig) else [name]
+    for _, specs in _launch_specs(config, compute, plan_slurm(config, compute), None):
+        steps += [spec.name for spec in specs]
     return [
         LogSource(name=DRIVER_STEP, kind="driver", location=log_path(DRIVER_STEP, JOB_ID_PLACEHOLDER)),
         *(LogSource(name=step, kind="service", location=log_path(step, JOB_ID_PLACEHOLDER)) for step in steps),
@@ -1187,9 +862,6 @@ def build_sbatch_script(
 
     total_nodes, total_ntasks = _node_totals(compute)
     is_multi_node = total_nodes > 1
-    gpus_per_node_values = [
-        pool.gpus_per_node for pool in compute.node_pools.values() if pool.gpus_per_node is not None
-    ]
 
     ray_prelude = "\n".join(
         block
@@ -1209,24 +881,36 @@ def build_sbatch_script(
 
     driver_node = _driver_node(config, compute) if is_multi_node else None
 
-    def _after_components(name: str, step: str) -> str:
+    plan = plan_slurm(config, compute)
+    launched = _launch_specs(config, compute, plan, driver_node)
+    worker_vars = _ray_worker_vars(config, compute)
+
+    def _after_components(path: str, step: str) -> str:
         """`step`, preceded by the health waits of its components when its front has `start: after_components`."""
-        service = config.services.get(name)
+        service = config.services.get(path)
         if service is None or service.health_check is None or service.health_check.start != "after_components":
             return step
         waits = [
             render_health_check(
-                component_step_name(path),
+                component_step_name(part_path),
                 part.health_check.port,
                 part.health_check.path,
                 part.health_check.timeout_seconds,
-                _health_check_host(part, config, compute, driver_node, total_nodes),
+                _probe_host(plan.component(part_path).nodes[0]),
             )
-            for path, part in walk_components(name, service)[:-1]
+            for part_path, part in walk_components(path, service)[:-1]
             if part.health_check
         ]
         return "\n".join([*waits, step])
 
+    # Ray services start after every other service, as they always have.
+    ray_paths = {
+        path
+        for name, service in config.services.items()
+        if not isinstance(service, DeclarativeServiceConfig)
+        for path, part in walk_components(name, service)
+        if isinstance(part, RayServiceConfig)
+    }
     service_commands = "\n\n".join(
         (
             [
@@ -1242,69 +926,22 @@ def build_sbatch_script(
             else []
         )
         + [
-            _after_components(
-                name,
-                _render_service_command(
-                    name,
-                    service.container,
-                    _build_service_command(
-                        service,
-                        _build_nodes(service, compute, total_nodes),
-                        gpus_per_node_values,
-                        offsets,
-                    ),
-                    service.env or None,
-                    service.mounts or None,
-                    # Only services that actually span multiple nodes need --nodes/--ntasks - not every
-                    # service in a multi-node job (e.g. a plain Ray head service runs on a single node
-                    # regardless of how many nodes the overall job spans). A pinned service always gets
-                    # them, so the node list and the step size agree.
-                    nodes=_srun_nodes(service, compute, total_nodes),
-                    ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
-                    pre_command=_service_pre_command(service),
-                    nodelist=_service_nodelist(service, driver_node, total_nodes),
-                    account=compute.account,
-                ),
-            )
-            for name, service in (
-                (name, _with_vllm_traces(name, service, config, compute, driver_node))
-                for name, service in config.deployed_services.items()
-            )
-            if not isinstance(service, RayServiceConfig)
+            _after_components(path, _render_launch(spec, compute, worker_vars))
+            for path, specs in launched
+            if path not in ray_paths
+            for spec in specs
         ]
         + [
-            _render_ray_service(name, service, config, compute, driver_node)
-            for name, service in config.deployed_services.items()
-            if isinstance(service, RayServiceConfig)
+            _render_launch(spec, compute, worker_vars)
+            for path, specs in launched
+            if path in ray_paths
+            for spec in specs
         ]
     )
 
     health_checks = "\n\n".join(
         ([_render_collector_health_check(config, driver_node)] if observed else [])
-        + [
-            render_health_check(
-                name,
-                service.health_check.port,
-                service.health_check.path,
-                service.health_check.timeout_seconds,
-                _health_check_host(service, config, compute, driver_node, total_nodes),
-            )
-            for name, service in config.deployed_services.items()
-            if service.health_check
-        ]
-        + [
-            render_health_check(
-                f"{name}-node{i}",
-                service.health_check.port,
-                service.health_check.path,
-                service.health_check.timeout_seconds,
-                _probe_host(start + i),
-            )
-            for name, service in config.deployed_services.items()
-            if isinstance(service, VllmNodeServiceConfig) and service.server_per_node and service.health_check
-            for start, count in [offsets[service.node_pool]]
-            for i in range(1, count)
-        ]
+        + _health_checks([spec for _, specs in launched for spec in specs])
     )
 
     gi = config.driver.gym_install
@@ -1475,11 +1112,7 @@ def build_sbatch_script(
         resume_prologue = render_resume_prologue(resume, admission_command=admission_command)
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
-    watched = [
-        step
-        for name, service in config.deployed_services.items()
-        for step in (_ray_steps(name, service, config, compute) if isinstance(service, RayServiceConfig) else [name])
-    ]
+    watched = [spec.name for _, specs in launched for spec in specs]
     marker_definition = (
         f'{EVAL_SUCCEEDED_MARKER_ENV}={shlex.quote(str(remote_bench_dir / EVAL_SUCCEEDED_FILENAME))}".${{SLURM_JOB_ID}}"\n'
         if export_tail is not None
