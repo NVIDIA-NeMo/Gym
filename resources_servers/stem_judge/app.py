@@ -435,7 +435,11 @@ def _extract_question_text(params: NeMoGymResponseCreateParamsNonStreaming, rege
                 texts = [t for t in texts if isinstance(t, str)]
                 if texts:
                     last_text = "\n".join(texts)
-    text = (last_text or "").strip()
+    return _project_question(last_text or "", regex)
+
+
+def _project_question(text: str, regex: Optional[str]) -> str:
+    text = text.strip()
     if not text or not regex:
         return text
     matches = list(re.finditer(regex, text, flags=re.MULTILINE | re.DOTALL))
@@ -519,14 +523,15 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         return PROBLEM_EXTRACT_REGEX if self.config.extract_problem_from_prompt else None
 
     def _judge_question(self, body: StemJudgeVerifyRequest) -> str:
-        question = _extract_question_text(body.responses_create_params, self._question_regex())
+        regex = self._question_regex()
+        question = _extract_question_text(body.responses_create_params, regex)
         if not self.config.strip_boxed_answer_instruction:
             return question
         stripped = BOXED_ANSWER_SUFFIX.sub("", question).rstrip()
         original = body.question
         if isinstance(original, str) and stripped != question:
             # A template can prefix the task as well as append an instruction. Preserve a suffix authored in the task.
-            raw = original.strip().replace("\r\n", "\n")
+            raw = _project_question(original, regex).replace("\r\n", "\n")
             if (
                 raw
                 and question.replace("\r\n", "\n").endswith(raw)
