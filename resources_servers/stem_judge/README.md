@@ -298,3 +298,5 @@ gym env test --resources-server stem_judge +should_validate_data=true
 
 The code and the example data are Apache 2.0. The example rows were written for
 this server.
+
+In the three-way profile, an incomplete judge reply or reported usage above the configured output limit leaves the answer ungraded. A completed reply exactly at the limit is eligible. An unparseable rubric also masks the rollout for training.

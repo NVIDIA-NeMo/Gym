@@ -639,7 +639,17 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             # The judge's own failure, not a verdict on the answer: mask the row (judge_failsafe).
             raise JudgeError(f"judge response failed: {judge_response.error or judge_response.status}")
         evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response)
-        if judge_response.status == "incomplete":
+        if judge_response.status == "incomplete" or (
+            self.config.verdict_mode == "yes_no_unresolved"
+            and (
+                judge_response.incomplete_details is not None
+                or (
+                    params.max_output_tokens is not None
+                    and judge_response.usage is not None
+                    and judge_response.usage.output_tokens > params.max_output_tokens
+                )
+            )
+        ):
             # A cut-off reply has no final judgement; a verdict-like line in it could be quoted text.
             return evaluation, None
         return evaluation, judge_text(judge_response, join_blocks=join_blocks)
@@ -718,7 +728,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             payload.pop(key, None)
         if status == "math_verified":
             payload["library_reward"] = reward
-        if self.config.verdict_mode == "yes_no_unresolved" and not body.rubric:
+        if self.config.verdict_mode == "yes_no_unresolved" and (not body.rubric or status == "judge_unparsed"):
             unknown = status in ("judge_unparsed", "judge_unresolved")
             payload.update(
                 verdict="unresolved" if unknown else ("yes" if reward else "no"),
