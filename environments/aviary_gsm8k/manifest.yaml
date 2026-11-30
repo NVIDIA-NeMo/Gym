@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: math
 description: GSM8K grade-school math word problems through Aviary, with a calculator
   tool.
-modality: text
+modality:
+- text
 licensing: MIT
 authors:
 - NVIDIA NeMo Gym contributors

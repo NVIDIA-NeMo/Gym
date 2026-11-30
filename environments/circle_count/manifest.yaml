@@ -6,7 +6,9 @@ integration_profile: custom-gym-verifier
 domain: other
 description: Images of coloured circles on a white background. The model counts the
   circles of a given colour and answers in \boxed{}.
-modality: text, image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

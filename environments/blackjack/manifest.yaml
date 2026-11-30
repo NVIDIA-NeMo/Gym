@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: games
 description: Multi-step blackjack. The model hits or stands each turn and earns 1
   for a win, 0 for a draw and -1 for a loss or bust.
-modality: text
+modality:
+- text
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors

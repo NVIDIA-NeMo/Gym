@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: knowledge
 description: DeepAgents through NeMo Fabric on five Reasoning Gym examples (knights_knaves),
   scored by Reasoning Gym's checker.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

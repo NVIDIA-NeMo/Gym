@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: coding
 description: BixBench bioinformatics data-analysis questions, answered in a Jupyter
   notebook through Aviary in a local Docker container.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

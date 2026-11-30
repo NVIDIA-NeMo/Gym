@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: math
 description: Simple Strands Agent harness on OpenMathReasoning math problems, boxed
   answers graded with math-verify.
-modality: text
+modality:
+- text
 licensing: CC-BY-4.0
 authors:
 - NVIDIA NeMo Gym contributors

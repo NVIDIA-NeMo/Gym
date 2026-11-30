@@ -6,7 +6,8 @@ integration_profile: custom-gym-verifier
 domain: agent
 description: Multi-step tool use in a simulated workplace with five databases and
   27 tools, scored on whether the model's tool calls reach the expected outcome.
-modality: text
+modality:
+- text
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors

@@ -7,7 +7,8 @@ domain: agent
 description: Multi-turn calendar scheduling on the v2 dataset (Nemotron-RL-Instruction-Following-Calendar-v2).
   The user adds events with time constraints and the model answers with the schedule
   as a JSON list, checked against every constraint.
-modality: text
+modality:
+- text
 licensing: CC-BY-4.0
 authors:
 - NVIDIA NeMo Gym contributors

@@ -5,7 +5,8 @@ kind: environment
 integration_profile: custom-gym-agent-loop
 domain: agent
 description: HotPotQA multi-hop questions through Aviary, with Wikipedia search.
-modality: text
+modality:
+- text
 licensing: CC-BY-SA-4.0
 authors:
 - NVIDIA NeMo Gym contributors

@@ -7,7 +7,8 @@ domain: rlhf
 description: Factual questions from Nemotron-RL-QA-Abstention-v1 that reward a correct
   answer 1, abstaining with \boxed{[IDK]} 0.5 and a wrong answer 0, graded by an LLM
   judge.
-modality: text
+modality:
+- text
 licensing: CC-BY-4.0
 authors:
 - NVIDIA NeMo Gym contributors

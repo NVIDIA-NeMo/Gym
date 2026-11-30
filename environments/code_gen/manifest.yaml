@@ -7,7 +7,8 @@ domain: coding
 description: Competitive programming. The model's code runs against unit tests in
   a sandbox and earns 1 when every test passes; trains on OpenCodeReasoning and validates
   on LiveCodeBench v5.
-modality: text
+modality:
+- text
 licensing: Apache-2.0 AND MIT
 authors:
 - NVIDIA NeMo Gym contributors

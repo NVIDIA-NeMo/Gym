@@ -6,7 +6,9 @@ integration_profile: custom-gym-verifier
 domain: other
 description: Images of coloured circles on a white background. The model clicks the
   circle it is asked for and is rewarded for a hit.
-modality: text, image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

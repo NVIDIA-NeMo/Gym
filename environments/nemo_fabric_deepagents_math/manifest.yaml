@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: math
 description: DeepAgents through NeMo Fabric on five OpenMathReasoning examples, answers
   graded with math-verify.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
