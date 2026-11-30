@@ -32,6 +32,7 @@ the dataset-health check; ``apply_golden_patch.py`` runs it over the training js
 """
 
 from pathlib import Path
+from shlex import quote
 from time import time
 from typing import Any, ClassVar
 
@@ -81,6 +82,7 @@ from resources_servers.swebench.patch_capture import (
     prepare_git_for_commits,
 )
 from resources_servers.swebench.repo_task_sessions import (
+    SETUP_COMMAND_TIMEOUT_S,
     RepoTaskSessionFields,
     RepoTaskSessionResourcesServer,
     loaded_capture,
@@ -241,7 +243,7 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
         return await capture_model_patch(
             self._session_id_to_sandbox[session_id],
             workdir,
-            "HEAD",
+            self._session_id_to_base_commit[session_id],
             mode=self.config.patch_capture_mode,
             pristine_untracked=self._session_id_to_pristine_untracked.get(session_id, frozenset()),
             drop_sections=drop_patch_sections,
@@ -284,6 +286,18 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
             await apply_anti_cheat_setup(sandbox, REPO_DIRECTORY, body.instance_id, "r2e_gym", required=required)
         # The anti-cheat scrub leaves no committer identity, so the agent's `git commit` would fail.
         await prepare_git_for_commits(sandbox, REPO_DIRECTORY, "r2e_gym")
+        # The patch is taken against the commit the agent starts from, not its HEAD at verify: a fix the agent
+        # committed moves HEAD. A new sandbox can refuse its first commands for a few seconds; this read is safe to
+        # repeat.
+        head = await exec_idempotent(
+            sandbox,
+            f"git -C {quote(REPO_DIRECTORY)} rev-parse HEAD",
+            what="r2e_gym: reading HEAD",
+            timeout_s=SETUP_COMMAND_TIMEOUT_S,
+        )
+        if head.error_type is not None or head.return_code != 0 or not (head.stdout or "").strip():
+            raise RuntimeError("Task sandbox did not produce a base commit")
+        self._session_id_to_base_commit[session_id] = head.stdout.strip()
         self._session_id_to_pristine_untracked[session_id] = await self._pristine_untracked_files(
             sandbox, REPO_DIRECTORY
         )
@@ -291,6 +305,7 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
 
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         self._session_id_to_pristine_untracked.pop(session_id, None)
+        self._session_id_to_base_commit.pop(session_id, None)
 
     def _response(self, body: R2EGymVerifyRequest, **fields: Any) -> R2EGymVerifyResponse:
         # Spread the request: BaseVerifyResponse extends BaseVerifyRequest, so responses_create_params

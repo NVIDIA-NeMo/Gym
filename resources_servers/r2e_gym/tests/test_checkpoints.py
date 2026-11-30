@@ -14,7 +14,7 @@ _helpers = run_path(str(Path(__file__).resolve().parents[3] / "tests/helpers/swe
 
 @pytest.mark.parametrize("scenario", _helpers["SCENARIOS"])
 async def test_checkpoints(monkeypatch, tmp_path, scenario):
-    # The patch is taken against the checkout's HEAD, which the seed does not record.
+    # The seed reads HEAD: the patch is taken against the commit the agent starts from.
     await _helpers["check_repo_task_checkpoints"](
-        monkeypatch, tmp_path, "r2e_gym", "R2EGym", scenario, records_base_commit=False, base_commit="HEAD"
+        monkeypatch, tmp_path, "r2e_gym", "R2EGym", scenario, records_base_commit=True
     )

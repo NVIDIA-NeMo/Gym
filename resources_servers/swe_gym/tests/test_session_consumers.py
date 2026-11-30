@@ -220,7 +220,14 @@ def _use_real_create_sandbox(consumer, monkeypatch):
         sandbox.start = AsyncMock()
         sandbox.stop = AsyncMock()
         sandbox.serialize = AsyncMock(return_value={"sandbox_id": sandbox._handle.sandbox_id})
-        sandbox.exec = AsyncMock(return_value=SandboxExecResult(return_code=0, stdout="", stderr=""))
+        # A seed that records the commit it starts from reads HEAD.
+        sandbox.exec = AsyncMock(
+            side_effect=lambda command, **kwargs: SandboxExecResult(
+                return_code=0,
+                stdout="4b825dc642cb6eb9a060e54bf8d69288fbee4904\n" if "rev-parse HEAD" in command else "",
+                stderr="",
+            )
+        )
         created.append(sandbox)
         return sandbox
 
