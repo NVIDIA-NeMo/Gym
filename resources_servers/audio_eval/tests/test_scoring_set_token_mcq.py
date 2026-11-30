@@ -111,3 +111,21 @@ def test_metrics_count_empty_answers_as_no_answer():
     result = metrics.get_metrics()["pass@1"]
     assert result["no_answer"] == pytest.approx(50.0)
     assert result["accuracy"] == pytest.approx(50.0)
+
+
+def test_metric_keys_match_the_documented_contract():
+    metrics = SetTokenMCQMetrics()
+    metrics.update([{"symbolic_correct": True, "predicted_answer": "dog"}])
+    keys = set(metrics.get_metrics()["pass@1"])
+    assert keys == {"num_entries", "accuracy", "no_answer"}
+    readme = (PROFILES.parent / "README.md").read_text()
+    assert "`no_answer`" in readme and "`accuracy`" in readme
+
+
+def test_empty_answers_are_counted_once_not_halved():
+    metrics = SetTokenMCQMetrics()
+    metrics.update([{"symbolic_correct": False, "predicted_answer": None}])
+    metrics.update([{"symbolic_correct": True, "predicted_answer": "dog"}])
+    metrics.update([{"symbolic_correct": True, "predicted_answer": "dog"}])
+    metrics.update([{"symbolic_correct": True, "predicted_answer": "dog"}])
+    assert metrics.get_metrics()["pass@1"]["no_answer"] == pytest.approx(25.0)

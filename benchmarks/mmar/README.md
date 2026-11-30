@@ -29,5 +29,5 @@ mixtures. By default all 1,000 questions are prepared; the 294 speech-only quest
   category (Signal, Perception, Semantic, Cultural Layer). The official report also gives accuracy per modality;
   metrics are grouped by category only, but every rollout row keeps its `modality`, so per-modality accuracy can be
   computed from the rollouts file.
-- `no_answer` is the full share of empty generations (unlike the speech-transcription metrics, which halve it).
+- `no_answer` is the percent of empty generations: `BaseMetrics` counts an empty answer once in `pass@1` and this metric applies no half-rate division (unlike the speech-transcription metrics, which apply the documented legacy half-rate scaling). The metric keys per group are exactly `num_entries`, `accuracy` and `no_answer`. The primary scores use the original model output (no generation-loop cleanup is configured); loop-cleaned auxiliary scores come with the generic `audio_eval` server option.
 - Run: see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).

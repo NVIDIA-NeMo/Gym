@@ -55,8 +55,15 @@ def select_modalities(modalities: str | list[str] | tuple[str, ...] | None) -> t
     return audio_manifest.select(modalities, EXPECTED_MODALITY_COUNTS, "MMAR modalities", keep_order=True)
 
 
+def check_row_cap(value: object, name: str = "max_samples_per_profile") -> None:
+    """Accept no cap or a positive integer; a bool, float, string, zero or negative cap (``-1`` would slice off only the last row) raises."""
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
 def load_mmar_rows(modalities: tuple[str, ...] | None = None, max_samples: int | None = None) -> list[dict]:
     """Read the pinned metadata, check its per-modality census, keep the selected modalities (file order)."""
+    check_row_cap(max_samples, "max_samples")
     path = hf_hub_download(HF_REPO_ID, METADATA_FILENAME, repo_type="dataset", revision=HF_REVISION)
     with open(path, encoding="utf-8") as stream:
         rows = json.load(stream)
@@ -166,8 +173,9 @@ def prepare(
         modalities: ``modality`` values to keep, as a list or a comma-separated string (default: all seven).
             ``SPEECH_MODALITIES`` keeps the 294 speech-only questions.
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
-        max_samples_per_profile: Keep only the first N rows (smoke runs).
+        max_samples_per_profile: Keep only the first N rows (smoke runs); a positive integer, checked before any download.
     """
+    check_row_cap(max_samples_per_profile)
     selected = select_modalities(modalities)
     rows = load_mmar_rows(selected, max_samples_per_profile)
     extract_audio(rows, DATA_DIR / "audio")

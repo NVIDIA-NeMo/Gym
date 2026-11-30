@@ -224,3 +224,21 @@ def test_prepare_audio_root_and_row_cap_override(offline_prepare: Path) -> None:
     assert_capped_and_remapped_rows(mmar, output, rows=2, audio_path="/data/mmar/audio/a.wav")
     assert (offline_prepare / "audio" / "a.wav").is_file(), "audio is written locally whatever the row prefix"
     assert not (offline_prepare / "audio" / "c.wav").exists(), "capped runs fetch only the kept rows"
+
+
+@pytest.mark.parametrize("cap", [True, 1.5, 0, -1, "2"])
+def test_prepare_rejects_a_non_positive_integer_cap_before_any_dataset_access(cap, monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the dataset must not be accessed for an invalid cap")
+
+    monkeypatch.setattr(mmar, "hf_hub_download", forbidden)
+    monkeypatch.setattr(mmar, "HfFileSystem", forbidden)
+    with pytest.raises(ValueError, match="positive integer"):
+        mmar.prepare(max_samples_per_profile=cap)
+    with pytest.raises(ValueError, match="positive integer"):
+        mmar.load_mmar_rows(max_samples=cap)
+
+
+def test_prepare_checks_the_cap_before_the_modality_selection() -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        mmar.prepare(modalities="not-a-modality", max_samples_per_profile=-1)
