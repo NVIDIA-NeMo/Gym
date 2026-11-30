@@ -791,6 +791,22 @@ class TestQuestionBankJudging:
             row.responses_create_params.input = prefix + authored + appended
             assert server._judge_question(row) == authored
 
+    async def test_custom_extraction_retains_authored_suffix_in_original_coordinates(self, question_bank_config):
+        suffix = (
+            "\n\nSolve the problem step by step. " + r"Put your final answer, and only your final answer, in \boxed{}."
+        )
+        raw = "[Geometry] Prove the claim." + suffix
+        row = _request(_split(r"\boxed{2}"), question=raw)
+        for pattern, appended in [
+            (r"^Question: \[[^\]]+\] (.*)", ""),
+            (r"^Question: \[[^\]]+\] (.*)", suffix),
+            (r"^Question: \[[^\]]+\] (.*)(?=\n\nSolve the problem)", suffix),
+            (r"^Question: \[[^\]]+\] (.*)(?=\nEND)", "\nEND"),
+        ]:
+            question_bank_config.question_extract_regex = pattern
+            row.responses_create_params.input = "Question: " + raw + appended
+            assert _server(question_bank_config)._judge_question(row) == "Prove the claim." + suffix
+
     async def test_overlapping_siblings_keep_individual_rows_and_fresh_retries(self, question_bank_config):
         judgment = '{"verdict":"correct","reason_code":"match","evidence":"same box"}'
         server = _server(question_bank_config, judgment, judgment)

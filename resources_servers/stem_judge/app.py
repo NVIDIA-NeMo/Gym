@@ -418,12 +418,8 @@ def rubric_fraction(rubric: list[RubricCriterion], met: dict[str, bool]) -> floa
     return min(max(earned / total, 0.0), 1.0)
 
 
-def _extract_question_text(params: NeMoGymResponseCreateParamsNonStreaming, regex: Optional[str]) -> str:
-    """The last user message; with ``regex``, its last match's first non-empty group.
-
-    A string ``input`` is the user message itself; a content list (e.g. a row with a
-    figure) contributes its text blocks, joined with newlines.
-    """
+def _last_user_text(params: NeMoGymResponseCreateParamsNonStreaming) -> str:
+    """Return the final user message, joining text blocks when the input also contains figures."""
     last_text: Optional[str] = params.input if isinstance(params.input, str) else None
     for m in [] if isinstance(params.input, str) else params.input or []:
         if getattr(m, "role", None) == "user":
@@ -435,21 +431,18 @@ def _extract_question_text(params: NeMoGymResponseCreateParamsNonStreaming, rege
                 texts = [t for t in texts if isinstance(t, str)]
                 if texts:
                     last_text = "\n".join(texts)
-    return _project_question(last_text or "", regex)
+    return (last_text or "").strip()
 
 
-def _project_question(text: str, regex: Optional[str]) -> str:
-    text = text.strip()
-    if not text or not regex:
-        return text
-    matches = list(re.finditer(regex, text, flags=re.MULTILINE | re.DOTALL))
-    if not matches:
-        return text
-    m = matches[-1]
-    for group in m.groups():
-        if isinstance(group, str) and group.strip():
-            return group.strip()
-    return m.group(0).strip()
+def _question_span(text: str, regex: Optional[str]) -> tuple[int, int]:
+    """Locate the last match's first nonempty capture in the original user text."""
+    if regex and (matches := list(re.finditer(regex, text, flags=re.MULTILINE | re.DOTALL))):
+        match = matches[-1]
+        for index, group in enumerate(match.groups(), start=1):
+            if group and group.strip():
+                return match.span(index)
+        return match.span()
+    return 0, len(text)
 
 
 def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
@@ -523,22 +516,18 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         return PROBLEM_EXTRACT_REGEX if self.config.extract_problem_from_prompt else None
 
     def _judge_question(self, body: StemJudgeVerifyRequest) -> str:
-        regex = self._question_regex()
-        question = _extract_question_text(body.responses_create_params, regex)
-        if not self.config.strip_boxed_answer_instruction:
-            return question
-        stripped = BOXED_ANSWER_SUFFIX.sub("", question).rstrip()
-        original = body.question
-        if isinstance(original, str) and stripped != question:
-            # A template can prefix the task as well as append an instruction. Preserve a suffix authored in the task.
-            raw = _project_question(original, regex).replace("\r\n", "\n")
-            if (
-                raw
-                and question.replace("\r\n", "\n").endswith(raw)
-                and not stripped.replace("\r\n", "\n").endswith(raw)
-            ):
-                return question
-        return stripped
+        text = _last_user_text(body.responses_create_params)
+        start, end = _question_span(text, self._question_regex())
+        if self.config.strip_boxed_answer_instruction and end == len(text):
+            # Only the instruction at the end of the *original message* can be template-added.
+            suffix = BOXED_ANSWER_SUFFIX.search(text, start)
+            if suffix:
+                raw = body.question.strip().replace("\r\n", "\n") if isinstance(body.question, str) else ""
+                instruction = suffix.group().strip()
+                before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
+                if not raw.endswith(instruction) or before.endswith(raw):
+                    end = suffix.start()
+        return text[start:end].strip()
 
     async def verify(self, body: StemJudgeVerifyRequest) -> StemJudgeVerifyResponse:
         cfg = self.config
