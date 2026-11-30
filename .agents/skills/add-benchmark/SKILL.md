@@ -162,7 +162,7 @@ Key points:
 - `verified: false` is auto-added by pre-commit hook (set to `true` after baselining)
 - `license` is required for `train` and `validation` datasets
 - Agent references resources server and model server by instance name
-- Name a dataset's `taskset:`, and each `environment_server_routes` key, `<catalog name>` or `<catalog name>:<label>`. The catalog name is the manifest's `name`, the folder path of its `manifest.yaml` under `benchmarks/` or `environments/`, such as `swebench/verified`; the optional label is run-local, such as a split (`:train`) or a harness route (`:opencode`). `tests/unit_tests/test_taskset_names.py` checks every config a manifest owns.
+- Every dataset of a config a manifest owns sets `taskset:`; `gym env init` writes it. Name it, and each `environment_server_routes` key, `<catalog name>` or `<catalog name>:<label>`: the benchmark dataset takes the catalog name, and a train, validation or example dataset adds its split (`my_benchmark:train`). The catalog name is the manifest's `name`, the folder path of its `manifest.yaml` under `benchmarks/` or `environments/`, such as `swebench/verified`; the optional label is run-local, such as a split (`:train`) or a harness route (`:opencode`). `tests/unit_tests/test_taskset_names.py` checks every config a manifest owns.
 
 For multi-turn benchmarks, either use `proof_refinement_agent` or create a custom agent. See `references/patterns.md` § "Agent Patterns".
 
