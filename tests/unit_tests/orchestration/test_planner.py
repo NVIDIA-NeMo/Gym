@@ -373,3 +373,62 @@ def test_several_nodes_that_are_not_a_pool_are_named_by_an_exported_variable():
         'export GYM_NODES_POLICY="$(IFS=,; hosts=("${gym_nodes[0]}" "${gym_nodes[1]}"); echo "${hosts[*]}")"' in script
     )
     assert '--nodelist="${GYM_NODES_POLICY}" --nodes=2 --ntasks=2' in script
+
+
+# --- The plan shown: dry run, job.sh comments and the job log --------------------------------------------------
+
+
+def test_plan_lines_list_the_pools_the_components_and_the_idle_gpus():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    assert plan_lines(_plan(config)) == [
+        "pool all: nodes 0-2",
+        "policy: nodes 0  gpus 0-3  ports port=8000",
+        "judge: nodes 0  gpus 4-5  ports port=8100",
+        "driver: nodes 0",
+        "idle GPUs: node 0: 2, node 1: 8, node 2: 8",
+    ]
+
+
+def test_plan_lines_name_a_service_that_claims_every_gpu_and_compress_node_ranges():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2)}, ONE_BIG_POOL)
+    lines = plan_lines(_plan(config))
+    assert "policy: nodes 0-1  gpus all  ports port=8000" in lines
+
+
+def test_plan_lines_with_hostnames_expand_each_node_for_the_job_log():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2)}, ONE_BIG_POOL)
+    lines = plan_lines(_plan(config), hostnames=True)
+    assert "policy: nodes ${gym_nodes[0]} ${gym_nodes[1]}  gpus all  ports port=8000" in lines
+
+
+def test_the_job_script_carries_the_plan_as_comments_and_prints_it_with_hostnames_when_it_starts():
+    from pathlib import Path
+
+    from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
+
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], Path("/jobs/b"))
+    assert "# Plan (node indexes of the allocation):\n#   pool all: nodes 0-2\n#   policy: nodes 0  gpus 0-3" in script
+    assert 'echo "[gym] topology"' in script
+    assert 'echo "[gym]   judge: nodes ${gym_nodes[0]}  gpus 4-5  ports port=8100"' in script
+    assert script.index("# Gym exports") < script.index('echo "[gym] topology"') < script.index("export GYM_POOL_")
+
+
+def test_a_dry_run_prints_the_plan_before_the_scripts(capsys):
+    from nemo_gym.orchestration.executors.slurm.executor import SlurmExecutor
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=4)}, ONE_BIG_POOL)
+    SlurmExecutor().run(config, dry_run=True)
+    out = capsys.readouterr().out
+    assert "[dry-run] plan (allocation node indexes):\n  pool all: nodes 0-2\n  policy: nodes 0  gpus 0-3" in out
+    assert out.index("[dry-run] plan") < out.index("[dry-run] sbatch script")

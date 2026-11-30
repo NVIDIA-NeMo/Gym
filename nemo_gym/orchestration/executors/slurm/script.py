@@ -79,7 +79,7 @@ from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME, LOGS_DIRNAME, ROLLOUTS_FILENAME, LogSource
 from nemo_gym.orchestration.plan import LaunchSpec, Plan, Process
-from nemo_gym.orchestration.planner import DRIVER_COMPONENT, driver_node, plan_slurm, pool_offsets
+from nemo_gym.orchestration.planner import DRIVER_COMPONENT, driver_node, plan_lines, plan_slurm, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 from nemo_gym.orchestration.services import (
     DeclarativeServiceConfig,
@@ -99,6 +99,8 @@ from nemo_gym.orchestration.services import (
 _SCRIPT_TEMPLATE = """\
 #!/bin/bash
 {directives}
+
+{plan_comment}
 
 {resume_prologue}
 
@@ -319,11 +321,16 @@ def _render_gym_exports(config: SubmitConfig, compute: SlurmComputeConfig) -> li
     return lines
 
 
+def _render_topology(plan: Plan) -> list[str]:
+    """Print the plan with real hostnames when the job starts, so the job log says where everything runs."""
+    return ['echo "[gym] topology"', *(f'echo "[gym]   {line}"' for line in plan_lines(plan, hostnames=True))]
+
+
 def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> str:
     """Declare the allocation's hosts, and export each node pool's, for --nodelist."""
     if not _places_services(config, is_multi_node):
         return ""
-    lines = [_NODE_ARRAY, *_render_gym_exports(config, compute)]
+    lines = [_NODE_ARRAY, *_render_gym_exports(config, compute), *_render_topology(plan_slurm(config, compute))]
     offsets = _pool_offsets(compute)
     for name, (start, count) in offsets.items():
         if count:
@@ -1311,8 +1318,12 @@ def build_sbatch_script(
             if part
         )
 
+    plan_comment = "\n".join(
+        ["# Plan (node indexes of the allocation):", *(f"#   {line}" for line in plan_lines(plan))]
+    )
     return _SCRIPT_TEMPLATE.format(
         directives=directives,
+        plan_comment=plan_comment,
         resume_prologue=resume_prologue,
         ray_prelude=ray_prelude,
         service_commands=service_commands,

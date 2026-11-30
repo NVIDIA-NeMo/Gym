@@ -8,6 +8,14 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
 
+# Plan (node indexes of the allocation):
+#   pool policy: nodes 0
+#   pool judge: nodes 1
+#   policy_model: nodes 0  gpus 0-3  ports port=8000
+#   judge: nodes 1  gpus 0-3  ports port=8100
+#   driver: nodes 0
+#   otel_collector: nodes 0
+
 
 
 # Resolve the head node IP for multi-node vLLM services (spanning nodes via Ray).
@@ -27,6 +35,13 @@ export GYM_SERVICE_POLICY_MODEL_PORT=8000
 export GYM_SERVICE_JUDGE_HOST="${gym_nodes[1]}"
 export GYM_SERVICE_JUDGE_PORT=8100
 export GYM_OTEL_COLLECTOR_HOST="${gym_nodes[0]}"
+echo "[gym] topology"
+echo "[gym]   pool policy: nodes ${gym_nodes[0]}"
+echo "[gym]   pool judge: nodes ${gym_nodes[1]}"
+echo "[gym]   policy_model: nodes ${gym_nodes[0]}  gpus 0-3  ports port=8000"
+echo "[gym]   judge: nodes ${gym_nodes[1]}  gpus 0-3  ports port=8100"
+echo "[gym]   driver: nodes ${gym_nodes[0]}"
+echo "[gym]   otel_collector: nodes ${gym_nodes[0]}"
 export GYM_POOL_POLICY_NODES="$(IFS=,; echo "${gym_nodes[*]:0:1}")"
 export GYM_POOL_JUDGE_NODES="$(IFS=,; echo "${gym_nodes[*]:1:1}")"
 

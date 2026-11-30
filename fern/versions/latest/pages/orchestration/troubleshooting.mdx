@@ -62,6 +62,18 @@ The whole allocation is one Slurm job, which takes a single value for these. Mak
 
 A tensor-parallel group needs fast links between its GPUs, so it never spans nodes. Lower `tensor_parallel_size` to at most `gpus_per_node` and raise `pipeline_parallel_size` for a model that needs more GPUs than one node has (for 16 GPUs on 8-GPU nodes: `tensor_parallel_size: 8` and `pipeline_parallel_size: 2`).
 
+### Two components use the same port
+
+**Error:** `'<a>' (port) and '<b>' (port) both use port N on node M`
+
+Components on one node share one port namespace, whatever the field is called, and the telemetry collector (4317, 4318, 4319) and the metrics exporters (`otel.gpu_metrics_port`, `otel.node_metrics_port`) hold ports too. Change the port of one of the two, or put them on different nodes with `node_pool`.
+
+### Services do not fit together
+
+**Error:** `Service '<name>' needs N GPUs (...), which is K whole node(s) ... but only M are free. Free GPUs per node: ...`
+
+Each service fits the compute alone, but the services placed before it left too little. The message lists the free GPUs per node. Reduce a service's parallelism, add a node, or pin services to pools so they no longer compete.
+
 ### Service needs more GPUs than are available
 
 **Error:** `Service '<name>' requires N GPUs (...), which exceeds ...`

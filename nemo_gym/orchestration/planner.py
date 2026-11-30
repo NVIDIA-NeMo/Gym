@@ -128,6 +128,40 @@ def check_capacity(
         )
 
 
+def _ranges(numbers: list[int]) -> str:
+    """`[0, 1, 2, 4]` as `0-2,4`."""
+    parts: list[str] = []
+    for number in sorted(numbers):
+        if parts and parts[-1][1] == number - 1:
+            parts[-1][1] = number
+        else:
+            parts.append([number, number])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+
+def plan_lines(plan: Plan, *, hostnames: bool = False) -> list[str]:
+    """The plan as a table: the pools, then each component with its nodes, GPUs and ports, then the idle GPUs.
+
+    Nodes are allocation node indexes, or with `hostnames` the shell expansions of their hostnames, for a job script
+    that prints the topology when it starts.
+    """
+
+    def nodes_text(nodes: list[int]) -> str:
+        return " ".join(f"${{gym_nodes[{node}]}}" for node in nodes) if hostnames else _ranges(nodes)
+
+    lines = [f"pool {name}: nodes {nodes_text(nodes)}" for name, nodes in plan.pools.items()]
+    for component in plan.components:
+        line = f"{component.path}: nodes {nodes_text(component.nodes)}"
+        if component.gpu_count > 0:
+            line += f"  gpus {'all' if component.gpus is None else _ranges(component.gpus)}"
+        if component.ports:
+            line += "  ports " + " ".join(f"{field}={port}" for field, port in component.ports.items())
+        lines.append(line)
+    if plan.idle_gpus:
+        lines.append("idle GPUs: " + ", ".join(f"node {node}: {count}" for node, count in plan.idle_gpus.items()))
+    return lines
+
+
 def warn_idle_gpus(plan: Plan) -> None:
     """Warn once when the plan leaves GPUs of the allocation unused: no component asked for them."""
     if plan.idle_gpus:
