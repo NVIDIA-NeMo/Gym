@@ -12,7 +12,7 @@ from omegaconf import OmegaConf
 from omegaconf.errors import InterpolationKeyError
 
 from benchmarks.birdbench import prepare as birdbench_prepare
-from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.environment import benchmark_preparation
 from nemo_gym.environment.benchmark_preparation import PrepareBenchmarkConfig, datasets_to_prepare, prepare_datasets
 from nemo_gym.server_runtime.supervisor import _prepare_worker
