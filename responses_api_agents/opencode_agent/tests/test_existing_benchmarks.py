@@ -198,3 +198,15 @@ def test_the_agentenv_recipe_runs_opencode_sessions_on_agentenv(monkeypatch: pyt
     assert resources.sandbox_checkpoint.parallelism == 64
     environment = get_first_server_config_dict(config, "swebench_verified_opencode_single_agent_turn")
     assert environment.agent_server.name == "swebench_verified_opencode_agent"
+
+
+def test_swebench_pro_opencode_sandboxes_leave_out_the_shared_s3_mount(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _resolve_config("benchmarks/swebench/pro/opencode.yaml", monkeypatch)
+
+    resources = get_first_server_config_dict(config, "swebench_pro_opencode_agent_resources_server")
+    metadata = resources.sandbox_config.metadata
+    assert metadata["nemo.nvidia.com/s3-hostpath"] == "false"
+    assert metadata["benchmark"] == "swebench-pro"
+    legacy = _resolve_config("benchmarks/swebench/pro/opencode_legacy_agent.yaml", monkeypatch)
+    legacy_resources = get_first_server_config_dict(legacy, "swebench_pro_opencode_resources_server")
+    assert "nemo.nvidia.com/s3-hostpath" not in legacy_resources.sandbox_config.get("metadata", {})
