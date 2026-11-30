@@ -176,10 +176,27 @@ class TestVerify:
         # A missing answer is the model's own failure: trained as 0, not masked.
         assert (result.mask_sample, result.failure_kind) == (False, None)
 
-    async def test_an_invalid_molecule_is_trained_as_zero(self) -> None:
-        req = _make_request("<answer>C1CC</answer>", "formula_eval!:!CCO!:!molecule-formula", "molecule-formula")
+    @pytest.mark.parametrize(
+        ("eval_fn", "answer_info", "prediction"),
+        [
+            ("formula_eval", "CCO", "C1CC"),
+            ("product_eval", "CCO", "CCO.C1CC"),
+            ("functional_group_eval", "('C2H6O', ['alcohol'])", "C1CC"),
+            ("sol_eval", "('scaffold', 'CC', -1, '')", "C1CC"),
+            ("rxn_forward", "CCO", "not a reaction"),
+        ],
+    )
+    async def test_an_invalid_molecule_is_trained_as_zero(
+        self, monkeypatch: pytest.MonkeyPatch, eval_fn: str, answer_info: str, prediction: str
+    ) -> None:
+        # Exercise the configured oracle path. Invalid predictions are scored before any oracle call.
+        monkeypatch.setenv(local_oracles.REMOTE_ORACLES_ENV_VAR, "https://unused.invalid")
+        for name in local_oracles.ORACLE_FUNCTIONS:
+            monkeypatch.setattr(graders.rewards, name, MagicMock(side_effect=AssertionError("unexpected oracle call")))
+        req = _make_request(f"<answer>{prediction}</answer>", f"{eval_fn}!:!{answer_info}!:!molecule", "molecule")
         result = await _make_server().verify(req)
         assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+        assert result.extracted_answer == prediction
 
     async def test_malformed_solution_is_masked(self) -> None:
         server = _make_server()

@@ -170,8 +170,8 @@ class Ether0ResourcesServer(SimpleResourcesServer):
                 failure_reason=str(error),
             )
         except Exception as error:
-            # The graders score an invalid or wrong answer 0 themselves; an exception is the grader's own failure
-            # (malformed answer_info, an oracle client error), so the zero would not be a measurement.
+            # Expected invalid answers return zero from eval_fn. An unexpected exception supplies no verdict,
+            # for example when the reference metadata is malformed or the oracle client fails.
             logger.exception("Error in %r for problem_type=%r", eval_fn_name, problem_type)
             return _response(
                 body,
