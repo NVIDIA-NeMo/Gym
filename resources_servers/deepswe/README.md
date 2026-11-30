@@ -141,8 +141,20 @@ cache is warm; nothing has to be mounted or built beforehand.
 gym env start \
   --config benchmarks/deepswe/openclaw.yaml \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
-  --config responses_api_models/<model>/configs/<model>.yaml
+  --config responses_api_models/vllm_model/configs/vllm_model.yaml \
+  ++policy_model.responses_api_models.vllm_model.separate_reasoning_in_chat_replies=true
 ```
+
+The last line is for a reasoning model served through `vllm_model` (`uses_reasoning_parser: true`). OpenClaw removes
+`<think>` tags from an assistant reply before it returns the reply on later requests, and returns reasoning that
+arrived in a separate field. `vllm_model` sends the reasoning inline unless `separate_reasoning_in_chat_replies` is
+set, so without that line the model never sees its earlier reasoning during a task. Leave the line out for a model
+without a reasoning parser or for another model server.
+
+The model's chat template must keep that reasoning too. For Super templates that default to dropping historical
+thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the `vllm_model` server: such a
+template drops the reasoning of every turn before the last user message, and OpenClaw adds user messages during a
+task (after compaction, and when a turn ends without a result).
 
 The recipe declares the 262144-token context window (`context_window`) and a 131072-token output limit per model call
 (`max_output_tokens`); match the window to the serving window when you change it. It raises the limit of one model
