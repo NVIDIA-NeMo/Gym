@@ -226,7 +226,8 @@ from executing on NVIDIA runners.
 
 When CI starts on the approved `pull-request/<n>` mirror, GitHub runs
 `Suggest Reviewers` from `main`. The workflow checks the current PR head
-against the mirror and requests reviewers from the `# suggest:` lines in
+against the mirror. If that revision delegates reviewer requests to the
+protected workflow, the default branch requests reviewers from the `# suggest:` lines in
 `.github/CODEOWNERS`. Suggestions are advisory and not a merge requirement, and
 draft PRs are skipped. To re-run it for an open PR, dispatch
 `gh workflow run suggest-reviewers.yml -f pr_number=<n>`.

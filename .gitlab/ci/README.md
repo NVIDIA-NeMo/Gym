@@ -54,7 +54,7 @@ flowchart LR
   Adapter --> Pools[Optional GitLab approval pools]
 ```
 
-The GitLab adapter will use [FW-CI-templates commit `cc596cae8de0c457ebd5a7aeb5d764c549f56ffd`](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/cc596cae8de0c457ebd5a7aeb5d764c549f56ffd).
+The GitLab adapter will use [FW-CI-templates commit `8bc6c61aee47c4f5642b43a392514f2a8e35c44a`](https://github.com/NVIDIA-NeMo/FW-CI-templates/commit/8bc6c61aee47c4f5642b43a392514f2a8e35c44a).
 The adapter will reconcile optional approval pools and leave reviewer selection to
 the MR participants. It will exclude the MR author, skip mapped users without
 active Developer-or-higher project membership and report them in `warnings`.

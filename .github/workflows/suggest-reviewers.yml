@@ -10,6 +10,8 @@ name: Suggest Reviewers
 # Mirror CI starts after copy-pr-bot publishes the approved PR head. GitHub
 # runs this listener from the default branch. The shared workflow checks the
 # original CI actor, repository, workflow, live mirror and current PR head.
+# It reads the reviewer workflow at that SHA. Only mirrors that delegate
+# requests to the protected caller enter the writing job's concurrency group.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates so any NeMo repo with a
 # CODEOWNERS file can reuse it the same way. See that repo's
@@ -34,18 +36,33 @@ on:
         required: true
         type: string
 
-concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 
 jobs:
-  suggest-reviewers:
+  route-reviewers:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd
+    runs-on: ubuntu-latest
+    outputs:
+      protected-handoff: ${{ steps.source.outputs.protected-handoff }}
+    steps:
+      - id: source
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+        with:
+          operation: reviewer-handoff
+          pr-number: ${{ inputs.pr_number }}
+
+  suggest-reviewers:
+    needs: route-reviewers
+    if: needs.route-reviewers.outputs.protected-handoff == 'true'
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
     with:
       pr_number: ${{ inputs.pr_number }}
       protected-pr-app: true

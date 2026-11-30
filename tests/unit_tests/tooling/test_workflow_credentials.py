@@ -136,7 +136,25 @@ def test_reviewer_workflows_use_the_protected_app() -> None:
         "types": ["requested"],
         "branches": ["pull-request/[0-9]+"],
     }
-    assert reviewers["concurrency"] == {
+    route = reviewers["jobs"]["route-reviewers"]
+    writer = reviewers["jobs"]["suggest-reviewers"]
+    assert "concurrency" not in reviewers and "concurrency" not in route
+    assert reviewers["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert "secrets" not in route and "permissions" not in route
+    assert route["outputs"] == {"protected-handoff": "${{ steps.source.outputs.protected-handoff }}"}
+    assert route["steps"] == [
+        {
+            "id": "source",
+            "uses": writer["uses"].replace(
+                ".github/workflows/_suggest_reviewers.yml", ".github/actions/verify-review-context"
+            ),
+            "with": {"operation": "reviewer-handoff", "pr-number": "${{ inputs.pr_number }}"},
+        }
+    ]
+    assert writer["needs"] == "route-reviewers"
+    assert writer["if"] == "needs.route-reviewers.outputs.protected-handoff == 'true'"
+    assert writer["permissions"] == {"contents": "read", "pull-requests": "write"}
+    assert writer["concurrency"] == {
         "group": "${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}",
         "cancel-in-progress": "true",
     }

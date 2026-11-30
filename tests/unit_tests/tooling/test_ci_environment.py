@@ -613,7 +613,7 @@ def test_notify_failure_ref_check_allows_only_main_and_release_branches(
 
 def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> None:
     expected_action = (
-        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@cc596cae8de0c457ebd5a7aeb5d764c549f56ffd"
+        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@8bc6c61aee47c4f5642b43a392514f2a8e35c44a"
     )
     ref_scripts = []
     for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW):
