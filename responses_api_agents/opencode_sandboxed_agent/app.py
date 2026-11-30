@@ -19,7 +19,6 @@ import binascii
 import hashlib
 import json
 import logging
-import math
 import re
 import sqlite3
 import sys
@@ -32,13 +31,12 @@ from pathlib import Path
 from random import uniform
 from shlex import quote
 from tempfile import TemporaryDirectory
-from time import monotonic, perf_counter, time
+from time import monotonic, time
 from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
 from uuid import uuid4
 
 from fastapi import Request
-from numpy import percentile
 from openai.types.responses import ResponseInputTextParam
 from pydantic import ConfigDict, Field, FilePath
 
@@ -575,6 +573,10 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     # Opt-in mode gives setup and agent execution separate sandbox_timeout budgets.
     report_agent_sandbox_oom: bool = False
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    cache_prompt_date: bool = Field(
+        default=False,
+        description="Keep OpenCode's first rendered environment date for the runtime, including subagent calls.",
+    )
     network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: List[ResourcesServerRef] = Field(default_factory=list)
     artifacts_dir: Optional[str] = None
@@ -735,9 +737,6 @@ class OpenCodeSandboxedAgentVerifyResponse(BaseVerifyResponse):
     opencode_run_stdout: str
     opencode_run_stderr: str
     opencode_finished: bool
-    opencode_runtime: float = Field(
-        description="Wall-clock seconds awaiting the sandbox install-and-run command, excluding export and verification."
-    )
     opencode_export_found: bool
     opencode_exit_code: Optional[int] = None
     opencode_error_type: Optional[str] = None
@@ -799,28 +798,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
     config: OpenCodeSandboxedAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
-
-    def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
-        """Summarize measured command runtimes in seconds across scored rollouts."""
-        runtimes = [
-            value
-            for task in tasks
-            for rollout in task
-            if isinstance(value := rollout.get("opencode_runtime"), (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-            and value >= 0
-        ]
-        metrics = super().compute_metrics(tasks)
-        if runtimes:
-            metrics.update({f"p{p}/opencode_runtime": float(percentile(runtimes, p)) for p in (50, 90)})
-        return metrics
-
-    def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """Include runtime percentiles alongside the default headline metrics."""
-        return super().get_key_metrics(agent_metrics) | {
-            key: agent_metrics[key] for key in ("p50/opencode_runtime", "p90/opencode_runtime") if key in agent_metrics
-        }
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -1000,7 +977,9 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             if not local.is_file():
                 raise FileNotFoundError(f"opencode plugin not found: {local}")
             uploads.append((local, f"/tmp/nemo-gym-plugin-{name}"))
-        policy_plugins = ["cached-date.js"]
+        policy_plugins = []
+        if self.config.cache_prompt_date:
+            policy_plugins.append("cached-date.js")
         if self.config.output_token_policy == "remaining_context":
             policy_plugins.append("remaining-context.js")
         if self.config.tool_servers:
@@ -1543,7 +1522,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             print("Starting OpenCode (runtime configuration omitted to protect credentials)", file=sys.stderr)
 
         run_error_type = None
-        run_started = perf_counter()
         exec_started = monotonic()
         try:
             result = await sandbox.exec(
@@ -1576,7 +1554,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 "opencode_run_stderr": str(exc),
                 "opencode_export_found": False,
                 "opencode_finished": False,
-                "opencode_runtime": perf_counter() - run_started,
                 "_ng_agent_observations": AgentObservationBundle(
                     source="opencode",
                     records=(
@@ -1622,8 +1599,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 operation="opencode.execute",
                 stage="agent",
             ) from error
-        finally:
-            opencode_runtime = perf_counter() - run_started
 
         if (
             result.error_type is None
@@ -2007,7 +1982,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             "opencode_run_stderr": result_stderr,
             "opencode_export_found": opencode_export_found,
             "opencode_finished": opencode_finished,
-            "opencode_runtime": opencode_runtime,
             "opencode_plugins_loaded": plugins_loaded,
             # Terminal reason the turn-budget plugin reported, if any. Stock emits nothing here,
             # so an empty string means the run ended some other way (answered, or infra failure).

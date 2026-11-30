@@ -32,10 +32,10 @@ from unittest.mock import AsyncMock, MagicMock, call
 import anyio
 from fastapi import Request
 from pydantic import ValidationError
-from pytest import LogCaptureFixture, MonkeyPatch, approx, fixture, mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
@@ -97,40 +97,6 @@ def sandbox_oom(reason: str, *, sandbox_id: str = "task-5") -> NgFailureEvent:
 
 
 class TestOpenCodeSandboxedAgent:
-    async def test_aggregate_runtime_percentiles_use_individual_rollouts(self) -> None:
-        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
-        result = await server.aggregate_metrics(
-            AggregateMetricsRequest(
-                verify_responses=[
-                    {
-                        "_ng_task_index": task,
-                        "_ng_rollout_index": repeat,
-                        "reward": 0.0 if failed else 1.0,
-                        "opencode_failed": failed,
-                        "opencode_runtime": runtime,
-                    }
-                    for task, repeat, runtime, failed in [
-                        (0, 0, 10.0, False),
-                        (0, 1, 20.0, False),
-                        (1, 0, 100.0, True),
-                    ]
-                ]
-                + [{"_ng_task_index": 2, "reward": 1.0}]
-            )
-        )
-        for metrics in (result.agent_metrics, result.key_metrics):
-            assert metrics["p50/opencode_runtime"] == 20.0
-            assert metrics["p90/opencode_runtime"] == approx(84.0)
-        assert "mean/reward" in result.key_metrics
-
-    @mark.parametrize("runtimes", [[], [None, True, -1, float("nan"), float("inf"), "10"]])
-    def test_runtime_percentiles_omit_unmeasured_values(self, runtimes) -> None:
-        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
-        tasks = [[{"opencode_runtime": value} for value in runtimes]]
-        assert server.compute_metrics(tasks) == {}
-        tasks[0].append({"opencode_runtime": 0.0})
-        assert server.compute_metrics(tasks) == {"p50/opencode_runtime": 0.0, "p90/opencode_runtime": 0.0}
-
     def test_import_only_loads_shared_opencode_modules(self) -> None:
         code = (
             f"import sys; import responses_api_agents; responses_api_agents.__path__ = [{str(Path(__file__).resolve().parents[2])!r}]; "
@@ -406,6 +372,7 @@ class TestOpenCodeSandboxedAgent:
     @mark.parametrize("stage_ripgrep", [False, True])
     @mark.parametrize("remaining_context", [False, True])
     @mark.parametrize("observability_enabled", [False, True])
+    @mark.parametrize("cache_prompt_date", [False, True])
     async def test_responses_sanity(
         self,
         opencode_export_test_data: Dict[str, Any],
@@ -414,9 +381,11 @@ class TestOpenCodeSandboxedAgent:
         stage_ripgrep: bool,
         remaining_context: bool,
         observability_enabled: bool,
+        cache_prompt_date: bool,
     ) -> None:
         config = self._create_config()
         config.artifacts_dir = str(tmp_path)
+        config.cache_prompt_date = cache_prompt_date
         config.output_token_policy = "remaining_context" if remaining_context else "fixed"
         if stage_ripgrep:
             binary = tmp_path / "rg with spaces"
@@ -475,7 +444,6 @@ class TestOpenCodeSandboxedAgent:
             "nemo_gym.models.chat_completions_converter.uuid4", MagicMock(return_value=MagicMock(hex=""))
         )
         monkeypatch.setattr("responses_api_agents.opencode_sandboxed_agent.app.time", MagicMock(return_value=0.0))
-        monkeypatch.setattr(app_module, "perf_counter", MagicMock(side_effect=[100.0, 112.5]))
 
         actual_response = await server.responses(
             request=MagicMock(
@@ -583,11 +551,12 @@ class TestOpenCodeSandboxedAgent:
         )
 
         assert expected_response == actual_response
-        assert server._sandbox_id_to_run_result[""]["opencode_runtime"] == 12.5
         # Execution uploads plugins even when a resource supplied this sandbox.
-        expected_uploads = [
-            call(Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js")
-        ]
+        expected_uploads = []
+        if cache_prompt_date:
+            expected_uploads.append(
+                call(Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js")
+            )
         if remaining_context:
             expected_uploads.append(
                 call(Path(app_module.__file__).with_name("remaining-context.js"), "/tmp/nemo-gym-remaining-context.js")
@@ -598,7 +567,7 @@ class TestOpenCodeSandboxedAgent:
             expected_uploads.append(call(binary, "/tmp/nemo-gym-ripgrep-"))
         assert sandbox_mock.upload.await_args_list == expected_uploads
         # Each plugin upload is followed by its read-back; the patch and ripgrep stay plain uploads.
-        expected_calls = ["upload", "download"] * (1 + int(remaining_context))
+        expected_calls = ["upload", "download"] * (int(cache_prompt_date) + int(remaining_context))
         expected_calls += ["upload"] * (int(observability_enabled) + int(stage_ripgrep))
         assert [mock_call[0] for mock_call in sandbox_mock.mock_calls[: len(expected_calls) + 1]] == [
             *expected_calls,
@@ -679,73 +648,18 @@ class TestOpenCodeSandboxedAgent:
             ]
         )
 
-        uploads = {}
-
-        async def upload(local_path, remote_path):
-            uploads[remote_path] = Path(local_path).read_bytes()
-
         async def download(remote_path, local_path):
-            if remote_path in uploads:
-                Path(local_path).write_bytes(uploads[remote_path])
-                return
             if str(remote_path).endswith(".json"):
                 Path(local_path).write_text(json.dumps({"messages": [{"info": {"role": "assistant"}, "parts": []}]}))
             else:
                 raise FileNotFoundError(remote_path)
 
         sandbox_mock.download = AsyncMock(side_effect=download)
-        sandbox_mock.upload = AsyncMock(side_effect=upload)
+        sandbox_mock.upload = AsyncMock()
         monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox_mock})
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
         monkeypatch.setattr("responses_api_agents.opencode_sandboxed_agent.app.Path.exists", lambda self: False)
         return sandbox_mock
-
-    @mark.parametrize("failure", ["exit", "timeout", "exception"])
-    async def test_runtime_includes_failed_execution_but_excludes_export(
-        self, monkeypatch: MonkeyPatch, tmp_path: Path, failure: str
-    ) -> None:
-        config = self._create_config()
-        config.artifacts_dir = str(tmp_path)
-        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
-        sandbox = self._mock_sandbox(monkeypatch, server)
-        elapsed = 100.0
-
-        async def execute(*, command, timeout_s, env=None):
-            nonlocal elapsed
-            if "opencode run --title" in command:
-                elapsed += 12.5
-                if failure == "exception":
-                    raise TimeoutError("execution timed out")
-                return SimpleNamespace(
-                    stdout="Shell: bash",
-                    stderr="",
-                    return_code=1 if failure == "exit" else None,
-                    error_type="timeout" if failure == "timeout" else None,
-                )
-            elapsed += 50.0
-            if "session list" in command:
-                return SimpleNamespace(stdout='[{"id":"session-id"}]', stderr="", return_code=0, error_type=None)
-            return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
-
-        sandbox.exec = AsyncMock(side_effect=execute)
-        monkeypatch.setattr(app_module, "perf_counter", lambda: elapsed)
-        terminated = AsyncMock()
-        monkeypatch.setattr(server, "_confirm_agent_terminated", terminated)
-        request = self._responses_request()
-        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
-        if failure == "exception":
-            # Main treats an unknown execution outcome as infrastructure failure, not a scored partial run.
-            with raises(NgFailureEvent, match="opencode.execute failed"):
-                await server.responses(request, body)
-            assert "" not in server._sandbox_id_to_run_result
-            return
-        await server.responses(request, body)
-        run_result = server._sandbox_id_to_run_result[""]
-        assert run_result["opencode_runtime"] == 12.5
-        assert run_result["opencode_failed"]
-        assert not run_result["opencode_finished"]
-        assert elapsed > 112.5  # Export work is outside the recorded command runtime.
-        assert terminated.await_count == int(failure == "timeout")
 
     async def test_responses_uploads_input_images_and_attaches_them_to_the_run(self, monkeypatch: MonkeyPatch) -> None:
         """Each input_image data URI is decoded, uploaded under the fixed attachments directory with the
@@ -753,10 +667,8 @@ class TestOpenCodeSandboxedAgent:
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
         sandbox_mock = self._mock_sandbox(monkeypatch, server)
         uploaded: dict[str, tuple[bytes, int]] = {}
-        original_upload = sandbox_mock.upload.side_effect
 
         async def upload(local_path, remote_path):
-            await original_upload(local_path, remote_path)
             # The staging file is deleted after the upload, so record it now.
             uploaded[remote_path] = (Path(local_path).read_bytes(), Path(local_path).stat().st_mode & 0o777)
 
@@ -791,21 +703,11 @@ class TestOpenCodeSandboxedAgent:
         )
 
         assert uploaded == {
-            "/tmp/nemo-gym-cached-date.js": (
-                Path(app_module.__file__).with_name("cached-date.js").read_bytes(),
-                0o644,
-            ),
             "/tmp/nemo-gym-attachments/image-1.png": (png, 0o644),
             "/tmp/nemo-gym-attachments/image-2.jpg": (jpeg, 0o644),
         }
         # Uploads precede the run, which is the only exec carrying the launch command.
-        assert [mock_call[0] for mock_call in sandbox_mock.mock_calls[:5]] == [
-            "upload",
-            "download",
-            "upload",
-            "upload",
-            "exec",
-        ]
+        assert [mock_call[0] for mock_call in sandbox_mock.mock_calls[:3]] == ["upload", "upload", "exec"]
         tokens = shlex.split(sandbox_mock.exec.await_args_list[0].kwargs["command"])
         run_tokens = tokens[tokens.index("run") :]
         assert run_tokens[run_tokens.index("--thinking") :][:6] == [
@@ -843,7 +745,6 @@ class TestOpenCodeSandboxedAgent:
         plain = await server._create_opencode_config(request)
         vision = await server._create_opencode_config(request, image_input=True)
 
-        assert plain["plugin"] == vision["plugin"] == ["file:///tmp/nemo-gym-cached-date.js"]
         plain_model = plain["provider"]["nemo_gym"]["models"]["dummy_model"]
         assert "modalities" not in plain_model
         assert "attachment" not in plain
@@ -892,7 +793,7 @@ class TestOpenCodeSandboxedAgent:
 
     @mark.parametrize("content", ["hello", [{"type": "input_text", "text": "hello"}]])
     async def test_text_only_turns_launch_without_attachment_flags(self, monkeypatch: MonkeyPatch, content) -> None:
-        """A text turn uploads the runtime plugin but no attachments, and launches with bare `-- <query>`."""
+        """A string or single input_text turn stays the bare `-- <query>` launch with nothing uploaded for it."""
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
         sandbox_mock = self._mock_sandbox(monkeypatch, server)
 
@@ -904,9 +805,7 @@ class TestOpenCodeSandboxedAgent:
         command = sandbox_mock.exec.await_args_list[0].kwargs["command"]
         # The f-string's line continuations fold the launch line into one; the query follows `--` directly.
         assert "--thinking -- hello " in command and "nemo-gym-attachments" not in command
-        sandbox_mock.upload.assert_awaited_once_with(
-            Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js"
-        )
+        assert sandbox_mock.upload.await_count == 0
         assert server._sandbox_id_to_run_result[""]["opencode_attachment_count"] == 0
         assert server._create_opencode_config.await_args.kwargs == {"image_input": False}
 
@@ -960,7 +859,6 @@ class TestOpenCodeSandboxedAgent:
         sandbox.sandbox_id = "upload-retry-sandbox"
         server._sandbox_id_to_sandbox[""] = sandbox
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
-        monkeypatch.setattr(server, "_plugin_uploads", lambda: [])
         monkeypatch.setattr(app_module, "uniform", lambda *_: 0.0)
         monkeypatch.setattr(app_module, "_read_opencode_child_messages", lambda *_: [])
 
@@ -1072,20 +970,14 @@ class TestOpenCodeSandboxedAgent:
         client.post = AsyncMock(return_value=seed)
         server = OpenCodeSandboxedAgent(config=config, server_client=client)
         upload_error = error_type("ripgrep upload failed")
-
-        async def upload(local: Path, remote: str) -> None:
-            if local == binary:
-                raise upload_error
-
         sandbox = MagicMock(
-            upload=AsyncMock(side_effect=upload),
+            upload=AsyncMock(side_effect=upload_error),
             exec=AsyncMock(return_value=SimpleNamespace(stdout="[]", stderr="", return_code=0, error_type=None)),
             download=AsyncMock(),
             stop=AsyncMock(),
         )
         monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
-        monkeypatch.setattr(server, "_plugin_uploads", lambda: [])
         monkeypatch.setattr(app_module, "uniform", lambda *_: 0.0)
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "upload-failure"}})
         body = OpenCodeSandboxedAgentRunRequest(
@@ -1331,7 +1223,6 @@ class TestOpenCodeSandboxedAgent:
         # path; both made the run look like it never happened.
         monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox_mock})
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value=dict()))
-        server._plugin_uploads = lambda: []
         # responses() also resolves the model/tool server URLs for the MCP wiring, independently
         # of _create_opencode_config above. Without this the real lookup raises, responses()
         # converts it into a failed response, pty.exec is never awaited, and the assertion below
@@ -1444,7 +1335,6 @@ class TestOpenCodeSandboxedAgent:
         )
         server = OpenCodeSandboxedAgent(config=config, server_client=client)
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         failure = NgFailureEvent(
             boundary=boundary, failure_kind=kind, failure_reason="capture failed", operation=operation, stage="agent"
         )
@@ -1611,7 +1501,6 @@ class TestOpenCodeSandboxedAgent:
         }
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=server_client)
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
 
         sandbox = MagicMock()
         sandbox.upload = AsyncMock()
@@ -1715,14 +1604,11 @@ class TestOpenCodeSandboxedAgent:
         )
 
         try:
-            monkeypatch.setattr(app_module, "perf_counter", MagicMock(side_effect=[100.0, 112.5]))
             with RequestFailureLog.capture() as failure_log:
                 result = await server.run(request, body)
         finally:
             connection.close()
 
-        assert result.opencode_runtime == 12.5
-        assert result.model_dump()["opencode_runtime"] == 12.5
         assert result.reward == 1.0
         assert [item.model_dump(exclude={"id"}) for item in result.response.output] == [
             item.model_dump(exclude={"id"})
@@ -1878,7 +1764,7 @@ class TestBenchmarkLifecycle:
             model_timeout if model_timeout is not None else False
         )
         assert result["agent"]["build"]["prompt"] == "Custom instructions."
-        assert result["plugin"] == ["file:///tmp/nemo-gym-cached-date.js", "file:///tmp/nemo-gym-remaining-context.js"]
+        assert result["plugin"] == ["file:///tmp/nemo-gym-remaining-context.js"]
         assert "plugin" not in config.opencode_config
         config.opencode_config = {"tools": {"websearch": True}, "permission": {"websearch": "deny"}}
         # Keep the existing adapter's native config contract; benchmark presets use permission only.
@@ -2166,7 +2052,6 @@ class TestBenchmarkLifecycle:
                 "opencode_run_stdout": "",
                 "opencode_run_stderr": "",
                 "opencode_finished": False,
-                "opencode_runtime": 21.5,
                 "opencode_export_found": export_found,
                 "opencode_failed": True,
                 "opencode_error_type": None,
@@ -2183,7 +2068,6 @@ class TestBenchmarkLifecycle:
         )
         if export_found:
             result = await server.run(request, body)
-            assert result.opencode_runtime == 21.5
             assert result.reward == 0.0
             assert result.opencode_failed
             assert result.opencode_exit_code == -1
@@ -2275,7 +2159,6 @@ class TestBenchmarkLifecycle:
         sandbox._handle = SandboxHandle(sandbox_id="agent-sandbox", provider_name="opensandbox", raw=None)
         server._start_sandbox = AsyncMock(return_value=sandbox)
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "trial"}})
         body = OpenCodeSandboxedAgentRunRequest(
@@ -2377,7 +2260,6 @@ class TestBenchmarkLifecycle:
         )
         server._sandbox_id_to_sandbox = {"trial": sandbox}
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         request = SimpleNamespace(
             cookies={"sandbox_id": "trial"}, session={SESSION_ID_KEY: "trial"}, state=SimpleNamespace()
         )
@@ -2426,7 +2308,6 @@ class TestBenchmarkLifecycle:
         )
         monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
-        server._plugin_uploads = lambda: []
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "unknown-outcome"}})
         body = OpenCodeSandboxedAgentRunRequest(
@@ -2492,7 +2373,6 @@ class TestBenchmarkLifecycle:
         )
         monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
-        server._plugin_uploads = lambda: []
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "ambiguous-result"}})
         body = OpenCodeSandboxedAgentRunRequest(
@@ -2541,7 +2421,6 @@ class TestBenchmarkLifecycle:
         )
         server._sandbox_id_to_sandbox = {"session": sandbox}
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         request = SimpleNamespace(
             cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
         )
@@ -2590,7 +2469,6 @@ class TestBenchmarkLifecycle:
         )
         server._sandbox_id_to_sandbox = {"session": sandbox}
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         request = SimpleNamespace(
             cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
         )
@@ -2642,7 +2520,6 @@ class TestBenchmarkLifecycle:
         sandbox = MagicMock(upload=AsyncMock(), exec=AsyncMock(side_effect=execute), download=AsyncMock())
         server._sandbox_id_to_sandbox = {"session": sandbox}
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         request = SimpleNamespace(
             cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
         )
@@ -2744,7 +2621,6 @@ class TestBenchmarkLifecycle:
         )
         server._sandbox_id_to_sandbox = {"session": sandbox}
         server._create_opencode_config = AsyncMock(return_value={})
-        server._plugin_uploads = lambda: []
         request = SimpleNamespace(
             cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
         )
@@ -2784,7 +2660,6 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
     config.execution_failure_reward_zero = True
     server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
     sandbox = MagicMock()
-    sandbox.upload = AsyncMock()
 
     async def execute(command, **kwargs):
         if "session list" in command:
@@ -2828,7 +2703,6 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
     sandbox.download = AsyncMock(side_effect=download)
     server._sandbox_id_to_sandbox = {"session": sandbox}
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     request = SimpleNamespace(
         cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
     )
@@ -2885,7 +2759,6 @@ async def test_export_failure_prevents_verification_and_stops_sandbox(tmp_path):
     )
     server = OpenCodeSandboxedAgent(config=config, server_client=client)
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
 
     async def execute(command, **kwargs):
         stdout = '[{"id":"session"}]' if "session list" in command else "Shell: bash\nOpenCode run finished"
@@ -2951,29 +2824,32 @@ async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch, liste
             ),
             body=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}]),
         )
-    assert sandbox.upload.await_args_list == [
-        call(Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js"),
-        call(Path(app_module.__file__).with_name("required-mcp.js"), "/tmp/nemo-gym-required-mcp.js"),
-    ]
+    sandbox.upload.assert_awaited_once_with(
+        Path(app_module.__file__).with_name("required-mcp.js"), "/tmp/nemo-gym-required-mcp.js"
+    )
     assert sandbox.exec.await_count == 2
     # The required-server check looks for the entry's key.
     required = f"NEMO_GYM_REQUIRED_MCP_SERVERS={shlex.quote(json.dumps([listed_as]))} "
     assert required in sandbox.exec.await_args_list[0].kwargs["command"]
-    # Only plugin read-backs are downloaded; an unscored rollout has no export.
-    assert [awaited.args[0] for awaited in sandbox.download.await_args_list] == [
-        "/tmp/nemo-gym-cached-date.js",
-        "/tmp/nemo-gym-required-mcp.js",
-    ]
+    # The only download is the plugin read-back: no export was pulled for an unscored rollout.
+    assert [awaited.args[0] for awaited in sandbox.download.await_args_list] == ["/tmp/nemo-gym-required-mcp.js"]
     assert not server._sandbox_id_to_run_result
 
 
-async def test_plugin_registration_and_upload_come_from_one_list(monkeypatch):
+@mark.parametrize("cache_prompt_date", [False, True])
+@mark.parametrize("token_id_capture", [False, True])
+async def test_plugin_registration_and_upload_come_from_one_list(
+    monkeypatch: MonkeyPatch, cache_prompt_date: bool, token_id_capture: bool
+) -> None:
     """Config-named and policy-driven plugins share one ordered list, one registration, one upload."""
     config = TestOpenCodeSandboxedAgent()._create_config()
+    assert config.cache_prompt_date is False
+    config.cache_prompt_date = cache_prompt_date
     config.opencode_plugins = ["nemo_gym_sentinel.js", "nemo_gym_web_guard.js"]
     config.output_token_policy = "remaining_context"
     config.tool_servers = [ResourcesServerRef(type="resources_servers", name="search")]
     server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    monkeypatch.setattr(server, "_token_id_capture_enabled", lambda: token_id_capture)
     monkeypatch.setattr(app_module, "sandbox_server_url", lambda _, **kwargs: "http://model.example:8000")
     monkeypatch.setattr(
         OpenCodeSandboxedAgent, "base_url_for_run", MagicMock(return_value="http://model.example:8000")
@@ -2985,9 +2861,10 @@ async def test_plugin_registration_and_upload_come_from_one_list(monkeypatch):
     assert (await server._create_opencode_config(request))["plugin"] == [
         "file:///tmp/nemo-gym-plugin-nemo_gym_sentinel.js",
         "file:///tmp/nemo-gym-plugin-nemo_gym_web_guard.js",
-        "file:///tmp/nemo-gym-cached-date.js",
+        *(["file:///tmp/nemo-gym-cached-date.js"] if cache_prompt_date else []),
         "file:///tmp/nemo-gym-remaining-context.js",
         "file:///tmp/nemo-gym-required-mcp.js",
+        *(["file:///tmp/nemo-gym-stable-date.js"] if token_id_capture else []),
     ]
     # What gets registered is exactly what gets uploaded, in the same order.
     assert [f"file://{remote}" for _, remote in server._plugin_uploads()] == (
@@ -3104,7 +2981,6 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     sandbox.download = AsyncMock(side_effect=download)
     server._start_sandbox = AsyncMock(return_value=sandbox)
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
     monkeypatch.setattr(app_module, "_read_opencode_child_messages", lambda *args: [])
     monkeypatch.setattr(
@@ -3297,7 +3173,6 @@ async def test_provider_exec_failure_is_not_substituted_with_a_scored_response(t
     sandbox = MagicMock(exec=AsyncMock(side_effect=error), download=AsyncMock())
     server._sandbox_id_to_sandbox = {"session": sandbox}
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     request = SimpleNamespace(
         cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
     )
@@ -3354,7 +3229,6 @@ async def test_unconfirmed_exec_result_is_a_typed_provider_failure_and_does_not_
     sandbox._handle = SandboxHandle(sandbox_id="box-1", provider_name="opensandbox", raw=None)
     server._sandbox_id_to_sandbox = {"session": sandbox}
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     request = SimpleNamespace(
         cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
     )
@@ -3424,7 +3298,6 @@ async def test_a_provider_ending_the_agents_sandbox_records_its_code_status_and_
     sandbox._handle = SandboxHandle(sandbox_id="box-1", provider_name="opensandbox", raw=None)
     server._sandbox_id_to_sandbox = {"session": sandbox}
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     request = SimpleNamespace(
         cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
     )
@@ -3462,7 +3335,6 @@ async def test_agent_preflight_failure_is_typed_and_cannot_reach_agent_or_gradin
     )
     server._sandbox_id_to_sandbox = {"session": sandbox}
     server._create_opencode_config = AsyncMock(return_value={})
-    server._plugin_uploads = lambda: []
     request = SimpleNamespace(
         cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
     )

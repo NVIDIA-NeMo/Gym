@@ -28,6 +28,8 @@ opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
       sandbox_timeout: 3600
+      # Keep the prompt's environment date stable across midnight and subagent calls.
+      cache_prompt_date: true
       opencode_config:
         compaction:
           auto: false
