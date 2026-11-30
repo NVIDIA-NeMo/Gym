@@ -56,7 +56,7 @@ flowchart LR
 ```
 
 The GitLab adapter is pinned to
-`cfe398cabdc0e0125bfdfcdbd4d02ee2f7776c44`
+`017b6ff68aef52a44639c09577684281a5620905`
 ([FW-CI-templates PR 632](https://github.com/NVIDIA-NeMo/FW-CI-templates/pull/632),
 which adds `--require-codeowners`). The adapter reconciles the optional approval
 pools and the required code-owner pools and leaves reviewer selection to the
