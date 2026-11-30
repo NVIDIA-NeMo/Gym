@@ -50,7 +50,7 @@ from responses_api_agents.nooa_agent.runner import (
     NOOARunRequest,
     NOOARunResult,
 )
-from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner
+from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure_kind
 from responses_api_agents.nooa_agent.sandbox_runtime import prepare_nooa_runtime
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
@@ -77,7 +77,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     calls_model_from_sandbox: ClassVar[bool] = True
 
     def classify_outcome(self, native_result: Mapping[str, object]) -> AgentOutcome:
-        """Report a trusted model rejection; the environment owns grading and retry policy."""
+        """Report a trusted model rejection or the cause of a sandbox worker that ran and ended in a failure; the
+        environment owns grading and retry policy."""
+        failure_kind = native_result.get("failure_kind")
+        if isinstance(failure_kind, str):
+            return AgentOutcome(failure_kind=failure_kind)
         status = native_result.get("model_status_code")
         if (
             native_result.get("termination_reason") == NOOATerminationReason.MODEL_REJECTED
@@ -181,6 +185,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         self, state: NOOASessionState, body: NeMoGymResponseCreateParamsNonStreaming, route: str
     ) -> NeMoGymResponse:
         assert state.runner is not None
+        failure_kind: str | None = None
         try:
             with rollout_context(state.request.episode_id.capture_key):
                 state.result = await state.runner.run(
@@ -204,14 +209,19 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 state.result = error.result
                 state.result.termination_reason = NOOATerminationReason.INFRASTRUCTURE_ERROR
                 state.result.termination_error = str(error)
-            if is_transient_infrastructure_error(error):
-                raise HTTPException(503, "NOOA dependency request failed") from error
-            raise
+            # A sandbox worker that ran and ended in a failure is returned as a failed response with its cause,
+            # so the environment's outcome policy decides what happens to the task. Everything else is raised.
+            failure_kind = worker_failure_kind(error) if isinstance(error, NOOARunFailure) else None
+            if failure_kind is None:
+                if is_transient_infrastructure_error(error):
+                    raise HTTPException(503, "NOOA dependency request failed") from error
+                raise
         return self.report_outcome(
             finalize_run_result(state.result)[0],
             {
                 "termination_reason": state.result.termination_reason,
                 "model_status_code": state.result.model_status_code,
+                "failure_kind": failure_kind,
             },
         )
 

@@ -6,13 +6,15 @@ import asyncio
 import logging
 from dataclasses import replace
 from shlex import quote
+from time import time
 from uuid import uuid4
 
 from pydantic import ValidationError
 
 from nemo_gym.agents import SandboxCommand, SandboxSession, resolve_agent_timeout
+from nemo_gym.core import AGENT_LIMIT, AGENT_RUN_ERROR, NeMoGymResponse
 from nemo_gym.sandbox import AsyncSandbox, read_text, upload_text
-from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
+from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, ObservationGap
 from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error, set_response_lifecycle
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
@@ -21,6 +23,32 @@ from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class NOOAWorkerFailure(RuntimeError):
+    """A sandbox worker that ran and ended without a result the run can return as it is.
+
+    ``failure_kind`` is the cause the agent server reports with the failed response, so the environment's outcome
+    policy decides whether the task is graded, run again or failed. ``ran`` says the worker certainly worked on
+    its task: it was stopped at its deadline or ended by a signal. Such a worker is reported even when it saved
+    no work; any other worker without saved work may never have started its task, and stays an error.
+    """
+
+    def __init__(self, message: str, *, failure_kind: str, ran: bool = False) -> None:
+        super().__init__(message)
+        self.failure_kind = failure_kind
+        self.ran = ran
+
+
+def worker_failure_kind(error: BaseException | None) -> str | None:
+    """The cause a failed sandbox run reports to the environment's outcome policy, or ``None`` when it has none."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, NOOAWorkerFailure):
+            return error.failure_kind
+        error = error.__cause__
+    return None
 
 
 class SandboxNOOARunner:
@@ -137,12 +165,23 @@ class SandboxNOOARunner:
                     # The supervisor stopped the worker at its deadline: a time limit, not a retryable
                     # dependency outage. The work it saved is graded as it stands.
                     return self._deadline_result(request, evidence)
-                # Nothing saved, or evidence that could not be read in full, cannot be graded.
-                raise RuntimeError("NOOA sandbox worker exceeded its execution deadline")
+                # Nothing saved, or evidence that could not be read in full, is not graded here. The run fails
+                # with the harness's own limit as its cause, or with its own error when the worker published one.
+                own_error = evidence is not None and evidence.error is not None and evidence.error.kind == "fatal"
+                raise NOOAWorkerFailure(
+                    "NOOA sandbox worker exceeded its execution deadline",
+                    failure_kind=AGENT_RUN_ERROR if own_error else AGENT_LIMIT,
+                    ran=True,
+                )
             if cleanup["error"]:
                 raise RuntimeError(f"NOOA sandbox supervisor failed: {cleanup['error']}")
             if cleanup["return_code"] != 0:
-                raise RuntimeError(f"NOOA sandbox worker did not exit successfully (exit {cleanup['return_code']})")
+                raise NOOAWorkerFailure(
+                    f"NOOA sandbox worker did not exit successfully (exit {cleanup['return_code']})",
+                    failure_kind=AGENT_RUN_ERROR,
+                    # An exit code above 128 is a signal: the worker was killed, not a start that failed.
+                    ran=isinstance(cleanup["return_code"], int) and cleanup["return_code"] > 128,
+                )
             if capture_failure is not None:
                 raise capture_failure
             if self.artifact is None:
@@ -151,8 +190,12 @@ class SandboxNOOARunner:
             request.resource_cookies.update(self.artifact.resource_cookies)
             if self.artifact.error is not None:
                 detail = self.artifact.error.message
-                error = ConnectionError(detail) if self.artifact.error.kind == "transient" else RuntimeError(detail)
-                raise error
+                if self.artifact.error.kind == "transient":
+                    raise ConnectionError(detail)
+                if self.artifact.error.kind == "fatal":
+                    # The worker's own report that its run ended in an error that is not a dependency outage.
+                    raise NOOAWorkerFailure(detail, failure_kind=AGENT_RUN_ERROR)
+                raise RuntimeError(detail)
             return self.artifact.run_result()
         except (Exception, asyncio.CancelledError) as error:
             self._record_capture_error(error)
@@ -180,7 +223,37 @@ class SandboxNOOARunner:
                         error.nooa_result = result
                     else:
                         raise NOOARunFailure(error, result) from error
+            if isinstance(error, NOOAWorkerFailure) and error.ran:
+                # Stopped at its deadline or killed, the worker returns a failed response, with no output, even
+                # when it saved no work.
+                raise NOOARunFailure(error, self._unsaved_result(request, str(error))) from error
             raise
+
+    def _unsaved_result(self, request: NOOARunRequest, detail: str) -> NOOARunResult:
+        """The failed result of a worker that ran and saved no work: a response with no output."""
+        params = request.responses_create_params
+        response = NeMoGymResponse(
+            id=f"nooa-{request.rollout_id}",
+            created_at=time(),
+            model=params.model or self.model_server_name,
+            object="response",
+            output=[],
+            tools=params.tools,
+            tool_choice=params.tool_choice,
+            parallel_tool_calls=params.parallel_tool_calls,
+        )
+        reason = NOOATerminationReason.INFRASTRUCTURE_ERROR
+        self.observations = self.observations or AgentObservationBundle(source="nooa")
+        return NOOARunResult(
+            episode=AgentEpisode(
+                response=set_response_lifecycle(response, reason, detail), observations=self.observations
+            ),
+            return_value=None,
+            model_cookies=dict(request.model_cookies),
+            resource_cookies=dict(request.resource_cookies),
+            termination_reason=reason,
+            termination_error=detail,
+        )
 
     def _deadline_result(self, request: NOOARunRequest, evidence: SandboxResult) -> NOOARunResult:
         """Return the work a worker saved before its deadline as a gradable time-limit result."""
