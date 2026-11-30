@@ -153,7 +153,7 @@ def test_nano_omni_profile_composes_without_output_repair(tmp_path) -> None:
     assert resource.max_tool_calls is None
     assert resource.max_scroll_amount is None
     assert resource.reuse_browser_process is True
-    assert dict(resource.max_sessions_by_site) == {"shopping": 12, "reddit": 16, "classifieds": 16}
+    assert dict(resource.max_sessions_by_site) == {"shopping": 6, "reddit": 4, "classifieds": 6}
     assert dict(resource.max_writers_by_site) == {"shopping": 6, "reddit": 4, "classifieds": 6}
     assert resource.block_external_hosts is True
     assert resource.max_task_image_bytes == agent.max_task_image_bytes

@@ -29,12 +29,13 @@ visualwebarena_environment:
       max_scroll_amount: null
       reuse_browser_process: true
       block_external_hosts: true
-      # Cap per-replica concurrency separately for readers vs writers so read-only
-      # waves saturate browser pools while writers avoid overloading local sites.
+      # Cap per-replica concurrency to avoid overloading self-hosted containers
+      # (e.g. Magento async header hydration / Postmill rate limits); override
+      # max_sessions_by_site vs max_writers_by_site when scaling replicas out.
       max_sessions_by_site:
-        shopping: 12
-        reddit: 16
-        classifieds: 16
+        shopping: 6
+        reddit: 4
+        classifieds: 6
       max_writers_by_site:
         shopping: 6
         reddit: 4

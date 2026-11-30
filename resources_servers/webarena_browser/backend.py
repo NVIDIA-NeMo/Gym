@@ -101,6 +101,12 @@ class WebArenaBrowserDriver(VisualBrowserDriver):
 
     def _after_start_navigation(self, page: Any, url: str) -> None:
         del url
+        wait_for_load_state = getattr(page, "wait_for_load_state", None)
+        if callable(wait_for_load_state):
+            try:
+                wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
         time.sleep(1)
         page.bring_to_front()
 

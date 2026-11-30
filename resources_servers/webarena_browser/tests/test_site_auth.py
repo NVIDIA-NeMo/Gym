@@ -323,3 +323,25 @@ def test_visualwebarena_lambda_locator_missing_dom_element_returns_none_not_infr
     assert _select_content_sync(target, _NullSelectorPage()) is None
     with pytest.raises(RuntimeError, match="TargetClosedError"):
         _select_content_sync(target, _BrokenBrowserPage())
+
+
+def test_after_start_navigation_waits_for_networkidle_best_effort(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import resources_servers.webarena_browser.backend as backend_mod
+    from resources_servers.webarena_browser.backend import WebArenaBrowserDriver
+
+    monkeypatch.setattr(backend_mod.time, "sleep", lambda _s: None)
+    driver = object.__new__(WebArenaBrowserDriver)
+    page = SimpleNamespace(wait_for_load_state=Mock(), bring_to_front=Mock())
+    driver._after_start_navigation(page, "http://127.0.0.1:7770/")
+    page.wait_for_load_state.assert_called_once_with("networkidle", timeout=5000)
+    page.bring_to_front.assert_called_once()
+
+    slow_page = SimpleNamespace(
+        wait_for_load_state=Mock(side_effect=TimeoutError("still polling")),
+        bring_to_front=Mock(),
+    )
+    driver._after_start_navigation(slow_page, "http://127.0.0.1:7770/")
+    slow_page.bring_to_front.assert_called_once()
