@@ -31,7 +31,9 @@ def test_profile_contract_values() -> None:
     assert audio_manifest.request_controls(contract)["max_output_tokens"] == 256
     assert contract["request"] == "greedy"
     assert "CovalSTTV1Evaluator" in contract["skills"]["EVAL_ARGS"]
-    assert "++eval_config.cleanup_generation_loops=true" in contract["skills"]["EVAL_ARGS"].split()
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"], (
+        "the primary WER scores the original output"
+    )
     assert contract["skills"]["METRICS_TYPE"].endswith("::CovalSTTV1Metrics")
 
 
@@ -168,8 +170,8 @@ def test_prepare_audio_root_and_row_cap_override(offline_source: Path) -> None:
     assert not (coval.DATA_DIR / "audio" / "0003.wav").exists(), "only the capped utterances are fetched"
 
 
-@pytest.mark.parametrize("cap", [0, -1])
-def test_prepare_rejects_a_nonpositive_row_cap_before_downloading(offline_source: Path, cap: int) -> None:
-    with pytest.raises(ValueError, match="at least 1"):
+@pytest.mark.parametrize("cap", [True, 1.5, 0, -1, "2"])
+def test_prepare_rejects_a_non_positive_integer_row_cap_before_downloading(offline_source: Path, cap) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
         coval.prepare(max_samples_per_profile=cap)
     assert not (coval.DATA_DIR / "audio").exists()

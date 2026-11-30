@@ -118,8 +118,12 @@ def prepare(*, audio_root: str | None = None, max_samples_per_profile: int | Non
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
         max_samples_per_profile: Keep only the first N utterances (smoke runs).
     """
-    if max_samples_per_profile is not None and max_samples_per_profile < 1:
-        raise ValueError(f"max_samples_per_profile must be at least 1, got {max_samples_per_profile}")
+    if max_samples_per_profile is not None and (
+        isinstance(max_samples_per_profile, bool)
+        or not isinstance(max_samples_per_profile, int)
+        or max_samples_per_profile < 1
+    ):
+        raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
     items = load_items()[:max_samples_per_profile]
     download_audio(items, DATA_DIR)
 

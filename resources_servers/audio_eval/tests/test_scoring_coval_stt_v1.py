@@ -91,3 +91,37 @@ def test_profile_keys_resolve_to_the_dataset_scorer_and_publish_one_namespaced_g
     assert flat["audio/coval-stt-v1/pass@1/wer"] == 58.33
     assert flat["audio/coval-stt-v1/pass@1/corpus_wer_diagnostic"] == 37.5
     assert {key.split("/")[1] for key in flat} == {"coval-stt-v1"}
+
+
+def test_repeated_words_are_scored_as_insertions_on_the_original_output():
+    """The primary profile has no loop cleanup: `profit` x20 + `rose` against `profit rose` is 19 insertions (950%)."""
+    contract = json.loads(PROFILES.read_text())["profiles"]["coval-stt-v1"]
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"]
+    row = coval.evaluate_coval_stt_v1_sample({"expected_answer": "profit rose", "generation": "profit " * 20 + "rose"})
+    assert (row["wer_errors"], row["wer_insertions"], row["wer_ref_words"]) == (19, 19, 2)
+    assert row["wer"] == pytest.approx(9.5)
+    flat = flatten_metrics(aggregate([row], "coval-stt-v1", contract))
+    assert flat["audio/coval-stt-v1/pass@1/wer"] == 950.0 and flat["audio/coval-stt-v1/pass@1/wer_insertions"] == 19
+
+
+def test_published_metric_keys_match_the_readme():
+    metrics = coval.CovalSTTV1Metrics()
+    for row in coval_rows():
+        metrics.update([row])
+    keys = set(metrics.get_metrics()["pass@1"])
+    readme = (PROFILES.parent / "README.md").read_text()
+    assert "no_answer" not in keys
+    documented = {
+        "wer",
+        "corpus_wer_diagnostic",
+        "coverage",
+        "missing_predictions",
+        "scored_entries",
+        "wer_errors",
+        "wer_ref_words",
+        "wer_substitutions",
+        "wer_insertions",
+        "wer_deletions",
+    }
+    assert documented <= keys and keys - documented <= {"num_entries"}
+    assert all(f"`{key}`" in readme or key in readme for key in documented)

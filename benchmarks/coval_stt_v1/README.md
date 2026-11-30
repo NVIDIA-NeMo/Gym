@@ -12,8 +12,10 @@ public STT benchmark `stt-v1`.
   the Coval code is Apache-2.0.
 - Protocol: the one `coval-stt-v1` profile uses the `greedy` request preset (temperature 0, top-p 1, seed 0, thinking off,
   at most 256 output tokens), one repeat, and the prompt "Audio transcription. Language: as spoken. Wording: verbatim,
-  including fillers and repetitions. Formatting: punctuation and capitalization. Output: transcript only." Generation
-  loops are collapsed before scoring. Reference and hypothesis go through `whisper-normalizer==0.1.12`
+  including fillers and repetitions. Formatting: punctuation and capitalization. Output: transcript only." The
+  primary scores read the original model output: repeated words are counted as insertions, as in the released
+  scoring rule (no generation-loop cleanup; loop-cleaned auxiliary scores come with the generic `audio_eval` server
+  option for them). Reference and hypothesis go through `whisper-normalizer==0.1.12`
   (`EnglishTextNormalizer`, the normalizer of the Coval runner), then one WER ratio is computed per utterance. The scorer
   is an independent implementation (own Levenshtein counts) of that protocol, not Coval code.
 - Metrics (`audio/coval-stt-v1/pass@1/*`): `wer` is Coval's published quality metric, the mean of the per-utterance WERs in
