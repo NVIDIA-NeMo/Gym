@@ -39,6 +39,8 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   A task's own MCP servers are tool objects on the agent, and its skills directory is named in the prompt. Set
   `NOOA_SWE_RUNTIME_WHEELHOUSE` to an offline bundle of the runtime built for the checkout to install without the
   package index.
+  A NOOA worker that ran and then died is graded on the sandbox as it left it (`agent_outcome_policy` maps
+  `agent_run_error` to `verify`), as `terminal_bench_4/opencode` grades a run that died.
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.

@@ -31,3 +31,10 @@ harbor_environment_server:
       # NOOA's runtime install takes a few minutes per sandbox; the server's default allowance (300 s) would end
       # a slow install as a task deadline.
       harness_setup_allowance_s: 900
+      # A NOOA worker that ran and then died (killed, or ended in its own error) is returned as a failed
+      # response with the cause agent_run_error. Grade the sandbox as the run left it, as
+      # terminal_bench_4/opencode does with verify_after_agent_error; the server's default policy would fail the
+      # task without grading it.
+      agent_outcome_policy:
+        by_failure_kind:
+          agent_run_error: verify
