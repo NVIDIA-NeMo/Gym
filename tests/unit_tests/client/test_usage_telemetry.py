@@ -15,39 +15,44 @@
 import json
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import ModuleType
 
 import jsonschema
 import pytest
+from omegaconf import OmegaConf
 from pytest import MonkeyPatch
 
 import nemo_gym.cli.main as cli_main
 from nemo_gym.client import usage_telemetry
 from nemo_gym.client.usage_telemetry import (
+    begin_run,
     build_cli_command_parameters,
     get_or_create_install_id,
+    note_run_components,
+    note_run_rollouts,
     record_cli_command,
+    record_library_run,
     reportable_exception_type,
+    run_active,
+    sanitize_model_name,
     telemetry_enabled,
     telemetry_endpoint,
 )
-
-
-# Gym's event definitions copied from the central NeMo telemetry schema. The endpoint answers a payload that does
-# not match with an HTTP 400 that the sender drops, so this check is the only place a mismatch shows up.
-SCHEMA = json.loads((Path(__file__).parent / "fixtures" / "usage_telemetry_schema.json").read_text())
-
-
-def assert_matches_schema(event_name: str, parameters: dict) -> None:
-    validator = jsonschema.Draft7Validator(
-        {"definitions": SCHEMA["definitions"], "$ref": f"#/definitions/events/{event_name}"}
-    )
-    validator.validate(parameters)
+from tests.helpers.usage_telemetry import (
+    SCHEMA,
+    assert_matches_schema,
+    capture_sent,
+    isolate_usage_telemetry,
+    run_events,
+)
 
 
 class UserDefinedError(Exception):
@@ -56,15 +61,7 @@ class UserDefinedError(Exception):
 
 @pytest.fixture(autouse=True)
 def _isolated_env(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
-    for name in (
-        "DO_NOT_TRACK",
-        "NEMO_TELEMETRY_ENABLED",
-        "NEMO_TELEMETRY_ENDPOINT",
-        "NEMO_DEPLOYMENT_TYPE",
-        *usage_telemetry._CI_ENV_VARS,
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    isolate_usage_telemetry(monkeypatch, tmp_path)
 
 
 @pytest.fixture
@@ -442,3 +439,335 @@ def test_detached_sender_posts_the_payload(monkeypatch: MonkeyPatch) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+class TestRun:
+    """The gym_run event: one per process, buckets every name Gym does not ship, never sent from a server process."""
+
+    @pytest.fixture
+    def run_sent(self, monkeypatch: MonkeyPatch) -> tuple[list[dict], list]:
+        monkeypatch.setenv("NEMO_TELEMETRY_ENABLED", "true")
+        return capture_sent(monkeypatch)
+
+    def test_nothing_is_recorded_when_off(self, monkeypatch: MonkeyPatch) -> None:
+        payloads, exit_callbacks = capture_sent(monkeypatch)
+        with usage_telemetry.cli_command_telemetry("env start", run_entry_point="env_start"):
+            begin_run()
+            assert not run_active()
+        assert (payloads, exit_callbacks) == ([], [])
+
+    def test_a_cli_run_is_recorded_once_when_the_command_ends(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, exit_callbacks = run_sent
+        with usage_telemetry.cli_command_telemetry("eval run", run_entry_point="eval_run"):
+            begin_run()
+            note_run_rollouts(task_count=3, rollout_count=12, concurrency=8)
+            note_run_rollouts(task_count=2, rollout_count=8, concurrency=None)
+            # The supervisor's shutdown leaves a CLI command's run to the command.
+            record_library_run("failure")
+            begin_run()
+        record_library_run("failure")
+
+        [parameters] = run_events(payloads)
+        assert (parameters["entryPoint"], parameters["deploymentType"]) == ("eval_run", "cli")
+        assert parameters["taskStatus"] == "success"
+        assert (parameters["taskCount"], parameters["rolloutCount"], parameters["concurrency"]) == (5, 20, 8)
+        assert payloads[0]["sessionId"] == usage_telemetry.install_id_path().read_text().strip()
+        # The CLI records the run itself, so nothing is left for interpreter exit.
+        assert exit_callbacks == []
+
+    @pytest.mark.parametrize(
+        "raised, status",
+        [(SystemExit(143), "interrupted"), (RuntimeError("boom"), "failure"), (SystemExit(0), "success")],
+    )
+    def test_a_cli_run_has_the_commands_outcome(
+        self, run_sent: tuple[list[dict], list], raised: BaseException, status: str
+    ) -> None:
+        payloads, _ = run_sent
+        with pytest.raises(type(raised)):
+            with usage_telemetry.cli_command_telemetry("env start", run_entry_point="env_start"):
+                begin_run()
+                raise raised
+        [run] = run_events(payloads)
+        [command] = [
+            event["parameters"]
+            for payload in payloads
+            for event in payload["events"]
+            if event["name"] == "gym_cli_command"
+        ]
+        assert run["taskStatus"] == command["taskStatus"] == status
+
+    def test_names_gym_does_not_ship_are_reported_as_custom(self, run_sent: tuple[list[dict], list], tmp_path) -> None:
+        payloads, _ = run_sent
+        checkpoint = tmp_path / "my_checkpoint"
+        checkpoint.mkdir()
+        config = OmegaConf.create(
+            {
+                "policy_model_name": "Qwen/Qwen3-8B",
+                "policy_model": {"responses_api_models": {"vllm_model": {"model": "${policy_model_name}"}}},
+                "local_model": {"responses_api_models": {"acme_secret_model_server": {"model": str(checkpoint)}}},
+                "relative_model": {"responses_api_models": {"vllm_model": {"model": "./ckpts/step_10"}}},
+                "odd_model": {"responses_api_models": {"openai_model": {"openai_model": "name with spaces"}}},
+                "unset_model": {"responses_api_models": {"vllm_model": {"model": "???"}}},
+                "tool_env": {"resources_servers": {"example_single_tool_call": {"entrypoint": "app.py"}}},
+                "secret_env": {"resources_servers": {"acme_secret_env": {"entrypoint": "app.py"}}},
+                "agent": {"responses_api_agents": {"simple_agent": {}}},
+                "secret_agent": {"responses_api_agents": {"acme_secret_agent": {}}},
+            }
+        )
+        begin_run()
+        note_run_components(config)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert parameters["environments"] == ["custom", "example_single_tool_call"]
+        assert parameters["agentHarnesses"] == ["custom", "simple_agent"]
+        assert parameters["modelServerTypes"] == ["custom", "openai_model", "vllm_model"]
+        assert parameters["modelNames"] == ["Qwen/Qwen3-8B", "local_path", "other"]
+        sent_text = json.dumps(payloads)
+        assert "acme_secret" not in sent_text
+        assert str(tmp_path) not in sent_text
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+    def test_an_untracked_directory_in_a_checkout_is_not_shipped(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import nemo_gym
+
+        checkout = tmp_path / "checkout"
+        for component in ("shipped_env", "acme_untracked_env"):
+            (checkout / "resources_servers" / component).mkdir(parents=True)
+            (checkout / "resources_servers" / component / "app.py").write_text("")
+        (checkout / "pyproject.toml").write_text("")
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(
+            ["git", "-C", str(checkout), "add", "pyproject.toml", "resources_servers/shipped_env"], check=True
+        )
+        monkeypatch.setattr(nemo_gym, "PARENT_DIR", checkout)
+        usage_telemetry._shipped_names.cache_clear()
+        try:
+            assert usage_telemetry.bucket_component_name("resources_servers", "shipped_env") == "shipped_env"
+            assert usage_telemetry.bucket_component_name("resources_servers", "acme_untracked_env") == "custom"
+        finally:
+            usage_telemetry._shipped_names.cache_clear()
+
+    @pytest.mark.parametrize(
+        "name, reported",
+        [
+            ("nvidia/Nemotron-3-Nano", "nvidia/Nemotron-3-Nano"),
+            ("gpt-4o-mini", "gpt-4o-mini"),
+            ("/models/llama", "local_path"),
+            ("~/models/llama", "local_path"),
+            ("../llama", "local_path"),
+            ("C:\\models\\llama", "local_path"),
+            ("file:///models/llama", "local_path"),
+            ("org/team/model", "other"),
+            ("hf.co/org/model", "other"),
+            ("my model", "other"),
+            ("x" * 200, "other"),
+        ],
+    )
+    def test_model_names(self, name: str, reported: str) -> None:
+        assert sanitize_model_name(name) == reported
+
+    def test_names_the_schema_does_not_accept_are_reported_as_other_or_custom(
+        self, run_sent: tuple[list[dict], list], monkeypatch: MonkeyPatch
+    ) -> None:
+        payloads, _ = run_sent
+        # A shipped directory whose name the schema's pattern rejects is reported like a name Gym does not ship.
+        monkeypatch.setattr(usage_telemetry, "_shipped_names", lambda subdir: frozenset({"Odd-Name", "vllm_model"}))
+        config = OmegaConf.create(
+            {
+                "odd": {"resources_servers": {"Odd-Name": {}}},
+                "nested": {"responses_api_models": {"vllm_model": {"model": "hf.co/org/model"}}},
+            }
+        )
+        begin_run()
+        note_run_components(config)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert parameters["environments"] == ["custom"]
+        assert (parameters["modelServerTypes"], parameters["modelNames"]) == (["vllm_model"], ["other"])
+
+    def test_each_list_keeps_the_first_32_values_in_sorted_order(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, _ = run_sent
+        model_names = [f"org/model-{index:02d}" for index in range(40)]
+        config = OmegaConf.create(
+            {
+                f"model_{index}": {"responses_api_models": {"vllm_model": {"model": name}}}
+                for index, name in enumerate(model_names)
+            }
+        )
+        begin_run()
+        note_run_components(config)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        # The cap is Gym's own: the registered schema sets no maximum.
+        assert parameters["modelNames"] == sorted(model_names)[:32]
+
+    def test_a_first_command_that_runs_servers_still_counts_as_the_first_run(
+        self, run_sent: tuple[list[dict], list]
+    ) -> None:
+        payloads, _ = run_sent
+        assert not usage_telemetry.install_id_path().exists()
+        with usage_telemetry.cli_command_telemetry("env start", run_entry_point="env_start"):
+            begin_run()
+
+        names = [event["name"] for payload in payloads for event in payload["events"]]
+        assert names == ["gym_cli_command", "gym_run"]
+        assert payloads[0]["events"][0]["parameters"]["firstRun"] is True
+        assert payloads[0]["sessionId"] == payloads[1]["sessionId"]
+
+    def test_an_oracle_validation_from_eval_run_records_no_run(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, _ = run_sent
+        with usage_telemetry.cli_command_telemetry("eval run", run_entry_point="eval_run"):
+            usage_telemetry.record_no_run()
+            begin_run()
+            assert not run_active()
+        assert run_events(payloads) == []
+
+    def test_the_run_lands_in_the_local_log_of_sent_events(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        note_run_rollouts(task_count=2, rollout_count=4, concurrency=2)
+        record_library_run("success")
+
+        [payload] = payloads
+        logged = [json.loads(line) for line in usage_telemetry.sent_events_log_path().read_text().splitlines()]
+        assert logged == [payload]
+        assert logged[0]["events"][0]["name"] == "gym_run"
+
+    @pytest.mark.parametrize("entry_point", [None, "env_start"])
+    def test_nvidia_runs_report_their_deployment_type(
+        self, run_sent: tuple[list[dict], list], monkeypatch: MonkeyPatch, entry_point: str | None
+    ) -> None:
+        payloads, _ = run_sent
+        monkeypatch.setenv("NEMO_DEPLOYMENT_TYPE", "nvidia-internal")
+        if entry_point is None:
+            begin_run()
+            record_library_run("success")
+        else:
+            with usage_telemetry.cli_command_telemetry("env start", run_entry_point=entry_point):
+                begin_run()
+
+        [parameters] = run_events(payloads)
+        assert parameters["deploymentType"] == "nvidia-internal"
+
+    def test_server_processes_never_record(self, run_sent: tuple[list[dict], list], monkeypatch: MonkeyPatch) -> None:
+        payloads, exit_callbacks = run_sent
+        # Every server process Gym starts gets this variable.
+        monkeypatch.setenv("NEMO_GYM_CONFIG_PATH", "example_single_tool_call")
+        begin_run()
+        note_run_rollouts(task_count=1, rollout_count=1, concurrency=1)
+        record_library_run("success")
+        assert (payloads, exit_callbacks) == ([], [])
+
+    def test_a_forked_child_does_not_record_its_parents_run(
+        self, run_sent: tuple[list[dict], list], monkeypatch: MonkeyPatch
+    ) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        monkeypatch.setattr(usage_telemetry.os, "getpid", lambda: -1)
+        record_library_run("success")
+        assert payloads == []
+
+    def test_opting_out_after_the_start_sends_nothing(
+        self, run_sent: tuple[list[dict], list], monkeypatch: MonkeyPatch
+    ) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+        record_library_run("success")
+        assert payloads == []
+
+    @pytest.mark.parametrize("command", ["eval reverify", "dataset validate"])
+    def test_other_cli_commands_start_no_run(self, run_sent: tuple[list[dict], list], command: str) -> None:
+        payloads, _ = run_sent
+        # These commands start servers through the supervisor, which calls begin_run().
+        with usage_telemetry.cli_command_telemetry(command):
+            begin_run()
+            assert not run_active()
+        assert run_events(payloads) == []
+
+    def test_a_library_run_is_recorded_at_exit_when_never_shut_down(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, exit_callbacks = run_sent
+        begin_run()
+        [at_exit] = exit_callbacks
+        at_exit()
+        at_exit()
+
+        [parameters] = run_events(payloads)
+        assert (parameters["entryPoint"], parameters["deploymentType"]) == ("library", "library")
+        assert parameters["taskStatus"] == "undefined"
+
+    def test_status_comes_from_the_exception_unwinding(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        with pytest.raises(KeyboardInterrupt):
+            try:
+                raise KeyboardInterrupt
+            finally:
+                record_library_run()
+        assert run_events(payloads)[0]["taskStatus"] == "interrupted"
+
+    @pytest.mark.parametrize(
+        "loaded, declared, expected",
+        [
+            ((), None, "undefined"),
+            (("verl",), None, "verl"),
+            (("nemo_rl", "verl"), None, "nemo_rl"),
+            # Unsloth and TRL in this process are not detected: their integrations declare themselves.
+            (("unsloth", "trl"), None, "undefined"),
+            ((), "miles", "miles"),
+            ((), " Unsloth ", "unsloth"),
+            ((), "trl", "undefined"),
+            ((), "my-trainer", "undefined"),
+            # A library detected in this process wins over a declared one.
+            (("verl",), "miles", "verl"),
+        ],
+    )
+    def test_training_library(
+        self,
+        run_sent: tuple[list[dict], list],
+        monkeypatch: MonkeyPatch,
+        loaded: tuple[str, ...],
+        declared: str | None,
+        expected: str,
+    ) -> None:
+        payloads, _ = run_sent
+        for name in ("nemo_rl", "verl", "unsloth", "trl", "miles"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        for name in loaded:
+            monkeypatch.setitem(sys.modules, name, ModuleType(name))
+        if declared is not None:
+            monkeypatch.setenv("NEMO_GYM_TRAINING_LIB", declared)
+        begin_run()
+        record_library_run("success")
+        assert run_events(payloads)[0]["trainingLib"] == expected
+
+    def test_schema_copy_rejects_raw_entry_points(self, run_sent: tuple[list[dict], list]) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        record_library_run("success")
+        [parameters] = run_events(payloads)
+        with pytest.raises(jsonschema.ValidationError):
+            assert_matches_schema("gym_run", {**parameters, "entryPoint": "my_script.py"})
+        with pytest.raises(jsonschema.ValidationError):
+            assert_matches_schema("gym_run", {key: value for key, value in parameters.items() if key != "taskCount"})
+
+
+class TestCliRunEntryPoint:
+    @pytest.mark.parametrize(
+        "argv, entry_point",
+        [
+            (["env", "start"], "env_start"),
+            (["eval", "run"], "eval_run"),
+            (["eval", "run", "--no-serve"], "eval_run_no_serve"),
+            (["env", "resolve"], None),
+        ],
+    )
+    def test_entry_point_comes_from_the_command(self, argv: list[str], entry_point: str | None) -> None:
+        parser = cli_main.build_parser()
+        args, _ = parser.parse_known_args(argv)
+        assert cli_main._run_entry_point(cli_main._command_path(args), args) == entry_point
