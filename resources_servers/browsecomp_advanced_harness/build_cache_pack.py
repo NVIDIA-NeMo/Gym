@@ -301,18 +301,30 @@ def _load_entry(item):
 
 
 class PackedOnlyEntriesError(RuntimeError):
-    """A rebuild would drop entries the current pack holds but the flat tree no longer has."""
+    """A rebuild cannot establish that the replacement preserves all packed entries."""
 
 
-def _packed_digests(idx_path):
-    """The 64-hex keys a published .idx lists, or None if there is none or it does not parse."""
+def _packed_digests(idx_path, manifest_path):
+    """Read the keys to preserve. A first build can start before an index has been published."""
+    manifest = _load_json(manifest_path)
+    if manifest is None:
+        # A rebuild retires its manifest just before publishing the new files.
+        manifest = _load_json(manifest_path + ".replaced")
     try:
         with open(idx_path, "rb") as f:
             data = f.read()
         count, _ = read_index_head(data[:INDEX_HEAD_SIZE], len(data), idx_path)
-    except (OSError, ValueError):
-        return None
-    return {RECORD.unpack_from(data, INDEX_HEAD_SIZE + i * REC_SIZE)[0].hex() for i in range(count)}
+    except FileNotFoundError as error:
+        if manifest is None:
+            return set()
+        raise PackedOnlyEntriesError(f"Missing index for previously built shard: {idx_path}") from error
+    except (OSError, ValueError) as error:
+        raise PackedOnlyEntriesError(f"Cannot read the previous shard index {idx_path}: {error}") from error
+    digests = {RECORD.unpack_from(data, INDEX_HEAD_SIZE + i * REC_SIZE)[0].hex() for i in range(count)}
+    if manifest is not None:
+        # A damaged index can still parse, for example if it was replaced by a valid empty index.
+        digests.update(os.path.basename(entry[0]).removesuffix(".json") for entry in manifest["entries"])
+    return digests
 
 
 def is_built(root, kind, ab):
@@ -331,16 +343,11 @@ def build_shard(root, kind, ab, tmp_dir, pool=None):
     names, tmp_files, other_files, misplaced = list_flat_shard(root, kind, ab)
     t_listed = time.time()
     # After `candidates` deletions, the pack holds the only copy of those entries. Packing the flat tree alone would
-    # drop them, and nothing could restore them. Refuse before any file changes; `unpack` brings them back first.
+    # drop them, and nothing could restore them. Refuse before publishing; `unpack` brings them back first.
     # A retry of an interrupted build finds no such entries: deletions follow `finalize`.
-    previous = _packed_digests(shard_paths(pack_root, kind, ab)[0])
-    if previous:
-        packed_only = sorted(previous - set(names))
-        if packed_only:
-            raise PackedOnlyEntriesError(
-                f"{shard_key(kind, ab)}: {len(packed_only)} packed entries have no flat file, for example "
-                f"{_relpath(kind, packed_only[0])}. Run `unpack` for this shard first, then rebuild."
-            )
+    idx_path, dat_path = shard_paths(pack_root, kind, ab)
+    mpath = shard_manifest_path(pack_root, kind, ab)
+    previous = _packed_digests(idx_path, mpath)
 
     os.makedirs(tmp_dir, exist_ok=True)
     local_dat = os.path.join(tmp_dir, f"{kind}_{ab}.dat")
@@ -358,6 +365,7 @@ def build_shard(root, kind, ab, tmp_dir, pool=None):
             size, mtime_ns, raw_len, sha, blob, length = payload
             dat.write(blob)
             records.append((bytes.fromhex(h), offset, length, raw_len))
+            previous.discard(h)
             entries.append([rel, size, mtime_ns, sha])
             offset += len(blob)
             raw_bytes += raw_len
@@ -366,6 +374,12 @@ def build_shard(root, kind, ab, tmp_dir, pool=None):
                 stored_bytes += raw_len
         dat.flush()
         os.fsync(dat.fileno())
+    # A listed flat can disappear or fail to parse while it is read. Only successfully staged records count.
+    if previous:
+        raise PackedOnlyEntriesError(
+            f"{shard_key(kind, ab)}: {len(previous)} packed entries were not staged, for example "
+            f"{_relpath(kind, min(previous))}. Run `unpack` for this shard first, then rebuild."
+        )
     records.sort()
     entries.sort()
     skipped.sort(key=lambda s: s["relpath"])
@@ -375,8 +389,6 @@ def build_shard(root, kind, ab, tmp_dir, pool=None):
         os.fsync(f.fileno())
     t_built = time.time()
 
-    idx_path, dat_path = shard_paths(pack_root, kind, ab)
-    mpath = shard_manifest_path(pack_root, kind, ab)
     os.makedirs(os.path.dirname(idx_path), exist_ok=True)
     os.makedirs(os.path.dirname(mpath), exist_ok=True)
     if os.path.exists(mpath):

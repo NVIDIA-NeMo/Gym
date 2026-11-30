@@ -33,6 +33,7 @@ import random
 import re
 import shutil
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -544,6 +545,63 @@ class TestBuild:
         cache = SearchCache(packed_root)
         assert cache.get_search("small query") == ("tavily", SMALL)
         assert cache.get_search("a new query") == ("exa", SMALL)
+
+    @pytest.mark.parametrize(
+        "failure", ["index_read_error", "malformed_index", "empty_index", "missing_index", "flat_vanished"]
+    )
+    def test_rebuild_preserves_published_files_on_failure(self, tmp_path, stage, monkeypatch, failure) -> None:
+        root = str(tmp_path / "cache")
+        SearchCache(root).put_search("q", SMALL, provider="tavily")
+        ab = _digest("q")[:1].hex()
+        bcp.build_shard(root, "search", ab, stage)
+        pack_root = scp.pack_root_of(root)
+        idx, dat = map(Path, scp.shard_paths(pack_root, "search", ab))
+        manifest = Path(scp.shard_manifest_path(pack_root, "search", ab))
+        flat = Path(_flat(root, "search", "q"))
+        if failure == "flat_vanished":
+            load_entry = bcp._load_entry
+
+            def load_after_deletion(item):
+                flat.unlink()
+                return load_entry(item)
+
+            monkeypatch.setattr(bcp, "_load_entry", load_after_deletion)
+        else:
+            flat.unlink()
+            if failure == "malformed_index":
+                idx.write_bytes(b"truncated")
+            elif failure == "empty_index":
+                with idx.open("wb") as index:
+                    scp.write_index(index, [])
+            elif failure == "missing_index":
+                idx.unlink()
+            else:
+
+                def fail_index_read(path, *args, **kwargs):
+                    if Path(path) == idx:
+                        raise OSError("index read failed")
+                    return open(path, *args, **kwargs)
+
+                monkeypatch.setattr(bcp, "open", fail_index_read, raising=False)
+
+        files = [dat, manifest] + ([idx] if idx.exists() else [])
+        before = [path.read_bytes() for path in files]
+        assert (
+            bcp.main(["build", root, "--force", "--shards", f"search:{ab}", "--workers", "1", "--tmp-dir", stage]) == 1
+        )
+        assert [path.read_bytes() for path in files] == before
+        assert idx.exists() == (failure != "missing_index")
+
+    def test_first_build_can_resume_after_only_the_data_file_was_published(self, tmp_path, stage):
+        root = str(tmp_path / "cache")
+        SearchCache(root).put_search("q", SMALL, provider="tavily")
+        ab = _digest("q")[:1].hex()
+        _, dat = scp.shard_paths(scp.pack_root_of(root), "search", ab)
+        Path(dat).parent.mkdir(parents=True)
+        Path(dat).write_bytes(b"interrupted first build")
+
+        assert bcp.build_shard(root, "search", ab, stage)["entries_count"] == 1
+        assert bcp.verify_shard(root, "search", ab)["verified"]
 
     def test_force_rebuild_retires_verified_manifest(self, tmp_path, stage) -> None:
         root = str(tmp_path / "cache")
