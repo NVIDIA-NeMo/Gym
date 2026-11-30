@@ -2338,6 +2338,7 @@ async def test_background_command_running_at_gym_deadline_is_interrupted_and_tim
     # execd's own timer is a backstop past Gym's deadline.
     assert commands.opts.kwargs["timeout"] == timedelta(seconds=1.2)
     assert (result.return_code, result.error_type) == (124, "timeout")
+    assert result.timeout_scope == "command"
     assert result.stdout == "partial output"
     assert result.stderr == "signal: killed\nCommand timed out after 0.2s; Gym interrupted it"
 

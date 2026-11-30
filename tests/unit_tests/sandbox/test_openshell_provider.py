@@ -813,6 +813,7 @@ async def test_exec_gateway_timeout_maps_to_timeout(make_provider, fake_client: 
     assert result.return_code == 124
     assert result.stdout == "partial"
     assert "timed out after 1s" in result.stderr
+    assert result.timeout_scope == "command"
     assert "did not kill the process" in result.stderr
 
 
@@ -853,6 +854,7 @@ async def test_exec_grpc_deadline_maps_to_timeout(make_provider, fake_client: Fa
     provider = make_provider()
     fake_client.exec_results = [FakeRpcError(grpc.StatusCode.DEADLINE_EXCEEDED)]
     result = await provider.exec(_make_handle(), "sleep 999")
+    assert result.timeout_scope == "request"
     assert result.error_type == "timeout"
     assert result.return_code == SANDBOX_RUNTIME_RETURN_CODE
 

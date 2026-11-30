@@ -361,6 +361,14 @@ class TestInfrastructureFailure:
         assert infrastructure_failure(result) == "eval script stopped before the tests started"
 
     @pytest.mark.asyncio
+    async def test_a_request_timeout_without_a_process_result_is_incomplete(self) -> None:
+        sandbox = _FakeSandbox(None, return_code=124, error_type="timeout")
+        sandbox._result.timeout_scope = "request"
+        result = await run_verification(sandbox=sandbox, inputs=_inputs())
+        assert not result.completed and not result.resolved and result.test_results is None
+        assert result.error == "verifier exec request timed out without a process result"
+
+    @pytest.mark.asyncio
     async def test_a_timeout_stays_a_verdict_even_without_output(self) -> None:
         # A test the patch made hang must still score 0; a provider may return no output on timeout.
         result = await run_verification(

@@ -404,7 +404,7 @@ class SwemerOmlResourcesServer(SandboxSessionResourcesServer):
                 except CaptureCommandError as exc:
                     # A real git failure can reflect a repository damaged by the agent. Keep its empty-patch
                     # grading behavior; unavailable execution belongs to the infrastructure denominator.
-                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
+                    incomplete = exc.execution_unavailable
                     return PatchCapture.static("", mode, "none"), f"Failed to extract model patch: {exc}", incomplete
                 except Exception as exc:
                     return PatchCapture.static("", mode, "none"), f"Failed to extract model patch: {exc}", True

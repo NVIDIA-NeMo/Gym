@@ -169,8 +169,7 @@ def build_eval_script(inputs: VerificationInputs) -> str:
     apply_test_patch = ""
     if inputs.test_patch.strip():
         apply_test_patch = (
-            "git apply -v /tmp/nemo_gym_test_patch.diff 2>&1 | tee /tmp/nemo_gym_test_patch.log\n"
-            f"grep -q '^error: ' /tmp/nemo_gym_test_patch.log && echo {TEST_PATCH_FAILED}"
+            f"if ! git apply -v /tmp/nemo_gym_test_patch.diff 2>&1; then\n    echo {TEST_PATCH_FAILED}\n    exit 0\nfi"
         )
 
     return f"""#!/bin/bash
@@ -271,6 +270,13 @@ async def run_verification(
 
         await asyncio.to_thread(_persist_log)
 
+    # A setup failure makes grading impossible even if the provider subsequently reports a timeout.
+    # Only the setup portion of the script's stdout can establish that the held-out patch failed.
+    if TEST_PATCH_FAILED in (result.stdout or "").partition(TEST_OUTPUT_BEGIN)[0].splitlines():
+        return VerificationResult(
+            False, False, True, None, output, "held-out test patch did not apply", test_patch_failed=True
+        )
+
     if result.error_type is not None:
         # The sandbox reported no exit for the eval script (a dropped stream, a timeout, a provider error), so the
         # partial log cannot grade the run: report it inconclusive so it is retried. A run that still has no verdict
@@ -282,7 +288,7 @@ async def run_verification(
             test_results=None,
             test_output=output,
             error=f"test run did not finish ({result.error_type}): {(result.stderr or '')[-500:]}",
-            timed_out=result.error_type == "timeout",
+            timed_out=result.error_type == "timeout" and getattr(result, "timeout_scope", None) != "request",
         )
 
     # The script exits with these codes only before it prints the begin marker. After it, the exit status is the test
@@ -297,13 +303,10 @@ async def run_verification(
 
     statuses = await asyncio.to_thread(parse_log_pytest, slice_test_output(output))
     report = grade(statuses, inputs.fail_to_pass, inputs.pass_to_pass)
-    test_patch_failed = TEST_PATCH_FAILED in output
     return VerificationResult(
-        completed=not test_patch_failed,
-        resolved=bool(report["resolved"]) and not test_patch_failed,
+        completed=True,
+        resolved=bool(report["resolved"]),
         patch_applied=True,
         test_results=report,
         test_output=output,
-        error="held-out test patch did not apply" if test_patch_failed else None,
-        test_patch_failed=test_patch_failed,
     )

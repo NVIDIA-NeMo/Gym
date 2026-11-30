@@ -944,16 +944,12 @@ class BwrapProvider:
             # Registered before the record goes: a concurrent close() or proof never sees neither.
             self._remove_pending(pending)
         info_task = asyncio.create_task(self._watch_info(inst, process.pid, info_read))
+        timed_out = False
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
+            timed_out = True
             await self._kill_process(process)
-            return SandboxExecResult(
-                stdout=None,
-                stderr=f"bwrap command timed out after {timeout:g}s",
-                return_code=SANDBOX_RUNTIME_RETURN_CODE,
-                error_type="timeout",
-            )
         except BaseException:
             await self._kill_process(process)
             raise
@@ -966,11 +962,19 @@ class BwrapProvider:
                 self._untracked_inits.add(inst.sandbox_id)
             if process.returncode is not None:
                 self._unregister(inst, process)
-        stderr_text = stderr.decode(errors="replace")
-        return_code = process.returncode if process.returncode is not None else SANDBOX_RUNTIME_RETURN_CODE
         command_started = (
             info_task.done() and not info_task.cancelled() and info_task.exception() is None and info_task.result()
         )
+        if timed_out:
+            return SandboxExecResult(
+                stdout=None,
+                stderr=f"bwrap command timed out after {timeout:g}s",
+                return_code=SANDBOX_RUNTIME_RETURN_CODE,
+                error_type="timeout",
+                timeout_scope="command" if command_started else None,
+            )
+        stderr_text = stderr.decode(errors="replace")
+        return_code = process.returncode if process.returncode is not None else SANDBOX_RUNTIME_RETURN_CODE
         if return_code != 0 and not command_started:
             # bwrap's own setup failure (bad bind, no user namespaces, ...), not the command's: bwrap never reported
             # a namespace init on --info-fd, a channel the command cannot write. Text the command prints, such as

@@ -34,7 +34,7 @@ from resources_servers.scale_swe.app import (
     ScaleSWEVerifyRequest,
 )
 from resources_servers.scale_swe.verification import TEST_OUTPUT_BEGIN, VerificationResult
-from resources_servers.swebench.patch_capture import CaptureCommandError, PatchCapture
+from resources_servers.swebench.patch_capture import CaptureCommandError, PatchCapture, capture_model_patch
 
 
 ROW = {"instance_id": "task", "workdir": "/repo", "image_url": "image", "FAIL_TO_PASS": '["tests/test_x.py::test_a"]'}
@@ -493,6 +493,28 @@ async def test_cookie_path_masks_a_verification_without_a_verdict(
     elif case == "no_verdict":
         assert result.error == "held-out test patch did not apply"
         assert grading.run.await_count == 2  # One inconclusive retry on a fresh sandbox.
+
+
+@pytest.mark.parametrize("episode", [True, False], ids=["episode", "agent_run"])
+@pytest.mark.parametrize("scope", ["command", "request", None])
+async def test_capture_deadline_on_a_responsive_sandbox(server, grading, sandboxes, monkeypatch, episode, scope):
+    request = SimpleNamespace(session={} if episode else {SESSION_ID_KEY: "cookie"})
+    await server.seed_session(request, seed() if episode else ScaleSWESeedSessionRequest.model_validate(ROW))
+    monkeypatch.setattr(scale_swe_app, "capture_model_patch", capture_model_patch)
+    sandboxes[0].exec.side_effect = [
+        SandboxExecResult(
+            stdout="", stderr="capture deadline", return_code=124, error_type="timeout", timeout_scope=scope
+        ),
+        SandboxExecResult(stdout="", stderr="", return_code=0),
+    ]
+    result = await server.verify(request, verify_body())
+    if scope != "command":
+        assert not result.evaluation_completed and result.mask_sample and result.failure_kind == "verifier_error"
+        grading.run.assert_not_awaited()
+        return
+    assert result.evaluation_completed and result.reward == 0 and not result.mask_sample
+    assert "capture timed out on a responsive sandbox" in result.failure_reason
+    grading.run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("case", ["unresolved", "empty_patch", "timeout", "broken_repository"])

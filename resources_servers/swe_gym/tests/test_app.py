@@ -313,12 +313,15 @@ class _FakeSandbox:
 
 class TestRunVerification:
     @pytest.mark.asyncio
-    async def test_a_dropped_test_run_is_incomplete_not_a_zero(self) -> None:
+    @pytest.mark.parametrize(("error_type", "scope"), [("sandbox", None), ("timeout", "request")])
+    async def test_a_dropped_test_run_is_incomplete_not_a_zero(self, error_type, scope) -> None:
         """A dropped exec stream leaves no test results; grading that log would score every test as failing."""
-        result = await run_verification(sandbox=_FakeSandbox("", error_type="sandbox"), inputs=_inputs())
+        sandbox = _FakeSandbox("", return_code=125, error_type=error_type)
+        sandbox.result.timeout_scope = scope
+        result = await run_verification(sandbox=sandbox, inputs=_inputs())
         assert result.completed is False
         assert result.resolved is False
-        assert result.error.startswith("test run did not finish (sandbox)")
+        assert result.error.startswith(f"test run did not finish ({error_type})")
         assert result.timed_out is False, "a provider failure is no verdict, so it is masked"
 
     @pytest.mark.asyncio
@@ -346,10 +349,17 @@ class TestRunVerification:
         assert result.error == "patch does not apply"
 
     @pytest.mark.asyncio
-    async def test_a_test_patch_that_does_not_apply_is_incomplete(self) -> None:
-        log = f"{TEST_PATCH_FAILED}\n{TEST_OUTPUT_BEGIN}\n{TEST_OUTPUT_END}\n"
-        result = await run_verification(_FakeSandbox(log), _inputs())
+    @pytest.mark.parametrize("error_type", [None, "timeout"])
+    async def test_a_test_patch_that_does_not_apply_is_incomplete(self, error_type) -> None:
+        result = await run_verification(_FakeSandbox(f"{TEST_PATCH_FAILED}\n", error_type=error_type), _inputs())
         assert result.completed is False and result.test_patch_failed is True
+        assert not result.timed_out and result.error == "held-out test patch did not apply"
+
+    @pytest.mark.asyncio
+    async def test_a_setup_marker_printed_during_tests_does_not_mask_a_timeout(self) -> None:
+        log = f"{TEST_OUTPUT_BEGIN}\n{TEST_PATCH_FAILED}\n"
+        result = await run_verification(_FakeSandbox(log, return_code=124, error_type="timeout"), _inputs())
+        assert result.timed_out and not result.test_patch_failed
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("code", [EXIT_NO_REPO, EXIT_NO_CONDA])

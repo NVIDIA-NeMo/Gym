@@ -885,7 +885,11 @@ class OpenShellProvider:
         except Exception as e:
             if _is_grpc_timeout(e):
                 return SandboxExecResult(
-                    stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="timeout"
+                    stdout=None,
+                    stderr=str(e),
+                    return_code=SANDBOX_RUNTIME_RETURN_CODE,
+                    error_type="timeout",
+                    timeout_scope="request",
                 )
             if _is_runtime_failure(e):
                 return SandboxExecResult(
@@ -898,7 +902,9 @@ class OpenShellProvider:
                 "but did not kill the process, which may still be running in the sandbox"
             )
             stderr = f"{result.stderr}\n{note}" if result.stderr else note
-            return SandboxExecResult(stdout=result.stdout, stderr=stderr, return_code=124, error_type="timeout")
+            return SandboxExecResult(
+                stdout=result.stdout, stderr=stderr, return_code=124, error_type="timeout", timeout_scope="command"
+            )
         return SandboxExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
 
     def _timed_exec(self, *args: Any, **kwargs: Any) -> tuple[Any, float]:

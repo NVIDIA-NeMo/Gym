@@ -285,6 +285,7 @@ def _daytona_exec_error_result(exception: BaseException) -> SandboxExecResult:
         ),
         return_code=return_code,
         error_type=error_type,
+        timeout_scope="request" if is_timeout else None,
     )
 
 

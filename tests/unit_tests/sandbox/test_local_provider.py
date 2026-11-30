@@ -222,6 +222,7 @@ async def test_timeout_kills_the_whole_process_tree(tmp_path: Path) -> None:
 
     result = await provider.exec(handle, f"(sleep 1 && touch {marker}) & sleep 30", timeout_s=0.2)
 
+    assert result.timeout_scope == "command"
     assert result.return_code == 125 and result.error_type == "timeout"
     await asyncio.sleep(2)
     assert not marker.exists(), "backgrounded child outlived the timed-out command"

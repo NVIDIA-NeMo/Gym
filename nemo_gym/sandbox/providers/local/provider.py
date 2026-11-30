@@ -158,6 +158,7 @@ class LocalProvider:
                     stderr=f"local command timed out after {timeout:g}s",
                     return_code=SANDBOX_RUNTIME_RETURN_CODE,
                     error_type="timeout",
+                    timeout_scope="command",
                 )
         return SandboxExecResult(
             stdout=stdout.decode(errors="replace"),

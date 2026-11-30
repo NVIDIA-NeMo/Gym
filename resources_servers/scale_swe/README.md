@@ -116,14 +116,16 @@ names the session for `/verify`, and `/close_session` ends it.
   `failure_kind` (`verifier_error`, `provider_unavailable` or `session_lost`) and a `failure_reason`. Masked
   results are not kept, so a retry gets a 503 that asks the caller to retry the episode. These count as no
   verdict:
-  - the capture could not reach the sandbox, or a capture command timed out or ended without an exit status
-    (nothing is graded, because an empty patch would read as a completed 0);
-  - the verifier exec ended without an exit status for a reason other than a timeout;
+  - the provider could not confirm execution of the capture command, or the sandbox failed its liveness check
+    after a confirmed command deadline;
+  - the verifier exec reported a request timeout or another provider failure;
   - the eval script exited before it reached the tests.
 
-  A verifier timeout stays a verdict, because a test the patch made hang must still score 0.
-- **A repository the agent broke scores 0.** If git itself exits non-zero on the repository the agent left,
-  the result is a completed 0 with `mask_sample: false`, and `failure_reason` names the git error. Examples
+  A verifier command timeout stays a verdict, because a test the patch made hang must still score 0.
+- **A repository the agent broke scores 0.** If git exits non-zero on the repository the agent left, or the provider
+  confirms a capture command deadline and the sandbox still answers an independent command,
+  the result is a completed 0 with `mask_sample: false`.
+  The `failure_reason` names the capture error. Examples
   are a stale `.git/index.lock` from an interrupted git command, a deleted `.git`, or a pruned base commit.
 - **Close.** A repeated close, or a close for a session that was never seeded, succeeds. A seed after a close
   is refused for `session_close_retry_window_seconds`. A close that arrives during setup fences the seed, which

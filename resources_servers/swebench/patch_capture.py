@@ -154,12 +154,12 @@ def parse_tip_candidates(listing: str, base_commit: str) -> tuple[list[TipCandid
 _TIP_LISTING_SCRIPT = """
 cd {wd} || exit 96
 base={base}
-echo "HEAD_SHA $(git rev-parse HEAD 2>/dev/null)"
-for ref in $(git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null) HEAD; do
-  sha=$(git rev-parse "$ref" 2>/dev/null) || continue
+echo "HEAD_SHA $({git} rev-parse HEAD 2>/dev/null)"
+for ref in $({git} for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null) HEAD; do
+  sha=$({git} rev-parse "$ref" 2>/dev/null) || continue
   [ "$sha" = "$base" ] && continue
-  if git merge-base --is-ancestor "$base" "$sha" 2>/dev/null; then anc=1; else anc=0; fi
-  n=$(git rev-list --count "$base..$sha" 2>/dev/null || echo 0)
+  if {git} merge-base --is-ancestor "$base" "$sha" 2>/dev/null; then anc=1; else anc=0; fi
+  n=$({git} rev-list --count "$base..$sha" 2>/dev/null || echo 0)
   echo "$ref $sha $anc $n"
 done
 exit 0
@@ -197,29 +197,57 @@ async def prepare_git_for_commits(sandbox: Any, workdir: str, log_prefix: str = 
         return
 
 
+_CAPTURE_PROBE_TIMEOUT_S = 5
+# Older repository images treat the literal "false" as a hook path. An empty value disables both forms.
+_CAPTURE_GIT = "git -c core.fsmonitor= -c core.hooksPath=/dev/null"
+
+
 class CaptureCommandError(RuntimeError):
     """A capture command failed or its execution was unavailable in the agent's sandbox.
 
     ``error_type`` is the exec result's: ``None`` when git itself failed on the repository the agent left, and set
-    (such as "timeout" or "sandbox") when execution failed at the provider boundary, even if an exit code is present.
+    (such as "timeout" or "sandbox") when the provider reports an execution failure. A confirmed command deadline
+    on a sandbox that still answers an independent command leaves execution available for grading purposes.
     """
 
-    def __init__(self, message: str, *, return_code: int | None, error_type: str | None) -> None:
+    def __init__(
+        self, message: str, *, return_code: int | None, error_type: str | None, sandbox_responded: bool = False
+    ) -> None:
         super().__init__(message)
         self.return_code = return_code
         self.error_type = error_type
+        self.execution_unavailable = (error_type is not None or not isinstance(return_code, int)) and not (
+            error_type == "timeout" and sandbox_responded
+        )
 
 
 async def _exec(sandbox: Any, command: str, *, timeout_s: int = 300) -> Any:
     result = await sandbox.exec(command, timeout_s=timeout_s)
-    if result.return_code != 0 or getattr(result, "error_type", None) is not None:
-        raise CaptureCommandError(
-            result.stderr or result.stdout or f"exit {result.return_code}",
-            return_code=result.return_code,
-            # Sandboxes are duck-typed here, and some test doubles return results without error_type.
-            error_type=getattr(result, "error_type", None),
-        )
-    return result
+    error_type = getattr(result, "error_type", None)
+    if result.return_code == 0 and error_type is None:
+        return result
+
+    message = result.stderr or result.stdout or f"exit {result.return_code}"
+    responsive = False
+    if error_type == "timeout" and getattr(result, "timeout_scope", None) == "command":
+        # A later successful request cannot establish that the earlier request ever reached the command.
+        # Check liveness only when the provider has evidence that the capture actually ran to its deadline.
+        try:
+            async with asyncio.timeout(_CAPTURE_PROBE_TIMEOUT_S):
+                probe = await sandbox.exec("true", cwd="/", timeout_s=_CAPTURE_PROBE_TIMEOUT_S)
+            responsive = probe.return_code == 0 and getattr(probe, "error_type", None) is None
+        except Exception as exc:
+            raise CaptureCommandError(
+                f"{message}; sandbox liveness check failed: {exc}",
+                return_code=result.return_code,
+                error_type=error_type,
+            ) from exc
+        if responsive:
+            message = f"capture timed out on a responsive sandbox: {message}"
+
+    raise CaptureCommandError(
+        message, return_code=result.return_code, error_type=error_type, sandbox_responded=responsive
+    )
 
 
 async def capture_model_patch(
@@ -249,13 +277,14 @@ async def capture_model_patch(
     pristine_dirs = tuple(p.rstrip("/") for p in pristine_untracked if p.endswith("/"))
 
     # Working-tree state, read before `add -N` touches the index.
-    status = await _exec(sandbox, f"git -C {wd} status --porcelain --untracked-files=all")
+    git = f"{_CAPTURE_GIT} -C {wd}"
+    status = await _exec(sandbox, f"{git} status --porcelain --untracked-files=all")
     untracked = [ln[3:].strip() for ln in (status.stdout or "").splitlines() if ln.startswith("??")]
     cap.worktree_dirty = any(ln.strip() and not ln.startswith("??") for ln in (status.stdout or "").splitlines())
     cap.untracked_files = len([p for p in untracked if p not in pristine_untracked])
 
     # Committed work.
-    listing = await _exec(sandbox, _TIP_LISTING_SCRIPT.format(wd=wd, base=base))
+    listing = await _exec(sandbox, _TIP_LISTING_SCRIPT.format(git=_CAPTURE_GIT, wd=wd, base=base))
     candidates, head_sha = parse_tip_candidates(listing.stdout or "", base_commit)
     tip = select_tip(candidates, head_sha)
     committed_patch = ""
@@ -263,14 +292,17 @@ async def capture_model_patch(
         cap.tip_commit, cap.branch, cap.commits = tip.sha, tip.ref, tip.commits_since_base
         if not tip.is_descendant:
             cap.warnings.append(f"tip {tip.sha[:12]} ({tip.ref}) does not descend from base; history was rewritten")
-        diff = await _exec(sandbox, f"git -C {wd} --no-pager diff {base} {shlex.quote(tip.sha)}")
+        diff = await _exec(sandbox, f"{git} --no-pager diff --no-ext-diff --no-textconv {base} {shlex.quote(tip.sha)}")
         committed_patch = drop_sections_under(_clean(diff.stdout or ""), pristine_dirs)
     cap.committed_patch_bytes = len(committed_patch.encode("utf-8", errors="replace"))
 
     # Working tree vs base; intent-to-add so new files appear. Diagnostic only in `committed` mode,
     # so a failure there must not throw away a committed patch that was already captured.
     try:
-        diff = await _exec(sandbox, f"git -C {wd} add -N . && git -C {wd} --no-pager diff {base}")
+        diff = await _exec(
+            sandbox,
+            f"{git} add -N . && {git} --no-pager diff --no-ext-diff --no-textconv {base}",
+        )
         worktree_patch = _clean(diff.stdout or "")
     except RuntimeError as exc:
         if mode == "committed" and tip is not None:

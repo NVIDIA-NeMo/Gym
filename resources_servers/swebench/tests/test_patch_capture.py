@@ -133,7 +133,9 @@ async def test_committed_mode_diffs_base_to_branch_tip():
     cap = await capture_model_patch(sb, "/repo", BASE, mode="committed")
     assert cap.patch == COMMITTED_DIFF and cap.source == "committed"
     assert cap.tip_commit == C2 and cap.branch == "fix-123" and cap.commits == 3 and cap.warnings == []
-    assert any(f"--no-pager diff {BASE} {C2}" in c for c in sb.commands)
+    assert any(f"--no-pager diff --no-ext-diff --no-textconv {BASE} {C2}" in c for c in sb.commands)
+    assert all("-c core.fsmonitor= -c core.hooksPath=/dev/null" in cmd for cmd in sb.commands)
+    assert all("--no-ext-diff --no-textconv" in cmd for cmd in sb.commands if "--no-pager diff" in cmd)
 
 
 @pytest.mark.asyncio
@@ -210,6 +212,42 @@ async def test_failed_command_error_says_whether_git_or_the_provider_failed(erro
     assert isinstance(error.value, RuntimeError) and str(error.value) == "fatal: index.lock exists"
     assert error.value.return_code == 128
     assert error.value.error_type == (None if error_type == "absent" else error_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe", "unavailable"),
+    [
+        (SimpleNamespace(return_code=0, error_type=None), False),
+        (SimpleNamespace(return_code=0, error_type="sandbox"), True),
+        (SimpleNamespace(return_code=124, error_type="timeout"), True),
+        (OSError("provider unavailable"), True),
+    ],
+)
+async def test_capture_deadline_checks_execution_outside_the_repository(probe, unavailable):
+    calls = []
+
+    class Sandbox:
+        async def exec(self, command, **kwargs):
+            calls.append((command, kwargs))
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    stdout="",
+                    stderr="capture deadline",
+                    return_code=124,
+                    error_type="timeout",
+                    timeout_scope="command",
+                )
+            if isinstance(probe, Exception):
+                raise probe
+            return probe
+
+    with pytest.raises(CaptureCommandError) as caught:
+        await capture_model_patch(Sandbox(), "/repo", BASE)
+    assert len(calls) == 2
+    assert calls[1] == ("true", {"cwd": "/", "timeout_s": patch_capture._CAPTURE_PROBE_TIMEOUT_S})
+    assert caught.value.error_type == "timeout"
+    assert caught.value.execution_unavailable is unavailable
 
 
 @pytest.mark.asyncio

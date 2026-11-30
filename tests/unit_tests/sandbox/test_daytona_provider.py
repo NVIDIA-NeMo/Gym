@@ -556,6 +556,7 @@ async def test_exec_maps_daytona_command_error_to_sandbox_result(fake_daytona_mo
     assert result.error_type == "timeout"
     assert result.stderr is not None
     assert "HTTP request timed out before Daytona returned a response" in result.stderr
+    assert result.timeout_scope == "request"
     assert "The command may not have run" in result.stderr
 
 
@@ -574,6 +575,7 @@ async def test_exec_maps_daytona_command_timeout_to_timeout_result(fake_daytona_
     assert result.error_type == "timeout"
     assert result.stderr is not None
     assert "command execution timeout" in result.stderr
+    assert result.timeout_scope == "request"
 
 
 async def test_exec_retries_empty_daytona_command_error_when_enabled(

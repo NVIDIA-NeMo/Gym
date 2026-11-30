@@ -485,15 +485,9 @@ class ScaleSWEResourcesServer(SimpleResourcesServer):
                     drop_sections=drop_patch_sections,
                 )
             except CaptureCommandError as error:
-                if error.error_type is None:
-                    # Git itself exited non-zero on the repository the agent left, such as a stale .git/index.lock
-                    # from an interrupted git command, a deleted .git, or a pruned base commit.
-                    raise _UnreadablePatchError(
-                        f"Failed to extract model patch: git exited {error.return_code}: {error}"
-                    ) from error
-                # The provider ended the command without an exit status. A timeout counts as infrastructure too:
-                # it can come from an overloaded sandbox as well as from the repository, and only a git exit is
-                # evidence about the repository.
+                if not error.execution_unavailable:
+                    reason = f"git exited {error.return_code}: {error}" if error.error_type is None else str(error)
+                    raise _UnreadablePatchError(f"Failed to extract model patch: {reason}") from error
                 raise _PatchCaptureError(
                     VERIFIER_ERROR, f"Failed to extract model patch ({error.error_type}): {error}"
                 ) from error
