@@ -70,8 +70,20 @@ interrupted by session close returns HTTP 409 to a caller whose request was not 
 budget is a time limit, not a retryable model or provider outage. When the supervisor confirms that it stopped the
 worker at the deadline, the work the worker saved (the result it publishes when stopped, or else its last checkpoint) is returned as an
 `incomplete` response with the `timeout_exceeded` reason, and the environment grades the task as it stands, as it does
-for other harnesses' wall-time limits. A deadline that left no saved response, or evidence that could not be read in
-full, stays an ungraded, non-retryable execution failure. A checkpoint recovered after any other worker exit remains
-available for failure inspection and never authorizes grading. Transient artifact
+for other harnesses' wall-time limits. A result file the sandbox provider reports as not found, beside a checkpoint
+it serves, is a missing result, so the checkpoint is graded.
+
+A worker that ran and then ended in a failure is returned as a `failed` response that carries its cause, and the
+environment's `agent_outcome_policy` decides whether the task is graded, run again or failed:
+
+- `agent_limit`: a deadline whose work cannot be returned as a time limit, because nothing was saved or the
+  evidence could not be read in full. The response has no output when nothing was saved.
+- `agent_run_error`: a worker that was killed (an exit code above 128), that exited unsuccessfully after saving
+  work, or that published its own error, other than a dependency outage, after saving work.
+
+The shared policy grades `agent_limit` and fails `agent_run_error` without grading or repeating it; a deployment
+maps `agent_run_error` to `verify` or `retry` in `agent_outcome_policy.by_failure_kind`. A worker that ended on its
+own without saved work may never have started its task and stays an error, and a dependency outage stays an
+HTTP 503. A checkpoint is the response of such a failed run; it is never returned as a completed one. Transient artifact
 transfer failures receive one retry within the existing capture deadline. Worker startup and supervisor failures
 retain up to 2,000 characters of output-log diagnostics after artifact capture.
