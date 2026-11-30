@@ -45,4 +45,6 @@ run:
     ++r2e_gym_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.datasets=[] \
     ++input_jsonl_fpath=data/swe_20261118.jsonl \
     ++num_repeats=8 \
+    ++retain_results_in_memory=false \
+    ++disable_aggregation=true \
     ++num_samples_in_parallel=${num_samples_in_parallel}

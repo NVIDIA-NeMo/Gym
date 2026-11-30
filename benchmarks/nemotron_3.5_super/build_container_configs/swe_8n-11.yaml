@@ -57,6 +57,7 @@ num_samples_in_parallel: 5120
 
 run:
   env:
+    _copy: shared_run_warmup_env_vars
     EXPERIMENT_NAME: swe_8n-11/super_3.5_GA-BF16-p6d6-rewardprofiling
     SBATCH_TIMELIMIT: "04:00:00"
   args: |
