@@ -240,6 +240,10 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     ENVIRONMENT_ROUTING_MODE_KEY_NAME,
 ]
 
+# The keys of a sandbox block that are settings, not providers: every other key names a provider, as the sandbox
+# layer reads the block (`nemo_gym.sandbox.config.SANDBOX_BLOCK_RESERVED_KEYS`; a test keeps the two equal).
+SANDBOX_BLOCK_SETTINGS_KEYS = frozenset({"default_metadata", "volume_sources", "owner_concurrency"})
+
 AGENT_SERVER_TYPE_KEY_NAME = "responses_api_agents"
 # The field an environment server names its agent in.
 AGENT_SERVER_REF_KEY_NAME = "agent_server"
@@ -1378,6 +1382,31 @@ the check."""
         return held
 
     @staticmethod
+    def _keep_only_selected_sandbox_provider(global_config_dict: DictConfig, selected: DictConfig) -> None:
+        """Drop from each sandbox block `--sandbox` selected the providers that env.yaml or the command line added.
+
+        A sandbox block holds exactly one provider, and resolving one with two fails when an agent first creates
+        a sandbox, after the servers are up. `--sandbox` is the more specific choice, so it wins, with a warning.
+        """
+        for block_name, selected_block in selected.items():
+            block = global_config_dict.get(block_name)
+            if not isinstance(block, DictConfig) or not isinstance(selected_block, DictConfig):
+                continue
+            dropped = sorted(
+                str(key) for key in block if key not in SANDBOX_BLOCK_SETTINGS_KEYS and key not in selected_block
+            )
+            for key in dropped:
+                # Deleted, not popped: a pop resolves the value, and one given as an interpolation may not resolve.
+                del block[key]
+            if dropped:
+                kept = ", ".join(sorted(str(key) for key in selected_block if key not in SANDBOX_BLOCK_SETTINGS_KEYS))
+                logger.warning(
+                    f"--sandbox selected the {kept} provider for the `{block_name}` block, so the settings env.yaml "
+                    f"or the command line give for another provider are ignored: "
+                    f"{', '.join(f'{block_name}.{key}' for key in dropped)}"
+                )
+
+    @staticmethod
     def _apply_held_agent_override(
         held_agent_overrides: Optional[DictConfig], name: str, agent_type: str, composed: DictConfig
     ) -> None:
@@ -1873,6 +1902,9 @@ For example, on the command line:
                     )
                 selected_agent = selected_instances[0].name
 
+        # The provider config `--sandbox` loaded for a run that composes its servers from configs.
+        selected_sandbox_config_path = cli_global_config_dict.pop("_selected_sandbox_config", None)
+
         # Command line overrides function input.
         initial_global_config_dict = OmegaConf.create(parse_config.initial_global_config_dict or dict())
         global_config_dict: DictConfig = OmegaConf.merge(initial_global_config_dict, cli_global_config_dict)
@@ -1904,6 +1936,70 @@ Pass each config with --config (it builds the list for you), e.g.:
         # overrides them; siblings in listed order, so a later one overrides earlier.
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
 
+        if selected_sandbox_config_path:
+            # The selected provider takes the place of the provider in the blocks of the same name that the
+            # agent selection loads, such as a harness's benchmark profile: a sandbox block holds exactly one
+            # provider, so merging two would leave a block no agent can resolve. The blocks' other settings stay,
+            # and so do the settings a config file gives for the selected provider. A block whose only provider
+            # is already the selected one is left as the configs wrote it, so naming the provider a workload
+            # already runs on changes nothing. env.yaml and the command line still override the result; another
+            # provider they configure is dropped after the merge (`_keep_only_selected_sandbox_provider`).
+            selected_sandbox_config = _load_config_yaml(selected_sandbox_config_path)
+            # Only the sandbox blocks that the agent selection itself loads are the selected agent's to
+            # create sandboxes with. Any other block belongs to the workload, which runs as its configs wrote it.
+            # A workload server that names the same block shares it, so it gets the selected provider too.
+            agent_blocks = (
+                OmegaConf.merge(*self.load_extra_config_paths([selected_config_path])[1])
+                if selected_config_path
+                else DictConfig({})
+            )
+            for block_name in [name for name in selected_sandbox_config if name not in agent_blocks]:
+                selected_sandbox_config.pop(block_name)
+                logger.warning(
+                    f"--sandbox is ignored: without a task TARGET it chooses the provider of the `{block_name}` "
+                    "block that an --agent-type selection loads, and this run loads none."
+                )
+            # What `_keep_only_selected_sandbox_provider` holds each block to, kept apart from the config merged
+            # below, which leaves out a block that already resolves to the selected provider alone.
+            selected_sandbox_blocks = OmegaConf.create(OmegaConf.to_container(selected_sandbox_config, resolve=False))
+            loaded_blocks = OmegaConf.merge(*extra_configs) if extra_configs else DictConfig({})
+            for block_name, selected_block in list(selected_sandbox_config.items()):
+                selected_providers = {str(key) for key in selected_block if key not in SANDBOX_BLOCK_SETTINGS_KEYS}
+                loaded_block = loaded_blocks.get(block_name)
+                loaded_providers = (
+                    {str(key) for key in loaded_block if key not in SANDBOX_BLOCK_SETTINGS_KEYS}
+                    if isinstance(loaded_block, DictConfig)
+                    else set()
+                )
+                if loaded_providers == selected_providers:
+                    selected_sandbox_config.pop(block_name)
+                    continue
+                replaced: list[str] = []
+                for extra_config in extra_configs:
+                    block = extra_config.get(block_name)
+                    if not isinstance(block, DictConfig):
+                        continue
+                    # Read and rewritten without resolving: a value may be an interpolation that only resolves
+                    # once every config is merged.
+                    settings_by_key = OmegaConf.to_container(block, resolve=False)
+                    for key in [key for key in settings_by_key if key not in SANDBOX_BLOCK_SETTINGS_KEYS]:
+                        settings = settings_by_key.pop(key)
+                        if key not in selected_providers:
+                            replaced.append(f"{block_name}.{key}")
+                        elif isinstance(settings, dict):
+                            # A config file's settings for the selected provider win over the provider's defaults.
+                            selected_block[key] = OmegaConf.merge(selected_block[key], OmegaConf.create(settings))
+                        elif settings is not None:
+                            selected_block[key] = settings
+                    extra_config[block_name] = OmegaConf.create(settings_by_key)
+                if replaced:
+                    logger.warning(
+                        f"--sandbox replaced the provider of the `{block_name}` block with "
+                        f"{', '.join(sorted(selected_providers))}, so the settings the loaded configs give for the "
+                        f"replaced provider no longer apply: {', '.join(sorted(set(replaced)))}"
+                    )
+            extra_configs.append(selected_sandbox_config)
+
         # Dot env overrides previous configs
         extra_configs.append(dotenv_extra_config)
 
@@ -1932,6 +2028,8 @@ Pass each config with --config (it builds the list for you), e.g.:
         # missing-value check below (it removes the unbound agent instance that still carries '???').
         # NOTE(martas): this is the logic for legacy config structure. after migration
         # to environment servers, this should be updated.
+        if selected_sandbox_config_path:
+            self._keep_only_selected_sandbox_provider(global_config_dict, selected_sandbox_blocks)
         self.compose_unbound_agent(global_config_dict, held_agent_overrides, selected_agent=selected_agent)
         global_config_dict = OmegaConf.merge(global_config_dict, held_agent_overrides)
 
