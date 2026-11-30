@@ -1,0 +1,30 @@
+name: moldraft
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: other
+description: MolDraft -- build the 3D structure (every atom) a 2D chemical drawing depicts, with RDKit and xTB in a
+  sandbox, scored by the released MolDraft verifier (arXiv:2611.25041)
+modality: multimodal
+licensing: unknown
+authors:
+- cmunley1
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+resources_server: moldraft
+agent_server: simple_agent
+datasets:
+- name: moldraft
+  type: benchmark
+  jsonl_fpath: benchmarks/moldraft/data/moldraft_benchmark.jsonl
+  prepare_script: benchmarks/moldraft/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: prepared
+lifecycle: active

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Render an XYZ file as a labelled ball-and-stick picture (runs inside the agent sandbox, matplotlib only).
+"""Render an XYZ file as a labelled ball-and-stick picture (runs inside the box, matplotlib only).
 
 usage: python render_xyz.py XYZ STATE_JSON OUT_PNG LEFT_RIGHT_DEG UP_DOWN_DEG RESET(0|1)
 The view is a rotation matrix kept in STATE_JSON, so each call turns the molecule relative to the last view.

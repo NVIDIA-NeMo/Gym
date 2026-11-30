@@ -1,128 +1,99 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MolDraft: build the 3D structure that a 2D chemical drawing depicts. Evaluation only.
+"""MolDraft: build the 3D structure a 2D drawing depicts, scored by the released MolDraft verifier.
 
-The agent works in its own sandbox through four tools named as in the MolDraft paper (view_png_file, bash_kernel,
-view_molecule, constraint_xtb). The implementations are Gym's own. Verification copies the agent's answer.xyz out as
-bytes and scores it in a fresh grading sandbox, the only place the reference structure and the released verifier are
-sent. Both sandboxes start with no network, and startup refuses any provider but OpenSandbox over verified HTTPS with
-packet-level egress enforcement, so neither model-written commands nor grading code run on the host.
-
-Not runnable yet. The loop that chooses tool calls, holds the model connection and dispatches the calls must run in
-OpenSandbox as well, and no boxed agent runtime has been integrated with these tools: ``BOXED_AGENT_RUNTIMES`` is
-empty. Until one is, startup refuses every ``agent_runtime`` and every tool call is refused before it reaches a
-sandbox, so a host loop such as ``simple_agent`` cannot dispatch.
+The agent works in an OpenSandbox box through four tools named and described as in the MolDraft paper (view_png_file,
+bash_kernel, view_molecule, constraint_xtb), with the argument names and result formats of the released session
+records. The implementations are ours. Image results come back under "tool_output_images", which simple_agent sends
+to the model as images after the turn's tool outputs. verify() copies answer.xyz out and scores it in a grading box,
+never the agent's, so nothing the agent changed in its own box can touch the verdict.
 """
 
+import asyncio
 import base64
-import hashlib
+import io
 import json
 import logging
 import posixpath
 import shlex
+import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import Any, Literal, Optional, Union
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field_validator
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.core import PROVIDER_UNAVAILABLE, TOOL_OUTPUT_IMAGES_KEY, VERIFIER_ERROR, ToolOutputImage
-from nemo_gym.sandbox import AsyncSandbox, SandboxConfig, SandboxExecResult, resolve_provider_config, upload_bytes
+from nemo_gym.config import get_global_config_dict
+from nemo_gym.core import TOOL_OUTPUT_IMAGES_KEY
+from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
+    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    ResourcesSeedRejectedError,
-    ResourcesSessionLostError,
-    ReverifyMode,
     SimpleResourcesServer,
-    lost_session_verification,
-)
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import VerifierFixture
-from resources_servers.moldraft.cases import PINNED_SHA256, VERIFIER_PATH, MolDraftTask, registered_cases
-from resources_servers.moldraft.verifier_fixture import (
-    FIXTURE_CASES_PATH,
-    create_fixture_server,
-    fixture_request_model,
-    invoke_fixture,
 )
 
 
 LOGGER = logging.getLogger(__name__)
 HERE = Path(__file__).parent
-# Agent runtimes that run the loop and its model connection in OpenSandbox and are smoke-tested with these tools.
-BOXED_AGENT_RUNTIMES: frozenset[str] = frozenset()
-RENDER_SCRIPT = "/tmp/.moldraft_render_xyz.py"
 TIMEOUT_EXIT_CODES = (124, 137)
-# The tool error format of MolDraft's released session records.
+RENDER_IN_BOX = "/tmp/.moldraft_render_xyz.py"
+# Tool-result formats as they appear in MolDraft's released session records.
 TOOL_ERROR = "Error: {error!r}\n Please fix your mistakes."
 
 
-class MolDraftResourcesServerConfig(BaseResourcesServerConfig):
-    sandbox_provider: str = "sandbox"
-    image: str = Field(description="The sandbox image built from this directory's Dockerfile, pinned by digest")
-    data_dir: str = Field(description="Absolute path of the local MolDraft-data copy, the source of registered cases")
-    source_sha256: dict[str, str] = Field(
-        default_factory=lambda: dict(PINNED_SHA256),
-        description="SHA-256 of each data_dir file the registered cases and the verifier are read from",
-    )
-    agent_runtime: str | None = Field(
-        default=None, description="The boxed agent runtime that runs the episode loop, one of BOXED_AGENT_RUNTIMES"
-    )
-    agent_sandbox: SandboxConfig
-    grader_sandbox: SandboxConfig
+class MolDraftConfig(BaseResourcesServerConfig):
+    sandbox_provider: Union[str, dict[str, Any]] = "sandbox"
+    image: str
+    # SandboxSpec fields other than image: ttl_s, ready_timeout_s, resources, provider_options (deny-all egress).
+    sandbox_spec: dict[str, Any] = Field(default_factory=dict)
+    # The directory row paths (png, reference) are relative to: a MolDraft-data checkout or a generated set.
+    # A relative data_dir is taken from the Gym root (servers run in their own directory).
+    data_dir: str
+    # The released verifier, structure_verifier.py v18. Default: benchmark/ in data_dir (a MolDraft-data checkout).
+    verifier_file: Optional[str] = None
     workspace_dir: str = "/workspace"
-    # MolDraft does not publish these limits for its own tools.
+    # Not published for MolDraft's own tools, so these are ours.
     bash_timeout_s: int = 120
-    # Every read out of a sandbox is cut in the sandbox, so the host never receives more than these.
-    bash_max_bytes: int = 150_000
+    bash_max_chars: int = 150_000
+    max_image_edge: Optional[int] = None
     max_file_bytes: int = 20_000_000
-    # The paper's whole-case verification limit, covering both xTB runs.
-    verify_timeout_s: int = 300
-    inconclusive_verification_retries: int = 2
+    verify_timeout_s: int = 300  # the paper's per-case verification limit
+    inconclusive_verification_retries: int = 2  # fresh grading boxes after a box or provider failure
+    # Grading boxes are reused, one verification at a time each: starting a box per verify is slow under load.
+    grading_pool_size: int = 16
     exec_grace_s: float = 60.0
-    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNSUPPORTED
-
-    @field_validator("agent_sandbox", "grader_sandbox")
-    @classmethod
-    def _isolated(cls, block: SandboxConfig) -> SandboxConfig:
-        if block.network != "no_network" or block.ttl_s is None:
-            raise ValueError("moldraft sandboxes need network: no_network and a ttl_s")
-        return block
-
-    @field_validator("data_dir")
-    @classmethod
-    def _absolute(cls, data_dir: str) -> str:
-        if not Path(data_dir).is_absolute():
-            raise ValueError(f"data_dir must be an absolute path, got {data_dir!r}")
-        return data_dir
+    idle_timeout_s: float = 3600.0
 
 
 class MolDraftSeedRequest(BaseSeedSessionRequest):
     model_config = ConfigDict(extra="allow")
-    verifier_metadata: MolDraftTask
+    verifier_metadata: dict[str, Any]
 
 
 class MolDraftVerifyRequest(BaseVerifyRequest):
     model_config = ConfigDict(extra="allow")
-    verifier_metadata: MolDraftTask
+    verifier_metadata: dict[str, Any]
 
 
 class MolDraftVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
-    flag: str
-    evaluation_completed: bool
-    verification: dict[str, JsonValue] = Field(default_factory=dict)
+    flag: str = ""
+    evaluation_completed: bool = True
+    verification: dict[str, Any] = Field(default_factory=dict)
     n_tool_calls: int = 0
-    verify_ms: float = 0.0
+    episode_s: float = 0.0
+    verify_s: float = 0.0
+    box_id: Optional[str] = None
 
 
 class PngRequest(BaseModel):
@@ -149,76 +120,55 @@ class ConstraintXtbRequest(BaseModel):
     input_xyz: str
     output_xyz: str
     gfn_method: Literal["gfn0", "gfn1", "gfn2", "gfnff"] = "gfn2"
-    ncores: int = Field(default=4, ge=1, le=64)
-    charge: int | None = None
-    uhf: int | None = None
-    force_constant: float | None = None
-    distance_constraints: list[Constraint] | None = None
-    angle_constraints: list[Constraint] | None = None
-    dihedral_constraints: list[Constraint] | None = None
+    ncores: int = 4
+    charge: Optional[int] = None
+    uhf: Optional[int] = None
+    force_constant: Optional[float] = None
+    distance_constraints: Optional[list[Constraint]] = None
+    angle_constraints: Optional[list[Constraint]] = None
+    dihedral_constraints: Optional[list[Constraint]] = None
 
 
-class SandboxError(RuntimeError):
-    """The sandbox or its provider failed, not the agent."""
+class BoxError(RuntimeError):
+    """The box or its provider failed, not the agent."""
 
 
 @dataclass
-class _Episode:
-    task: MolDraftTask
-    tool_calls: int = 0
-    sandbox_error: str | None = None
+class Episode:
+    meta: dict[str, Any]
+    box: Optional[AsyncSandbox] = None
+    infra_error: Optional[str] = None
+    n_tool_calls: int = 0
+    started: float = field(default_factory=time.monotonic)
+    last_used: float = field(default_factory=time.monotonic)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-class UnboxedAgentLoopError(RuntimeError):
-    """The episode's agent loop is not a boxed runtime that may dispatch these tools."""
+def png_data_url(raw: bytes, max_edge: Optional[int]) -> str:
+    """A PNG data URL, shrunk to max_edge on its longest side when a cap is set."""
+    if max_edge:
+        with Image.open(io.BytesIO(raw)) as im:
+            if max(im.size) > max_edge:
+                im.thumbnail((max_edge, max_edge))
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                raw = buf.getvalue()
+    return "data:image/png;base64," + base64.b64encode(raw).decode()
 
 
-def check_agent_runtime(runtime: str | None) -> None:
-    """Refuse an agent runtime unless it runs the loop and its model connection in OpenSandbox.
-
-    The tools run model-written commands, so a loop on the host, such as ``simple_agent``, or one left unnamed, may
-    not dispatch them. No boxed runtime is supported yet, so every value is refused.
-    """
-    if runtime not in BOXED_AGENT_RUNTIMES:
-        raise UnboxedAgentLoopError(
-            f"moldraft has no supported boxed agent runtime ({runtime!r} is not one of "
-            f"{sorted(BOXED_AGENT_RUNTIMES)}), so it does not run episodes: see resources_servers/moldraft/README.md"
-        )
-
-
-def check_isolated_provider(provider_config: Mapping[str, object]) -> None:
-    """Refuse a provider that is not OpenSandbox over verified HTTPS with packet-level egress enforcement.
-
-    The agent's tools run model-written code and grading runs the verifier: neither may fall back to the host, cross
-    an unverified connection, or start where a deny-all egress policy is not enforced.
-    """
-    ((name, options),) = provider_config.items()
-    if name != "opensandbox":
-        raise ValueError(f"moldraft runs its agent and grading sandboxes only on OpenSandbox, not {name!r}")
-    options = options if isinstance(options, Mapping) else {}
-    connection = options.get("connection") or {}
-    domain = str(connection.get("domain") or "")
-    protocol = domain.partition("://")[0] if "://" in domain else connection.get("protocol")
-    if str(protocol).lower() != "https" or connection.get("tls_verify") is not True:
-        raise ValueError("moldraft needs the OpenSandbox connection over https with tls_verify: true")
-    if (options.get("networking") or {}).get("enforces_network_policy") is not True:
-        raise ValueError(
-            "moldraft needs networking.enforces_network_policy: true, declared only for a deployment that enforces "
-            "egress policy at the packet level"
-        )
-
-
-def image_reply(raw: bytes) -> str | None:
-    """The tool reply that shows ``raw`` to the model as an image, or None when it is no PNG, JPEG, GIF or WebP."""
-    try:
-        image = ToolOutputImage(image_url="data:image/png;base64," + base64.b64encode(raw).decode())
-    except ValueError:
-        return None
-    return json.dumps({"result": "[image]", TOOL_OUTPUT_IMAGES_KEY: [image.model_dump(exclude_none=True)]})
+def cut_middle(text: str, limit: int) -> str:
+    """Keep the head and tail of a long output, marked the way MolDraft's records show (4 characters a token)."""
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    return (
+        f"{text[:head]}\n\n[... OMITTED ~{(len(text) - limit) // 4} TOKENS ...]\n\n{text[-(limit - head) :]}"
+        "\n\n\n[HINT] Output was large. Narrow your grep (tighter line range/pattern)."
+    )
 
 
 def xcontrol(body: ConstraintXtbRequest) -> str:
-    """The xTB ``$constrain`` block for the request's constraints, with xTB's 1-based atom numbers."""
+    """The xTB $constrain block (xtb-docs "Detailed input"), 1-based atom numbers."""
     lines = ["$constrain"]
     if body.force_constant is not None:
         lines.append(f"  force constant={body.force_constant}")
@@ -227,224 +177,236 @@ def xcontrol(body: ConstraintXtbRequest) -> str:
         ("angle", body.angle_constraints),
         ("dihedral", body.dihedral_constraints),
     ):
-        for constraint in items or []:
-            lines.append(f"  {kind}: {', '.join(str(i + 1) for i in constraint.atoms)}, {constraint.value}")
+        for c in items or []:
+            lines.append(f"  {kind}: {', '.join(str(i + 1) for i in c.atoms)}, {c.value}")
     return "\n".join([*lines, "$end", ""])
 
 
-def _agent_key(session_id: str) -> str:
-    return f"{session_id}/agent"
-
-
 class MolDraftResourcesServer(SimpleResourcesServer):
-    config: MolDraftResourcesServerConfig
-    seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = MolDraftSeedRequest
-    owned_sandbox_blocks: ClassVar[Mapping[str, str]] = {
-        "agent_sandbox": "sandbox_provider",
-        "grader_sandbox": "sandbox_provider",
-    }
-    _episodes: dict[str, _Episode] = PrivateAttr(default_factory=dict)
-    _cases: dict[str, MolDraftTask] | None = PrivateAttr(default=None)
+    config: MolDraftConfig
+    _episodes: dict[str, Episode] = PrivateAttr(default_factory=dict)
+    _provider: Any = PrivateAttr(default=None)
+    _idle_graders: list[AsyncSandbox] = PrivateAttr(default_factory=list)
+    _grader_slots: Optional[asyncio.Semaphore] = PrivateAttr(default=None)
+
+    @property
+    def _data(self) -> Path:
+        return HERE.parents[1] / self.config.data_dir  # an absolute data_dir stays as it is
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
-        for tool in (self.view_png_file, self.bash_kernel, self.view_molecule, self.constraint_xtb):
-            app.post(f"/{tool.__name__}")(tool)
+        for name in ("view_png_file", "bash_kernel", "view_molecule", "constraint_xtb", "close_session"):
+            app.post(f"/{name}")(getattr(self, name))
+        inner = app.router.lifespan_context
+
+        async def lifespan(app: FastAPI):
+            reaper = asyncio.create_task(self._reap_idle())
+            try:
+                async with inner(app) as state:
+                    yield state
+            finally:
+                reaper.cancel()
+                await asyncio.gather(*(self._close(sid) for sid in list(self._episodes)), return_exceptions=True)
+                await asyncio.gather(*(self._stop(box) for box in self._idle_graders), return_exceptions=True)
+
+        app.router.lifespan_context = asynccontextmanager(lifespan)
         return app
 
-    def check_sandbox_provider(self) -> None:
-        check_agent_runtime(self.config.agent_runtime)
-        check_isolated_provider(resolve_provider_config(self.config.sandbox_provider, self._global_config()))
-        super().check_sandbox_provider()
+    # ----- boxes -----
 
-    def _data_file(self, relative: str) -> bytes:
-        return (Path(self.config.data_dir) / relative).read_bytes()
+    async def _start_box(self) -> AsyncSandbox:
+        if self._provider is None:
+            sp = self.config.sandbox_provider
+            self._provider = create_provider(
+                resolve_provider_config(sp, None if isinstance(sp, dict) else get_global_config_dict())
+            )
+        spec = SandboxSpec(image=self.config.image, workdir=self.config.workspace_dir, **self.config.sandbox_spec)
+        box = AsyncSandbox(self._provider, spec, owns_provider=False)
+        try:
+            await box.start()
+            await self._exec(box, f"mkdir -p {shlex.quote(self.config.workspace_dir)}", 60)
+        except BaseException as e:
+            await self._stop(box)
+            raise BoxError(f"box start failed: {type(e).__name__}: {e}") from e
+        return box
+
+    async def _stop(self, box: Optional[AsyncSandbox]) -> None:
+        if box is not None:
+            try:
+                await box.stop()
+            except Exception:  # noqa: BLE001  the TTL is the backstop
+                LOGGER.exception("moldraft: box stop failed")
+
+    async def _exec(self, box: AsyncSandbox, script: str, timeout_s: float):
+        try:
+            result = await box.exec(script, cwd=self.config.workspace_dir, timeout_s=timeout_s)
+        except Exception as e:  # noqa: BLE001  transport or provider failure is infra
+            raise BoxError(f"exec failed: {type(e).__name__}: {e}") from e
+        if result.error_type is not None:
+            raise BoxError(f"exec error_type={result.error_type}: {(result.stderr or '')[-500:]}")
+        return result
+
+    async def _put(self, box: AsyncSandbox, data: bytes, target: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="moldraft-") as tmp:
+            (Path(tmp) / "f").write_bytes(data)
+            try:
+                await box.upload(Path(tmp) / "f", target)
+            except Exception as e:  # noqa: BLE001
+                raise BoxError(f"upload failed: {type(e).__name__}: {e}") from e
+
+    async def _get(self, box: AsyncSandbox, source: str) -> Optional[bytes]:
+        """A regular file's bytes, None when it is missing or over max_file_bytes."""
+        q = shlex.quote(source)
+        size = (await self._exec(box, f"[ -f {q} ] && wc -c < {q} || echo -1", 60)).stdout.strip()
+        if int(size or -1) < 0 or int(size) > self.config.max_file_bytes:
+            return None
+        with tempfile.TemporaryDirectory(prefix="moldraft-") as tmp:
+            try:
+                await box.download(source, Path(tmp) / "f")
+            except Exception as e:  # noqa: BLE001
+                raise BoxError(f"download failed: {type(e).__name__}: {e}") from e
+            return (Path(tmp) / "f").read_bytes()
+
+    # ----- session -----
+
+    async def seed_session(self, request: Request, body: MolDraftSeedRequest) -> BaseSeedSessionResponse:
+        sid = request.session[SESSION_ID_KEY]
+        await self._close(sid)
+        ep = self._episodes[sid] = Episode(meta=body.verifier_metadata)
+        try:
+            ep.box = await self._start_box()
+            png = (self._data / ep.meta["png"]).read_bytes()
+            await self._put(ep.box, png, self._path(ep.meta["png_name"]))
+            await self._put(ep.box, (HERE / "render_xyz.py").read_bytes(), RENDER_IN_BOX)
+        except (BoxError, OSError) as e:  # a box failure, or a row whose drawing is missing on this host
+            ep.infra_error = str(e)  # tools answer with an error and verify masks the episode
+            LOGGER.error("moldraft: seed failed for %s: %s", ep.meta.get("case_id"), e)
+        return BaseSeedSessionResponse()
+
+    async def close_session(self, request: Request) -> PlainTextResponse:
+        await self._close(request.session.get(SESSION_ID_KEY, ""))
+        return PlainTextResponse("")
+
+    async def _close(self, sid: str) -> None:
+        ep = self._episodes.pop(sid, None)
+        if ep is not None:
+            async with ep.lock:
+                await self._stop(ep.box)
+                ep.box = None
+
+    async def _reap_idle(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            now = time.monotonic()
+            for sid in [s for s, ep in self._episodes.items() if now - ep.last_used > self.config.idle_timeout_s]:
+                LOGGER.warning("moldraft: stopping box of idle session %s", sid)
+                await self._close(sid)
 
     def _path(self, relative: str) -> str:
         return posixpath.normpath(posixpath.join(self.config.workspace_dir, relative.strip()))
 
-    # ----- session state -----
-
-    def has_session_state(self, session_id: str) -> bool:
-        return session_id in self._episodes
-
-    async def initialize_session_state(self, session_id: str, body: MolDraftSeedRequest) -> None:
-        task = body.verifier_metadata
-        try:
-            if self._cases is None:
-                self._cases = registered_cases(Path(self.config.data_dir), self.config.source_sha256)
-            registered = self._cases.get(task.case_id)
-        except (OSError, ValueError) as error:
-            raise ResourcesSeedRejectedError(f"data_dir holds no pinned MolDraft-data copy: {error}") from error
-        if registered != task:
-            # Before any file is read: a row cannot pick another drawing, reference, charge or spin.
-            raise ResourcesSeedRejectedError(f"{task.case_id} does not match its registered MolDraft case")
-        drawing = self._data_file(task.png)
-        self._episodes[session_id] = _Episode(task)
-        files = {self._path(task.png_name): drawing, RENDER_SCRIPT: (HERE / "render_xyz.py").read_bytes()}
-        spec = self.sandboxes.spec(
-            self.config.agent_sandbox,
-            image=self.config.image,
-            workdir=self.config.workspace_dir,
-            metadata={"moldraft-role": "agent", "moldraft-case": task.case_id},
-            files=files,
-        )
-        await self.sandboxes.create(_agent_key(session_id), spec)
-
-    async def release_session_state(self, session_id: str) -> None:
-        await self.sandboxes.stop(_agent_key(session_id))
-        self._episodes.pop(session_id, None)
-
-    # ----- sandbox helpers -----
-
-    async def _exec(self, sandbox: AsyncSandbox, command: str, timeout_s: float) -> SandboxExecResult:
-        try:
-            result = await sandbox.exec(command, cwd=self.config.workspace_dir, timeout_s=timeout_s)
-        except Exception as error:  # a transport or provider failure is infrastructure
-            raise SandboxError(f"exec failed: {type(error).__name__}: {error}") from error
-        if result.error_type is not None:
-            raise SandboxError(f"exec error_type={result.error_type}: {(result.stderr or '')[-500:]}")
-        return result
-
-    async def _read(self, sandbox: AsyncSandbox, path: str) -> bytes | None:
-        """A regular file's bytes, or None when it is missing or longer than max_file_bytes.
-
-        ``head -c`` in the sandbox reads at most one byte past the limit, so a file that is large or still growing
-        never sends more than that (base64 encoded) to the host.
-        """
-        q, limit = shlex.quote(path), self.config.max_file_bytes
-        result = await self._exec(sandbox, f"[ -f {q} ] && head -c {limit + 1} -- {q} | base64 -w0 || echo -", 300)
-        encoded = (result.stdout or "").strip()
-        if encoded == "-":
-            return None
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except ValueError as error:
-            raise SandboxError(f"bounded read of {path} answered {encoded[:200]!r}") from error
-        if len(data) > limit:
-            LOGGER.warning("moldraft: %s is longer than max_file_bytes (%d), treated as missing", path, limit)
-            return None
-        return data
-
-    async def _tool(self, request: Request, run: Callable[[AsyncSandbox], Awaitable[str]]) -> PlainTextResponse:
-        try:
-            check_agent_runtime(self.config.agent_runtime)
-        except UnboxedAgentLoopError as error:
-            raise HTTPException(status_code=403, detail=str(error)) from error
-        session_id = request.session.get(SESSION_ID_KEY, "")
-        async with self.session_lock(session_id):
-            episode, sandbox = self._episodes.get(session_id), self.sandboxes.get(_agent_key(session_id))
-            if episode is None or sandbox is None:
-                raise ResourcesSessionLostError(f"moldraft session {session_id} has no sandbox")
-            episode.tool_calls += 1
-            if episode.sandbox_error is None:
-                try:
-                    return PlainTextResponse(await run(sandbox))
-                except SandboxError as error:
-                    episode.sandbox_error = str(error)  # verify masks the episode
-                    LOGGER.error("moldraft: tool sandbox of %s failed: %s", episode.task.case_id, error)
+    async def _tool(self, request: Request, fn) -> PlainTextResponse:
+        ep = self._episodes.get(request.session.get(SESSION_ID_KEY, ""))
+        if ep is None or ep.box is None or ep.infra_error is not None:
             return PlainTextResponse(TOOL_ERROR.format(error=RuntimeError("sandbox unavailable")))
+        ep.last_used = time.monotonic()
+        ep.n_tool_calls += 1
+        async with ep.lock:
+            try:
+                return PlainTextResponse(await fn(ep))
+            except BoxError as e:
+                ep.infra_error = str(e)
+                LOGGER.error("moldraft: tool failed: %s", e)
+                return PlainTextResponse(TOOL_ERROR.format(error=RuntimeError("sandbox unavailable")))
 
     # ----- tools -----
 
     async def view_png_file(self, request: Request, body: PngRequest) -> PlainTextResponse:
-        async def run(sandbox: AsyncSandbox) -> str:
+        async def run(ep: Episode) -> str:
             path = self._path(body.png_file_relative_path)
-            raw = await self._read(sandbox, path)
+            raw = await self._get(ep.box, path)
             if raw is None:
                 return TOOL_ERROR.format(error=FileNotFoundError(f"PNG file not found: {path}"))
-            return image_reply(raw) or TOOL_ERROR.format(error=ValueError(f"Not a PNG image: {path}"))
+            try:
+                url = png_data_url(raw, self.config.max_image_edge)
+            except Exception as e:  # noqa: BLE001  not an image: the model sees the error
+                return TOOL_ERROR.format(error=e)
+            return json.dumps({"text": "[image]", TOOL_OUTPUT_IMAGES_KEY: [{"image_url": url}]})
 
         return await self._tool(request, run)
 
     async def bash_kernel(self, request: Request, body: BashRequest) -> PlainTextResponse:
-        timeout_s = self.config.bash_timeout_s
+        c = self.config
 
-        limit, cut = self.config.bash_max_bytes, f"--moldraft-cut-{uuid.uuid4().hex}--"
-
-        async def run(sandbox: AsyncSandbox) -> str:
-            # The output stays in the sandbox. The host gets the exit code, the size, and at most bash_max_bytes of it:
-            # all of it, or its head and tail around a cut marker, the way MolDraft's records show long outputs.
-            command = (
-                f'out=$(mktemp) && timeout -k 5 {timeout_s} bash -c {shlex.quote(body.command)} < /dev/null > "$out" '
-                f'2>&1; rc=$?; n=$(wc -c < "$out"); echo "$rc $n"; if [ "$n" -le {limit} ]; then cat "$out"; '
-                f'else head -c {limit // 2} "$out"; echo {cut}; tail -c {limit - limit // 2} "$out"; fi; rm -f "$out"'
-            )
+        async def run(ep: Episode) -> str:
+            script = f"timeout -k 5 {c.bash_timeout_s} bash -c {shlex.quote(body.command)} < /dev/null 2>&1"
             started = time.monotonic()
-            status, _, output = (
-                (await self._exec(sandbox, command, timeout_s + self.config.exec_grace_s)).stdout or ""
-            ).partition("\n")
-            try:
-                return_code, size = (int(value) for value in status.split())
-            except ValueError as error:
-                raise SandboxError(f"bash_kernel wrapper answered {status[:200]!r}") from error
-            if return_code in TIMEOUT_EXIT_CODES and time.monotonic() - started >= timeout_s - 1:
+            result = await self._exec(ep.box, script, c.bash_timeout_s + c.exec_grace_s)
+            if result.return_code in TIMEOUT_EXIT_CODES and time.monotonic() - started >= c.bash_timeout_s - 1:
                 return "[TIMEOUT]"
-            if size <= limit:
-                return output
-            head, _, tail = output.partition(f"{cut}\n")
-            return (
-                f"{head}\n\n[... OMITTED ~{(size - limit) // 4} TOKENS ...]\n\n{tail}"
-                "\n\n\n[HINT] Output was large. Narrow your grep (tighter line range/pattern)."
-            )
+            return cut_middle((result.stdout or "") + (result.stderr or ""), c.bash_max_chars)
 
         return await self._tool(request, run)
 
     async def view_molecule(self, request: Request, body: ViewMoleculeRequest) -> PlainTextResponse:
-        async def run(sandbox: AsyncSandbox) -> str:
+        async def run(ep: Episode) -> str:
             xyz, q = self._path(body.xyz_file_relative_path), shlex.quote
             folder, name = posixpath.split(xyz)
             state, png = f"{folder}/.{name}.view.json", f"/tmp/.moldraft-view-{uuid.uuid4().hex}.png"
-            if (await self._exec(sandbox, f"[ -f {q(xyz)} ]", 60)).return_code != 0:
+            if (await self._exec(ep.box, f"[ -f {q(xyz)} ]", 60)).return_code != 0:
                 return f"Error in view_molecule: XYZ file not found at: {xyz}"
-            command = (
-                f"python {RENDER_SCRIPT} {q(xyz)} {q(state)} {q(png)} {body.left_right_deg} {body.up_down_deg} "
+            script = (
+                f"python {RENDER_IN_BOX} {q(xyz)} {q(state)} {q(png)} {body.left_right_deg} {body.up_down_deg} "
                 f"{int(body.reset_view)} 2>&1 | tail -c 2000"
             )
-            result = await self._exec(sandbox, command, 120)
-            raw = await self._read(sandbox, png)
-            await self._exec(sandbox, f"rm -f {q(png)}", 60)
-            reply = image_reply(raw) if raw is not None else None
-            return reply or f"Error in view_molecule: {(result.stdout or '').strip()}"
+            result = await self._exec(ep.box, script, 120)
+            raw = await self._get(ep.box, png)
+            await self._exec(ep.box, f"rm -f {q(png)}", 60)
+            if raw is None:
+                return f"Error in view_molecule: {(result.stdout or '').strip()}"
+            return json.dumps(
+                {
+                    "text": "[image]",
+                    TOOL_OUTPUT_IMAGES_KEY: [{"image_url": png_data_url(raw, self.config.max_image_edge)}],
+                }
+            )
 
         return await self._tool(request, run)
 
     async def constraint_xtb(self, request: Request, body: ConstraintXtbRequest) -> PlainTextResponse:
-        async def run(sandbox: AsyncSandbox) -> str:
-            workspace, q = self.config.workspace_dir, shlex.quote
-            source, target = self._path(body.input_xyz), self._path(body.output_xyz)
-            for given, path in ((body.input_xyz, source), (body.output_xyz, target)):
-                if not path.startswith(workspace + "/"):
+        async def run(ep: Episode) -> str:
+            ws, q = self.config.workspace_dir, shlex.quote
+            src, dst = self._path(body.input_xyz), self._path(body.output_xyz)
+            for given, path in ((body.input_xyz, src), (body.output_xyz, dst)):
+                if not path.startswith(ws + "/"):
                     error = f"Security violation: Path '{given}' is outside the working directory."
                     return json.dumps({"return_code": 1, "error": error})
-            if (await self._exec(sandbox, f"[ -f {q(source)} ]", 60)).return_code != 0:
+            if (await self._exec(ep.box, f"[ -f {q(src)} ]", 60)).return_code != 0:
                 return json.dumps({"return_code": 1, "error": f"File not found: {body.input_xyz}"})
             method = "--gfnff" if body.gfn_method == "gfnff" else f"--gfn {body.gfn_method[-1]}"
-            args = f"{method} -P {body.ncores}"
-            args += "" if body.charge is None else f" --chrg {body.charge}"
-            args += "" if body.uhf is None else f" --uhf {body.uhf}"
+            args = f"{method} -P {int(body.ncores)}"
+            args += "" if body.charge is None else f" --chrg {int(body.charge)}"
+            args += "" if body.uhf is None else f" --uhf {int(body.uhf)}"
             work = f"/tmp/.moldraft-xtb-{uuid.uuid4().hex}"
             if any((body.distance_constraints, body.angle_constraints, body.dihedral_constraints)):
-                try:
-                    await upload_bytes(sandbox, path=f"{work}.inp", data=xcontrol(body).encode())
-                except Exception as error:
-                    raise SandboxError(f"upload failed: {type(error).__name__}: {error}") from error
+                await self._put(ep.box, xcontrol(body).encode(), f"{work}.inp")
                 args += f" --input {work}.inp"
-            log = posixpath.splitext(target)[0] + ".log"
-            # xTB writes into its working directory: run it in a scratch copy, then deliver the geometry and the log.
-            command = (
-                f"mkdir -p {work} && cp {q(source)} {work}/in.xyz && cd {work} && "
-                f"xtb in.xyz --opt {args} > out.log 2> err.log; rc=$?; mkdir -p {q(posixpath.dirname(target))}; "
-                f"cp out.log {q(log)} 2>/dev/null; if [ -f xtbopt.xyz ]; then cp xtbopt.xyz {q(target)}; "
-                f"echo HAS_XYZ; fi; echo RC=$rc; tail -c 4000 err.log; cd / && rm -rf {work} {work}.inp"
+            log = posixpath.splitext(dst)[0] + ".log"
+            # xTB writes into its working directory: run it in a scratch copy, then deliver the optimised geometry and log.
+            script = (
+                f"mkdir -p {work} && cp {q(src)} {work}/in.xyz && cd {work} && xtb in.xyz --opt {args} > out.log 2> err.log; "
+                f"rc=$?; mkdir -p {q(posixpath.dirname(dst))}; cp out.log {q(log)} 2>/dev/null; "
+                f"if [ -f xtbopt.xyz ]; then cp xtbopt.xyz {q(dst)}; echo HAS_XYZ; fi; echo RC=$rc; tail -c 4000 err.log; "
+                f"cd / && rm -rf {work} {work}.inp"
             )
-            out = (await self._exec(sandbox, command, 3600)).stdout or ""
+            result = await self._exec(ep.box, script, 3600)
+            out = result.stdout or ""
             rc_line = next((line for line in out.splitlines() if line.startswith("RC=")), "RC=-1")
             rc = int(rc_line[3:])
             return json.dumps(
                 {
                     "return_code": rc,
-                    "output_xyz": target if "HAS_XYZ" in out.splitlines() else None,
+                    "output_xyz": dst if "HAS_XYZ" in out.splitlines() else None,
                     "log_path": log,
                     "error_msg": out.split(rc_line, 1)[-1].strip() if rc != 0 else None,
                 }
@@ -455,127 +417,119 @@ class MolDraftResourcesServer(SimpleResourcesServer):
     # ----- verify -----
 
     async def verify(self, request: Request, body: MolDraftVerifyRequest) -> MolDraftVerifyResponse:
-        session_id = request.session.get(SESSION_ID_KEY, "")
-        started = time.monotonic()
-        tool_calls = 0
+        started, meta = time.monotonic(), body.verifier_metadata
+        ep = self._episodes.pop(request.session.get(SESSION_ID_KEY, ""), None)
+        fields = (
+            {
+                "n_tool_calls": ep.n_tool_calls,
+                "episode_s": started - ep.started,
+                "box_id": ep.box.sandbox_id if ep and ep.box else None,
+            }
+            if ep
+            else {}
+        )
 
-        def respond(fields: dict[str, object]) -> MolDraftVerifyResponse:
-            timing = {"n_tool_calls": tool_calls, "verify_ms": (time.monotonic() - started) * 1000}
-            return MolDraftVerifyResponse.model_validate(body.model_dump() | timing | fields)
-
-        def masked(kind: str, reason: str) -> MolDraftVerifyResponse:
-            LOGGER.error("moldraft: masked %s (%s): %s", body.verifier_metadata.case_id, kind, reason)
-            return respond(
-                {
-                    "reward": 0.0,
-                    "flag": kind,
-                    "mask_sample": True,
-                    "evaluation_completed": False,
-                    "failure_kind": kind,
-                    "failure_reason": reason[-2000:],
-                }
+        def response(reward: float, flag: str, record: dict, **extra) -> MolDraftVerifyResponse:
+            return MolDraftVerifyResponse(
+                **body.model_dump(),
+                **fields,
+                reward=reward,
+                flag=flag,
+                verification=record,
+                verify_s=time.monotonic() - started,
+                **extra,
             )
 
-        async with self.verifying(session_id) as verification:
-            if verification.is_lost:
-                lost = lost_session_verification(f"moldraft session {session_id} is gone")
-                return respond({**lost, "flag": lost["failure_kind"], "evaluation_completed": False})
-            if verification.is_live:
-                episode, sandbox = self._episodes[session_id], self.sandboxes.get(_agent_key(session_id))
-                tool_calls = episode.tool_calls
-                try:
-                    if episode.sandbox_error is not None or sandbox is None:
-                        raise SandboxError(episode.sandbox_error or "the agent sandbox is gone")
-                    answer = await self._read(sandbox, self._path("answer.xyz"))
-                except SandboxError as error:
-                    return masked(PROVIDER_UNAVAILABLE, str(error))
-                finally:
-                    await self.sandboxes.stop(_agent_key(session_id))  # nothing the agent does from here can count
-                verification.retain((episode.task, answer, tool_calls))
-            task, answer, tool_calls = verification.retained
-            if task != body.verifier_metadata:
-                return masked(VERIFIER_ERROR, f"verify names another case than the registered seed {task.case_id}")
+        def masked(kind: str, reason: str) -> MolDraftVerifyResponse:
+            LOGGER.error("moldraft: masked %s: %s", kind, reason)
+            return response(
+                0.0,
+                kind,
+                {},
+                mask_sample=True,
+                evaluation_completed=False,
+                failure_kind=kind,
+                failure_reason=reason[-2000:],
+            )
+
+        if ep is None:
+            return masked("session_lost", "no box for this session")
+        async with ep.lock:
             try:
-                record = await self._grade(session_id, task, answer)
-            except (OSError, ValueError, SandboxError) as error:
-                return masked(VERIFIER_ERROR, f"{type(error).__name__}: {error}")
-        passed = record.get("overall_pass") is True
-        flag = str(record.get("flag", "verification_unresolved"))
-        return respond(
-            {
-                "reward": float(passed),
-                "flag": flag,
-                "verification": record,
-                "evaluation_completed": True,
-                "failure_kind": None if passed else f"moldraft:{flag}",
-            }
+                if ep.infra_error is not None or ep.box is None:
+                    return masked("provider_unavailable", ep.infra_error or "no box")
+                answer = await self._get(ep.box, self._path("answer.xyz"))
+            except BoxError as e:
+                return masked("provider_unavailable", str(e))
+            finally:
+                await self._stop(ep.box)
+                ep.box = None
+        for attempt in range(self.config.inconclusive_verification_retries + 1):
+            try:
+                record = await self._grade(meta, answer)
+                break
+            except OSError as e:  # the row's reference or the verifier file is missing on this host
+                return masked("data_error", str(e))
+            except BoxError as e:
+                LOGGER.warning("moldraft: grading attempt %d failed: %s", attempt + 1, e)
+                if attempt == self.config.inconclusive_verification_retries:
+                    return masked("verifier_error", str(e))
+        passed = bool(record.get("overall_pass"))
+        return response(
+            float(passed), record["flag"], record, failure_kind=None if passed else f"moldraft:{record['flag']}"
         )
 
-    async def _grade(self, session_id: str, task: MolDraftTask, answer: bytes | None) -> dict[str, JsonValue]:
-        """The released verifier on the answer in a fresh grading sandbox, under the whole-case watchdog.
-
-        A sandbox or provider failure, or a verifier that writes no verdict, is inconclusive: it is retried on a new
-        sandbox, and raises ``SandboxError`` once the retries are spent. A watchdog timeout is the benchmark's own
-        ``align_timeout`` verdict, a failed case.
-        """
+    async def _grade(self, meta: dict[str, Any], answer: Optional[bytes]) -> dict[str, Any]:
+        """The released verifier on answer.xyz in a grading box (never the agent's), under the whole-case watchdog."""
         if answer is None:
             return {"flag": "no_answer", "overall_pass": False, "error": "No archived answer.xyz"}
-        verifier = self._data_file(VERIFIER_PATH)
-        if hashlib.sha256(verifier).hexdigest() != self.config.source_sha256.get(VERIFIER_PATH):
-            raise ValueError(f"{VERIFIER_PATH} in data_dir does not have the pinned SHA-256")
-        workspace = self.config.workspace_dir
-        files = {
-            f"{workspace}/reference.xyz": self._data_file(task.reference),
-            f"{workspace}/answer.xyz": answer,
-            f"{workspace}/structure_verifier.py": verifier,
-            f"{workspace}/grade_answer.py": (HERE / "grade_answer.py").read_bytes(),
-        }
-        spec = self.sandboxes.spec(
-            self.config.grader_sandbox,
-            image=self.config.image,
-            workdir=workspace,
-            metadata={"moldraft-role": "grader", "moldraft-case": task.case_id},
-            files=files,
-        )
-        timeout_s = self.config.verify_timeout_s
-        command = (
-            f"timeout -k 5 {timeout_s} python grade_answer.py reference.xyz answer.xyz {task.charge} {task.uhf} "
-            "work verdict.json > log.txt 2>&1"
-        )
-        attempts = 1 + self.config.inconclusive_verification_retries
-        for attempt in range(1, attempts + 1):
-            key = f"{session_id}/grader/{uuid.uuid4().hex}"
+        data, g = self._data, f"/tmp/.moldraft-grade-{uuid.uuid4().hex}"
+        if self._grader_slots is None:
+            self._grader_slots = asyncio.Semaphore(self.config.grading_pool_size)
+        async with self._grader_slots:
+            box = self._idle_graders.pop() if self._idle_graders else await self._start_box()
             try:
-                sandbox = await self.sandboxes.create(key, spec)
-                result = await self._exec(sandbox, command, timeout_s + self.config.exec_grace_s)
-                if result.return_code in TIMEOUT_EXIT_CODES:
-                    message = f"External verification watchdog exceeded {timeout_s} seconds"
-                    return {"flag": "align_timeout", "overall_pass": False, "verifier_error": True, "error": message}
-                verdict = await self._read(sandbox, f"{workspace}/verdict.json")
-                if verdict is None:
-                    log = (await self._exec(sandbox, "tail -c 1500 log.txt", 60)).stdout or ""
-                    raise SandboxError(f"verifier exited {result.return_code} without a verdict: {log}")
-                return json.loads(verdict)
-            except Exception as error:  # a failed grading sandbox is inconclusive, not a failed answer
-                failure = error
-                LOGGER.warning(
-                    "moldraft: grading %d/%d of %s inconclusive: %s", attempt, attempts, task.case_id, error
-                )
-            finally:
-                await self.sandboxes.stop(key)
-        raise SandboxError(f"grading inconclusive on {attempts} sandboxes: {failure}") from failure
+                record = await self._grade_in(box, data, g, meta, answer)
+            except BaseException:
+                await self._stop(box)  # a box that failed mid-verify is not reused
+                raise
+            self._idle_graders.append(box)
+            return record
 
-
-VERIFIER_FIXTURE = VerifierFixture(
-    server_factory=create_fixture_server,
-    request_model=fixture_request_model(),
-    cases_path=FIXTURE_CASES_PATH,
-    invoke=invoke_fixture,
-)
+    async def _grade_in(
+        self, box: AsyncSandbox, data: Path, g: str, meta: dict[str, Any], answer: bytes
+    ) -> dict[str, Any]:
+        try:
+            await self._exec(box, f"mkdir -p {g}", 60)
+            await self._put(box, (data / meta["reference"]).read_bytes(), f"{g}/reference.xyz")
+            await self._put(box, answer, f"{g}/answer.xyz")
+            await self._put(
+                box,
+                Path(self.config.verifier_file or data / "benchmark/structure_verifier.py").read_bytes(),
+                f"{g}/structure_verifier.py",
+            )
+            await self._put(box, (HERE / "moldraft_verify.py").read_bytes(), f"{g}/moldraft_verify.py")
+            t = self.config.verify_timeout_s
+            script = (
+                f"cd {g} && timeout -k 5 {t} python moldraft_verify.py reference.xyz answer.xyz "
+                f"{int(meta['charge'])} {int(meta['uhf'])} {g}/work {g}/out.json > log.txt 2>&1; echo $?"
+            )
+            rc = (await self._exec(box, script, t + self.config.exec_grace_s)).stdout.strip()
+            if rc in map(str, TIMEOUT_EXIT_CODES):
+                return {
+                    "flag": "align_timeout",
+                    "overall_pass": False,
+                    "verifier_error": True,
+                    "error": f"External verification watchdog exceeded {t} seconds",
+                }
+            out = await self._get(box, f"{g}/out.json")
+            if out is None:
+                log = await self._get(box, f"{g}/log.txt") or b""
+                raise BoxError(f"verifier rc={rc} wrote no verdict: {log.decode(errors='replace')[-1500:]}")
+            return json.loads(out)
+        finally:
+            await self._exec(box, f"rm -rf {g}", 60)
 
 
 if __name__ == "__main__":
     MolDraftResourcesServer.run_webserver()
-elif is_nemo_gym_fastapi_entrypoint(__file__):
-    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
-    app = MolDraftResourcesServer.run_webserver()  # noqa: F401

@@ -1,1 +1,0 @@
-Stand-in system prompt for Gym's MolDraft tests.

@@ -6,7 +6,7 @@
 name = "gym-resources-servers-moldraft"
 version = "0.0.0"
 requires-python = ">=3.13.14"
-dependencies = ["nemo-gym[dev,sandbox]"]
+dependencies = ["nemo-gym[dev,sandbox]", "pillow"]
 
 [tool.uv]
 package = false

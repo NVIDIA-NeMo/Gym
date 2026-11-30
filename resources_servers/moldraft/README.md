@@ -1,66 +1,37 @@
-# moldraft resources server
+# MolDraft resources server
 
-Tools, sandboxes and verification for the [MolDraft benchmark](../../benchmarks/moldraft/README.md). Evaluation
-only.
+Tools and grading for [MolDraft](https://arxiv.org/abs/2611.25041): the agent builds `answer.xyz`, the 3D structure a
+2D chemical drawing depicts, in an OpenSandbox box, and `verify()` scores it with the released MolDraft v18 verifier.
+The benchmark rows, data download and reference results are in [benchmarks/moldraft](../../benchmarks/moldraft/README.md).
 
-## Status: not runnable
+## Tools
 
-The tools run model-written commands, so the agent loop that chooses and dispatches them, and its model connection,
-must run in OpenSandbox as well. No boxed agent runtime has been integrated and smoke-tested with these tools, so
-`BOXED_AGENT_RUNTIMES` in `app.py` is empty:
+Named and described as in the paper (Appendix B.1), with the argument names and result formats of the released
+session records. The implementations are new.
 
-- startup refuses every `agent_runtime`, unset or named, including host loops such as `simple_agent`, and
-- every tool call is answered with HTTP 403 before it reaches a sandbox.
+| tool | what it does |
+|---|---|
+| `view_png_file` | returns a PNG from the workspace as an image (`tool_output_images`) |
+| `bash_kernel` | runs a shell command in the box (Python 3.12 with RDKit, xTB, Open Babel), output capped at the middle |
+| `view_molecule` | renders an XYZ file at a chosen rotation and returns the image |
+| `constraint_xtb` | GFN2-xTB (or GFN0/GFN1/GFN-FF) optimization with optional distance, angle and dihedral constraints |
 
-Adding a runtime means wiring a loop that runs in a sandbox with a fixed model relay and no credentials in reach of
-its shell, adding its name to `BOXED_AGENT_RUNTIMES`, and showing representative rollouts.
+## Grading
 
-## Episode
-
-`seed_session` accepts a task only when it equals the registered case of its `case_id`. The registered cases come from
-`data_dir`, whose index, descriptors, prompts and verifier must match the SHA-256s in `cases.py` (`source_sha256`),
-so a row cannot point the server at another drawing, reference, charge or spin. A mismatch is refused before any file
-is read or any sandbox started. The agent sandbox then starts with the drawing at `/workspace/<png_name>` and the
-`view_molecule` renderer (`render_xyz.py`), nothing else. The tools run there:
-
-| Tool | What it does |
-| --- | --- |
-| `view_png_file` | Returns an image file from the sandbox to the model (`tool_output_images`) |
-| `bash_kernel` | Runs a shell command in `/workspace`, `bash_timeout_s` at most, its output cut to `bash_max_bytes` |
-| `view_molecule` | Renders an XYZ file with `Element:index` labels, rotating the previous view by the given angles |
-| `constraint_xtb` | Runs a GFN2-xTB (or GFN0, GFN1, GFN-FF) optimisation, optionally under xTB `$constrain` constraints |
-
-`verify` reads `/workspace/answer.xyz` out as bytes and stops the agent sandbox. A fresh grading sandbox then receives
-the answer, the reference structure and the released verifier from `data_dir`, and `grade_answer.py` writes the
-verdict under the `verify_timeout_s` watchdog. The reference and the verifier never enter the agent sandbox, the
-answer is only parsed as coordinates, and the verifier's SHA-256 is checked again before it is sent.
-
-## Isolation and bounded reads
-
-`agent_sandbox` and `grader_sandbox` must set `network: no_network`. Startup refuses a provider other than OpenSandbox,
-a connection without HTTPS and `tls_verify: true`, and a deployment that does not declare
-`networking.enforces_network_policy: true`.
-
-Nothing is downloaded from a sandbox whole. Files are read with `head -c max_file_bytes+1` in the sandbox (base64 on
-the command's output), so a large or growing file sends at most that many bytes, and a longer file counts as
-missing. `bash_kernel` writes the command's output to a file in the sandbox and returns its size and at most
-`bash_max_bytes` of it. Other outputs are cut with `tail -c` in the sandbox. Exec output still passes through the
-provider's API, which has its own limits.
+`verify()` downloads `answer.xyz` from the agent's box, stops that box, and runs `moldraft_verify.py` (MAPPA's
+`run_xtb` plus the released `verify_arrays`) in a grading box under the paper's 300 s whole-case watchdog. Grading
+boxes are pooled, one verification at a time each, in a fresh directory removed afterwards. A box or provider failure
+is retried on a fresh grading box `inconclusive_verification_retries` times, then reported as
+`evaluation_completed: false` with `mask_sample: true`. A missing drawing or reference masks the row as `data_error`.
 
 ## Configuration
 
-`configs/moldraft.yaml` reads `MOLDRAFT_IMAGE` (the image from `Dockerfile`, by digest) and `MOLDRAFT_DATA_DIR` (the
-absolute path of a local MolDraft-data copy). Failures of a sandbox or its provider mask the sample, and grading is
-retried on `inconclusive_verification_retries` more fresh sandboxes before it is masked, with the verifier's log tail
-kept in `failure_reason`.
+`configs/moldraft.yaml`: `MOLDRAFT_IMAGE` (the image from `Dockerfile`, by digest) is required. `MOLDRAFT_DATA_DIR`
+defaults to the directory `benchmarks/moldraft/prepare.py` fills. `MOLDRAFT_VERIFIER_FILE` lets row sets with
+absolute media paths reuse the released verifier. Chain a sandbox provider config that binds `sandbox`.
 
 ## Tests
 
-`tests/` runs the server against in-memory sandboxes (`verifier_fixture.ScriptedSandboxes`): no command runs on the
-host or in a real sandbox. Tool tests stand in a boxed runtime name for the test only. The fixtures in
-`tests/fixtures/` (a 1x1 PNG, a water geometry, a one-row index and stand-in prompt and verifier files) were made for
-these tests and hold no MolDraft data.
-
-```bash
-gym env test --resources-server moldraft
-```
+`tests/test_app.py` runs anywhere. `tests/test_local_box.py` runs the server end to end on Gym's local provider (needs
+the prepared data and xTB plus a Python with MAPPA on the host) or, with `MOLDRAFT_OSB_PROVIDER` naming a provider
+yaml, in real OpenSandbox boxes from `MOLDRAFT_IMAGE`. Both skip when their requirements are missing.
