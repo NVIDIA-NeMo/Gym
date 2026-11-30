@@ -56,8 +56,8 @@ class PythonMathVerifyResponse(BaseVerifyResponse):
 
 class MathWithCodeResourcesServer(SimpleResourcesServer):
     config: MathWithCodeResourcesServerConfig
-    # The mode a pairing gets when it leaves verifier.mode unset, and the only one verify supports: it normalizes the
-    # boxed answer and compares strings and floats, so it executes nothing and borrows no sandbox.
+    # verify runs in this server and is lent no sandbox: it normalizes the boxed answer and compares strings and
+    # floats, so it executes nothing.
     verifier_mode = "none"
 
     # The server holds no state for a session, but implements the session hooks, so verify keeps masking a sample

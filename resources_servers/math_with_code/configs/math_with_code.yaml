@@ -65,6 +65,3 @@ math_with_code_environment_server:
         resources: {cpu: 2, memory_mib: 4096}
         network: model_only
         model_server: policy_model
-      # /verify compares the boxed answer in this Resources Server and executes nothing, so it is lent no sandbox.
-      verifier:
-        mode: none
