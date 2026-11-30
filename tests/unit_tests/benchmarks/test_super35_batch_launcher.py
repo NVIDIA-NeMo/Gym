@@ -716,6 +716,69 @@ def test_container_builder_forwards_configs_to_prepare_and_setup(checkout, extra
     assert not (root / "INJECTED").exists()
 
 
+@pytest.mark.parametrize("existing_checkout", [False, True])
+def test_container_builder_uses_fetched_revision_and_preserves_config(checkout, existing_checkout: bool) -> None:
+    """Rebuilding an image fetches updated source without deleting its mounted configuration."""
+    root, env = checkout
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_AUTHOR_NAME="Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+        INPUT_CONTAINER="base.sqsh",
+        OUTPUT_CONTAINER=str(root / "built.sqsh"),
+        MOUNTS="",
+        GYM_CONFIG="base.yaml",
+        SKIP_PREPARE="1",
+        SKIP_SCICODE_DATA="1",
+        NEMO_GYM_GIT_REF="main",
+    )
+
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=10
+        ).stdout.strip()
+
+    upstream = root / "upstream with spaces"
+    upstream.mkdir()
+    git(upstream, "init", "-b", "main")
+    (upstream / "source.txt").write_text("original")
+    git(upstream, "add", "source.txt")
+    git(upstream, "commit", "-m", "Initial source")
+    container_opt = root / "opt"
+    container_opt.mkdir()
+    gym_dir = container_opt / "Gym"
+    if existing_checkout:
+        git(container_opt, "clone", str(upstream), str(gym_dir))
+        # The requested source repository may also differ from the base image's remote.
+        git(gym_dir, "remote", "set-url", "origin", str(root / "previous-remote"))
+    else:
+        gym_dir.mkdir()
+    (gym_dir / "env.yaml").write_text("mounted: true\n")
+    env["NEMO_GYM_GIT_URL"] = str(upstream)
+
+    capture = 'srun() { cat > "$CAPTURE/build-command"; touch "$OUTPUT_CONTAINER.partial"; }\n'
+    result = run_shell(capture + shlex.join(["source", str(BUILDER)]), root, env)
+    assert result.returncode == 0, result.stderr
+    # Exercise real Git and filesystem operations, but no installs or system changes.
+    stubs = "\n".join(f"{command}() {{ :; }}" for command in ("source", "uv", "apt-get", "python3", "rm", "gym"))
+    stubs += '\ncd() { if [[ "$1" == /opt ]]; then builtin cd "$CAPTURE/opt"; else builtin cd "$@"; fi; }\n'
+    stubs += "gdown() { return 1; }\n"
+    command = stubs + (root / "build-command").read_text()
+
+    for version in ("updated", "updated again"):
+        (upstream / "source.txt").write_text(version)
+        git(upstream, "commit", "-am", version)
+        result = run_shell(command, root, env)
+        assert result.returncode == 0, result.stderr
+        assert git(gym_dir, "rev-parse", "HEAD") == git(upstream, "rev-parse", "HEAD")
+        assert git(gym_dir, "remote", "get-url", "origin") == str(upstream)
+        assert (gym_dir / "source.txt").read_text() == version
+        assert (gym_dir / "env.yaml").read_text() == "mounted: true\n"
+
+
 @pytest.mark.parametrize("args", [["--config"], ["--unexpected", "config.yaml"]])
 def test_container_builder_rejects_invalid_config_arguments(checkout, args: list[str]) -> None:
     """Malformed extra configs fail before launching a build or touching existing output."""

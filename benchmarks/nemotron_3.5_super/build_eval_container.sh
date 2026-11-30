@@ -29,6 +29,8 @@ printf -v gym_config_args_escaped '%q ' "${gym_config_args[@]}"
 SKIP_PREPARE=${SKIP_PREPARE:-0}
 NEMO_GYM_GIT_URL=${NEMO_GYM_GIT_URL:-https://github.com/NVIDIA-NeMo/Gym}
 NEMO_GYM_GIT_REF=${NEMO_GYM_GIT_REF:-main}
+printf -v gym_git_url_escaped '%q' "$NEMO_GYM_GIT_URL"
+printf -v gym_git_ref_escaped '%q' "$NEMO_GYM_GIT_REF"
 TAU_2_MOUNT_BASE_GYM_DIR=${TAU_2_MOUNT_BASE_GYM_DIR:-""}
 
 
@@ -68,7 +70,7 @@ rm -rf /var/lib/apt/lists/*
 
 cd /opt
 # Python 3.13.14 is Gym main's Python version.
-uv venv --python 3.13.14 Gym_venv
+uv venv --allow-existing --python 3.13.14 Gym_venv
 source Gym_venv/bin/activate
 
 # We use this flow to support use cases where env.yaml, etc config files are mounted
@@ -76,9 +78,15 @@ source Gym_venv/bin/activate
 mkdir -p Gym
 cd Gym
 git init
-git remote add origin $NEMO_GYM_GIT_URL
-git fetch origin $NEMO_GYM_GIT_REF
-git checkout $NEMO_GYM_GIT_REF
+if git remote get-url origin >/dev/null 2>&1; then
+    git remote set-url origin $gym_git_url_escaped
+else
+    git remote add origin $gym_git_url_escaped
+fi
+git fetch origin $gym_git_ref_escaped
+# An existing local branch can lag behind the fetched ref in a previously built image.
+# Keep untracked files such as mounted env.yaml while selecting the fetched revision.
+git checkout --detach FETCH_HEAD
 
 uv sync --active --extra all
 # TODO before merge: enable the inference-metrics extra in all and refresh component lockfiles,
