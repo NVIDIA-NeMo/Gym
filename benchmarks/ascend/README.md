@@ -33,7 +33,7 @@ Published as `audio/ascend/pass@1/*`:
 | `mer_errors`, `mer_ref_units`, `cer_errors`, `cer_ref_chars` | The pooled counts behind `mer` and `cer` |
 | `mer_upstream_literal_errors`, `mer_upstream_literal_ref_units`, `cer_upstream_literal_errors`, `cer_upstream_literal_ref_chars` | The pooled counts behind the `_upstream_literal` rates |
 | `success_rate` | Percent of utterances with no mixed error |
-| `no_answer` | The share of empty generations divided by two: `BaseMetrics` counts an empty answer once in `pass@1`, and the division is the legacy half-rate scaling convention of the audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `no_answer` | Share (%) of empty generations |
 | `num_entries` | Number of scored utterances |
 
 `mer` and `cer` lowercase and remove the official punctuation list from both the reference and the hypothesis. The

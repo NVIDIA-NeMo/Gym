@@ -99,11 +99,11 @@ def test_ascend_metrics_pool_errors_over_the_corpus_under_both_protocols():
     assert values["no_answer"] == 0.0 and values["num_entries"] == 2
 
 
-def test_ascend_metrics_report_half_the_empty_answer_share_and_omit_rates_without_reference_units():
+def test_ascend_metrics_report_the_true_empty_answer_share_and_omit_rates_without_reference_units():
     metrics = ASCENDMetrics()
     metrics.update([evaluate_ascend_sample({"expected_answer": "，", "generation": ""})])
     values = metrics.get_metrics()["pass@1"]
-    assert values["no_answer"] == 50.0  # 100 % unanswered, halved
+    assert values["no_answer"] == 100.0  # 100 % unanswered
     assert "mer" not in values and "cer" not in values and "mer_upstream_literal" not in values
     assert values["mer_ref_units"] == 0 and values["success_rate"] == 100.0
 
