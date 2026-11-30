@@ -11,13 +11,19 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from omegaconf import OmegaConf
 
 from benchmarks.lmarena_v2 import prepare as lmarena_prepare
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
+from nemo_gym.rollouts.rollout_collection import (
+    RolloutCollectionConfig,
+    RolloutCollectionHelper,
+    _environment_server_for_agent,
+    _environment_servers_by_agent,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -358,7 +364,15 @@ def test_check_runs_real_preflight_without_submitting(checkout, batch: str, vali
 
 def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> None:
     """Resolve runtime and context settings for all eleven pairings, including their explicit overrides."""
+    from environment_servers.single_agent_turn_legacy.app import (
+        SingleAgentTurnLegacyEnvironmentServer,
+        SingleAgentTurnLegacyEnvironmentServerConfig,
+    )
+    from nemo_gym.client.server_client import ServerClient
+    from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig, _session_opencode_config_error
+
     monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "fixture-key")
     config = GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.merge(
@@ -370,6 +384,11 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
             offline=True,
         )
     )
+    rollout = RolloutCollectionConfig.model_validate(
+        {**OmegaConf.to_container(config, resolve=True), "output_jsonl_fpath": "unused.jsonl"}
+    )
+    assert rollout.environment_routing_mode == "agent"
+    routes = _environment_servers_by_agent(config)
     for benchmark in (
         "swe_rebench",
         "scale_swe",
@@ -383,18 +402,50 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
         "swemer_oml",
         "swe_internal_v1",
     ):
-        agent = config[f"{benchmark}_opencode_sandboxed_agent"].responses_api_agents.opencode_sandboxed_agent
+        agent_name = f"{benchmark}_opencode_sandboxed_agent"
+        agent = config[agent_name].responses_api_agents.opencode_agent
+        environment = config[f"{benchmark}_environment_server"].environment_servers.single_agent_turn_legacy
+        assert environment.agent_server.name == agent_name
+        assert _environment_server_for_agent(agent_name, routes) == f"{benchmark}_environment_server"
+        assert environment.resources_tool_transports == []
+        assert environment.max_concurrent_episodes is None
+        typed_agent = OpenCodeAgentConfig.model_validate(
+            OmegaConf.to_container(agent, resolve=True) | {"name": agent_name}
+        )
+        assert typed_agent.concurrency >= 5120
+        assert _session_opencode_config_error(typed_agent.opencode_config) is None
+        typed_environment = SingleAgentTurnLegacyEnvironmentServerConfig.model_validate(
+            OmegaConf.to_container(environment, resolve=True) | {"name": f"{benchmark}_environment_server"}
+        )
+        adapter = SingleAgentTurnLegacyEnvironmentServer(
+            config=typed_environment, server_client=MagicMock(spec=ServerClient, global_config_dict=config)
+        )
+        request = adapter._episode_request_from_row(
+            {
+                "agent_ref": {"name": agent_name},
+                "task_source": agent_name,
+                "responses_create_params": {"input": "Fix the bug"},
+                "verifier_metadata": {"instance_id": "original-task"},
+                "_ng_task_index": 0,
+                "_ng_rollout_index": 0,
+                "_ng_skip_token_capture": True,
+            }
+        )
+        assert request.skip_token_capture is True
+        assert request.task.task_id.taskset == agent_name
+        assert request.task.task_input.task_data["verifier_metadata"] == {"instance_id": "original-task"}
+        assert agent.resources_server is None
         assert agent.opencode_version == "1.17.11", benchmark
-        assert agent.opencode_max_context_window == 262144, benchmark
-        assert agent.sandbox_timeout == 3600, benchmark
+        assert agent.context_window == 262144, benchmark
+        assert agent.timeout == 3600, benchmark
         assert agent.opencode_config.compaction.auto is False, benchmark
         assert agent.opencode_config.compaction.prune is False, benchmark
         assert agent.cache_prompt_date is True, benchmark
-        assert agent.remote_opencode_install_script_path == "/mnt/s3-data/data/harness/opencode/install.sh", benchmark
-        assert agent.remote_opencode_binary_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
+        assert agent.sandbox_executable_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
             benchmark
         )
-        resources = config[agent.resources_server.name].resources_servers[benchmark]
+        resources = config[environment.resources_server.name].resources_servers[benchmark]
+        assert resources.allowed_agents == ["opencode_agent"]
         env = resources.sandbox_config.env
         for key, value in {
             "OPENCODE_VERSION": "1.17.11",
@@ -447,8 +498,8 @@ def test_recipes_resolve_without_local_pilot_files_or_credentials(
     assert sampling.temperature == 1.0 and sampling.top_p == 0.95
     if batch == "swe":
         assert {server.name for server in members} == {
-            "swebench_verified_opencode_sandboxed_agent",
-            "swebench_multilingual_opencode_sandboxed_agent",
+            "swebench_verified_opencode_agent_resources_server",
+            "swebench_multilingual_opencode_agent_resources_server",
         }
         assert rollout.num_repeats_add_seed is False
         assert all(dataset.num_repeats == 3 for server in members for dataset in server.datasets)
@@ -720,7 +771,7 @@ def test_shared_container_config_with_core_suite_covers_both_batches(monkeypatch
             # Build-time interpolation must work without an endpoint or credentials.
             OmegaConf.to_container(config, resolve=True)
     assert components["core"] | components["swe"] <= components["container"]
-    assert len(components["core"] | components["swe"]) == 18
+    assert len(components["core"] | components["swe"]) == 19
 
 
 @pytest.mark.parametrize("extra_configs", [[], ["extra with spaces.yaml", "literal $(touch INJECTED).yaml"]])

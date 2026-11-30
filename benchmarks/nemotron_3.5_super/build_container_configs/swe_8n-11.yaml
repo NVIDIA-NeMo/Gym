@@ -61,12 +61,5 @@ run:
     EXPERIMENT_NAME: swe_8n-11/super_3.5_GA-BF16-p6d6-rewardprofiling
     SBATCH_TIMELIMIT: "04:00:00"
   args: |
-    --config responses_api_models/vllm_model/configs/vllm_model.yaml \
-    --config resources_servers/swe_rebench/configs/swe_rebench_opencode.yaml \
-    --config resources_servers/scale_swe/configs/scale_swe_opencode.yaml \
-    --config resources_servers/swemer_v1/configs/swemer_v1_opencode.yaml \
-    --config resources_servers/swemer_v2/configs/swemer_v2_opencode.yaml \
-    --config resources_servers/swe_next/configs/swe_next_opencode.yaml \
-    ++input_jsonl_fpath=data/swe_8n-11.jsonl \
-    ++num_repeats=8 \
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_8n-11.yaml \
     ++num_samples_in_parallel=${num_samples_in_parallel}

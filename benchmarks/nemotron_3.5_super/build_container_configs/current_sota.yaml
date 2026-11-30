@@ -64,5 +64,5 @@ run:
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
     --config benchmarks/swebench/verified/opencode.yaml \
-    ++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700 \
+    ++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700 \
     ++num_samples_in_parallel=null

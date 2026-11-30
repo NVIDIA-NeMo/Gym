@@ -1,58 +1,55 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 config_paths:
 - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 
-# Apply to every pairing inheriting this agent, including sandboxes without internet access.
-opencode_sandboxed_agent:
+# Every OpenCode pairing inherits these session settings. The digest pins the mounted x86_64 glibc 1.17.11 binary.
+opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
+    opencode_agent:
       opencode_version: 1.17.11
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+      num_workers: 4
+      context_window: 262144
+      max_output_tokens: 262144
+      timeout: 3600
+      # The collector bounds admission; do not queue a large batch behind the adapter's default eight slots.
+      concurrency: ${oc.select:num_samples_in_parallel,16384}
+      session_project_config: true
+      sandbox_executable_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret (public runtime digest)
       opencode_config:
         compaction:
           auto: false
           prune: false
 
-swebench_verified_opencode_sandboxed_agent:
+swebench_verified_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_version: 1.17.11
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
 
-swebench_multilingual_opencode_sandboxed_agent:
+swebench_multilingual_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_version: 1.17.11
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
 
-# DeepSWE's agent sandbox has no internet access, so OpenCode runs the mounted binary instead of downloading one. The
-# digest is that of `package/bin/opencode` in npm's opencode-linux-x64@1.17.11 (the x86_64 glibc build); session setup
-# refuses any other file.
 deepswe_opencode_agent:
   responses_api_agents:
     opencode_agent:
-      opencode_version: 1.17.11
       sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
-      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret (public runtime digest)
 
-swebench_pro_opencode_sandboxed_agent:
+swebench_pro_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_version: 1.17.11
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install_cached_opencode.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
-      remote_opencode_musl_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64-musl-v1.17.11
+    opencode_agent:
+      # Pro includes musl images. Use the adapter's verified platform-specific installer instead of a glibc-only pin.
+      sandbox_executable_path: null
+      sandbox_executable_sha256: null
 
-terminal_bench_2_1_opencode_sandboxed_agent:
+terminal_bench_2_1_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_version: 1.17.11
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+
 terminal_bench_2_1_opencode_resources_server:
   resources_servers:
     terminal_bench_2_1:
@@ -71,26 +68,6 @@ terminal_bench_2_1_terminus_2_sandboxed_resources_server:
         metadata:
           nemo.nvidia.com/resources: custom
 
-swe_rebench_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      datasets: []
-scale_swe_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      datasets: []
-swemer_v1_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      datasets: []
-swemer_v2_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      datasets: []
-swe_next_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      datasets: []
 swe_rebench_resources_server:
   resources_servers:
     swe_rebench:
