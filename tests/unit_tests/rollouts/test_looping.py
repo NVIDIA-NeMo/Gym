@@ -33,8 +33,14 @@ def test_paragraph_rules_and_work_exhaustion():
 
 def test_content_defaults_selection_and_unreadable_text():
     message = {"content": [{"text": " a "}, {"refusal": "b"}], "status": "incomplete"}
-    response = {"output": [message, {"type": "reasoning", "content": [{"text": "think"}], "summary": []}]}
-    assert collect_response_text(response, LoopingLimits()) == (" a b", "think")
+    response = {
+        "output": [
+            message,
+            {"type": "reasoning", "content": [{"text": "think"}], "summary": []},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "summary"}]},
+        ]
+    }
+    assert collect_response_text(response, LoopingLimits()) == (" a b", "think", "summary")
     ignored = [{"role": "user", "content": "x"}, {"type": "function_call", "arguments": "x"}]
     assert collect_response_text({"output": ignored}, LoopingLimits()) == ()
     assert collect_response_text({"output": [{"content": [{"text": 3}]}]}, LoopingLimits()) is None
@@ -93,6 +99,7 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
     future.set_result(False)
     assert (await second) is False
     assessor.close()
+    pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 
 
 def test_metrics_include_masked_outputs_and_exclude_imputed_zeros():
