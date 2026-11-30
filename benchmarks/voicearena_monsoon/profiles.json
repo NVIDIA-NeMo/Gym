@@ -2,7 +2,7 @@
   "defaults": {
     "request": "greedy",
     "skills": {
-      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.voicearena-monsoon.scorer::MonsoonASREvaluator ++eval_config.cleanup_generation_loops=true",
+      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.voicearena-monsoon.scorer::MonsoonASREvaluator",
       "METRICS_TYPE": "nemo_skills.dataset.voicearena-monsoon.scorer::MonsoonASRMetrics"
     }
   },

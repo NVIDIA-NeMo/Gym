@@ -209,7 +209,7 @@ def test_profile_contracts_resolve_to_the_scorer_classes():
     for contract in contracts.values():
         name, settings = score.evaluator_settings(contract)
         assert score.resolve("evaluators", name) is monsoon.MonsoonASREvaluator
-        assert settings == {"cleanup_generation_loops": True}
+        assert settings == {}  # primary scores read the original generation: no loop cleanup
         assert score.resolve("metrics", contract["skills"]["METRICS_TYPE"]) is monsoon.MonsoonASRMetrics
 
 
@@ -230,3 +230,26 @@ def test_scoring_a_profile_end_to_end_reports_namespaced_wer():
     _, metrics = score.score_rows(rows, profile="p", contract=contract)
     assert metrics["p"]["pass@1"]["wer"] == 12.5  # 1 substitution / 8 reference words
     assert score.flatten_metrics(metrics)["audio/p/pass@1/errors"] == 1
+
+
+def test_repeated_output_is_scored_on_the_original_hypothesis_with_the_shipped_profiles():
+    from pathlib import Path
+
+    from benchmarks import audio_manifest
+    from resources_servers.audio_eval import score
+
+    root = Path(__file__).resolve().parents[3]
+    contract = audio_manifest.load_profiles(root / "benchmarks" / "voicearena_monsoon" / "profiles.json")["profiles"][
+        "voicearena-monsoon.en-in.public"
+    ]
+    rows = [
+        {
+            "expected_answer": "profit rose",
+            "generation": " ".join(["profit"] * 20 + ["rose"]),
+            "monsoon_language": "en-in",
+        }
+    ]
+    _, metrics = score.score_rows(rows, profile="p", contract=contract)
+    values = metrics["p"]["pass@1"]
+    assert (values["insertions"], values["errors"], values["ref_words"]) == (19, 19, 2)
+    assert values["wer"] == 950.0
