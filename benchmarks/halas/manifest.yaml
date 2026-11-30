@@ -6,7 +6,7 @@ integration_profile: custom-gym-verifier
 domain: asr
 description: Transcription of 745 Earnings-22 call segments, scored for word error rate and insertion-based hallucination.
 modality: audio
-licensing: CC-BY-SA-4.0 AND CC-BY-4.0
+licensing: CC-BY-SA-4.0
 authors:
 - NVIDIA NeMo Gym contributors
 reward:

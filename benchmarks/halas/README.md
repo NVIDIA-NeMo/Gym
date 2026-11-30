@@ -8,8 +8,10 @@ clips that contain inserted words.
   `317cef3a10d1097edc37e8eb1c007f415e3d0c55`.
 - **Audio:** [`distil-whisper/earnings22`](https://huggingface.co/datasets/distil-whisper/earnings22) `chunked` test split,
   revision `0a034f9ed86d33a3859d9025d3e621cf243773ab`, converted to 16 kHz mono 16-bit WAV. Only the referenced clips are read.
-- **License:** CC-BY-SA-4.0 for the annotations (stated in the dataset card, whose metadata says `unknown`); CC-BY-4.0
-  for the Earnings-22 audio.
+- **License:** the data (annotations and Earnings-22 audio) is CC-BY-SA-4.0. The HALAS dataset card states it (its
+  metadata says `unknown`), and Rev's Earnings-22 repository states CC BY-SA 4.0 in its README and LICENSE.md. The
+  `distil-whisper/earnings22` card shows "CC BY 4.0" only inside an HTML template comment, not in a license field. The
+  code in this directory is Apache-2.0.
 - **Reference:** the corrected transcript, falling back to the original Earnings-22 one. Preparation fails if the row count
   or the duplicated-clip census differs from the released one (745 rows; one clip, `23_4484146.wav`, is used twice).
 

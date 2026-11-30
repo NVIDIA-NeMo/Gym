@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from benchmarks import audio_manifest
 from benchmarks.halas import prepare as halas
@@ -50,6 +51,16 @@ def test_declaration_specifics() -> None:
     manifest = load_manifest(BENCHMARK / "manifest.yaml")
     assert "soundfile" in dataset.prepare_dependencies
     assert manifest.canonical_split == "test" and manifest.prompt_source == "prepared" and manifest.experimental
+
+
+def test_dataset_license_is_share_alike_in_manifest_and_config() -> None:
+    manifest = load_manifest(BENCHMARK / "manifest.yaml")
+    config = yaml.safe_load((BENCHMARK / "config.yaml").read_text())
+    assert manifest.licensing == "CC-BY-SA-4.0"
+    datasets = config["halas_simple_agent"]["responses_api_agents"]["simple_agent"]["datasets"]
+    assert [dataset["license"] for dataset in datasets] == [
+        "Creative Commons Attribution-ShareAlike 4.0 International"
+    ]
 
 
 def test_profile_contract_values() -> None:

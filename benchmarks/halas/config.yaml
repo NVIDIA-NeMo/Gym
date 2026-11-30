@@ -20,7 +20,7 @@ halas_simple_agent:
         prepare_script: benchmarks/halas/prepare.py
         prepare_dependencies:
         - soundfile
-        license: Creative Commons Attribution-ShareAlike 4.0 International (HALAS annotations); Creative Commons Attribution 4.0 International (Earnings-22 audio)
+        license: Creative Commons Attribution-ShareAlike 4.0 International
 
 halas_environment_server:
   _inherit_from: audio_eval_environment_server
