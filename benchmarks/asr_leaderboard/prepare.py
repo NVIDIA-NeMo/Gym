@@ -13,13 +13,16 @@ protocol, so the prepared data matches the leaderboard's current English protoco
 
 The Earnings22 chunks share the six parent-call references: every chunk row carries ``parent_id`` and
 ``chunk_index``, and the ``asr_with_pc`` server scores one concatenated transcript per call, as open_asr_leaderboard
-PR #202 does. Audio is written as FLAC under ``data/audio/<dataset>/``.
+PR #202 does. A call is always prepared whole (every chunk, checked to be contiguous), because the whole-call
+reference would otherwise charge the model for speech it never received. Audio is written as FLAC under
+``<work_dir>/<dataset>/`` (default ``data/audio/<dataset>/``).
 """
 
 from __future__ import annotations
 
 import io
 import itertools
+import json
 from dataclasses import dataclass
 from math import gcd
 from pathlib import Path
@@ -61,6 +64,12 @@ NO_FILLERS_PROMPT = (
 )
 
 
+# Request settings carried by every row: reasoning off and seed 0. Rows hold them (the Model Server reads
+# ``metadata.chat_template_kwargs`` and ``metadata.extra_body``) so they survive whichever model type is selected.
+CHAT_TEMPLATE_KWARGS = {"enable_thinking": False}
+EXTRA_BODY = {"seed": 0}
+
+
 @dataclass(frozen=True)
 class DatasetSpec:
     """A leaderboard dataset: which Hugging Face config and split to read."""
@@ -69,7 +78,8 @@ class DatasetSpec:
     split: str
     repo: str = LEADERBOARD_REPO
     revision: str = LEADERBOARD_REVISION
-    chunked: bool = False  # Earnings22: rows are audio chunks of a parent call whose transcript is the reference
+    # Earnings22: rows are audio chunks of a parent call whose transcript is the reference; a row cap counts calls
+    chunked: bool = False
     expected_rows: int | None = None
     resample_audio: bool = False
 
@@ -80,7 +90,9 @@ DATASETS = {
     "voxpopuli_aa": DatasetSpec("voxpopuli_cleaned_aa", "test"),
     "gigaspeech": DatasetSpec("gigaspeech_cleaned", "test"),
     "spgispeech": DatasetSpec("spgispeech", "test"),
-    "earnings22_aa": DatasetSpec(None, "test", repo=EARNINGS22_REPO, revision=EARNINGS22_REVISION, chunked=True),
+    "earnings22_aa": DatasetSpec(
+        None, "test", repo=EARNINGS22_REPO, revision=EARNINGS22_REVISION, chunked=True, expected_rows=341
+    ),
     "ami": DatasetSpec("ami_cleaned", "test"),
     "urgent2024": DatasetSpec("urgent2024", "test", expected_rows=1000, resample_audio=True),
 }
@@ -160,7 +172,11 @@ def format_entry(
             "input": [
                 {"role": "user", "content": NO_FILLERS_PROMPT if dataset_name == "spgispeech" else VERBATIM_PROMPT}
             ],
-            "metadata": {"audio_path": f"{audio_prefix}/{dataset_name}/{audio_filename}"},
+            "metadata": {
+                "audio_path": f"{audio_prefix}/{dataset_name}/{audio_filename}",
+                "chat_template_kwargs": json.dumps(CHAT_TEMPLATE_KWARGS),
+                "extra_body": json.dumps(EXTRA_BODY),
+            },
         },
         "expected_answer": text,
         "subset_for_metrics": dataset_name,
@@ -177,15 +193,35 @@ def format_entry(
     return row
 
 
-def _source_rows(spec: DatasetSpec, max_samples: int | None) -> Iterator[dict]:
-    """The first ``max_samples`` rows of the pinned config split (Earnings22 chunks are JSON Lines, the rest parquet)."""
+def _earnings22_calls(max_calls: int | None) -> list[dict]:
+    """Chunk entries of the first ``max_calls`` complete calls (all of them when ``None``), calls in source order.
+
+    Every call is checked to have contiguous chunk indices from 0, so the whole-call reference always faces the
+    whole call's audio.
+    """
+    spec = DATASETS["earnings22_aa"]
     files = hf_parquet.config_files(spec.repo, spec.revision, spec.config, spec.split)
+    calls: dict[str, list[dict]] = {}
+    for entry in hf_parquet.iter_json_rows(spec.repo, spec.revision, files):
+        calls.setdefault(str(entry["parent_id"]), []).append(entry)
+    entries = []
+    for parent_id, chunks in itertools.islice(calls.items(), max_calls):
+        chunks = sorted(chunks, key=lambda chunk: int(chunk["chunk_index"]))
+        if [int(chunk["chunk_index"]) for chunk in chunks] != list(range(len(chunks))):
+            raise ValueError(f"earnings22_aa: call {parent_id} has non-contiguous chunk indices")
+        entries.extend(chunks)
+    return entries
+
+
+def _source_rows(spec: DatasetSpec, max_samples: int | None) -> list[dict] | Iterator[dict]:
+    """The first ``max_samples`` rows of the pinned config split (complete calls for the chunked Earnings22 split)."""
     if spec.chunked:
-        return itertools.islice(hf_parquet.iter_json_rows(spec.repo, spec.revision, files), max_samples)
+        return _earnings22_calls(max_samples)
+    files = hf_parquet.config_files(spec.repo, spec.revision, spec.config, spec.split)
     return hf_parquet.iter_rows(spec.repo, spec.revision, files, limit=max_samples)
 
 
-def _rows(dataset_names: list[str], audio_prefix: str, max_samples: int | None) -> Iterator[dict]:
+def _rows(dataset_names: list[str], audio_dir: Path, audio_prefix: str, max_samples: int | None) -> Iterator[dict]:
     for dataset_name in dataset_names:
         spec = DATASETS[dataset_name]
         print(
@@ -198,8 +234,8 @@ def _rows(dataset_names: list[str], audio_prefix: str, max_samples: int | None) 
             )
             parent_rows = hf_parquet.iter_json_rows(EARNINGS22_PARENT_REPO, EARNINGS22_PARENT_REVISION, parent_files)
             parents = {str(parent["id"]): parent["transcript"] for parent in parent_rows}
-        audio_dir = DATA_DIR / "audio" / dataset_name
-        audio_dir.mkdir(parents=True, exist_ok=True)
+        subset_dir = audio_dir / dataset_name
+        subset_dir.mkdir(parents=True, exist_ok=True)
         count = 0
         for count, entry in enumerate(_source_rows(spec, max_samples), 1):
             kwargs = {}
@@ -215,7 +251,7 @@ def _rows(dataset_names: list[str], audio_prefix: str, max_samples: int | None) 
                         revision=spec.revision,
                     )
                 )
-            if (row := format_entry(entry, dataset_name, audio_dir, audio_prefix, spec, **kwargs)) is not None:
+            if (row := format_entry(entry, dataset_name, subset_dir, audio_prefix, spec, **kwargs)) is not None:
                 yield row
         if max_samples is None and spec.expected_rows is not None and count != spec.expected_rows:
             raise ValueError(f"{dataset_name}: expected {spec.expected_rows} source rows, found {count}")
@@ -225,17 +261,23 @@ is_prepared_data_current = audio_manifest.currency_check(CODE_FILES)
 
 
 def prepare(
+    work_dir: str | Path | None = None,
+    datasets: list[str] | None = None,
     *,
     audio_root: str | None = None,
-    datasets: list[str] | None = None,
     max_samples_per_subset: int | None = None,
 ) -> Path:
     """Download the leaderboard datasets and write the combined benchmark JSONL.
 
     Args:
-        audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
+        work_dir: Directory the FLAC files are written to, as ``<work_dir>/<dataset>/<id>.flac`` (default
+            ``benchmarks/asr_leaderboard/data/audio``); for example a shared mount. The JSONL always goes to
+            ``benchmarks/asr_leaderboard/data``.
         datasets: Subsets to prepare (default: all eight).
-        max_samples_per_subset: Keep only the first N source rows of each subset (smoke runs).
+        audio_root: Path the rows use for ``work_dir`` when the model server sees the files elsewhere (default: the
+            absolute ``work_dir``).
+        max_samples_per_subset: Keep only the first N source rows of each subset (smoke runs); for Earnings22 the
+            first N complete calls (a call has 44 to 66 chunks), never a partial call.
     """
     if max_samples_per_subset is not None and (
         isinstance(max_samples_per_subset, bool)
@@ -247,8 +289,17 @@ def prepare(
     dataset_names = datasets or list(DATASETS)
     if unknown := set(dataset_names) - set(DATASETS):
         raise ValueError(f"Unknown datasets {sorted(unknown)}. Available: {list(DATASETS)}")
-    audio_prefix = f"{audio_manifest.audio_prefix(DATA_DIR, audio_root)}/audio"
-    options = {"audio_root": audio_root, "datasets": datasets, "max_samples_per_subset": max_samples_per_subset}
+    audio_dir = Path(work_dir) if work_dir else DATA_DIR / "audio"
+    audio_prefix = audio_manifest.audio_prefix(audio_dir, audio_root)
+    options = {
+        "work_dir": str(work_dir) if work_dir else None,
+        "audio_root": audio_root,
+        "datasets": datasets,
+        "max_samples_per_subset": max_samples_per_subset,
+    }
     return audio_manifest.write_rows(
-        OUTPUT_FPATH, _rows(dataset_names, audio_prefix, max_samples_per_subset), code_files=CODE_FILES, **options
+        OUTPUT_FPATH,
+        _rows(dataset_names, audio_dir, audio_prefix, max_samples_per_subset),
+        code_files=CODE_FILES,
+        **options,
     )

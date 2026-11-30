@@ -6,7 +6,8 @@ asr_leaderboard_asr_with_pc_resources_server:
   resources_servers:
     asr_with_pc:
       task_type: OpenASR
-      cleanup_generation_loops: true
+      # The leaderboard scores the model's original output, so repetitions count as insertions.
+      cleanup_generation_loops: false
 
 asr_leaderboard_asr_with_pc_simple_agent:
   _inherit_from: asr_with_pc_simple_agent
@@ -22,9 +23,11 @@ asr_leaderboard_asr_with_pc_simple_agent:
         prepare_dependencies:
         - soundfile
         - whisper-normalizer==0.1.15
-        license: Creative Commons Attribution 4.0 International
+        # Per-subset licenses are in the README; same expression as manifest.yaml `licensing`.
+        license: CC-BY-4.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND Apache-2.0 AND LicenseRef-SPGISpeech-Terms AND LicenseRef-URGENT2024-Unspecified
 
-# ASR request settings: reasoning off, greedy decoding, seed 0.
+# ASR request settings: reasoning off, greedy decoding, seed 0. Each prepared row also carries reasoning off and
+# seed 0 in its metadata, so they apply even when a model type's config replaces this block's two keys.
 policy_model:
   responses_api_models:
     vllm_model:
