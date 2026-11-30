@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: agent
 description: BigFinanceBench public subset, finance research questions answered with
   web search, SEC EDGAR, URL fetch and Python tools, judged correct by an LLM.
-modality: text
+modality:
+- text
 licensing: CC-BY-4.0
 authors:
 - NVIDIA NeMo Gym contributors

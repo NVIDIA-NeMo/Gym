@@ -7,7 +7,9 @@ domain: knowledge
 description: LabBench2 LitQA3, FigQA2 and TableQA2 questions answered from the source
   papers, given as PDFs in a Harbor sandbox, scored by exact or numeric match with
   an LLM judge fallback.
-modality: text, image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

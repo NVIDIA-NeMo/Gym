@@ -6,7 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: other
 description: Job-Bench professional job tasks in which an agent reads a task folder
   and saves deliverables, graded by an LLM judge against each task's weighted rubrics.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

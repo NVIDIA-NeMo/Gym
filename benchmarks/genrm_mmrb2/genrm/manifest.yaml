@@ -7,7 +7,9 @@ domain: rlhf
 description: Multimodal RewardBench 2 reasoning pairs whose answers are text-only,
   judged in both orders by a GenRM checkpoint through its own chat template and scored
   by accuracy against the human preference.
-modality: text, image
+modality:
+- text
+- image
 licensing: CC-BY-NC-4.0
 authors:
 - Julien Veron Vialard

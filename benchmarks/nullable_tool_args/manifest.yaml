@@ -7,7 +7,8 @@ domain: agent
 description: Synthetic single-tool-call requests whose required nullable arguments
   should be JSON null, scored on whether the call writes null rather than the string
   "None".
-modality: text
+modality:
+- text
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors

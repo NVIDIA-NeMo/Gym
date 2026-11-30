@@ -7,7 +7,8 @@ domain: agent
 description: AgentArena, held-out turns from recorded agent-harness conversations
   in which the model plays the agent's next turn against simulated tools, scored by
   code gates and an LLM judge.
-modality: text
+modality:
+- text
 licensing: internal
 authors:
 - NVIDIA NeMo Gym contributors

@@ -6,7 +6,9 @@ integration_profile: custom-gym-verifier
 domain: rlhf
 description: VisionArena-Bench image-and-text prompts, each answer compared with a
   saved baseline answer in both orders by an LLM judge.
-modality: text, image
+modality:
+- text
+- image
 licensing: MIT
 authors:
 - NVIDIA NeMo Gym contributors

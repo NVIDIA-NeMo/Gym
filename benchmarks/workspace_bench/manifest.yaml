@@ -7,7 +7,8 @@ domain: other
 description: Workspace-Bench-Lite English workspace tasks in which an agent turns
   source files into deliverables, graded against each task's rubrics by the upstream
   agent-as-a-judge.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors

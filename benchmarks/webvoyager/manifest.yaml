@@ -6,7 +6,9 @@ integration_profile: custom-gym-agent-loop
 domain: agent
 description: WebVoyager tasks on live public websites, judged SUCCESS or FAILURE by
   a vision LLM from the final answer and screenshots.
-modality: text, image
+modality:
+- text
+- image
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors
