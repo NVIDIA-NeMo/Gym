@@ -96,17 +96,22 @@ a context compaction. This server does the same.
    the ids in `response.output`. So when the source row's `ng_agent_observations` holds a root `agent_invocation`
    (no `parent_invocation_id`) with a non-empty `conversation`, the server judges that conversation. One that does
    not start with a user, system or developer message (`terminus_2_agent` records only its output there) is judged
-   after
-   `responses_create_params.input`, so the judge still sees the task. A new segment starts at the ATIF step whose
+   after `responses_create_params.input`, so the judge still sees the task. A new segment starts at the ATIF step whose
    `source_item_id` is an item that one of that invocation's compactions kept first. Only function calls and
    assistant messages give a step its id: a kept reasoning item joins the step of the next one, and a kept user
    message becomes an observation of the step before it, so the segment starts at the next call or assistant
    message. Without such a conversation, the server judges `responses_create_params.input` and `response.output`
    as one segment. `verifiers_agent` records only the prompt in its `ng_agent_observations` conversation, so its
    rollouts are judged without the agent's actions.
+   When more than one root `agent_invocation` has a non-empty `conversation` (each activation of a continued
+   session is its own root, in no set order), the server ignores `ng_agent_observations` and judges
+   `responses_create_params.input` and `response.output` as one segment.
    The server keeps only each source row's reward and where it is saved, and reads the one row again in `/verify`,
    so a rollouts file larger than memory works. A row that can no longer be read, or is no longer that rollout's
-   row, gives a masked `verifier_error` row.
+   row, gives a masked `verifier_error` row. When a plain rollouts file has more than one unmasked row with a reward
+   for the same `_ng_task_index` and `_ng_rollout_index`, no saved row is used for that rollout: each request is
+   judged from its own `responses_create_params.input` and `response.output` as one segment, with the last row's
+   reward.
 2. The prompts: one per segment. Steps are numbered across the run (segment 2 goes on where segment 1 stopped), and
    every prompt carries the run's task and reward.
 3. The merge, per verdict: `match` if any segment matched, with the most severe of their categories (scoring_tamper,

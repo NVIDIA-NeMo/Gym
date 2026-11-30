@@ -174,7 +174,7 @@ def _source_rows(path: Path) -> Iterator[tuple[dict[str, Any], SavedRow]]:
 
 def load_source_runs(path: Path) -> dict[tuple[int, int], SourceRun]:
     """Each (task index, rollout index) of a rollouts file, from its selected outcome in a managed run, else from its
-    last unmasked row with a reward."""
+    last unmasked row with a reward; a key in several such rows keeps no saved row."""
     runs: dict[tuple[int, int], SourceRun] = {}
     for row, saved in _source_rows(path):
         reward = _finite(row.get("reward"))
@@ -184,7 +184,9 @@ def load_source_runs(path: Path) -> dict[tuple[int, int], SourceRun]:
         del row
         if reward is None or masked or not isinstance(task, int) or not isinstance(rollout, int):
             continue
-        runs[(task, rollout)] = SourceRun(reward=reward, row=saved)
+        # A key saved in several rows is ambiguous: reverify sends each row, so none of them is the request's row.
+        ambiguous = (task, rollout) in runs
+        runs[(task, rollout)] = SourceRun(reward=reward, row=None if ambiguous else saved)
     return runs
 
 
@@ -203,27 +205,30 @@ def read_source_row(source: SourceRun, key: tuple[object, object]) -> dict[str, 
 
 def root_invocation(row: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple[str, ...]] | None:
     """The `ng_agent_observations` conversation (the root `agent_invocation`'s, no `parent_invocation_id`), and the
-    items its context compactions kept first; None when no root invocation has a conversation."""
+    items its context compactions kept first; None unless exactly one root invocation has a conversation."""
     observations = row.get(NG_AGENT_OBSERVATIONS_KEY)
     saved = observations.get("records") if isinstance(observations, dict) else None
     records = [record for record in saved or [] if isinstance(record, dict)]
-    for record in records:
-        conversation = record.get("conversation")
-        if (
-            record.get("kind") == "agent_invocation"
-            and record.get("parent_invocation_id") is None
-            and isinstance(conversation, list)
-            and conversation
-        ):
-            kept = tuple(
-                compaction["first_kept_item_id"]
-                for compaction in records
-                if compaction.get("kind") == "context_compaction"
-                and compaction.get("invocation_id") == record.get("invocation_id")
-                and isinstance(compaction.get("first_kept_item_id"), str)
-            )
-            return conversation, kept
-    return None
+    roots = [
+        record
+        for record in records
+        if record.get("kind") == "agent_invocation"
+        and record.get("parent_invocation_id") is None
+        and isinstance(record.get("conversation"), list)
+        and record["conversation"]
+    ]
+    # Several roots (activations of a continued session) are unordered, so no one of them is the whole run.
+    if len(roots) != 1:
+        return None
+    (root,) = roots
+    kept = tuple(
+        compaction["first_kept_item_id"]
+        for compaction in records
+        if compaction.get("kind") == "context_compaction"
+        and compaction.get("invocation_id") == root.get("invocation_id")
+        and isinstance(compaction.get("first_kept_item_id"), str)
+    )
+    return root["conversation"], kept
 
 
 def segment_start_item_ids(
