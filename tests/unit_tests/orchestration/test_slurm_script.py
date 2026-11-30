@@ -2350,7 +2350,16 @@ def test_a_pinned_single_node_service_is_not_built_as_multi_node(tmp_path):
 def test_an_unpinned_service_keeps_the_whole_allocation(tmp_path):
     script = _render(
         tmp_path,
-        {"policy": {"type": "vllm", "container": "img", "model": "/ckpt", "port": 8000, "tensor_parallel_size": 8}},
+        {
+            "policy": {
+                "type": "vllm",
+                "container": "img",
+                "model": "/ckpt",
+                "port": 8000,
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 2,
+            }
+        },
     )
     policy_line = script.split("# service: policy")[1].splitlines()[1]
     assert "--nodelist" not in policy_line
@@ -2362,7 +2371,16 @@ def test_the_driver_runs_on_node_0_of_a_multi_node_job(tmp_path):
     # localhost. Left unpinned, Slurm may start the driver on any node.
     script = _render(
         tmp_path,
-        {"policy": {"type": "vllm", "container": "img", "model": "/ckpt", "port": 8000, "tensor_parallel_size": 8}},
+        {
+            "policy": {
+                "type": "vllm",
+                "container": "img",
+                "model": "/ckpt",
+                "port": 8000,
+                "tensor_parallel_size": 4,
+                "pipeline_parallel_size": 2,
+            }
+        },
     )
     driver_line = next(line for line in script.splitlines() if "logs/driver-$SLURM_JOB_ID.log" in line)
     assert '--nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1' in driver_line

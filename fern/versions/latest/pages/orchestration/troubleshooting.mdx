@@ -56,6 +56,12 @@ Check the spelling against the keys of `compute.<name>` and its `node_pools`.
 
 The whole allocation is one Slurm job, which takes a single value for these. Make the pools agree. A conflicting `extra_args` key between pools is reported the same way. If you genuinely need different partitions, you need separate submissions.
 
+### Tensor-parallel group larger than a node
+
+**Error:** `Service '<name>' has tensor_parallel_size=N, which exceeds gpus_per_node`
+
+A tensor-parallel group needs fast links between its GPUs, so it never spans nodes. Lower `tensor_parallel_size` to at most `gpus_per_node` and raise `pipeline_parallel_size` for a model that needs more GPUs than one node has (for 16 GPUs on 8-GPU nodes: `tensor_parallel_size: 8` and `pipeline_parallel_size: 2`).
+
 ### Service needs more GPUs than are available
 
 **Error:** `Service '<name>' requires N GPUs (...), which exceeds ...`

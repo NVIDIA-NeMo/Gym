@@ -97,6 +97,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args, render_target_args
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME, LOGS_DIRNAME, ROLLOUTS_FILENAME, LogSource
+from nemo_gym.orchestration.planner import driver_node, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 
 
@@ -1131,18 +1132,7 @@ def _render_lustre_md_stats_start(compute: SlurmComputeConfig, remote_bench_dir:
 
 
 def _pool_offsets(compute: SlurmComputeConfig) -> dict[str, tuple[int, int]]:
-    """Each pool's (first node index, node count) within the allocation.
-
-    Pools are laid out contiguously in declaration order, which is the order the
-    single #SBATCH --nodes total is built from, so pool i owns the nodes after
-    every pool before it.
-    """
-    offsets: dict[str, tuple[int, int]] = {}
-    start = 0
-    for name, pool in compute.node_pools.items():
-        offsets[name] = (start, pool.nodes)
-        start += pool.nodes
-    return offsets
+    return pool_offsets(compute)
 
 
 def _service_nodes(service: ServiceConfig, compute: SlurmComputeConfig, total_nodes: int) -> int:
@@ -1158,15 +1148,7 @@ def _service_nodes(service: ServiceConfig, compute: SlurmComputeConfig, total_no
 
 
 def _driver_node(config: SubmitConfig, compute: SlurmComputeConfig) -> int:
-    """The node the driver runs on in a multi-node job: the policy's first node.
-
-    The driver reaches the policy on localhost. A multi-node policy serves its API
-    from node 0, and a pinned one from its pool's first node.
-    """
-    policy = config.deployed_services.get(config.policy_service or "")
-    if policy is not None and policy.node_pool is not None:
-        return _pool_offsets(compute)[policy.node_pool][0]
-    return 0
+    return driver_node(config, compute)
 
 
 def _service_nodelist(service: ServiceConfig, driver_node: int | None, total_nodes: int) -> str | None:
