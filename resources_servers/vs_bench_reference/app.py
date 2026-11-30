@@ -195,11 +195,13 @@ class VSBenchReferenceServer(SimpleResourcesServer):
 
 
 def _fixture_server() -> VSBenchReferenceServer:
-    """Use the real upstream parser with explicitly provisioned source/runtime."""
+    """Use the real upstream parser prepared by the component test setup."""
     from unittest.mock import MagicMock
 
     from nemo_gym.client import ServerClient
+    from resources_servers.vs_bench_reference.fixture_runtime import verifier_paths
 
+    source, python = verifier_paths()
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
     config = VSBenchReferenceConfig(
@@ -207,8 +209,8 @@ def _fixture_server() -> VSBenchReferenceServer:
         host="127.0.0.1",
         port=8080,
         entrypoint="",
-        author_root=os.environ["VS_BENCH_AUTHOR_ROOT"],
-        author_python=os.environ["VS_BENCH_AUTHOR_PYTHON"],
+        author_root=str(source),
+        author_python=str(python),
     )
     return VSBenchReferenceServer(config=config, server_client=client)
 

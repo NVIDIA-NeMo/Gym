@@ -7,6 +7,24 @@ the upstream scorer evaluates model output as Python. See the
 the separately identified KAZ correction, deployment prerequisites, and
 scoring limitations.
 
-The verifier fixture uses the real upstream reasoning parser. Before running
-`gym env test vs_bench_reasoning`, set `VS_BENCH_AUTHOR_ROOT` to a validated
-source export and `VS_BENCH_AUTHOR_PYTHON` to its Python 3.10 interpreter.
+The verifier fixtures use the real upstream Kuhn Poker action parser. Run:
+
+```bash
+gym env test +entrypoint=resources_servers/vs_bench_reference +should_validate_data=true
+```
+
+The component's test hook downloads the pinned author source, verifies its archive
+checksum and source manifest, and installs a hash-locked minimal dependency set
+in an isolated Python 3.10.19 environment. Initial setup requires network access
+and `uv`; failures fail the test run. No dataset, model, or perception sandbox is
+needed for these reasoning fixtures. This does not provision the full evaluator.
+
+The runtime is cached in this component's ignored `.cache/verifier` directory;
+set `VS_BENCH_VERIFIER_CACHE` to use a different writable directory. The verifier
+reads the completed setup receipt and validates source identity without network
+access. Test setup reuses that receipt on subsequent runs. It never installs
+dependencies during normal server startup.
+
+To use an explicitly provisioned runtime instead, set both
+`VS_BENCH_AUTHOR_ROOT` to a validated source export and
+`VS_BENCH_AUTHOR_PYTHON` to its Python 3.10 interpreter. Partial overrides fail.
