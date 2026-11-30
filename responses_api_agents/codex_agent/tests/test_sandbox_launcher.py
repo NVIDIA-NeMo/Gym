@@ -562,8 +562,13 @@ observe(Buffer.from('data: ' + 'x'.repeat(1024*1024)));
 if(events.length) throw Error('unfinished data line is not an event');
 observe(Buffer.from('\\r\\n\\r'));
 if(events.length) throw Error('unfinished frame is not an event');
-observe(Buffer.from('\\n'));
-observe(Buffer.from('event: response.output_item.done\\ndata: {}\\n\\n'));
+const last=Buffer.from('\\nevent: after-first-frame\\n');
+last.indexOf=(value,start)=>{
+    if(start || events.length) throw Error('scanned after delivery');
+    return Buffer.prototype.indexOf.call(last,value,start);
+};
+observe(last);
+observe(last);
 if(events.length!==1) throw Error(JSON.stringify(events));
 """
     subprocess.run(["node", "--input-type=module", "-e", script, LAUNCHER.as_uri()], check=True, timeout=10)

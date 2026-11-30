@@ -104,3 +104,83 @@ async def test_native_membership_and_proxy_delivery_preserve_foreground_order(tm
     else:
         assert len(turns) == 3 and any(not turn["model_calls"] for turn in turns)
     assert "retry" not in selected
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        {
+            "type": "local_shell_call",
+            "id": "action",
+            "call_id": "shell",
+            "action": {"type": "exec", "command": ["pwd"], "env": {}},
+        },
+        {
+            "type": "tool_search_call",
+            "id": "action",
+            "call_id": "search",
+            "execution": "server",
+            "arguments": {"query": "file"},
+        },
+        {"type": "image_generation_call", "id": "action", "result": "image"},
+    ],
+)
+@pytest.mark.parametrize("witness", ["complete", "missing", "unknown"])
+async def test_kept_action_precedes_final_or_stays_unresolved(tmp_path, action, witness):
+    final = {
+        "type": "message",
+        "role": "assistant",
+        "id": "answer",
+        "content": [{"type": "output_text", "text": "done"}],
+    }
+    ledger = FileLineageStore(tmp_path)
+    deliveries = []
+    for ordinal, (name, item) in enumerate([("first", action), ("last", final)], 1):
+        await commit(
+            ledger,
+            mode="fingerprint",
+            kind="output",
+            call_id=name,
+            response_id=f"r-{name}",
+            session_id="rollout-1",
+            output_items=[item | {"status": "completed"}],
+        )
+        deliveries.append(
+            {
+                "status": 200,
+                "output_item_delivery": {"model_call_id": name, "ordinal": ordinal, "invocation_id": "rollout-1"},
+            }
+        )
+    saved = dict(action)
+    if witness == "missing":
+        saved.pop("id")
+        saved.pop("call_id", None)
+    elif witness == "unknown":
+        saved["type"] = "unknown_action"
+    items = [
+        {"type": "message", "role": "user", "content": []},
+        saved,
+        {"type": "function_call_output", "call_id": "output", "output": "ok"},
+        {"type": "compaction_summary", "id": "helper"},
+        final,
+    ]
+    events = [{"type": "session_meta", "payload": {"id": "root", "source": "exec"}}]
+    events.extend({"type": "response_item", "payload": item} for item in items)
+    manifest = await ledger.manifest("rollout-1")
+    captured = CapturedModelCalls("rollout-1", tuple(CallRecord.model_validate(row) for row in manifest["records"]))
+    trajectory = codex_kept_trajectory(
+        "\n".join(map(json.dumps, events)),
+        task_id="task",
+        capture_key="rollout-1",
+        model_ref=POLICY,
+        observations=AgentObservationBundle(source="codex"),
+        captured=captured,
+        rendered_messages=["done"],
+        model_attempts=deliveries,
+    )
+    result = await _graded_trajectory(captured.qualify(trajectory))
+    turns = result["ng_trajectory"]["turns"]
+    assert len(turns) == 2
+    assert [turn["model_calls"][0]["model_call_id"] for turn in turns if turn["model_calls"]] == (
+        ["first", "last"] if witness == "complete" else ["last"]
+    )

@@ -149,26 +149,30 @@ def _verify_versions(receipt: RolloutReceipt) -> None:
         )
 
 
-def _staging_owner(receipt: RolloutReceipt, record: CallRecord) -> str:
+def staging_owner(capture_key: str, record: CallRecord) -> str:
     """Return the capture key ``record`` was staged under.
 
     A restored episode keeps the calls made before its checkpoint, staged under an earlier attempt of the same rollout.
     Any other owner would splice a foreign rollout's tokens into this receipt.
     """
     if record.source_capture_key is None:
-        return receipt.capture_key
+        return capture_key
     try:
         owner = EpisodeId.from_capture_key(record.source_capture_key)
-        current = EpisodeId.from_capture_key(receipt.capture_key)
+        current = EpisodeId.from_capture_key(capture_key)
     except ValueError as error:
         raise _fail("foreign_capture_key", f"call {record.model_call_id}: {error}") from error
     if owner.rollout_id != current.rollout_id or owner.attempt > current.attempt:
         raise _fail(
             "foreign_capture_key",
             f"call {record.model_call_id} is staged under {record.source_capture_key}, "
-            f"which is not an earlier attempt of {receipt.capture_key}",
+            f"which is not an earlier attempt of {capture_key}",
         )
     return record.source_capture_key
+
+
+def _staging_owner(receipt: RolloutReceipt, record: CallRecord) -> str:
+    return staging_owner(receipt.capture_key, record)
 
 
 def _compare_manifest_fields(

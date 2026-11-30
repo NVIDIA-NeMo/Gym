@@ -134,6 +134,7 @@ from responses_api_agents.opencode_agent.continuation import (
     classify_opencode_run,
     opencode_error_event_error,
 )
+from responses_api_agents.opencode_agent.observability import _is_compaction_summary
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_DIRECTORY as OPENCODE2_PLUGIN_DIRECTORY
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_SOURCE as OPENCODE2_PLUGIN_SOURCE
@@ -739,14 +740,6 @@ def _continues_the_prompt(messages: Sequence[Mapping[str, Any]], index: int) -> 
     # After an automatic compaction's summary, OpenCode continues the prompt with a user message: a synthetic
     # "Continue if you have next steps" text, or a replay of the prompt when the compaction was for an overflow.
     return index > 0 and messages[index - 1]["info"].get("summary") is True
-
-
-def _is_compaction_summary(info: Mapping[str, Any]) -> bool:
-    """Whether an exported assistant message is a compaction summary.
-
-    OpenCode 1.17 marks a summary ``summary: true`` and names ``compaction`` as its agent; either marker is enough.
-    """
-    return info.get("summary") is True or info.get("agent") == "compaction"
 
 
 def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
@@ -2445,26 +2438,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "Closing OpenCode session %s, which was restored and never re-bound; returning its saved evidence",
                 state.request.agent_session_id,
             )
-            return AgentCloseSessionResponse(
-                agent_session_id=state.request.agent_session_id,
-                agent_observations=state.observations
-                or AgentObservationBundle(
-                    schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
-                ),
-                trajectory=state.trajectory
-                if state.is_continuation or self.config.return_session_trajectory
-                else None,
-            )
-        if state.adoption is not None:
-            # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
-            # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
-            # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
-            try:
-                await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
-            except Exception:
-                pass
-        state.adoption, state.adoption_ended = None, False
-        await state.close(self.config.session_close_timeout_seconds)
+        else:
+            if state.adoption is not None:
+                # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
+                # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
+                # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
+                try:
+                    await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
+                except Exception:
+                    pass
+            state.adoption, state.adoption_ended = None, False
+            await state.close(self.config.session_close_timeout_seconds)
         observations = state.observations or AgentObservationBundle(
             schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
         )
@@ -2487,7 +2471,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             trajectory=state.trajectory
             if state.is_continuation or self.config.return_session_trajectory or self._token_id_capture_configured()
             else None,
-            cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
+            cleanup_confirmed=state.session.cleanup_confirmed
+            if state.session is not None and state.is_continuation
+            else None,
         )
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:

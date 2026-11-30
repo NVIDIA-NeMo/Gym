@@ -442,7 +442,7 @@ class _BaseExternalCaptureHandler(ABC):
                 item["call_id"]
                 for item in served_payload.get("output", [])
                 if isinstance(item, dict)
-                and item.get("type") in ("function_call", "custom_tool_call")
+                and item.get("type") in ("function_call", "custom_tool_call", "local_shell_call", "tool_search_call")
                 and isinstance(item.get("call_id"), str)
                 and item["call_id"]
             ],

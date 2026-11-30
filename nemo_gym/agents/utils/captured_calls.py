@@ -14,6 +14,7 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
 from nemo_gym.models.token_capture.config import token_capture_config
 from nemo_gym.models.token_capture.control_routes import CONTROL_ROUTE_PREFIX
+from nemo_gym.models.token_capture.staging.rebuild import ReceiptVerificationError, staging_owner
 from nemo_gym.models.token_capture.staging.records import CallRecord, RolloutManifest
 from nemo_gym.models.token_capture.store import validate_rollout_id
 from nemo_gym.trajectory.trajectory_record import ModelCallRef, ObservationGap, TrajectoryRecord
@@ -67,11 +68,14 @@ class CapturedModelCalls:
         """
         if not identity:
             return None
-        matches = []
+        selected = None
         for record in self.records:
+            try:
+                staging_owner(self.capture_key, record)
+            except ReceiptVerificationError:
+                continue
             if (
-                record.source_capture_key not in (None, self.capture_key)
-                or record.model_ref is None
+                record.model_ref is None
                 or (record.model_ref.type, record.model_ref.name) != (model_ref.type, model_ref.name)
                 or (request_session_id is not None and record.client_session_id != request_session_id)
                 or record.response_status not in (None, "completed", "incomplete")
@@ -91,20 +95,21 @@ class CapturedModelCalls:
             ):
                 continue
             if kind == "response":
-                matched = record.response_id == identity
+                occurrences = int(record.response_id == identity)
             elif kind == "assistant":
-                matched = record.client_assistant_message_id == identity
+                occurrences = int(record.client_assistant_message_id == identity)
             elif kind == "message":
-                matched = record.response_message_ids.count(identity) == 1
+                occurrences = record.response_message_ids.count(identity)
             elif kind == "item":
-                matched = (record.response_item_ids or record.response_message_ids).count(identity) == 1
+                occurrences = (record.response_item_ids or record.response_message_ids).count(identity)
             else:
-                matched = record.response_tool_call_ids.count(identity) == 1
-            if matched:
-                matches.append(record)
-        if len(matches) != 1:
+                occurrences = record.response_tool_call_ids.count(identity)
+            if occurrences:
+                if occurrences != 1 or selected is not None:
+                    return None
+                selected = record
+        if selected is None:
             return None
-        selected = matches[0]
         if (
             sum(record.response_id == selected.response_id for record in self.records) != 1
             or sum(record.model_call_id == selected.model_call_id for record in self.records) != 1

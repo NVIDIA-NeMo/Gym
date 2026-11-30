@@ -172,6 +172,18 @@ def _parent_thread(metadata: dict) -> str | None:
     return None
 
 
+def _native_message_texts(messages: list[dict]) -> list[str] | None:
+    texts = []
+    for message in messages:
+        parts = message.get("content")
+        if not isinstance(parts, list) or any(
+            not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts
+        ):
+            return None
+        texts.append("".join(part["text"] for part in parts))
+    return texts
+
+
 def terminal_message_id(transcript: str | None, *, rendered_messages: list[str]) -> str | None:
     """The provider message ID retained by the root session, excluding child rollouts.
 
@@ -199,15 +211,7 @@ def terminal_message_id(transcript: str | None, *, rendered_messages: list[str])
                 messages.append(item)
     # Native identity chooses the provider reply. This comparison only rejects
     # a stale/truncated CLI stream that did not render that same root history.
-    native_text = []
-    for message in messages:
-        parts = message.get("content")
-        if not isinstance(parts, list) or any(
-            not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts
-        ):
-            return None
-        native_text.append("".join(part["text"] for part in parts))
-    if not rendered_messages or native_text != rendered_messages:
+    if not rendered_messages or _native_message_texts(messages) != rendered_messages:
         return None
     final = messages[-1] if messages else {}
     identity = final.get("id")
@@ -274,27 +278,37 @@ def codex_kept_trajectory(
             if event.get("type") != "response_item" or not isinstance(payload, dict):
                 continue
             kind = payload.get("type")
-            if not (kind == "message" and payload.get("role") == "assistant") and kind not in (
+            if kind == "message" and payload.get("role") != "assistant":
+                continue
+            if kind in (
+                "additional_tools",
+                "agent_message",
+                "function_call_output",
+                "custom_tool_call_output",
+                "local_shell_call_output",
+                "tool_search_output",
+                "compaction",
+                "compaction_summary",
+                "compaction_trigger",
+                "context_compaction",
+            ):
+                continue
+            if kind not in (
+                "message",
                 "reasoning",
                 "function_call",
                 "custom_tool_call",
                 "web_search_call",
+                "local_shell_call",
+                "tool_search_call",
+                "image_generation_call",
             ):
+                trajectory.gaps.append(ObservationGap(code="turn_output_unavailable", invocation_id=owner))
                 continue
             records.append((event, payload))
         if native_owner == root:
-            native_text = []
-            for _, item in records:
-                if item.get("type") != "message":
-                    continue
-                parts = item.get("content")
-                if not isinstance(parts, list) or any(
-                    not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts
-                ):
-                    trajectory.gaps.append(ObservationGap(code="turn_output_unavailable", invocation_id=owner))
-                    return trajectory
-                native_text.append("".join(part["text"] for part in parts))
-            if rendered_messages is None or native_text != rendered_messages:
+            messages = [item for _, item in records if item.get("type") == "message"]
+            if rendered_messages is None or _native_message_texts(messages) != rendered_messages:
                 trajectory.gaps.append(ObservationGap(code="turn_output_unavailable", invocation_id=owner))
                 return trajectory
         parsed.append((owner, records))
@@ -390,9 +404,10 @@ def codex_kept_trajectory(
     previous = {}
     conflicting = set()
     for ordinal, turn in ordered:
-        if turn.model_calls and ordinal <= previous.get(turn.invocation_id, 0):
-            conflicting.add(turn.invocation_id)
-        previous[turn.invocation_id] = ordinal
+        if turn.model_calls:
+            if ordinal <= previous.get(turn.invocation_id, 0):
+                conflicting.add(turn.invocation_id)
+            previous[turn.invocation_id] = ordinal
     for _, turn in ordered:
         if turn.invocation_id in conflicting:
             turn.model_calls = []

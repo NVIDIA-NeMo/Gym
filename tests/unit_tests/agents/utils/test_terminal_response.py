@@ -48,19 +48,20 @@ async def commit(
     mode,
     kind,
     output_items=None,
+    capture_key="rollout-1",
     call_id="c1",
     response_id="served-root",
     session_id="root",
     assistant_id="saved-assistant",
 ):
     context = CaptureContext(
-        capture_key="rollout-1",
+        capture_key=capture_key,
         model_call_id=call_id,
         token_sink=None,
         lineage_store=ledger,
         external_staging=True,
         request_items=[{"role": "user", "content": "go"}],
-        capture_admission=CaptureAdmission(capture_key="rollout-1", model_call_id=call_id, mode="text"),
+        capture_admission=CaptureAdmission(capture_key=capture_key, model_call_id=call_id, mode="text"),
     )
     context.parent_resolution_mode = mode
     context.client_session_id = session_id
@@ -71,7 +72,7 @@ async def commit(
             update={"request_replay": replay_context(context.request_items)}
         )
     coords = CommitCoords(
-        capture_key="rollout-1",
+        capture_key=capture_key,
         model_call_id=call_id,
         prev_len=0,
         weight_version=7,
@@ -79,7 +80,7 @@ async def commit(
         cum_len=3,
         digest="0" * 64,
         extras_digest="1" * 64,
-        staging_key=f"rollout-1/{call_id}",
+        staging_key=f"{capture_key}/{call_id}",
         chain_hash="2" * 64,
         cumulative_hash="3" * 64,
     )
@@ -119,7 +120,7 @@ async def commit(
     finally:
         reset_token_sink(token)
     assert context.committed
-    return await ledger.manifest("rollout-1")
+    return await ledger.manifest(capture_key)
 
 
 @pytest.mark.parametrize("mode", ["fingerprint", "source_history"])

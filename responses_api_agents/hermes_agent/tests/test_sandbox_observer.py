@@ -242,7 +242,8 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
 
 
 @pytest.mark.parametrize("damage", [None, "child", "retry", "missing", "duplicate", "edited", "copied", "bookkeeping"])
-def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
+@pytest.mark.parametrize("terminal_ids,turn_refs", [(True, True), (True, False), (False, True), (False, False)])
+def test_terminal_id_crosses_the_real_normalize_build_bridge(damage, terminal_ids, turn_refs):
     from openai.types.chat import ChatCompletion
 
     from responses_api_agents.hermes_agent.model_kwargs import configure_model_calls
@@ -288,7 +289,9 @@ def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
 
     agent = Agent()
     configure_model_calls(agent, preserve_reasoning_history=False)
-    observer = SandboxHermesObserver().instrument(agent, terminal_response_ids=True, turn_model_calls=True)
+    observer = SandboxHermesObserver().instrument(
+        agent, terminal_response_ids=terminal_ids, turn_model_calls=turn_refs
+    )
     if damage == "retry":
         agent.response = reply("discarded-retry", "discard me")
         agent._interruptible_api_call({})
@@ -303,7 +306,7 @@ def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
     message = agent._build_assistant_message(normalized, "stop")
     if damage == "child":
         child = Agent()
-        child.response = reply("later-child", "child answer")
+        child.response = reply("root-reply", "child answer")
         agent._active_children.append(child)
         child_response = child._interruptible_api_call({})
         child._build_assistant_message(child._get_transport().normalize_response(child_response), "stop")
@@ -315,11 +318,14 @@ def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
         message.update(timestamp=123, db_message_id=456)
     result = {"messages": [message], "completed": True}
     restored = observer.restore_messages(result)
-    assert restored.get("terminal_response_id") == (
-        None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply"
-    )
-    [turn] = [turn for turn in observer.finish(result, None)["turns"] if turn["invocation_id"] == "root"]
-    assert turn["response_id"] == (None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply")
+    expected = None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply"
+    assert restored.get("terminal_response_id") == (expected if terminal_ids else None)
+    evidence = observer.finish(result, None)
+    if turn_refs:
+        [turn] = [turn for turn in evidence["turns"] if turn["invocation_id"] == "root"]
+        assert turn["response_id"] == expected
+    else:
+        assert "turns" not in evidence
     assert "gym_response_id" not in message
     assert result == {"messages": [message], "completed": True}
     assert observer._stored_message is None or observer._stored_message[0] is not response.choices[0].message

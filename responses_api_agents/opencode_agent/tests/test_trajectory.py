@@ -366,17 +366,15 @@ def test_final_activation_preserves_native_step_or_explicit_gap(tmp_path, persis
         {"_ng_task_index": 0, "_ng_rollout_index": 0},
         {"ng_agent_observations": result["agent_observations"], "ng_trajectory": result["trajectory"]},
     )
-    assert len(canonical.turns) == int(persisted_step)
-    # A successful captured response is joined only when its native provider step exists.
+    assert len(canonical.turns) == 1
+    assert canonical.turns[0].step_count == int(persisted_step)
+    assert not canonical.turns[0].model_calls
     restored = AgentCloseSessionResponse.model_validate(result)
     store = CaptureStore(tmp_path / "capture")
     _capture(store, "final-call", "m0", session="session:activation-8:root")
-    _, bundle, joined = _merge(store, restored.agent_observations, restored.trajectory)
-    assert len(joined.turns) == int(persisted_step)
-    if persisted_step:
-        assert [call.model_call_id for call in joined.turns[0].model_calls] == ["final-call"]
-    else:
-        assert any(gap.code == "assistant_message_call_unmatched" for gap in bundle.gaps)
+    _, _, joined = _merge(store, restored.agent_observations, restored.trajectory)
+    assert len(joined.turns) == 1
+    assert [call.model_call_id for call in joined.turns[0].model_calls] == ["final-call"]
     if persisted_step:
         assert canonical.turns[0].source_message_id == "m0"
         assert canonical.turns[0].activation_id == 8

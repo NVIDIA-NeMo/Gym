@@ -114,7 +114,6 @@ class SandboxHermesObserver:
         # Retain only the current root message, not another copy of every turn
         # or child transcript. Provider identity arrives through normalize_response.
         self._stored_message: tuple[dict[str, Any], dict[str, Any], str] | None = None
-        self._response_counts: Counter[str] = Counter()
 
     def instrument(
         self,
@@ -245,9 +244,7 @@ class SandboxHermesObserver:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
                             response_ids.append(response_id)
-                        if self._terminal_ids and invocation_id == "root":
-                            self._response_counts[response_id] += 1
-                        if self._turn_calls:
+                        if self._turn_calls or (self._terminal_ids and invocation_id == "root"):
                             self._call_counts[invocation_id, response_id] += 1
                 else:
                     self._gap("model_response_id_unavailable", invocation_id)
@@ -530,7 +527,7 @@ class SandboxHermesObserver:
                     if (
                         message is final
                         and self._answer_fields(final) == snapshot
-                        and self._response_counts[response_id] == 1
+                        and self._call_counts[invocation_id, response_id] == 1
                     ):
                         result["terminal_response_id"] = response_id
         return result

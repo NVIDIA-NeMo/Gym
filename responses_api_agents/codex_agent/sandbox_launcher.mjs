@@ -181,6 +181,7 @@ export function outputItemDelivery(onDelivery) {
     let delivered = false;
     let outputItem = false;
     return (chunk) => {
+        if (delivered) return;
         for (let start = 0; start < chunk.length;) {
             const newline = chunk.indexOf(10, start);
             const end = newline < 0 ? chunk.length : newline;
@@ -188,9 +189,10 @@ export function outputItemDelivery(onDelivery) {
             else skipped = true;
             if (newline < 0) return;
             if (!skipped && (line === "" || line === "\r")) {
-                if (!delivered && outputItem) {
+                if (outputItem) {
                     delivered = true;
                     onDelivery();
+                    return;
                 }
                 outputItem = false;
             } else if (!skipped && line.startsWith("event:")) {
@@ -236,15 +238,15 @@ async function forward(incoming, outgoing, url, invocationId, record, nextDelive
         }
         const attemptRecord = { status: upstream.statusCode };
         const callId = upstream.headers["x-ng-model-call-id"];
-        const observeDelivery = outputItemDelivery(() => {
-            if (upstream.statusCode === 200 && typeof callId === "string" && callId && !compacting) {
+        const observeDelivery = upstream.statusCode === 200 && typeof callId === "string" && callId && !compacting
+            ? outputItemDelivery(() => {
                 attemptRecord.output_item_delivery = {
                     model_call_id: callId,
                     invocation_id: headers["x-session-id"],
                     ordinal: nextDelivery(),
                 };
-            }
-        });
+            })
+            : null;
         if (upstream.statusCode === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
             // A cut-short or stalled body must not escape this request, and its attempt is still recorded.
             let error = null;
@@ -272,7 +274,7 @@ async function forward(incoming, outgoing, url, invocationId, record, nextDelive
         let evidence = compacting && upstream.statusCode === 200 ? [] : null;
         let evidenceBytes = 0;
         const error = await relay(upstream, outgoing, (chunk) => {
-            observeDelivery(chunk);
+            observeDelivery?.(chunk);
             if (evidence && evidenceBytes + chunk.length <= MAX_COMPACTION_RESPONSE_BYTES) {
                 evidence.push(chunk);
                 evidenceBytes += chunk.length;

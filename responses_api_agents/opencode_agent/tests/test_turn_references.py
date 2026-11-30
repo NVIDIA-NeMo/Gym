@@ -17,7 +17,10 @@ from tests.unit_tests.agents.utils.test_terminal_response import POLICY, Respons
 
 
 @pytest.mark.parametrize("wrong_owner", [False, True])
-async def test_existing_opencode_turns_reach_sat_without_compaction_helper(setup, tmp_path, monkeypatch, wrong_owner):
+@pytest.mark.parametrize("markers", [False, True])
+async def test_existing_opencode_turns_reach_sat_without_compaction_helper(
+    setup, tmp_path, monkeypatch, wrong_owner, markers
+):
     agent, _ = setup
     agent.config.return_session_trajectory = False
 
@@ -31,11 +34,14 @@ async def test_existing_opencode_turns_reach_sat_without_compaction_helper(setup
             ],
         )
 
+    before = reply("before")
+    if not markers:
+        before = (before[0], [{"type": "text", "text": "before"}])
     database = _session_db(
         tmp_path,
         [
             ("user", [{"type": "text", "text": "task"}]),
-            reply("before"),
+            before,
             ("user", [{"type": "compaction", "auto": True}]),
             reply("summary", summary=True, parentID="m2"),
             reply("after"),
