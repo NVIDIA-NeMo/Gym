@@ -124,14 +124,13 @@ logger = logging.getLogger(__name__)
 _STAGED_GENERATIONS_IN_USE: list[int] = []
 
 
-def _stage_fingerprint(path: Path) -> str:
-    """Identity of a source file version: a rebuild, a replacement or an in-place rewrite changes at least one part."""
-    stat = path.stat()
-    return f"{path.name}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
-
-
-def _stage_generation(sources: list[Path]) -> str:
-    return hashlib.sha256("|".join(_stage_fingerprint(s) for s in sources).encode()).hexdigest()[:16]
+def _stage_generation(sources: dict[str, Path]) -> str:
+    """Identify the staged layout and source versions. Compatible layouts keep their existing generation."""
+    fingerprints = []
+    for name, path in sources.items():
+        stat = path.stat()
+        fingerprints.append(f"{name}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+    return hashlib.sha256("|".join(fingerprints).encode()).hexdigest()[:16]
 
 
 def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_dir: str) -> tuple[str, str | None]:
@@ -152,7 +151,12 @@ def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_di
     sidecar = Path(metadata_path) if metadata_path else default_sidecar_path(index)
     if metadata_path and not sidecar.is_file():
         raise FileNotFoundError(f"Local EDGAR metadata sidecar not found: {sidecar}")
-    sources = [source for source in (index, sidecar) if source.is_file()]
+    sidecar_name = sidecar.name
+    if sidecar_name.casefold() == index.name.casefold():
+        sidecar_name = default_sidecar_path(index).name
+    sources = {index.name: index}
+    if sidecar.is_file():
+        sources[sidecar_name] = sidecar
     source_dir = Path(stage_dir) / hashlib.sha256(os.path.abspath(index_path).encode()).hexdigest()[:16]
     source_dir.mkdir(parents=True, exist_ok=True)
     with open(source_dir / ".stage.lock", "w") as lock:
@@ -164,13 +168,13 @@ def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_di
             shutil.rmtree(partial, ignore_errors=True)
             partial.mkdir()
             try:
-                for source in sources:
+                for name, source in sources.items():
                     started = time.monotonic()
-                    shutil.copy2(source, partial / source.name)
+                    shutil.copy2(source, partial / name)
                     logger.info(
                         "edgar_search: staged %s to %s in %.0f s",
                         source,
-                        stage / source.name,
+                        stage / name,
                         time.monotonic() - started,
                     )
                 if _stage_generation(sources) != generation:
@@ -199,7 +203,7 @@ def stage_local_edgar_files(index_path: str, metadata_path: str | None, stage_di
                 logger.info("edgar_search: removed unused staged generation %s", old)
             finally:
                 os.close(old_fd)
-    return str(stage / index.name), (str(stage / sidecar.name) if metadata_path else None)
+    return str(stage / index.name), (str(stage / sidecar_name) if metadata_path else None)
 
 
 # Ceiling on the escalated judge output budget (see _judge_attempt). A correct judge
@@ -1321,9 +1325,6 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                 rubric_weighted_fraction=0.0,
                 rubric_total=len(criteria),
             )
-
-        if len(generated_answer) > 50_000:
-            generated_answer = generated_answer[:50_000] + "\n[answer truncated]"
 
         # Missing task data or judge configuration is not the model's fault: mask.
         if not criteria:

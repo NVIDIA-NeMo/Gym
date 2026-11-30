@@ -221,8 +221,8 @@ def _rubric(*criteria: str) -> str:
     return json.dumps([{"operator": "finance_agent_v2_operator", "criteria": c} for c in criteria])
 
 
-def _submitted_request(rubric) -> FinanceAgentV2VerifyRequest:
-    resp = _make_response(_tool_call("submit_final_result", json.dumps({"final_result": _ANSWER})))
+def _submitted_request(rubric, *, answer: str = _ANSWER) -> FinanceAgentV2VerifyRequest:
+    resp = _make_response(_tool_call("submit_final_result", json.dumps({"final_result": answer})))
     return _make_verify_request(resp, rubric=rubric)
 
 
@@ -511,6 +511,33 @@ class TestLocalEdgarStaging:
         )
 
         assert server._local_edgar.metadata_path == server._local_edgar.index_path.parent / "index.sqlite.metadata"
+
+    def test_matching_filenames_recover_from_an_old_overwritten_generation(self, tmp_path) -> None:
+        index = _source_index(tmp_path)
+        sidecar = tmp_path / "metadata" / index.name
+        sidecar.parent.mkdir()
+        build_sidecar(index, sidecar)
+        stage = tmp_path / "node_local"
+
+        # Older servers used the source basenames for both copies, leaving just the metadata database.
+        fingerprints = []
+        for source in (index, sidecar):
+            stat = source.stat()
+            fingerprints.append(f"{source.name}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+        old_generation = _per_source(stage, index) / hashlib.sha256("|".join(fingerprints).encode()).hexdigest()[:16]
+        old_generation.mkdir(parents=True)
+        (old_generation / index.name).write_bytes(sidecar.read_bytes())
+
+        server = _make_server(
+            edgar_search_mode="local",
+            local_edgar_index_path=str(index),
+            local_edgar_metadata_path=str(sidecar),
+            local_edgar_stage_dir=str(stage),
+        )
+        reader = server._local_edgar
+        assert reader.index_path.parent != old_generation
+        assert reader.index_path.read_bytes() == index.read_bytes()
+        assert reader.metadata_path.read_bytes() == sidecar.read_bytes()
 
     def test_a_configured_sidecar_is_staged_and_returned(self, tmp_path) -> None:
         index = _source_index(tmp_path)
@@ -1247,6 +1274,23 @@ class TestVerifyRubricJudge:
         server, _ = _rubric_server({_C1: ["garbage"] * 20, _C2: [1, 1, 1]})
         with pytest.raises(JudgeError):
             await server.verify(_mock_request(), _submitted_request(rubric))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fits_context", [True, False])
+    async def test_judge_receives_the_complete_long_submission(self, fits_context: bool) -> None:
+        answer = "See attached filing. " * 2_600 + "Revenue was $391.0 billion."
+        replies = [1] if fits_context else [ValueError("context_length_exceeded")]
+        server, stub = _rubric_server({_C1: replies}, judge_required_successes=1, judge_max_attempts=1)
+        request = _submitted_request(_rubric(_C1), answer=answer)
+        result = await judge_failsafe(server.verify)(request=_mock_request(), body=request)
+        assert len(stub.prompts) == 1
+        assert answer in stub.prompts[0]
+        if fits_context:
+            assert result.reward == 1.0 and not result.mask_sample
+        else:
+            row = json.loads(result.body)
+            assert row["mask_sample"] is True and row["failure_kind"] == JUDGE_FAILED
+            assert "context_length_exceeded" in row["failure_reason"]
 
     @pytest.mark.asyncio
     async def test_judge_failsafe_masks_an_unresolved_row(self, no_sleep) -> None:
