@@ -394,6 +394,15 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
         assert agent.remote_opencode_binary_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
             benchmark
         )
+        resources = config[agent.resources_server.name].resources_servers[benchmark]
+        env = resources.sandbox_config.env
+        for key, value in {
+            "OPENCODE_VERSION": "1.17.11",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_SHARE": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        }.items():
+            assert env[key] == value, (benchmark, key)
 
 
 @pytest.mark.parametrize("batch, expected_members", [("core", 11), ("swe", 2)])

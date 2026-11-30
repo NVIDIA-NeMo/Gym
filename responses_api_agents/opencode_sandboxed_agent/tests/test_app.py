@@ -2438,7 +2438,7 @@ class TestBenchmarkLifecycle:
         sandbox.download.assert_awaited_once()
 
     @mark.parametrize("session_list", ['[{"id":"session"}]', "[]"])
-    async def test_agent_deadline_without_output_continues_from_the_export_or_fails_before_grading(
+    async def test_agent_deadline_without_output_continues_from_export_or_returns_uncaptured_response(
         self, tmp_path: Path, session_list: str
     ) -> None:
         config = self._create_config()
@@ -2475,10 +2475,17 @@ class TestBenchmarkLifecycle:
         body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
 
         if session_list == "[]":
-            with raises(NgFailureEvent, match="did not return any sessions") as caught:
-                await server.responses(request, body)
-            assert caught.value.operation == "opencode.session_list"
-            assert "session" not in server._sandbox_id_to_run_result
+            response = await server.responses(request, body)
+            assert response.status is None
+            assert response.output == []
+            run_result = server._sandbox_id_to_run_result["session"]
+            assert run_result["opencode_error_type"] == "timeout"
+            assert "did not return any sessions" in run_result["opencode_session_list_error"]
+            assert run_result["opencode_exit_code"] == 124
+            assert run_result["opencode_finished"] is False
+            assert run_result["opencode_failed"] is True
+            assert run_result["opencode_export_found"] is False
+            sandbox.download.assert_not_awaited()
             return
 
         response = await server.responses(request, body)
@@ -2641,7 +2648,6 @@ class TestBenchmarkLifecycle:
         ("list_exception", "Failed to list OpenCode sessions"),
         ("list_command", "Failed to list OpenCode sessions"),
         ("list_status", "Failed to list OpenCode sessions"),
-        ("list_empty", "OpenCode did not return any sessions"),
         ("exception", "Failed to export OpenCode session"),
         ("command", "Failed to export OpenCode session"),
         ("export_status", "Failed to export OpenCode session"),
@@ -2666,7 +2672,7 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
             if failure == "list_exception":
                 raise OSError("session listing unavailable")
             return SimpleNamespace(
-                stdout="[]" if failure == "list_empty" else '[{"id":"session"}]',
+                stdout='[{"id":"session"}]',
                 stderr="list diagnostic",
                 return_code=1 if failure == "list_command" else 0,
                 error_type="timeout" if failure == "list_status" else None,
@@ -2731,7 +2737,7 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
         assert ("list diagnostic" if failure.startswith("list_") else "export diagnostic") in reason
         if not failure.startswith("list_"):
             assert "export output" in reason
-    if failure in {"list_exception", "exception", "download", "list_empty", "invalid_json"}:
+    if failure in {"list_exception", "exception", "download", "invalid_json"}:
         assert caught.value.__cause__ is not None
     assert server._sandbox_id_to_run_result == {}
     export_path = tmp_path / "session" / "export.json"
@@ -2747,6 +2753,96 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
         assert not export_path.exists()
     if failure.startswith("list_") or failure in ("exception", "command", "export_status"):
         sandbox.download.assert_not_awaited()
+
+
+@mark.parametrize("session_list", [None, "", "not JSON", "{", "[]", '[{"id": null}]'])
+@mark.parametrize("verifier_reward, verifier_mask", [(0.0, False), (1.0, False), (0.0, True)])
+@mark.parametrize("agent_exit_code", [0, 1])
+async def test_session_list_parse_failure_preserves_verifier_result_and_stops_sandbox(
+    tmp_path: Path,
+    caplog: LogCaptureFixture,
+    session_list: str | None,
+    verifier_reward: float,
+    verifier_mask: bool,
+    agent_exit_code: int,
+) -> None:
+    config = TestOpenCodeSandboxedAgent()._create_config()
+    config.artifacts_dir = str(tmp_path)
+    config.execution_failure_reward_zero = True
+    client = MagicMock(spec=ServerClient)
+
+    async def post(**kwargs: Any) -> SimpleNamespace:
+        if kwargs["url_path"] == "/seed_session":
+            return SimpleNamespace(ok=True, cookies={}, json=AsyncMock(return_value={"sandbox_handle": "agent"}))
+        assert kwargs["url_path"] == "/verify"
+        payload = kwargs["json"]
+        assert "mask_sample" not in payload
+        return SimpleNamespace(
+            ok=True,
+            read=AsyncMock(
+                return_value=json.dumps(
+                    payload
+                    | {
+                        "reward": verifier_reward,
+                        "mask_sample": verifier_mask,
+                        "evaluation_completed": not verifier_mask,
+                        "failure_reason": "verifier diagnostic" if verifier_mask else None,
+                    }
+                ).encode()
+            ),
+        )
+
+    client.post = AsyncMock(side_effect=post)
+    server = OpenCodeSandboxedAgent(config=config, server_client=client)
+    server._create_opencode_config = AsyncMock(return_value={})
+
+    async def execute(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "session list" in command:
+            return SimpleNamespace(stdout=session_list, stderr="session diagnostic", return_code=0, error_type=None)
+        assert "opencode export" not in command
+        return SimpleNamespace(
+            stdout="Shell: bash\n" + ("OpenCode run finished" if agent_exit_code == 0 else "agent failed"),
+            stderr="",
+            return_code=agent_exit_code,
+            error_type=None,
+        )
+
+    sandbox = MagicMock(
+        upload=AsyncMock(), exec=AsyncMock(side_effect=execute), download=AsyncMock(), stop=AsyncMock()
+    )
+    server._start_sandbox = AsyncMock(return_value=sandbox)
+    request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "trial"}})
+    body = OpenCodeSandboxedAgentRunRequest(responses_create_params={"input": [{"role": "user", "content": "Solve"}]})
+    stale_export = tmp_path / "trial" / "export.json"
+    stale_export.parent.mkdir()
+    stale_export.write_text('{"messages":[{"info":{"role":"assistant"}}]}')
+
+    result = await server.run(request, body)
+
+    assert result.response.status is None
+    assert result.response.output == []
+    assert result.reward == verifier_reward
+    assert result.mask_sample is verifier_mask
+    assert result.evaluation_completed is (not verifier_mask)
+    assert result.failure_kind is None
+    assert result.failure_reason == ("verifier diagnostic" if verifier_mask else None)
+    assert "Could not parse OpenCode session list" in result.opencode_session_list_error
+    assert "session diagnostic" in result.opencode_session_list_error
+    assert result.opencode_error_type is None
+    assert result.opencode_failed is (agent_exit_code != 0)
+    assert result.opencode_finished is (agent_exit_code == 0)
+    assert result.opencode_export_found is False
+    assert result.opencode_exit_code == agent_exit_code
+    assert result.opencode_results_fpath == ""
+    assert result.opencode_run_stdout.startswith("Shell: bash\n")
+    assert "continuing to verification" in caplog.text
+    assert not stale_export.exists()
+    assert [call.kwargs["url_path"] for call in client.post.await_args_list] == ["/seed_session", "/verify"]
+    assert client.post.await_args.kwargs["json"]["response"]["output"] == []
+    sandbox.download.assert_not_awaited()
+    sandbox.stop.assert_awaited_once()
+    assert server._sandbox_id_to_run_result == {}
+    assert server._sandbox_id_to_sandbox == {}
 
 
 async def test_export_failure_prevents_verification_and_stops_sandbox(tmp_path):
