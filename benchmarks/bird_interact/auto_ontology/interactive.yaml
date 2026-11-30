@@ -14,7 +14,7 @@ auto_ontology_agent:
       # not show agents that field; set this to null to give the pipeline only what the ADK shows.
       knowledge_dir: benchmarks/bird_interact/data/${bird_interact_release}/databases
       # The flags auto-ontology-eval's BIRD-Interact runs set (its submission's .env). A copy: the Auto Ontology team
-      # keeps it in sync. Auto Ontology 1.3.0 reads INTERACTIVE only; the others steered the pipeline it replaced.
+      # keeps it in sync. The pinned Auto Ontology reads INTERACTIVE only; the others steered a pipeline it replaced.
       environment:
         INTERACTIVE: "true"
         DB_PROBE_JSONB_PATH_CHECK: "true"
