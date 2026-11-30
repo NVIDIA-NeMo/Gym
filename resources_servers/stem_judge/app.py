@@ -81,6 +81,7 @@ from nemo_gym.core import (
     current_rollout_id,
     current_verifier_invocation_id,
 )
+from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -251,6 +252,10 @@ class StemJudgeVerifyResponse(BaseVerifyResponse):
     answer_format: str
     # "judged", "judge_unresolved", "judge_unparsed", or why the judge was not called.
     grading_status: str
+    # Restore the input instance mask when a saved verification is submitted for grading again.
+    prior_instance_mask: Literal["absent", "false"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Rubric rows only: earned / total positive points, before rubric_reward.
     rubric_score: Optional[float] = None
     judge_evaluations: list[JudgeEvaluation]
@@ -454,6 +459,7 @@ def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
 @dataclass
 class _PendingJudgeCall:
     task: asyncio.Task[NeMoGymResponse]
+    observations: RequestFailureLog
     waiters: int = 0
 
 
@@ -514,13 +520,20 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     def _judge_question(self, body: StemJudgeVerifyRequest) -> str:
         question = _extract_question_text(body.responses_create_params, self._question_regex())
-        # If the unwrapped dataset question is present, preserve even a literal suffix authored in it.
-        original = (body.model_extra or {}).get("question")
-        if not self.config.strip_boxed_answer_instruction or (
-            isinstance(original, str) and question == original.strip()
-        ):
+        if not self.config.strip_boxed_answer_instruction:
             return question
-        return BOXED_ANSWER_SUFFIX.sub("", question).rstrip()
+        stripped = BOXED_ANSWER_SUFFIX.sub("", question).rstrip()
+        original = body.question
+        if isinstance(original, str) and stripped != question:
+            # A template can prefix the task as well as append an instruction. Preserve a suffix authored in the task.
+            raw = original.strip().replace("\r\n", "\n")
+            if (
+                raw
+                and question.replace("\r\n", "\n").endswith(raw)
+                and not stripped.replace("\r\n", "\n").endswith(raw)
+            ):
+                return question
+        return stripped
 
     async def verify(self, body: StemJudgeVerifyRequest) -> StemJudgeVerifyResponse:
         cfg = self.config
@@ -644,9 +657,11 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             and (
                 judge_response.incomplete_details is not None
                 or (
-                    params.max_output_tokens is not None
-                    and judge_response.usage is not None
-                    and judge_response.usage.output_tokens > params.max_output_tokens
+                    judge_response.usage is not None
+                    and any(
+                        limit is not None and judge_response.usage.output_tokens > limit
+                        for limit in (params.max_output_tokens, judge_response.max_output_tokens)
+                    )
                 )
             )
         ):
@@ -686,11 +701,19 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         key = (group, attempt, server_name, current_model_sampling_segment(), digest)
         pending = self._pending_judge_calls.get(key)
         if pending is None or pending.task.done():
-            pending = self._pending_judge_calls[key] = _PendingJudgeCall(asyncio.create_task(fetch()))
+            # The fetch may outlive its initiator. Each waiter receives the same physical attempt IDs.
+            with RequestFailureLog.capture() as observations:
+                pending = self._pending_judge_calls[key] = _PendingJudgeCall(
+                    asyncio.create_task(fetch()), observations
+                )
         pending.waiters += 1
         try:
             return await asyncio.shield(pending.task)
         finally:
+            caller = RequestFailureLog.current()
+            if caller is not None:
+                caller.add(pending.observations.report)
+                caller.model_operations.update(pending.observations.model_operations)
             pending.waiters -= 1
             if not pending.waiters:
                 if self._pending_judge_calls.get(key) is pending:
@@ -716,6 +739,13 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             line = self._log_line(body, expected, answer_format, status, reward, judged, evaluations)
             await asyncio.to_thread(self._append_log_line, line)
         payload = body.model_dump()
+        instance = payload.get("instance_config")
+        prior_mask = payload.pop("prior_instance_mask", None)
+        if isinstance(instance, dict) and instance.get("mask_sample") is True:
+            if prior_mask == "absent":
+                instance.pop("mask_sample")
+            elif prior_mask == "false":
+                instance["mask_sample"] = False
         # Fields this server sets; a row that carries them (e.g. one rebuilt from a rollout) must not override them.
         for key in (
             *RESPONSE_FIELDS,
@@ -738,7 +768,10 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             )
             if unknown:
                 # NeMo RL's loss mask reads this flag from the instance config.
-                instance = payload.get("instance_config")
+                if not isinstance(instance, dict) or "mask_sample" not in instance:
+                    payload["prior_instance_mask"] = "absent"
+                elif instance["mask_sample"] is False:
+                    payload["prior_instance_mask"] = "false"
                 payload["instance_config"] = {**(instance if isinstance(instance, dict) else {}), "mask_sample": True}
             if status == "judge_unparsed":
                 payload["failure_kind"] = JUDGE_UNPARSEABLE

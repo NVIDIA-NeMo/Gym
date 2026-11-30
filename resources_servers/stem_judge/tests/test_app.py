@@ -46,6 +46,7 @@ from nemo_gym.core import (
     rollout_context,
     verifier_invocation_context,
 )
+from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.server_runtime import ReverifyMode, verifier_observability
 from nemo_gym.trajectory import VerifierInvocation, grading_result_binding
@@ -443,12 +444,16 @@ class TestAnswerOptions:
             MathVerifyConfig(precision=precision)
 
     @mark.parametrize("tokens,truncated,can_grade", [(16, False, True), (17, False, False), (12, True, False)])
-    async def test_three_way_judge_checks_completion_evidence(self, config, tokens, truncated, can_grade):
+    @mark.parametrize("request_limit,response_limit", [(16, None), (None, 16), (16, 32), (32, 16)])
+    async def test_three_way_judge_checks_completion_evidence(
+        self, config, tokens, truncated, can_grade, request_limit, response_limit
+    ):
         config.verdict_mode = "yes_no_unresolved"
-        config.judge_responses_create_params.max_output_tokens = 16
+        config.judge_responses_create_params.max_output_tokens = request_limit
         data = _response(_msg("Judgement: yes"), truncated=truncated).model_dump()
         data.update(
             status="completed",
+            max_output_tokens=response_limit,
             usage={
                 "input_tokens": 3,
                 "output_tokens": tokens,
@@ -746,10 +751,21 @@ class TestQuestionBankJudging:
         judgment = '{"verdict":"correct","reason_code":"match","evidence":"same value"}'
         for policy, original, expected in [
             (question + "\n\n" + suffix, None, question),
+            (question + "\n\n" + suffix, {"legacy": question}, question),
             (question + "\r\n\r\n" + suffix, question, question),
             (question + "\n\n" + suffix, question + "\n\n" + suffix, question + "\n\n" + suffix),
             (question + "\n\n" + suffix, question + "\n\n" + suffix + "\n", question + "\n\n" + suffix),
             (question + "\n\n" + suffix + " Include units.", None, question + "\n\n" + suffix + " Include units."),
+            (
+                "Question: " + question + "\n\n" + suffix,
+                question + "\r\n\r\n" + suffix,
+                "Question: " + question + "\n\n" + suffix,
+            ),
+            (
+                "Question: " + question + "\n\n" + suffix + "\n\n" + suffix,
+                question + "\n\n" + suffix,
+                "Question: " + question + "\n\n" + suffix,
+            ),
         ]:
             row = _request(_split(r"\boxed{2}"), question=original)
             row.responses_create_params.input = policy
@@ -831,6 +847,30 @@ class TestQuestionBankJudging:
             assert (await second).verdict == "yes"
         assert stopped.is_set() and not server._pending_judge_calls
         post.assert_awaited_once()
+
+    @mark.parametrize("recover", [True, False])
+    async def test_shared_retries_keep_attempt_ids_for_each_request(self, question_bank_config, monkeypatch, recover):
+        monkeypatch.setattr("nemo_gym.verification.judge._judge_retry_wait_s", lambda attempt: 0)
+        judgment = '{"verdict":"correct","reason_code":"match","evidence":"same box"}'
+        server = _server(question_bank_config, judgment)
+        post = server.server_client.post
+        post.side_effect = (
+            [ConnectionError("lost"), post.return_value] if recover else [ConnectionError("lost") for _ in range(3)]
+        )
+
+        async def grade(i):
+            with RequestFailureLog.capture() as log:
+                row = _request(_split(r"\boxed{2}"), id=i, _ng_group_id="g")
+                result = await judge_failsafe(server.verify)(row)
+                if recover:
+                    assert result.reward == 1
+                else:
+                    assert json.loads(result.body)["mask_sample"]
+                return set(log.report.events)
+
+        first, second = await asyncio.gather(grade(0), grade(1))
+        assert first and first == second
+        assert post.await_count == (2 if recover else 3)
 
     async def test_shared_failure_masks_each_sibling_and_can_retry(self, question_bank_config):
         server = _server(question_bank_config, '{"verdict":"correct","reason_code":"match","evidence":"same box"}')
@@ -1083,6 +1123,20 @@ class TestVerify:
         result = await _server(config, reply).verify(_request(_split(r"\boxed{2}"), instance_config=instance))
         assert result.mask_sample is masked and result.instance_config.get("mask_sample", False) is masked
         assert result.instance_config["source"] == "archive"
+
+    @mark.parametrize("task_settings", [{}, {"mask_sample": False}, {"mask_sample": True}])
+    async def test_rubric_reverification_restores_input_mask(self, question_bank_config, task_settings):
+        instance = {"source": "archive", **task_settings}
+        server = _server(question_bank_config, "unparseable", "unparseable", '{"r1":true,"r2":true,"r3":false}')
+        row = _request(_split("two"), answer_format="free", rubric=RUBRIC, instance_config=instance)
+        for _ in range(2):
+            unknown = await server.verify(row)
+            assert unknown.mask_sample and unknown.instance_config["mask_sample"]
+            row = StemJudgeVerifyRequest.model_validate(unknown.model_dump())
+        graded = await server.verify(row)
+        assert graded.reward == 1 and not graded.mask_sample
+        assert graded.instance_config == instance
+        assert "prior_instance_mask" not in graded.model_dump()
 
     async def test_rubric_does_not_score_an_earlier_block(self, config):
         reply = _msg('{"r1":true,"r2":true,"r3":false}')
@@ -1468,6 +1522,7 @@ class TestTaskDataSchema:
 
     def test_example_rows_validate_against_the_schema(self) -> None:
         adapter = load_task_data_schema(SERVER_DIR)
+        assert adapter.json_schema()["properties"]["question"]["consumed_by"] == ["verify"]
         rows = (SERVER_DIR / "data" / "example.jsonl").read_text().splitlines()
         report = validate_jsonl_rows("stem_judge", adapter, "example.jsonl", rows)
         assert (report.rows, report.clean) == (5, True), report.summary()
