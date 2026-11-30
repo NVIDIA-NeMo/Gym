@@ -88,6 +88,45 @@ from nemo_gym.utils.path_utils import (
 logger = logging.getLogger(__name__)
 
 
+# orjson's errors for values standard-library JSON parsing can produce but orjson cannot encode.
+_UNENCODABLE_ERRORS = ("Integer exceeds 64-bit range", "surrogates not allowed")
+
+
+def _readable(value: object) -> object:
+    """``value`` with each integer orjson cannot encode as a float (its decimal string beyond the float range) and
+    each lone surrogate as U+FFFD; anything else is left for orjson to encode or reject."""
+    if isinstance(value, dict):
+        return {_readable(key) if isinstance(key, str) else key: _readable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_readable(item) for item in value]
+    if isinstance(value, str):
+        if value.isascii():
+            return value
+        return "".join("\ufffd" if 0xD800 <= ord(char) <= 0xDFFF else char for char in value)
+    if isinstance(value, int) and not isinstance(value, bool) and not -(2**63) <= value < 2**64:
+        try:
+            return float(value)
+        except OverflowError:
+            return str(value)
+    return value
+
+
+def dumps_rollout(record: object) -> bytes:
+    """Encode a rollout record as JSON that orjson can read back.
+
+    Model output that the standard library parsed, such as tool-call arguments, can hold an integer beyond orjson's
+    64-bit range or a lone surrogate, which orjson refuses to encode. Such a record is saved with the integer as a
+    float, as orjson would read it back, or as its decimal string beyond the float range, and with each lone surrogate
+    as U+FFFD. Every other record keeps orjson's bytes, and other encoding errors still raise.
+    """
+    try:
+        return orjson.dumps(record)
+    except orjson.JSONEncodeError as error:
+        if not any(message in str(error) for message in _UNENCODABLE_ERRORS):
+            raise
+    return orjson.dumps(_readable(record))
+
+
 def _record_output_write(started: float, raw: bytes) -> None:
     """Measure the persisted outcome bytes, including their JSONL newline."""
     observer = driver_metrics()
@@ -614,7 +653,7 @@ class RolloutStore:
         self._require_open()
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
-        raw = orjson.dumps(result) + b"\n"
+        raw = dumps_rollout(result) + b"\n"
         stat = os.fstat(file.fileno())
         record = RolloutRecord(Path(file.name), file.tell(), len(raw), file_identity=(stat.st_dev, stat.st_ino))
         write_started = perf_counter()
@@ -652,7 +691,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = orjson.dumps(row) + b"\n"
+        raw = dumps_rollout(row) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()
