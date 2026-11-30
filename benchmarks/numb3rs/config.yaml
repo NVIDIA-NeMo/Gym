@@ -6,7 +6,6 @@ numb3rs_asr_with_pc_resources_server:
   resources_servers:
     asr_with_pc:
       task_type: ASR_LEADERBOARD
-      cleanup_generation_loops: true
 
 numb3rs_asr_with_pc_simple_agent:
   _inherit_from: asr_with_pc_simple_agent

@@ -71,7 +71,8 @@ def test_declaration_specifics() -> None:
     assert manifest.licensing == "CC-BY-NC-SA-4.0"
     assert manifest.standard_prompt_config == "benchmarks/numb3rs/prompts/default.yaml"
     assert manifest.domain == "asr" and manifest.resources_server == "asr_with_pc"
-    assert "cleanup_generation_loops: true" in (BENCHMARK / "config.yaml").read_text()
+    # The primary WER scores the original model output: repeated words must count as insertions.
+    assert "cleanup_generation_loops" not in (BENCHMARK / "config.yaml").read_text()
 
 
 def test_manifest_census_and_category_order(offline: Path) -> None:
@@ -152,11 +153,62 @@ def test_prepare_audio_root_profile_and_row_cap_override(offline: Path) -> None:
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["benchmark_profile"] == "numb3rs.tn"
     assert (
-        rows[0]["responses_create_params"]["metadata"]["audio_path"] == "/data/numb3rs/source/ADDRESS/ADDRESS_2_C6.wav"
+        rows[0]["responses_create_params"]["metadata"]["audio_path"]
+        == "/data/numb3rs/Numb3rs/ADDRESS/ADDRESS_2_C6.wav"
     )
     assert not numb3rs.is_prepared_data_current(path)
     with pytest.raises(ValueError, match="unknown Numb3rs profiles"):
         numb3rs.prepare(profiles=["numb3rs.other"])
+
+
+def _rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_prepare_keeps_the_category_filter(offline: Path) -> None:
+    # `+prepare_script_args.categories=[MONEY]` selected one category; the arguments must keep working.
+    for categories in (["time"], "TIME", "time,TIME"):
+        rows = _rows(numb3rs.prepare(categories=categories, profiles="numb3rs"))
+        assert [row["sample_id"] for row in rows] == ["numb3rs:TIME_1_two_pm"]
+    rows = _rows(numb3rs.prepare(categories=["ADDRESS", "TIME"], max_samples_per_profile=2, profiles="numb3rs"))
+    assert [row["category"] for row in rows] == ["ADDRESS", "ADDRESS"]  # the cap applies after the filter
+    assert len(_rows(numb3rs.prepare(categories=[]))) == 9  # an empty selection means all categories
+
+
+def test_prepare_rejects_an_unknown_category_before_downloading(offline: Path, monkeypatch) -> None:
+    def fail(*args, **kwargs):
+        raise AssertionError("nothing may be fetched for an unknown category")
+
+    monkeypatch.setattr(numb3rs, "hf_hub_download", fail)
+    with pytest.raises(ValueError, match="Numb3rs categories"):
+        numb3rs.prepare(categories=["NOT_A_CATEGORY"])
+
+
+def test_prepare_audio_prefix_is_the_audio_root_and_with_audio_false_skips_the_download(
+    offline: Path, monkeypatch
+) -> None:
+    def fail(**kwargs):
+        raise AssertionError("with_audio=False must not download clips")
+
+    monkeypatch.setattr(numb3rs, "snapshot_download", fail)
+    rows = _rows(numb3rs.prepare(audio_prefix="/mnt/audio", with_audio=False, profiles="numb3rs", categories="TIME"))
+    assert [row["responses_create_params"]["metadata"]["audio_path"] for row in rows] == [
+        "/mnt/audio/Numb3rs/TIME/TIME_1_two_pm.wav"
+    ]
+    assert not numb3rs.is_prepared_data_current(numb3rs.OUTPUT_FPATH)  # a non-default preparation is never "current"
+    with pytest.raises(ValueError, match="not both"):
+        numb3rs.prepare(audio_prefix="/a", audio_root="/b")
+    with pytest.raises(ValueError, match="boolean"):
+        numb3rs.prepare(with_audio="false")
+
+
+def test_prepare_downloads_into_the_prefix_layout_and_accepts_hydra_lists(offline: Path) -> None:
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"categories": ["TIME"], "profiles": ["numb3rs", "numb3rs.tn"]})
+    rows = _rows(numb3rs.prepare(categories=cfg.categories, profiles=cfg.profiles))
+    assert len(rows) == 2 and {row["benchmark_profile"] for row in rows} == {"numb3rs", "numb3rs.tn"}
+    assert (offline / "data" / "Numb3rs" / "TIME" / "TIME_1_two_pm.wav").is_file()
 
 
 def test_prepare_takes_one_profile_as_a_string_or_a_comma_separated_string(offline: Path) -> None:

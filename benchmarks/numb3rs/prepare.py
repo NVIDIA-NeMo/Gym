@@ -20,7 +20,7 @@ into the chat messages at rollout time. Every row also carries the other form as
 
 import json
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from huggingface_hub import hf_hub_download, snapshot_download
 
@@ -32,10 +32,25 @@ DATA_DIR = BENCHMARK_DIR / "data"
 OUTPUT_FPATH = DATA_DIR / "numb3rs_benchmark.jsonl"
 CODE_FILES = (Path(__file__), Path(audio_manifest.__file__))
 
+AUDIO_DIRNAME = "Numb3rs"  # clips live at <audio prefix>/Numb3rs/<CATEGORY>/<name>.wav
 HF_REPO_ID = "nvidia/Numb3rs"
 HF_REVISION = "192908075e1bd293914cc7b508f4a183ba6ef2b8"  # pragma: allowlist secret
 MANIFEST_FILENAME = "manifest.jsonl"
 EXPECTED_ROWS = 10131
+CATEGORIES = (
+    "ADDRESS",
+    "CARDINAL",
+    "DATE",
+    "DECIMAL",
+    "DIGIT",
+    "FRACTION",
+    "MEASURE",
+    "MONEY",
+    "ORDINAL",
+    "PLAIN",
+    "TELEPHONE",
+    "TIME",
+)
 
 PROFILES = {
     "numb3rs": {"prompt": "Transcribe the audio file into English text.", "reference": "text_itn"},
@@ -56,8 +71,8 @@ def _relative(row: dict) -> str:
     return Path(row["audio_filepath"]).as_posix()
 
 
-def load_manifest(max_samples: int | None = None) -> list[dict]:
-    """Read the pinned manifest, check its census and keep the first ``max_samples`` rows."""
+def load_manifest(max_samples: int | None = None, categories: Sequence[str] | None = None) -> list[dict]:
+    """Read the pinned manifest, check its census, keep the rows of ``categories`` and the first ``max_samples``."""
     path = hf_hub_download(HF_REPO_ID, MANIFEST_FILENAME, repo_type="dataset", revision=HF_REVISION)
     with open(path, encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
@@ -71,12 +86,15 @@ def load_manifest(max_samples: int | None = None) -> list[dict]:
         if not row["original_text"].strip() or not row["text"].strip() or float(row["duration"]) <= 0:
             raise ValueError(f"Numb3rs manifest row {index} is not usable")
     # Category by category, each in manifest order; a row cap therefore keeps the first categories only.
-    return sorted(rows, key=lambda row: row["info"].upper())[:max_samples]
+    kept = sorted(rows, key=lambda row: row["info"].upper())
+    if categories:
+        kept = [row for row in kept if row["info"].upper() in categories]
+    return kept[:max_samples]
 
 
 def download_audio(rows: list[dict]) -> Path:
-    """Download exactly the referenced clips into ``data/source`` and return that directory."""
-    source = DATA_DIR / "source"
+    """Download exactly the referenced clips into ``data/Numb3rs`` and return that directory."""
+    source = DATA_DIR / AUDIO_DIRNAME
     snapshot_download(
         repo_id=HF_REPO_ID,
         repo_type="dataset",
@@ -119,6 +137,9 @@ is_prepared_data_current = audio_manifest.currency_check(CODE_FILES)
 def prepare(
     *,
     audio_root: str | None = None,
+    audio_prefix: str | None = None,
+    with_audio: bool = True,
+    categories: str | Sequence[str] | None = None,
     profiles: str | list[str] | tuple[str, ...] | None = None,
     max_samples_per_profile: int | None = None,
 ) -> Path:
@@ -127,9 +148,16 @@ def prepare(
     Args:
         audio_root: Directory rows use for ``data/`` when the model server sees the data directory somewhere other
             than its local path (for example ``/data/numb3rs`` in a container that mounts it there). Default: the
-            absolute local path.
+            absolute local path. ``audio_prefix`` is the same setting under its earlier name.
+        audio_prefix: See ``audio_root``; give at most one of the two. Rows reference
+            ``<prefix>/Numb3rs/<CATEGORY>/<name>.wav``.
+        with_audio: Download the clips to ``data/Numb3rs/<CATEGORY>/<name>.wav``. ``False`` only writes the JSONL, for
+            audio that already sits under the prefix (it is then not checked).
+        categories: Keep only these categories (a list or a comma-separated string, any case, for example
+            ``[MONEY, DATE]``). Default: all 12.
         profiles: The profiles to write, as a list or a comma-separated string. Default: all of them.
-        max_samples_per_profile: Keep only the first N clips, in category order (smoke runs).
+        max_samples_per_profile: Keep only the first N clips (after the category filter), in category order (smoke
+            runs).
     """
     if max_samples_per_profile is not None and (
         isinstance(max_samples_per_profile, bool)
@@ -137,14 +165,29 @@ def prepare(
         or max_samples_per_profile < 1
     ):
         raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
+    if not isinstance(with_audio, bool):
+        raise ValueError(f"with_audio must be a boolean, got {with_audio!r}")
+    if audio_root is not None and audio_prefix is not None:
+        raise ValueError("Give audio_root or audio_prefix (the same setting), not both")
+    audio_root = audio_root if audio_root is not None else audio_prefix
+    wanted = (
+        audio_manifest.select(categories, CATEGORIES, "Numb3rs categories", ignore_case=True) if categories else None
+    )
     selected = audio_manifest.select(profiles or None, PROFILES, "Numb3rs profiles", keep_order=True)
-    rows = load_manifest(max_samples_per_profile)
-    source = download_audio(rows)
-    for row in rows:
-        if not (source / _relative(row)).is_file():
-            raise FileNotFoundError(f"Numb3rs audio was not downloaded: {_relative(row)}")
-    audio_dir = f"{audio_manifest.audio_prefix(DATA_DIR, audio_root)}/source"
-    options = {"audio_root": audio_root, "profiles": profiles, "max_samples_per_profile": max_samples_per_profile}
+    rows = load_manifest(max_samples_per_profile, wanted)
+    if with_audio:
+        source = download_audio(rows)
+        for row in rows:
+            if not (source / _relative(row)).is_file():
+                raise FileNotFoundError(f"Numb3rs audio was not downloaded: {_relative(row)}")
+    audio_dir = f"{audio_manifest.audio_prefix(DATA_DIR, audio_root)}/{AUDIO_DIRNAME}"
+    options = {
+        "audio_root": audio_root,
+        "without_audio": not with_audio,
+        "categories": list(wanted) if wanted else None,
+        "profiles": profiles,
+        "max_samples_per_profile": max_samples_per_profile,
+    }
     return audio_manifest.write_rows(
         OUTPUT_FPATH, iter_rows(rows, audio_dir, selected), code_files=CODE_FILES, **options
     )

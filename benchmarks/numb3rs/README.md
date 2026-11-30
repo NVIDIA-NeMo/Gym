@@ -35,8 +35,8 @@ The [`asr_with_pc`](../../resources_servers/asr_with_pc/) server scores each row
 `normalization: numb3rs` (the `category` is required; a row without one is rejected with HTTP 422). That normalizer is
 conservative: it ignores case, prose punctuation, `oh`/`o` zeros and conventional initialisms, but keeps number words and
 numeric symbols (`$`, `%`, `/`, `:`, signs). Whisper's normalizer would turn spoken numbers into digits on both sides and hide
-the errors this benchmark measures. The server also collapses runaway repetition before scoring
-(`cleanup_generation_loops`).
+the errors this benchmark measures. The original model output is scored: runaway repetition is not collapsed
+(`cleanup_generation_loops` is off), so repeated words count as insertions.
 
 Corpus-level metrics (percent):
 
@@ -54,8 +54,15 @@ gym eval run --benchmark numb3rs --model-type vllm_model --split benchmark --num
     --output results/numb3rs_rollouts.jsonl
 ```
 
-`+prepare_script_args.profiles='[numb3rs]'` writes one profile; `+prepare_script_args.audio_root=/data/numb3rs` is for a
-model server that sees `data/` elsewhere. `+prepare_script_args.max_samples_per_profile=<n>` keeps the first `n` clips in
-category order, so a small cap covers only the first categories (`ADDRESS` has 885 clips); it is for smoke runs.
+`prepare()` arguments (`+prepare_script_args.<name>=...`):
+
+- `profiles='[numb3rs]'` writes one profile.
+- `categories='[MONEY,DATE]'` keeps only those categories (any case, a list or a comma-separated string); the default is
+  all 12.
+- `audio_prefix=/data/numb3rs` (or `audio_root`, the same setting) is for a model server that sees `data/` elsewhere:
+  rows reference `<prefix>/Numb3rs/<CATEGORY>/<name>.wav`, the layout `prepare()` downloads to under `data/Numb3rs/`.
+- `with_audio=false` writes only the JSONL, for audio that already sits under the prefix (it is not checked).
+- `max_samples_per_profile=<n>` keeps the first `n` clips (after the category filter) in category order, so a small cap
+  covers only the first categories (`ADDRESS` has 885 clips); it is for smoke runs.
 
 No score has been compared with a published number for this benchmark.
