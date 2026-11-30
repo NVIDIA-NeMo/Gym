@@ -83,14 +83,14 @@ These options are shared across many commands.
 | `--environment NAME` | Select a registered environment by name instead of a config path. Repeatable. |
 | `--resources-server NAME` | Select a registered resources server by name. |
 | `--model-type NAME` | Select a registered model server type by name (such as `openai_model` or `vllm_model`). |
-| `--agent-type NAME[/FLAVOR]` | Run the environment with a different agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--agent NAME[/FLAVOR]` | Run the environment with a different agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
 | `--search-dir DIR` | Extra root directory to search for components and configs. Repeatable. Applies everywhere Gym resolves paths — discovery, the `--<component>` selectors, `config_paths`, prompt configs, and data files — and is inherited by spawned servers. Equivalent to the `NEMO_GYM_EXTRA_ROOTS` environment variable; see [Configuration](/reference/configuration). |
 | `--json` | Emit machine-readable JSON instead of human-readable output (reporting commands only). Accepted before or after the subcommand; commands that emit no JSON reject it. |
 | `-v`, `--verbose` | Set the logging level to DEBUG. Flows through to spun-up servers. |
 | `-h`, `--help` | Show help for any group or command. |
 
 <Tip>
-The `--benchmark`, `--environment`, `--resources-server`, `--model-type`, and `--agent-type` selectors resolve a component name to its config file for you, so you do not need to know the project's directory layout. If you mistype a name, the CLI suggests the closest match. To point at a config file directly, use `--config <path>` instead.
+The `--benchmark`, `--environment`, `--resources-server`, `--model-type`, and `--agent` selectors resolve a component name to its config file for you, so you do not need to know the project's directory layout. If you mistype a name, the CLI suggests the closest match. To point at a config file directly, use `--config <path>` instead.
 </Tip>
 
 
@@ -111,7 +111,7 @@ Commands that need a model (`gym env start`, `gym eval run`) configure it throug
 
 ### Swapping the agent
 
-`--agent-type NAME` runs an environment or benchmark with a different agent harness, without editing any
+`--agent NAME` runs an environment or benchmark with a different agent harness, without editing any
 config. It resolves to `responses_api_agents/NAME/configs/NAME.yaml`; use `NAME/FLAVOR` to pick a
 non-default config in that directory.
 
@@ -119,32 +119,49 @@ non-default config in that directory.
 # Run Terminal-Bench 2.1 under Terminus 2 instead of the OpenCode harness its config names
 gym eval run \
     --benchmark terminal_bench_2_1/opencode \
-    --agent-type terminus_2_sandboxed_agent \
+    --agent terminus_2_sandboxed_agent \
     --sandbox opensandbox \
     --model-type vllm_model
 ```
 
-Available on `gym env start`, `gym env validate`, `gym env prefetch`, and `gym eval run`. For benchmarks that
-compose their own servers, `--agent-type terminus_2_sandboxed_agent` loads the same config as `--config <that file>`,
+Available on `gym env start`, `gym env validate`, `gym env prefetch`, and `gym eval run`; `--agent-type` is the same selection under its earlier name. For benchmarks that
+compose their own servers, `--agent terminus_2_sandboxed_agent` loads the same config as `--config <that file>`,
 and also checks that the run uses it. A Harbor-backed benchmark (one whose config sets `harbor_target`) runs only
-through `gym eval run --benchmark`; there, use `--agent-type` to swap the harness, since loading an agent config with
+through `gym eval run --benchmark`; there, use `--agent` to swap the harness, since loading an agent config with
 `--config` does not select it. `gym env start`, `gym env prefetch`, `gym eval reverify` and `gym eval submit` do not
 compose its Harbor environment server.
 
 Run `gym list agents` to see the harnesses you can pass.
 
-`--agent-type` puts the selected harness in place of the benchmark's own only when the selected config leaves
-`resources_server.name` unset (`???`), as `terminus_2_sandboxed_agent` and `simple_agent` do, or is a LangGraph agent.
-Session agents such as `codex_agent`, `hermes_agent`, and `opencode_agent` set `resources_server: null`, so they run
-only where a config binds them, for example in an Environment Server's `agent_server`. When a task of the run would
-still run on another agent, all four commands refuse the selection before they prepare data or start servers. The
-error lists where each task runs and, for a taskset route, the override that binds the selected agent. To run a
-session agent on such a benchmark, use a benchmark config that already pairs them (`gym list benchmarks`), or bind it
-as [Swap the agent or the benchmark](/main/agent-server/integrate-existing-agents#swap-the-agent-or-the-benchmark)
-shows. A `--config` file merges before `--benchmark`, so a binding in it must list the benchmark config in its own
-`config_paths` and take the place of `--benchmark`.
+`--agent` puts the selected harness in place of the benchmark's own when the selected config leaves `resources_server.name` unset (`???`), as `terminus_2_sandboxed_agent` and `simple_agent` do, or is a LangGraph agent.
 
-For a benchmark whose config names a Harbor target (`harbor_target`), `--agent-type` on `gym eval run` selects the
+Session agents such as `claude_code_agent`, `codex_agent`, `hermes_agent`, and `opencode_agent` set `resources_server: null` in their own config, so that config composes nothing. `--agent NAME` with such an agent's plain name therefore selects its benchmark profile (`responses_api_agents/NAME/configs/profiles/benchmark.yaml`), which puts the agent in place of the benchmark's own and runs each task in a sandbox the agent session creates. Add `--sandbox PROVIDER` to choose that sandbox's provider in place of the one the profile loads, and supply the values the profile leaves unset, such as the sandbox image. The error for an unset value names the override to pass.
+
+```bash
+# Run GSM8K, whose config names simple_agent, with Claude Code in a Docker sandbox
+gym eval run \
+    --benchmark gsm8k \
+    --agent claude_code_agent \
+    --sandbox docker \
+    --model-type openai_model \
+    ++gsm8k_math_with_judge_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config.image=ubuntu:24.04
+```
+
+A benchmark whose agents are all of the named agent's type already runs it, so the plain name changes nothing and the benchmark keeps its own agent settings; `--agent-type NAME` replaces them with the agent's shipped config. A benchmark that defines agents of several types, one of them the named type, is not narrowed to it: the plain name selects the agent's own config, and the run is refused if a task would still run on another agent. On `gym env start`, `gym env validate` and `gym env prefetch`, the name of an agent instance the benchmark already has also changes nothing, and a name that is neither an instance nor an agent is an error.
+
+The plain name is refused, with the condition that failed, unless all of the following hold:
+
+- The agent ships a benchmark profile.
+- No Resources Server of the benchmark creates the task's sandbox (`sandbox_provider` or `sandbox_provider_ref`). Such a benchmark lends its sandbox to the agent, which needs a config that binds the agent.
+- A `single_agent_turn` or `single_agent_turn_legacy` Environment Server runs every agent of the benchmark through an agent session, and the benchmark has no other Environment Server type. An agent reached through its own `/run` owns the episode, and a custom Environment Server orders its own, so another agent cannot take its place.
+
+`--agent NAME/profiles/benchmark` selects the profile whatever the benchmark, without these three checks. `--agent-type NAME` selects only the agent's own config; where that composes nothing, its refusal says `Did you mean --agent NAME/profiles/benchmark?` if the profile suits the benchmark.
+
+A Resources Server's `allowed_agents` is checked as for any swap; `--allow-unsupported-pairing` waives that check.
+
+When a task of the run would still run on another agent, all four commands refuse the selection before they prepare data or start servers. The error lists where each task runs and, for a taskset route, the override that binds the selected agent. To run a session agent on such a benchmark, use a benchmark config that already pairs them (`gym list benchmarks`), or bind it as [Swap the agent or the benchmark](/main/agent-server/integrate-existing-agents#swap-the-agent-or-the-benchmark) shows. A `--config` file merges before `--benchmark`, so a binding in it must list the benchmark config in its own `config_paths` and take the place of `--benchmark`.
+
+For a benchmark whose config names a Harbor target (`harbor_target`), `--agent` on `gym eval run` selects the
 harness the per-taskset environment server binds, in place of the benchmark's own agent instance; no composition or
 renaming is involved, and the dataset's `[gym] allowed_agents` is the compatibility check.
 
@@ -156,15 +173,17 @@ report the harness actually used: composing `terminus_2_sandboxed_agent` onto
 ```bash
 gym env start \
     --benchmark terminal_bench_2_1/opencode_legacy_agent \
-    --agent-type terminus_2_sandboxed_agent \
+    --agent terminus_2_sandboxed_agent \
     --model-type vllm_model
 gym eval run --no-serve --agent terminal_bench_2_1_terminus_2_sandboxed_agent --input rows.jsonl
 ```
 
 <Note>
-`--agent-type` chooses the harness to compose; `--agent` names the running instance to collect rollouts
-from. Because the harness is settled once the servers are up, `--agent-type` is rejected with
-`--no-serve`.
+On `gym eval run`, `--agent NAME` names one of two things, and the configs the run loads decide which. If `NAME` is an agent instance of the loaded configs, rollouts are collected from that instance, and nothing else about the run changes. Otherwise, if `NAME` is an agent that ships (`gym list agents`), it is the agent to run in place of the configured one, as described above. A name that is neither is kept as an instance name, as before, and the run warns with the instances of the config and close matches before it starts servers.
+
+Three cases have one meaning because the loaded configs cannot decide. With `--no-serve`, the name is an instance of the servers already running, which are settled; it is not checked against the command's own config. With a task `TARGET`, it is the agent that runs the tasks. Next to `--agent-type`, it is an instance of the composed config.
+
+`--agent-type NAME` is accepted wherever `--agent NAME` selects an agent to run, and only ever means that. It is being replaced by `--agent` and prints a warning; it will be removed in a future release.
 </Note>
 
 Anything that routes rows — `--agent`, `+agent_map` values, `+fan_out` entries — must name the composed
@@ -680,8 +699,8 @@ By default, values a run needs but the config leaves undefined (such as `policy_
 | `--resources-server NAME` | Validate a named resources server config. |
 | `--model-type NAME` | Also load a named model config (otherwise a dummy `policy_model` is used). |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
-| `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
-| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. Not accepted when validating a catalog entry by name, which takes no config overrides. |
+| `--agent NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. Not accepted when validating a catalog entry by name, which takes no config overrides. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--model` / `--model-url` / `--model-api-key` | Override model name, base URL, and API key. |
 
@@ -771,8 +790,8 @@ Start the NeMo Gym servers (agents, models, resources, and environment servers) 
 | `--resources-server NAME` | Load the named resources server config. |
 | `--model-type NAME` | Load the named model-type config. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
-| `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
-| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. |
+| `--agent NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--model`, `-m` | Served model identifier. See [Selecting the model server](#selecting-the-model-server). |
 | `--model-url` | Model server base URL. |
@@ -828,8 +847,8 @@ Pre-warm per-server venvs without starting any servers. Accepts the same config 
 | `--environment NAME` | Load the named environment config. Repeatable. |
 | `--resources-server NAME` | Load the named resources server config. Repeatable. |
 | `--model-type NAME` | Load the named model-type config. |
-| `--agent-type NAME[/FLAVOR]` | Compose with the named agent harness. |
-| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent-type` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. |
+| `--agent NAME[/FLAVOR]` | Compose with the named agent harness. |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes this run creates from the `sandbox:` block: those of a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox`, and those of an agent an `--agent` selection loads, as on [`gym eval run`](#gym-eval-run). A run in which nothing names or defines that block ignores the flag with a warning. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 
@@ -898,12 +917,12 @@ gym eval plan --schema
 
 Collate data, start the servers, and collect rollouts. This is the main evaluation command. By default it spins up all required servers. Pass `--no-serve` to collect against servers you already started with `gym env start`.
 
-In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor task format: a task folder, a folder of task folders, a `harbor:<dataset>[@<version>]` hub reference, or the name of a committed entry under `environments/harbor/` (for example `terminal_bench_4`) after `gym dataset pull`. Such a run needs `--agent <harness>`: a folder under `responses_api_agents/`, given as `NAME` or `NAME/FLAVOR` (such as `hermes_agent`). It starts its own servers (`--no-serve` is refused) and writes under `results/harbor/<taskset>/`, or under `results/harbor/validation/<taskset>/` with `--agent harbor_oracle_agent`, which runs `gym dataset validate`. `--max-output-tokens` sets the harness's own output limit, for a harness whose config has a `max_output_tokens` setting, such as OpenCode, Pi, Kilo, OpenClaw, Prime, Droid and Copilot; other harnesses refuse it. Refer to [Author Task Folders](/main/data/task-folders/harbor-tasks) for the layout and to [Task Folder Files and Storage](/main/reference/task-folder-storage) for what it writes. A benchmark whose config sets `harbor_target` runs that target under `--benchmark`, with the benchmark's harness or the one `--agent-type` names (refer to [A benchmark config that names a target](/main/agent-interactions/harbor#a-benchmark-config-that-names-a-target)).
+In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor task format: a task folder, a folder of task folders, a `harbor:<dataset>[@<version>]` hub reference, or the name of a committed entry under `environments/harbor/` (for example `terminal_bench_4`) after `gym dataset pull`. Such a run needs `--agent <harness>`: a folder under `responses_api_agents/`, given as `NAME` or `NAME/FLAVOR` (such as `hermes_agent`). It starts its own servers (`--no-serve` is refused) and writes under `results/harbor/<taskset>/`, or under `results/harbor/validation/<taskset>/` with `--agent harbor_oracle_agent`, which runs `gym dataset validate`. `--max-output-tokens` sets the harness's own output limit, for a harness whose config has a `max_output_tokens` setting, such as OpenCode, Pi, Kilo, OpenClaw, Prime, Droid and Copilot; other harnesses refuse it. Refer to [Author Task Folders](/main/data/task-folders/harbor-tasks) for the layout and to [Task Folder Files and Storage](/main/reference/task-folder-storage) for what it writes. A benchmark whose config sets `harbor_target` runs that target under `--benchmark`, with the benchmark's harness or the one `--agent` names (refer to [A benchmark config that names a target](/main/agent-interactions/harbor#a-benchmark-config-that-names-a-target)).
 
 | Option | Description |
 | --- | --- |
 | `TARGET` | A task folder, folder of task folders, `harbor:` reference or committed entry name, as above. |
-| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`). With a task target, the provider for the task containers; without it, `env.yaml` or a `--config` file must supply the `sandbox:` block, or every episode fails at seed. Without a task target, it chooses the provider of the `sandbox:` block for every component of the run that creates sandboxes from it: a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox` (also written as `${sandbox}`, or as the default of an `oc.select` whose key is unset), whether or not a config already loads a provider for the block, and an agent that an `--agent-type` selection loads, such as `--agent-type claude_code_agent/profiles/benchmark`. A component that names an independent block of another name, including through a second provider field such as `workspace_sandbox_provider`, keeps the provider its config sets, and a run in which nothing names or defines the `sandbox:` block ignores the flag, each with a warning. A server that uses the block only through the default of its config class is not seen: set its `sandbox_provider: sandbox`. For the `sandbox:` block the provider is replaced, the block's other settings and a config file's settings for the selected provider stay, and naming the provider the config files already give the block changes nothing. The provider must ship a config (`nemo_gym/sandbox/providers/PROVIDER/configs/PROVIDER.yaml`); any other name is an error. A resources server of the benchmark that names the same block shares it and gets the selected provider too. Settings given for the selected provider, in a config file, `env.yaml` or on the command line, still apply; settings for another provider no longer apply, with a warning that lists them. The block is read with what it inherits (`_copy`, `_inherit_from`) and through an alias to another block. A block written as a copy of `sandbox:` or as an alias to it is not independent: it gets the selected provider too, without the warning, unless a copy names a provider of its own. A `--no-serve` run ignores the flag with a warning. |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`). With a task target, the provider for the task containers; without it, `env.yaml` or a `--config` file must supply the `sandbox:` block, or every episode fails at seed. Without a task target, it chooses the provider of the `sandbox:` block for every component of the run that creates sandboxes from it: a server for which a config file, `env.yaml` or the command line sets `sandbox_provider: sandbox` (also written as `${sandbox}`, or as the default of an `oc.select` whose key is unset), whether or not a config already loads a provider for the block, and an agent that an `--agent` selection loads, such as `--agent claude_code_agent`. A component that names an independent block of another name, including through a second provider field such as `workspace_sandbox_provider`, keeps the provider its config sets, and a run in which nothing names or defines the `sandbox:` block ignores the flag, each with a warning. A server that uses the block only through the default of its config class is not seen: set its `sandbox_provider: sandbox`. For the `sandbox:` block the provider is replaced, the block's other settings and a config file's settings for the selected provider stay, and naming the provider the config files already give the block changes nothing. The provider must ship a config (`nemo_gym/sandbox/providers/PROVIDER/configs/PROVIDER.yaml`); any other name is an error. A resources server of the benchmark that names the same block shares it and gets the selected provider too. Settings given for the selected provider, in a config file, `env.yaml` or on the command line, still apply; settings for another provider no longer apply, with a warning that lists them. The block is read with what it inherits (`_copy`, `_inherit_from`) and through an alias to another block. A block written as a copy of `sandbox:` or as an alias to it is not independent: it gets the selected provider too, without the warning, unless a copy names a provider of its own. A `--no-serve` run ignores the flag with a warning. |
 | `--only-tasks PATTERNS`, `--exclude-tasks PATTERNS` | Comma-separated task names or globs to run or to leave out. Task targets only. |
 | `--skip-unloadable` | Run the tasks that load and record the rest in `skipped.json`. Without it, a task that does not load stops the run before any server starts. |
 | `+harbor_output_root=DIR` | Write the rows, run config, `skipped.json`, `images.json` and `verifier/` under `DIR/<taskset>/` instead of `results/harbor/<taskset>/` (a parameterized dataset also renders there). Task targets only. A run submitted with a `target` sets it to a folder in its job directory. |
@@ -915,8 +934,8 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 | `--no-serve` | Collect against already-running servers instead of starting them. |
 | `--resume` | Resume from cached rollouts instead of recollecting. Maps to legacy `+resume_from_cache=true`. Refer to [Resume interrupted runs](#resume-interrupted-runs). |
-| `--agent-type NAME[/FLAVOR]` | Compose the environment with the named agent harness. Rejected with `--no-serve`, and when a task of the run would still run on another agent. Refer to [Swapping the agent](#swapping-the-agent). |
-| `--agent`, `-a` | Agent instance to collect rollouts with. |
+| `--agent NAME`, `-a` | An agent instance of the loaded configs to collect rollouts with, or an agent (`NAME` or `NAME/FLAVOR`) to run in place of the configured one, refused when a task of the run would still run on another agent. With `--no-serve`, an instance of the running servers. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--agent-type NAME[/FLAVOR]` | The same selection of an agent to run, for a name that must not be read as an instance. Rejected with `--no-serve`. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--input`, `-i` | Input tasks JSONL file. |
 | `--output`, `-o` | Output rollouts JSONL file. |
