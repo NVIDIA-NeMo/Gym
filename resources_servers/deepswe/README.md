@@ -146,13 +146,16 @@ gym env start \
   ++deepswe_openclaw_agent.responses_api_agents.openclaw_agent.model_compat.requiresReasoningContentOnAssistantMessages=true
 ```
 
-The last two lines are for a reasoning model served through `vllm_model` (`uses_reasoning_parser: true`). OpenClaw
-removes `<think>` tags from an assistant reply before it returns the reply on later requests, and can return
-reasoning that arrived in a separate field. `vllm_model` sends the reasoning inline unless
-`separate_reasoning_in_chat_replies` is set. At the adapter's default `thinking: off`, OpenClaw also discards a
-reply's reasoning as it arrives unless the model entry sets `compat.requiresReasoningContentOnAssistantMessages`,
-which `model_compat` passes through. Without both lines the model never sees its earlier reasoning during a task.
-Leave them out for a model without a reasoning parser or for another model server.
+The last two lines let a reasoning model see its earlier reasoning after a tool call. They are separate settings:
+
+- `separate_reasoning_in_chat_replies` is for `vllm_model` with `uses_reasoning_parser: true`. OpenClaw removes
+  `<think>` tags from an assistant reply before it returns the reply on later requests, and `vllm_model` sends the
+  reasoning inline, as those tags, unless this is set. Leave it out for a model without a reasoning parser or for
+  another model server.
+- `model_compat.requiresReasoningContentOnAssistantMessages` is for any model server whose replies carry the
+  reasoning in its own field (`reasoning_content`). At the adapter's default `thinking: off`, OpenClaw 2026.11.5
+  discards that reasoning as it arrives unless this flag is set or it recognizes the model ID as one that needs
+  the reasoning returned. Leave it out for a model that sends no reasoning.
 
 The model's chat template must keep that reasoning too. For Super templates that default to dropping historical
 thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the `vllm_model` server: such a
