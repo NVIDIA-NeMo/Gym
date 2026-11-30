@@ -150,9 +150,8 @@ class SessionHandles(BaseModel):
 class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConfig):
     """Bind Resources and Agent Servers for one agent turn.
 
-    ``sandbox_provider``, ``sandbox_config`` and ``verifier`` configure how the attempt's sandbox groups start and
-    where ``/verify`` runs; the base class starts, lends and stops the groups (see
-    ``AttemptSandboxEnvironmentServerConfig``).
+    ``sandbox_provider`` and ``sandbox_config`` configure how the attempt's sandbox groups start, which the
+    base class starts, lends and stops (see ``AttemptSandboxEnvironmentServerConfig``).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -204,19 +203,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         super().check_sandbox_provider()
         self._check_tool_sidecar()
         config = self.config.sandbox_config
+        if config is None:
+            return
         # The Resources Server's tools run in the group's tool sidecar when it declares one, so the sandbox need not
         # reach its host.
         serves_resources_tools = self.config.resources_tool_transports and self.tool_sidecar is None
         granted = {*([self.config.resources_server.name] if serves_resources_tools else [])}
         granted.update(self.tool_server_names)
-        if config is None:
-            if self.starts_attempt_sandboxes and granted:
-                # Granted tools put the agent in the attempt's group, which only sandbox_config starts.
-                raise ValueError(
-                    f"{self.config.name} grants the tools of {sorted(granted)}, which put the agent in the attempt's "
-                    "sandbox group, but sets no sandbox_config to start it; set sandbox_config, or grant no tools"
-                )
-            return
         # inherit leaves egress open, and hosts_only names hosts rather than servers, so neither can be checked here.
         missing = sorted(granted - set(config.tool_servers))
         if missing and config.network in ("no_network", "model_only", "model_and_tools"):
@@ -599,7 +592,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             lent=seed.sandbox_access,
             group=seed.sandbox_group,
             verifier_mode=seed.verifier_mode,
-            supported_verifier_modes=seed.supported_verifier_modes,
             task_tools=task_tools,
             # Asked only when it decides anything: groups this server starts, for a task without tools or sidecars.
             agent_runs_loop_without_sandbox=(
