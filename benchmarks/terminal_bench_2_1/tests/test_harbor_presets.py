@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.cli.eval as cli_eval
 from nemo_gym.config import GlobalConfigDictParser
@@ -44,8 +44,8 @@ def test_model_server_reads_the_harness_header_without_its_app(harness: str) -> 
     assert result.returncode == 0, result.stderr
 
 
-def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, overrides: list[str]) -> int:
-    """The run config's ``num_repeats`` for ``preset``, from its config files merged as Gym merges them."""
+def _merged_config(tmp_path: Path, preset: str, agent_type: str | None, overrides: list[str]) -> DictConfig:
+    """The run config for ``preset``, from its config files merged as Gym merges them."""
     args = argparse.Namespace(target=None, agent=None, agent_type=agent_type)
     agent, _, _ = cli_eval._benchmark_agent(args, [], harbor_benchmark(BENCHMARK_DIR / f"{preset}.yaml"))
     folder = tmp_path / "ds"
@@ -62,7 +62,11 @@ def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, ove
     _, configs = GlobalConfigDictParser().load_extra_config_paths(paths)
     # The command-line overrides `build_run` passes on apply after every config file.
     dotlist = [token.lstrip("+") for token in tokens if not token.startswith("+config_paths=")]
-    return OmegaConf.merge(*configs, OmegaConf.from_dotlist(dotlist)).num_repeats
+    return OmegaConf.merge(*configs, OmegaConf.from_dotlist(dotlist))
+
+
+def _merged_num_repeats(tmp_path: Path, preset: str, agent_type: str | None, overrides: list[str]) -> int:
+    return _merged_config(tmp_path, preset, agent_type, overrides).num_repeats
 
 
 @pytest.mark.parametrize("preset", ["terminus_2", "opencode"])
@@ -87,3 +91,10 @@ def test_preset_keeps_eight_repeats_over_the_entrys_default(tmp_path: Path, pres
 def test_relay_recipes_still_compose_their_own_servers(config: str) -> None:
     """These include no Harbor-backed preset, so `--benchmark`/`--config` keep composing the resources server."""
     assert harbor_benchmark(ROOT / config) is None
+
+
+@pytest.mark.parametrize("agent_type", [None, "pi_agent"])
+def test_opencode_preset_sandboxes_leave_out_the_shared_s3_mount(tmp_path: Path, agent_type) -> None:
+    config = _merged_config(tmp_path, "opencode", agent_type, [])
+    metadata = config.harbor_environment_server.environment_servers.harbor.sandbox_metadata
+    assert metadata["nemo.nvidia.com/s3-hostpath"] == "false"

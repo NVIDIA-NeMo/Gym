@@ -42,6 +42,9 @@ swebench_verified_opencode_agent_resources_server:
         # (the agent's checkpoint_pause_allowance_seconds, 3600), patch extraction, and final cleanup. The resources
         # session expires with the sandbox, and a verify after that is masked as SESSION_EXPIRED.
         ttl_s: 28800
+        metadata:
+          # Leave out the shared S3 bucket (/mnt/s3-data): a grep or glob from "/" walks it and never returns.
+          nemo.nvidia.com/s3-hostpath: "false"
       datasets:
         - name: swebench_verified
           type: benchmark

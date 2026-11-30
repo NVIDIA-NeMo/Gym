@@ -200,13 +200,29 @@ def test_the_agentenv_recipe_runs_opencode_sessions_on_agentenv(monkeypatch: pyt
     assert environment.agent_server.name == "swebench_verified_opencode_agent"
 
 
-def test_swebench_pro_opencode_sandboxes_leave_out_the_shared_s3_mount(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = _resolve_config("benchmarks/swebench/pro/opencode.yaml", monkeypatch)
+@pytest.mark.parametrize(
+    ("recipe", "server", "labels"),
+    [
+        ("swebench/pro/opencode", "swebench_pro_opencode_agent_resources_server", {"benchmark": "swebench-pro"}),
+        ("swebench/verified/opencode", "swebench_verified_opencode_agent_resources_server", {}),
+        ("swebench/multilingual/opencode", "swebench_multilingual_opencode_agent_resources_server", {}),
+        ("swebench/multimodal/opencode", "swebench_multimodal_opencode_agent_resources_server", {}),
+        ("deepswe/opencode", "deepswe_opencode_resources_server", {"benchmark": "deepswe-v1-1"}),
+    ],
+)
+def test_opencode_session_sandboxes_leave_out_the_shared_s3_mount(
+    recipe: str, server: str, labels: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _resolve_config(f"benchmarks/{recipe}.yaml", monkeypatch)
 
-    resources = get_first_server_config_dict(config, "swebench_pro_opencode_agent_resources_server")
-    metadata = resources.sandbox_config.metadata
+    metadata = get_first_server_config_dict(config, server).sandbox_config.metadata
     assert metadata["nemo.nvidia.com/s3-hostpath"] == "false"
-    assert metadata["benchmark"] == "swebench-pro"
-    legacy = _resolve_config("benchmarks/swebench/pro/opencode_legacy_agent.yaml", monkeypatch)
-    legacy_resources = get_first_server_config_dict(legacy, "swebench_pro_opencode_resources_server")
-    assert "nemo.nvidia.com/s3-hostpath" not in legacy_resources.sandbox_config.get("metadata", {})
+    # The label merges into the inherited sandbox metadata rather than replacing it.
+    assert labels.items() <= dict(metadata).items()
+
+
+def test_the_legacy_swebench_pro_harness_keeps_the_mount_it_installs_from(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _resolve_config("benchmarks/swebench/pro/opencode_legacy_agent.yaml", monkeypatch)
+
+    resources = get_first_server_config_dict(config, "swebench_pro_opencode_resources_server")
+    assert "nemo.nvidia.com/s3-hostpath" not in resources.sandbox_config.get("metadata", {})

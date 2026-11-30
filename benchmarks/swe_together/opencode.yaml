@@ -41,6 +41,9 @@ swe_together:
       sandbox_config:
         ttl_s: 10800
         ready_timeout_s: 1200
+        metadata:
+          # Leave out the shared S3 bucket (/mnt/s3-data): a grep or glob from "/" walks it and never returns.
+          nemo.nvidia.com/s3-hostpath: "false"
 
 swe_together_candidate:
   _inherit_from: opencode_agent
