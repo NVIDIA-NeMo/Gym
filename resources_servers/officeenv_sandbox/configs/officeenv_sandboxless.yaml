@@ -1,15 +1,33 @@
 # OfficeEnv's episodes without a sandbox, beside the sandboxed harnesses: the OfficeEnv server's own instances
 # (resources_servers/officeenv/configs/officeenv.yaml: its resources server, the simple agent and the environment
 # server that drives it), copied under names of their own, so a run composes them with this server's harness configs
-# while the OfficeEnv server's instances stay as they are. Rows name officeenv_sandbox_simple_agent (agent_ref), and
-# officeenv_sandbox_environment_server, the one environment server that fronts it, runs them. The copies (`_copy`) take
-# whatever the OfficeEnv server's instances configure, and point at one another:
+# while keeping the OfficeEnv server's original names and routes. Rows name officeenv_sandbox_simple_agent
+# (agent_ref), and officeenv_sandbox_environment_server runs them. The copies (`_copy`) take the OfficeEnv
+# instances' settings and point at one another:
 #
 #   gym env start \
 #     --config resources_servers/officeenv_sandbox/configs/officeenv_sandboxless.yaml \
 #     --config resources_servers/officeenv_sandbox/configs/officeenv_sandbox.yaml <provider, model and host arguments>
 config_paths:
   - resources_servers/officeenv/configs/officeenv.yaml
+
+# The sandboxless services only receive calls from Gym on this node. Set the hosts on the originals so their copies
+# inherit loopback even when the training launcher supplies a node-wide default_host.
+officeenv_resources_server:
+  resources_servers:
+    officeenv:
+      verified: false
+      host: 127.0.0.1
+
+officeenv_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      host: 127.0.0.1
+
+officeenv_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      host: 127.0.0.1
 
 officeenv_sandboxless_resources_server:
   _copy: officeenv_resources_server

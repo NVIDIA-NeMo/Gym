@@ -218,7 +218,13 @@ def test_under_an_explicit_default_host_only_the_servers_a_sandbox_calls_take_th
         monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")  # pragma: allowlist secret
         others = (harness_config(harness) for harness in HARNESSES if harness != "pi")
         paths = [*others, f"{CONFIGS}/officeenv_opensandbox.yaml"]
-    _, _, resolved = resolve(*paths, default_host=node)
+    started, _, resolved = resolve(f"{CONFIGS}/officeenv_sandboxless.yaml", *paths, default_host=node)
+
+    for resources, agent, environment in (OFFICEENV, SANDBOXLESS):
+        assert {resources, agent, environment} <= set(started)
+        assert resolved[resources]["resources_servers"]["officeenv"]["host"] == "127.0.0.1"
+        assert resolved[agent]["responses_api_agents"]["simple_agent"]["host"] == "127.0.0.1"
+        assert resolved[environment]["environment_servers"]["single_agent_turn_legacy"]["host"] == "127.0.0.1"
 
     for harness, (_, agent_type, _, _) in HARNESSES.items():
         agent = resolved[f"officeenv_sandbox_{harness}_agent"]["responses_api_agents"][agent_type]

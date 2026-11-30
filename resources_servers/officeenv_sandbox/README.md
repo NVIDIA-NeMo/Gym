@@ -404,6 +404,8 @@ they keep their names) as `officeenv_sandboxless_resources_server`,
 the other copies and taking whatever the OfficeEnv server's instances configure. Rows that name
 `officeenv_sandbox_simple_agent` (`agent_ref`) run on the copies; the copied agent declares no
 dataset, so the OfficeEnv server's example rows and their taskset stay with its own instances.
+All six sandboxless services bind to `127.0.0.1` in this preset, including when the launcher sets
+`default_host` to the node address. The sandboxed resources servers and model keep their configured addresses.
 
 # Licensing information
 Code: this server, Apache 2.0; the `officeenv` package, NVIDIA, not yet published (its open-source release is under review)
