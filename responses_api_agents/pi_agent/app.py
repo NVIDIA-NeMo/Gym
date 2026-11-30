@@ -689,6 +689,15 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     enable_tools: bool = True
+    plain_system_prompt: bool = Field(
+        default=False,
+        description=(
+            "Leave out of Pi's system prompt the part that points at Pi's documentation, whose paths name the "
+            "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds, "
+            "for tasks whose prompt sets their own time. The rest of the prompt stays; a prompt without either, as "
+            "under system_prompt_mode replace on Pi 1.5.2, goes to the model as Pi builds it."
+        ),
+    )
     timeout: int = Field(default=900, gt=0)
     bash_timeout: Optional[int] = Field(default=None, gt=0)
     extra_args: list[str] = []
@@ -1115,6 +1124,8 @@ class PiAgent(SimpleResponsesAPIAgent):
         if self.config.enable_tools and self.config.sandbox_runtime_guards:
             extensions.append("runtime-guards.mjs")
         extensions.append("outcome.mjs")
+        if self.config.plain_system_prompt:
+            extensions.append("plain-prompt.mjs")
         if mcp:
             extensions.append("gym_mcp.mjs")
         if self.config.session_prompt_cache_key:
@@ -1645,6 +1656,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             cmd += ["--extension", str(Path(__file__).with_name("bash-timeout.mjs"))]
         if self.config.output_token_policy == "remaining_context":
             cmd += ["--extension", str(Path(__file__).with_name("remaining-context.mjs"))]
+        if self.config.plain_system_prompt:
+            cmd += ["--extension", str(Path(__file__).with_name("plain-prompt.mjs"))]
         if self.config.mcp_servers:
             mcp_path = home / "mcp-servers.json"
             with open(mcp_path, "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
