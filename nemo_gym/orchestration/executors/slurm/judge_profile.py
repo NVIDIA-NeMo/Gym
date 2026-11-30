@@ -324,7 +324,7 @@ def _service_pools(name: str, service: ServiceConfig) -> set[str | None]:
     if isinstance(service, RayServiceConfig):
         return set(service.node_pools) or {None}
     if isinstance(service, VllmPDServiceConfig):
-        return {tier.node_pool for tier in service.tiers(name).values()} | {service.node_pool}
+        return {tier.node_pool for tier in service.components(name).values()} | {service.node_pool}
     return {service.node_pool}
 
 
