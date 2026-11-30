@@ -28,6 +28,7 @@ from environment_servers.single_agent_turn.app import (
     SingleAgentTurnEnvironmentServerConfig,
 )
 from nemo_gym.agents.base_responses_api_agent import AgentSeedSessionRequest
+from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
@@ -275,6 +276,61 @@ async def test_the_agent_is_granted_the_tool_sidecar_it_was_probed_to_reach_and_
     assert running_at["/tool_sidecar/import_state"] == ["sb-1"]
     assert NG_SANDBOX_ACCESS_KEY not in calls["/verify"]["json"]
     assert running_at["/verify"] == []
+    assert provider.running() == []
+
+
+class _SecondSession(_Response):
+    """A Resources seed reply whose session cookie differs from the first attempt's."""
+
+    cookies = {"session": type("_Cookie", (), {"value": "second-cookie"})()}
+
+
+async def test_each_attempt_gets_a_tool_sidecar_of_its_own_seeded_with_its_own_session(
+    tool_host: _ToolHostStandIn,
+) -> None:
+    provider = _SidecarProvider()
+    server, client = _sidecar_server(provider, _port(tool_host))
+    replies = list(client.responses)
+    recorded = _recording(client, provider)
+
+    first = await server.run_request(_request())
+    client.responses[:] = [_SecondSession(_seed_body(_port(tool_host))), *replies[1:]]
+    second = await server.run_request(
+        _request().model_copy(update={"episode_id": EpisodeId(rollout_id="rollout", attempt=3)})
+    )
+
+    assert first.failure is None, first.failure
+    assert second.failure is None, second.failure
+    calls: dict[str, list[dict[str, Any]]] = {}
+    for _, path, kwargs in client.calls:
+        calls.setdefault(path, []).append(kwargs["json"])
+    # Each attempt starts its own group, with its own tool sidecar; the first group stopped before the second started.
+    assert list(provider.boxes) == ["sb-1", "sb-2"]
+    assert [[s.name for s in provider.boxes[key]["spec"].sidecars] for key in provider.boxes] == [["tools"], ["tools"]]
+    prepare_running = [running for path, running in recorded if path == "/prepare_sandbox"]
+    assert prepare_running == [["sb-1"], ["sb-2"]]
+    # Each sidecar is seeded with its own attempt's Resources session and episode, never another's.
+    sessions = [body["resources_session_id"] for body in calls["/seed_session"]]
+    prepares = calls["/prepare_sandbox"]
+    assert len(set(sessions)) == 2
+    assert [body["resources_session_id"] for body in prepares] == sessions
+    assert [body["episode_id"]["attempt"] for body in prepares] == [2, 3]
+    assert [
+        SandboxAccess.model_validate(b["sandbox_access"]).connection.descriptor["sandbox_id"] for b in prepares
+    ] == [
+        "sb-1",
+        "sb-2",
+    ]
+    # Each agent is granted its own sidecar with its own attempt's session cookie, and each state is read back from it.
+    grants = [AgentSeedSessionRequest.model_validate(body).tool_accesses[0] for body in calls["/v1/agent_sessions"]]
+    assert [dict(grant.cookies) for grant in grants] == [{"session": "cookie-value"}, {"session": "second-cookie"}]
+    imports = calls["/tool_sidecar/import_state"]
+    assert [
+        SandboxAccess.model_validate(b["sandbox_access"]).connection.descriptor["sandbox_id"] for b in imports
+    ] == [
+        "sb-1",
+        "sb-2",
+    ]
     assert provider.running() == []
 
 
