@@ -5,6 +5,7 @@ run's coverage, aggregate metrics and quality summary, and ends with a receipt; 
 
 import hashlib
 import json
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -242,6 +243,48 @@ def test_the_recount_keeps_an_aggregation_status_written_while_it_scanned(tmp_pa
     refresh_run_status(output)
 
     assert json.loads(status.read_text())["members"]["agent"]["aggregation_status"] == "complete"
+
+
+def test_a_failed_recount_disables_the_status_after_an_aggregation_holding_it(tmp_path, monkeypatch) -> None:
+    """An aggregation that read the status before the recount failed writes it back afterwards, so the recount waits
+    for its lock to disable the status rather than have its disabled marker overwritten with stale counts."""
+    output, _ = _run_with_judge_failures(tmp_path, judge_failures=1)
+    status = batch_status_path_for(output)
+    status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
+    refresh_run_status(output)
+    read_by_aggregation = status.read_text()
+    recount_reached_the_status = threading.Event()
+    real_lock = rollout_collection.run_status_lock
+    real_disable = rollout_collection.disable_run_status
+
+    @contextmanager
+    def lock_once_waiting(status_fpath):
+        recount_reached_the_status.set()
+        with real_lock(status_fpath):
+            yield
+
+    def disable_then_report(status_fpath, error):
+        real_disable(status_fpath, error)
+        recount_reached_the_status.set()
+
+    def aggregation():
+        with real_lock(status):
+            aggregation_holds_the_lock.set()
+            recount_reached_the_status.wait(timeout=30)
+            status.write_text(read_by_aggregation)
+
+    monkeypatch.setattr(rollout_collection, "run_status_lock", lock_once_waiting)
+    monkeypatch.setattr(rollout_collection, "disable_run_status", disable_then_report)
+    monkeypatch.setattr(RolloutStore, "read", classmethod(lambda cls, *args, **kwargs: None))
+    aggregation_holds_the_lock = threading.Event()
+    aggregating = threading.Thread(target=aggregation)
+    aggregating.start()
+    aggregation_holds_the_lock.wait(timeout=30)
+
+    refresh_run_status(output)
+    aggregating.join(timeout=30)
+
+    assert json.loads(status.read_text())["tracking"] == "disabled"
 
 
 def test_a_job_refused_the_run_never_writes_its_run_status(tmp_path, verifier, aggregation) -> None:  # noqa: F811

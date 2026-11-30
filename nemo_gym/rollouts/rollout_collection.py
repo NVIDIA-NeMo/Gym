@@ -3090,8 +3090,21 @@ def refresh_run_status(output_fpath: Path) -> None:
             _atomic_write_json(status_fpath, recounted)
     except FileNotFoundError:
         if status_fpath.exists():
-            disable_run_status(status_fpath, RuntimeError(f"{output_fpath} lost the files its status counts."))
+            _disable_recounted_run_status(
+                status_fpath, RuntimeError(f"{output_fpath} lost the files its status counts.")
+            )
     except Exception as error:
+        _disable_recounted_run_status(status_fpath, error)
+
+
+def _disable_recounted_run_status(status_fpath: Path, error: Exception) -> None:
+    """Disable a status the recount could not rebuild, under the lock aggregation rewrites it in, so an aggregation
+    that read the status before the recount failed cannot then put its stale counts back over the disabled marker."""
+    try:
+        with run_status_lock(status_fpath):
+            disable_run_status(status_fpath, error)
+    except OSError:
+        # Without its lock file no aggregation can rewrite the status either.
         disable_run_status(status_fpath, error)
 
 
