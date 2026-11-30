@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+  - benchmarks/nemotron_3.5_super/build_container_configs/swe_8n-11.yaml
+
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
+
+shared_run_warmup_env_vars:
+  NUM_PREFILL_NODES: 2
+  NUM_DECODE_NODES: 2
+
+num_samples_in_parallel: 1024
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-p2d2
+    SBATCH_TIMELIMIT: "01:30:00"
+  args: |
+    --config responses_api_models/vllm_model/configs/vllm_model.yaml \
+    --config benchmarks/swebench/verified/opencode.yaml \
+    ++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700 \
+    ++num_samples_in_parallel=${num_samples_in_parallel}
