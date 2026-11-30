@@ -105,6 +105,14 @@ _LISTED_REASONING_EFFORT = TypeAdapter(ReasoningEffort)
 # route that takes it out of the request and `_responses_to_chat_request()`, which puts it on the chat
 # request for generation and for context measurement alike.
 _UNLISTED_REASONING_EFFORT_STATE = "nemo_gym_unlisted_reasoning_effort"
+# Set on a /v1/chat/completions request whose reply carries the reasoning in `reasoning_content`
+# (`separate_reasoning_in_chat_replies`), for `chat_completions()` to read.
+_SEPARATE_REASONING_STATE = "nemo_gym_separate_reasoning"
+
+
+def _serves_reasoning_apart(request: Request | None) -> bool:
+    """Whether this request is a /v1/chat/completions call whose reply carries the reasoning apart."""
+    return request is not None and getattr(request.state, _SEPARATE_REASONING_STATE, False) is True
 
 
 def _set_aside_unlisted_reasoning_effort(request: Request, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -722,6 +730,14 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Response parsing remains controlled independently by
     # ``uses_reasoning_parser``.
     preserve_reasoning_in_assistant_content: bool = False
+    # Where a reply served on /v1/chat/completions carries the model's reasoning. By default it is inline, as
+    # <think> tags at the start of `content`, which a harness that returns assistant content unchanged replays on
+    # its next request. A harness that strips such tags and replays a separate reasoning field instead never
+    # returns it, so the model does not see its earlier reasoning. Set this for such a harness: the reply then
+    # carries the reasoning in the message's `reasoning_content` and the visible text alone in `content`.
+    # Needs uses_reasoning_parser and the chat path (use_completions_api: false). /v1/responses requests are
+    # unaffected.
+    separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
@@ -982,6 +998,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "dynamo_frontend needs reasoning_field: reasoning_content; with 'both' (from config or "
                 "NEMO_GYM_REASONING_FIELD), every echoed reasoning turn fails with 400 duplicate field 'reasoning'"
+            )
+        if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
+                "returns no reasoning apart from `content`"
+            )
+        if self.separate_reasoning_in_chat_replies and self.use_completions_api:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies requires use_completions_api=false: /v1/completions returns "
+                "one text, with no reasoning apart from it"
             )
         return self
 
@@ -1708,6 +1734,11 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
+                if reasoning and _serves_reasoning_apart(request):
+                    # The client received this reasoning apart from the visible text and returned both as it got
+                    # them, so a tag pair in `content` is part of the answer, not reasoning to lift out.
+                    continue
+
                 if "content" not in message_dict:
                     continue
 
@@ -2013,6 +2044,18 @@ class VLLMModel(SimpleResponsesAPIModel):
                 total,
             )
 
+    async def _invoke_chat_completions(
+        self, request: Request, params: NeMoGymChatCompletionCreateParamsNonStreaming
+    ) -> NeMoGymChatCompletion:
+        """Serve a /v1/chat/completions request, marking it when its reply carries the reasoning apart.
+
+        Only this route is marked. A /v1/responses request reaches ``chat_completions()`` unmarked, and its
+        conversion reads the reasoning inline, as <think> tags.
+        """
+        if self.config.separate_reasoning_in_chat_replies:
+            setattr(request.state, _SEPARATE_REASONING_STATE, True)
+        return await super()._invoke_chat_completions(request, params)
+
     async def _prepare_chat_request(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> Dict[str, Any]:
@@ -2220,7 +2263,15 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
         self._verify_generation_prefix(body_dict, chat_completion_dict)
-        if self.config.uses_reasoning_parser:
+        if _serves_reasoning_apart(request):
+            # The client replays a reasoning field, not inline tags: leave the engine's reasoning apart, on every
+            # choice, under the one key the reply is documented to carry.
+            for served_choice in chat_completion_dict["choices"]:
+                served_message = served_choice["message"]
+                engine_reasoning = served_message.pop("reasoning", None)
+                if engine_reasoning and not served_message.get("reasoning_content"):
+                    served_message["reasoning_content"] = engine_reasoning
+        elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(
                 "reasoning"
