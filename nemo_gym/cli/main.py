@@ -1249,6 +1249,18 @@ GROUPS = {
 
 # NOTE: none of the flags are argparse-required (every value can also be supplied as a Hydra `+key=value` override).
 COMMANDS = {
+    "build-containers": Command(
+        target="nemo_gym.orchestration.build_containers:main",
+        summary="Build container images using configured Slurm stages.",
+        flags=(
+            CONFIG,
+            _bool_flag("run", "run_after_build", "Build the image, then submit the YAML's run configuration."),
+            _bool_flag("run-only", "run_only", "Submit the YAML's run configuration using the existing image."),
+            _bool_flag(
+                "overwrite-existing", "overwrite_existing", "Allow the build to replace an existing output image."
+            ),
+        ),
+    ),
     "list benchmarks": Command(
         target=_list_benchmarks,
         summary="List or inspect available benchmarks.",
