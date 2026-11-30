@@ -6,6 +6,11 @@ config_paths:
 
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
 
+slurm_run:
+  account: nemotron_rl_algo
+  qos: short
+  partition: batch
+
 shared_run_warmup_env_vars:
   NUM_PREFILL_NODES: 2
   NUM_DECODE_NODES: 2
