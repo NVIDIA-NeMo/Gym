@@ -13,12 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import warnings
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.orchestration.api import SAVED_CONFIG, SubmitConfig
+from nemo_gym.orchestration.api import HOST_ENV_REFS, SAVED_CONFIG, SubmitConfig
+from nemo_gym.orchestration.deprecations import DEPRECATIONS, translate_deprecated
+
+
+pytestmark = pytest.mark.filterwarnings("ignore:.*so submit bound the only model service")
 
 
 COMPUTE = {"cluster": {"type": "slurm", "account": "my-account", "hostname": "foo"}}
@@ -56,44 +62,257 @@ def test_invalid_placement_raises():
         SubmitConfig.model_validate(_config(services={"svc": {**SERVICE, "placement": "nonexistent"}}))
 
 
-def test_valid_policy_model():
-    config = SubmitConfig.model_validate(_config(driver={**DRIVER, "policy_model": "svc"}))
-    assert config.driver.policy_model == "svc"
+def _policy_driver(*, run=None, command=None):
+    bench = {"command": command} if command else {"run": run or {}}
+    return {**DRIVER, "benchmarks": {"gsm8k": bench}}
 
 
-def test_invalid_policy_model_raises():
-    with pytest.raises(ValidationError, match="does not match any service"):
-        SubmitConfig.model_validate(_config(driver={**DRIVER, "policy_model": "nonexistent"}))
+def _gsm8k(config):
+    return config.driver.benchmarks["gsm8k"]
 
 
-def test_no_policy_model():
-    config = SubmitConfig.model_validate(_config())
-    assert config.driver.policy_model is None
+def test_the_deprecated_policy_fields_are_translated_into_run_policy_model():
+    driver = {**DRIVER, "policy_model": "svc", "policy_model_type": "vllm_model", "policy_host": "localhost"}
+    with pytest.warns(UserWarning, match="(?s)deprecated.*0.11.0.*vllm_model: service:svc") as record:
+        config = SubmitConfig.model_validate(_config(driver=driver))
+    assert len(record) == 1
+    benchmark = _gsm8k(config)
+    assert benchmark.policy_service == "svc" and benchmark.policy_model_type == "vllm_model"
+    assert benchmark.run["policy_model"]["responses_api_models"]["vllm_model"]["base_url"] == (
+        "http://localhost:8000/v1"
+    )
+    dumped = config.model_dump(context={SAVED_CONFIG: True})["driver"]
+    assert not {"policy_model", "policy_host", "policy_model_type"} & dumped.keys()
 
 
-def test_policy_model_injects_run_args():
-    config = SubmitConfig.model_validate(_config(driver={**DRIVER, "policy_model": "svc"}))
-    benchmark = config.driver.benchmarks["gsm8k"]
+def test_the_old_default_policy_type_is_openai_model():
+    with pytest.warns(UserWarning, match="openai_model: service:svc"):
+        config = SubmitConfig.model_validate(_config(driver={**DRIVER, "policy_model": "svc"}))
+    assert _gsm8k(config).policy_model_type == "openai_model"
+
+
+def test_an_empty_policy_model_type_becomes_the_opt_out():
+    with pytest.warns(UserWarning, match="deprecated"):
+        config = SubmitConfig.model_validate(
+            _config(driver={**DRIVER, "policy_model": "svc", "policy_model_type": ""})
+        )
+    benchmark = _gsm8k(config)
+    assert benchmark.policy_service is None and "policy_model" not in benchmark.run
+
+
+def test_a_policy_host_other_than_localhost_is_dropped_with_a_warning():
+    with pytest.warns(UserWarning, match="policy_host: head.example` is ignored"):
+        SubmitConfig.model_validate(_config(driver={**DRIVER, "policy_model": "svc", "policy_host": "head.example"}))
+
+
+def test_the_policy_translation_conflicts_with_a_run_that_sets_policy_model():
+    driver = {**_policy_driver(run={"policy_model": {}}), "policy_model": "svc"}
+    with pytest.raises(ValidationError, match="run config sets `policy_model` but `driver.policy_model` is also set"):
+        SubmitConfig.model_validate(_config(driver=driver))
+
+
+def test_a_command_benchmark_with_several_model_services_cannot_translate_the_policy():
+    services = {"a": SERVICE, "b": {**SERVICE, "port": 8001}}
+    driver = {**_policy_driver(command="echo hi"), "policy_model": "a"}
+    with pytest.raises(ValidationError, match="has no `run` to hold a reference"):
+        SubmitConfig.model_validate(_config(services=services, driver=driver))
+
+
+def test_a_saved_config_with_the_old_fields_is_translated_without_a_warning():
+    raw = _config(driver={**DRIVER, "policy_model": "svc"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        config = SubmitConfig.model_validate(raw, context={SAVED_CONFIG: True})
+    assert _gsm8k(config).policy_service == "svc"
+
+
+def test_every_deprecation_names_its_removal_release_and_its_migration_entry():
+    migration = (
+        Path(__file__).resolve().parents[3] / "fern/versions/latest/pages/orchestration/migration.mdx"
+    ).read_text()
+    for deprecation in DEPRECATIONS:
+        assert deprecation.remove_in
+        assert f"`{deprecation.name}`" in migration
+
+
+def test_translate_deprecated_does_not_modify_its_input():
+    raw = _config(driver={**DRIVER, "policy_model": "svc"})
+    before = copy.deepcopy(raw)
+    translate_deprecated(raw)
+    assert raw == before
+
+
+def test_binding_the_policy_implicitly_warns_once_and_shows_the_opt_out():
+    with pytest.warns(UserWarning, match="bound the only model service, 'svc'.*policy_model: \\{\\}") as record:
+        SubmitConfig.model_validate(_config())
+    assert len(record) == 1
+
+
+def test_the_sole_model_service_is_bound_as_the_policy_implicitly():
+    benchmark = _gsm8k(SubmitConfig.model_validate(_config()))
+    assert benchmark.policy_service == "svc"
+    assert benchmark.policy_model_type == "openai_model"
+    assert benchmark.run["policy_model"] == {
+        "responses_api_models": {
+            "openai_model": {
+                "openai_base_url": "http://localhost:8000/v1",
+                "openai_model": "org/model",
+                "openai_api_key": "dummy",  # pragma: allowlist secret
+            }
+        }
+    }
     assert benchmark.run["policy_base_url"] == "http://localhost:8000/v1"
     assert benchmark.run["policy_model_name"] == "org/model"
     assert benchmark.run["policy_api_key"] == "dummy"  # pragma: allowlist secret
 
 
-def test_policy_model_injects_served_model_name_when_set():
+def test_the_implicit_policy_uses_the_served_model_name():
+    config = SubmitConfig.model_validate(_config(services={"svc": {**SERVICE, "served_model_name": "my-model"}}))
+    assert _gsm8k(config).run["policy_model_name"] == "my-model"
+
+
+def test_declarative_and_ray_services_are_not_implicit_policy_candidates():
+    ray = {"type": "ray", "container": "c", "node_pools": ["main"]}
+    config = SubmitConfig.model_validate(_config(compute=POOLS, services={"svc": SERVICE, "judge": JUDGE, "r": ray}))
+    assert _gsm8k(config).policy_service == "svc"
+
+
+def test_no_model_service_means_no_policy():
+    benchmark = _gsm8k(SubmitConfig.model_validate(_config(services={"judge": JUDGE})))
+    assert benchmark.policy_service is None
+    assert "policy_model" not in benchmark.run
+    assert "policy_base_url" not in benchmark.run
+
+
+def test_several_model_services_need_an_explicit_policy():
+    with pytest.raises(ValidationError, match=r"Benchmark 'gsm8k' has no policy_model.*\(svc, other\)"):
+        SubmitConfig.model_validate(_config(services={"svc": SERVICE, "other": {**SERVICE, "port": 8001}}))
+
+
+def test_an_explicit_policy_reference_picks_among_several_and_keeps_its_type():
+    run = {"policy_model": {"responses_api_models": {"vllm_model": "service:other"}}}
     config = SubmitConfig.model_validate(
         _config(
-            services={"svc": {**SERVICE, "served_model_name": "my-model"}},
-            driver={**DRIVER, "policy_model": "svc"},
+            services={"svc": SERVICE, "other": {**SERVICE, "port": 8001, "model": "org/other"}},
+            driver=_policy_driver(run=run),
         )
     )
-    benchmark = config.driver.benchmarks["gsm8k"]
-    assert benchmark.run["policy_model_name"] == "my-model"
+    benchmark = _gsm8k(config)
+    assert (benchmark.policy_service, benchmark.policy_model_type) == ("other", "vllm_model")
+    assert benchmark.run["policy_model"]["responses_api_models"]["vllm_model"]["base_url"] == (
+        "http://localhost:8001/v1"
+    )
+    assert benchmark.run["policy_model_name"] == "org/other"
 
 
-def test_policy_model_conflict_raises():
-    driver = {**DRIVER, "policy_model": "svc", "benchmarks": {"gsm8k": {"run": {"policy_base_url": "http://other"}}}}
-    with pytest.raises(ValidationError, match="already sets"):
-        SubmitConfig.model_validate(_config(driver=driver))
+def test_an_empty_policy_model_opts_out():
+    config = SubmitConfig.model_validate(
+        _config(
+            services={"svc": SERVICE, "other": {**SERVICE, "port": 8001}},
+            driver=_policy_driver(run={"policy_model": {}}),
+        )
+    )
+    benchmark = _gsm8k(config)
+    assert benchmark.policy_service is None
+    assert benchmark.run == {}
+
+
+def test_a_policy_node_without_a_reference_adds_nothing():
+    node = {"responses_api_models": {"openai_model": {"openai_base_url": "http://elsewhere/v1"}}}
+    benchmark = _gsm8k(SubmitConfig.model_validate(_config(driver=_policy_driver(run={"policy_model": node}))))
+    assert benchmark.run == {"policy_model": node}
+    assert benchmark.policy_model_type is None
+
+
+def test_a_policy_model_that_is_not_a_mapping_is_rejected():
+    with pytest.raises(ValidationError, match="policy_model must be a mapping"):
+        SubmitConfig.model_validate(_config(driver=_policy_driver(run={"policy_model": "service:svc"})))
+
+
+def test_a_declarative_service_can_be_the_policy_explicitly():
+    run = {"policy_model": {"responses_api_models": {"openai_model": "service:judge"}}}
+    config = SubmitConfig.model_validate(_config(services={"judge": JUDGE}, driver=_policy_driver(run=run)))
+    benchmark = _gsm8k(config)
+    assert (benchmark.policy_service, benchmark.policy_model_type) == ("judge", "openai_model")
+    assert benchmark.run["policy_model"]["responses_api_models"]["openai_model"] == {
+        "openai_base_url": JUDGE["base_url"],
+        "openai_model": JUDGE["model"],
+        "openai_api_key": "dummy",  # pragma: allowlist secret
+    }
+    assert (benchmark.run["policy_base_url"], benchmark.run["policy_model_name"]) == (
+        JUDGE["base_url"],
+        JUDGE["model"],
+    )
+    assert config.policy_service == "judge"
+
+
+def test_an_explicit_policy_naming_an_unknown_service_names_the_benchmark():
+    run = {"policy_model": {"responses_api_models": {"openai_model": "service:nope"}}}
+    with pytest.raises(ValidationError, match="Benchmark 'gsm8k' run config: .*does not match any service"):
+        SubmitConfig.model_validate(_config(driver=_policy_driver(run=run)))
+
+
+def test_policy_variables_set_by_the_benchmark_are_kept():
+    config = SubmitConfig.model_validate(_config(driver=_policy_driver(run={"policy_base_url": "http://other"})))
+    assert _gsm8k(config).run["policy_base_url"] == "http://other"
+
+
+def test_a_command_benchmark_gets_the_policy_variables_but_no_node():
+    benchmark = _gsm8k(SubmitConfig.model_validate(_config(driver=_policy_driver(command="./run.sh"))))
+    assert benchmark.policy_service == "svc"
+    assert benchmark.policy_model_type is None
+    assert benchmark.run["policy_base_url"] == "http://localhost:8000/v1"
+    assert "policy_model" not in benchmark.run
+
+
+def test_a_command_benchmark_with_several_model_services_cannot_pick_a_policy():
+    services = {"svc": SERVICE, "other": {**SERVICE, "port": 8001}}
+    with pytest.raises(ValidationError, match="has no `run` to name its policy"):
+        SubmitConfig.model_validate(_config(services=services, driver=_policy_driver(command="./run.sh")))
+
+
+@pytest.mark.parametrize(
+    "run, services",
+    [
+        ({}, {"svc": SERVICE}),
+        ({"policy_model": {}}, {"svc": SERVICE}),
+        ({"policy_model": {"responses_api_models": {"vllm_model": "service:svc"}}}, {"svc": SERVICE}),
+        (
+            {"policy_model": {"responses_api_models": {"openai_model": "service:judge"}}},
+            {"judge": {"type": "openai_compatible", "base_url": "https://j.example.com/v1", "model": "m"}},
+        ),
+    ],
+    ids=["implicit", "opt_out", "explicit", "declarative"],
+)
+def test_a_saved_config_reloads_to_the_same_policy_binding(run, services):
+    config = SubmitConfig.model_validate(_config(services=services, driver=_policy_driver(run=run)))
+    saved = config.model_dump(mode="json")
+    reloaded = SubmitConfig.model_validate(saved, context={SAVED_CONFIG: True})
+    before, after = _gsm8k(config), _gsm8k(reloaded)
+    assert (after.policy_service, after.policy_model_type, after.run) == (
+        before.policy_service,
+        before.policy_model_type,
+        before.run,
+    )
+
+
+def test_a_saved_command_benchmark_keeps_its_policy_variables():
+    config = SubmitConfig.model_validate(_config(driver=_policy_driver(command="./run.sh")))
+    reloaded = SubmitConfig.model_validate(config.model_dump(mode="json"), context={SAVED_CONFIG: True})
+    assert _gsm8k(reloaded).run == _gsm8k(config).run
+    assert _gsm8k(reloaded).policy_service == "svc"
+
+
+def test_a_server_per_node_service_is_the_implicit_policy_through_vllm_model():
+    pools = {
+        "cluster": {**POOLS["cluster"], "node_pools": {"main": {"partition": "p", "nodes": 2, "gpus_per_node": 8}}}
+    }
+    service = {**SERVICE, "node_pool": "main", "server_per_node": True}
+    benchmark = _gsm8k(SubmitConfig.model_validate(_config(compute=pools, services={"svc": service})))
+    urls = [f"http://${{oc.env:GYM_POOL_MAIN_NODE_{i}}}:8000/v1" for i in range(2)]
+    assert benchmark.policy_model_type == "vllm_model"
+    assert benchmark.run["policy_model"]["responses_api_models"]["vllm_model"]["base_url"] == urls
+    assert benchmark.run["policy_base_url"] == urls
 
 
 def test_service_env_accepted():
@@ -460,7 +679,8 @@ def test_lustre_md_stats_on_is_saved_and_read_back():
     compute = {"cluster": {**COMPUTE["cluster"], "lustre_md_stats": True}}
     saved = SubmitConfig.model_validate(_config(compute=compute)).model_dump(mode="json")
     assert saved["compute"]["cluster"]["lustre_md_stats"] is True
-    assert SubmitConfig.model_validate(saved).compute["cluster"].lustre_md_stats is True
+    resumed = SubmitConfig.model_validate(saved, context={SAVED_CONFIG: True})
+    assert resumed.compute["cluster"].lustre_md_stats is True
 
 
 def test_lustre_md_stats_on_kubernetes_is_refused():
@@ -644,7 +864,7 @@ def test_several_urls_for_an_unknown_field_pass_through_with_a_warning():
 
 
 def test_one_url_fits_any_field_without_a_warning():
-    cfg = _run(m={"responses_api_models": {"openai_model": "service:svc"}})
+    cfg = _run(m={"responses_api_models": {"openai_model": "service:svc"}}, policy_model={})
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         SubmitConfig.model_validate(cfg)
@@ -662,7 +882,13 @@ def test_the_old_key_field_name_is_no_longer_a_service_field():
 
 
 def test_unreferenced_pinned_service_defers_nothing():
-    config = SubmitConfig.model_validate(_config(compute=POOLS, services={"svc": {**SERVICE, "node_pool": "aux"}}))
+    config = SubmitConfig.model_validate(
+        _config(
+            compute=POOLS,
+            services={"svc": {**SERVICE, "node_pool": "aux"}},
+            driver=_policy_driver(run={"policy_model": {}}),
+        )
+    )
     assert config.deferred_host_services == []
 
 
@@ -733,15 +959,13 @@ def test_declarative_service_rejects_values_hydra_cannot_carry(field, value):
 def test_two_referenced_pinned_services_sharing_a_host_variable_are_rejected():
     pinned = {**SERVICE, "node_pool": "aux"}
     services = {"a-b": pinned, "a_b": {**pinned, "port": 8001}}
-    cfg = _run(p="service:a-b.url", q="service:a_b.url")
+    cfg = _run(p="service:a-b.url", q="service:a_b.url", policy_model={})
     with pytest.raises(ValidationError, match="GYM_SERVICE_A_B_HOST"):
         SubmitConfig.model_validate({**cfg, "compute": POOLS, "services": services})
 
 
 def test_service_references_resolve_alongside_policy_injection():
-    cfg = _config(
-        driver={**DRIVER, "policy_model": "svc", "benchmarks": {"gsm8k": {"run": {"u": "service:judge.url"}}}}
-    )
+    cfg = _config(driver=_policy_driver(run={"u": "service:judge.url"}))
     config = SubmitConfig.model_validate({**cfg, "services": {"svc": SERVICE, "judge": JUDGE}})
     run = config.driver.benchmarks["gsm8k"].run
     assert run["u"] == JUDGE["base_url"]
@@ -780,3 +1004,85 @@ def test_a_declarative_service_describes_its_own_fields():
         "gpt-4o",
     )
     assert not accessors.host_deferred
+
+
+# --- GYM_POOL_* variables and declarative api_key -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["run", "env", "command"],
+)
+def test_a_reference_to_a_pool_variable_is_rejected_with_the_service_replacement(where):
+    value = "http://${oc.env:GYM_POOL_AUX_NODES}:8001/v1"
+    bench = {"run": {"policy_model": {}, "judge_url": value}}
+    driver = {**DRIVER, "benchmarks": {"gsm8k": bench}}
+    if where == "env":
+        driver["env"] = {"JUDGE_HOST": "runtime:GYM_POOL_AUX_NODES"}
+        bench["run"] = {"policy_model": {}}
+    if where == "command":
+        driver["benchmarks"] = {"gsm8k": {"command": "curl ${GYM_POOL_AUX_NODES}:8001"}}
+    services = {"svc": {**SERVICE, "node_pool": "aux"}}
+    with pytest.raises(ValidationError, match=r"GYM_POOL_AUX_NODES.*`service:svc.host`"):
+        SubmitConfig.model_validate(_config(compute=POOLS, services=services, driver=driver))
+
+
+def test_the_pool_urls_gym_writes_for_a_server_per_node_policy_are_not_rejected():
+    pools = {
+        "cluster": {
+            "type": "slurm",
+            "account": "a",
+            "hostname": "h",
+            "node_pools": {"gpu": {"partition": "p", "nodes": 2, "gpus_per_node": 4}},
+        }
+    }
+    service = {**SERVICE, "node_pool": "gpu", "server_per_node": True, "tensor_parallel_size": 4}
+    driver = _policy_driver(run={"policy_model": {"responses_api_models": {"vllm_model": "service:svc"}}})
+    config = SubmitConfig.model_validate(_config(compute=pools, services={"svc": service}, driver=driver))
+    again = SubmitConfig.model_validate(config.model_dump(mode="json"))
+    assert again.driver.benchmarks == config.driver.benchmarks
+
+
+def _hosted(**fields):
+    return {"type": "openai_compatible", "base_url": "https://g.example/v1", "model": "m", **fields}
+
+
+def _judge_run(api_key):
+    cfg = _config(
+        services={"svc": SERVICE, "judge": _hosted(api_key=api_key)},
+        driver=_policy_driver(run={"policy_model": {}, "j": "service:judge.api_key"}),
+    )
+    return SubmitConfig.model_validate(cfg)
+
+
+def test_a_declarative_api_key_reads_lit_host_and_runtime(monkeypatch):
+    monkeypatch.setenv("HOSTED_KEY", "from-host")
+    assert _gsm8k(_judge_run("lit:abc")).run["j"] == "abc"
+    assert _gsm8k(_judge_run("host:HOSTED_KEY")).run["j"] == "from-host"
+    runtime = _judge_run("runtime:POLICY_API_KEY")
+    assert _gsm8k(runtime).run["j"] == "${oc.env:POLICY_API_KEY}"
+    assert runtime.runtime_api_key_vars == ["POLICY_API_KEY"]
+
+
+def test_a_declarative_api_key_without_a_prefix_is_refused():
+    with pytest.raises(ValidationError, match="api_key: 'abc' must start with one of the prefixes"):
+        _judge_run("abc")
+
+
+def test_a_host_api_key_is_written_back_as_the_reference_and_never_as_the_secret(monkeypatch):
+    monkeypatch.setenv("HOSTED_KEY", "from-host")
+    config = _judge_run("host:HOSTED_KEY")
+    dumped = config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+    assert dumped["services"]["judge"]["api_key"] == "host:HOSTED_KEY"
+    again = SubmitConfig.model_validate(dumped, context={SAVED_CONFIG: True})
+    assert again.services["judge"].api_key == "from-host"
+
+
+def test_a_declarative_service_without_a_key_gives_the_placeholder():
+    config = SubmitConfig.model_validate(
+        _config(
+            services={"svc": SERVICE, "judge": _hosted()},
+            driver=_policy_driver(run={"policy_model": {}, "j": "service:judge.api_key"}),
+        )
+    )
+    assert _gsm8k(config).run["j"] == "dummy"  # pragma: allowlist secret

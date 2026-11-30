@@ -229,10 +229,8 @@ def _driver_command(
 
     if benchmark.command is None:
         output_path = f"+output_jsonl_fpath={run_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
-        policy_type = config.driver.policy_model_type
-        extra_flags = (
-            [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
-        )
+        policy_type = benchmark.policy_model_type
+        extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if policy_type else []
         # A task target goes first (`gym eval run` reads its first bare token as TARGET), and its rows live in the
         # run directory, not in the fresh checkout this job works in.
         target_args = render_target_args(

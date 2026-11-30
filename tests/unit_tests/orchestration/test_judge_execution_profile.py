@@ -204,7 +204,7 @@ def test_the_served_judge_job_starts_the_judge_service_and_never_the_policy(tmp_
     command = "gym eval reverify --judge-failed-only --settle-into-source --settle-receipt /r/receipt.json"
     job = judge_job_config(config, "cluster", "bench", profile, command)
     assert list(job.services) == ["wildguard"] and job.services["wildguard"] == config.services["wildguard"]
-    assert job.driver.policy_model is None and job.driver.env == config.driver.env
+    assert job.policy_service is None and job.driver.env == config.driver.env
     bench = job.driver.benchmarks["bench"]
     compute = job.compute["cluster"]
     script = build_sbatch_script(job, "bench", bench, compute, Path("/jobs/bench"))
@@ -284,7 +284,7 @@ def test_the_judge_job_runs_the_reverify_command_on_one_cpu_node_without_any_ser
     )
     command = "gym eval reverify --judge-failed-only --settle-into-source --settle-receipt /r/receipt.json"
     job = judge_job_config(config, "cluster", "bench", profile, command)
-    assert job.services == {} and job.driver.policy_model is None
+    assert job.services == {} and job.policy_service is None
     assert list(job.driver.benchmarks) == ["bench"]
     bench = job.driver.benchmarks["bench"]
     assert bench.command == command and bench.run == {} and bench.prepare == {} and bench.resume_config is None

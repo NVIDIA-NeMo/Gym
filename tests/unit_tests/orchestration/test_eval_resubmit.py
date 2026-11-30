@@ -64,7 +64,10 @@ def _config(tmp_path: Path, *, otel: dict | None = None, forward_env: list[str] 
         {
             "services": {"vllm_model": {"type": "vllm", "container": "vllm:latest", "model": "org/model"}},
             "compute": {"cluster": compute},
-            "driver": {"container": "python:3.12", "benchmarks": {"gsm8k": {}, "mmlu": {}}},
+            "driver": {
+                "container": "python:3.12",
+                "benchmarks": {"gsm8k": {"run": {"policy_model": {}}}, "mmlu": {"run": {"policy_model": {}}}},
+            },
             "job": {"output_path": str(tmp_path)},
             "otel": otel or {"enabled": False},
         }
@@ -638,6 +641,8 @@ def test_resubmit_refuses_a_populated_run_whose_job_sh_predates_resubmit(tmp_pat
 
 def test_resubmit_queues_a_populated_command_benchmark(tmp_path: Path, slurm_bin: Path) -> None:
     config = _config(tmp_path)
+    config.driver.benchmarks["gsm8k"].run = {}
+    config.driver.benchmarks["gsm8k"].policy_service = None
     config.driver.benchmarks["gsm8k"].command = "python harness.py"
     job_dir = _staged_run(tmp_path, config=config)
     # A `command` benchmark's job.sh runs its own command, never `gym eval run`, so it has no resubmit line.
@@ -736,19 +741,35 @@ _ENV = {
 
 
 def _policy_config(tmp_path: Path, env: dict[str, str]) -> dict:
-    """A submit config as written by hand: every env form, and a policy wired by `driver.policy_model`."""
+    """A submit config as written by hand: every env form, and the policy wired by a `service:` reference."""
+    policy = {"policy_model": {"responses_api_models": {"openai_model": "service:vllm_model"}}}
     return {
         "services": {"vllm_model": {"type": "vllm", "container": "vllm:latest", "model": "org/model", "env": env}},
         "compute": {"cluster": {"type": "slurm", "account": "a", "hostname": None}},
         "driver": {
             "container": "python:3.12",
-            "policy_model": "vllm_model",
-            "benchmarks": {"gsm8k": {}, "mmlu": {}},
+            "benchmarks": {"gsm8k": {"run": dict(policy)}, "mmlu": {"run": dict(policy)}},
             "env": env,
         },
         "job": {"output_path": str(tmp_path)},
         "otel": {"enabled": False},
     }
+
+
+_POLICY_RUN = {
+    "policy_model": {
+        "responses_api_models": {
+            "openai_model": {
+                "openai_base_url": "http://localhost:8000/v1",
+                "openai_model": "org/model",
+                "openai_api_key": "dummy",  # pragma: allowlist secret
+            }
+        }
+    },
+    "policy_base_url": "http://localhost:8000/v1",
+    "policy_model_name": "org/model",
+    "policy_api_key": "dummy",  # pragma: allowlist secret
+}
 
 
 def _saved_config(job_dir: Path) -> SubmitConfig:
@@ -816,11 +837,7 @@ def test_a_run_with_a_policy_model_and_no_env_loads_back(tmp_path: Path) -> None
 
     reloaded = _saved_config(job_dir)
 
-    assert reloaded.driver.benchmarks["gsm8k"].run == {
-        "policy_base_url": "http://localhost:8000/v1",
-        "policy_model_name": "org/model",
-        "policy_api_key": "dummy",  # pragma: allowlist secret
-    }
+    assert reloaded.driver.benchmarks["gsm8k"].run == _POLICY_RUN
     assert reloaded.driver.benchmarks == config.driver.benchmarks
 
 
@@ -828,6 +845,8 @@ def test_a_saved_per_node_policy_url_list_loads_back(tmp_path: Path) -> None:
     """A `server_per_node` policy writes one URL per node; the saved list is the one the policy model derives again."""
     raw = _policy_config(tmp_path, {})
     raw["services"]["vllm_model"].update({"node_pool": "gpu", "tensor_parallel_size": 4, "server_per_node": True})
+    for bench in raw["driver"]["benchmarks"].values():
+        bench["run"]["policy_model"]["responses_api_models"] = {"vllm_model": "service:vllm_model"}
     raw["compute"]["cluster"]["node_pools"] = {
         "gpu": {"partition": "batch", "nodes": 2, "ntasks_per_node": 1, "gpus_per_node": 4}
     }
@@ -843,14 +862,6 @@ def test_a_saved_per_node_policy_url_list_loads_back(tmp_path: Path) -> None:
     assert reloaded.driver.benchmarks == config.driver.benchmarks
 
 
-def test_a_saved_policy_key_that_differs_from_the_policy_model_is_still_refused(tmp_path: Path) -> None:
-    raw = _policy_config(tmp_path, {})
-    raw["driver"]["benchmarks"]["gsm8k"] = {"run": {"policy_model_name": "another/model"}}
-
-    with pytest.raises(ValueError, match=r"already sets \['policy_model_name'\]"):
-        SubmitConfig.model_validate(raw, context={SAVED_CONFIG: True})
-
-
 def test_a_config_that_went_through_submit_validates_again_unchanged(tmp_path: Path) -> None:
     """A config SubmitConfig already validated carries the derived policy keys; validating it again, without the
     saved-config context, accepts them as they are."""
@@ -859,11 +870,7 @@ def test_a_config_that_went_through_submit_validates_again_unchanged(tmp_path: P
     again = SubmitConfig.model_validate(config.model_dump(mode="json"))
 
     assert again.driver.benchmarks == config.driver.benchmarks
-    assert again.driver.benchmarks["gsm8k"].run == {
-        "policy_base_url": "http://localhost:8000/v1",
-        "policy_model_name": "org/model",
-        "policy_api_key": "dummy",  # pragma: allowlist secret
-    }
+    assert again.driver.benchmarks["gsm8k"].run == _POLICY_RUN
 
 
 def test_a_policy_key_written_by_hand_with_the_derived_value_is_accepted(tmp_path: Path) -> None:
@@ -874,63 +881,6 @@ def test_a_policy_key_written_by_hand_with_the_derived_value_is_accepted(tmp_pat
 
     assert config.driver.benchmarks["gsm8k"].run["policy_model_name"] == "org/model"
     assert config.driver.benchmarks["gsm8k"].run["split"] == "test"
-
-
-@pytest.mark.parametrize(
-    ("run", "named"),
-    [
-        (
-            {"policy_model_name": "another/model"},
-            "policy_model_name='another/model' in the run, 'org/model' from driver.policy_model",
-        ),
-        (
-            {"policy_api_key": "my-key"},  # pragma: allowlist secret
-            "policy_api_key=<redacted> in the run, <redacted> from driver.policy_model",
-        ),
-    ],
-    ids=["model_name", "api_key"],
-)
-def test_a_policy_key_that_differs_from_the_policy_model_is_refused_with_both_values(
-    tmp_path: Path, run: dict, named: str
-) -> None:
-    raw = _policy_config(tmp_path, {})
-    raw["driver"]["benchmarks"]["gsm8k"] = {"run": run}
-
-    with pytest.raises(ValueError, match="driver.policy_model is also set") as refused:
-        SubmitConfig.model_validate(raw)
-
-    assert f"already sets {list(run)}" in str(refused.value)
-    assert named in str(refused.value)
-    assert "my-key" not in str(refused.value)
-
-
-@pytest.mark.parametrize(
-    ("url", "shown"),
-    [
-        ("https://gateway.example/v1?api_key=SECRET", "'https://gateway.example/v1?api_key=****'"),
-        (
-            "https://user:SECRET@gateway.example/v1",  # pragma: allowlist secret
-            "'https://user:****@gateway.example/v1'",
-        ),
-        (
-            [
-                "https://gateway.example/v1?region=a&token=SECRET",
-                "https://user:SECRET@other.example/v1",  # pragma: allowlist secret
-            ],
-            "['https://gateway.example/v1?region=****&token=****', 'https://user:****@other.example/v1']",
-        ),
-    ],
-    ids=["query_value", "password", "list"],
-)
-def test_a_conflicting_policy_url_is_shown_without_its_credentials(tmp_path: Path, url, shown: str) -> None:
-    raw = _policy_config(tmp_path, {})
-    raw["driver"]["benchmarks"]["gsm8k"] = {"run": {"policy_base_url": url}}
-
-    with pytest.raises(ValueError, match="driver.policy_model is also set") as refused:
-        SubmitConfig.model_validate(raw)
-
-    assert f"policy_base_url={shown} in the run" in str(refused.value)
-    assert "SECRET" not in str(refused.value)
 
 
 # --- A command benchmark reads the policy from its run keys, as NEMO_GYM_POLICY_* -----------------------------
@@ -965,10 +915,9 @@ def test_a_saved_command_benchmark_with_a_policy_model_loads_back_and_resubmits(
 @pytest.mark.parametrize(
     ("run", "message"),
     [
-        ({**_DERIVED_POLICY_RUN, "policy_model_name": "another/model"}, r"already sets \['policy_model_name'\]"),
         ({**_DERIVED_POLICY_RUN, "split": "test"}, "sets both `command` and `run`"),
     ],
-    ids=["differing_policy_value", "extra_run_key"],
+    ids=["extra_run_key"],
 )
 def test_a_saved_command_with_other_run_settings_is_still_refused(tmp_path: Path, run: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):

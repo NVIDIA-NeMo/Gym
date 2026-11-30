@@ -439,7 +439,7 @@ class JudgeJobs:
         # The job only judges saved answers: it never calls the policy model, whose served endpoint is gone with the
         # run's allocation, so waiting for that endpoint's readiness would only time the job out.
         run = {key: value for key, value in run.items() if key != MODEL_ENDPOINT_READINESS_TIMEOUT_KEY_NAME}
-        policy_type = config.driver.policy_model_type
+        policy_type = original.policy_model_type if original.policy_service else None
         command = " ".join(
             [
                 "gym eval reverify",
@@ -458,7 +458,7 @@ class JudgeJobs:
                 shlex.quote(str(output)),
                 "--settle-receipt",
                 shlex.quote(str(receipt)),
-                *([f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []),
+                *([f"--model-type {shlex.quote(policy_type)}"] if policy_type else []),
                 # A judge failure whose saved attempts are spent keeps its masked row; the rest are judged.
                 "+skip_spent_judge_failures=True",
                 *flatten_run_args(run),
