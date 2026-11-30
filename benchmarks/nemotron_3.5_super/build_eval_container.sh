@@ -55,7 +55,9 @@ set -xeuo pipefail
 # Hardlink, not clone to save space
 export UV_LINK_MODE=hardlink
 
-uv self update
+python3 -m pip install --upgrade 'uv==0.13.8'
+hash -r
+uv --version
 
 uv pip install --system fastokens==0.3.1
 
