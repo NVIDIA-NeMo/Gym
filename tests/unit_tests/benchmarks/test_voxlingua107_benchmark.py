@@ -31,6 +31,8 @@ def test_declaration_specifics() -> None:
 def test_profile_contract_resolves_and_matches_the_source_prompt() -> None:
     contract = audio_manifest.load_profiles(vox.PROFILES)["profiles"]["voxlingua107"]
     assert contract["skills"]["METRICS_TYPE"] == "language_id"
+    # Exact-label scoring sees the original answer: loop cleanup would collapse "en en en ..." into the label "en".
+    assert contract["skills"]["EVAL_ARGS"] == "++eval_type=language_id"
     # The label list is generated from the selected languages, so the profile only drops the system prompt.
     assert contract["prompt_override"] == {"system_prompt": ""}
     assert vox.EXPECTED_ROWS == sum(vox.ARCHIVE_LABEL_COUNTS.values()) == 1609 and len(vox.ARCHIVE_LABEL_COUNTS) == 33
@@ -168,3 +170,15 @@ def test_prepare_audio_root_and_row_cap_override(offline_archive: Path) -> None:
     assert_capped_and_remapped_rows(vox, output, rows=2, audio_path="/data/voxlingua107/audio/fr/a-clip.wav", index=1)
     assert (vox.DATA_DIR / "audio" / "fr" / "a-clip.wav").is_file()
     assert not (vox.DATA_DIR / "audio" / "fr" / "b-clip.wav").exists(), "only the capped clips are extracted"
+
+
+@pytest.mark.parametrize("bad", [True, 1.5, "3", 0, -1])
+def test_prepare_rejects_a_row_cap_that_is_not_a_positive_integer_before_touching_the_dataset(
+    bad, monkeypatch
+) -> None:
+    def fail(*args, **kwargs):
+        raise AssertionError("the dataset must not be accessed for an invalid cap")
+
+    monkeypatch.setattr(audio_manifest, "download", fail)
+    with pytest.raises(ValueError, match="max_samples_per_profile must be a positive integer"):
+        vox.prepare(max_samples_per_profile=bad)

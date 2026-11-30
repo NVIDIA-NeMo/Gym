@@ -26,6 +26,11 @@ def test_language_id_sample_is_an_exact_match_after_trimming_whitespace():
     assert not evaluate_language_id_sample({"expected_answer": "fr", "generation": None})["lid_correct"]
     # Only outer whitespace is trimmed: an answer with extra words is wrong, not partially right.
     assert not evaluate_language_id_sample({"expected_answer": "fr", "generation": "fr fr"})["lid_correct"]
+    # A repeated label is not the single label the output contract asks for (no loop cleanup collapses it).
+    assert not evaluate_language_id_sample({"expected_answer": "en", "generation": " ".join(["en"] * 20)})[
+        "lid_correct"
+    ]
+    assert not evaluate_language_id_sample({"expected_answer": "en", "generation": "en" * 20})["lid_correct"]
 
 
 @pytest.mark.parametrize(
@@ -123,3 +128,20 @@ def test_language_id_metrics_reject_a_label_in_two_groups_and_bad_arity():
         LanguageIDMetrics(max_k=2)
     with pytest.raises(ValueError, match="exactly one prediction"):
         LanguageIDMetrics().update([])
+
+
+def test_language_id_metrics_return_exactly_the_documented_keys():
+    metrics = LanguageIDMetrics()
+    metrics.update([lid_row("fr", True, "g1")])
+    metrics.update([lid_row("de", False, "g1")])
+    assert set(metrics.get_metrics()["pass@1"]) == {
+        "num_entries",
+        "no_answer",
+        "accuracy_micro",
+        "accuracy_macro",
+        "num_labels",
+        "accuracy::fr",
+        "accuracy::de",
+        "accuracy_group::g1",
+        "accuracy_group_macro::g1",
+    }

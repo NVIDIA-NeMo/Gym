@@ -6,7 +6,7 @@
       },
       "request": "greedy",
       "skills": {
-        "EVAL_ARGS": "++eval_type=language_id ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=language_id",
         "METRICS_TYPE": "language_id"
       }
     }

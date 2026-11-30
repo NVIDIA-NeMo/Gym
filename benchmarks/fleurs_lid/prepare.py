@@ -79,9 +79,11 @@ def prepare(
         languages: FLEURS locales to keep, as a list, a comma-separated string or ``subset_36`` for the 36
             language-ID locales (default: all 102). The prompt lists exactly these locales, in this order.
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
-        max_samples_per_profile: Keep only the first N clips overall (smoke runs).
-        max_samples_per_locale: Keep only the first N clips of each locale (smoke runs).
+        max_samples_per_profile: Keep only the first N clips overall (smoke runs); a positive integer.
+        max_samples_per_locale: Keep only the first N clips of each locale (smoke runs); a positive integer.
     """
+    max_samples_per_profile = fleurs_common.require_positive_cap("max_samples_per_profile", max_samples_per_profile)
+    max_samples_per_locale = fleurs_common.require_positive_cap("max_samples_per_locale", max_samples_per_locale)
     locales = fleurs_common.select_locales(languages, sets=LANGUAGE_SETS)
     cache_dir = DATA_DIR / "hf-fleurs"
     rows_by_locale = {locale: fleurs_common.load_locale(locale, cache_dir) for locale in locales}

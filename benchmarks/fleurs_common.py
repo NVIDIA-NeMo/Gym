@@ -143,6 +143,19 @@ SPLIT = "test"
 SAMPLE_RATE = 16000
 
 
+def require_positive_cap(name: str, value: object) -> int | None:
+    """Return a row cap, or ``None`` for no cap; anything but a positive integer raises.
+
+    Python slicing treats ``-1`` as "all but the last item", so an unchecked negative cap would silently prepare
+    nearly the whole split; ``bool`` is an ``int`` subclass and is rejected explicitly.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer or None, got {value!r}")
+    return value
+
+
 def select_locales(
     languages: str | Sequence[str] | None, *, sets: dict[str, tuple[str, ...]], what: str = "FLEURS"
 ) -> tuple[str, ...]:

@@ -19,8 +19,11 @@ language code (top-1 accuracy).
       '+prepare_script_args.languages=[ar,da,de,el,en,es,et,fi,fr,hr,hu,it,ja,lt,lv,nl,pl,pt,ru,sl,sv,tr,uk,zh]'
   ```
 
-- Metrics (`audio/voxlingua107/pass@1/*`): `accuracy_micro` over all clips, `accuracy_macro` over the languages
-  present, and `accuracy::<language>`.
+- Scoring: exact match of the original model output after trimming outer whitespace; no loop cleanup is applied, so
+  an answer that repeats a label (`en en en ...`) is wrong.
+- Metrics (`audio/voxlingua107/pass@1/*`): `num_entries`, `no_answer`, `accuracy_micro` over all clips,
+  `accuracy_macro` over the languages present, `num_labels` and `accuracy::<language>`. `no_answer` is the percentage of
+  empty answers.
 - Run: see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark);
-  a smoke run still downloads and verifies the archive in full (the first clips in language order belong to one
+  `max_samples_per_profile` must be a positive integer; a smoke run still downloads and verifies the archive in full (the first clips in language order belong to one
   language).

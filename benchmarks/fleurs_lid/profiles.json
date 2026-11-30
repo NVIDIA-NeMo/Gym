@@ -9,7 +9,7 @@
         "max_output_tokens": 16
       },
       "skills": {
-        "EVAL_ARGS": "++eval_type=fleurs_lid ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=fleurs_lid",
         "METRICS_TYPE": "fleurs_lid"
       }
     }

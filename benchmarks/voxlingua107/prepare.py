@@ -73,6 +73,19 @@ def select_languages(languages: str | list[str] | tuple[str, ...] | None) -> tup
     return audio_manifest.select(languages, sorted(ARCHIVE_LABEL_COUNTS), "VoxLingua107 languages")
 
 
+def require_positive_cap(name: str, value: object) -> int | None:
+    """Return a row cap, or ``None`` for no cap; anything but a positive integer raises.
+
+    Python slicing treats ``-1`` as "all but the last item", so an unchecked negative cap would silently prepare
+    nearly the whole split; ``bool`` is an ``int`` subclass and is rejected explicitly.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer or None, got {value!r}")
+    return value
+
+
 def language_prompt(languages: tuple[str, ...]) -> str:
     """The user prompt of the source rows: the selected language codes are the allowed answers."""
     return (
@@ -153,6 +166,7 @@ def prepare(
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
         max_samples_per_profile: Keep only the first N clips, in language and file-name order (smoke runs).
     """
+    max_samples_per_profile = require_positive_cap("max_samples_per_profile", max_samples_per_profile)
     import soundfile
 
     selected = select_languages(languages)

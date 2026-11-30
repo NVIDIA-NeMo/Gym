@@ -87,3 +87,20 @@ def test_metrics_name_the_label_count_num_locales():
     assert values["num_locales"] == 2 and "num_labels" not in values
     assert values["accuracy_micro"] == 50.0 and values["accuracy::bg_bg"] == 0.0
     assert values[f"accuracy_group::{get_lang_group('ar_eg')}"] == 100.0
+
+
+def test_metrics_return_exactly_the_documented_keys():
+    metrics = FleursLIDMetrics()
+    point = {"expected_answer": "ar_eg", "generation": "ar_eg"}
+    metrics.update([{**point, **evaluate_fleurs_lid_sample(point)}])
+    group = get_lang_group("ar_eg")
+    assert set(metrics.get_metrics()["pass@1"]) == {
+        "num_entries",
+        "no_answer",
+        "accuracy_micro",
+        "accuracy_macro",
+        "num_locales",
+        "accuracy::ar_eg",
+        f"accuracy_group::{group}",
+        f"accuracy_group_macro::{group}",
+    }

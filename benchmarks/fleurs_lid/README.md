@@ -22,10 +22,13 @@ Spoken language identification on the FLEURS test set: the model hears a clip an
   ```
 
   `languages` also takes a list (`'+prepare_script_args.languages=[ar_eg,en_us]'`; the prompt follows the given
-  order). Smoke runs: `+prepare_script_args.max_samples_per_locale=5` (the tarballs are still downloaded in full) or
+  order). Both row caps must be positive integers. Smoke runs: `+prepare_script_args.max_samples_per_locale=5` (the tarballs are still downloaded in full) or
   `max_samples_per_profile=20` (the first clips, in locale order), usually with `languages=`.
 - Requests allow 16 output tokens.
-- Metrics (`audio/fleurs-lid/pass@1/*`): `accuracy_micro` over all clips, `accuracy_macro` over the locales present,
-  `num_locales`, `accuracy::<locale>` and `accuracy_group::<group>`; each locale also has its own
+- Scoring: exact match of the original model output after trimming outer whitespace (`zh_cn` counts as
+  `cmn_hans_cn`); no loop cleanup is applied, so an answer that repeats a label is wrong.
+- Metrics (`audio/fleurs-lid/pass@1/*`): `num_entries`, `no_answer`, `accuracy_micro` over all clips,
+  `accuracy_macro` over the locales present, `num_locales`, `accuracy::<locale>`, `accuracy_group::<group>` and
+  `accuracy_group_macro::<group>`; `no_answer` is the percentage of empty answers; each locale also has its own
   `audio/fleurs-lid-<locale>/pass@1/*`.
 - Run: see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).
