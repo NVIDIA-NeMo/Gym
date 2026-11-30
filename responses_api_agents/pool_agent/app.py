@@ -21,6 +21,7 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -39,7 +40,6 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pool_agent.configuration import pool_config
@@ -314,6 +314,7 @@ class PoolAgent(SimpleResponsesAPIAgent):
                 LOG.exception("Could not preserve Pool failure artifacts")
 
     async def _activate(self, state: PoolSession, body: NeMoGymResponseCreateParamsNonStreaming) -> NeMoGymResponse:
+        """Run Pool and classify timeouts from confirmed cleanup and model-call evidence."""
         timeout = resolve_agent_timeout(
             body.metadata, ceiling=min(self.config.timeout, state.request.agent_timeout_sec or self.config.timeout)
         )
@@ -332,19 +333,21 @@ class PoolAgent(SimpleResponsesAPIAgent):
                 timeout=timeout,
                 close_timeout=self.config.session_close_timeout_seconds,
             )
-            if artifacts.trajectory_error:
-                raise RuntimeError("Pool did not produce a readable root trajectory")
-            parsed = parse_trajectory(artifacts.trajectory)
             cleanup = state.session.cleanup
             if cleanup is None or not cleanup["cleanup_confirmed"]:
                 raise RuntimeError("Pool ended without confirmed supervisor cleanup")
             if cleanup["error"]:
                 raise RuntimeError(f"Pool supervision failed: {cleanup['error']}")
+            timed_out = cleanup["timed_out"]
+            if artifacts.trajectory_error:
+                if timed_out and not artifacts.completed_model_calls:
+                    raise RuntimeError("Pool timed out before any model response completed")
+                raise RuntimeError("Pool did not produce a readable root trajectory")
+            parsed = parse_trajectory(artifacts.trajectory)
             if parsed.errors:
                 raise RuntimeError("Pool session failed: " + "; ".join(parsed.errors))
             if parsed.exit_reason == "model_next_tool_call_http_error":
                 raise RuntimeError("Pool model request failed: " + parsed.exit_reason)
-            timed_out = cleanup["timed_out"]
             if parsed.exit_reason not in (None, "exit_tool_called"):
                 raise RuntimeError(f"Pool failed: reason={parsed.exit_reason}")
             if timed_out and not parsed.output and not artifacts.completed_model_calls:
@@ -401,19 +404,15 @@ class PoolAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, PoolSession):
             raise TypeError("Expected PoolSession")
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-            raise HTTPException(409, "Pool activation must use its seeded rollout route")
+            raise AgentSessionConflictError("Pool activation must use its seeded rollout route")
         if state.session.closing:
-            raise HTTPException(409, "Pool session is closing")
+            raise AgentSessionConflictError("Pool session is closing")
         if state.task is None:
             state.activation_request = body.model_copy(deep=True)
             state.task = asyncio.create_task(self._activate(state, state.activation_request))
         elif state.activation_request != body:
-            raise HTTPException(409, "Pool sessions support one activation; retries must use the same input")
+            raise AgentSessionConflictError("Pool sessions support one activation; retries must use the same input")
         return (await asyncio.shield(state.task)).model_copy(deep=True)
-
-    async def run(self, body: BaseRunRequest = Body()) -> BaseVerifyResponse:
-        """Require Environment Server orchestration instead of owning benchmark verification."""
-        raise HTTPException(422, "Run Pool through an Environment Server such as single_agent_turn")
 
 
 if __name__ == "__main__":

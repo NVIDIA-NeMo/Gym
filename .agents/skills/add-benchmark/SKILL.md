@@ -28,26 +28,35 @@ Before starting, determine which type of benchmark you're adding:
 - Agent's `/run` endpoint wraps the external library
 - Pre-process from Gym schema to library input, post-process back to `BaseVerifyResponse`
 - Reproduce publicly reported numbers with the original repo first, then reproduce again after Gym integration
-- Add the dependency in `requirements.txt`
+- Add the dependency in `pyproject.toml` and commit its `uv.lock`
 
 ## Workflow
 
-### Step 1: Scaffold the server
+### Step 1: Scaffold the workload or server
 
-Run `gym env init` to generate the directory structure:
+For a manifest-backed benchmark, start with the [benchmark onboarding workflow](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#1-reuse-components-and-scaffold):
+
+```bash
+gym env init --benchmark my_benchmark --profile custom-gym-verifier
+```
+
+This creates `benchmarks/my_benchmark/` with its config, manifest, preparation script, prompt, sample data and README, plus `resources_servers/my_benchmark/` with the scorer and its tests. Use `--environment` for a training environment. Follow the onboarding page for benchmark preparation and prompting; the prepared-input and component-config examples below also cover standalone servers and training data.
+
+To add only a reusable resources server, use the standalone scaffold instead:
 
 ```bash
 gym env init --resources-server my_benchmark
 ```
 
-This creates:
+The standalone command creates the following server files, without a workload manifest:
 ```
 resources_servers/my_benchmark/
 ├── app.py              # Server template
 ├── configs/my_benchmark.yaml
 ├── data/.gitignore
 ├── tests/test_app.py
-├── requirements.txt
+├── pyproject.toml
+├── uv.lock
 └── README.md
 ```
 
@@ -55,7 +64,7 @@ For external benchmarks, create the agent server manually under `responses_api_a
 
 ### Step 2: Prepare data
 
-Convert your source dataset to Gym JSONL format. Each line must have `responses_create_params.input` (OpenAI message format). Task-specific verification data goes in `verifier_metadata`.
+Convert your source dataset to Gym JSONL format. For template-based benchmarks, follow the [preparation and prompt instructions](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#2-prepare-data-and-complete-the-manifest). For already-rendered inputs, each line has `responses_create_params.input` (OpenAI message format), as below. Task-specific verification data goes in `verifier_metadata`.
 
 ```json
 {
@@ -118,18 +127,20 @@ Critical rules:
 - Return `reward` as 0.0 or 1.0 (binary)
 - Handle empty/missing model output gracefully — return 0.0, don't crash
 - For an environment failure (sandbox down, judge unreachable), do not score 0.0. Return `mask_sample`, `failure_kind` (as `<server>:<kind>`) and `failure_reason` so the row leaves the aggregate. Add one test case that masks a row
+- Decide who records the grade before you write `verify()`: see Step 7b, "Failure-handling conformance"
 - Must handle 4k-65k concurrent requests without crashing
 - Use `asyncio.Semaphore` for subprocess concurrency control
 - For Ray remote tasks: `result = await future` (Ray futures are directly awaitable). Never call `ray.get()` in async context.
+- Ray is optional. A server that uses Ray must declare `ray_enabled = True` on the class its entrypoint runs and request `nemo-gym[ray]` in its own `pyproject.toml`; otherwise Gym doesn't start Ray for it and Ray calls fail with "Ray has not been started yet". For isolated code execution, use the Sandbox API instead of Ray.
 - Decode subprocess output with `errors="replace"`
 - Strip `<think>`/`<thinking>` blocks before parsing model output (thinking models emit these)
 - Tests should `pytest.mark.skipif` when external tools aren't installed
 - If the benchmark auto-installs its tool (see Step 3b), add a `pytest_configure` hook in `conftest.py` to run the install before test collection — `skipif` evaluates at import time, before fixtures run
 
 If the server keeps state per session (a sandbox handle, a connection, a session dict):
-- Set `num_workers: 1` and enforce it in `model_post_init` (raise `ValueError` otherwise). The framework checks this for agent servers, not for resources servers
-- Override `close_resources_session()`; do not add your own `/close_session` route. It must succeed for a session that is already closed or never seeded, must not let a later seed recreate the session, and must raise if the release fails
-- Hold a per-session `asyncio.Lock` around the session dict, so a close racing a seed cannot leak a sandbox
+- State keyed by the session ID needs no `num_workers: 1`: session routing sends every request of a session to the worker that owns it, and a lost owner answers 410. Override `multiple_workers_unsupported_reason()` only for state keyed by another ID in the request body
+- Implement the state hooks `has_session_state()`, `initialize_session_state()` and `release_session_state()`, and set `seed_request_model`; the base then serves seed, close and checkpoint retirement under a per-session lock. Score inside `async with self.verifying(session_id) as verification`; mask `verification.is_lost`, and use `verification.retain(payload)` for compact retry evidence. Call `retain` before an awaited judge; use `retain(None)` explicitly only when the request contains everything needed to score a retry. Omitting retention makes the retry `session_lost`, including after a judge failure. The context releases state even when scoring raises. Cleanup failure is observed without replacing the score or original scoring exception, and ownership stays available for close or retirement to retry release. Release hooks must be async, idempotent, and retain handles on failure. Exported servers restore ownership through `restore_session_identity()` or `restore_session_identities()`. Use `verifying(session_id, allow_missing=True)` for a request-scored verifier that accepts an unseeded call. A seed override that widens the cookie arm declares it as `Annotated[CookieModel, BeforeValidator(reject_partial_typed_seed)]`. Override `seed_session()` and `close_resources_session()` only when the hooks cannot express the lifecycle, refuse an unfixable seed with `ResourcesSeedRejectedError` (422) or `ResourcesSessionConflictError` (409) and never a plain exception, and never add your own `/close_session` route. Close must succeed for a session that is already closed or never seeded, must not let a later seed recreate the session, and must raise if the release fails
+- A custom lifecycle holds a per-session `asyncio.Lock` around the session dict, so a close racing a seed cannot leak a sandbox
 - If seed fails after allocating a resource, free it before re-raising
 - Export `VERIFIER_FIXTURE` (`gym env test` needs it). Set `REVERIFY_MODE = ReverifyMode.STATELESS` on the config only when `verify()` uses just the request payload
 
@@ -145,7 +156,7 @@ Key points:
 
 ### Step 4: Wire YAML config
 
-Edit `configs/my_benchmark.yaml`. Define the resources server instance and agent pairing(s). See `references/patterns.md` § "YAML Config Pattern".
+For a manifest-backed workload, edit `benchmarks/my_benchmark/config.yaml` (or `environments/my_benchmark/config.yaml`) and the component configs it includes. A standalone server's config lives at `resources_servers/my_benchmark/configs/my_benchmark.yaml`. Define the resources server instance and agent pairing(s). See `references/patterns.md` § "YAML Config Pattern".
 
 Key points:
 - `verified: false` is auto-added by pre-commit hook (set to `true` after baselining)
@@ -174,6 +185,20 @@ datasets:
 
 Both fields must coexist: `jsonl_fpath` is the local download destination, `gitlab_identifier` tells the system where to fetch from. `example` datasets don't need `gitlab_identifier` — they're committed to git directly.
 
+### Step 4b: Complete the manifest
+
+For a manifest-backed workload, follow [Prepare data and complete the manifest](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#2-prepare-data-and-complete-the-manifest). Complete the metadata the author chooses: identity, description, authors, licensing, reward declaration and, for benchmarks, split and prompt source. Also complete the selection metadata: maintainers, capabilities, domains, overlaps, the benchmark's headline metric and run requirements. The [field reference](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx#field-reference) defines the allowed values.
+
+Use the code, the data's licence and terms (for `licensing`), and information the user has supplied. Ask for missing maintainer identities instead of guessing. The literal `unknown` is supported by `capabilities`, `domains`, `requirements.gpu` and `requirements.network`; it is not a general value for every field. Take `capabilities` (`<capability>` or `<capability>/<specialization>`; the first entry is the main capability, and by convention its top level is the environment's coarse category, which readers and catalogs can group by) and `domains` (main domain first) from the lists in `nemo_gym/environment/capabilities_and_domains.yaml`; validation rejects other values. Write `capabilities: unknown` or `domains: unknown` when the value hasn't been established, never `unknown` inside a list, and an empty list when none applies. Choose them from what the tasks exercise and need, not from the benchmark's name. `domains` is separate from `domain`, Gym's single category, which stays as it is. Set `requirements.network` from what the code calls: `no-network`, `allowlist` for specific services such as a search API or a hosted judge model, or `public` for the open internet. List in `overlaps_with` the benchmarks that training on this environment would invalidate, for example because it uses the same source data; leave it absent unless an overlap is known. A config that only changes the harness is a run preset with no manifest of its own. If the main config's Resources Server declares `allowed_agents`, add the preset's agent there only after a representative rollout shows that the pairing works, as the [Terminal Bench 2.1 note](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx#swap-the-agent-or-the-benchmark) describes; until then, run the preset with `--allow-unsupported-pairing`. A config that changes the prompt, scoring, task limits or tools gets its own manifest. Do not add manifests for `*_legacy_agent` configs.
+
+Replace every scaffold `TODO`. When wiring or dataset declarations change, edit the runtime config first, then synchronize the manifest's copied fields and review the diff:
+
+```bash
+gym env validate --manifest <path> --sync
+```
+
+Synchronization does not complete authored metadata. Skip this step when adding only a standalone server with no workload manifest.
+
 ### Step 5: Test
 
 ```bash
@@ -187,6 +212,8 @@ pytest tests/unit_tests/ -x
 Test coverage must be >= 95%. Write tests for: verify pass, verify fail (wrong output), verify fail (no code extracted), verify fail (compilation error if applicable), verify timeout.
 
 ### Step 6: Smoke test end-to-end
+
+For a manifest-backed benchmark, use the [representative evaluation workflow](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#4-run-a-representative-evaluation). The commands below exercise a standalone server's example data.
 
 ```bash
 # Start servers
@@ -217,11 +244,43 @@ A benchmark merges only when it passes these checks. Put the evidence in the PR.
 | Score | The score matches the reference score, inside the tolerance, on one current frontier model. | `gym eval compare` |
 | Config | The resolved Gym config is saved with the result. | `resolved-config.yaml` is in the run folder. |
 
+To run the finished benchmark as a submitted evaluation on a cluster (submit, resume, recover, acceptance gates),
+follow the [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md) skill.
+
 Run on one benchmark and harness pair. Read the rollouts, not the exit code: an exit of 0, an empty failures file and a rising rollout count prove nothing. List every health check you ignore (`--health-check-ignore`) in the PR, with the reason.
 
 Reward profiling for training environments is a separate skill: `nemo-gym-reward-profiling`.
 
 For an external benchmark: reproduce the original repo's published numbers first, then again after the Gym integration. The scores should match.
+
+### Step 7b: Failure-handling conformance
+
+The evidence gate in the exit checks and the session-contract checker (named at the end of this step) are necessary but not sufficient for failure handling. They do not show that the benchmark's grade is observable, that its characteristic failures are typed, or that interrupted work resumes correctly. A benchmark is conformant when a small real run shows all three. Submit, resume, recover and the acceptance gates are in [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md); this step adds what a new benchmark has to provide for them to work.
+
+The state hooks and `verifying()` manage resource ownership and compact retry evidence; they do not record a grade. Moving scoring into that context does not replace any grading path below. The registered base `/verify` route still applies `observe_verifier`; a custom route must preserve its observation wrapper. An in-memory retry receipt is neither a saved policy answer nor durable grading evidence: keep the policy answer in the rollout, declare `REVERIFY_MODE` truthfully, and test any state-dependent re-judge before claiming offline recovery. Only servers that explicitly call `verifying()` adopt its release behavior.
+
+**1. Declare the grading path.** Name who grades, pick one path and say which in the benchmark's README. Every scored result, including a legitimate wrong-answer zero, must bind the graded response and the reward to that grader. Grading that nothing records reads `UNVERIFIED`.
+
+| Path | What to provide |
+| --- | --- |
+| A. The resources server observes it | For a judge, run the grading inside `observe_llm_judge_grading` (`nemo_gym.server_runtime.verifier_observability`), make the judge calls through `call_judge`, and call `record_parsed_judge_verdict()` (`nemo_gym.verification.judge`) only after a real verdict was parsed. For a plain calculation, wrap the actual calculation in `observe_programmatic_grading`. |
+| B. The shared verifier record | `observe_verifier` records a verify that completes without sending a model request: its name, score and verdict, bound to the response. Return the actual response and reward. Set `grading_may_use_uninstrumented_model = True` on the resources server class when `verify()` may ask a model through a client that notes no request (an external SDK client); it then gets no record, because a missing note does not show that grading was model-free. |
+| C. A saved grading artifact | The row carries one of the artifacts in `GRADING_ARTIFACTS` (`nemo_gym.eval.recovery.grading`: `judge_record`, `rubric_verdict`, `symbolic_match`, `metric_record`, `test_execution`, `environment_reward`, `repository_test_run`, `substep_tests`, `unit_test_results`, `node_set_f1`, `session_reward_file`, `guarded_objective_score`, `native_scorer_score`), with fields that map to the graded response, the reward and the trial. Test that a mismatched or stale artifact is rejected. An aggregate score file alone is not one. |
+| D. The agent grades its own rollouts | With no resources server, the invocation's grading record names the agent (`agent_ref.name`) and binds the actual response and reward. Do not invent a resources-server name. This covers programmatic rubrics; a rubric that is asynchronous or judged by a hidden model needs its own observation, as in path A. Check that your pin supports the rubric you use. |
+
+**2. Type each characteristic failure where it happens.** Keep the response and the cause. A context-window rejection is `model_context_limit` and is final. Sandbox and provider faults use the matching registered kind, such as `provider_unavailable` or `provider_credentials_rejected`. A judge outage is a typed judge failure (`judge_failed`, or `judge_unparseable` for a verdict that cannot be parsed) with `mask_sample`: the row leaves the score and is re-judged from the saved answer. It is never a zero for the model. A genuine wrong answer stays an unmasked zero. Never infer a cause from a substring of an error body.
+
+**3. Declare the time contract and the resume identity.** In the config or README, name the per-task deadline: its config path, the function that enforces it, the clock it runs on and the outcome when it expires. If there is no episode deadline, say so and list the step and token bounds that apply; an adapter may use `agent_timeout_sec`, but there is no universal key. Keep the model-call, setup, sandbox, scheduler-segment and whole-chain limits distinct. Persist `recovery_outcome_policy` in the saved config: a model failure or an expired deadline is final, and recovery of infrastructure or judge faults never retries it. Classify the settings a resume compares. Data, repeats, model, prompts, sampling and grading are material. Connection grace, ports and placement are operational where the implementation declares them so. A new operational setting with a default must keep the fingerprint of runs started before it existed, or those runs stop resuming. Set `mlflow_tracking_required` before launch. Required delivery needs the current export receipt `rollouts_mlflow_export_done` and the terminal status of its run; run-and-babysit-eval reports it as `gate_task.mlflow_delivery`, apart from `gate_task.evaluation_health`. Set it to `false` only for a documented choice; it removes no health requirement. Prove resume compatibility before any GPU job: `gym eval submit --resolve-only` does not compare an old run's identity.
+
+**4. Show it with three fixtures.** Run `gym eval submit --config onboarding.yaml --resolve-only`, then `--dry-run`, and keep the resolved config and rendered scripts. Run a smoke of three distinct tasks (`run: {limit: 3, num_repeats: 1}`, `gym eval submit --config onboarding.yaml --json`) and read its gate with `gym eval resubmit "$GYM_JOB_ID" "$BENCHMARK" --recover --inspect --score-agent "$AGENT" --score-key "$SCORE_KEY"`; require complete reconciled rows, grading known for every trial, health `PASS` and `gate_task.status` `SUCCESS`; a `NOOP` is not acceptance. Then submit one fixture per row and inspect each. Gym has no fault-injection switch, so the fixture causes the fault. A fixture does not have to pass health: one evaluation fault in three trials is above the 2% limit. Assert the typed verdict and the accounting, then show a healthy completion separately. Never edit saved evidence; run `gym eval health-check` on a copy.
+
+| Fixture | What it proves |
+| --- | --- |
+| Induced infrastructure fault (a known sandbox or provider failure) | The typed event, the attempt, the mask, the retained response, the bounded recovery or typed stop, and the cause and count in health. |
+| Judge fault (a known outage or a malformed verdict) | A typed judge failure and the retained policy answer; a re-judge uses that answer without sampling the policy again. |
+| Cut and resume (one saved row and unfinished work when a short segment ends) | Settled rows byte for byte, the original identities and budgets, the operational drift the resume names, and the typed refusal of material drift. Never resubmit a live chain, and never use `allow_unsafe_resume` to pass. |
+
+**Tests required before you call a benchmark conformant.** (1) A scored rollout carries the grading record of the path you chose, bound to its response and reward, and a changed grader or response invalidates it. (2) The benchmark's typical failure is typed and routed correctly, and a genuine wrong answer stays an unmasked zero. (3) A cut and resume keeps the settled rows, accepts the declared operational drift including a setting that was absent and now has a default, and rejects material drift. Run them with `gym env test --resources-server <server>`, or the agent's own suite for agent-side grading. If the server keeps state per session, its tests also call `check_resources_session_contract` (`nemo_gym.server_runtime.testing.session_conformance`). Keep the test receipts next to the real smoke, fixture and resume evidence: fixture tests do not replace a real run.
 
 ### Step 8: Pre-commit and PR
 
@@ -232,6 +291,8 @@ pre-commit run --all-files
 First run may fail as hooks auto-modify files (`verified: false` flag, README table). Stage changes and run again.
 
 Set `verified: true` in YAML config after the exit checks pass. Link the run folder and its `quality_summary.json` in the PR description.
+
+CI does not start on its own for unverified commits or external contributors; a maintainer must comment `/ok to test <full-sha>`. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and labels.
 
 To avoid committing unrelated auto-fixes from other servers, scope pre-commit to your files:
 ```bash

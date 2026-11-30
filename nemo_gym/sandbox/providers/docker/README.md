@@ -132,7 +132,7 @@ to skip. Same fields as the other providers: `command`, `expected_stdout`, `time
 | Step | Docker command |
 |---|---|
 | Create | `docker run -d --name nemo-gym-<uuid> --label nemo-gym.sandbox=1 --init [flags] --entrypoint <sh> <image> -c <keepalive>` |
-| Exec | `docker exec [-w cwd] [--env…] [--user…] <name> <shell> -c <command>` |
+| Exec | `docker exec [-w cwd] [--env…] [--user…] <name> <shell> -c <command>`; an argument list as `... <name> <program> <args...>` |
 | PTY session | `docker exec -i [-t] [-w cwd] [--env…] --env NEMO_GYM_PTY_SESSION=<id> [--user…] <name> <shell> -c <launcher> <pid file> <fallback pid file> <program>`, the client under a host pty |
 | Upload | `mkdir -p <parent>` (via exec), then `docker cp <src> <name>:<dst>` |
 | Download | `docker cp <name>:<src> <local>` |
@@ -249,13 +249,13 @@ Source: [`provider.py`](./provider.py) and [`pty.py`](./pty.py). It implements t
 `docker` in [`../registry.py`](../registry.py).
 
 Unit tests live in
-[`tests/unit_tests/test_docker_provider.py`](../../../../tests/unit_tests/test_docker_provider.py) and
-[`tests/unit_tests/test_docker_pty.py`](../../../../tests/unit_tests/test_docker_pty.py)
+[`tests/unit_tests/sandbox/test_docker_provider.py`](../../../../tests/unit_tests/sandbox/test_docker_provider.py) and
+[`tests/unit_tests/sandbox/test_docker_pty.py`](../../../../tests/unit_tests/sandbox/test_docker_pty.py)
 and run as part of the core suite — **no Docker required**:
 
 ```bash
 uv venv && uv sync --extra dev
-pytest tests/unit_tests/test_docker_provider.py -q
+pytest tests/unit_tests/sandbox/test_docker_provider.py -q
 ```
 
 The suite mocks at the **subprocess boundary**: `_require_docker` is monkeypatched to a fake

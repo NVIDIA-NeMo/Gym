@@ -16,9 +16,11 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import sys
 import tempfile
@@ -27,30 +29,42 @@ from contextlib import nullcontext
 from copy import deepcopy
 from functools import cache
 from pathlib import Path
+from random import uniform
 from shlex import quote
-from time import perf_counter, time
+from tempfile import TemporaryDirectory
+from time import monotonic, perf_counter, time
 from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
 from uuid import uuid4
 
-from anyio import CancelScope
 from fastapi import Request
 from numpy import percentile
 from openai.types.responses import ResponseInputTextParam
 from pydantic import ConfigDict, Field, FilePath
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentOutcome,
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
     restricted_network_policy,
     sandbox_server_url,
     seed_mcp_servers,
+    verification_failure_fields,
     verify_agent_response,
 )
-from nemo_gym.client import SESSION_ID_KEY, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.client import SESSION_ID_KEY, get_server_url, raise_for_status
+from nemo_gym.config import (
+    ModelServerRef,
+    ResourcesServerRef,
+    get_first_server_config_dict,
+    get_global_config_dict,
+)
 from nemo_gym.core import (
+    AGENT_ROUTE_FAILED,
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -64,23 +78,27 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     NeMoGymSummary,
+    NgFailureEvent,
+    SandboxFailureDetails,
+    agent_route_failure,
+    observe_failure,
 )
-from nemo_gym.models import ResponsesConverter
+from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
+from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    SandboxExecResult,
     SandboxResources,
     SandboxSpec,
     cpu_cap_env,
     create_provider,
     resolve_provider_config,
     resolve_provider_metadata,
+    sandbox_failure,
 )
-from nemo_gym.server_runtime import (
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-)
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.trajectory import (
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
@@ -90,6 +108,7 @@ from nemo_gym.trajectory import (
     TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, is_nemo_gym_fastapi_worker
+from nemo_gym.utils.exception_inspection import error_to_http_status, provider_error_reason, sandbox_failure_prefix
 from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
     opencode_tool_outcome,
@@ -99,6 +118,7 @@ from responses_api_agents.opencode_agent.runtime import (
     OBSERVABILITY_PATCH,
     OPENCODE_VERSION,
     apply_observability_patch,
+    command_failure_reason,
 )
 
 
@@ -108,9 +128,10 @@ DEPRECATION_WARNING = (
     "DEPRECATED: opencode_sandboxed_agent runs each episode through its own legacy /run path and will be removed "
     "after the environment-server migration. Where the resources server returns sandbox_access, switch to a session "
     "harness in its allowed_agents under an environment server: opencode_agent where listed (Terminal Bench 2.1), "
-    "otherwise another such as pi_agent or codex_agent (SWE-bench Pro). Setups with no session path yet keep "
-    "working here: SWE resources servers that return only a sandbox_handle (swebench, swe_gym, r2e_gym and others), "
-    "the HLE search presets (tool_servers) and vibench_agent. "
+    "otherwise another such as pi_agent or codex_agent (SWE-bench Pro); for vibench_agent, that is "
+    "resources_servers/vibench/configs/vibench.yaml. Setups with no session path yet keep working here: SWE "
+    "resources servers that return only a sandbox_handle (swebench, swe_gym, r2e_gym and others) and the HLE search "
+    "presets (tool_servers). "
     "See responses_api_agents/opencode_agent/README.md#environmentserver-sessions."
 )
 
@@ -122,7 +143,12 @@ def _warn_deprecated_once() -> None:
         LOGGER.warning(DEPRECATION_WARNING)
 
 
+_RIPGREP_UPLOAD_MAX_ATTEMPTS = 2
+_RIPGREP_UPLOAD_MAX_CONCURRENT = 2
+
 _REMOTE_ASSISTANT_MESSAGE_PLUGIN = "/tmp/nemo-gym-opencode-assistant-message-header.js"
+# Written by stable-date.js once it pins a date; must match its MARKER.
+STABLE_DATE_MARKER = "/tmp/nemo-gym-stable-date-active"
 # Image parts of the user turn are uploaded here and handed to `opencode run -f`. Outside the task
 # workdir on purpose (see the export path below) and fixed because each rollout owns its sandbox.
 _REMOTE_ATTACHMENTS_DIR = "/tmp/nemo-gym-attachments"
@@ -546,11 +572,55 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     concurrency: Optional[int] = Field(default=None)
     preinstalled_opencode: bool = False
     execution_failure_reward_zero: bool = False
+    # Opt-in mode gives setup and agent execution separate sandbox_timeout budgets.
+    report_agent_sandbox_oom: bool = False
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
     network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: List[ResourcesServerRef] = Field(default_factory=list)
     artifacts_dir: Optional[str] = None
     opencode_model_call_timeout: Optional[int] = None
+    opencode_provider_id: str = "nemo_gym"
+    opencode_model_id: str = "dummy_model"
+    sandbox_upload_roots: List[str] = Field(default_factory=list)
+    sandbox_row_option_keys: List[str] = Field(default_factory=list)
+
+    # Environment variables exported in front of `opencode run` inside the sandbox.
+    #
+    # Several opencode behaviours are reachable ONLY from the process environment, not from
+    # the JSON config. The one this exists for is the builtin `websearch` tool: it is filtered
+    # out of the model's tool list unless the provider id is literally "opencode" or one of
+    # OPENCODE_ENABLE_EXA / OPENCODE_EXPERIMENTAL / OPENCODE_EXPERIMENTAL_EXA is set
+    # (tool/registry.ts `webSearchEnabled`, fed from effect/runtime-flags.ts, i.e. env). Our
+    # provider id is `nemo_gym`, so `tools: {websearch: true}` alone is a silent no-op -- the
+    # model never sees the tool and falls back to webfetch-ing google.com/search.
+    #
+    # Values are shell-quoted individually. Keys are not validated: this is a raw passthrough.
+    opencode_env: Dict[str, str] = Field(default_factory=dict)
+
+    # Pass the user message on stdin instead of as a positional argv.
+    #
+    # `opencode run` re-wraps its message argv: cli/cmd/run.ts does
+    #   [...args.message, ...(args["--"] ?? [])]
+    #     .map((arg) => (arg.includes(" ") ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(" ")
+    # so a single argv containing spaces -- which is every natural-language question -- reaches
+    # the model wrapped in double quotes with every internal quote backslash-escaped. Verified
+    # on this stack: all 400 BrowseComp rows arrived starting with a stray `"`, and 30 of 400
+    # had internal quotes mangled. Piping instead takes run.ts's `resolveRunInput(value, piped)`
+    # branch, which returns the piped text verbatim when the argv message is empty.
+    opencode_query_via_stdin: bool = False
+
+    # Drop auto-compaction summaries from the converted output items. They are assistant messages
+    # like any other, so a run that ends on a compaction otherwise hands a verifier that grades the
+    # last assistant message (e.g. an answer judge) the summary instead of the answer. Off by
+    # default: a patch-graded benchmark is unaffected and should keep the full transcript. The raw
+    # export.json is downloaded either way, so nothing is lost for offline analysis.
+    exclude_compaction_summaries: bool = False
+
+    # Plugin .js files under plugins/ to upload into the sandbox and register with opencode.
+    # Plugins are how we change opencode's behaviour without rebuilding the binary: opencode
+    # imports them into its own process and calls them at defined hook points, so they can edit
+    # the live request, replace a builtin tool, or end a run. See plugins/ for what each does.
+    opencode_plugins: List[str] = Field(default_factory=list)
 
     # Sandbox config
     sandbox_provider: str
@@ -563,6 +633,8 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
 class OpenCodeSandboxedAgentRunRequest(BaseRunRequest):
     # Allow for benchmark params to propagate properly
     model_config = ConfigDict(extra="allow")
+    sandbox_provider_options: Dict[str, Any] = Field(default_factory=dict)
+    sandbox_uploads: Dict[str, str] = Field(default_factory=dict)
 
 
 def _build_remote_opencode_install_command(
@@ -612,6 +684,44 @@ def _read_opencode_child_messages(db_path: Path, root_session_id: str) -> list[d
     return [{"info": json.loads(row[0])} for row in rows]
 
 
+def _terminal_reason(run_output: str) -> str:
+    """How the rollout ended, as reported by nemo_gym_turn_budget.js. "" when it ended normally.
+
+    Two signals, deliberately combined here rather than in the plugin:
+
+    `context_overflow` / `context_overflow_recovered` -- stock publishes the SAME
+    ContextOverflowError event whether the overflow killed the session or merely triggered an
+    emergency compaction (processor.ts:926-935 branches on compaction.auto but publishes in both).
+    With compaction on, the common case is recovery, so the plugin arms a marker on the error and
+    cancels it on the next model call for that session. An overflow still armed at the end is the
+    only one that actually ended the run. Getting this wrong is not cosmetic: context_window masks
+    a row out of scoring, so a false positive silently deletes a healthy rollout from the
+    denominator.
+
+    Precedence follows the fork's bench/terminal_error.ts prefer(): context_window outranks
+    max_iteration, because a run that overflowed was cut off mid-thought by an infrastructure
+    limit, which is the truer description than "spent its turn budget".
+    """
+    armed = 0
+    max_iteration = False
+    for line in run_output.splitlines():
+        if "[nemo-gym-plugin] " not in line:
+            continue
+        if "context_overflow_recovered" in line:
+            armed = max(0, armed - 1)
+        elif "context_overflow " in line or line.rstrip().endswith("context_overflow"):
+            armed += 1
+        elif "terminal=" in line:
+            reason = line.split("terminal=", 1)[1].split()[0]
+            if reason.startswith("max_iteration"):
+                max_iteration = True
+    if armed > 0:
+        return "context_window"
+    if max_iteration:
+        return "max_iteration"
+    return ""
+
+
 class OpenCodeSandboxedAgentVerifyRequest(BaseVerifyRequest):
     # Allow for benchmark params to propagate properly
     model_config = ConfigDict(extra="allow")
@@ -634,10 +744,55 @@ class OpenCodeSandboxedAgentVerifyResponse(BaseVerifyResponse):
     opencode_failed: bool = False
     # Images of the user turn uploaded into the sandbox and attached with `opencode run -f`.
     opencode_attachment_count: int = 0
+    # The last assistant message stopped on length: the session ended on a full context.
+    opencode_context_limited: bool = False
     ng_agent_observations: Optional[AgentObservationBundle] = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )
+
+
+# Stops the OpenCode agent and everything it started, then confirms none of it is left. A provider's command
+# deadline can end only the client side of the exec (the Docker provider kills its local client), so the agent
+# may keep changing task files while they are exported and graded. The bracket in the pattern keeps this
+# script from matching its own command line.
+TERMINATE_AGENT_COMMAND = r"""
+# nemo-gym-terminate-agent: stop the OpenCode agent process tree and confirm it is gone
+self=$$
+table=""
+targets=""
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  [ "$pid" = "$self" ] && continue
+  stat=$(cat "$d/stat" 2>/dev/null) || continue
+  rest=${stat##*) }
+  set -- $rest
+  table="$table $pid:$2"
+  cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  case "$cmd" in
+    *opencod[e]\ run*) targets="$targets $pid" ;;
+  esac
+done
+changed=1
+while [ "$changed" = 1 ]; do
+  changed=0
+  for entry in $table; do
+    pid=${entry%%:*}
+    ppid=${entry##*:}
+    case " $targets " in *" $pid "*) continue ;; esac
+    case " $targets " in *" $ppid "*) targets="$targets $pid"; changed=1 ;; esac
+  done
+done
+for pid in $targets; do kill -KILL "$pid" 2>/dev/null; done
+sleep 1
+for pid in $targets; do
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || continue
+  rest=${stat##*) }
+  set -- $rest
+  [ "$1" = Z ] || exit 1
+done
+exit 0
+"""
 
 
 class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
@@ -672,10 +827,17 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         _warn_deprecated_once()
 
         self._sem = Semaphore(self.config.concurrency) if self.config.concurrency else nullcontext()
+        # Uvicorn workers have separate agent instances, so this bounds each process.
+        self._ripgrep_upload_sem = Semaphore(_RIPGREP_UPLOAD_MAX_CONCURRENT)
         self._sandbox_id_to_sandbox: Dict[str, AsyncSandbox] = dict()
         self._sandbox_id_to_run_result: Dict[str, Dict[str, Any]] = dict()
 
-    async def _start_sandbox(self, sandbox_id: Optional[str] = None, workdir: Optional[str] = None) -> AsyncSandbox:
+    async def _start_sandbox(
+        self,
+        sandbox_id: Optional[str] = None,
+        workdir: Optional[str] = None,
+        provider_options: Optional[Dict[str, Any]] = None,
+    ) -> AsyncSandbox:
         global_config_dict = get_global_config_dict()
         resolved_sandbox_provider = create_provider(
             resolve_provider_config(self.config.sandbox_provider, global_config_dict)
@@ -692,6 +854,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
         if self.config.debug:
             print("Creating new sandbox since one wasn't provided", file=sys.stderr)
+
+        row_options = provider_options or {}
+        if disallowed := sorted(set(row_options) - set(self.config.sandbox_row_option_keys)):
+            raise ValueError(f"sandbox_provider_options {disallowed} are not listed in sandbox_row_option_keys")
+        if "network_policy" in row_options and self.config.network_access != "inherit":
+            raise ValueError("sandbox_provider_options.network_policy cannot be set when network_access is restricted")
 
         resources = SandboxResources.from_mapping(self.config.sandbox_config.get("resources", {}))
         # TODO @bxyu-nvidia: Refactor this after swapping to PTY as this should be set on the SWE Bench resources server side
@@ -713,7 +881,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             },
             resources=resources,
             entrypoint=self.config.sandbox_config.get("entrypoint"),
-            provider_options=deepcopy(self.config.sandbox_config.get("provider_options", {})),
+            provider_options=deepcopy(self.config.sandbox_config.get("provider_options", {})) | deepcopy(row_options),
         )
 
         if self.config.network_access != "inherit":
@@ -724,21 +892,157 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 urls.extend(
                     sandbox_server_url(server.name, require_reachable=True) for server in self.config.tool_servers
                 )
-            sandbox_spec.provider_options["network_policy"] = restricted_network_policy(
-                resolved_sandbox_provider.name, urls
-            )
+            policy = restricted_network_policy(resolved_sandbox_provider.name, urls)
+            configured = sandbox_spec.provider_options.get("network_policy") or {}
+            if configured:
+                if configured.get("defaultAction", "deny") != "deny":
+                    raise ValueError("network_access with a network_policy needs defaultAction: deny")
+                policy["egress"] = list(configured.get("egress") or []) + policy["egress"]
+            sandbox_spec.provider_options["network_policy"] = policy
         sandbox = AsyncSandbox(resolved_sandbox_provider)
         await sandbox.start(sandbox_spec)
 
         return sandbox
 
-    def _runtime_plugins(self) -> list[str]:
-        plugins = ["cached-date.js"]
+    async def _upload_inputs(self, sandbox: AsyncSandbox, uploads: Dict[str, str]) -> None:
+        roots = [Path(root).resolve() for root in self.config.sandbox_upload_roots]
+        for remote, local in uploads.items():
+            source = Path(local).resolve()
+            if not source.is_file() or not any(source.is_relative_to(root) for root in roots):
+                raise ValueError(f"sandbox upload {local!r} is not a file under sandbox_upload_roots")
+            await sandbox.upload(source, remote)
+
+    async def _stage_ripgrep(self, sandbox: AsyncSandbox, source_path: Path) -> str:
+        """Retry an ambiguous upload timeout without reusing its remote path."""
+        size_bytes = source_path.stat().st_size
+        sandbox_id = sandbox.sandbox_id
+        budget = asyncio.timeout(self.config.sandbox_timeout)
+        try:
+            async with budget:
+                for attempt in range(1, _RIPGREP_UPLOAD_MAX_ATTEMPTS + 1):
+                    remote_path = f"/tmp/nemo-gym-ripgrep-{uuid4().hex}"
+                    started = monotonic()
+                    try:
+                        async with self._ripgrep_upload_sem:
+                            await sandbox.upload(source_path, remote_path)
+                    except (TimeoutError, NgFailureEvent) as error:
+                        if isinstance(error, NgFailureEvent) and (
+                            error.boundary != "sandbox" or error.failure_kind != PROVIDER_IO_TIMEOUT
+                        ):
+                            raise
+                        if isinstance(error, NgFailureEvent):
+                            observe_failure(error)
+                        LOGGER.warning(
+                            "OpenCode ripgrep upload timed out; sandbox_id=%s remote_path=%s "
+                            "attempt=%d/%d size_bytes=%d duration_s=%.1f",
+                            sandbox_id,
+                            remote_path,
+                            attempt,
+                            _RIPGREP_UPLOAD_MAX_ATTEMPTS,
+                            size_bytes,
+                            monotonic() - started,
+                        )
+                        if attempt == _RIPGREP_UPLOAD_MAX_ATTEMPTS:
+                            raise
+                        await asyncio.sleep(uniform(15.0, 30.0))
+                    else:
+                        LOGGER.info(
+                            "OpenCode ripgrep upload completed; sandbox_id=%s remote_path=%s "
+                            "attempt=%d/%d size_bytes=%d duration_s=%.1f",
+                            sandbox_id,
+                            remote_path,
+                            attempt,
+                            _RIPGREP_UPLOAD_MAX_ATTEMPTS,
+                            size_bytes,
+                            monotonic() - started,
+                        )
+                        return remote_path
+
+                raise RuntimeError("OpenCode ripgrep upload retry loop did not run")
+        except TimeoutError as error:
+            reason = (
+                "OpenCode ripgrep staging exceeded its setup budget"
+                if budget.expired()
+                else "OpenCode ripgrep upload exhausted its timeout retries"
+            )
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.setup",
+                stage="seed",
+                failure_reason=f"{reason}; sandbox_id={sandbox_id}",
+            ) from error
+
+    def _plugin_uploads(self) -> list[tuple[Path, str]]:
+        """Every opencode plugin this rollout ships, as (local file, sandbox path), in load order.
+
+        One list with two consumers. `_create_opencode_config` registers the sandbox paths in the
+        `plugin` array and `responses` uploads the files. The registration site has no sandbox,
+        which is fine: a sandbox path is a deterministic function of the plugin name, so both
+        sites can derive it from this method and a registered plugin cannot drift away from an
+        uploaded one. That drift is the failure this guards -- opencode silently ignores a
+        `plugin` entry whose file is absent.
+
+        The two groups are plugins in exactly the same sense: `required-mcp.js` and
+        `remaining-context.js` each export a hook factory and reach opencode through the same
+        `plugin` array as the files under `plugins/`. They differ only in where the repo keeps
+        them, which is why their sandbox paths keep distinct prefixes -- `plugins/` is
+        config-named and open-ended, so a future `plugins/remaining-context.js` must not land on
+        top of this directory's copy.
+
+        Config-named plugins come first. `nemo_gym_sentinel.js` heads that list, and the point of
+        the sentinel is to load ahead of the guards whose presence it attests to.
+        """
+        plugin_dir = Path(__file__).parent / "plugins"
+        uploads: list[tuple[Path, str]] = []
+        for name in self.config.opencode_plugins:
+            local = plugin_dir / name
+            if not local.is_file():
+                raise FileNotFoundError(f"opencode plugin not found: {local}")
+            uploads.append((local, f"/tmp/nemo-gym-plugin-{name}"))
+        policy_plugins = ["cached-date.js"]
         if self.config.output_token_policy == "remaining_context":
-            plugins.append("remaining-context.js")
+            policy_plugins.append("remaining-context.js")
         if self.config.tool_servers:
-            plugins.append("required-mcp.js")
-        return plugins
+            policy_plugins.append("required-mcp.js")
+        if self._token_id_capture_enabled():
+            # Source-history capture links calls by exact prompt text; keep the date stable.
+            policy_plugins.append("stable-date.js")
+        uploads.extend((Path(__file__).with_name(name), f"/tmp/nemo-gym-{name}") for name in policy_plugins)
+        return uploads
+
+    @staticmethod
+    def _agent_sandbox_facts(sandbox: AsyncSandbox, **facts: Any) -> str:
+        """The failure_reason prefix for the agent's own command: its phase, provider, sandbox and command."""
+        handle = getattr(sandbox, "_handle", None)
+        provider = getattr(handle, "provider_name", None)
+        sandbox_id = getattr(handle, "sandbox_id", None)
+        return sandbox_failure_prefix(
+            phase="agent",
+            provider=provider if isinstance(provider, str) else None,
+            sandbox_id=sandbox_id if isinstance(sandbox_id, str) else None,
+            command="opencode_run",
+            **facts,
+        )
+
+    async def _confirm_agent_terminated(self, sandbox: AsyncSandbox) -> None:
+        """After a command deadline, stop the agent process tree and confirm it is gone, or fail before grading."""
+        try:
+            stopped = await sandbox.exec(command=TERMINATE_AGENT_COMMAND, timeout_s=60)
+            confirmed = stopped.return_code == 0 and stopped.error_type is None
+        except NgFailureEvent:
+            raise
+        except Exception:
+            confirmed = False
+        if not confirmed:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.terminate",
+                failure_reason=self._agent_sandbox_facts(sandbox)
+                + "OpenCode could not be confirmed stopped after its command deadline; refusing to export and grade "
+                "a run that may still be changing the task files",
+            )
 
     def _agent_sandbox_observation(
         self,
@@ -764,6 +1068,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             outcome = "unknown"
         return SandboxObservation(
             role="agent",
+            stage="agent",
             provider=handle_provider if isinstance(handle_provider, str) else None,
             sandbox_id=handle_sandbox_id if isinstance(handle_sandbox_id, str) else None,
             outcome=outcome,
@@ -776,6 +1081,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         forwards attached images instead of replacing them with "this model does not support image input"
         (``unsupportedParts`` in OpenCode's provider/transform.ts reads ``capabilities.input.image``, which
         provider.ts derives from the model's ``modalities.input``)."""
+        for provider_id, provider in (self.config.opencode_config.get("provider") or {}).items():
+            if provider_id != self.config.opencode_provider_id:
+                raise ValueError(f"opencode_config.provider.{provider_id} is not opencode_provider_id")
+            for model_id in (provider or {}).get("models", {}) or {}:
+                if model_id != self.config.opencode_model_id:
+                    raise ValueError(f"opencode_config model {model_id} is not opencode_model_id")
         base_url = (
             self.base_url_for_run(
                 base_url=sandbox_server_url(
@@ -785,11 +1096,11 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             )
             + "/v1"
         )
-        config = {
-            "model": "nemo_gym/dummy_model",
+        config: Dict[str, Any] = {
+            "model": f"{self.config.opencode_provider_id}/{self.config.opencode_model_id}",
             "$schema": "https://opencode.ai/config.json",
             "provider": {
-                "nemo_gym": {
+                self.config.opencode_provider_id: {
                     # TODO @bxyu-nvidia: We should use @ai-sdk/openai here but there is some /v1/responses streaming error.
                     "npm": "@ai-sdk/openai-compatible",
                     "options": {
@@ -801,7 +1112,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                         else False,  # milliseconds
                     },
                     "models": {
-                        "dummy_model": {
+                        self.config.opencode_model_id: {
                             "temperature": True,
                             "limit": {
                                 "context": self.config.opencode_max_context_window,
@@ -817,7 +1128,9 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         if image_input:
             # Only when the turn carries images: with it, OpenCode would also send any image the agent's
             # Read tool opens during the run, which a text-only model cannot take.
-            config["provider"]["nemo_gym"]["models"]["dummy_model"]["modalities"] = {
+            config["provider"][self.config.opencode_provider_id]["models"][self.config.opencode_model_id][
+                "modalities"
+            ] = {
                 "input": ["text", "image"],
                 "output": ["text"],
             }
@@ -828,15 +1141,33 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             # the knob for that: it turns the resize into a SizeError that fails the turn.
             config["attachment"] = {"image": dict(OPENCODE_IMAGE_LIMITS_UNRESTRICTED)}
 
-        def merge(base, override):
+        # Recursive merge, not a top-level dict spread. With a spread, a benchmark that sets
+        # `opencode_config.provider` (to reach e.g. models.dummy_model.limit.input, the real
+        # compaction-trigger knob, or .interleaved for reasoning propagation) silently replaces
+        # the whole provider block above and loses baseURL/apiKey. Matches the merge semantics on
+        # Gym main. `provider` is the block that actually has generated siblings to lose; keys
+        # like `agent` and `compaction` are not generated here, so they merge in whole.
+        # None and "" mean "not set" and are skipped. Hydra configs are struct-locked, so a key a
+        # benchmark wants to override must already exist in the base agent yaml; declaring it empty
+        # there is how it stays available without being forced on every other benchmark. An empty
+        # string is never a meaningful opencode value, whereas false and 0 are, so only ""/None are
+        # dropped.
+        def _merge(base: Dict[str, Any], override: Dict[str, Any]) -> None:
             for key, value in override.items():
+                if value is None or value == "":
+                    continue
                 if isinstance(value, dict) and isinstance(base.get(key), dict):
-                    merge(base[key], value)
+                    _merge(base[key], value)
+                elif isinstance(value, dict):
+                    pruned: Dict[str, Any] = {}
+                    _merge(pruned, value)
+                    if pruned:
+                        base[key] = pruned
                 else:
                     base[key] = deepcopy(value)
 
-        merge(config, self.config.opencode_config)
-        config.setdefault("plugin", []).extend(f"file:///tmp/nemo-gym-{name}" for name in self._runtime_plugins())
+        _merge(config, self.config.opencode_config)
+        config.setdefault("plugin", []).extend(f"file://{remote}" for _, remote in self._plugin_uploads())
         rollout_mcp = getattr(request.state, "_ng_opencode_mcp", None)
         if isinstance(rollout_mcp, dict):
             config.setdefault("mcp", {}).update(rollout_mcp)
@@ -852,6 +1183,56 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             require_reachable=self.config.network_access != "inherit",
         )
         return {name: {"type": "remote", **entry} for name, entry in entries.items()}
+
+    def _resolve_opencode_env(self, query: str) -> Dict[str, str]:
+        """`opencode_env` with any `EXA_API_KEYS` pool collapsed to one per-row `EXA_API_KEY`.
+
+        opencode reads a single `EXA_API_KEY` once at module load (tool/mcp-websearch.ts builds
+        `EXA_URL` from it in a module-scope const), so the pool has to be resolved out here. The
+        pick is a stable hash of the question rather than a counter: every row of a benchmark then
+        lands on the same key across retries and across reruns, which keeps per-key rate-limit
+        behaviour reproducible instead of depending on arrival order. Pool count is decoupled from
+        shard/parallelism count, which is the bug the legacy harness hit by pinning a key per shard.
+        """
+        # Empty values are dropped, not exported. Hydra configs are struct-locked, so every key a
+        # benchmark might set has to be declared in the base agent yaml; declaring them empty there
+        # is how a key stays available without being switched on for every other benchmark.
+        env = {k: v for k, v in self.config.opencode_env.items() if v != ""}
+
+        # Point websearch/webfetch at the resources server's Exa proxy when it is running one, so
+        # every shard and every sandbox shares one cache. Injected here rather than set in the
+        # benchmark yaml because the address is only known at run time, and this is already the
+        # function that resolves a per-row value into the sandbox environment.
+        #
+        # Opt-in and fail-safe: if the search server has no cache root configured the route does
+        # not exist, we leave the variable unset, and the plugin goes straight to Exa exactly as
+        # before. A benchmark that sets NEMO_GYM_EXA_BASE_URL explicitly wins over this.
+        if not env.get("NEMO_GYM_EXA_BASE_URL"):
+            try:
+                cache_root = (
+                    get_first_server_config_dict(get_global_config_dict(), self.config.resources_server.name) or {}
+                ).get("exa_cache_root")
+                if cache_root:
+                    env["NEMO_GYM_EXA_BASE_URL"] = get_server_url(self.config.resources_server.name) + "/mcp"
+            # SystemExit is deliberate alongside Exception. get_global_config_dict() loads the
+            # Hydra config, and Hydra reports a resolution failure by catching its own
+            # MissingConfigException and calling sys.exit(1) -- a BaseException that `except
+            # Exception` does not stop. Without SystemExit here, a best-effort cache lookup can
+            # terminate the rollout it was only ever meant to optimise.
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - never let cache wiring break a rollout
+                print(
+                    f"[opencode_sandboxed_agent] exa cache URL lookup failed: {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        pool_raw = env.pop("EXA_API_KEYS", "")
+        pool = [k.strip() for k in re.split(r"[:,\s]+", pool_raw) if k.strip()]
+        if pool and not env.get("EXA_API_KEY"):
+            digest = hashlib.sha256(query.encode("utf-8")).digest()
+            env["EXA_API_KEY"] = pool[int.from_bytes(digest[:8], "big") % len(pool)]
+        env["NEMO_GYM_OPENCODE_PROVIDER_ID"] = self.config.opencode_provider_id
+        return env
 
     def _opencode_export_to_usages(self, opencode_export: Dict[str, Any]) -> List[NeMoGymResponseUsage]:
         usages: List[NeMoGymResponseUsage] = []
@@ -888,7 +1269,18 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
                 messages.append(NeMoGymEasyInputMessage(content=message_parts, role="user"))
             elif message["info"]["role"] == "assistant":
-                converter = ResponsesConverter(return_token_id_information=True)
+                # Compaction summaries carry summary=true and are authored by the "compaction"
+                # agent; both markers are present on exports from opencode 1.17.x.
+                # getattr: this converter is also exercised as a pure function with self=None.
+                config = getattr(self, "config", None)
+                if (
+                    config is not None
+                    and config.exclude_compaction_summaries
+                    and (message["info"].get("summary") is True or message["info"].get("agent") == "compaction")
+                ):
+                    continue
+
+                converter = ChatCompletionsConverter(return_token_id_information=True)
                 for part in message["parts"]:
                     if part["type"] == "text":
                         output_items = converter.postprocess_assistant_message_dict(
@@ -931,6 +1323,50 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 raise NotImplementedError(message)
 
         return messages
+
+    async def _upload_plugin_verified(self, sandbox: Any, local: Path, remote: str, attempts: int = 3) -> None:
+        """Upload one plugin and READ IT BACK, retrying until the bytes in the sandbox match.
+
+        Why a read-back rather than trusting the write. opencode swallows plugin load failures, so
+        a plugin that never arrived produces a run that looks entirely healthy; the sentinel gate
+        then discards the row with no trajectory, and we cannot tell afterwards whether the
+        plugins failed or the pod died. One 400-row run lost about a tenth of its rows that way,
+        spread evenly across the dataset and arriving in bursts -- the shape of a transient
+        infrastructure fault, not a bad question.
+
+        A hard upload error already raises. What this adds is the silent case: a write that
+        reports success but leaves the file absent, short or empty. On this cell sandbox creation
+        returns at pod-SCHEDULED rather than pod-READY, so an early write is exactly the kind of
+        operation that can be accepted and then not land.
+
+        Verifying costs one small read per plugin -- under 40 KB across the whole list -- against
+        a rollout that runs for minutes. Cheap insurance against losing an eighth of a run.
+        """
+        expected = local.read_bytes()
+        last = ""
+        for attempt in range(attempts):
+            try:
+                await sandbox.upload(local, remote)
+                with TemporaryDirectory() as tmp:
+                    check = Path(tmp) / local.name
+                    await sandbox.download(remote, check)
+                    got = check.read_bytes()
+                if got == expected:
+                    return
+                last = f"size mismatch: wrote {len(expected)} bytes, read back {len(got)}"
+            except Exception as e:  # noqa: BLE001 - any failure here is retryable
+                last = f"{type(e).__name__}: {e}"
+            print(
+                f"[opencode_sandboxed_agent] plugin upload verify failed for {remote} "
+                f"(attempt {attempt + 1}/{attempts}): {last}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if attempt + 1 < attempts:
+                await asyncio.sleep(2**attempt)
+        # Fail loudly rather than letting opencode start with a plugin list pointing at a file
+        # that is not there -- that is the silent mode this whole method exists to prevent.
+        raise RuntimeError(f"opencode plugin {local.name} did not land in the sandbox at {remote}: {last}")
 
     async def responses(
         self,
@@ -976,8 +1412,14 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             && VERSION={self.config.opencode_version} bash "$installer\""""
 
         effective_config = await self._create_opencode_config(request, image_input=bool(attachments))
-        for name in self._runtime_plugins():
-            await sandbox.upload(Path(__file__).with_name(name), f"/tmp/nemo-gym-{name}")
+        # Uploaded per rollout rather than baked into the image, so a plugin edit ships with a
+        # config change and no image rebuild. Kept in /tmp, outside any task directory, so it
+        # cannot be picked up by tooling that inspects the workspace. Every plugin is read back
+        # after the write, because opencode swallows a load failure: an upload that reports
+        # success and does not land would otherwise leave the MCP gate, the output-token hook or
+        # a guard silently absent from a run that still looks healthy and still gets scored.
+        for local, remote in self._plugin_uploads():
+            await self._upload_plugin_verified(sandbox, local, remote)
         build_agent = effective_config.setdefault("agent", {}).setdefault("build", {})
         for name in ("temperature", "top_p"):
             value = getattr(body, name, None)
@@ -1011,7 +1453,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         ripgrep_remote_path = None
         ripgrep_install_str = ""
         if self.config.local_ripgrep_binary_path is not None:
-            ripgrep_remote_path = f"/tmp/nemo-gym-ripgrep-{uuid4().hex}"
+            ripgrep_remote_path = await self._stage_ripgrep(sandbox, self.config.local_ripgrep_binary_path)
             # Uploads may be root-owned: copy as the execution user; teardown removes the source.
             ripgrep_install_str = (
                 '&& mkdir -p "$HOME/.opencode/bin" '
@@ -1020,43 +1462,235 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 '&& "$HOME/.opencode/bin/rg" --version'
             )
 
+        extra_env_str = " ".join(f"{k}={quote(v)}" for k, v in sorted(self._resolve_opencode_env(query).items()))
+
+        # Query delivery. argv is the default and preserves today's behaviour exactly; stdin is
+        # opt-in (see `opencode_query_via_stdin`).
+        #
+        # The reason is run.ts's own rewrapping, NOT argument length and NOT shell escaping:
+        # `quote()` already makes any question safe as a single argv, and a natural-language
+        # question is nowhere near any execve argument limit. run.ts maps every argv message
+        # through `arg.includes(" ") ? '"' + arg.replace(/"/g, '\\"') + '"' : arg`, so the model
+        # receives a space-bearing question double-quoted with its inner quotes backslash-escaped.
+        # `resolveRunInput(message, piped)` returns the piped text verbatim only when that argv
+        # message is empty, which is why stdin mode passes no positional message at all.
+        query_seed_str = ""
+        query_arg_str = f"-- {quote(query)}"
+        if self.config.opencode_query_via_stdin:
+            # Piped straight into the run rather than staged through a temp file: run.ts gates on
+            # `process.stdin.isTTY`, which is false for a pipe exactly as it is for a redirect, so
+            # the pipe is a drop-in that leaves nothing behind in the sandbox's /tmp. printf '%s'
+            # keeps the bytes exact -- no trailing newline, no shell expansion.
+            #
+            # Precedence: `|` binds tighter than `&&`, so the chain below reads as
+            # `... && (printf ... | ... opencode run ...) && echo "OpenCode run finished"`. The
+            # chain waits on the pipeline, whose status is opencode's, so the trailing `&&` still
+            # gates on the run and no subshell is needed. Kept on one line because the backslashes
+            # in `command` below are Python string continuations: the sandbox shell sees one
+            # physical line, and a real newline here would be the only one.
+            query_seed_str = f"printf '%s' {quote(query)} | "
+            query_arg_str = ""
+
         # @bxyu-nvidia: Regarding `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000` below:
         # OpenCode defaults to 32k here https://github.com/anomalyco/opencode/blob/58a99916bb96edf5cf605dc03e1be1e4bacf9ff7/packages/opencode/src/provider/transform.ts#L21
         # and there is no way to set it to null.
         # Here, we set an exorbitantly high number that cannot ever be reached.
         # In future versions of OpenCode, this can be directly passed via maxOutputTokens in the limit config above https://github.com/anomalyco/opencode/blob/1b18a50418f730aca32630ccfcde850f2b5fc360/packages/opencode/src/provider/transform.ts#L1418
-        command = f"""
+        setup_command = f"""
         echo "Shell: $SHELL" \
         && {install_str} \
         {ripgrep_install_str} \
         && export PATH="$HOME/.opencode/bin:$PATH" \
         && test "$(opencode --version)" = {quote(self.config.opencode_version)} \
         && echo "Installed OpenCode" \
-        && rm -f /tmp/nemo-gym-mcp-setup-error \
-        && NEMO_GYM_REQUIRED_MCP_SERVERS={quote(json.dumps([s.name for s in self.config.tool_servers]))} OPENCODE_CONFIG_CONTENT={quote(opencode_config_content)} OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000 {xdg_home_str} \
-            opencode run --title "NG dummy title" {opencode_debug_str} {opencode_thinking_str}{opencode_attachment_str} -- {quote(query)} \
+        && rm -f /tmp/nemo-gym-mcp-setup-error {STABLE_DATE_MARKER}
+        """
+        seeded_mcp = getattr(request.state, "_ng_opencode_mcp", None)
+        required_mcp_servers = list(seeded_mcp) if isinstance(seeded_mcp, dict) else []
+        agent_command = f"""
+        {query_seed_str}NEMO_GYM_REQUIRED_MCP_SERVERS={quote(json.dumps(required_mcp_servers))} OPENCODE_CONFIG_CONTENT={quote(opencode_config_content)} OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000 {xdg_home_str} {extra_env_str} \
+            opencode run --title "NG dummy title" {opencode_debug_str} {opencode_thinking_str}{opencode_attachment_str} {query_arg_str} \
         && echo "OpenCode run finished"
         """
+        if self.config.report_agent_sandbox_oom:
+            try:
+                setup_result = await sandbox.exec(command=setup_command, timeout_s=self.config.sandbox_timeout)
+            except NgFailureEvent:
+                raise
+            except Exception as exc:
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="opencode.setup",
+                    stage="seed",
+                    failure_reason="OpenCode setup failed before agent execution",
+                ) from exc
+            if setup_result.return_code != 0 or setup_result.error_type is not None:
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="opencode.setup",
+                    stage="seed",
+                    failure_reason=command_failure_reason(
+                        "OpenCode setup failed before agent execution", setup_result
+                    ),
+                )
+            command = f'echo "Shell: $SHELL" && export PATH="$HOME/.opencode/bin:$PATH" && {agent_command}'
+        else:
+            command = f"{setup_command.strip()} && {agent_command.strip()}"
 
         if self.config.debug:
             print("Starting OpenCode (runtime configuration omitted to protect credentials)", file=sys.stderr)
 
-        if ripgrep_remote_path is not None:
-            await sandbox.upload(self.config.local_ripgrep_binary_path, ripgrep_remote_path)
-
         run_error_type = None
         run_started = perf_counter()
+        exec_started = monotonic()
         try:
             result = await sandbox.exec(
                 command=command,
                 timeout_s=self.config.sandbox_timeout,
             )
-        except Exception as exc:
-            result = None
-            run_error_type = type(exc).__name__
-            print("OpenCode exec hit error.", format_exc(), file=sys.stderr)
+        except NgFailureEvent as exc:
+            if not (
+                self.config.report_agent_sandbox_oom
+                and exc.boundary == "sandbox"
+                and exc.failure_kind == PROVIDER_OOM_KILLED
+            ):
+                raise
+            observe_failure(exc)
+            details = exc.details
+            observation = SandboxObservation(
+                role="agent",
+                provider=details.provider if isinstance(details, SandboxFailureDetails) else None,
+                sandbox_id=details.sandbox_id if isinstance(details, SandboxFailureDetails) else None,
+                stage=exc.stage or "agent",
+                outcome="oom",
+                failure_id=exc.event_id,
+            )
+            self._sandbox_id_to_run_result[request.cookies["sandbox_id"]] = {
+                "opencode_failed": True,
+                "opencode_exit_code": None,
+                "opencode_error_type": exc.failure_kind,
+                "opencode_results_fpath": "",
+                "opencode_run_stdout": "",
+                "opencode_run_stderr": str(exc),
+                "opencode_export_found": False,
+                "opencode_finished": False,
+                "opencode_runtime": perf_counter() - run_started,
+                "_ng_agent_observations": AgentObservationBundle(
+                    source="opencode",
+                    records=(
+                        [
+                            AgentInvocation(
+                                invocation_id=observation_invocation_id, status="failed", error_type="server_error"
+                            )
+                        ]
+                        if observation_invocation_id is not None
+                        else []
+                    )
+                    + [observation],
+                    gaps=[ObservationGap(code="observation_capture_failed")],
+                ),
+            }
+            response = NeMoGymResponse(
+                id=f"resp_{uuid4().hex}",
+                created_at=int(time()),
+                model=body.model or self.config.model_server.name,
+                object="response",
+                output=[],
+                status="failed",
+                tool_choice=body.tool_choice,
+                tools=body.tools,
+                parallel_tool_calls=body.parallel_tool_calls,
+                metadata={
+                    NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(),
+                    AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=exc.failure_kind).model_dump_json(),
+                },
+            )
+            fields = verification_failure_fields()
+            return response.model_copy(update=fields) if fields["failure_report"] is not None else response
+        except Exception as error:
+            # A foreign exec exception leaves the outcome unknown; report the failed harness operation with
+            # the sandbox facts known here, rather than grade a substituted partial run.
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                failure_reason=self._agent_sandbox_facts(
+                    sandbox, reason=provider_error_reason(error), http_status=error_to_http_status(error)
+                )
+                + f"Harness operation opencode.execute failed: {type(error).__name__}",
+                operation="opencode.execute",
+                stage="agent",
+            ) from error
         finally:
             opencode_runtime = perf_counter() - run_started
+
+        if (
+            result.error_type is None
+            and result.return_code == -1
+            and monotonic() - exec_started >= self.config.sandbox_timeout
+        ):
+            # A provider that lets its own backstop timer end the command reports the kill only as a signal death,
+            # with no error type. A signal death that arrives at or after sandbox_timeout since the command was
+            # submitted is the agent reaching that limit, so it takes the deadline path below instead of the
+            # provider kind that reruns the trial. A signal death before that point is unchanged. The clock starts
+            # before the command is submitted, so a real deadline never reads as shorter than the limit. For the
+            # same reason a genuine signal death (an out-of-memory kill, say) that lands within the submit delay
+            # before the limit is also counted as the deadline.
+            result = SandboxExecResult(
+                stdout=result.stdout,
+                stderr=result.stderr,
+                return_code=124,
+                error_type="timeout",
+            )
+        if result.error_type != "timeout" and (result.error_type is not None or result.return_code == -1):
+            # The provider returned a result that does not say how the command ended: an error type, or the -1
+            # signal-death sentinel. That is sandbox evidence, not a contradiction inside the harness, so it keeps
+            # the registered provider kind (an environment fault, ungraded and rerun under the attempt cap) and the
+            # harness failure only routes it. Neither value is an observed process exit, so no exit code is recorded.
+            handle = getattr(sandbox, "_handle", None)
+            provider = getattr(handle, "provider_name", None)
+            sandbox_id = getattr(handle, "sandbox_id", None)
+            provider_failure = sandbox_failure(
+                operation="exec",
+                failure_kind=PROVIDER_COMMAND_OUTCOME_UNKNOWN,
+                reason=self._agent_sandbox_facts(
+                    sandbox,
+                    exit_code=result.return_code,
+                    reason=result.error_type if isinstance(result.error_type, str) else None,
+                )
+                + "Sandbox command outcome cannot be classified",
+                provider=provider if isinstance(provider, str) else None,
+                sandbox_id=sandbox_id if isinstance(sandbox_id, str) else None,
+                provider_status_reason=result.error_type if isinstance(result.error_type, str) else None,
+            )
+            raise agent_route_failure(
+                provider_failure, operation="opencode.execute", stage="agent"
+            ) from provider_failure
+        if result.error_type == "timeout":
+            await self._confirm_agent_terminated(sandbox)
+        result_stdout = result.stdout or ""
+        stdout_parts = result_stdout.rsplit("Shell: ", maxsplit=1)
+        # A confirmed command deadline is the agent reaching its time limit. A provider that returns no output for the
+        # killed command leaves no launch marker, which says nothing about the run, so capture goes on from the
+        # session export. Without an export the run still fails before grading. Any other result without the marker
+        # stays an ungraded harness failure.
+        if len(stdout_parts) < 2 and result.error_type != "timeout":
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.capture",
+                failure_reason="OpenCode command output is missing its launch marker",
+            )
+        if result.return_code == 0 and (
+            result.error_type is not None or "OpenCode run finished" not in stdout_parts[1]
+        ):
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.capture",
+                failure_reason="OpenCode command reported exit 0 without a trustworthy completion marker",
+            )
 
         if self.config.debug and result:
             print("OpenCode install and run stdout:\n", result.stdout, file=sys.stderr)
@@ -1065,14 +1699,37 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         if self.config.tool_servers:
             mcp_check = await sandbox.exec(command="test ! -f /tmp/nemo-gym-mcp-setup-error", timeout_s=30)
             if mcp_check.return_code != 0 or mcp_check.error_type:
-                raise RuntimeError("Required Gym MCP tools could not be initialized")
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="opencode.setup",
+                    stage="seed",
+                    failure_reason="Required Gym MCP tools could not be initialized",
+                )
+        if self._token_id_capture_enabled() and result is not None and result.return_code == 0:
+            # A finished run made model calls; without the marker the date pin did not apply.
+            marker_check = await sandbox.exec(command=f"test -f {STABLE_DATE_MARKER}", timeout_s=30)
+            if marker_check.return_code != 0 or marker_check.error_type:
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="opencode.capture",
+                    failure_reason="OpenCode stable-date plugin did not pin the system prompt date",
+                )
 
         export_fname = "export.json"
         # Kept outside the sandbox workdir on purpose: SWE-bench-style environments set the workdir
         # to the git repo, and resources servers extract the model patch with `git add -N . && git
         # diff`, which would sweep this transcript into the patch.
         export_remote_fpath = f"/tmp/opencode_{export_fname}"
-        session_id = None
+        results_root = (
+            Path(self.config.artifacts_dir) if self.config.artifacts_dir else Path(__file__).parent / "results"
+        )
+        results_dir = results_root / request.session[SESSION_ID_KEY]
+        results_dir.mkdir(parents=True, exist_ok=True)
+        results_local_fpath = results_dir / export_fname
+        # A previous attempt's transcript must never stand in for this run's export.
+        results_local_fpath.unlink(missing_ok=True)
         session_env = {"XDG_DATA_HOME": remote_data_home} if remote_data_home is not None else None
         try:
             session_list_result = await sandbox.exec(
@@ -1080,9 +1737,32 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 env=session_env,
                 timeout_s=self.config.sandbox_timeout,
             )
-            if session_list_result.return_code != 0:
-                raise RuntimeError(f"Failed to list OpenCode sessions: {session_list_result}")
+        except NgFailureEvent:
+            raise
+        except Exception as exc:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.session_list",
+                failure_reason="Failed to list OpenCode sessions",
+            ) from exc
+        if session_list_result.return_code != 0 or session_list_result.error_type is not None:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.session_list",
+                failure_reason=command_failure_reason("Failed to list OpenCode sessions", session_list_result),
+            )
+        try:
             session_id = _extract_opencode_session_id(session_list_result.stdout or "")
+        except (ValueError, TypeError) as exc:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.session_list",
+                failure_reason=str(exc),
+            ) from exc
+        try:
             export_result = await sandbox.exec(
                 command=(
                     'export PATH="$HOME/.opencode/bin:$PATH" '
@@ -1091,30 +1771,75 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 env=session_env,
                 timeout_s=self.config.sandbox_timeout,
             )
-        except Exception:
-            export_result = None
-            print("Failed to export results", format_exc(), file=sys.stderr)
-        if self.config.debug and export_result:
+        except NgFailureEvent:
+            raise
+        except Exception as exc:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.export",
+                failure_reason=f"Failed to export OpenCode session {session_id}",
+            ) from exc
+        if export_result.return_code != 0 or export_result.error_type is not None:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.export",
+                failure_reason=command_failure_reason(
+                    f"Failed to export OpenCode session {session_id}", export_result
+                ),
+            )
+        if self.config.debug:
             print("Export stdout:\n", export_result.stdout, file=sys.stderr)
             print("Export stderr:\n", export_result.stderr, file=sys.stderr)
 
-        results_root = (
-            Path(self.config.artifacts_dir) if self.config.artifacts_dir else Path(__file__).parent / "results"
-        )
-        results_dir = results_root / request.session[SESSION_ID_KEY]
-        results_dir.mkdir(parents=True, exist_ok=True)
-        results_local_fpath = results_dir / export_fname
-        results_local_fpath.unlink(missing_ok=True)
-        if export_result is not None and export_result.return_code == 0 and not export_result.error_type:
-            if self.config.debug:
-                print(f"Downloading results from {export_remote_fpath} to {results_local_fpath}", file=sys.stderr)
-            try:
-                await sandbox.download(export_remote_fpath, results_local_fpath)
-            except Exception:
-                results_local_fpath.unlink(missing_ok=True)
-                print(f"Failed to download export results to {results_local_fpath}", format_exc(), file=sys.stderr)
-                print("Export stdout:\n", export_result.stdout, file=sys.stderr)
-                print("Export stderr:\n", export_result.stderr, file=sys.stderr)
+        if self.config.debug:
+            print(f"Downloading results from {export_remote_fpath} to {results_local_fpath}", file=sys.stderr)
+        try:
+            await sandbox.download(export_remote_fpath, results_local_fpath)
+        except NgFailureEvent:
+            raise
+        except Exception as exc:
+            results_local_fpath.unlink(missing_ok=True)
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.download",
+                failure_reason=f"Failed to download OpenCode export to {results_local_fpath}",
+            ) from exc
+        if not results_local_fpath.is_file():
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.download",
+                failure_reason=f"OpenCode export was not downloaded to {results_local_fpath}",
+            )
+        try:
+            opencode_export = json.loads(results_local_fpath.read_text())
+        except (OSError, ValueError) as exc:
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.capture",
+                failure_reason=f"Failed to read OpenCode export from {results_local_fpath}",
+            ) from exc
+        if (
+            not isinstance(opencode_export, dict)
+            or not isinstance(opencode_export.get("messages"), list)
+            or not opencode_export["messages"]
+            or not any(
+                isinstance(message, dict)
+                and isinstance(message.get("info"), dict)
+                and message["info"].get("role") == "assistant"
+                for message in opencode_export["messages"]
+            )
+        ):
+            raise NgFailureEvent(
+                boundary="harness",
+                failure_kind=AGENT_ROUTE_FAILED,
+                operation="opencode.capture",
+                failure_reason=f"OpenCode export at {results_local_fpath} had no assistant messages or was invalid",
+            )
 
         observations = None
         trajectory = (
@@ -1154,7 +1879,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                         trajectory,
                         model_ref=self.config.model_server,
                     )
-            except Exception:
+            except Exception as error:
+                if isinstance(error, NgFailureEvent):
+                    if error.boundary != "sandbox" or error.failure_kind != PROVIDER_IO_TIMEOUT:
+                        raise
+                    # This optional snapshot supplements an already validated primary export.
+                    observe_failure(error)
                 print("Failed to capture OpenCode session usage or observations", format_exc(), file=sys.stderr)
                 if collect_observations:
                     trajectory.gaps.append(ObservationGap(code="turns_unavailable"))
@@ -1170,10 +1900,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     )
             finally:
                 observations_local_fpath.unlink(missing_ok=True)
-
-        opencode_export = dict()
-        if results_local_fpath.exists():
-            opencode_export = json.loads(results_local_fpath.read_text().strip() or "{}")
 
         output = []
         usage = None
@@ -1194,19 +1920,19 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             ]
             length_limited = bool(assistant_infos and assistant_infos[-1].get("finish") == "length")
             terminal_error = assistant_infos[-1].get("error") if assistant_infos else None
-            if terminal_error and not run_error_type:
+            # The sandbox's exec timeout outranks the error the killed session left in its export,
+            # so rules that match opencode_error_type == "timeout" still see it.
+            if terminal_error and not run_error_type and getattr(result, "error_type", None) is None:
                 run_error_type = (
                     terminal_error.get("name", "OpenCodeError")
                     if isinstance(terminal_error, dict)
                     else "OpenCodeError"
                 )
 
-        result_stdout = (result.stdout if result else "") or ""
         result_stderr = (result.stderr if result else "") or ""
         opencode_finished = False
-        std_out_split = result_stdout.rsplit("Shell: ", maxsplit=1)
-        if len(std_out_split) > 1:
-            opencode_finished = "OpenCode run finished" in std_out_split[1]
+        if len(stdout_parts) > 1:
+            opencode_finished = "OpenCode run finished" in stdout_parts[1]
 
         if collect_observations and observations is not None:
             agent_sandbox_observation = self._agent_sandbox_observation(
@@ -1231,21 +1957,63 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             observations.records.append(agent_sandbox_observation)
             observations.gaps.append(ObservationGap(code="sandbox_lifecycle_timing_unavailable"))
 
+        # Fail closed on the plugin layer. opencode swallows plugin load errors — it catches them,
+        # logs where nothing surfaces, and its user-facing notification is commented out — so a run
+        # whose plugins never loaded is indistinguishable from a healthy one. Without this check
+        # the contamination filter and the turn budget would be silently optional and we would
+        # still score the row. The sentinel plugin prints this marker at import time.
+        # Both streams: the plugins write to stderr, opencode's own progress to stdout, and which
+        # of the two a line lands in depends on the exec path -- the OpenSandbox background path
+        # returns one combined stream in stdout, the foreground path splits them. Concatenating
+        # makes the check independent of that.
+        run_output = (result_stdout or "") + (result_stderr or "")
+        plugins_loaded = "[nemo-gym-plugin] loaded" in run_output
+        if self.config.opencode_plugins and not plugins_loaded:
+            # Hard-fail whenever the marker is absent — that is a silent plugin failure and must never
+            # be scored. A deadline that returned no output has no marker either, and a valid session
+            # export proves assistant activity, not that the plugins loaded, so it fails here too.
+            #
+            # Missing launch output or capture already raises an ungraded harness failure above.
+            # Carry a slice of the transcript into the exception. The failures sidecar keeps only
+            # the exception body -- no response, no trajectory -- so without this a rejected row
+            # records WHICH question failed and nothing about why, leaving the affected rows of
+            # earlier runs permanently undiagnosable.
+            #
+            # What the slice is for: "no sentinel" has at least two causes that look identical from
+            # here. Either the plugins genuinely failed to load (opencode swallows that), or
+            # opencode never started at all -- a failed install, a rejected config, a killed pod --
+            # which also prints something and also has no marker. Truncation is NOT a candidate:
+            # across every scored row of a full run the earliest surviving sentinel was call=1,
+            # including in a multi-megabyte transcript. Head and tail together separate those cases on
+            # sight, and bound what a huge transcript can add to the sidecar.
+            head = run_output[:800].replace("\n", "\\n")
+            tail = run_output[-800:].replace("\n", "\\n")
+            raise RuntimeError(
+                "opencode plugins did not load (no sentinel in run output); configured: "
+                f"{self.config.opencode_plugins}. Refusing to score a rollout that ran without them. "
+                f"captured_chars={len(run_output)} export_found={opencode_export_found} "
+                f"finished={opencode_finished} head={head!r} tail={tail!r}"
+            )
+
         run_result = {
             "opencode_failed": bool(run_error_type or getattr(result, "error_type", None))
             or getattr(result, "return_code", None) != 0
             or not opencode_finished
-            or not opencode_export_found
             or length_limited,
             "opencode_exit_code": getattr(result, "return_code", None),
             "opencode_error_type": run_error_type or getattr(result, "error_type", None),
-            "opencode_results_fpath": str(results_local_fpath) if opencode_export_found else "",
+            "opencode_results_fpath": str(results_local_fpath),
             "opencode_run_stdout": result_stdout,
             "opencode_run_stderr": result_stderr,
             "opencode_export_found": opencode_export_found,
             "opencode_finished": opencode_finished,
             "opencode_runtime": opencode_runtime,
+            "opencode_plugins_loaded": plugins_loaded,
+            # Terminal reason the turn-budget plugin reported, if any. Stock emits nothing here,
+            # so an empty string means the run ended some other way (answered, or infra failure).
+            "opencode_terminal_reason": _terminal_reason(run_output),
             "opencode_attachment_count": len(attachments),
+            "opencode_context_limited": length_limited,
         }
         if collect_observations:
             run_result["_ng_agent_observations"] = observations
@@ -1297,6 +2065,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         sandbox = await self._start_sandbox(
             sandbox_id=seed_session_result.get("sandbox_handle"),
             workdir=seed_session_result.get("workdir"),
+            provider_options=body.sandbox_provider_options,
         )
         self._sandbox_id_to_sandbox[request.session[SESSION_ID_KEY]] = sandbox
 
@@ -1307,39 +2076,78 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         request.state._ng_observation_invocation_id = rollout_id
         observations = None
         try:
+            if seed_session_result.get("sandbox_handle") and body.sandbox_provider_options:
+                raise ValueError("sandbox_provider_options cannot apply to a seed-supplied sandbox")
+            await self._upload_inputs(sandbox, body.sandbox_uploads)
             response = await self.responses(request, body.responses_create_params)
             run_result = self._sandbox_id_to_run_result.get(session_key, {}).copy()
             observations = run_result.pop("_ng_agent_observations", None)
             trajectory = run_result.pop("_ng_trajectory", None)
+            # Hand the verifier the terminal reason BEFORE it grades. run_result is merged into the
+            # saved row further down, but that happens after /verify has already returned, so a
+            # verifier that wants to act on how the rollout ended (e.g. masking a budget-exhausted
+            # row rather than scoring it zero) cannot see it from the row alone. The run request is
+            # extra="allow", so this rides through for verifiers that want it and is ignored by the
+            # ones that do not.
+            verify_body = body.model_copy(
+                update={"opencode_terminal_reason": run_result.get("opencode_terminal_reason", "")}
+            )
+            confirmed_agent_oom = (
+                self.config.report_agent_sandbox_oom
+                and run_result.get("opencode_failed") is True
+                and run_result.get("opencode_error_type") == PROVIDER_OOM_KILLED
+                and observations is not None
+                and any(
+                    isinstance(record, SandboxObservation)
+                    and record.role == "agent"
+                    and record.stage == "agent"
+                    and record.outcome == "oom"
+                    and record.failure_id is not None
+                    for record in observations.records
+                )
+            )
+            if not run_result.get("opencode_export_found") and not confirmed_agent_oom:
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="opencode.capture",
+                    failure_reason="OpenCode export unavailable; refusing to verify an uncaptured agent response",
+                )
             response_dict = await verify_agent_response(
                 self.server_client,
                 self.config.resources_server,
-                body,
+                verify_body,
                 response,
                 cookies,
-                force_zero_reward=self.config.execution_failure_reward_zero
-                and run_result.get("opencode_failed", False),
+                force_zero_reward=(
+                    self.config.execution_failure_reward_zero
+                    and run_result.get("opencode_failed", False)
+                    and not confirmed_agent_oom
+                ),
             )
         finally:
             del request.state._ng_observation_invocation_id
             del request.state._ng_opencode_mcp
             # A server cancels its handler when the caller disconnects, and OpenCode keeps running
-            # in its pod regardless: only stopping the sandbox ends it. Shielded because the
-            # cancellation is re-delivered at every await until the handler exits, so an unshielded
-            # stop would itself be cancelled and leave the pod generating until its TTL.
-            with CancelScope(shield=True):
-                try:
-                    await sandbox.stop()
-                except Exception:
-                    print("Failed to stop sandbox", format_exc(), file=sys.stderr)
-                finally:
-                    self._sandbox_id_to_sandbox.pop(session_key, None)
-                    self._sandbox_id_to_run_result.pop(session_key, None)
+            # in its pod regardless: only stopping the sandbox ends it. AsyncSandbox.stop is shielded
+            # from that cancellation and bounded in time, so the pod does not generate until its TTL.
+            try:
+                await sandbox.stop()
+            except Exception:
+                print("Failed to stop sandbox", format_exc(), file=sys.stderr)
+            finally:
+                self._sandbox_id_to_sandbox.pop(session_key, None)
+                self._sandbox_id_to_run_result.pop(session_key, None)
 
         response_dict |= run_result
         if trajectory is not None:
             response_dict["ng_trajectory"] = scope_opencode_trajectory(trajectory, body, rollout_id)
         raw_verifier_sandbox_observation = response_dict.pop("verifier_sandbox_observation", None)
+        raw_verifier_sandbox_observations = response_dict.pop("verifier_sandbox_observations", None)
+        if raw_verifier_sandbox_observations is None:
+            raw_verifier_sandbox_observations = (
+                [raw_verifier_sandbox_observation] if raw_verifier_sandbox_observation is not None else []
+            )
         if rollout_id is not None:
             if observations is None:
                 observations = AgentObservationBundle(
@@ -1347,16 +2155,22 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     records=[AgentInvocation(invocation_id=rollout_id)],
                     gaps=[ObservationGap(code="observation_capture_failed")],
                 )
-            if raw_verifier_sandbox_observation is not None:
-                try:
-                    verifier_observation = SandboxObservation.model_validate(raw_verifier_sandbox_observation)
-                    if verifier_observation.role != "verifier":
-                        raise ValueError("resources server returned a non-verifier sandbox observation")
-                    observations.records.append(verifier_observation)
-                except Exception:
-                    observations.gaps.append(ObservationGap(code="verifier_sandbox_observation_invalid"))
-            else:
+            if not isinstance(raw_verifier_sandbox_observations, list):
+                observations.gaps.append(ObservationGap(code="verifier_sandbox_observation_invalid"))
+            elif not raw_verifier_sandbox_observations:
                 observations.gaps.append(ObservationGap(code="verifier_sandbox_observation_unavailable"))
+            else:
+                for raw_observation in raw_verifier_sandbox_observations:
+                    if raw_observation is None:
+                        observations.gaps.append(ObservationGap(code="verifier_sandbox_observation_unavailable"))
+                        continue
+                    try:
+                        verifier_observation = SandboxObservation.model_validate(raw_observation)
+                        if verifier_observation.role != "verifier":
+                            raise ValueError("resources server returned a non-verifier sandbox observation")
+                        observations.records.append(verifier_observation)
+                    except Exception:
+                        observations.gaps.append(ObservationGap(code="verifier_sandbox_observation_invalid"))
             response_dict["ng_agent_observations"] = observations.model_dump(mode="json")
         return OpenCodeSandboxedAgentVerifyResponse.model_validate(response_dict)
 
