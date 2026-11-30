@@ -61,6 +61,12 @@ class TaskData(BaseModel):
         description="Alternative row identifier, used by the generation log when id is absent.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
+    question: Any = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Original dataset question. String values preserve task-authored instructions when stripping the policy template. Other historic row values are passed through.",
+        json_schema_extra={"consumed_by": ["verify"]},
+    )
     expected_answer: Optional[str] = Field(
         default=None,
         description="Reference answer shown to the judge. Required on answer rows (or metadata.expected_answer).",

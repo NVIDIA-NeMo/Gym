@@ -81,6 +81,7 @@ failure and the row is masked (`mask_sample`) instead of scored.
 
 | Field | Meaning |
 |---|---|
+| `question` | Original question, when available. The question-bank preset preserves a boxed instruction authored in this text when removing the policy template suffix. |
 | `expected_answer` | The reference answer. When it is absent or null, a scalar `metadata.expected_answer` is used. Required on answer rows; a rubric row without one shows the judge `(none)`. |
 | `answer_format` | `boxed` or `free`. Defaults to `default_answer_format`. |
 | `rubric` | Optional list of `{"id", "points", "criterion"}`. Negative points are penalties. Points must be finite and non-zero, the ids unique, and at least one criterion must have positive points; a malformed rubric fails request validation. |
@@ -299,4 +300,4 @@ gym env test --resources-server stem_judge +should_validate_data=true
 The code and the example data are Apache 2.0. The example rows were written for
 this server.
 
-In the three-way profile, an incomplete judge reply or reported usage above the configured output limit leaves the answer ungraded. A completed reply exactly at the limit is eligible. An unparseable rubric also masks the rollout for training.
+In the three-way profile, an incomplete judge reply or reported usage above the requested or model-reported output limit leaves the answer ungraded. A completed reply exactly at the limit is eligible. An unparseable rubric also masks the rollout for training. A later successful verification restores the original instance mask.
