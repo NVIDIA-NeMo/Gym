@@ -174,8 +174,8 @@ What differs from `simple_agent`:
 - **Management tasks.** Auto Ontology runs read-only queries only, so it cannot solve a management task. Compare its
   scores on the query tasks, as auto-ontology-eval runs only those.
 - **The pin.** The image builds the Auto Ontology that `benchmarks/birdbench/auto_ontology/build_image.sh` pins, the
-  one Gym runs. It holds NVIDIA/auto-ontology#559, the hook that lets a caller add tools to a ReAct episode, which
-  `ask_user` needs.
+  one Gym runs: Auto Ontology's main with NVIDIA/auto-ontology#559, which gives its ReAct agent the `ask_user` tool.
+  auto-ontology-eval runs Auto Ontology 1.3.0, so its scores and Gym's come from different versions.
 
 ## Results
 
