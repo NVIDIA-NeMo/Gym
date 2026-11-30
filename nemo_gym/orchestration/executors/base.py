@@ -33,6 +33,7 @@ from nemo_gym.eval.recovery.policy import RecoveryOutcomePolicyConfig
 from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
 from nemo_gym.orchestration.jobs import (
     MANIFEST_NAME,
+    PLAN_NAME,
     RESOLVED_CONFIG_NAME,
     SubmissionEnvironment,
     SubmissionRecord,
@@ -255,6 +256,12 @@ class BaseExecutor(ABC):
             # (e.g. certification under another account). The resolved secrets stay in job.sh only.
             record_config = config.model_dump(mode="json", context={HOST_ENV_REFS: True})
             write_manifest(Path(record.run_dir) / RESOLVED_CONFIG_NAME, yaml.safe_dump(record_config, sort_keys=False))
+            # Every benchmark of a submission shares one config, so one plan describes them all.
+            plan = next((job.plan for job in record.benchmarks if job.plan is not None), None)
+            if plan is not None:
+                write_manifest(
+                    Path(record.run_dir) / PLAN_NAME, yaml.safe_dump(plan.model_dump(mode="json"), sort_keys=False)
+                )
 
         self._store(record, write_manifest, "Submitted jobs", write_config=write_resolved_config)
 

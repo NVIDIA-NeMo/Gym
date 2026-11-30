@@ -100,6 +100,8 @@ from nemo_gym.orchestration.jobs import (
     utc_now,
     utc_timestamp,
 )
+from nemo_gym.orchestration.plan import Plan
+from nemo_gym.orchestration.planner import plan_slurm
 from nemo_gym.utils.gym_commit import installed_gym_commit
 
 
@@ -207,6 +209,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     benchmark_names,
                     output,
                     planned_log_sources(config, compute),
+                    plan_slurm(config, compute),
                 )
                 record.environment = self.submission_environment(
                     config,
@@ -354,6 +357,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         benchmark_names: list[str],
         output: str,
         log_sources: list[LogSource],
+        plan: Plan | None = None,
     ) -> SubmissionRecord:
         results = _parse_sbatch_results(output)
         benchmarks = []
@@ -369,6 +373,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     job_id=job_id,
                     error=error,
                     log_sources=log_sources,
+                    plan=plan,
                 )
             )
         return SubmissionRecord(
