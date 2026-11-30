@@ -903,11 +903,12 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                     raise ValueError(
                         f"{option} applies to the Chat Completions conversion and requires is_responses_native=false"
                     )
-        if self.forward_unvalidated_reasoning_effort and self.use_completions_api:
-            raise ValueError(
-                "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
-                "reasoning_effort, so the effort would be dropped"
-            )
+        for option in ("forward_anthropic_reasoning_effort", "forward_unvalidated_reasoning_effort"):
+            if getattr(self, option) and self.use_completions_api:
+                raise ValueError(
+                    f"{option} requires use_completions_api=false: /v1/completions has no reasoning_effort, so the "
+                    "effort would be dropped"
+                )
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "

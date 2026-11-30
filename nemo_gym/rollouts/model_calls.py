@@ -202,7 +202,7 @@ def merge_model_call_capture_into_record(
     # Captured SSE preserves the terminal report even when an external client ignores the extension.
     # A model call's selected failure is only an observation of the enclosing episode.
     for call in calls:
-        if isinstance(call.response_raw, str) and call.dialect in {"responses", "chat"}:
+        if isinstance(call.response_raw, str) and call.dialect in {"responses", "chat", "messages"}:
             reader = StreamFailureReportReader()
             reader.feed_text(call.response_raw)
             reader.finish()

@@ -21,21 +21,22 @@ from tests.unit_tests.core.test_streamed_failure_reports import (
 from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, failing_row, install_fake_server_client
 
 
-@pytest.mark.parametrize("dialect", ["responses", "chat"])
+@pytest.mark.parametrize("dialect", ["responses", "chat", "messages"])
 @pytest.mark.parametrize("fail", [False, True])
 async def test_actual_stream_capture_survives_collection_and_store(tmp_path, monkeypatch, dialect, fail):
     capture = tmp_path / "capture"
     global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture)}
     monkeypatch.setattr(collection, "get_global_config_dict", lambda: global_config)
     monkeypatch.setattr("nemo_gym.models.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", 0.005)
-    cls = _LateResponses if dialect == "responses" else _LateChat
+    # The Messages route calls the server's ``responses()``, and ``stream_keepalive_s`` holds its stream open too.
+    cls = _LateChat if dialect == "chat" else _LateResponses
     server = cls(
         config=BaseResponsesAPIModelConfig(
             host="0.0.0.0",
             port=8099,
             entrypoint="",
             name="",
-            **({"stream_keepalive_s": 0.005} if dialect == "responses" else {}),
+            **({} if dialect == "chat" else {"stream_keepalive_s": 0.005}),
         ),
         server_client=MagicMock(spec=ServerClient, global_config_dict=global_config),
     )
@@ -48,8 +49,10 @@ async def test_actual_stream_capture_survives_collection_and_store(tmp_path, mon
     async def dispatch(*args, **kwargs):
         row = kwargs["json"]
         rollout_id = row.get("_ng_rollout_id", "0-0")
-        suffix = "responses" if dialect == "responses" else "chat/completions"
+        suffix = "chat/completions" if dialect == "chat" else dialect
         body = {"stream": True, "input" if dialect == "responses" else "messages": [{"role": "user", "content": "hi"}]}
+        if dialect == "messages":
+            body["max_tokens"] = 8
         reply = model_http.post(f"/ng-rollout/{rollout_id}/v1/{suffix}", json=body)
         assert reply.status_code == 200
         calls.append(reply)

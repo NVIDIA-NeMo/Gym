@@ -72,6 +72,13 @@ class TestAnthropicRequestToResponses:
         assert forwarded.reasoning == {"effort": effort}
         assert "reasoning" not in dropped.model_dump(exclude_unset=True)
 
+    @pytest.mark.parametrize("output_config", ["high", ["effort"], 3])
+    def test_output_config_is_not_read_when_the_effort_is_dropped(self, output_config: object) -> None:
+        params = _converter().anthropic_request_to_responses(
+            {"model": "m", "max_tokens": 8, "messages": [], "output_config": output_config}
+        )
+        assert "reasoning" not in params.model_dump(exclude_unset=True)
+
     @pytest.mark.parametrize("output_config", [None, {}, {"effort": None}, {"format": {"type": "json_schema"}}])
     def test_request_without_an_effort_leaves_reasoning_unset(self, output_config: object) -> None:
         params = _converter().anthropic_request_to_responses(

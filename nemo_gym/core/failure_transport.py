@@ -263,8 +263,9 @@ class StreamFailureReportReader:
     """Read bounded terminal SSE failure reports without changing the relayed response."""
 
     _MAX_LINE_BYTES: ClassVar[int] = 1 << 20
+    # The terminal events of a Responses stream and of an Anthropic Messages stream.
     _TERMINAL_TYPES: ClassVar[frozenset[str]] = frozenset(
-        {"response.completed", "response.incomplete", "response.failed"}
+        {"response.completed", "response.incomplete", "response.failed", "message_stop", "error"}
     )
     _FIELD: ClassVar[bytes] = FailureHeader.STREAM_FIELD.encode()
     # The report field as a JSON object key: after ``{``, ``,`` or whitespace and before ``:``. Answer text that only
