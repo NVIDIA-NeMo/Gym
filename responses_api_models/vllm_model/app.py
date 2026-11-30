@@ -1757,7 +1757,7 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         self._apply_sampling_overrides(body_dict, api="chat")
         if self.config.translate_none_reasoning_effort:
-            template_kwargs = body_dict.get("chat_template_kwargs") or {}
+            template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
             effort = body_dict.get("reasoning_effort")
             if effort is None:
                 effort = template_kwargs.get("reasoning_effort")

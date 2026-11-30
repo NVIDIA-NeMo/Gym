@@ -4979,6 +4979,19 @@ class TestChatCompletionsConverter:
             "baseline_only": 1,
         }
 
+    @mark.parametrize("stream", [False, True])
+    def test_translate_none_reasoning_effort_preserves_sampling_defaults(self, stream):
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            translate_none_reasoning_effort=True,
+            sampling_overrides={"chat_template_kwargs": {"reasoning_effort": "none", "enable_thinking": True}},
+        )
+        request = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+
+        for _ in range(2):
+            response = client.post("/v1/chat/completions", json=request)
+            assert response.status_code == 200, response.text
+            assert captured_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
