@@ -69,7 +69,6 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
     from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
     from auto_ontology.retrieval.text_to_sql.react.loop import run_episode
     from auto_ontology.retrieval.text_to_sql.react.run_sql import connector_for
-    from auto_ontology.utils import get_data_objects_retriever, get_semantic_objects_retriever
     from auto_ontology.utils.llm_invoke import get_llm_client
 
     database = task["database"]
@@ -77,10 +76,8 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
     connectors = {connector.database_name: connector for connector in get_connectors()}
     if database not in connectors:
         raise KeyError(f"No source database {database!r}; the catalog has {sorted(connectors)}")
-    data_retriever = get_data_objects_retriever()
+    # The ReAct tools open the catalog's retrievers themselves.
     context = ToolContext(
-        retriever=get_semantic_objects_retriever() or data_retriever,
-        data_retriever=data_retriever,
         connectors=[connectors[database]],
         database_name=database,
         information_answers=False,
