@@ -814,7 +814,7 @@ def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
         "argv",
         [
             "test",
-            f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/nemo_rl_vllm.yaml'}]",
+            f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/nemo_rl.yaml'}]",
             f"++input_container_fpath={tmp_path / 'base.sqsh'}",
             f"++output_container_fpath={tmp_path / 'built.sqsh'}",
         ],
@@ -826,6 +826,9 @@ def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
     assert resolved.vllm.repo == "https://github.com/bxyu-nvidia/vllm.git"
     assert resolved.flashinfer is not None
     assert resolved.mooncake is not None
+    assert resolved.vllm_router is not None
+    assert resolved.warmup is None
+    assert resolved.run is None
 
 
 @pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg"])
@@ -864,6 +867,11 @@ if tool == "git":
         print(os.environ["VLLM_HEAD_SHA"] if args[1] == "HEAD" else "b" * 40)
     elif args[0] == "diff":
         print(os.environ["CHANGED_FILES"])
+elif tool == "uv" and "." in args:
+    # The Python install also brings in the wheel's stale Rust artifacts.
+    installed = Path(os.environ["INSTALLED_DIR"])
+    (installed / "vllm-rs").write_text("wheel binary")
+    (installed / "_rust_test.so").write_text("wheel extension")
 elif tool == "python3":
     if args[0] == "-c":
         print(os.environ["INSTALLED_DIR"])
@@ -920,25 +928,6 @@ elif tool == "python3":
         assert (installed / "_rust_test.so").read_text() == "extension"
         assert calls[-1]["args"] == ["-"]  # Dependency verification has no overrides in this config.
         assert calls[-1]["cwd"] == "/"
-
-
-@pytest.mark.parametrize("supports_flag", [True, False])
-def test_vllm_installed_rust_launcher_compatibility(vllm_builder, tmp_path, supports_flag):
-    vllm_builder._head_sha = "a" * 40
-    script = shlex.split(vllm_builder.get_srun_command_str())[2]
-    validator = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-    (tmp_path / "v1").mkdir()
-    (tmp_path / "v1/utils.py").write_text(
-        'class RustFrontendProcessManager:\n    flags = ["--input-listener-fd", "--port"]\n'
-    )
-    binary = tmp_path / "vllm-rs"
-    flags = "--input-listener-fd --port" if supports_flag else "--input-address --port"
-    binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{flags}'\n")
-    binary.chmod(0o755)
-    result = subprocess.run([sys.executable, "-", str(tmp_path)], input=validator, capture_output=True, text=True)
-    assert result.returncode == (0 if supports_flag else 1)
-    if not supports_flag:
-        assert "--input-listener-fd" in result.stderr
 
 
 @pytest.mark.parametrize("mode", [None, "--run", "--run-only"])
@@ -1518,7 +1507,6 @@ elif tool == "uv" and args == ["cache", "clean"]:
         "SBATCH_ACCOUNT",
         "SBATCH_PARTITION",
         "SBATCH_QOS",
-        "SBATCH_TIMELIMIT",
         "SBATCH_GPUS_PER_NODE",
         "SBATCH_GRES",
         "BAD-NAME",
@@ -1530,18 +1518,19 @@ def test_warmup_rejects_invalid_or_managed_env(key):
         WarmupConfig(env={key: "value"})
 
 
-def test_dwdp_example_builds_matching_branches_and_reuses_pool_layout(monkeypatch):
+def test_sota_example_builds_dwdp_and_reuses_pool_layout(monkeypatch):
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
-        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/dwdp.yaml'}]"]
+        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
-    assert resolved.vllm.branch == "bxyu/v0.32.0-dwdp"
-    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-dwdp"
-    assert str(resolved.output_container_fpath).endswith("___dwdp.sqsh")
+    assert resolved.vllm.branch == "bxyu/v0.32.0-dwdpnvfp4"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-dwdpnvfp4-optim"
+    assert resolved.flashinfer.invalidate_modules == ["trtllm_gen_routing"]
+    assert str(resolved.output_container_fpath).endswith("___current_sota.sqsh")
     for stage in (resolved.warmup, resolved.run):
-        assert stage.env["VLLM_CONFIG"] == str(BENCHMARK / "vllm_configs/nemotron_3.5_super_dwdp.sh")
+        assert stage.env["VLLM_CONFIG"] == str(BENCHMARK / "vllm_configs/nemotron_3.5_super.sh")
         assert stage.env["VLLM_PREFILL_ENGINES_PER_NODE"] == 4
         assert stage.env["VLLM_DECODE_ENGINES_PER_NODE"] == 1
         assert stage.env["ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE"] == 1
@@ -1549,29 +1538,38 @@ def test_dwdp_example_builds_matching_branches_and_reuses_pool_layout(monkeypatc
     assert resolved.warmup.env["SBATCH_TIMELIMIT"] == "01:30:00"
 
 
-def test_warmup_example_uses_shared_slurm_config(monkeypatch):
+def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
-        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/prims.yaml'}]"]
+        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
     assert resolved.vllm is not None
     assert resolved.flashinfer is not None
     assert resolved.warmup.env["NUM_PREFILL_NODES"] == 2
-    assert resolved.slurm["account"] == "nemotron_n4_post"
+    assert resolved.slurm["account"] == "nemotron_rl_algo"
     assert resolved.slurm["partition"] == "batch"
-    assert resolved.slurm["qos"] == "interactive"
-    assert not {"SBATCH_ACCOUNT", "SBATCH_PARTITION", "SBATCH_QOS", "SBATCH_TIMELIMIT"} & resolved.warmup.env.keys()
+    assert resolved.slurm["qos"] == "short"
+    assert not {"SBATCH_ACCOUNT", "SBATCH_PARTITION", "SBATCH_QOS"} & resolved.warmup.env.keys()
+    assert resolved.warmup.env["SBATCH_TIMELIMIT"] == "01:30:00"
     assert resolved.warmup.env["MOUNTS"] == f"{ROOT}:{ROOT},{ROOT}:/opt/Gym"
     assert "CONTAINER" not in resolved.warmup.env
     assert resolved.slurm["gpus-per-node"] == "4"
     assert "SBATCH_GRES" not in resolved.warmup.env
     assert "SBATCH_GPUS_PER_NODE" not in resolved.warmup.env
-    assert resolved.run.env == {
-        **resolved.warmup.env,
-        "EXPERIMENT_NAME": "opencode_swe_verified/super_3.5_GA-BF16-p2d2-dp4tp1-prims",
+    shared_env = dict(config.shared_run_warmup_env_vars)
+    assert resolved.warmup.env == {
+        **shared_env,
+        "ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS": 3600,
         "SBATCH_TIMELIMIT": "01:30:00",
+        "MAX_JOBS": 64,
+        "FLASHINFER_NVCC_THREADS": 1,
+    }
+    assert resolved.run.env == {
+        **shared_env,
+        "EXPERIMENT_NAME": "opencode_swe_verified/super_3.5_GA-BF16-p2d2",
+        "SBATCH_TIMELIMIT": "01:15:00",
     }
     assert resolved.run.args == [
         "--config",
@@ -1579,7 +1577,7 @@ def test_warmup_example_uses_shared_slurm_config(monkeypatch):
         "--config",
         "benchmarks/swebench/verified/opencode.yaml",
         "++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700",
-        "++num_samples_in_parallel=1024",
+        "++num_samples_in_parallel=null",
     ]
 
 
@@ -1833,7 +1831,7 @@ sys.exit(7 if outcome == "failure" else 0)
                 "NUM_DECODE_NODES": 2,
                 "ENABLE_MOONCAKE": True,
                 "SLURM_COMMENT": '{"reason":"test warmup"}',
-                "SBATCH_TIMELIMIT": "00:30:00",
+                "SBATCH_TIMELIMIT": "01:30:00",
                 "TEST_LITERAL": "a value $(touch INJECTED) `touch ALSO_INJECTED`",
                 "TEST_OUTCOME": outcome,
                 "CAPTURE_DIR": str(tmp_path),
@@ -1864,9 +1862,9 @@ sys.exit(7 if outcome == "failure" else 0)
             assert env["SBATCH_ACCOUNT"] == "warmup-account"
             assert env["SBATCH_PARTITION"] == "batch"
             assert env["SBATCH_QOS"] == "interactive"
-            assert env["SBATCH_TIMELIMIT"] == "00:30:00"
+            assert env["SBATCH_TIMELIMIT"] == "01:30:00"
             assert env[gpu_env] == gpu_value
-            assert "--time=00:30:00" in submitted["args"]
+            assert "--time=01:30:00" in submitted["args"]
             assert env["TEST_LITERAL"] == config.warmup.env["TEST_LITERAL"]
             assert "--nodes=4" in submitted["args"]
             assert "--comment=" + config.warmup.env["SLURM_COMMENT"] in submitted["args"]

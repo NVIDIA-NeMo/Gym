@@ -1014,7 +1014,7 @@ sleep() { "$TEST_SLEEP" 0.01; }
                 self.assertIn(error, stderr)
 
     def test_dwdp_prefill_and_dp_decode_launch(self) -> None:
-        config = SCRIPT.parent / "vllm_configs/nemotron_3.5_super_dwdp.sh"
+        config = SCRIPT.parent / "vllm_configs/nemotron_3.5_super.sh"
         for rank in (0, 1):
             with self.subTest(rank=rank):
                 status, _, stderr, recorded = self.run_independent_services(
@@ -1047,9 +1047,13 @@ sleep() { "$TEST_SLEEP" 0.01; }
                     self.assertEqual(speculative, expected_speculative)
                     self.assertIn("--use-replayssm", args)
                     self.assertEqual(args[args.index("--replayssm-buffer-len") + 1], "16")
+                    self.assertEqual(args[args.index("--quantization") + 1], "nvfp4_per_token")
+                    self.assertEqual(args[args.index("--kv-cache-dtype") + 1], "fp8")
+                    self.assertNotIn("--enforce-eager", args)
+                    compilation = json.loads(args[args.index("--compilation-config") + 1])
                     if rank == 0:
                         self.assertNotIn("--enable-expert-parallel", args)
-                        self.assertIn("--enforce-eager", args)
+                        self.assertEqual(compilation, {"mode": 3, "cudagraph_mode": "NONE"})
                         self.assertEqual(args[args.index("--moe-backend") + 1], "flashinfer_prims")
                         self.assertEqual(
                             json.loads(args[args.index("--dwdp-config") + 1]),
@@ -1063,7 +1067,8 @@ sleep() { "$TEST_SLEEP" 0.01; }
                         )
                     else:
                         self.assertNotIn("--dwdp-config", args)
-                        self.assertNotIn("--enforce-eager", args)
+                        self.assertEqual(compilation["cudagraph_mode"], "FULL_DECODE_ONLY")
+                        self.assertEqual(args[args.index("--max-cudagraph-capture-size") + 1], "1536")
                         self.assertIn("--enable-expert-parallel", args)
                         self.assertEqual(args[args.index("--moe-backend") + 1], "flashinfer_trtllm")
                 if rank == 0:
@@ -1347,6 +1352,9 @@ nsys() {
                 _, command = self.generate_commands(env=env)
                 for rank in (0, 1, 4, 5):
                     with self.subTest(mode=mode, enabled=enabled, rank=rank):
+                        if mode == "aggregated":
+                            # Empty-array expansion under nounset needs a newer Bash than macOS 3.2.
+                            self.require_batch_bash()
                         capture.unlink(missing_ok=True)
                         _, _, args, _ = self.serving_arguments(
                             profiler_stub + command,
