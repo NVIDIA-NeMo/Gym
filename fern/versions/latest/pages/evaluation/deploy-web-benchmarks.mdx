@@ -14,6 +14,8 @@ To reproduce a reported result, start with its frozen run record. The record ide
 
 ## Reproduce a reported result
 
+These reference sections record NVIDIA-internal benchmark runs that rely on unreleased checkpoints, release archives from the run owner, and NVIDIA Inference API model IDs; external readers cannot reproduce those exact runs directly, though the host-setup and site-deployment sections below apply to any compatible policy model and judge.
+
 | Reference run | Observed result | Policy checkpoint | Published evidence |
 | --- | --- | --- | --- |
 | [WebVoyager, October 21, 2026](#webvoyager-reference) | 418 successes and 134 valid zeros from 552 tasks, 75.72% success | Nano Omni tuned `iter_0004622` | [WebVoyager result and configuration](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/webvoyager/README.md#instance-pool-validation-on-2026-10-21) |
@@ -405,7 +407,7 @@ sudo bash 01_docker_load_images.sh &&
   sudo bash 06_serve_homepage.sh
 ```
 
-Keep the homepage process running. Scripts 03 through 05 recreate the containers, start the services, and apply the matching seed data and base URLs. For WebArena, rerun scripts 02 through 05 before each independent evaluation, while every browser is idle. For VisualWebArena the reset service calls the same scripts at each required reset. If a startup command fails, inspect that service's `docker logs` and complete the setup before beginning evaluation.
+Keep the homepage process running. Scripts 03 through 05 recreate the containers, start the services, and apply the matching seed data and base URLs, leaving the WebArena Map frontend with an empty PostgreSQL database because `02_docker_remove_containers.sh` runs `down --volumes` on `openstreetmap-website/docker-compose.yml`. For WebArena, rerun scripts 02 through 05 while every browser is idle, then repeat [Populate the WebArena Map database](#populate-the-webarena-map-database) and re-verify a Map object detail page and route before each independent evaluation (otherwise Map tasks silently grade as valid zeros against an empty database). For VisualWebArena the reset service calls the same scripts at each required reset. If a startup command fails, inspect that service's `docker logs` and complete the setup before beginning evaluation.
 
 ### Populate the WebArena Map database
 
@@ -519,12 +521,14 @@ From another terminal in the Gym checkout:
   --no-serve --limit 1 --concurrency 1 --output results/webarena/smoke/rollouts.jsonl
 ```
 
-Check for a valid verifier result and browser cleanup. Stop Gym, restore the site baseline with scripts 02 through 05, and verify the endpoints again. Start Gym with the same configuration and collect the complete input:
+Check for a valid verifier result and browser cleanup. Stop Gym, restore the site baseline with scripts 02 through 05, restore the populated Map database from [Populate the WebArena Map database](#populate-the-webarena-map-database), and verify the endpoints plus a Map object detail page and route again. Start Gym with the same configuration and collect the complete input:
 
 ```bash
 ./.venv/bin/gym eval run --config benchmarks/webarena/env.yaml \
   --no-serve --concurrency 1 --output results/webarena/full/rollouts.jsonl
 ```
+
+The single-command run above executes all 812 tasks in dataset order on one mutable deployment, whereas the reported `475/812` reference ran reads before writes using its four-stage plan (435 single-site reads, 5 cross-site reads, 352 single-site writes, and 20 cross-site writes). Because mutating tasks alter site state for later tasks, dataset-order scores can differ and are not directly comparable to `475/812` without running the same stage plan.
 
 Give each concurrent run its own mutable deployment, or finish and reset the current deployment before starting another run. See the [WebArena README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/webarena/README.md) for dataset and evaluator details.
 
