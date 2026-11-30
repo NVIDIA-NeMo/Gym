@@ -110,6 +110,18 @@ jobs:
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
 
+      # The model relay tests skip themselves without a JavaScript runtime. Naming the runtime in
+      # NEMO_GYM_TEST_JS_RUNTIME makes them fail instead when it is missing.
+      - name: Install Node.js for the model relay tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Require Node.js in the model relay tests
+        run: |
+          node_path="$(command -v node)"
+          echo "NEMO_GYM_TEST_JS_RUNTIME=${node_path}" >> "$GITHUB_ENV"
+
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
