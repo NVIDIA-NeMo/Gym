@@ -26,7 +26,7 @@ prepared file: `covost2.asr` transcribes each clip, and `covost2.st` translates 
   selected, so a translation direction needs `en`. Smoke runs: `+prepare_script_args.max_samples_per_subset=5` (a few
   rows of every language and pair) or `max_samples_per_profile=20`, usually with `languages=`.
 - Prompts: ASR uses the fixed verbatim transcription prompt, translation `Please translate the given speech to
-  <language>.`. Texts use the multilingual normalizer; Tamil and Japanese ASR rows set `preserve_marks`, because their combining marks (Tamil vowel signs, Japanese voicing marks) change the word, whereas the other languages keep the default folding of accents and diacritics (German umlauts, Russian `й`, Arabic hamza and tashkeel included) as the model-card protocol does. BLEU is sacreBLEU corpus BLEU tokenized per target language
+  <language>.`. Texts use the multilingual normalizer; scoring is diacritic-strict: every ASR row sets `preserve_marks`, so combining marks and accents are kept (Tamil vowel signs, Japanese voicing marks, German umlauts, French accents, Russian `й` and `ё`, Arabic hamza and tashkeel), while case and punctuation are ignored; words that differ only in a mark count as different words. This can score higher WER than a diacritic-folding protocol, which treats them as equal. English transcripts go through the English normalizer, which still folds accents. BLEU is sacreBLEU corpus BLEU tokenized per target language
   (`13a`, or `zh`, `ja-mecab`).
 - Metrics: for ASR, `audio/covost2.asr/pass@1/wer::<language>` is the per-language error rate, a character error rate
   for `ja` and `zh-CN`. The overall `wer` pools the edit counts of every selected language, counting characters for

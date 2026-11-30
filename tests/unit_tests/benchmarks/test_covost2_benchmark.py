@@ -104,7 +104,7 @@ def test_format_rows_keep_the_validated_schema() -> None:
         "src_lang_name": "Chinese",
         "src_lang": "zh-CN",
         "use_cer": True,
-        "preserve_marks": False,
+        "preserve_marks": True,
     }
 
     st = cv.format_st_row("de", "sv-SE", clip, 1.0, "/mnt/audio")
@@ -130,13 +130,13 @@ def test_only_chinese_and_japanese_are_scored_by_character_error_rate() -> None:
     assert {language for language, flag in use_cer.items() if flag} == {"ja", "zh-CN"}
 
 
-def test_only_tamil_and_japanese_preserve_combining_marks() -> None:
+def test_every_language_preserves_combining_marks() -> None:
     clip = {"id": "x", "sentence": "s", "translation": "t"}
     flags = {
         language: cv.format_asr_row(language, clip, 1.0, "/a")["extra_fields"]["preserve_marks"]
         for language in cv.ALL_LANGUAGES
     }
-    assert {language for language, flag in flags.items() if flag} == {"ta", "ja"}
+    assert set(flags) == set(cv.ALL_LANGUAGES) and all(flags.values())
 
 
 def test_primary_profiles_score_the_original_output() -> None:
@@ -343,6 +343,28 @@ def test_tamil_vowel_signs_and_japanese_voicing_marks_are_scored() -> None:
     assert (tamil["wer_errors"], tamil["wer_ref_words"], tamil["wer"]) == (1, 1, 1.0)
     japanese = _score_asr("ja", "が", "か")
     assert (japanese["wer_errors"], japanese["wer_ref_words"]) == (1, 1)
+
+
+def test_latin_accents_and_cyrillic_marks_are_not_conflated() -> None:
+    """Words that differ only in an accent or a mark are different words: schön/schon, Mädchen/Madchen, всё/все, краи/край (й), Arabic tashkeel."""
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    pytest.importorskip("whisper_normalizer")
+    german = _score_asr("de", "Das schöne Mädchen", "Das schone Madchen")
+    assert (german["wer_errors"], german["wer_ref_words"]) == (2, 3)
+    french = _score_asr("fr", "où est le été", "ou est le ete")
+    assert (french["wer_errors"], french["wer_ref_words"]) == (2, 4)
+    russian = _score_asr("ru", "всё и край", "все и краи")
+    assert (russian["wer_errors"], russian["wer_ref_words"]) == (2, 3)
+    arabic = _score_asr("ar", "كَتَبَ", "كتب")
+    assert (arabic["wer_errors"], arabic["wer_ref_words"]) == (1, 1)
+
+
+def test_decomposed_and_precomposed_accents_match_and_case_and_punctuation_are_ignored() -> None:
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    pytest.importorskip("whisper_normalizer")
+    decomposed = "Scho\u0308ne Ma\u0308dchen, bitte!"
+    scored = _score_asr("de", "Schöne Mädchen bitte.", decomposed)
+    assert scored["wer_errors"] == 0 and scored["wer_ref_words"] == 3
 
 
 def test_repeated_output_counts_as_insertions() -> None:
