@@ -43,6 +43,14 @@ def snapshot(
             if row["id"] in previous_ids:
                 continue
             info = json.loads(row["data"])
+            if not isinstance(info, dict):
+                raise ValueError("OpenCode stored message data must be an object")
+            # SQLite owns these columns; unlike CLI exports, its JSON data omits them.
+            # Hydrate this exact root row, refusing contradictory embedded labels.
+            for key, value in (("id", row["id"]), ("sessionID", session_id)):
+                if key in info and info[key] != value:
+                    raise ValueError(f"OpenCode stored message {key} conflicts with its database row")
+                info[key] = value
             parts = [
                 json.loads(part[0])
                 for part in source.execute(
