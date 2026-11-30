@@ -49,6 +49,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
     AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
@@ -881,6 +882,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 # the model's own cutoffs.
                 response = response.model_copy(
                     update={"metadata": {**(response.metadata or {}), "ng_termination_reason": "max_episode_steps"}}
+                )
+                # The agent leaves this limit to its caller and records nothing at it, so the episode's one record
+                # is made here, once. The reward and the response sent to verification are unchanged.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_LIMIT,
+                    failure_reason=f"The episode reached max_episode_steps ({limit}) with tool calls still pending",
+                    stage="agent",
                 )
         except NgFailureEvent as error:
             # A failure after a step completed keeps the steps before it, with their usage, as its partial response.
