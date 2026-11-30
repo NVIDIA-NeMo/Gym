@@ -57,6 +57,17 @@ policy_model:
       separate_reasoning_in_chat_replies: true
 ```
 
+At the default `thinking: off`, OpenClaw discards a reply's reasoning as it arrives, so it has nothing to return.
+Set its compat flag on the agent as well; it keeps the reasoning and returns it as `reasoning_content`:
+
+```yaml
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      model_compat:
+        requiresReasoningContentOnAssistantMessages: true
+```
+
 The model's chat template must keep the returned reasoning too. For Super templates that default to dropping
 historical thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the same server.
 
@@ -84,6 +95,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
