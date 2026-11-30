@@ -89,6 +89,10 @@ eqbench4_environment_server:
         temperature: 0.7
         max_output_tokens: 10000
       persona_max_attempts: 3
+      # A reply with no content is asked again unchanged, as EQ-Bench 4's API client does: up to 7 calls per format
+      # attempt, waiting 2 ** (k - 1) seconds after the k-th.
+      persona_call_attempts: 7
+      persona_retry_backoff_factor: 2.0
       persona_correction_message: |-
         Your reply could not be used ({problems}). Reply again as your character, in exactly this format:
 

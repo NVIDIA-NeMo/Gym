@@ -11,7 +11,8 @@ Samuel J. Paech), implemented independently:
 * The persona simulator answers each policy turn. It sees the conversation with the roles swapped, its own most recent
   reply in full (private ``<internal>`` monologue included) and earlier replies as dialogue only, and a
   ``[Turn k of n]`` marker before the policy's latest message. A reply needs a non-empty ``<internal>`` and
-  ``<dialogue>`` without leaked control tags; an unusable reply is shown back with a correction and asked again.
+  ``<dialogue>`` without leaked control tags; an unusable reply is shown back with a correction and asked again. A
+  reply with no content is asked again unchanged, with a backoff, as EQ-Bench 4's API client retries an empty reply.
 * Each side speaks at most ``num_turns`` times. The persona ends the conversation early by answering
   ``<status>ended</status>``.
 
@@ -136,8 +137,14 @@ class EQBench4EnvironmentServerConfig(BaseEnvironmentServerConfig):
     # The persona simulator: an agent of the same kind, on the persona's model.
     persona_agent: AgentServerRef
     persona_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
-    # Persona replies per turn before the simulator is taken to have failed.
+    # Usable-format attempts per persona turn before the simulator is taken to have failed: a reply with content
+    # that is not usable is shown back with ``persona_correction_message`` and asked again.
     persona_max_attempts: int = Field(default=3, ge=1)
+    # Calls per format attempt that may come back with no content, as EQ-Bench 4's API client retries an empty
+    # reply (up to 7 tries): the same messages are asked again, with no correction, since there is no reply to correct.
+    persona_call_attempts: int = Field(default=7, ge=1)
+    # After the k-th reply with no content, wait ``persona_retry_backoff_factor ** (k - 1)`` seconds, as upstream does.
+    persona_retry_backoff_factor: float = Field(default=2.0, ge=0)
     # Shown to the persona after an unusable reply; ``{problems}`` lists what was wrong.
     persona_correction_message: str
     # Policy replies per turn, as in EQ-Bench 4; a turn whose replies all have no visible text ends the conversation,
@@ -504,28 +511,14 @@ class EQBench4EnvironmentServer(BaseEnvironmentServer[EQBench4EpisodeRequest, EQ
         state: _ConversationState,
         turn: int,
     ) -> PersonaReply:
-        """The persona's usable reply to the latest policy turn, or the persona's failure."""
+        """The persona's usable reply to the latest policy turn, or the persona's failure.
+
+        As in EQ-Bench 4, a reply with no content and a reply in the wrong format have separate budgets: the first is
+        asked again unchanged (``persona_call_attempts``), the second with a correction (``persona_max_attempts``)."""
         messages = persona_messages(conversation.persona_system_prompt, state.transcript, turn, conversation.num_turns)
         reply = PersonaReply("")
         for attempt in range(1, self.config.persona_max_attempts + 1):
-            params = self.config.persona_responses_create_params.model_copy(deep=True)
-            params.input = [NeMoGymEasyInputMessage(role=m["role"], content=m["content"]) for m in messages]
-            try:
-                response = await self._activate(request, persona, params, trained=False)
-            except Exception as error:
-                raise self._persona_failure(
-                    f"The persona simulator failed in turn {turn}: {format_exception_with_response_body(error)}",
-                    terminal=not is_retryable_dependency_error(error),
-                ) from error
-            state.add_usage(response)
-            if response.status == "failed":
-                action = agent_outcome_policy(response, config=self.config.agent_outcome_policy)
-                message = response.error.message if response.error else "the persona's agent reported a failure"
-                # A request refused as it stands would be refused again on a retry.
-                raise self._persona_failure(
-                    f"The persona simulator failed in turn {turn}: {message}", terminal=action != OutcomeAction.RETRY
-                )
-            reply = PersonaReply(visible_text(response))
+            reply = PersonaReply(await self._persona_content(request, persona, messages, state, turn))
             if not reply.problems:
                 return reply
             LOG.warning("Persona reply %d of turn %d unusable: %s", attempt, turn, "; ".join(reply.problems))
@@ -541,6 +534,51 @@ class EQBench4EnvironmentServer(BaseEnvironmentServer[EQBench4EpisodeRequest, EQ
             f"no usable persona reply in turn {turn} after {self.config.persona_max_attempts} attempt(s): "
             + "; ".join(reply.problems),
             terminal=False,
+        )
+
+    async def _persona_content(
+        self,
+        request: EQBench4EpisodeRequest,
+        persona: _AgentSession,
+        messages: list[dict[str, str]],
+        state: _ConversationState,
+        turn: int,
+    ) -> str:
+        """The visible text of the persona's reply to ``messages``, asking again while a reply has none."""
+        params = self.config.persona_responses_create_params.model_copy(deep=True)
+        params.input = [NeMoGymEasyInputMessage(role=m["role"], content=m["content"]) for m in messages]
+        attempts = self.config.persona_call_attempts
+        for call in range(1, attempts + 1):
+            try:
+                response = await self._activate(request, persona, params, trained=False)
+            except Exception as error:
+                raise self._persona_failure(
+                    f"The persona simulator failed in turn {turn}: {format_exception_with_response_body(error)}",
+                    terminal=not is_retryable_dependency_error(error),
+                ) from error
+            state.add_usage(response)
+            if response.status == "failed":
+                action = agent_outcome_policy(response, config=self.config.agent_outcome_policy)
+                message = response.error.message if response.error else "the persona's agent reported a failure"
+                # A request refused as it stands would be refused again on a retry.
+                raise self._persona_failure(
+                    f"The persona simulator failed in turn {turn}: {message}", terminal=action != OutcomeAction.RETRY
+                )
+            text = visible_text(response)
+            if text:
+                return text
+            reason = response.incomplete_details.reason if response.incomplete_details else None
+            LOG.warning(
+                "Persona reply in turn %d had no content (call %d of %d%s)",
+                turn,
+                call,
+                attempts,
+                f", {reason}" if reason else "",
+            )
+            if call < attempts:
+                await asyncio.sleep(self.config.persona_retry_backoff_factor ** (call - 1))
+        raise self._persona_failure(
+            f"the persona returned no content in turn {turn} in {attempts} call(s)", terminal=False
         )
 
     async def _verify(

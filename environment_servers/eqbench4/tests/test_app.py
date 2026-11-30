@@ -13,6 +13,7 @@ from omegaconf import OmegaConf
 from pydantic import ConfigDict
 from yarl import URL
 
+from environment_servers.eqbench4 import app
 from environment_servers.eqbench4.app import (
     PERSONA_FAILED,
     EQBench4Conversation,
@@ -420,6 +421,94 @@ async def test_persona_can_end_the_conversation() -> None:
     verify = servers.verify_body()
     assert verify["conversation_status"] == "persona_ended"
     assert len(verify["transcript"]) == 2
+
+
+@pytest.fixture
+def backoffs(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The persona's backoff waits, taken without waiting."""
+    waits: list[float] = []
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(app.asyncio, "sleep", no_wait)
+    return waits
+
+
+def empty_persona_reply(*, incomplete: str | None = None) -> dict[str, Any]:
+    """A persona reply with no content, as Gemini returns one: completed, with no text."""
+    reply = model_response("", tokens=0)
+    if incomplete:
+        reply |= {"status": "incomplete", "incomplete_details": {"reason": incomplete}}
+    return reply
+
+
+async def test_a_persona_reply_with_no_content_is_asked_again_unchanged_after_a_backoff(
+    backoffs: list[float],
+) -> None:
+    # As EQ-Bench 4's API client does: an empty reply is a failed call, not a malformed reply, so it spends no format
+    # attempt and gets no correction, since there is nothing to correct.
+    server, servers = make_server(
+        policy=["Hi."],
+        persona=[empty_persona_reply(), empty_persona_reply(incomplete="max_output_tokens"), persona_text("Bye.")],
+        persona_max_attempts=1,
+    )
+    response = await server.run_request(make_request(make_row(num_turns=1)))
+
+    assert response.failure is None, response.failure
+    persona = servers.bodies(PERSONA)
+    assert len(persona) == 3
+    assert persona[0]["input"] == persona[1]["input"] == persona[2]["input"]
+    assert backoffs == [1.0, 2.0]
+    assert servers.verify_body()["transcript"][-1]["content"] == "Bye."
+
+
+async def test_a_persona_that_returns_no_content_on_every_call_fails_the_episode_for_a_retry(
+    backoffs: list[float],
+) -> None:
+    server, servers = make_server(
+        policy=["Hi."], persona=[empty_persona_reply()] * 7, persona_max_attempts=3, persona_call_attempts=7
+    )
+    response = await server.run_request(make_request())
+
+    failure = response.failure
+    assert failure is not None and response.result is None
+    assert failure.failure_kind == PERSONA_FAILED and failure.terminal is False and failure.stage == "agent"
+    assert "the persona returned no content in turn 1 in 7 call(s)" in failure.failure_reason
+    # Upstream's schedule: backoff_factor ** k seconds after the (k + 1)-th failed call, none after the last.
+    assert backoffs == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+    assert len(servers.bodies(PERSONA)) == 7
+    assert not [path for _, path, _ in servers.calls if path == "/verify"]
+    assert closed_every_session(servers)
+    assert failure.partial_response is None
+
+
+async def test_each_format_attempt_has_its_own_budget_for_replies_with_no_content(backoffs: list[float]) -> None:
+    # Upstream nests the two: each validation attempt makes up to max_retries calls.
+    server, servers = make_server(
+        policy=["Hi."],
+        persona=[
+            empty_persona_reply(),
+            "<dialogue>no monologue</dialogue>",
+            empty_persona_reply(),
+            persona_text("Bye."),
+        ],
+        persona_max_attempts=2,
+        persona_call_attempts=2,
+    )
+    response = await server.run_request(make_request(make_row(num_turns=1)))
+
+    assert response.failure is None, response.failure
+    persona = servers.bodies(PERSONA)
+    assert len(persona) == 4
+    assert persona[0]["input"] == persona[1]["input"]
+    # The correction follows the malformed reply only, and the call after it is asked again with it unchanged.
+    assert contents(persona[2])[-2:] == [
+        ("assistant", "<dialogue>no monologue</dialogue>"),
+        ("user", "Fix it: no <internal> section"),
+    ]
+    assert persona[2]["input"] == persona[3]["input"]
+    assert backoffs == [1.0, 1.0]
 
 
 async def test_unusable_persona_replies_are_corrected_then_fail_the_episode_for_a_retry() -> None:

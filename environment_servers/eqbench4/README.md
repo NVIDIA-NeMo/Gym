@@ -17,8 +17,11 @@ same scenario.
      in full (its private `<internal>` monologue included) and earlier ones as dialogue only, and `[Turn k of n]`
      before the policy's latest message, with `persona_responses_create_params`. A reply needs a non-empty
      `<internal>` and `<dialogue>` without leaked control tags; an unusable one is shown back with
-     `persona_correction_message`, up to `persona_max_attempts` (3) in all. `<status>ended</status>` ends the
-     conversation.
+     `persona_correction_message`, up to `persona_max_attempts` (3) in all. A reply with no content, which some
+     providers return now and then (Gemini answers with an empty, completed message), is not a format attempt: as
+     EQ-Bench 4's API client does, the same messages are asked again without a correction, up to
+     `persona_call_attempts` (7) calls per format attempt, waiting `persona_retry_backoff_factor ** (k - 1)` seconds
+     (1, 2, 4, ... 32 s) after the k-th. `<status>ended</status>` ends the conversation.
 3. Close both agent sessions. Their observations go in the result's `ng_agent_observations`, each session's
    invocations named after its agent instance (`eqbench4_policy_agent:root`, `eqbench4_persona_agent:root`, ...).
    Both sessions name their activations alike, and rollout collection joins a captured model call to the invocation
@@ -62,7 +65,7 @@ calls into no single chain: it would mask every multi-turn rollout. No activatio
 | Cause | Episode |
 | --- | --- |
 | The policy stopped: no visible reply in its attempts, a context overflow, or a request the model refused as it stands | Graded: a loss to every opponent, with `policy_stop_reason` |
-| The persona gave no usable reply in its attempts, or its endpoint or session failed | Failed, `eqbench4:persona_failed`; retryable unless the request itself was refused (a 4xx) |
+| The persona gave no usable reply in its format attempts or no content in its calls, or its endpoint or session failed | Failed, `eqbench4:persona_failed`; retryable unless the request itself was refused (a 4xx) |
 | A policy or persona model call timed out (`model_policy_response_timeout`) | Failed; retryable (`agent_outcome_policy`'s default here, as in `single_agent_turn`) |
 | The policy's call failed (an endpoint outage, or a failed reply that the agent outcome policy retries) | Failed; retryable unless the request itself was refused |
 | A judge outage | Graded by the resources server as `judge_failed`, masked, and re-judged from the saved conversation |
@@ -77,7 +80,7 @@ graded response, so recovery grades it again.
 `resources_servers/eqbench4/configs/eqbench4.yaml` defines the deployment (`eqbench4_environment_server`) with its
 participants, and `benchmarks/eqbench4/config.yaml` routes the benchmark's taskset to it. Settings:
 `resources_server`, `agent_server`, `persona_agent`, `persona_responses_create_params`, `persona_max_attempts`,
-`persona_correction_message`, `policy_max_attempts`, `agent_outcome_policy`, and the shared episode limits
+`persona_call_attempts`, `persona_retry_backoff_factor`, `persona_correction_message`, `policy_max_attempts`, `agent_outcome_policy`, and the shared episode limits
 (`default_episode_timeout_seconds`, `cleanup_timeout_seconds`). `agent_server` and `persona_agent` must name
 different agent servers, since each participant's invocations are named after its server. Episodes restart from their
 input after a crash (`checkpoint_mode: restart_only`).

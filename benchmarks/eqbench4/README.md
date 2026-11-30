@@ -95,8 +95,10 @@ and the resources server logs a run-level warning with the counts and the usual 
 completed conversations and finishes unfinished ones when a run is resumed; its published runs completed 3,357 of
 3,360, so scoring a stop as a loss leaves the comparison with them unchanged.
 
-**The persona's failures are retried.** When the persona gives no usable reply in three attempts, the simulator, not
-the policy, broke the conversation: the environment server fails the episode with the retryable environment failure
+**The persona's failures are retried.** As upstream, a persona reply with no content is asked again unchanged, with
+a backoff, up to seven calls, and a reply in the wrong format is asked again with a correction, up to three attempts
+(each with its seven calls). When the persona still gives no usable reply, the simulator, not the policy, broke the
+conversation: the environment server fails the episode with the retryable environment failure
 `eqbench4:persona_failed`, and a resume runs the conversation again, so the scenario keeps its place in the score.
 
 **Endpoint outages are retried, not masked.** A persona or judge endpoint that refuses connections for
