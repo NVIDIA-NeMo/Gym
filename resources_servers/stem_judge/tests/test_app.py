@@ -42,11 +42,11 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
+    RequestFailureLog,
     model_sampling_context,
     rollout_context,
     verifier_invocation_context,
 )
-from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
 from nemo_gym.server_runtime import ReverifyMode, verifier_observability
 from nemo_gym.trajectory import VerifierInvocation, grading_result_binding

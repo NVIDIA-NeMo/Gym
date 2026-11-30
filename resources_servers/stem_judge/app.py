@@ -77,11 +77,11 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    RequestFailureLog,
     current_model_sampling_segment,
     current_rollout_id,
     current_verifier_invocation_id,
 )
-from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
