@@ -5,6 +5,7 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from resources_servers.audio_eval.tests.test_judges import completion
 from resources_servers.audio_eval.voice_code_bench.official import load_verifier_config
 from resources_servers.audio_eval.voice_code_bench.scoring import (
     parse_verifier_reply,
+    reply_model,
     score_recording,
     verifier_request,
 )
@@ -126,7 +128,7 @@ SOURCE = {
 
 def test_judge_validate_accepts_the_shipped_settings_and_rejects_everything_else():
     JUDGE.validate({})
-    JUDGE.validate({"verifier_id": "openai_gpt_5_5_v1", "cleanup_generation_loops": True})
+    JUDGE.validate({"verifier_id": "openai_gpt_5_5_v1"})
     with pytest.raises(ValueError, match="only packaged"):
         JUDGE.validate({"verifier_id": "other"})
     with pytest.raises(ValueError, match="entity_verifier_mode"):
@@ -215,3 +217,63 @@ def test_wer_alignment_prefers_a_deletion_and_an_insertion_to_three_substitution
 def test_the_evaluator_requires_the_judge_matches():
     with pytest.raises(KeyError, match="voice_code_entity_matches"):
         asyncio.run(VoiceCodeBenchEvaluator({}).eval_single({"generation": "x", "voice_code_bench": DATAPOINT}))
+
+
+def judge_reply(model):
+    """A verifier chat completion whose ``model`` is the one the judge server says produced it."""
+    http = chat_completion(reply())
+    payload = json.loads(http.read.return_value) | {"model": model}
+    http.read = AsyncMock(return_value=json.dumps(payload).encode())
+    http.content.read = AsyncMock(return_value=json.dumps(payload).encode())
+    return http
+
+
+def test_each_row_records_the_model_the_judge_reported_and_mixed_judges_are_refused(tmp_path):
+    server = make_server(tmp_path, SHIPPED_PROFILE, judge_model_server=JUDGE_SERVER)
+    rows = []
+    for index, model in enumerate(("gpt-5.5", "alternate-judge")):
+        server.server_client.post.return_value = judge_reply(model)
+        body = request("voice-code-bench", SOURCE, index=index, generated=DATAPOINT["transcripts"]["acoustic"])
+        rows.append(verify(server, body))
+    assert [row["audio_judge"]["voice_code_judge_model"] for row in rows] == ["gpt-5.5", "alternate-judge"]
+    scored = [asyncio.run(VoiceCodeBenchEvaluator({}).eval_single(SOURCE | row["audio_judge"] | row)) for row in rows]
+    assert [row["voice_code_judge_model"] for row in scored] == ["gpt-5.5", "alternate-judge"]
+    assert scored[0]["voice_code_verifier_model"] == "gpt-5.5"  # the packaged reference, unchanged
+    assert server.compute_metrics([[rows[1]]])["audio/voice-code-bench/pass@1/judge_model"] == "alternate-judge"
+    with pytest.raises(ValueError, match="mixed or unrecorded judge models"):
+        server.compute_metrics([[rows[0]], [rows[1]]])
+
+
+def test_a_verifier_reply_that_does_not_name_its_model_is_a_judge_failure():
+    named = completion(reply())
+    assert reply_model(named) == "m"
+    for blank in ("", "  "):
+        with pytest.raises(JudgeError, match="does not name the model"):
+            reply_model(named.model_copy(update={"model": blank}))
+
+
+def test_the_primary_score_reads_the_original_output_so_repetitions_count_as_insertions(tmp_path):
+    words = {"template": "profit rose", "acoustic": "profit rose", "canonical": "profit rose"}
+    datapoint = {"audio_id": "w", "transcripts": words, "entities": []}
+    scored = score_recording(datapoint, " ".join(["profit"] * 20 + ["rose"]), [])
+    assert (scored["voice_code_wer_insertions"], scored["voice_code_wer_errors"]) == (19, 19)
+    assert 100.0 * scored["voice_code_wer_errors"] / scored["voice_code_wer_ref_words"] == 950.0
+    # Through the shipped profile the server does not clean the generation before scoring.
+    server = make_server(tmp_path, SHIPPED_PROFILE, judge_model_server=JUDGE_SERVER)
+    server.server_client.post.return_value = chat_completion(json.dumps({"entities": []}))
+    looped = "profit " * 20 + "rose"
+    result = verify(server, request("voice-code-bench", SOURCE | {"voice_code_bench": datapoint}, generated=looped))
+    assert result["generation"] == looped
+    row = asyncio.run(
+        VoiceCodeBenchEvaluator({}).eval_single(
+            SOURCE | {"voice_code_bench": datapoint} | result["audio_judge"] | result
+        )
+    )
+    assert row["voice_code_wer_insertions"] == 19
+
+
+def test_an_empty_generation_is_an_empty_token_sequence_with_only_deletions():
+    words = {"template": "a b", "acoustic": "a b", "canonical": "a b"}
+    scored = score_recording({"audio_id": "w", "transcripts": words, "entities": []}, "", [])
+    assert (scored["voice_code_wer_hyp_words"], scored["voice_code_wer_insertions"]) == (0, 0)
+    assert (scored["voice_code_wer_deletions"], scored["voice_code_wer_ref_words"]) == (2, 2)

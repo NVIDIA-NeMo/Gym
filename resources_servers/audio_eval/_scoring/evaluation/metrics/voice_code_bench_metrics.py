@@ -27,6 +27,7 @@ class VoiceCodeBenchMetrics(BaseMetrics):
         self.revisions: set[str] = set()
         self.verifier_ids: set[str] = set()
         self.verifier_digests: set[str] = set()
+        self.judge_models: set[str] = set()
 
     def reset(self):
         super().reset()
@@ -45,6 +46,7 @@ class VoiceCodeBenchMetrics(BaseMetrics):
         self.revisions = set()
         self.verifier_ids = set()
         self.verifier_digests = set()
+        self.judge_models = set()
 
     def _get_score_dict(self, prediction):
         return {"correct": bool(prediction.get("is_correct"))}
@@ -77,6 +79,7 @@ class VoiceCodeBenchMetrics(BaseMetrics):
             self.successful_tasks += int(bool(prediction["voice_code_task_success"]))
             self.verifier_ids.add(str(prediction["voice_code_verifier_id"]))
             self.verifier_digests.add(str(prediction["voice_code_verifier_config_digest"]))
+            self.judge_models.add(str(prediction.get("voice_code_judge_model") or ""))
             for entity_type, count in prediction["voice_code_correct_by_type"].items():
                 self.correct_by_type[entity_type] = self.correct_by_type.get(entity_type, 0) + int(count)
             for entity_type, count in prediction["voice_code_total_by_type"].items():
@@ -92,7 +95,8 @@ class VoiceCodeBenchMetrics(BaseMetrics):
             raise ValueError(f"VoiceCodeBench metrics mixed revisions: {sorted(self.revisions)}")
         for metrics in metrics_dict.values():
             metrics["official_revision"] = next(iter(self.revisions))
-            metrics["wer"] = round(100.0 * self.wer_errors / self.wer_ref_words, 2) if self.wer_ref_words else 0.0
+            if self.wer_ref_words:  # no WER where the denominator is zero
+                metrics["wer"] = round(100.0 * self.wer_errors / self.wer_ref_words, 2)
             metrics["reference_words"] = self.wer_ref_words
             metrics["hypothesis_words"] = self.wer_hyp_words
             metrics["substitutions"] = self.substitutions
@@ -106,9 +110,15 @@ class VoiceCodeBenchMetrics(BaseMetrics):
                     )
                 if len(self.verifier_ids) != 1 or len(self.verifier_digests) != 1:
                     raise ValueError("VoiceCodeBench metrics mixed verifier versions")
+                if len(self.judge_models) != 1 or "" in self.judge_models:
+                    raise ValueError(
+                        f"VoiceCodeBench metrics mixed or unrecorded judge models: {sorted(self.judge_models)}"
+                    )
+                metrics["judge_model"] = next(iter(self.judge_models))
                 metrics["verifier_id"] = next(iter(self.verifier_ids))
                 metrics["verifier_config_digest"] = next(iter(self.verifier_digests))
-                metrics["ctem"] = round(100.0 * self.correct_entities / self.total_entities, 2)
+                if self.total_entities:
+                    metrics["ctem"] = round(100.0 * self.correct_entities / self.total_entities, 2)
                 metrics["tsr"] = round(100.0 * self.successful_tasks / self.verified_entries, 2)
                 metrics["correct_entities"] = self.correct_entities
                 metrics["total_entities"] = self.total_entities

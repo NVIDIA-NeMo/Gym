@@ -7,7 +7,7 @@
       },
       "request": "greedy",
       "skills": {
-        "EVAL_ARGS": "++eval_type=voice_code_bench ++eval_config.verifier_id=openai_gpt_5_5_v1 ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=voice_code_bench ++eval_config.verifier_id=openai_gpt_5_5_v1",
         "METRICS_TYPE": "voice_code_bench"
       }
     }

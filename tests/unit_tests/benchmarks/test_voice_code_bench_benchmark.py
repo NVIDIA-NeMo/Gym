@@ -68,7 +68,7 @@ def test_profile_contract_resolves_through_the_server() -> None:
     contract = audio_manifest.load_profiles(vcb.PROFILES)["profiles"]["voice-code-bench"]
     assert evaluator_settings(contract) == (
         "voice_code_bench",
-        {"verifier_id": "openai_gpt_5_5_v1", "cleanup_generation_loops": True},
+        {"verifier_id": "openai_gpt_5_5_v1"},
     )
     module, evaluator = locate("evaluators", "voice_code_bench")
     assert evaluator.__name__ == "VoiceCodeBenchEvaluator" and hasattr(module, "JUDGE")
@@ -86,7 +86,7 @@ def test_prepare_rejects_a_bad_row_cap_before_any_download(offline_prepare) -> N
 def test_profile_contract_resolves_to_the_greedy_transcription_request() -> None:
     contract = audio_manifest.load_profiles(vcb.PROFILES)["profiles"]["voice-code-bench"]
     assert contract["skills"]["METRICS_TYPE"] == "voice_code_bench"
-    assert "++eval_config.cleanup_generation_loops=true" in contract["skills"]["EVAL_ARGS"]
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"]  # primary scores read the original output
     assert contract["prompt_override"]["system_prompt"] == ""
     controls = audio_manifest.request_controls(contract)
     assert controls["temperature"] == 0.0 and controls["max_output_tokens"] == 256

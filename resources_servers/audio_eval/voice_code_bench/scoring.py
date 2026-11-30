@@ -42,8 +42,22 @@ def parse_verifier_reply(completion: NeMoGymChatCompletion, datapoint: dict[str,
         raise JudgeError(f"Invalid VoiceCodeBench verifier reply for {datapoint['audio_id']}: {error}") from error
 
 
-def score_recording(datapoint: dict[str, Any], generation: str, matches: list[dict[str, Any]]) -> dict[str, Any]:
-    """Row fields for one recording: WER counts and CTEM/TSR counts from the verifier's entity matches."""
+def reply_model(completion: NeMoGymChatCompletion) -> str:
+    """The model that actually produced the verifier reply (``completion.model``), which scores must be compared by."""
+    model = (completion.model or "").strip()
+    if not model:
+        raise JudgeError("The VoiceCodeBench verifier completion does not name the model that produced it")
+    return model
+
+
+def score_recording(
+    datapoint: dict[str, Any], generation: str, matches: list[dict[str, Any]], judge_model: str | None = None
+) -> dict[str, Any]:
+    """Row fields for one recording: WER counts and CTEM/TSR counts from the verifier's entity matches.
+
+    ``judge_model`` is the model the judge server reported for this row; ``voice_code_verifier_model`` stays the
+    packaged config's reference model.
+    """
     wer = compute_format_invariant_wer(datapoint, generation)
     config = load_verifier_config(DEFAULT_VERIFIER_ID)
     correct_by_type: dict[str, int] = {}
@@ -64,6 +78,7 @@ def score_recording(datapoint: dict[str, Any], generation: str, matches: list[di
         "voice_code_entity_verifier_status": "complete",
         "voice_code_verifier_id": config.id,
         "voice_code_verifier_model": config.model,
+        "voice_code_judge_model": judge_model,
         "voice_code_verifier_config_digest": config.digest,
         "voice_code_entity_matches": matches,
         "voice_code_correct_entities": correct,

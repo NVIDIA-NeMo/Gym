@@ -29,8 +29,9 @@ comparable with the full benchmark.
 
 One profile, `voice-code-bench`: the transcription prompt in `profiles.json` (it lists the entity kinds as context
 terms), the `greedy` request preset (temperature 0, thinking off, at most 256 output tokens), one repeat. The target
-entities and transcript layers stay in the scorer-only source row. Generations are cleaned of runaway repetition
-before scoring (`cleanup_generation_loops`).
+entities and transcript layers stay in the scorer-only source row. The primary scores (WER, CTEM, TSR) read the original
+model output: loop cleanup is off, so a repeated or inserted word counts as the error it is. Auxiliary scores of the
+loop-cleaned text come with the generic `audio_eval` server option that publishes them next to the primary group.
 
 ## Metrics
 
@@ -40,11 +41,15 @@ All rates are percentages.
 | Key | Meaning |
 | --- | --- |
 | `wer` | Format-invariant WER of the pooled recordings (errors over reference words) |
-| `ctem` | Percent of target entities the verifier found in the transcript; `ctem::<entity type>` per type |
+| `ctem` | Percent of target entities the verifier found in the transcript |
+| `ctem::<entity type>` | The same, per entity type |
+| `correct` | Percent of recordings with every target entity found (the row-level `is_correct`; equals `tsr` once every recording is verified) |
 | `tsr` | Percent of recordings in which every target entity was found |
 | `substitutions`, `deletions`, `insertions`, `reference_words`, `hypothesis_words` | The pooled word counts behind `wer` |
 | `correct_entities`, `total_entities`, `successful_tasks`, `entity_verified_entries` | The counts behind `ctem` and `tsr` |
 | `verifier_id`, `verifier_config_digest`, `official_revision` | What produced the numbers (strings) |
+| `judge_model` | The model the judge server reported for the verifier replies (`completion.model`, recorded per row; strings). Rows from different judges are never aggregated: the metrics raise instead |
+| `num_entries`, `avg_tokens`, `gen_seconds` | Recordings scored, and generation token and time statistics when the rows carry them |
 | `no_answer` | Percent of recordings with an empty generation. Unlike the audio metrics of the other benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)), it is not halved |
 
 ## Judge
@@ -55,7 +60,7 @@ a model server named `judge_model`, which you provide through any OpenAI-compati
 `judge_base_url`, `judge_api_key` and `judge_model_name` (`gpt-5.5` for the reference setting) in `env.yaml`. The judge
 request carries no model name or sampling parameters of its own beyond the packaged config's. A failed or unusable
 verifier reply masks the row and the row is left out of the metrics (it is not scored as a wrong answer); scores from
-another judge model are not comparable with the reference.
+another judge model are not comparable with the reference, so each row records the model the judge server reported (`completion.model`, `voice_code_judge_model`) and the metrics refuse to aggregate rows scored by different judge models (or rows that do not name one). `judge_model` reports the one model that scored the run.
 
 ## Run
 

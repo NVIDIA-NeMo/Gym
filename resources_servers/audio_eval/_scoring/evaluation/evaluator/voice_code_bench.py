@@ -14,6 +14,7 @@ from resources_servers.audio_eval._scoring.evaluation.evaluator.base import Base
 from resources_servers.audio_eval.voice_code_bench.official import DEFAULT_VERIFIER_ID
 from resources_servers.audio_eval.voice_code_bench.scoring import (
     parse_verifier_reply,
+    reply_model,
     score_recording,
     verifier_request,
 )
@@ -37,7 +38,10 @@ class EntityVerifier:
         return verifier_request(row["voice_code_bench"], row["generation"].strip())
 
     def fields(self, completion: NeMoGymChatCompletion, row: dict) -> dict[str, Any]:
-        return {"voice_code_entity_matches": parse_verifier_reply(completion, row["voice_code_bench"])}
+        return {
+            "voice_code_entity_matches": parse_verifier_reply(completion, row["voice_code_bench"]),
+            "voice_code_judge_model": reply_model(completion),
+        }
 
 
 JUDGE = EntityVerifier()
@@ -46,4 +50,9 @@ JUDGE = EntityVerifier()
 class VoiceCodeBenchEvaluator(BaseEvaluator):
     async def eval_single(self, data_point: dict[str, Any]) -> dict[str, Any]:
         generation = str(data_point.get("generation") or "").strip()
-        return score_recording(data_point["voice_code_bench"], generation, data_point["voice_code_entity_matches"])
+        return score_recording(
+            data_point["voice_code_bench"],
+            generation,
+            data_point["voice_code_entity_matches"],
+            data_point.get("voice_code_judge_model"),
+        )
