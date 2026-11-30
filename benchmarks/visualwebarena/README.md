@@ -238,69 +238,63 @@ Historical scores retain their original configurations.
 The clean-state execution architecture evolved across five stages to eliminate
 serial write bottlenecks while preserving single-site evaluation semantics:
 
-```text
-+---------------------------------------------------------------------------------------------------+
-| Gen 0: Static per-site collectors                                                                 |
-|   [3 serial collectors: Shopping / Reddit / Classifieds] --> [1xS + 1xR + 1xC single stack]       |
-|   - Bottleneck: read-only tasks capped at 3-way concurrency; Shopping serialized end-to-end       |
-|   - Observed wall time: ~33h (VisualWebArena) / 16.3h (WebArena)                                  |
-+-------------------------------------------------+-------------------------------------------------+
-                                                  v
-+---------------------------------------------------------------------------------------------------+
-| Gen 1: Clean-state wave barrier + coarse whole-site local_locks                                   |
-|   [32 browsers]                                                                                   |
-|     |-- Wave 1 read-only (492) : 32-way parallel (~1.6h)                                          |
-|     |-- Wave 2 mutating  (408) : 1 writer/site (Shopping tail leaves 31/32 browsers idle)         |
-|     +-- Wave 3 protected (8)   : 6 exclusive reset epochs                                         |
-|   - Bottlenecks: mutating hit 16h phase timeout (~20h total); single Shopping wishlist crossed    |
-|     Magento's 50-item pagination limit; default max_scroll_amount=50 truncated 22 tasks           |
-+-------------------------------------------------+-------------------------------------------------+
-                                                  v
-+---------------------------------------------------------------------------------------------------+
-| Gen 2: Fine-grained resource locks + native site_replicas + Chromium reuse                        |
-|   [64 browsers] --> [LocalSiteLockPool: shopping:cart / per-SKU / per-URL + caps {6,4,6}]         |
-|                      - _scoped_site_env() binds per-session replica URLs into evaluator/snapshots |
-|                      - Uncapped scroll, verified Reddit auth, Task 602 isolated in Epoch 6        |
-|                     --> [8x Shopping + 2x Reddit + 2x Classifieds + 1x Wikipedia]                 |
-|   - Verified 908/908 speedup: ~20h -> 4h 19m (mutating ~18-20h -> 105m, ~11x faster) with         |
-|     +2.21pp accuracy recovery (0 invalid_tool_arguments, wishlist sharded below 50 items/replica) |
-|   - Remaining bottleneck found: Task 643 clicked unreachable external links (138s TCP SYN timeout |
-|     per click), stalling the read-only wave barrier for 108m                                      |
-+-------------------------------------------------+-------------------------------------------------+
-                                                  v
-+---------------------------------------------------------------------------------------------------+
-| Gen 3: High-concurrency stress exploration (external blocking + 16x Shopping / 64 browsers)       |
-|   + block_external_hosts=True (Task 643: 108m/0.0 -> 17 steps/1.0; read-only ~87m)                |
-|   + Site/lock-interleaved dispatch + decoupled reader/writer caps {12,16,16}                      |
-|   + Missing-DOM TypeError in lambda: program_html locators (Task 354) treated as valid 0.0 miss   |
-|   - Stress-test finding on 24 mutable containers + 64 browsers on one host:                       |
-|       Peak 117 simultaneous write locks ran mutating 397/407 in 75m (~15x), but CPU contention    |
-|       spiked login retries 9.4x (29 -> 274) and delayed Magento's async header ("Welcome ...")    |
-|       until after step-0 screenshot, shifting "My Account" 200px left so step-0 clicks hit        |
-|       "Sign Out" (self-logout on tasks 338/339/347 and lower Shopping accuracy)                   |
-+-------------------------------------------------+-------------------------------------------------+
-                                                  v
-+---------------------------------------------------------------------------------------------------+
-| Gen 4 (Current): Zero-regression high-throughput architecture                                     |
-|                                                                                                   |
-|   benchmarks/visualwebarena/run.py (LPT + site/lock-interleaved dispatch)                         |
-|     |-- Wave 1 read-only (492) : lock-free reads bounded by max_sessions_by_site={6,4,6}          |
-|     |-- Wave 2 mutating  (407) : fine-grained locks (shopping:cart / sku / program_html:key)      |
-|     +-- Wave 3 protected (9)   : 6 exclusive reset epochs pinned to replica 0                     |
-|                 |                                                                                 |
-|                 v                                                                                 |
-|   WebSessionManager + LocalSiteLockPool (atomic least-loaded conflict-free replica selection)     |
-|                 |  SiteLease.metadata["site_urls"] -> task_kwargs["site_url_overrides"]           |
-|        +--------+----------------------------------+                                              |
-|        v                                           v                                              |
-|   WebArenaBrowserDriver (reused Chromium)     WebArenaTaskEvaluator                               |
-|   - block_external_hosts=True (138s->0.01s)   - _scoped_site_env(site_urls) per leased replica    |
-|   - login_sites() per replica + Reddit check  - before/after snapshots bound to leased replica    |
-|   - _after_start_navigation() networkidle(5s) - lambda: null-DOM TypeError -> valid 0.0 miss      |
-|     prevents Magento async header shift                                                           |
-|        +--------+----------------------------------+                                              |
-|                 v                                                                                 |
-|   Balanced multi-replica site pool (e.g. 8x Shopping + 2x Reddit + 2x Classifieds + 1x Wiki)      |
-+---------------------------------------------------------------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph G0["Gen 0: Static per-site collectors"]
+        direction LR
+        W0["3 serial collectors<br/>Shopping / Reddit / Classifieds"] --> S0["Single site stack<br/>1x Shopping / 1x Reddit / 1x Classifieds"]
+        B0["Bottleneck: read-only capped at 3-way;<br/>Shopping serialized end-to-end<br/>Observed: ~33h VWA / 16.3h WebArena"]
+    end
+
+    subgraph G1["Gen 1: Clean-state wave barrier + coarse whole-site local_locks"]
+        direction LR
+        P1["32 browsers<br/>Wave 1 read-only: 32-way (~1.6h)<br/>Wave 2 mutating: local_locks<br/>Wave 3 protected: 6 reset epochs"] --> L1["Coarse whole-site write lock<br/>1 writer/site; Shopping tail leaves<br/>31/32 browsers idle"] --> S1["Single site stack<br/>Wishlist crosses 50-item pagination;<br/>max_scroll_amount=50 truncated 22 tasks<br/>Observed: ~20h total (16h phase timeout)"]
+    end
+
+    subgraph G2["Gen 2: Fine-grained resource locks + native site_replicas + Chromium reuse"]
+        direction LR
+        P2["64 browsers + reused Chromium<br/>Uncapped scroll, Reddit auth check,<br/>Task 602 isolated in Epoch 6"] --> L2["LocalSiteLockPool fine-grained locks<br/>shopping:cart / per-SKU / per-URL<br/>max_sessions_by_site={6, 4, 6}<br/>_scoped_site_env() per leased replica"] --> S2["Multi-replica site pool<br/>8x Shopping + 2x Reddit + 2x Classifieds<br/>Verified 908/908: ~20h -> 4h 19m (~11x mutating)<br/>+2.21pp accuracy, 0 invalid_tool_arguments<br/>Found: Task 643 dead external link hung 108m"]
+    end
+
+    subgraph G3["Gen 3: High-concurrency stress exploration"]
+        direction LR
+        P3["+ block_external_hosts=True<br/>Task 643: 108m/0.0 -> 17 steps/1.0<br/>+ interleaved dispatch<br/>+ Task 354 null-DOM TypeError fix"] --> L3["Aggressive caps {12, 16, 16}<br/>Peak 117 simultaneous write locks<br/>mutating 397/407 in 75m (~15x)"] --> S3["Overloaded 24 mutable containers<br/>16x Shopping + 4x Reddit + 4x Classifieds<br/>Host CPU saturation spiked login retries 9.4x (29 -> 274)<br/>Delayed Magento async header shifted My Account 200px left<br/>into Sign Out on step 0 (tasks 338/339/347 self-logout)"]
+    end
+
+    subgraph G4["Gen 4 (Current): Zero-regression high-throughput architecture"]
+        direction LR
+        P4["Reused Chromium + block_external_hosts<br/>_after_start_navigation() networkidle(5s)<br/>prevents Magento async header shift<br/>Task 354 null-DOM TypeError -> 0.0 miss"] --> L4["LocalSiteLockPool + interleaved LPT<br/>shopping:cart / per-SKU / per-URL locks<br/>Safe defaults {6, 4, 6} + configurable<br/>max_writers_by_site"] --> S4["Balanced multi-replica pool<br/>e.g. 8x Shopping + 2x Reddit + 2x Classifieds<br/>+ 1x Wikipedia (read-only shared)<br/>Protected epochs pinned to replica 0"]
+    end
+
+    G0 --> G1 --> G2 --> G3 --> G4
 ```
+
+### Control and data-plane topology (Gen 4)
+
+```mermaid
+flowchart TB
+    RUN["benchmarks/visualwebarena/run.py<br/>LPT + site/lock-interleaved dispatch"]
+    W1["Wave 1: read-only (492 tasks)<br/>lock-free reads up to max_sessions_by_site"]
+    W2["Wave 2: mutating (407 tasks)<br/>fine-grained locks: shopping:cart / sku / program_html:key"]
+    W3["Wave 3: protected (9 tasks / 6 reset epochs)<br/>exclusive site reset, pinned to replica 0"]
+
+    POOL["WebSessionManager + LocalSiteLockPool<br/>atomic least-loaded conflict-free replica selection<br/>SiteLease.metadata[site_urls] -> task_kwargs[site_url_overrides]"]
+
+    DRV["WebArenaBrowserDriver<br/>- reuse_browser_process (fresh BrowserContext/task)<br/>- block_external_hosts=True (138s -> 0.01s)<br/>- login_sites() per leased replica + Reddit verify<br/>- _after_start_navigation() networkidle(5s)"]
+    EVAL["WebArenaTaskEvaluator<br/>- _scoped_site_env(site_urls) per leased replica<br/>- before/after snapshots bound to leased replica<br/>- lambda: null-DOM TypeError -> valid 0.0 miss"]
+
+    subgraph SITES["Multi-replica local site pool (balanced default)"]
+        direction LR
+        SH["Shopping x8<br/>:7770..7777<br/>~26 cart / ~7 wishlist per replica"]
+        RD["Reddit x2<br/>:9999..10000"]
+        CL["Classifieds x2<br/>:9980..9981<br/>isolated MySQL volume + network"]
+        WK["Wikipedia x1<br/>:8888<br/>read-only shared"]
+    end
+
+    RUN --> W1 & W2 & W3
+    W1 & W2 & W3 --> POOL
+    POOL --> DRV & EVAL
+    DRV & EVAL --> SITES
+```
+
 
