@@ -664,6 +664,15 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
+    model_compat: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Flags merged into the `compat` block of the generated model entry "
+            "(OpenClaw's `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs: "
+            "for example `requiresReasoningContentOnAssistantMessages: true`, which makes OpenClaw return a "
+            "reply's `reasoning_content` on its later requests."
+        ),
+    )
     image_input: bool = Field(
         default=False,
         description="Declare image input in sandbox sessions even without prompt images, for images read by tools.",
@@ -1581,7 +1590,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "reasoning": True,
                 "input": ["text"],
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
-                "compat": {"supportsUsageInStreaming": True},
+                "compat": {"supportsUsageInStreaming": True, **self.config.model_compat},
             }
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window

@@ -84,6 +84,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted

@@ -1350,6 +1350,19 @@ def test_generated_config_requests_streaming_usage_and_keeps_tools_direct() -> N
     assert cfg["models"]["providers"]["nemo"]["models"][0]["compat"] == {"supportsUsageInStreaming": True}
     # 2026.11.5 would otherwise hide MCP and other non-coding tools behind tool_search.
     assert cfg["tools"]["toolSearch"] is False
+
+
+def test_generated_model_entry_takes_configured_compat_flags() -> None:
+    agent = _make_agent(
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        model_compat={"requiresReasoningContentOnAssistantMessages": True},
+    )
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        cfg = agent._build_openclaw_config({})
+    assert cfg["models"]["providers"]["nemo"]["models"][0]["compat"] == {
+        "supportsUsageInStreaming": True,
+        "requiresReasoningContentOnAssistantMessages": True,
+    }
     agent.config.openclaw_config = {"tools": {"toolSearch": True}}
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         assert agent._build_openclaw_config({})["tools"]["toolSearch"] is True
