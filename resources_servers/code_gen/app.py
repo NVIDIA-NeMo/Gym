@@ -17,6 +17,7 @@ import base64
 import functools
 import json
 import logging
+import posixpath
 import zlib
 from asyncio import Lock, Semaphore
 from collections.abc import Awaitable, Callable
@@ -27,7 +28,12 @@ from weakref import WeakValueDictionary
 
 from lcb_integration.extraction_utils import LMStyle, extract_code
 from pydantic import BaseModel, Field, model_validator
-from sandbox_execution import check_assertions_in_sandbox, check_correctness_in_sandbox, task_deadline_s
+from sandbox_execution import (
+    DEFAULT_WORK_DIR,
+    check_assertions_in_sandbox,
+    check_correctness_in_sandbox,
+    task_deadline_s,
+)
 from task_data import AssertionTests, ResourceLimits
 
 from nemo_gym.config import get_global_config_dict
@@ -44,7 +50,9 @@ from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSeedSessionRequest,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
     VerifierMode,
     borrow,
@@ -130,13 +138,10 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     ray_enabled = False
-    # The verifier runs the candidate's code, so /verify runs only in a separate group: a fresh one with no network
-    # that the Environment Server starts right before /verify and lends it. "separate" is also the mode when a pairing
-    # leaves verifier.mode unset. "shared" would grade in the agent's group, with the agent's image, network and
-    # leftovers, and "none" would leave the sandbox to this server. A caller that lends no sandbox, such as a
-    # re-verification, gets a fresh sandbox of this server's own.
+    # The verifier runs the candidate's code, so its tests always run in a sandbox: a fresh group with no network that
+    # the Environment Server starts right before /verify, from the image sandbox_group() declares, and lends it; or,
+    # for a caller that lends none, such as a re-verification, a fresh sandbox of this server's own.
     verifier_mode: ClassVar[VerifierMode] = "separate"
-    supported_verifier_modes: ClassVar[frozenset[VerifierMode]] = frozenset({"separate"})
     config: CompCodingResourcesServerConfig
 
     def model_post_init(self, context):
@@ -145,6 +150,10 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         # One grade at a time per lent sandbox: a /verify the caller resent after a dropped connection waits for the
         # first instead of sharing the sandbox's CPU with it, which would turn per-test time limits into failures.
         self._lent_sandbox_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+
+    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+        """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
+        return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=posixpath.dirname(DEFAULT_WORK_DIR))
 
     def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
         """Provider config and sandbox metadata, resolved once from the global config."""
