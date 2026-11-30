@@ -1,7 +1,9 @@
 # AudioBench
 
 [AudioBench](https://github.com/AudioLLMs/AudioBench) (revision `85dcdb88c41e6ebb2bcb3ce19b15d061dfef9dba`) evaluates
-audio language models. By default all 63 test sets (240,701 samples) are prepared, one profile per test set:
+audio language models. It has 63 test sets (240,701 samples), one profile per test set. **By default `prepare()` fetches
+the 36 whose source terms are permissive or attribution-only** (see License); the 27 non-commercial, access-restricted or
+unclear-license test sets are opt-in: name them in `subsets`, or pass `subsets=all` for all 63:
 
 | Group | Test sets | Samples | Score |
 | --- | --- | --- | --- |
@@ -10,7 +12,7 @@ audio language models. By default all 63 test sets (240,701 samples) are prepare
 | Spoken math | Spoken-MQA short digit, long digit, single-step and multi-step reasoning (4 sets) | 2,269 | answer accuracy |
 | Judged | spoken QA and summarisation (cn_college_listen, dream_tts, slue_p2_sqa5, public_sg_speech_qa, spoken_squad, IMDA SQA and SDS parts 3-6), instruction following (alpaca_audio, openhermes_audio), audio scene and music (audiocaps, wavcaps, clotho_aqa and their QA sets, muchomusic, mmau_mini), emotion, gender and accent (iemocap, meld, voxceleb, IMDA AR and GR) (32 sets) | 57,598 | judge score |
 
-The full set is large (see Data), so a run usually narrows it. `subsets` (names, with or without `_test`) and
+The full set is large (see Data), so a run usually narrows it. `subsets` (names, with or without `_test`, or `all`) and
 `categories` (`judge`, `nonjudge`) select test sets and intersect when both are given, and
 `max_samples_per_profile` keeps only the first N samples of each selected test set (a profile is one test set; only
 those recordings are downloaded and written):
@@ -55,7 +57,8 @@ the GitHub README, CC BY 4.0 on Zenodo and in the paper).
 ungated repositories, so obtaining the source license is your responsibility), and 11 have no clear license** (29 are
 attribution-required and 7 permissive). Do not use results or prepared data commercially, or redistribute the data,
 without checking each source; narrow `subsets` to the test sets you may use, for example
-`[librispeech_test_clean,librispeech_test_other,common_voice_15_en_test,covost2_en_zh_test,aishell_asr_zh_test,spoken_squad_test]`.
+`[librispeech_test_clean,librispeech_test_other,common_voice_15_en_test,covost2_en_zh_test,aishell_asr_zh_test,spoken_squad_test]`;
+the default selection is exactly the permissive and attribution-required rows of the table below.
 The manifest records the union of these terms as an SPDX expression; `LicenseRef-SODL-1.0` is the Singapore Open Data
 License v1.0 (IMDA) and `LicenseRef-AudioBench-Dataset-Terms` stands for the access terms, academic-only statements
 and unlicensed sets in the table. The classes are a conservative reading of what the sources state, not legal advice.
@@ -136,16 +139,34 @@ Earnings and TED-LIUM recordings); these settings were not compared against a re
 
 ## Scoring
 
-Recognition and translation use the shared audio scorer, selected with `++eval_type=audiobench`, with normalization
-following AudioBench's published definition (the Earnings-21/22 profiles use the Whisper-normalizer snapshot AudioBench
-used); the metric is the one AudioBench declares per test set (WER also for Chinese, Thai and code-switched sets;
-BLEU with the target language's tokenizer for CoVoST 2). The recognition prompt of Earnings-21/22 is a seeded draw
-from transcription instructions written for this benchmark, so it differs from AudioBench's wording. Spoken-MQA
-scoring re-implements AudioBench's accuracy definition (the number after the last `The answer is`, compared as a
-number) and has not been compared with AudioBench's reported numbers.
+Recognition and translation use the shared audio scorer, selected with `++eval_type=audiobench`. All scores are computed
+on the original model output: no profile collapses repetitions before scoring (loop-cleaned scores, if wanted, are a
+separate auxiliary group of the `audio_eval` server, not part of these profiles). The metric is the one AudioBench
+declares per test set, and the normalization follows AudioBench's per-test-set preprocessing:
 
-**The judge prompt is a paraphrase.** Judged test sets are rated 0-5 by an LLM judge (3 or more counts as correct).
-The rubric follows AudioBench's, but the prompt text is reworded and not verified against AudioBench's own, so judged
+| Test sets | Normalization mode |
+| --- | --- |
+| AISHELL-1, SEAME (man, sge) | `audiobench_zh`: the English normalization, then every Han character is a word of its own (a one-character error in a 13-character reference is 1/13, not 100%) |
+| GigaSpeech 2 Thai | `audiobench_thai`: the unnormalized text segmented with the `newmm` tokenizer of `pythainlp` (pinned in the server's `pyproject.toml`; AudioBench does not pin it, so a different version can segment a few words differently) |
+| GigaSpeech 2 Vietnamese | `audiobench_vi`: lowercase, punctuation turned into spaces |
+| Earnings-21 and -22 | `audiobench_earnings`: the Whisper-normalizer snapshot AudioBench used |
+| all other recognition test sets | `audiobench`: Whisper English normalization, numerals spelled out, contractions expanded, bracketed text and fillers dropped |
+
+IMDA part 4 is normalized by AudioBench with its own English variant that is not reproduced here; it uses `audiobench`.
+Translation (CoVoST 2, all six directions) is scored with sacreBLEU's `flores101` tokenizer, as AudioBench does,
+for both the sentence scores and the corpus BLEU (the tokenizer downloads a SentencePiece model on first use; an empty
+hypothesis is scored as empty, where AudioBench substitutes the word `empty`). The recognition prompt of Earnings-21/22
+is a seeded draw from transcription instructions written for this benchmark, so it differs from AudioBench's wording.
+Spoken-MQA scoring re-implements AudioBench's accuracy definition (the number after the last `The answer is`, compared
+as a number) and has not been compared with AudioBench's reported numbers.
+
+**The judge prompts are paraphrases.** AudioBench has two judge rubrics, and each judged test set uses its own: 18 test
+sets are rated 0-5 (3 or more counts as correct) and 14 (`cn_college_listen_mcq`, `dream_tts_mcq`, `iemocap_emotion`,
+`iemocap_gender`, `imda_ar_dialogue`, `imda_ar_sentence`, `imda_gr_dialogue`, `imda_gr_sentence`, `meld_emotion`,
+`meld_sentiment`, `mmau_mini`, `muchomusic`, `voxceleb_accent`, `voxceleb_gender`) are rated 0 or 1, with no partial
+credit. A rating that is not an integer the rubric allows counts as 0 and as a reply without a parseable rating. For
+`alpaca_audio` and `openhermes_audio` the judge is asked what the speaker asked (`speech_instruction`), while the model
+is given the generic instruction. The prompt texts are reworded and not verified against AudioBench's own, so judged
 scores and the Earnings-21/22 WERs (different instruction text) are not comparable with the AudioBench paper or
 leaderboard unless verified for your judge. AudioBench's own judges are Llama-3-70B-Instruct and GPT-4o; ratings from
 different judges are not comparable.
@@ -164,12 +185,20 @@ Published as `audio/<profile>/pass@1/*` (profile `audiobench.<test set>`; Spoken
 | --- | --- |
 | `wer` | Corpus WER in percent (recognition test sets) |
 | `bleu` | Corpus BLEU (CoVoST 2) |
-| `accuracy` | Spoken-MQA exact-match accuracy in percent (the same number as `success_rate`) |
+| `accuracy` | Spoken-MQA exact-match accuracy in percent (the same number as `success_rate` for these test sets) |
 | `no_numeric_answer_rate` | Spoken-MQA: percent of answers without a number (a diagnostic; such answers count as wrong) |
-| `judge_score`, `success_rate` | Judged test sets: mean rating times 20, and percent of ratings of 3 or more |
-| `no_answer` | Half of the share of empty generations, as in the other audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `judge_score` | Judged test sets: mean rating scaled to 0-100 (rating times 20 on the 0-5 rubric, times 100 on the binary one) |
+| `success_rate` | Judged test sets: percent of judge replies with a parseable rating, as in AudioBench. For the other test sets it is the percent of samples counted correct by the scorer |
+| `judge_correct_rate` | Judged test sets: percent of ratings counted correct (3 or more on the 0-5 rubric, 1 on the binary one) |
+| `no_answer` | The share of empty generations, halved: the audio metrics keep the legacy half-rate scaling (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `substitutions`, `insertions`, `deletions`, `ref_words` | Recognition test sets: the corpus error counts behind `wer` |
+| `wer_macro` | Recognition test sets: mean of the per-sample WERs in percent |
+| `correct` | Percent of samples the scorer counts correct (recognition: WER below 50%; translation: sentence BLEU above 0.3; judged: judge-correct) |
+| `judge_correct`, `judge_rating` | Judged test sets: inherited names: `judge_correct` equals `judge_correct_rate`; `judge_rating` is the mean rating times 100 on the 0-5 scale (a binary rating is scaled by 5), so `judge_score` is the number to report |
+| `num_entries`, `avg_tokens`, `gen_seconds` | Number of samples, mean generated tokens, and generation time when the rows carry timestamps |
 
-The keys are not all in one unit (percent for `wer`, `accuracy`, `success_rate` and the rates; a 0-100 scale for `judge_score`).
+The keys are not all in one unit (percent for `wer`, `accuracy`, `success_rate`, `judge_correct_rate` and the rates; a
+0-100 scale for `judge_score` and `bleu`).
 
 ## Provenance
 
@@ -181,7 +210,7 @@ code, prompts and normalization tables in this benchmark are independent impleme
 ## Run
 
 ```bash
-gym eval prepare --benchmark audiobench   # all 63 test sets; add the arguments above to narrow it
+gym eval prepare --benchmark audiobench   # the 36 default test sets; add the arguments above to narrow or extend it
 ```
 
 then see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark)

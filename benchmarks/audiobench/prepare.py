@@ -5,8 +5,9 @@
 AudioBench (https://github.com/AudioLLMs/AudioBench, revision ``85dcdb88c41e6ebb2bcb3ce19b15d061dfef9dba``)
 evaluates audio language models on speech recognition, speech translation, spoken question answering and
 instruction following, spoken math, paralinguistics (emotion, gender, accent) and audio-scene/music understanding.
-Each test set lives in a Hugging Face dataset repository pinned below. By default all 63 are prepared, one
-profile per test set; ``subsets`` and ``categories`` narrow the selection. The parquet files are read in place
+Each test set lives in a Hugging Face dataset repository pinned below. By default the 36 test sets whose source terms
+are permissive or attribution-only are prepared, one profile per test set; the 27 with non-commercial, access-restricted
+or unclear terms are opt-in (name them in ``subsets``, or pass ``subsets=all``). ``categories`` narrows the selection. The parquet files are read in place
 through the Hugging Face file system (nothing is cached besides the written WAV files) and every test set is
 checked against its pinned row count. Audio is decoded and written as WAV files to ``data/audio/<subset>/``.
 """
@@ -172,6 +173,40 @@ AUTOMATIC_SUBSETS = {
 SUBSETS = {**JUDGE_SUBSETS, **AUTOMATIC_SUBSETS}
 CATEGORIES = ("judge", "nonjudge")
 
+# Test sets whose source terms are non-commercial, access-restricted or unclear (the classes of the README license
+# table). They are only prepared when named in ``subsets`` (or with ``subsets=all``).
+OPT_IN_SUBSETS = (
+    "alpaca_audio_test",
+    "audiocaps_qa_test",
+    "audiocaps_test",
+    "cn_college_listen_mcq_test",
+    "dream_tts_mcq_test",
+    "gigaspeech2_indo",
+    "gigaspeech2_thai",
+    "gigaspeech2_viet",
+    "gigaspeech_test",
+    "iemocap_emotion_test",
+    "iemocap_gender_test",
+    "meld_emotion_test",
+    "meld_sentiment_test",
+    "mmau_mini",
+    "muchomusic_test",
+    "openhermes_audio_test",
+    "public_sg_speech_qa_test",
+    "seame_dev_man",
+    "seame_dev_sge",
+    "spoken-mqa_long_digit",
+    "spoken-mqa_multi_step_reasoning",
+    "spoken-mqa_short_digit",
+    "spoken-mqa_single_step_reasoning",
+    "tedlium3_long_form_test",
+    "tedlium3_test",
+    "wavcaps_qa_test",
+    "wavcaps_test",
+)
+DEFAULT_SUBSETS = tuple(name for name in SUBSETS if name not in OPT_IN_SUBSETS)
+ALL_SUBSETS = "all"
+
 # The four Spoken-MQA test sets (spoken arithmetic; their answers are numbers scored by exact match).
 SPOKEN_MQA = {
     "spoken-mqa_short_digit": "arithmetic",
@@ -207,6 +242,40 @@ TRANSLATION_TARGETS = {
 # Test sets whose official metric is a corpus word error rate (the other automatic ones are Spoken-MQA accuracy
 # and BLEU).
 WER_SUBSETS = tuple(name for name in AUTOMATIC_SUBSETS if name not in SPOKEN_MQA and name not in TRANSLATION_TARGETS)
+# Test sets scored by AudioBench's binary judge rubric (0 wrong or refused, 1 correct); the other judged test sets use the
+# 0-5 rubric.
+BINARY_JUDGE_SUBSETS = (
+    "cn_college_listen_mcq_test",
+    "dream_tts_mcq_test",
+    "iemocap_emotion_test",
+    "iemocap_gender_test",
+    "imda_ar_dialogue",
+    "imda_ar_sentence",
+    "imda_gr_dialogue",
+    "imda_gr_sentence",
+    "meld_emotion_test",
+    "meld_sentiment_test",
+    "mmau_mini",
+    "muchomusic_test",
+    "voxceleb_accent_test",
+    "voxceleb_gender_test",
+)
+# The instruction of these two test sets is the generic "answer the audio" prompt; the judge is asked the question
+# the speaker spoke, which the dataset carries as ``speech_instruction``.
+SPEECH_INSTRUCTION_SUBSETS = ("alpaca_audio_test", "openhermes_audio_test")
+# AudioBench's WER normalization is chosen per test set: Han characters are separated for Chinese and the
+# Mandarin-English code-switched sets, Thai is segmented into words, Vietnamese is only lowercased and depunctuated, and
+# the Earnings sets use the Whisper snapshot AudioBench pinned. The others use the ``audiobench`` mode (IMDA part 4,
+# which upstream normalizes with its own English variant, included).
+NORMALIZATION_MODES = {
+    "aishell_asr_zh_test": "audiobench_zh",
+    "seame_dev_man": "audiobench_zh",
+    "seame_dev_sge": "audiobench_zh",
+    "gigaspeech2_thai": "audiobench_thai",
+    "gigaspeech2_viet": "audiobench_vi",
+    "earnings21_test": "audiobench_earnings",
+    "earnings22_test": "audiobench_earnings",
+}
 # Test sets whose instruction needs the answer options appended (AudioBench's ``Question:`` / ``Choices:`` layout).
 CHOICES_SUBSETS = ("cn_college_listen_mcq_test", "dream_tts_mcq_test", "muchomusic_test", "mmau_mini")
 
@@ -225,16 +294,21 @@ def select_subsets(
 ) -> tuple[str, ...]:
     """Normalize ``subsets`` (names, with or without the ``_test`` suffix) and ``categories`` to subset names.
 
-    Both accept a list or a comma-separated string; given together they intersect. The default is every subset.
+    Both accept a list or a comma-separated string; given together they intersect. Without ``subsets`` the default
+    test sets are selected (``DEFAULT_SUBSETS``: the permissive and attribution-only ones); ``subsets=all`` selects
+    all of them, and any test set can be named.
     """
 
-    selected = list(SUBSETS)
+    names = None
+    if subsets is not None:
+        names = [name.strip() for name in subsets.split(",")] if isinstance(subsets, str) else list(subsets)
+    everything = names == [ALL_SUBSETS]
+    selected = list(SUBSETS if names is not None else DEFAULT_SUBSETS)
     if categories is not None:
         wanted = audio_manifest.select(categories, CATEGORIES, "AudioBench categories")
         pool = {"judge": JUDGE_SUBSETS, "nonjudge": AUTOMATIC_SUBSETS}
         selected = [name for name in selected if any(name in pool[category] for category in wanted)]
-    if subsets is not None:
-        names = [name.strip() for name in subsets.split(",")] if isinstance(subsets, str) else list(subsets)
+    if names is not None and not everything:
         wanted = audio_manifest.select(
             [name if name in SUBSETS else f"{name}_test" for name in names if name], SUBSETS, "AudioBench subsets"
         )
@@ -320,7 +394,12 @@ def format_source_row(subset: str, sample: dict, index: int, audio_path: str, du
         reference = sample.get("reference", sample.get("answer", ""))
         task_type = "ASR" if subset in EARNINGS or subset in WER_SUBSETS else "unknown"
         if subset in TRANSLATION_TARGETS:
-            task_type = "Translation"
+            task_type = "AudioBenchTranslation"
+    judge_question = instruction
+    if subset in SPEECH_INSTRUCTION_SUBSETS:
+        judge_question = sample.get("speech_instruction")
+        if not isinstance(judge_question, str) or not judge_question.strip():
+            raise ValueError(f"{subset} sample {index} has no speech_instruction to ask the judge: {judge_question!r}")
     row = {
         "expected_answer": reference,
         "audio_path": [audio_path],
@@ -334,8 +413,11 @@ def format_source_row(subset: str, sample: dict, index: int, audio_path: str, du
         "subset_for_metrics": subset,
         "sample_id": index,
         "task_type": task_type,
-        "question": instruction,
+        # What the judge is asked; the model-facing prompt is the user message above.
+        "question": judge_question,
     }
+    if subset in JUDGE_SUBSETS:
+        row["judge_rubric"] = "binary" if subset in BINARY_JUDGE_SUBSETS else "scale5"
     if subset in TRANSLATION_TARGETS:
         row["extra_fields"] = {"tgt_lang": TRANSLATION_TARGETS[subset]}
     provenance = {
@@ -403,8 +485,9 @@ def prepare(
     """Download AudioBench's test sets and write the benchmark JSONL.
 
     Args:
-        subsets: Test-set names (a list or a comma-separated string; the ``_test`` suffix is optional). Default: all
-            63.
+        subsets: Test-set names (a list or a comma-separated string; the ``_test`` suffix is optional), or ``all``.
+            Default: the 36 test sets with permissive or attribution-only source terms; the other 27 (non-commercial,
+            access-restricted or unclear terms) are prepared only when named or with ``all``.
         categories: ``judge`` (scored by an LLM judge) and/or ``nonjudge`` (automatic metrics); intersected with
             ``subsets`` when both are given.
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
@@ -430,7 +513,7 @@ def prepare(
     prepared = audio_manifest.profile_rows(PROFILES, {profile_name(subset): sources(subset) for subset in selected})
 
     options = {
-        "subsets": None if selected == tuple(SUBSETS) else list(selected),
+        "subsets": None if selected == DEFAULT_SUBSETS else list(selected),
         "audio_root": audio_root,
         "max_samples_per_profile": max_samples_per_profile,
     }

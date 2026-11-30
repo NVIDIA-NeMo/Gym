@@ -8,8 +8,9 @@
 
 """AudioBench evaluator: the generic audio evaluator plus AudioBench's normalization modes and Spoken-MQA task.
 
-Importing this module registers the ``audiobench`` and ``audiobench_earnings`` normalization modes and the ``MathQA``
-task type with the generic audio evaluator; a profile selects it with ``++eval_type=audiobench``.
+Importing this module registers the ``audiobench``, ``audiobench_earnings``, ``audiobench_zh``, ``audiobench_thai`` and
+``audiobench_vi`` normalization modes and the ``MathQA`` and ``AudioBenchTranslation`` task types with the generic audio
+evaluator; a profile selects it with ``++eval_type=audiobench``.
 """
 
 import re
@@ -124,8 +125,36 @@ def _normalize_audiobench(text: str, *, earnings: bool = False, **kwargs: Any) -
     return _remove_non_speech_elements(text)
 
 
+_HAN_RUN_RE = re.compile(r"([一-鿿]+)")
+
+
+def _separate_han_characters(text: str) -> str:
+    """Put a space between the Han characters of a text, so that a word error rate counts characters."""
+    return "".join(" ".join(part) if _HAN_RUN_RE.fullmatch(part) else part for part in _HAN_RUN_RE.split(text))
+
+
+def _normalize_audiobench_han(text: str, **kwargs: Any) -> str:
+    """The ``audiobench`` normalization, then every Han character is a word of its own (Chinese, code-switched)."""
+    return _separate_han_characters(_normalize_audiobench(text))
+
+
+def _normalize_audiobench_thai(text: str, **kwargs: Any) -> str:
+    """Thai has no spaces between words: segment the unnormalized text with the ``newmm`` dictionary tokenizer."""
+    from pythainlp.tokenize import word_tokenize
+
+    return " ".join(word_tokenize(text, engine="newmm"))
+
+
+def _normalize_audiobench_vietnamese(text: str, **kwargs: Any) -> str:
+    """Lowercase, with every character that is neither alphanumeric nor whitespace turned into a space."""
+    return "".join(char if char.isalnum() or char.isspace() else " " for char in text.lower().strip())
+
+
 register_normalization_mode("audiobench", _normalize_audiobench)
 register_normalization_mode("audiobench_earnings", lambda text, **kwargs: _normalize_audiobench(text, earnings=True))
+register_normalization_mode("audiobench_zh", _normalize_audiobench_han)
+register_normalization_mode("audiobench_thai", _normalize_audiobench_thai)
+register_normalization_mode("audiobench_vi", _normalize_audiobench_vietnamese)
 
 
 SPOKEN_MQA_ANSWER_TRIGGERS = (
@@ -231,6 +260,31 @@ def _math_qa(sample: dict[str, Any], generation: str, config: AudioEvaluatorConf
 
 
 register_task_type("MathQA", _math_qa)
+
+# AudioBench scores every CoVoST 2 direction with sacreBLEU's ``flores101`` tokenizer, whatever the target language.
+TRANSLATION_BLEU_TOKENIZE = "flores101"
+
+
+def evaluate_translation_flores101(reference: str, hypothesis: str) -> dict[str, Any]:
+    """Sentence BLEU with the ``flores101`` tokenizer; ``bleu_tokenize`` carries it to the corpus BLEU."""
+    import sacrebleu
+
+    text, pred_text = reference.strip(), hypothesis.strip()
+    bleu = sacrebleu.sentence_bleu(pred_text, [text], tokenize=TRANSLATION_BLEU_TOKENIZE).score / 100.0
+    return {
+        "bleu": bleu,
+        "is_correct": bleu > 0.3,
+        "text": text,
+        "pred_text": pred_text,
+        "bleu_tokenize": TRANSLATION_BLEU_TOKENIZE,
+    }
+
+
+def _audiobench_translation(sample: dict[str, Any], generation: str, config: AudioEvaluatorConfig) -> dict[str, Any]:
+    return evaluate_translation_flores101(coerce_text_field(sample.get("expected_answer", "")), generation)
+
+
+register_task_type("AudioBenchTranslation", _audiobench_translation)
 
 
 class AudioBenchEvaluator(AudioEvaluator):
