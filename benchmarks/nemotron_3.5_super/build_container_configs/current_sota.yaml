@@ -9,6 +9,16 @@ slurm:
   mem: "0"
   container-mounts: ${oc.env:PWD}:${oc.env:PWD}
 
+gym:
+  repo: https://github.com/NVIDIA-NeMo/Gym
+  branch: bxyu/harness-benchmark-agnostic
+  # Host file mounted only during this build; it is not baked into the image.
+  env_yaml: ${oc.env:PWD}/env.yaml
+  skip_prepare: true
+  # Same argument format as run.args: multiple --config flags and CLI overrides.
+  args: |
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_20261118.yaml
+
 vllm:
   repo: https://github.com/bxyu-nvidia/vllm.git
   branch: bxyu/v0.32.0-dwdpnvfp4

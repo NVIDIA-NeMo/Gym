@@ -24,6 +24,39 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 from nemo_gym.config.global_config import get_global_config_dict
 
 
+class GymConfig(BaseNeMoGymCLIConfig):
+    """Install Gym in /opt/Gym_venv and prefetch server environments in /opt/uv_venvs.
+
+    args accepts the same argv list or shell-style string as run.args. Config paths
+    are relative to the fetched /opt/Gym checkout. env_yaml is a host file mounted
+    at /opt/Gym/env.yaml for this build stage only; its contents are not copied.
+    """
+
+    repo: str = "https://github.com/NVIDIA-NeMo/Gym"
+    branch: str = "main"
+    args: list[str] = Field(min_length=1)
+    env_yaml: Path | None = None
+    skip_prepare: bool = False
+
+    @field_validator("args", mode="before")
+    @classmethod
+    def parse_args(cls, value: object) -> object:
+        """Accept quoted CLI arguments and line continuations without shell expansion."""
+        if isinstance(value, str):
+            return split(value.replace("\\\n", ""))
+        return value
+
+    @field_validator("env_yaml")
+    @classmethod
+    def validate_env_yaml(cls, value: Path | None) -> Path | None:
+        """Resolve the host mount source and reject Pyxis mount delimiters."""
+        if value is not None:
+            value = value.expanduser().resolve()
+            if any(character in str(value) for character in (":", ",", "\0", "\n")):
+                raise ValueError("gym.env_yaml cannot contain colons, commas, NUL bytes, or newlines")
+        return value
+
+
 class FlashInferConfig(BaseNeMoGymCLIConfig):
     repo: str
     branch: str
@@ -150,6 +183,7 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
             "Applies to --run and --run-only; run.env takes precedence. Builds and warmup use slurm."
         ),
     )
+    gym: GymConfig | None = None
     vllm: Optional[VLLMConfig] = None
     flashinfer: Optional[FlashInferConfig] = None
     mooncake: Optional[MooncakeConfig] = None
@@ -286,6 +320,100 @@ class BaseBuilder(BaseModel):
         head_sha = matches[0][0]
         print(f"Preflight git repo for {repo} @ {branch} found commit SHA {head_sha}")
         return head_sha
+
+
+class GymBuilder(BaseBuilder):
+    """Install the Gym checkout and the configured servers without starting services."""
+
+    config: GymConfig
+    _head_sha: str | None = PrivateAttr(default=None)
+
+    async def perform_preflight_checks(self) -> None:
+        """Check the optional host mount and pin the requested source branch."""
+        self._head_sha = None
+        if self.config.env_yaml is not None and not self.config.env_yaml.is_file():
+            raise FileNotFoundError(f"Gym build env.yaml not found: {self.config.env_yaml}")
+        self._head_sha = await self._preflight_check_git_repo(self.config.repo, self.config.branch)
+
+    def get_srun_command_str(self) -> str:
+        """Build in Gym's own venv, preserving untracked files in an existing checkout."""
+        if self._head_sha is None:
+            raise RuntimeError("Run Gym preflight checks before generating the build command")
+
+        script = dedent(
+            r"""
+            set -Eeuo pipefail
+            export UV_LINK_MODE=hardlink
+            export DEBIAN_FRONTEND=noninteractive
+            python3 -m pip install --upgrade 'uv==0.13.8'
+            hash -r
+            uv --version
+            uv pip install --system fastokens==0.3.1
+            apt-get update
+            apt-get install -y --no-install-recommends git
+            rm -rf /var/lib/apt/lists/*
+
+            cd /opt
+            uv venv --allow-existing --python 3.13.14 Gym_venv
+            source Gym_venv/bin/activate
+            # A mounted env.yaml may already make /opt/Gym nonempty. Reuse the
+            # checkout without deleting untracked or mounted configuration files.
+            mkdir -p Gym
+            cd Gym
+            git init
+            if git remote get-url origin >/dev/null 2>&1; then
+                git remote set-url origin "$GYM_REPO"
+            else
+                git remote add origin "$GYM_REPO"
+            fi
+            git fetch origin "$GYM_HEAD_SHA"
+            git checkout --detach FETCH_HEAD
+            test "$(git rev-parse HEAD)" = "$GYM_HEAD_SHA"
+
+            uv sync --active --extra all
+            # TODO before merge: enable the inference-metrics extra in all and refresh component lockfiles,
+            # then remove this explicit install.
+            uv pip install --python /opt/Gym_venv/bin/python 'prometheus-client>=0.23.1'
+
+            if [[ "$GYM_SKIP_PREPARE" == 0 ]]; then
+                gym eval prepare +num_prepare_benchmark_processes=4 "$@"
+            fi
+            # Install every configured server, including environment servers,
+            # without starting services or making model calls.
+            gym env prefetch "$@" ++uv_venv_dir=/opt/uv_venvs
+            """
+        ).lstrip()
+        # Gym always owns this interpreter, independently of python_executable
+        # used to select an existing vLLM worker venv for the other build stages.
+        return join(["bash", "-c", script, "gym-build", *self.config.args])
+
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, str]:
+        """Pass only source and preparation settings to the build step."""
+        if self._head_sha is None:
+            raise RuntimeError("Run Gym preflight checks before generating the build environment")
+        return {
+            "GYM_REPO": self.config.repo,
+            "GYM_HEAD_SHA": self._head_sha,
+            "GYM_SKIP_PREPARE": str(int(self.config.skip_prepare)),
+        }
+
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, str | bool]:
+        """Reuse build resources and mount env.yaml alongside any shared build mounts."""
+        options: dict[str, str | bool] = {
+            "job-name": "build-gym",
+            "nodes": "1",
+            "ntasks": "1",
+            "segment": "1",
+            "time": str(container_config.slurm.get("time", "01:00:00")),
+            "container-image": str(container_config.output_container_fpath),
+            "no-container-mount-home": True,
+            "container-save": str(container_config.output_container_fpath),
+        }
+        if self.config.env_yaml is not None:
+            mounts = container_config.slurm.get("container-mounts", "")
+            env_mount = f"{self.config.env_yaml}:/opt/Gym/env.yaml:x-create=file"
+            options["container-mounts"] = f"{mounts},{env_mount}" if mounts else env_mount
+        return options
 
 
 class FlashInferBuilder(BaseBuilder):
@@ -977,6 +1105,8 @@ class BuildContainerHelper(BaseModel):
 
     async def run(self) -> None:
         builders: list[BaseBuilder] = []
+        if self.config.gym is not None:
+            builders.append(GymBuilder(config=self.config.gym, log_file=self.config.log_file))
         if self.config.vllm is not None:
             builders.append(VLLMBuilder(config=self.config.vllm, log_file=self.config.log_file))
         if self.config.flashinfer is not None:

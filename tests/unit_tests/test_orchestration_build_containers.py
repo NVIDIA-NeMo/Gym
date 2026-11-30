@@ -31,6 +31,7 @@ from nemo_gym.orchestration.build_containers import (
     CommandOutput,
     FlashInferBuilder,
     FlashInferConfig,
+    GymConfig,
     MooncakeBuilder,
     MooncakeConfig,
     RunConfig,
@@ -998,12 +999,14 @@ async def test_overwrite_rejects_invalid_destination_without_cleanup(container_c
 
 
 @pytest.mark.parametrize(
-    "failed_stage", [None, "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
+    "failed_stage",
+    [None, "build-gym", "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"],
 )
 async def test_container_stage_order_and_cleanup(container_config, tmp_path, monkeypatch, capsys, failed_stage):
     ticks = iter(range(0, 100, 5))
     monkeypatch.setattr(build_containers, "perf_counter", lambda: next(ticks))
     container_config.input_container_fpath.write_text("base")
+    container_config.gym = GymConfig(args="--config benchmark.yaml", skip_prepare=True)
     container_config.vllm = VLLMConfig(repo="vllm", branch="dev", version="0.32.0", precompiled_wheel_commit="b" * 40)
     container_config.flashinfer = FlashInferConfig(repo="fi", branch="dev", invalidate_modules=[], cpus_per_task=64)
     container_config.vllm_router = VLLMRouterConfig(repo="router", branch="dev", cpus_per_task=16)
@@ -1034,7 +1037,7 @@ async def test_container_stage_order_and_cleanup(container_config, tmp_path, mon
 
     monkeypatch.setattr(BuildContainerHelper, "_warmup_container", warmup)
     helper = BuildContainerHelper(config=container_config)
-    expected_stages = ["build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
+    expected_stages = ["build-gym", "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
     if failed_stage:
         with pytest.raises(RuntimeError, match="Command failed"):
             await helper.run()
@@ -1051,6 +1054,7 @@ async def test_container_stage_order_and_cleanup(container_config, tmp_path, mon
     output = capsys.readouterr().out
     assert "1. [Copy container] Completed in 5.0s" in output
     labels = {
+        "build-gym": "Gym",
         "build-vllm": "VLLM",
         "build-flashinfer": "FlashInfer",
         "build-vllm-router": "VLLMRouter",
