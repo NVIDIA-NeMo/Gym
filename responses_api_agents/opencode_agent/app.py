@@ -195,6 +195,7 @@ _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
 _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
+_ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
 # A lost connection in an error OpenCode could not classify itself.
@@ -2568,10 +2569,44 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return output
 
     @staticmethod
+    def _usage_infos(export: dict[str, Any]) -> list[tuple[str | None, dict[str, Any]]]:
+        """The ID and info for each root or subagent message included in the usage sum.
+
+        The entries in ``usage_messages`` have no IDs, but they correspond to ``activation_message_ids`` in the same
+        order."""
+        if "usage_messages" not in export:
+            return [(message.get("id"), message["info"]) for message in export.get("messages", [])]
+        infos = export["usage_messages"]
+        ids = export.get("activation_message_ids")
+        if not isinstance(ids, list) or len(ids) != len(infos):
+            ids = [None] * len(infos)
+        return list(zip(ids, infos))
+
+    @staticmethod
+    def _stopped_before_usage(info: dict[str, Any]) -> bool:
+        """Whether an assistant message's step was stopped before OpenCode stored its usage.
+
+        OpenCode creates each assistant message with zero counters. It writes the step's usage and ``finish`` field at
+        the step's ``step-finish`` event, which comes after the step's tools return. When a session is stopped during
+        a step (for example, by the agent timeout), the message has no ``finish`` field. If the process was killed,
+        the message also lacks ``time.completed``; if OpenCode cleaned up, the message has a ``MessageAbortedError``.
+        In either case, its zero counters are placeholders, whether or not its model call returned."""
+        if info.get("role") != "assistant" or info.get("finish") is not None:
+            return False
+        error = info.get("error")
+        if isinstance(error, dict):
+            return error.get("name") == _ABORTED_MESSAGE_ERROR
+        time = info.get("time")
+        return isinstance(time, dict) and time.get("completed") is None
+
+    @staticmethod
     def _session_usage(export: dict[str, Any]) -> NeMoGymResponseUsage | None:
         # OpenCode 1.17.11 getUsage subtracts cache from input and reasoning from output.
         # Restore inclusive OpenAI counters across the root and subagent model turns.
-        infos = export.get("usage_messages", [message["info"] for message in export.get("messages", [])])
+        infos = [info for _, info in OpenCodeAgent._usage_infos(export)]
+        # A stopped step has no stored usage, so a sum over the other messages could undercount the session.
+        if any(OpenCodeAgent._stopped_before_usage(info) for info in infos):
+            return None
         usages = []
         missing_usage = False
         for info in infos:
@@ -3425,6 +3460,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             try:
                 output = self._session_output(export, observations)
                 usage = self._session_usage(export)
+                # The response usage is unknown because OpenCode never stored the usage of these steps.
+                for message_id, info in self._usage_infos(export):
+                    if self._stopped_before_usage(info):
+                        detail = "step stopped before OpenCode stored its usage"
+                        observations.gaps.append(
+                            ObservationGap(
+                                code="model_call_usage_unavailable",
+                                detail=f"{message_id}: {detail}" if message_id else detail,
+                            )
+                        )
                 if (
                     usage is None
                     or usage.input_tokens_details.cached_tokens is None

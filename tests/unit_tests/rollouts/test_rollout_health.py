@@ -2799,6 +2799,17 @@ def test_usage_still_reports_incorrect_invocation_total(tmp_path: Path) -> None:
     }
 
 
+def test_a_rollout_without_response_usage_leaves_the_token_comparison_unobserved(tmp_path: Path) -> None:
+    # An agent that cannot determine its usage reports none, along with a gap, rather than a partial sum. The captured
+    # calls still have token counts, but there is nothing to compare them against.
+    record = _record(0, 0)
+    record["ng_trajectory"]["gaps"] = [{"code": "model_call_usage_unavailable", "detail": "msg_2: step stopped"}]
+    calls = [_call(), _call(model_call_id="c2", response_id="r2", tokens_in=5, tokens_out=3)]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
+
+
 def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
     from nemo_gym.config.config_types import ConfigError
 
