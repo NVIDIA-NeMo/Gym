@@ -32,8 +32,7 @@ from typing import Any, ClassVar, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from nemo_gym.core import NeMoGymResponse
-from nemo_gym.core.failure_kinds import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, NeMoGymResponse
 from nemo_gym.metrics import compute_pass_majority_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
