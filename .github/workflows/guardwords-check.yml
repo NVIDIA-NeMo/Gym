@@ -18,7 +18,10 @@ name: Guardwords check
 on:
   push:
     branches:
-      - "pull-request/**"
+      - "pull-request/[0-9]+"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   contents: read
@@ -27,32 +30,69 @@ permissions:
 jobs:
   pr_info:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      base_sha: ${{ fromJSON(steps.pr.outputs.pr-info).base.sha }}
-      head_sha: ${{ github.sha }}
-      pr_number: ${{ fromJSON(steps.pr.outputs.pr-info).number }}
+      base_sha: ${{ steps.verify.outputs.base_sha }}
+      pr_number: ${{ steps.verify.outputs.pr_number }}
     steps:
-      - name: Check out Gym mirror
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Get pull request details
-        id: pr
-        uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
-
-      - name: Verify mirror commit
+      - name: Verify approved mirror and select scan range
+        id: verify
+        shell: bash
         env:
-          PR_HEAD_SHA: ${{ fromJSON(steps.pr.outputs.pr-info).head.sha }}
-        run: test "$PR_HEAD_SHA" = "$GITHUB_SHA"
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$QUEUE_BASE_REF" == refs/heads/main && "$QUEUE_HEAD_SHA" == "$GITHUB_SHA" ]]
+            [[ "$GITHUB_REF_NAME" =~ ^gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9a-f]{40}$ ]]
+          else
+            [[ "$GITHUB_REF_NAME" =~ ^pull-request/([1-9][0-9]*)$ ]]
+          fi
+          number=${BASH_REMATCH[1]}
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq '[.base.ref, .base.sha, .head.sha] | @tsv')
+          IFS=$'\t' read -r target base head <<< "$refs"
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            mirror=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/pull-request/$number" --jq '.object.sha')
+            if [[ "$target" != main || "$mirror" != "$head" ]]; then
+              echo "::error::The queued pull request must target main and match its approved mirror."
+              exit 1
+            fi
+            base=$QUEUE_BASE_SHA
+            number=0
+          else
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "::error::The pushed mirror does not match the pull request head."
+              exit 1
+            fi
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          printf 'base_sha=%s\npr_number=%s\n' "$base" "$number" | tee -a "$GITHUB_OUTPUT"
 
   guardwords-check:
     needs: pr_info
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_guardwords_check.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
     with:
       base-sha: ${{ needs.pr_info.outputs.base_sha }}
-      head-sha: ${{ needs.pr_info.outputs.head_sha }}
+      head-sha: ${{ github.sha }}
       pr-number: ${{ fromJSON(needs.pr_info.outputs.pr_number) }}
     secrets:
       GUARDWORDS_DEPLOY_KEY: ${{ secrets.GUARDWORDS_DEPLOY_KEY }}
+
+  guardwords-required:
+    name: Guardwords required
+    if: ${{ always() }}
+    needs: [pr_info, guardwords-check]
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require successful verification and scan
+        env:
+          VERIFICATION: ${{ needs.pr_info.result }}
+          SCAN: ${{ needs.guardwords-check.result }}
+        run: |
+          echo "Verification=$VERIFICATION scan=$SCAN"
+          test "$VERIFICATION" = success && test "$SCAN" = success
