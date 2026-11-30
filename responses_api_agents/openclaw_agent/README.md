@@ -43,6 +43,23 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
+OpenClaw removes `<think>` tags from an assistant reply before it returns the reply on later requests. It
+returns reasoning that arrived in a separate field (`reasoning_content`) instead. Gym's `vllm_model` sends a
+reasoning model's reasoning inline, as `<think>` tags, unless told otherwise, so by default the model never sees
+its earlier reasoning in an OpenClaw session. Set `separate_reasoning_in_chat_replies: true` on that model
+server to give OpenClaw the reasoning in the field it returns:
+
+```yaml
+policy_model:
+  responses_api_models:
+    vllm_model:
+      uses_reasoning_parser: true
+      separate_reasoning_in_chat_replies: true
+```
+
+The model's chat template must keep the returned reasoning too. For Super templates that default to dropping
+historical thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the same server.
+
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
 `extra_args`, `env`, and `concurrency` now use class defaults unless overridden.
