@@ -80,14 +80,14 @@ driver:
           responses_api_models:
             vllm_model: service:judge
 
-        # Dict form: `service:NAME.field` fills one value. Fields: url, host, port, model, key.
+        # Dict form: `service:NAME.field` fills one value. Fields: url, host, port, model, api_key.
         # Use it to wire a server the benchmark config does not declare, or one with extra settings.
         extra_grader:
           responses_api_models:
             openai_model:
               openai_base_url: service:hosted_grader.url
               openai_model: service:hosted_grader.model
-              openai_api_key: service:hosted_grader.key
+              openai_api_key: service:hosted_grader.api_key
 
 job:
   output_path: /shared/gym-jobs

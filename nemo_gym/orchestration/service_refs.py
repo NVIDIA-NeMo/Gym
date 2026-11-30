@@ -20,18 +20,25 @@ the config and substitutes them.
 """
 
 import re
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 
 SERVICE_REF_PREFIX = "service:"
-# Server type -> the (url, model, key) field names that `service:NAME` fills in.
+# Server type -> the (url, model, api_key) field names that `service:NAME` fills in.
 SERVER_TYPE_FIELDS = {
     "vllm_model": ("base_url", "model", "api_key"),
     "openai_model": ("openai_base_url", "openai_model", "openai_api_key"),
 }
-SERVICE_FIELDS = ("url", "host", "port", "model", "key")
+# (server type, URL field) -> whether the field takes a list of URLs. A pair not listed here is unknown: submit
+# does not read the model servers' configs, so it cannot tell.
+URL_FIELD_TAKES_LIST = {
+    ("vllm_model", "base_url"): True,
+    ("openai_model", "openai_base_url"): False,
+}
+SERVICE_FIELDS = ("url", "host", "port", "model", "api_key")
 # Placeholder for clients that require a key; neither vLLM nor a declarative service supplies one.
 PLACEHOLDER_KEY = "dummy"  # pragma: allowlist secret
 
@@ -50,7 +57,7 @@ class ServiceAccessors:
     host: str
     port: str
     model: str
-    key: str = PLACEHOLDER_KEY
+    api_key: str = PLACEHOLDER_KEY
     host_deferred: bool = False
 
 
@@ -61,7 +68,7 @@ def resolve_service_refs(run: dict[str, Any], services: Mapping[str, Any]) -> tu
     what was submitted. `services` maps names to configs; those that serve a model have `accessors(name)`.
     """
     deferred: set[str] = set()
-    return _resolve(run, services, deferred), deferred
+    return _resolve(run, services, deferred, parent=None), deferred
 
 
 def check_host_var_collisions(deferred: set[str]) -> None:
@@ -77,11 +84,13 @@ def check_host_var_collisions(deferred: set[str]) -> None:
         by_var[var] = name
 
 
-def _resolve(run: dict[str, Any], services: Mapping[str, Any], deferred: set[str]) -> dict[str, Any]:
+def _resolve(
+    run: dict[str, Any], services: Mapping[str, Any], deferred: set[str], parent: str | None
+) -> dict[str, Any]:
     resolved: dict[str, Any] = {}
     for key, value in run.items():
         if isinstance(value, dict):
-            resolved[key] = _resolve(value, services, deferred)
+            resolved[key] = _resolve(value, services, deferred, parent=key)
         elif isinstance(value, str) and value.startswith(SERVICE_REF_PREFIX):
             name, _, field = value[len(SERVICE_REF_PREFIX) :].partition(".")
             accessors = _accessors(name, services)
@@ -90,10 +99,13 @@ def _resolve(run: dict[str, Any], services: Mapping[str, Any], deferred: set[str
             if field:
                 if field not in SERVICE_FIELDS:
                     raise ValueError(f"'{value}': unknown field '{field}' (one of {', '.join(SERVICE_FIELDS)}).")
+                if field == "url" and parent is not None:
+                    _check_url_count(value, parent, key, accessors.url)
                 resolved[key] = getattr(accessors, field)
             elif key in SERVER_TYPE_FIELDS:
                 url_field, model_field, key_field = SERVER_TYPE_FIELDS[key]
-                resolved[key] = {url_field: accessors.url, model_field: accessors.model, key_field: accessors.key}
+                _check_url_count(value, key, url_field, accessors.url)
+                resolved[key] = {url_field: accessors.url, model_field: accessors.model, key_field: accessors.api_key}
             else:
                 raise ValueError(
                     f"'{value}' is under '{key}', which is not a server type "
@@ -102,6 +114,25 @@ def _resolve(run: dict[str, Any], services: Mapping[str, Any], deferred: set[str
         else:
             resolved[key] = value
     return resolved
+
+
+def _check_url_count(reference: str, server_type: str, url_field: str, url: str | list[str]) -> None:
+    """One address fits any field. Several (a `server_per_node` service) need a field that takes a list: a pair known
+    not to is an error, and an unknown pair passes through with a warning, since a mismatch then fails when Gym starts."""
+    if isinstance(url, str) or len(url) < 2:
+        return
+    takes_list = URL_FIELD_TAKES_LIST.get((server_type, url_field))
+    if takes_list is False:
+        raise ValueError(
+            f"'{reference}' has {len(url)} URLs, and {server_type}.{url_field} takes one. "
+            "Use a server type whose URL field takes a list, or bind a service that has a single address."
+        )
+    if takes_list is None:
+        warnings.warn(
+            f"'{reference}' binds {len(url)} URLs to {server_type}.{url_field}, a field submit cannot verify takes a "
+            "list. If it takes one URL, the run fails when Gym starts.",
+            stacklevel=2,
+        )
 
 
 def _accessors(name: str, services: Mapping[str, Any]) -> ServiceAccessors:
