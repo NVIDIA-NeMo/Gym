@@ -505,6 +505,7 @@ _MCP_PROBE_TIMEOUT_SECONDS = 120
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+_CONTEXT_WINDOW_EXCEEDED = re.compile(r"Context window exceeded: estimated input .+ leaves only .+")
 _PROBE_LIMIT = re.compile(r"probe exceeded [0-9.]+ s")
 # Bootstrap failures before OpenClaw starts, as the runner or interpreter reports them in output.log.
 _BOOTSTRAP = (
@@ -738,7 +739,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
-        if context_overflow:
+        if context_overflow or (
+            native_result.get("stopReason") == "error" and _CONTEXT_WINDOW_EXCEEDED.fullmatch(message)
+        ):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") in {"error", "aborted"}:
             if message in {"Connection error.", "terminated"} or re.fullmatch(
@@ -1436,6 +1439,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         terminal_result = context_error if context_error is not None else last
         if context_error is not None:
             error = error or str(context_error.get("message") or "OpenClaw context overflow")
+        elif isinstance(envelope_error, dict) and self.classify_outcome(last).failure_kind == MODEL_CONTEXT_LIMIT:
+            # The CLI can recover from an overflow and fail later. Its final
+            # structured error wins when it reports a different cause.
+            final_message = envelope_error.get("message")
+            if isinstance(final_message, str) and final_message and final_message != last.get("errorMessage"):
+                terminal_result = envelope_error
+                error = error or final_message
         if last.get("stopReason") == "error" or (
             last.get("stopReason") == "aborted" and not (result and result["timed_out"])
         ):
@@ -1443,6 +1453,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if result and result["return_code"] and not result["timed_out"]:
             stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
             error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
+        if error and self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT:
+            # An error payload in the CLI envelope is a diagnostic, not generated
+            # assistant text. Only transcript content can survive this outcome.
+            if output is fallback:
+                output = []
         incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
