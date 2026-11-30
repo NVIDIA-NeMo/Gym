@@ -96,7 +96,7 @@ from nemo_gym.orchestration.jobs import (
     utc_timestamp,
 )
 from nemo_gym.orchestration.plan import Plan
-from nemo_gym.orchestration.planner import plan_slurm
+from nemo_gym.orchestration.planner import plan_lines, plan_slurm, warn_idle_gpus
 from nemo_gym.orchestration.services import DeclarativeServiceConfig, VllmPDServiceConfig
 from nemo_gym.utils.gym_commit import installed_gym_commit
 
@@ -165,6 +165,9 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         submission_env = _submission_env_exports(compute) if not dry_run else []
         benchmark_names = list(config.driver.benchmarks)
         _validate_benchmark_names(benchmark_names)
+        # Planning fails on a port two components both claim, before anything is staged, copied or queued.
+        plan = plan_slurm(config, compute)
+        warn_idle_gpus(plan)
         # The remote lookup overlaps the other validation, staging, the SSH connect and the mount
         # check; it is joined before anything is copied or queued, so a bad ref still fails first.
         pool = ThreadPoolExecutor(max_workers=1)
@@ -205,7 +208,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     benchmark_names,
                     output,
                     planned_log_sources(config, compute),
-                    plan_slurm(config, compute),
+                    plan,
                 )
                 record.environment = self.submission_environment(
                     config,
@@ -387,6 +390,8 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
 
     def _dry_run(self, config: SubmitConfig, compute: SlurmComputeConfig, remote_run_dir: Path) -> None:
         print(f"[dry-run] remote run dir: {remote_run_dir}")
+        print("[dry-run] plan (allocation node indexes):")
+        print("\n".join(f"  {line}" for line in plan_lines(plan_slurm(config, compute))))
         for name, benchmark in config.driver.benchmarks.items():
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
             print(f"\n{'=' * 60}")

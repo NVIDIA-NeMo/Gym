@@ -46,7 +46,7 @@ Every deployed service takes the fields below, plus those of its type.
 | --- | --- | --- |
 | `container` | required | Container image the service runs in (`srun --container-image`). |
 | `placement` | the only compute resource | Name of the `compute` entry to run on. Filled in automatically; there can only be one compute resource. |
-| `node_pool` | `null` | Name of a pool in the compute's `node_pools`. Pins the service to that pool's nodes. `null` means the whole allocation. See [Node pools](#node-pools). |
+| `node_pool` | `null` | Name of a pool in the compute's `node_pools`. An optional pin: the service is only placed on that pool's nodes. `null` means any node with room. See [Node pools](#node-pools) and [Placement](#placement). |
 | `health_check` | see per type | `path` (default `/health`), `port`, and `timeout_seconds` (default `60`), and `start` (`with_components`, the default, or `after_components`). The job waits for this endpoint before starting the driver, polling every 5 seconds. On a service with components (`vllm_pd`), `after_components` makes the router's own step wait for each tier's health check before it starts; use it when the router fails if its backends are not up yet. |
 | `env` | `{}` | Environment for the service. See [env values](#env-values). |
 | `mounts` | `[]` | Pyxis bind mounts, each `src`, `src:dst`, or `src:dst:flags` (for example `/data:/data:ro`). Source paths are checked for existence before anything is copied. |
@@ -79,7 +79,7 @@ Prefill/decode disaggregated vLLM: two vLLM tiers behind a `vllm-router`. A sing
 | --- | --- | --- |
 | `container`, `model`, `served_model_name` | `container` and `model` required | Inherited by both tiers unless a tier sets its own. |
 | `port` | `8000` | The router's port. Prefill defaults to `port + 1` and decode to `port + 2`. |
-| `prefill`, `decode` | required | A `vllm` service definition for each tier. Each tier needs its own `node_pool`. |
+| `prefill`, `decode` | required | A `vllm` service definition for each tier. A tier may set a `node_pool`; without one the planner places it (every pool needs `gpus_per_node` for that). |
 | `server_per_node` | `false` | Run an independent server on every node of each tier instead of one data-parallel engine across them. The router then lists each node as an endpoint. Set on the `vllm_pd` entry, not on a tier. |
 | `nixl_side_channel_port` | `5600` | Prefill's NIXL side-channel port. Decode uses this plus 1. Set on the `vllm_pd` entry, not on a tier. |
 | `prefill_policy`, `decode_policy` | `cache_aware` | Router routing policies. |
@@ -160,8 +160,24 @@ to the job; an explicit `--export=NONE` prevents that inheritance.
 | `partition` | required | Slurm partition. |
 | `nodes` | `1` | Number of nodes in the pool. |
 | `ntasks_per_node` | `1` | Tasks per node. |
-| `gpus_per_node` | `null` | GPUs per node (`--gpus-per-node`). Also used to size and check vLLM deployments. |
+| `gpus_per_node` | `null` | GPUs per node (`--gpus-per-node`). When every pool sets it, the planner packs services onto nodes by GPU demand (see [Placement](#placement)). |
 | `extra_args` | `{}` | Extra `#SBATCH` directives, written without leading dashes. |
+
+### Placement
+
+When every pool sets `gpus_per_node`, submit plans where each component runs before anything is staged:
+
+- **Biggest first.** GPU services are placed in order of the GPUs they ask for (`tensor_parallel_size x pipeline_parallel_size x number_of_instances`), ties by declaration order.
+- **Sharing a node.** A service that fits on one node takes the lowest free GPU ids of the first node with room, so several services can share a node. A service that shares its node sees only its GPUs: the step sets `CUDA_VISIBLE_DEVICES`, unless the service sets it itself. A service that fills its node is not restricted.
+- **Spanning nodes.** A service that does not fit one node takes whole free nodes and claims every GPU of them. Its pipeline stages span the nodes; a tensor-parallel group never does.
+- **A pin.** `node_pool` restricts the candidate nodes to that pool. Without it a service goes wherever there is room.
+- **Zero-GPU components** (the `vllm_pd` router, the driver, the telemetry collector) go on the driver's node: the policy's first node, or the allocation's first when the policy is a router.
+- **Ports.** Ports share one namespace per node, whatever the field is called. Two components that claim one port of a node, or one that claims a port the collector or the metrics exporters hold, fail the submit and name both. The data-parallel RPC port counts only for ranks that span nodes.
+- **Idle GPUs** are reported once, from the plan.
+
+Without `gpus_per_node` on every pool, a service takes the nodes it always has: its whole pool when pinned, every node of the allocation for a vLLM service that is not.
+
+`gym eval submit --dry-run` prints the plan, `job.sh` carries it as comments, the job log prints it with real hostnames when the job starts, and `plan.yaml` in the run directory records it.
 
 A benchmark is **one** Slurm job. Pools do not create separate Slurm requests; they divide the one allocation between services. The job requests the sum of every pool's `nodes`, and pool `i` owns the contiguous node range after all pools before it, in declaration order. Because Slurm takes one value per job, pools must agree on `partition`, `ntasks_per_node`, and `gpus_per_node`, and may not set the same `extra_args` key to different values. Disagreement is an error.
 
@@ -362,7 +378,7 @@ Schema validation runs when the config is composed, before anything is rendered 
 - **One compute resource.** More than one is rejected. A service's `placement` must name it.
 - **Node pool references.** A service's `node_pool`, and every pool in a ray service's `node_pools`, must exist in the compute's `node_pools`.
 - **Tier name collisions.** A `vllm_pd` service `X` deploys `X-prefill` and `X-decode`; `services` must not already contain those names.
-- **Prefill/decode tiers** each need a `node_pool`, must use different `data_parallel_rpc_port` values, and with `server_per_node` must have `number_of_instances: 1`. The router, if pinned, must be pinned to the first pool, since the driver reaches it over localhost on the first node.
+- **Prefill/decode tiers** need a `node_pool` only when a pool does not set `gpus_per_node` (otherwise the planner places them), must use different `data_parallel_rpc_port` values, and with `server_per_node` must have `number_of_instances: 1`. The router, if pinned, must be pinned to the first pool, since the driver reaches it over localhost on the first node.
 - **vLLM GPU footprint** (when pools declare `gpus_per_node`). A tensor-parallel group must share one node: `tensor_parallel_size` above `gpus_per_node` is an error (use `pipeline_parallel_size` to span nodes). The GPUs a service needs are compared with what it can use. Too few is an error that names the footprint; too many is a warning that GPUs would idle. The calculation depends on the deployment shape:
   - single node: `tensor_parallel_size x pipeline_parallel_size x number_of_instances` against one node's GPUs;
   - one instance across nodes: `tensor_parallel_size x pipeline_parallel_size` against all GPUs of the nodes;
@@ -384,3 +400,6 @@ When the job script places services (several nodes, or a `node_pool`), it builds
 - `GYM_NODE_<i>`: the hostname of allocation node `i`.
 - `GYM_SERVICE_<PATH>_HOST` and `GYM_SERVICE_<PATH>_PORT` for every component of every deployed service. `<PATH>` is the service name, with the component key for a part (`GYM_SERVICE_LLM_PREFILL_HOST` for the `prefill` tier of `llm`), upper-cased with non-alphanumerics replaced by `_`. The host is the first node of the component's `node_pool`, or the driver's node when it has none. Two components whose names map to the same variable are refused.
 - `GYM_OTEL_COLLECTOR_HOST`: the collector's node, when telemetry is on.
+- `GYM_NODES_<COMPONENT>`: the comma-separated hostnames of a component that runs on several nodes that are not a whole pool, used for its `--nodelist`.
+
+It then prints the plan with real hostnames (`[gym] topology`) into the job log.

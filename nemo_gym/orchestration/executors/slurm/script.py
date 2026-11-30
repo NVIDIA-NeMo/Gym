@@ -78,7 +78,7 @@ from nemo_gym.orchestration.jobs import (
     LogSource,
 )
 from nemo_gym.orchestration.plan import LaunchSpec, Plan, Process
-from nemo_gym.orchestration.planner import driver_node, plan_slurm, pool_offsets
+from nemo_gym.orchestration.planner import DRIVER_COMPONENT, driver_node, plan_lines, plan_slurm, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 from nemo_gym.orchestration.services import (
     DeclarativeServiceConfig,
@@ -98,6 +98,8 @@ from nemo_gym.orchestration.services import (
 _SCRIPT_TEMPLATE = """\
 #!/bin/bash
 {directives}
+
+{plan_comment}
 
 {resume_prologue}
 
@@ -302,31 +304,32 @@ def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
 def _render_gym_exports(config: SubmitConfig, compute: SlurmComputeConfig) -> list[str]:
     """The exports every step sees: each allocation node, and the host and port of every component.
 
-    A component's host is its pool's first node, or the driver's node when it is not pinned, which is where
-    the driver reaches it. They are what a `service:` reference or a front reads, instead of working out
-    placement for itself.
+    A component's host is the first node the plan gave it. They are what a `service:` reference or a front reads,
+    instead of working out placement for itself.
     """
-    offsets = _pool_offsets(compute)
-    driver_node = _driver_node(config, compute)
+    plan = plan_slurm(config, compute)
     lines = ["# Gym exports: the allocation's nodes, and the host and port of every component."]
     lines += [f'export GYM_NODE_{i}="${{gym_nodes[{i}]}}"' for i in range(_node_totals(compute)[0])]
-    for name, service in config.services.items():
-        if isinstance(service, DeclarativeServiceConfig):
+    for component in plan.components:
+        if component.path in (DRIVER_COMPONENT, COLLECTOR_SERVICE_NAME):
             continue
-        for path, part in walk_components(name, service):
-            node = offsets[part.node_pool][0] if part.node_pool is not None else driver_node
-            lines.append(f'export {service_host_env_var(path)}="${{gym_nodes[{node}]}}"')
-            lines.append(f"export {service_port_env_var(path)}={part.port}")
+        lines.append(f'export {service_host_env_var(component.path)}="${{gym_nodes[{component.nodes[0]}]}}"')
+        lines.append(f"export {service_port_env_var(component.path)}={component.ports['port']}")
     if otel_active(config):
-        lines.append(f'export GYM_OTEL_COLLECTOR_HOST="${{gym_nodes[{driver_node}]}}"')
+        lines.append(f'export GYM_OTEL_COLLECTOR_HOST="${{gym_nodes[{plan.component(DRIVER_COMPONENT).nodes[0]}]}}"')
     return lines
+
+
+def _render_topology(plan: Plan) -> list[str]:
+    """Print the plan with real hostnames when the job starts, so the job log says where everything runs."""
+    return ['echo "[gym] topology"', *(f'echo "[gym]   {line}"' for line in plan_lines(plan, hostnames=True))]
 
 
 def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> str:
     """Declare the allocation's hosts, and export each node pool's, for --nodelist."""
     if not _places_services(config, is_multi_node):
         return ""
-    lines = [_NODE_ARRAY, *_render_gym_exports(config, compute)]
+    lines = [_NODE_ARRAY, *_render_gym_exports(config, compute), *_render_topology(plan_slurm(config, compute))]
     offsets = _pool_offsets(compute)
     for name, (start, count) in offsets.items():
         if count:
@@ -335,6 +338,10 @@ def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_mul
         if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
             start, count = offsets[service.node_pool]
             lines.extend(f'export {service.node_host_var(i)}="${{gym_nodes[{start + i}]}}"' for i in range(count))
+    for nodes, var in _node_list_vars(config, compute, plan_slurm(config, compute)).items():
+        if var.startswith("GYM_NODES_"):
+            hosts = " ".join(f'"${{gym_nodes[{node}]}}"' for node in nodes)
+            lines.append(f'export {var}="$(IFS=,; hosts=({hosts}); echo "${{hosts[*]}}")"')
     return "\n".join(lines)
 
 
@@ -389,15 +396,23 @@ def _launch_specs(
     return launched
 
 
-def _ray_worker_vars(config: SubmitConfig, compute: SlurmComputeConfig) -> dict[tuple[int, int], str]:
-    """The variable each ray worker node range is exported as, by (first node, count)."""
-    head_node = _driver_node(config, compute)
-    return {
-        (start, count): ray_workers_var(name, pool)
+def _node_list_vars(config: SubmitConfig, compute: SlurmComputeConfig, plan: Plan) -> dict[tuple[int, ...], str]:
+    """The variable each node list that is not a whole pool is exported as: a ray service's worker nodes under their
+    own name, and any other set of several nodes a component was given under one named after the component."""
+    head_node = plan.component(DRIVER_COMPONENT).nodes[0]
+    found: dict[tuple[int, ...], str] = {
+        tuple(range(start, start + count)): ray_workers_var(name, pool)
         for name, service in config.deployed_services.items()
         if isinstance(service, RayServiceConfig)
         for pool, (start, count) in _ray_worker_ranges(service, compute, head_node).items()
     }
+    pool_ranges = {tuple(nodes) for nodes in plan.pools.values()}
+    for component in plan.components:
+        nodes = tuple(component.nodes)
+        whole_allocation = nodes == tuple(range(_node_totals(compute)[0]))
+        if len(nodes) > 1 and nodes not in pool_ranges and not whole_allocation and nodes not in found:
+            found[nodes] = f"GYM_NODES_{bash_var(component.path)}"
+    return found
 
 
 def _step_nodes(
@@ -405,12 +420,13 @@ def _step_nodes(
     compute: SlurmComputeConfig,
     total_nodes: int,
     total_ntasks: int,
-    worker_vars: dict[tuple[int, int], str],
+    node_vars: dict[tuple[int, ...], str],
 ) -> tuple[int | None, int | None, str | None]:
     """The `--nodes`, `--ntasks` and `--nodelist` of a process's step, from the nodes the plan gave it.
 
-    A whole pool is named by its pool variable. A process on every node of a multi-node job needs no list. A single
-    node of a multi-node job is named by its index. A single-node job places nothing.
+    A whole pool is named by its pool variable. A process on every node of a multi-node job needs no list. Several
+    nodes that are not a pool are named by a variable the script exports for them. A single node of a multi-node job
+    is named by its index. A single-node job places nothing.
     """
     count = len(process.nodes)
     if process.pool is not None:
@@ -418,8 +434,12 @@ def _step_nodes(
         return count, count * (process.tasks_per_node or pool.ntasks_per_node), pool_nodes_var(process.pool)
     if total_nodes > 1 and count == total_nodes:
         return total_nodes, total_ntasks, None
-    if (worker_var := worker_vars.get((process.nodes[0], count))) is not None:
-        return count, count * (process.tasks_per_node or 1), worker_var
+    if (node_var := node_vars.get(tuple(process.nodes))) is not None:
+        return (
+            count,
+            count * (process.tasks_per_node or compute.node_pools[next(iter(compute.node_pools))].ntasks_per_node),
+            node_var,
+        )
     if total_nodes > 1:
         return 1, 1, f"gym_nodes[{process.nodes[0]}]"
     return None, None, None
@@ -428,13 +448,13 @@ def _step_nodes(
 def _render_launch(
     spec: LaunchSpec,
     compute: SlurmComputeConfig,
-    worker_vars: dict[tuple[int, int], str],
+    node_vars: dict[tuple[int, ...], str],
 ) -> str:
     """One srun step per process of the spec."""
     total_nodes, total_ntasks = _node_totals(compute)
     steps = []
     for process in spec.processes:
-        nodes, ntasks, nodelist = _step_nodes(process, compute, total_nodes, total_ntasks, worker_vars)
+        nodes, ntasks, nodelist = _step_nodes(process, compute, total_nodes, total_ntasks, node_vars)
         steps.append(
             _render_service_command(
                 spec.name,
@@ -880,7 +900,7 @@ def build_sbatch_script(
 
     plan = plan_slurm(config, compute)
     launched = _launch_specs(config, compute, plan, driver_node)
-    worker_vars = _ray_worker_vars(config, compute)
+    node_vars = _node_list_vars(config, compute, plan)
 
     def _after_components(path: str, step: str) -> str:
         """`step`, preceded by the health waits of its components when its front has `start: after_components`."""
@@ -923,17 +943,12 @@ def build_sbatch_script(
             else []
         )
         + [
-            _after_components(path, _render_launch(spec, compute, worker_vars))
+            _after_components(path, _render_launch(spec, compute, node_vars))
             for path, specs in launched
             if path not in ray_paths
             for spec in specs
         ]
-        + [
-            _render_launch(spec, compute, worker_vars)
-            for path, specs in launched
-            if path in ray_paths
-            for spec in specs
-        ]
+        + [_render_launch(spec, compute, node_vars) for path, specs in launched if path in ray_paths for spec in specs]
     )
 
     health_checks = "\n\n".join(
@@ -1141,8 +1156,12 @@ def build_sbatch_script(
             if part
         )
 
+    plan_comment = "\n".join(
+        ["# Plan (node indexes of the allocation):", *(f"#   {line}" for line in plan_lines(plan))]
+    )
     return _SCRIPT_TEMPLATE.format(
         directives=directives,
+        plan_comment=plan_comment,
         resume_prologue=resume_prologue,
         ray_prelude=ray_prelude,
         service_commands=service_commands,

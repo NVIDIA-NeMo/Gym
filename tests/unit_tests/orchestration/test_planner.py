@@ -92,7 +92,7 @@ def test_a_pd_service_is_planned_as_its_components_with_the_router_as_front():
     }
     plan = _plan(_config({"llm": pd}))
     by_path = {c.path: c for c in plan.components}
-    assert by_path["llm/prefill"].nodes == [0, 1] and by_path["llm/prefill"].component == "prefill"
+    assert by_path["llm/prefill"].nodes == [0] and by_path["llm/prefill"].component == "prefill"
     assert by_path["llm/decode"].nodes == [2]
     assert by_path["llm"].component == "router" and by_path["llm"].service == "llm"
     assert "nixl_side_channel_port" in by_path["llm/prefill"].ports
@@ -184,3 +184,235 @@ def test_a_kubernetes_plan_places_nothing_and_counts_the_gpus_of_each_component(
     (component,) = plan_kubernetes(config).components
     assert (component.path, component.nodes, component.gpus, component.gpu_count) == ("policy", [], None, 4)
     assert component.ports == {"port": 8000}
+
+
+def test_two_components_on_one_node_cannot_claim_the_same_port():
+    with pytest.raises(ValueError, match=r"'policy' \(port\) and 'judge' \(port\) both use port 8000 on node 2"):
+        _plan(_config({"policy": _vllm(8000, "aux"), "judge": _vllm(8000, "aux")}))
+
+
+def test_the_port_namespace_is_shared_whatever_the_field_is_called():
+    pd = {
+        "type": "vllm_pd",
+        "container": "img",
+        "model": "/ckpt",
+        "port": 5600,
+        "prefill": {"node_pool": "gpu", "tensor_parallel_size": 8},
+        "decode": {"node_pool": "aux", "tensor_parallel_size": 8},
+    }
+    with pytest.raises(ValueError, match="port 5600 on node 0"):
+        _plan(_config({"llm": pd}))
+
+
+def test_the_same_port_on_different_nodes_does_not_conflict():
+    _plan(_config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8), "judge": _vllm(8000, "aux")}))
+
+
+def test_the_collectors_ports_are_held_on_the_driver_node():
+    config = _config({"policy": _vllm(4318, "gpu", tensor_parallel_size=8)})
+    config = config.model_copy(update={"otel": config.otel.model_copy(update={"enabled": True})})
+    with pytest.raises(
+        ValueError, match="the telemetry collector \\(OTLP HTTP\\) and 'policy' \\(port\\) both use port 4318"
+    ):
+        _plan(config)
+
+
+def test_the_data_parallel_rpc_port_is_only_held_by_ranks_that_span_nodes():
+    one_node = _plan(_config({"policy": _vllm(8000, "aux", tensor_parallel_size=2, number_of_instances=2)}))
+    assert one_node.component("policy").ports == {"port": 8000}
+    spanning = _plan(_config({"policy": _vllm(8000, "gpu", tensor_parallel_size=2, number_of_instances=8)}))
+    assert spanning.component("policy").ports == {"port": 8000, "data_parallel_rpc_port": 13345}
+
+
+def test_a_declared_port_field_must_be_an_integer_field():
+    from nemo_gym.orchestration.services import BaseServiceConfig
+
+    with pytest.raises(TypeError, match="port_fields names 'nope'"):
+
+        class _Broken(BaseServiceConfig):
+            port_fields = ("nope",)
+
+
+# --- Packing by demand: services share a node, each with GPU ids of its own ------------------------------------
+
+
+ONE_BIG_POOL = {"all": {"partition": "batch", "nodes": 3, "ntasks_per_node": 1, "gpus_per_node": 8}}
+
+
+def test_two_services_that_fit_one_node_share_it_with_gpu_ids_of_their_own():
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    plan = _plan(config)
+    assert (plan.component("policy").nodes, plan.component("policy").gpus) == ([0], [0, 1, 2, 3])
+    assert (plan.component("judge").nodes, plan.component("judge").gpus) == ([0], [4, 5])
+    assert plan.idle_gpus == {0: 2, 1: 8, 2: 8}
+
+
+def test_the_biggest_service_is_placed_first_whatever_the_declaration_order():
+    config = _config(
+        {"small": _vllm(8100, tensor_parallel_size=2), "big": _vllm(8000, tensor_parallel_size=8)}, ONE_BIG_POOL
+    )
+    plan = _plan(config)
+    assert plan.component("big").nodes == [0] and plan.component("small").nodes == [1]
+    assert [c.path for c in plan.components][:2] == ["small", "big"]
+
+
+def test_a_service_that_needs_more_than_a_node_takes_whole_free_nodes_and_claims_every_gpu():
+    config = _config(
+        {
+            "judge": _vllm(8100, tensor_parallel_size=2),
+            "policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2),
+        },
+        ONE_BIG_POOL,
+    )
+    plan = _plan(config)
+    assert (plan.component("policy").nodes, plan.component("policy").gpus) == ([0, 1], None)
+    assert (plan.component("judge").nodes, plan.component("judge").gpus) == ([2], [0, 1])
+
+
+def test_services_that_do_not_fit_together_fail_naming_the_free_gpus():
+    config = _config(
+        {
+            "a": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2),
+            "b": _vllm(8100, tensor_parallel_size=8),
+            "c": _vllm(8200, tensor_parallel_size=8),
+        },
+        ONE_BIG_POOL,
+    )
+    with pytest.raises(
+        ValueError, match=r"Service 'c' needs 8 GPUs.*Free GPUs per node: node 0: 0, node 1: 0, node 2: 0"
+    ):
+        _plan(config)
+
+
+def test_a_pin_restricts_the_nodes_a_service_may_use():
+    pools = {
+        "main": {"partition": "batch", "nodes": 1, "ntasks_per_node": 1, "gpus_per_node": 8},
+        "aux": {"partition": "batch", "nodes": 1, "ntasks_per_node": 1, "gpus_per_node": 8},
+    }
+    plan = _plan(
+        _config(
+            {"policy": _vllm(8000, tensor_parallel_size=2), "judge": _vllm(8100, "aux", tensor_parallel_size=2)}, pools
+        )
+    )
+    assert plan.component("policy").nodes == [0] and plan.component("judge").nodes == [1]
+
+
+def test_a_service_that_shares_its_node_sees_only_its_gpus_and_one_that_fills_it_sees_all():
+    from nemo_gym.orchestration.services import walk_components
+
+    config = _config(
+        {
+            "policy": _vllm(8000, tensor_parallel_size=4),
+            "judge": _vllm(8100, tensor_parallel_size=2),
+            "big": _vllm(8200, tensor_parallel_size=8),
+        },
+        ONE_BIG_POOL,
+    )
+    plan = _plan(config)
+    env = {
+        n: dict(walk_components(n, config.services[n]))[n].launch(plan.component(n), plan)[0].env
+        for n in config.services
+    }
+    assert env["policy"] == {"CUDA_VISIBLE_DEVICES": "0,1,2,3"}
+    assert env["judge"] == {"CUDA_VISIBLE_DEVICES": "4,5"}
+    assert env["big"] == {}
+
+
+def test_a_user_set_cuda_visible_devices_wins():
+    from nemo_gym.orchestration.services import walk_components
+
+    config = _config(
+        {"policy": {**_vllm(8000, tensor_parallel_size=4), "env": {"CUDA_VISIBLE_DEVICES": "lit:7"}}},
+        ONE_BIG_POOL,
+    )
+    plan = _plan(config)
+    (spec,) = dict(walk_components("policy", config.services["policy"]))["policy"].launch(
+        plan.component("policy"), plan
+    )
+    assert spec.env == {"CUDA_VISIBLE_DEVICES": "7"}
+
+
+def test_the_rendered_step_of_a_service_that_shares_its_node_restricts_its_gpus():
+    from pathlib import Path
+
+    from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
+
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], Path("/jobs/b"))
+    assert "CUDA_VISIBLE_DEVICES=4,5 srun" in script and "CUDA_VISIBLE_DEVICES=0,1,2,3 srun" in script
+
+
+def test_several_nodes_that_are_not_a_pool_are_named_by_an_exported_variable():
+    from pathlib import Path
+
+    from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2)}, ONE_BIG_POOL)
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], Path("/jobs/b"))
+    assert (
+        'export GYM_NODES_POLICY="$(IFS=,; hosts=("${gym_nodes[0]}" "${gym_nodes[1]}"); echo "${hosts[*]}")"' in script
+    )
+    assert '--nodelist="${GYM_NODES_POLICY}" --nodes=2 --ntasks=2' in script
+
+
+# --- The plan shown: dry run, job.sh comments and the job log --------------------------------------------------
+
+
+def test_plan_lines_list_the_pools_the_components_and_the_idle_gpus():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    assert plan_lines(_plan(config)) == [
+        "pool all: nodes 0-2",
+        "policy: nodes 0  gpus 0-3  ports port=8000",
+        "judge: nodes 0  gpus 4-5  ports port=8100",
+        "driver: nodes 0",
+        "idle GPUs: node 0: 2, node 1: 8, node 2: 8",
+    ]
+
+
+def test_plan_lines_name_a_service_that_claims_every_gpu_and_compress_node_ranges():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2)}, ONE_BIG_POOL)
+    lines = plan_lines(_plan(config))
+    assert "policy: nodes 0-1  gpus all  ports port=8000" in lines
+
+
+def test_plan_lines_with_hostnames_expand_each_node_for_the_job_log():
+    from nemo_gym.orchestration.planner import plan_lines
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=8, pipeline_parallel_size=2)}, ONE_BIG_POOL)
+    lines = plan_lines(_plan(config), hostnames=True)
+    assert "policy: nodes ${gym_nodes[0]} ${gym_nodes[1]}  gpus all  ports port=8000" in lines
+
+
+def test_the_job_script_carries_the_plan_as_comments_and_prints_it_with_hostnames_when_it_starts():
+    from pathlib import Path
+
+    from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
+
+    config = _config(
+        {"policy": _vllm(8000, tensor_parallel_size=4), "judge": _vllm(8100, tensor_parallel_size=2)}, ONE_BIG_POOL
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], Path("/jobs/b"))
+    assert "# Plan (node indexes of the allocation):\n#   pool all: nodes 0-2\n#   policy: nodes 0  gpus 0-3" in script
+    assert 'echo "[gym] topology"' in script
+    assert 'echo "[gym]   judge: nodes ${gym_nodes[0]}  gpus 4-5  ports port=8100"' in script
+    assert script.index("# Gym exports") < script.index('echo "[gym] topology"') < script.index("export GYM_POOL_")
+
+
+def test_a_dry_run_prints_the_plan_before_the_scripts(capsys):
+    from nemo_gym.orchestration.executors.slurm.executor import SlurmExecutor
+
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=4)}, ONE_BIG_POOL)
+    SlurmExecutor().run(config, dry_run=True)
+    out = capsys.readouterr().out
+    assert "[dry-run] plan (allocation node indexes):\n  pool all: nodes 0-2\n  policy: nodes 0  gpus 0-3" in out
+    assert out.index("[dry-run] plan") < out.index("[dry-run] sbatch script")

@@ -525,6 +525,12 @@ class SubmitConfig(StrictModel):
                         "Rename a service so the names differ in letters or digits, not only in `-`, `_` or `/`."
                     )
 
+        # With every pool's GPUs per node known, the planner packs services onto nodes and checks the fit itself.
+        packable = (
+            isinstance(compute, SlurmComputeConfig)
+            and bool(compute.node_pools)
+            and all(pool.gpus_per_node is not None for pool in compute.node_pools.values())
+        )
         for service_name, service in self.deployed_services.items():
             if service.placement is None:
                 service.placement = sole_compute
@@ -548,10 +554,11 @@ class SubmitConfig(StrictModel):
                     f"compute '{service.placement}' ({', '.join(sorted(pool_names)) or 'none declared'})."
                 )
 
-            if isinstance(service, VllmPDTierConfig) and service.node_pool is None:
+            if isinstance(service, VllmPDTierConfig) and service.node_pool is None and not packable:
                 raise ValueError(
-                    f"Service '{service_name}' is a prefill/decode tier without a node_pool. Each tier needs nodes "
-                    "of its own: the two tiers run side by side and the router addresses each tier by its pool."
+                    f"Service '{service_name}' is a prefill/decode tier without a node_pool. Without `gpus_per_node` on "
+                    "every pool the planner cannot place the tiers on nodes of their own, so each tier needs a "
+                    "node_pool."
                 )
 
             if not isinstance(service, VllmServiceConfig):
@@ -605,6 +612,7 @@ class SubmitConfig(StrictModel):
                 and service.number_of_instances > 1
                 and service.number_of_instances % service_nodes != 0
                 and not is_ray_serve
+                and not packable
             ):
                 raise ValueError(
                     f"Service '{service_name}' has number_of_instances={service.number_of_instances}, which must "

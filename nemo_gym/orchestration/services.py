@@ -24,7 +24,7 @@ import re
 import shlex
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -130,6 +130,23 @@ class BaseServiceConfig(HostEnvRefs, StrictModel):
     def _resolve_env_prefixes(cls, v: dict[str, str], info: ValidationInfo) -> dict[str, str]:
         return resolve_env_dict(v, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
 
+    # The config fields that hold a port on the node this service runs on. Only the service knows which of its
+    # fields are ports, so a type lists them all: the planner reserves each value and refuses two components that
+    # claim one on the same node. Each name must be an integer field (checked when the class is created).
+    port_fields: ClassVar[tuple[str, ...]] = ("port",)
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        for field in cls.port_fields:
+            info = cls.model_fields.get(field)
+            if info is None or info.annotation not in (int, int | None):
+                raise TypeError(f"{cls.__name__}.port_fields names '{field}', which is not an integer field")
+
+    def ports(self, *, nodes: int = 1) -> dict[str, int]:
+        """The ports this service holds when it runs on `nodes` nodes, by field name. A field left unset is not one."""
+        return {field: value for field in self.port_fields if (value := getattr(self, field)) is not None}
+
     def components(self, name: str) -> dict[str, "BaseServiceConfig"]:
         """The services this one declares, by key; none for a leaf service.
 
@@ -209,6 +226,15 @@ class VllmServiceConfig(BaseModelServiceConfig):
     # Port the data-parallel ranks of a multi-node service coordinate on.
     data_parallel_rpc_port: int = 13345
 
+    port_fields: ClassVar[tuple[str, ...]] = ("port", "data_parallel_rpc_port")
+
+    def ports(self, *, nodes: int = 1) -> dict[str, int]:
+        # The coordination port is only bound by data-parallel ranks that span nodes.
+        ports = super().ports(nodes=nodes)
+        if not (nodes > 1 and self.number_of_instances > 1):
+            ports.pop("data_parallel_rpc_port", None)
+        return ports
+
     @field_validator("number_of_instances")
     @classmethod
     def _validate_number_of_instances(cls, v: int) -> int:
@@ -246,7 +272,20 @@ class VllmServiceConfig(BaseModelServiceConfig):
         gpus_per_node_values = [] if planned.gpus_per_node is None else [planned.gpus_per_node]
         # A pinned service's data-parallel ranks coordinate on its own pool's head. Pointing them at the
         # allocation's head node instead would make two tiers of a prefill/decode pair coordinate through one rank 0.
-        head = f"${{gym_nodes[{planned.nodes[0]}]}}" if planned.pool is not None else '"$HEAD_NODE_IP"'
+        # A service that is not pinned but starts on a later node coordinates there too; the default is node 0.
+        head = (
+            f"${{gym_nodes[{planned.nodes[0]}]}}"
+            if planned.pool is not None or planned.nodes[0] != 0
+            else '"$HEAD_NODE_IP"'
+        )
+        env = dict(self.env)
+        if (
+            planned.gpus is not None
+            and planned.gpus_per_node is not None
+            and len(planned.gpus) < planned.gpus_per_node
+        ):
+            # The service shares its node: it sees only the GPUs the plan gave it.
+            env.setdefault("CUDA_VISIBLE_DEVICES", ",".join(str(gpu) for gpu in planned.gpus))
         kv_transfer = self._kv_transfer_flag()
         trust_remote_code = " --trust-remote-code" if self.trust_remote_code else ""
         resource_flags = (
@@ -349,8 +388,15 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 name=component_step_name(planned.path),
                 container=self.container,
                 mounts=self.mounts,
-                env=self.env,
-                processes=[Process(nodes=planned.nodes, pool=planned.pool, pre_command=pre_command, command=command)],
+                env=env,
+                processes=[
+                    Process(
+                        nodes=planned.nodes,
+                        pool=planned.pool if plan.pools.get(planned.pool) == planned.nodes else None,
+                        pre_command=pre_command,
+                        command=command,
+                    )
+                ],
                 ports=planned.ports,
                 health=self._health_target(every_node=per_node and isinstance(self, VllmNodeServiceConfig)),
             )
@@ -404,6 +450,8 @@ class VllmPDTierConfig(VllmServiceConfig):
     nixl_side_channel_port: int
     server_per_node: bool
     kv_transfer_config: dict[str, str]
+
+    port_fields: ClassVar[tuple[str, ...]] = (*VllmServiceConfig.port_fields, "nixl_side_channel_port")
 
     def _kv_transfer_flag(self) -> str:
         # Single-quoted because it is JSON: it travels through the same single-quoted `bash -c` block as the rest
@@ -535,7 +583,12 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
                 mounts=self.mounts,
                 env=self.env,
                 processes=[
-                    Process(nodes=planned.nodes, pool=planned.pool, pre_command=self.pre_command, command=command)
+                    Process(
+                        nodes=planned.nodes,
+                        pool=planned.pool if plan.pools.get(planned.pool) == planned.nodes else None,
+                        pre_command=self.pre_command,
+                        command=command,
+                    )
                 ],
                 ports=planned.ports,
                 health=self._health_target(),

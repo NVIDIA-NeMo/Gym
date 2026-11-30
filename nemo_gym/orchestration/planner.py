@@ -22,12 +22,20 @@ Executors render a plan and never size anything from a service type.
 import warnings
 
 from nemo_gym.orchestration.api import NodePool, SlurmComputeConfig, SubmitConfig
-from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME, otel_active
+from nemo_gym.orchestration.executors.otel import (
+    COLLECTOR_HEALTH_PORT,
+    COLLECTOR_SERVICE_NAME,
+    OTLP_GRPC_PORT,
+    OTLP_HTTP_PORT,
+    otel_active,
+)
 from nemo_gym.orchestration.plan import Plan, PlannedComponent
 from nemo_gym.orchestration.services import (
     RayServiceConfig,
     VllmPDServiceConfig,
     VllmServiceConfig,
+    component_step_name,
+    effective_ray_serve,
     walk_components,
 )
 
@@ -50,15 +58,8 @@ def pool_offsets(compute: SlurmComputeConfig) -> dict[str, tuple[int, int]]:
 
 
 def driver_node(config: SubmitConfig, compute: SlurmComputeConfig) -> int:
-    """The node the driver runs on: the policy's first node, or the allocation's first.
-
-    The driver reaches the policy on localhost. A multi-node policy serves its API from node 0, and a pinned one
-    from its pool's first node.
-    """
-    policy = config.deployed_services.get(config.policy_service or "")
-    if policy is not None and policy.node_pool is not None:
-        return pool_offsets(compute)[policy.node_pool][0]
-    return 0
+    """The node the driver runs on: see `plan_slurm`."""
+    return plan_slurm(config, compute).component(DRIVER_COMPONENT).nodes[0]
 
 
 def check_capacity(
@@ -125,35 +126,94 @@ def check_capacity(
             f"on compute '{service.placement}'. Reduce number_of_instances/tensor_parallel_size/"
             "pipeline_parallel_size, or add more nodes/GPUs."
         )
-    elif gpus_needed < gpus_available:
+
+
+def _ranges(numbers: list[int]) -> str:
+    """`[0, 1, 2, 4]` as `0-2,4`."""
+    parts: list[str] = []
+    for number in sorted(numbers):
+        if parts and parts[-1][1] == number - 1:
+            parts[-1][1] = number
+        else:
+            parts.append([number, number])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in parts)
+
+
+def plan_lines(plan: Plan, *, hostnames: bool = False) -> list[str]:
+    """The plan as a table: the pools, then each component with its nodes, GPUs and ports, then the idle GPUs.
+
+    Nodes are allocation node indexes, or with `hostnames` the shell expansions of their hostnames, for a job script
+    that prints the topology when it starts.
+    """
+
+    def nodes_text(nodes: list[int]) -> str:
+        return " ".join(f"${{gym_nodes[{node}]}}" for node in nodes) if hostnames else _ranges(nodes)
+
+    lines = [f"pool {name}: nodes {nodes_text(nodes)}" for name, nodes in plan.pools.items()]
+    for component in plan.components:
+        line = f"{component.path}: nodes {nodes_text(component.nodes)}"
+        if component.gpu_count > 0:
+            line += f"  gpus {'all' if component.gpus is None else _ranges(component.gpus)}"
+        if component.ports:
+            line += "  ports " + " ".join(f"{field}={port}" for field, port in component.ports.items())
+        lines.append(line)
+    if plan.idle_gpus:
+        lines.append("idle GPUs: " + ", ".join(f"node {node}: {count}" for node, count in plan.idle_gpus.items()))
+    return lines
+
+
+def warn_idle_gpus(plan: Plan) -> None:
+    """Warn once when the plan leaves GPUs of the allocation unused: no component asked for them."""
+    if plan.idle_gpus:
+        total = sum(plan.idle_gpus.values())
+        where = ", ".join(f"node {node}: {count}" for node, count in plan.idle_gpus.items())
         warnings.warn(
-            f"Service '{service_name}' requires {gpus_needed} GPUs ({footprint}) but compute "
-            f"'{service.placement}' provides {scope}, leaving {gpus_available - gpus_needed} GPU(s) idle. "
-            "Increase number_of_instances/tensor_parallel_size or reduce gpus_per_node to use the full "
-            "allocation.",
+            f"The plan leaves {total} GPU(s) of the allocation idle ({where}). Add a service or "
+            "number_of_instances to use them, or reduce nodes or gpus_per_node.",
             stacklevel=2,
         )
 
 
-def _nodes_of(
-    path: str, service: object, offsets: dict[str, tuple[int, int]], total_nodes: int, driver: int
-) -> list[int]:
-    """The allocation nodes a component runs on, as the Slurm script has always placed it."""
-    pool = getattr(service, "node_pool", None)
-    if isinstance(service, RayServiceConfig):
-        workers = [
-            node
-            for name in service.node_pools
-            for node in range(offsets[name][0], offsets[name][0] + offsets[name][1])
-            if node != driver
-        ]
-        return [driver, *workers]
-    if pool is not None:
-        start, count = offsets[pool]
-        return list(range(start, start + count))
-    if isinstance(service, VllmServiceConfig) and total_nodes > 1:
-        return list(range(total_nodes))
-    return [driver]
+def _system_ports(config: SubmitConfig, total_nodes: int, driver: int) -> list[tuple[str, int, list[int]]]:
+    """The ports the job itself holds: (what holds it, the port, the nodes), when telemetry is on.
+
+    The collector listens for OTLP and answers its health probe on the driver's node; the GPU and node exporters
+    it scrapes answer on every node.
+    """
+    if not otel_active(config):
+        return []
+    held = [
+        ("the telemetry collector (OTLP gRPC)", OTLP_GRPC_PORT, [driver]),
+        ("the telemetry collector (OTLP HTTP)", OTLP_HTTP_PORT, [driver]),
+        ("the telemetry collector (health)", COLLECTOR_HEALTH_PORT, [driver]),
+    ]
+    everywhere = list(range(total_nodes))
+    if config.otel.gpu_metrics_port is not None:
+        held.append(("the GPU metrics exporter (otel.gpu_metrics_port)", config.otel.gpu_metrics_port, everywhere))
+    if config.otel.node_metrics_port is not None:
+        held.append(("the node metrics exporter (otel.node_metrics_port)", config.otel.node_metrics_port, everywhere))
+    return held
+
+
+def _check_ports(components: list[PlannedComponent], system: list[tuple[str, int, list[int]]]) -> None:
+    """Fail when two claims on one node name the same port: ports share one namespace per node, whatever the field
+    is called. Ports on different nodes never conflict."""
+    claims: dict[tuple[int, int], str] = {}
+
+    def claim(label: str, port: int, nodes: list[int]) -> None:
+        for node in nodes:
+            first = claims.setdefault((node, port), label)
+            if first != label:
+                raise ValueError(
+                    f"{first} and {label} both use port {port} on node {node}. "
+                    "Change one of them: components on one node share one port namespace."
+                )
+
+    for name, port, nodes in system:
+        claim(name, port, nodes)
+    for component in components:
+        for field, port in component.ports.items():
+            claim(f"'{component.path}' ({field})", port, component.nodes)
 
 
 def plan_kubernetes(config: SubmitConfig) -> Plan:
@@ -168,7 +228,7 @@ def plan_kubernetes(config: SubmitConfig) -> Plan:
             service=name,
             nodes=[],
             gpu_count=part.resource_request().gpu_total,
-            ports={"port": part.port} if hasattr(part, "port") else {},
+            ports=part.ports(),
         )
         for name, service in config.services.items()
         if hasattr(service, "components")
@@ -177,40 +237,161 @@ def plan_kubernetes(config: SubmitConfig) -> Plan:
     return Plan(components=components)
 
 
+def _legacy_nodes(service: object, offsets: dict[str, tuple[int, int]], total_nodes: int, driver: int) -> list[int]:
+    """The nodes a component takes when the pools do not say how many GPUs a node has: the whole pool it is pinned
+    to, every node of the allocation for a vLLM service that is not pinned, otherwise the driver's node."""
+    pool = getattr(service, "node_pool", None)
+    if pool is not None:
+        start, count = offsets[pool]
+        return list(range(start, start + count))
+    if isinstance(service, VllmServiceConfig) and total_nodes > 1:
+        return list(range(total_nodes))
+    return [driver]
+
+
+def _ray_nodes(service: RayServiceConfig, offsets: dict[str, tuple[int, int]], driver: int) -> list[int]:
+    """A ray service's head on the driver's node, then every other node of the pools it spans. Ray claims every GPU
+    of those nodes: no GPU-requesting service may be placed on them."""
+    workers = [
+        node
+        for name in service.node_pools
+        for node in range(offsets[name][0], offsets[name][0] + offsets[name][1])
+        if node != driver
+    ]
+    return [driver, *workers]
+
+
+def _describe_free(free: dict[int, list[int]]) -> str:
+    return ", ".join(f"node {node}: {len(ids)}" for node, ids in free.items())
+
+
+def _pack(
+    entries: list[tuple[str, object]], compute: SlurmComputeConfig, offsets: dict[str, tuple[int, int]]
+) -> tuple[dict[str, tuple[list[int], list[int] | None]], dict[int, list[int]]]:
+    """Place every GPU-requesting component on nodes and GPU ids, biggest first.
+
+    A component that fits on one node takes the lowest free GPU ids of the first node that has enough, so
+    services share a node. One that does not fit takes whole free nodes (equal shares) and claims every GPU of
+    them. Returns each component's (nodes, GPU ids; None where it claims every GPU), and the free ids left per node.
+    """
+    node_pool = {node: pool for pool, (start, count) in offsets.items() for node in range(start, start + count)}
+    capacity = {node: compute.node_pools[pool].gpus_per_node for node, pool in node_pool.items()}
+    free = {node: list(range(capacity[node])) for node in sorted(capacity)}
+    placed: dict[str, tuple[list[int], list[int] | None]] = {}
+    wanting = [(path, part) for path, part in entries if part.resource_request().gpu_total > 0]
+    for path, part in sorted(wanting, key=lambda entry: -entry[1].resource_request().gpu_total):
+        request = part.resource_request()
+        candidates = [node for node in free if request.pool is None or node_pool[node] == request.pool]
+        total = request.gpu_total
+        if getattr(part, "server_per_node", False):
+            # One server per node: every node of the pool runs one with the same GPU ids.
+            need = request.groups_per_replica * request.gpus_per_group
+            ids = free[candidates[0]][:need]
+            if len(ids) < need or any(not set(ids) <= set(free[node]) for node in candidates):
+                raise ValueError(
+                    f"Service '{path}' runs one server per node and needs {need} free GPUs on each of nodes "
+                    f"{candidates}, but the free GPUs are: {_describe_free({n: free[n] for n in candidates})}. "
+                    "Reorder or pin the services, or reduce parallelism."
+                )
+            for node in candidates:
+                free[node] = [i for i in free[node] if i not in ids]
+            placed[path] = (candidates, ids)
+            continue
+        fitting = [node for node in candidates if len(free[node]) >= total]
+        if fitting:
+            node = fitting[0]
+            ids, free[node] = free[node][:total], free[node][total:]
+            placed[path] = ([node], ids)
+            continue
+        per_node = capacity[candidates[0]]
+        needed_nodes = -(-total // per_node)
+        whole = [node for node in candidates if len(free[node]) == capacity[node]]
+        if len(whole) < needed_nodes:
+            raise ValueError(
+                f"Service '{path}' needs {total} GPUs ({request.replicas} replica(s) x {request.groups_per_replica} "
+                f"stage(s) x {request.gpus_per_group} GPUs), which is {needed_nodes} whole node(s) of {per_node} GPUs, "
+                f"but only {len(whole)} are free. Free GPUs per node: {_describe_free({n: free[n] for n in candidates})}. "
+                "Reorder or pin the services, reduce parallelism, or add a node."
+            )
+        taken = whole[:needed_nodes]
+        if (
+            request.replicas > 1
+            and needed_nodes > 1
+            and request.replicas % needed_nodes
+            and not effective_ray_serve(part, needed_nodes, [per_node])
+        ):
+            raise ValueError(
+                f"Service '{path}' has number_of_instances={request.replicas}, which must be evenly divisible by the "
+                f"number of nodes it spans ({needed_nodes}) for multi-node data-parallel deployment - each node "
+                "hosts an equal share of the data-parallel replicas."
+            )
+        for node in taken:
+            free[node] = []
+        placed[path] = (taken, None)
+    return placed, free
+
+
 def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
-    """The plan of a Slurm job: every deployed component, the driver and, when telemetry is on, the collector."""
+    """The plan of a Slurm job: every deployed component, the driver and, when telemetry is on, the collector.
+
+    When every pool says how many GPUs a node has, GPU services are packed by demand, biggest first, so several
+    can share a node, each with GPU ids of its own. Otherwise each takes the nodes it always has.
+    """
     offsets = pool_offsets(compute)
     total_nodes = sum(count for _, count in offsets.values()) or 1
-    driver = driver_node(config, compute)
-    gpu_values = [pool.gpus_per_node for pool in compute.node_pools.values() if pool.gpus_per_node is not None]
-    gpus_per_node = max(gpu_values) if gpu_values else None
+    gpu_values = [pool.gpus_per_node for pool in compute.node_pools.values()]
+    packable = bool(gpu_values) and all(value is not None for value in gpu_values)
+    gpus_per_node = max((v for v in gpu_values if v is not None), default=None)
+
+    entries = [
+        (path, part)
+        for name, service in config.services.items()
+        if hasattr(service, "components")
+        for path, part in walk_components(name, service)
+    ]
+    packed, free = _pack(entries, compute, offsets) if packable else ({}, {})
+
+    by_step = {component_step_name(path): (path, part) for path, part in entries}
+    policy_path, policy = by_step.get(config.policy_service or "", (None, None))
+    if policy_path in packed:
+        driver = packed[policy_path][0][0]
+    else:
+        pinned = getattr(policy, "node_pool", None)
+        driver = offsets[pinned][0] if pinned is not None else 0
+
     components: list[PlannedComponent] = []
-    for name, service in config.services.items():
-        if not hasattr(service, "components"):
-            continue
-        for path, part in walk_components(name, service):
-            key = path.removeprefix(f"{name}/") if path != name else None
-            if path == name and isinstance(service, VllmPDServiceConfig):
-                key = "router"
-            ports = {"port": part.port} if hasattr(part, "port") else {}
-            if hasattr(part, "nixl_side_channel_port"):
-                ports["nixl_side_channel_port"] = part.nixl_side_channel_port
-            components.append(
-                PlannedComponent(
-                    path=path,
-                    service=name,
-                    component=key,
-                    nodes=_nodes_of(path, part, offsets, total_nodes, driver),
-                    gpu_count=part.resource_request().gpu_total,
-                    pool=getattr(part, "node_pool", None),
-                    gpus_per_node=gpus_per_node,
-                    ports=ports,
-                )
+    for path, part in entries:
+        name = path.split("/")[0]
+        service = config.services[name]
+        key = path.removeprefix(f"{name}/") if path != name else None
+        if path == name and isinstance(service, VllmPDServiceConfig):
+            key = "router"
+        gpus = None
+        if path in packed:
+            nodes, gpus = packed[path]
+        elif isinstance(part, RayServiceConfig):
+            nodes = _ray_nodes(part, offsets, driver)
+        else:
+            nodes = _legacy_nodes(part, offsets, total_nodes, driver)
+        components.append(
+            PlannedComponent(
+                path=path,
+                service=name,
+                component=key,
+                nodes=nodes,
+                gpu_count=part.resource_request().gpu_total,
+                gpus=gpus,
+                pool=getattr(part, "node_pool", None),
+                gpus_per_node=gpus_per_node,
+                ports=part.ports(nodes=len(nodes)),
             )
+        )
     components.append(PlannedComponent(path=DRIVER_COMPONENT, service=DRIVER_COMPONENT, nodes=[driver]))
     if otel_active(config):
         components.append(
             PlannedComponent(path=COLLECTOR_SERVICE_NAME, service=COLLECTOR_SERVICE_NAME, nodes=[driver])
         )
     pools = {name: list(range(start, start + count)) for name, (start, count) in offsets.items()}
-    return Plan(components=components, pools=pools)
+    _check_ports(components, _system_ports(config, total_nodes, driver))
+    idle = {node: len(ids) for node, ids in free.items() if ids}
+    return Plan(components=components, pools=pools, idle_gpus=idle)

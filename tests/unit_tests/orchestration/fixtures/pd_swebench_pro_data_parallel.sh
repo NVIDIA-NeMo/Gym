@@ -7,6 +7,15 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
 
+# Plan (node indexes of the allocation):
+#   pool prefill: nodes 0-3
+#   pool decode: nodes 4-9
+#   policy/prefill: nodes 0-3  gpus all  ports port=8001 data_parallel_rpc_port=13345 nixl_side_channel_port=5600
+#   policy/decode: nodes 4-9  gpus all  ports port=8002 data_parallel_rpc_port=13346 nixl_side_channel_port=5601
+#   policy: nodes 0  ports port=8000
+#   driver: nodes 0
+#   otel_collector: nodes 0
+
 
 
 # Resolve the head node IP for multi-node vLLM services (spanning nodes via Ray).
@@ -36,6 +45,14 @@ export GYM_SERVICE_POLICY_DECODE_PORT=8002
 export GYM_SERVICE_POLICY_HOST="${gym_nodes[0]}"
 export GYM_SERVICE_POLICY_PORT=8000
 export GYM_OTEL_COLLECTOR_HOST="${gym_nodes[0]}"
+echo "[gym] topology"
+echo "[gym]   pool prefill: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}"
+echo "[gym]   pool decode: nodes ${gym_nodes[4]} ${gym_nodes[5]} ${gym_nodes[6]} ${gym_nodes[7]} ${gym_nodes[8]} ${gym_nodes[9]}"
+echo "[gym]   policy/prefill: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}  gpus all  ports port=8001 data_parallel_rpc_port=13345 nixl_side_channel_port=5600"
+echo "[gym]   policy/decode: nodes ${gym_nodes[4]} ${gym_nodes[5]} ${gym_nodes[6]} ${gym_nodes[7]} ${gym_nodes[8]} ${gym_nodes[9]}  gpus all  ports port=8002 data_parallel_rpc_port=13346 nixl_side_channel_port=5601"
+echo "[gym]   policy: nodes ${gym_nodes[0]}  ports port=8000"
+echo "[gym]   driver: nodes ${gym_nodes[0]}"
+echo "[gym]   otel_collector: nodes ${gym_nodes[0]}"
 export GYM_POOL_PREFILL_NODES="$(IFS=,; echo "${gym_nodes[*]:0:4}")"
 export GYM_POOL_DECODE_NODES="$(IFS=,; echo "${gym_nodes[*]:4:6}")"
 
