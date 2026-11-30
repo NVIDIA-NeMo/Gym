@@ -891,6 +891,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     def _validate_model_sidecar(self) -> Self:
         if self.model_sidecar is not None and (self.model_server is None or self.model_server.name != "policy_model"):
             raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s < self.timeout + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
         return self
 
     @model_validator(mode="after")
@@ -1879,6 +1883,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.model_server is None:
             raise HTTPException(422, "OpenCode sandbox execution requires model_server")
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("OpenCode model_sidecar cannot export training-token capture")
         if self.config.model_sidecar is not None and owns_sandbox:
             raise AgentSeedRejectedError("OpenCode model_sidecar requires a borrowed task sandbox")
         if owns_sandbox:
@@ -2142,7 +2148,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     global_config,
                     self.config.model_sidecar,
                     rollout_id=body.episode_id.capture_key,
-                    run_timeout_s=self.config.timeout + self.config.session_close_timeout_seconds,
                 )
         except BaseException as error:
             try:
@@ -3150,9 +3155,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
 
     def _session_model_base_url(self, state: OpenCodeSandboxSession) -> str:
         sidecar = state.require_session().model_sidecar
-        if sidecar is not None:
-            return sidecar.base_url
-        return self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+        model_base_url = self.resolve_model_base_url(
+            self.config.model_server.name, state.request.episode_id.capture_key
+        )
+        return sidecar.local_url(model_base_url) if sidecar is not None else model_base_url
 
     def _launch_payload(
         self,

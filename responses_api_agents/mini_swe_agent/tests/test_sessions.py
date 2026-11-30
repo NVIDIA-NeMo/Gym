@@ -1237,11 +1237,12 @@ async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent
     sandbox.box.disconnect = AsyncMock(side_effect=lambda **kwargs: events.append("disconnect"))
     sidecar = SimpleNamespace(
         base_url="http://gym-model:19001/ng-rollout/rollout/v1",
+        local_url=lambda url: sidecar.base_url,
         shutdown=AsyncMock(side_effect=lambda: events.append("shutdown")),
     )
     bootstrap = AsyncMock(return_value=sidecar)
     monkeypatch.setattr(app_module, "start_model_sidecar", bootstrap)
-    host_url = MagicMock(side_effect=AssertionError("the sidecar route must not resolve the host model listener"))
+    host_url = MagicMock(return_value="http://host.invalid/ng-rollout/episode/v1")
     monkeypatch.setattr(MiniSWEAgent, "resolve_model_base_url", host_url)
 
     state = await agent._seed_agent_session_state(seed())
@@ -1253,3 +1254,14 @@ async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent
     assert kwargs["extra_headers"]["x-session-id"] == state.request.episode_id.capture_key
     await asyncio.gather(state.close(10), state.close(10))
     assert events == ["shutdown", "disconnect"]
+
+
+@pytest.mark.parametrize("skip_capture", [False, True])
+async def test_sidecar_rejects_training_token_capture_before_seed(agent, sandbox, skip_capture):
+    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    from nemo_gym.core.episode_context import skip_token_capture_context
+
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+    with skip_token_capture_context(skip_capture):
+        with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
+            await agent._seed_agent_session_state(seed())
