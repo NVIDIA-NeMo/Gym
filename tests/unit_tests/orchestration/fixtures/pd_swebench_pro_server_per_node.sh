@@ -18,6 +18,24 @@ export HEAD_NODE_IP="$head_node_ip"
 export RAY_HEAD_NODE_IP="$head_node_ip:6379"
 echo "Head node IP address: $HEAD_NODE_IP"
 gym_nodes=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))
+# Gym exports: the allocation's nodes, and the host and port of every component.
+export GYM_NODE_0="${gym_nodes[0]}"
+export GYM_NODE_1="${gym_nodes[1]}"
+export GYM_NODE_2="${gym_nodes[2]}"
+export GYM_NODE_3="${gym_nodes[3]}"
+export GYM_NODE_4="${gym_nodes[4]}"
+export GYM_NODE_5="${gym_nodes[5]}"
+export GYM_NODE_6="${gym_nodes[6]}"
+export GYM_NODE_7="${gym_nodes[7]}"
+export GYM_NODE_8="${gym_nodes[8]}"
+export GYM_NODE_9="${gym_nodes[9]}"
+export GYM_SERVICE_POLICY_PREFILL_HOST="${gym_nodes[0]}"
+export GYM_SERVICE_POLICY_PREFILL_PORT=8001
+export GYM_SERVICE_POLICY_DECODE_HOST="${gym_nodes[4]}"
+export GYM_SERVICE_POLICY_DECODE_PORT=8002
+export GYM_SERVICE_POLICY_HOST="${gym_nodes[0]}"
+export GYM_SERVICE_POLICY_PORT=8000
+export GYM_OTEL_COLLECTOR_HOST="${gym_nodes[0]}"
 export GYM_POOL_PREFILL_NODES="$(IFS=,; echo "${gym_nodes[*]:0:4}")"
 export GYM_POOL_DECODE_NODES="$(IFS=,; echo "${gym_nodes[*]:4:6}")"
 

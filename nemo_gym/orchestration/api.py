@@ -155,6 +155,10 @@ class HealthCheckConfig(_StrictModel):
     # port defaults to None so VllmServiceConfig can fill it from service.port when omitted.
     port: int | None = None
     timeout_seconds: int = 60
+    # On a service with components: `with_components` starts every step together; `after_components` starts the
+    # service's own step only once each component's health check passes. Needed when the front cannot start
+    # before the parts it routes to are up.
+    start: Literal["with_components", "after_components"] = "with_components"
 
 
 class BaseServiceConfig(_HostEnvRefs, _StrictModel):
@@ -939,6 +943,15 @@ class SubmitConfig(_StrictModel):
                         f"vllm_pd service '{name}' deploys its tiers as {', '.join(part_names)}, "
                         f"but services already has {', '.join(taken)}. Rename one."
                     )
+
+        for name, service in self.services.items():
+            if (
+                not isinstance(service, DeclarativeServiceConfig)
+                and service.health_check is not None
+                and service.health_check.start == "after_components"
+                and not service.components(name)
+            ):
+                raise ValueError(f"Service '{name}' sets health_check.start: after_components but has no components.")
 
         by_variable: dict[str, str] = {}
         for name, service in self.services.items():

@@ -2589,6 +2589,8 @@ def test_a_pd_service_renders_the_three_service_form_it_replaced(per_node):
         Path("/jobs/swebench_pro"),
     )
     fixture = "pd_swebench_pro_server_per_node.sh" if per_node else "pd_swebench_pro_data_parallel.sh"
+    if os.environ.get("GYM_UPDATE_GOLDEN"):
+        (Path(__file__).parent / "fixtures" / fixture).write_text(script)
     assert script == (Path(__file__).parent / "fixtures" / fixture).read_text()
 
 
@@ -3794,7 +3796,8 @@ def test_a_referenced_pinned_service_host_reaches_the_driver_and_the_hydra_overr
     )
     assert "GYM_SERVICE_SCORER_HOST=${gym_nodes[1]} " in script
     assert "'+judge_url=http://${oc.env:GYM_SERVICE_SCORER_HOST}:8001/v1'" in script
-    assert "GYM_SERVICE_POLICY_HOST" not in script
+    assert "GYM_SERVICE_POLICY_HOST=${gym_nodes[0]} " not in script  # not passed to the driver: no reference
+    assert 'export GYM_SERVICE_POLICY_HOST="${gym_nodes[0]}"' in script  # but every component's host is exported
 
 
 def test_a_runtime_api_key_of_a_declarative_service_is_exported_to_the_driver_from_the_job_environment(tmp_path):
@@ -3822,3 +3825,62 @@ def test_a_runtime_api_key_of_a_declarative_service_is_exported_to_the_driver_fr
     )
     assert "JUDGE_API_KEY=${JUDGE_API_KEY}" in script
     assert "'+judge_key=${oc.env:JUDGE_API_KEY}'" in script
+
+
+def test_the_exports_section_names_every_node_and_component_after_the_node_list(tmp_path):
+    config = _pd_config(tmp_path)
+    script = build_sbatch_script(
+        config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
+    )
+    node_list = script.index("gym_nodes=($(scontrol")
+    exports = script.index("# Gym exports")
+    assert node_list < exports < script.index("export GYM_POOL_")
+    for var in (
+        'GYM_NODE_0="${gym_nodes[0]}"',
+        "GYM_SERVICE_POLICY_PREFILL_PORT=",
+        "GYM_SERVICE_POLICY_DECODE_HOST=",
+        "GYM_SERVICE_POLICY_HOST=",
+    ):
+        assert f"export {var}" in script
+
+
+def test_two_services_whose_names_differ_only_in_punctuation_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="both map to the variable name JUDGE_A"):
+        SubmitConfig.model_validate(
+            {
+                "services": {"judge-a": _vllm(8000, "gpu", tensor_parallel_size=4), "judge_a": _vllm(8001, "aux")},
+                "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_POOLS}},
+                "driver": {"container": "g", "benchmarks": {"b": {"run": {"policy_model": {}}}}},
+                "job": {"output_path": str(tmp_path / "jobs")},
+            }
+        )
+
+
+def test_a_router_that_starts_after_its_components_waits_for_each_tier_first(tmp_path):
+    services = _pd_services()
+    services["policy"]["health_check"] = {"start": "after_components"}
+    config = _pd_config(tmp_path, services=services)
+    script = build_sbatch_script(
+        config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
+    )
+    router_step = script.index("srun", script.index("Wait for policy-decode"))
+    assert script.index("Wait for policy-prefill") < script.index("Wait for policy-decode") < router_step
+    assert "POLICY_PREFILL_PID=" in script[: script.index("Wait for policy-prefill")]
+    default = build_sbatch_script(
+        _pd_config(tmp_path), "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
+    )
+    assert default.index("Wait for policy-prefill") > default.index("POLICY_PID=")
+
+
+def test_start_after_components_on_a_service_without_components_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="has no components"):
+        SubmitConfig.model_validate(
+            {
+                "services": {
+                    "s": {**_vllm(8000, "gpu", tensor_parallel_size=4), "health_check": {"start": "after_components"}}
+                },
+                "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_POOLS}},
+                "driver": {"container": "g", "benchmarks": {"b": {"run": {"policy_model": {}}}}},
+                "job": {"output_path": str(tmp_path / "jobs")},
+            }
+        )

@@ -26,6 +26,7 @@ from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
 from nemo_gym.orchestration.api import (
     RUNTIME_ENV_PREFIX,
     BenchmarkRunConfig,
+    DeclarativeServiceConfig,
     NodePool,
     RayServiceConfig,
     ServiceConfig,
@@ -35,7 +36,9 @@ from nemo_gym.orchestration.api import (
     VllmPDServiceConfig,
     VllmPDTierConfig,
     VllmServiceConfig,  # used in _BUILDERS dispatch table
+    component_step_name,
     effective_ray_serve,
+    walk_components,
 )
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
@@ -93,7 +96,7 @@ from nemo_gym.orchestration.jobs import (
     ROLLOUTS_FILENAME,
     LogSource,
 )
-from nemo_gym.orchestration.service_refs import service_host_env_var
+from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 
 
 _SCRIPT_TEMPLATE = """\
@@ -553,11 +556,34 @@ def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
     return is_multi_node or any(s.node_pool for s in config.deployed_services.values())
 
 
+def _render_gym_exports(config: SubmitConfig, compute: SlurmComputeConfig) -> list[str]:
+    """The exports every step sees: each allocation node, and the host and port of every component.
+
+    A component's host is its pool's first node, or the driver's node when it is not pinned, which is where
+    the driver reaches it. They are what a `service:` reference or a front reads, instead of working out
+    placement for itself.
+    """
+    offsets = _pool_offsets(compute)
+    driver_node = _driver_node(config, compute)
+    lines = ["# Gym exports: the allocation's nodes, and the host and port of every component."]
+    lines += [f'export GYM_NODE_{i}="${{gym_nodes[{i}]}}"' for i in range(_node_totals(compute)[0])]
+    for name, service in config.services.items():
+        if isinstance(service, DeclarativeServiceConfig):
+            continue
+        for path, part in walk_components(name, service):
+            node = offsets[part.node_pool][0] if part.node_pool is not None else driver_node
+            lines.append(f'export {service_host_env_var(path)}="${{gym_nodes[{node}]}}"')
+            lines.append(f"export {service_port_env_var(path)}={part.port}")
+    if otel_active(config):
+        lines.append(f'export GYM_OTEL_COLLECTOR_HOST="${{gym_nodes[{driver_node}]}}"')
+    return lines
+
+
 def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> str:
     """Declare the allocation's hosts, and export each node pool's, for --nodelist."""
     if not _places_services(config, is_multi_node):
         return ""
-    lines = [_NODE_ARRAY]
+    lines = [_NODE_ARRAY, *_render_gym_exports(config, compute)]
     offsets = _pool_offsets(compute)
     for name, (start, count) in offsets.items():
         if count:
@@ -1200,6 +1226,25 @@ def build_sbatch_script(
     instrumented = gym_telemetry_active(config)
 
     driver_node = _driver_node(config, compute) if is_multi_node else None
+
+    def _after_components(name: str, step: str) -> str:
+        """`step`, preceded by the health waits of its components when its front has `start: after_components`."""
+        service = config.services.get(name)
+        if service is None or service.health_check is None or service.health_check.start != "after_components":
+            return step
+        waits = [
+            render_health_check(
+                component_step_name(path),
+                part.health_check.port,
+                part.health_check.path,
+                part.health_check.timeout_seconds,
+                _health_check_host(part, config, compute, driver_node, total_nodes),
+            )
+            for path, part in walk_components(name, service)[:-1]
+            if part.health_check
+        ]
+        return "\n".join([*waits, step])
+
     service_commands = "\n\n".join(
         (
             [
@@ -1215,26 +1260,29 @@ def build_sbatch_script(
             else []
         )
         + [
-            _render_service_command(
+            _after_components(
                 name,
-                service.container,
-                _build_service_command(
-                    service,
-                    _build_nodes(service, compute, total_nodes),
-                    gpus_per_node_values,
-                    offsets,
+                _render_service_command(
+                    name,
+                    service.container,
+                    _build_service_command(
+                        service,
+                        _build_nodes(service, compute, total_nodes),
+                        gpus_per_node_values,
+                        offsets,
+                    ),
+                    service.env or None,
+                    service.mounts or None,
+                    # Only services that actually span multiple nodes need --nodes/--ntasks - not every
+                    # service in a multi-node job (e.g. a plain Ray head service runs on a single node
+                    # regardless of how many nodes the overall job spans). A pinned service always gets
+                    # them, so the node list and the step size agree.
+                    nodes=_srun_nodes(service, compute, total_nodes),
+                    ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
+                    pre_command=_service_pre_command(service),
+                    nodelist=_service_nodelist(service, driver_node, total_nodes),
+                    account=compute.account,
                 ),
-                service.env or None,
-                service.mounts or None,
-                # Only services that actually span multiple nodes need --nodes/--ntasks - not every
-                # service in a multi-node job (e.g. a plain Ray head service runs on a single node
-                # regardless of how many nodes the overall job spans). A pinned service always gets
-                # them, so the node list and the step size agree.
-                nodes=_srun_nodes(service, compute, total_nodes),
-                ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
-                pre_command=_service_pre_command(service),
-                nodelist=_service_nodelist(service, driver_node, total_nodes),
-                account=compute.account,
             )
             for name, service in (
                 (name, _with_vllm_traces(name, service, config, compute, driver_node))

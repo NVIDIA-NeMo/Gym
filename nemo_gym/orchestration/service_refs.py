@@ -48,6 +48,11 @@ def service_host_env_var(service_name: str) -> str:
     return f"GYM_SERVICE_{re.sub(r'[^A-Z0-9]', '_', service_name.upper())}_HOST"
 
 
+def service_port_env_var(service_name: str) -> str:
+    """Env var holding the port a component answers on, exported beside its host."""
+    return f"GYM_SERVICE_{re.sub(r'[^A-Z0-9]', '_', service_name.upper())}_PORT"
+
+
 @dataclass(frozen=True)
 class ServiceAccessors:
     """A service's named fields as strings. A pinned service's host is only known once the job has nodes,
