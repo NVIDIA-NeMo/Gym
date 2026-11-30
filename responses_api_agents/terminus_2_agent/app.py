@@ -88,7 +88,7 @@ from nemo_gym.trajectory import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.terminus_2_agent.llm import NemoGymLLM, chat_completion_params
-from responses_api_agents.terminus_2_agent.output import trajectory_to_responses
+from responses_api_agents.terminus_2_agent.output import trajectory_to_responses, trajectory_to_transcript
 from responses_api_agents.terminus_2_agent.sandbox import Terminus2SandboxSession
 from responses_api_agents.terminus_2_agent.terminus import LocalEnvironment, StandaloneTerminus2
 
@@ -361,6 +361,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
         *,
         trajectory: dict[str, Any],
+        output_items: list[dict[str, Any]],
         context: AgentContext,
         flags: dict[str, bool],
         timed_out: bool,
@@ -374,7 +375,6 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         Usage is reported only when every model call had a usage record. Harbor keeps no reasoning-token counts, and
         cache counts only when every response reported them; neither becomes a measured zero.
         """
-        output_items = trajectory_to_responses(trajectory)
         if not output_items:
             output_items = [
                 NeMoGymResponseOutputMessage(
@@ -603,14 +603,14 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
     ) -> AgentObservationBundle:
         """Evidence from the runner's result: the invocation, its commands, model calls, summarizations and sandbox.
 
-        ``conversation`` is the response output; without one it is converted again from the runner's trajectory.
+        A cancelled activation can leave only the runner's trajectory; recover the same structured conversation.
         """
         invocation_id = state.invocation_id or "terminus2"
         try:
             stop_reason = self._stop_reason(output)
             status = self._status(output)
             if conversation is None:
-                conversation = trajectory_to_responses(output.get("trajectory") or {"steps": []})
+                _, conversation = trajectory_to_transcript(output.get("trajectory") or {"steps": []})
             # Terminus runs a turn's whole command batch, then records one terminal result for it. Every command of a
             # turn with a result ran; a turn without one was still running when the run stopped.
             tool_status: dict[str, str] = {}
@@ -771,9 +771,12 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         stop_reason = self._stop_reason(output)
         status = self._status(output)
         context = AgentContext.model_validate(output.get("context") or {})
+        trajectory = output.get("trajectory") or {"steps": []}
+        output_items, conversation = trajectory_to_transcript(trajectory)
         response = self._response(
             body,
-            trajectory=output.get("trajectory") or {"steps": []},
+            trajectory=trajectory,
+            output_items=output_items,
             context=context,
             flags={"context_length_exceeded": bool(output.get("context_length_exceeded"))},
             timed_out=stop_reason == "wall_time",
@@ -787,7 +790,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         state.observations = self._observations(
             state,
             output,
-            conversation=[item.model_dump(mode="json", exclude_none=True) for item in response.output],
+            conversation=conversation or [item.model_dump(mode="json", exclude_none=True) for item in response.output],
             duration_ms=duration_ms,
         )
         error = output.get("error")
@@ -867,6 +870,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         return self._response(
             body,
             trajectory=trajectory,
+            output_items=trajectory_to_responses(trajectory),
             context=context,
             flags=flags,
             timed_out=timed_out,

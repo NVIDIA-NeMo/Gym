@@ -1487,6 +1487,60 @@ def test_strict_export_rejects_reasoning_representations_that_would_be_dropped(r
         gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
 
 
+@pytest.mark.parametrize("mode", ["structured", "folded"])
+def test_export_observed_conversation_with_selected_reasoning_format(tmp_path: Path, mode: str) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    config = _export_config(source, tmp_path / "atif").model_copy(update={"observation_transcript": mode})
+    row = _canonical_rollout()
+    row.pop("ng_trajectory")
+    row["responses_create_params"] = {"input": "task"}
+    row["response"] = {"output": [_assistant_message("other", "do not export the response")]}
+    literal = "<think>literal</think>"
+    row["ng_agent_observations"] = {
+        "source": "terminus2",
+        "records": [
+            {
+                "kind": "agent_invocation",
+                "invocation_id": "root",
+                "conversation": [
+                    _reasoning("r", "private"),
+                    _assistant_message("a", literal),
+                    _function_call("c", "bash_command", {}),
+                    _function_output("c", literal),
+                ],
+            }
+        ],
+        "gaps": [{"code": "tool_timing_unavailable"}],
+    }
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(config)
+    [path] = result.output_dirpath.glob("*.json")
+    trajectory = json.loads(path.read_bytes())
+    assert trajectory["extra"]["nemo_gym"]["source"] == {"format": "ng_agent_observations", "invocation_id": "root"}
+    prompt, answer, call = trajectory["steps"]
+    assert prompt["message"] == "task"
+    assert answer["message"] == ("<think>private</think>" if mode == "folded" else "") + literal
+    assert answer.get("reasoning_content") == ("private" if mode == "structured" else None)
+    assert call["observation"]["results"][0]["content"] == literal
+
+
+def test_observation_export_rejects_ambiguous_roots(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    row["ng_agent_observations"] = {
+        "source": "test",
+        "records": [
+            {"kind": "agent_invocation", "invocation_id": key, "conversation": [_assistant_message(key, "answer")]}
+            for key in ("first", "second")
+        ],
+    }
+    _write_jsonl(source, [row])
+    config = _export_config(source, tmp_path / "atif").model_copy(update={"observation_transcript": "folded"})
+    with pytest.raises(AtifExportError, match="one root invocation"):
+        export_rollouts_to_atif(config)
+    assert not config.output_dirpath.exists()
+
+
 def test_export_writes_hash_verified_files_and_ingress_compatible_manifest(tmp_path: Path) -> None:
     source = tmp_path / "rollouts.jsonl"
     rows = [_canonical_rollout(), _canonical_rollout(task_index=4, rollout_index=0)]

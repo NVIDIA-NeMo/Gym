@@ -1848,6 +1848,12 @@ COMMANDS = {
             _value_flag("output-dir", "output_dirpath", "New directory for exported trajectories.", quote=True),
             _value_flag("session-id", "session_id", "Stable identifier for the source evaluation run.", quote=True),
             _value_flag(
+                "observation-transcript",
+                "observation_transcript",
+                "Export the root observation conversation to ATIF, with separate or inline reasoning.",
+                choices=("structured", "folded"),
+            ),
+            _value_flag(
                 "agent-version", "agent_version", "Version of the agent that produced the rollouts.", quote=True
             ),
         ),

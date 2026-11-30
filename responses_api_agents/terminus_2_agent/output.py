@@ -23,11 +23,20 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputMessageForTraining,
     NeMoGymResponseOutputText,
+    NeMoGymResponseReasoningItem,
+    NeMoGymSummary,
 )
 
 
 def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
-    """Convert each ATIF agent step to a message, calls, and call outputs."""
+    """Return the model response, including the full sampled turn on each training message."""
+    output, _ = trajectory_to_transcript(trajectory)
+    return output
+
+
+def trajectory_to_transcript(trajectory: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Project the same ATIF steps into the folded response and the structured observation conversation."""
+    conversation: list[dict[str, Any]] = []
     output_items: list[dict[str, Any]] = []
     agent_step_index = 0
 
@@ -35,7 +44,8 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
         if step.get("source") != "agent":
             continue
 
-        text = step.get("message", "") or ""
+        answer = step.get("message", "") or ""
+        text = answer
         if reasoning := step.get("reasoning_content"):
             text = f"<think>{reasoning}</think>{text}"
         content = [
@@ -80,6 +90,26 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
                 type="message",
             )
         output_items.append(message.model_dump())
+        if reasoning:
+            conversation.append(
+                NeMoGymResponseReasoningItem(
+                    id=f"rs_{uuid4().hex[:12]}",
+                    summary=[NeMoGymSummary(type="summary_text", text=reasoning)],
+                    status="completed",
+                ).model_dump(exclude_none=True)
+            )
+            # Token evidence on the response covers the entire generation, including reasoning.
+            observed_message = NeMoGymResponseOutputMessage(
+                id=message.id,
+                role="assistant",
+                status="completed",
+                type="message",
+                content=[content[0].model_copy(update={"text": answer})],
+            )
+            conversation.append(observed_message.model_dump(exclude_none=True))
+        else:
+            conversation.append(output_items[-1])
+        first_tool_item = len(output_items)
 
         tool_calls = step.get("tool_calls") or []
         if not tool_calls:
@@ -149,6 +179,7 @@ def trajectory_to_responses(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
             )
             output_items.append(fco.model_dump())
 
+        conversation.extend(output_items[first_tool_item:])
         agent_step_index += 1
 
-    return output_items
+    return output_items, conversation

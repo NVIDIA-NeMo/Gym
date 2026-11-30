@@ -504,6 +504,28 @@ class TestActivation:
         assert payload["terminus"]["max_turns"] == 7
         assert payload["invocation_id"] == activation.state.invocation_id
 
+    async def test_reasoning_stays_on_the_sampled_response_and_separate_in_the_observation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        output = _output()
+        step = output["trajectory"]["steps"][1]
+        step.update(reasoning_content="private", message="answer with literal <think>tags</think>")
+        step["metrics"] = {"prompt_token_ids": [1], "completion_token_ids": [2, 3], "logprobs": [-0.1, -0.2]}
+        activation = _Activation(monkeypatch, output)
+        response = await activation.respond()
+        closed = await activation.agent._close_agent_session_state(activation.state)
+
+        message, call, result = response.output
+        assert message.content[0].text == "<think>private</think>" + step["message"]
+        assert (message.generation_token_ids, message.generation_log_probs) == ([2, 3], [-0.1, -0.2])
+        [root] = [r for r in closed.agent_observations.records if isinstance(r, AgentInvocation)]
+        reasoning, answer, observed_call, observed_result = root.conversation
+        assert reasoning.type == "reasoning" and reasoning.summary[0].text == "private"
+        assert answer.id == message.id and answer.content[0].text == step["message"]
+        assert "generation_token_ids" not in answer.model_dump()
+        assert observed_call.model_dump(exclude_none=True) == call.model_dump(exclude_none=True)
+        assert observed_result.model_dump(exclude_none=True) == result.model_dump(exclude_none=True)
+
     async def test_a_completed_run_returns_the_trajectory_and_its_evidence(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -857,7 +879,9 @@ class TestClose:
         activation.release.clear()
 
         async def captured(payload: dict, *, timeout: float, close_timeout: float) -> dict:
-            activation.state.session.artifacts = _output(stop_reason="cancelled", finished_naturally=False)
+            artifact = _output(stop_reason="cancelled", finished_naturally=False)
+            artifact["trajectory"]["steps"][1]["reasoning_content"] = "before close"
+            activation.state.session.artifacts = artifact
             await activation.release.wait()
             return _output()
 
@@ -870,6 +894,7 @@ class TestClose:
         assert running.cancelled()
         [invocation] = [record for record in closed.agent_observations.records if isinstance(record, AgentInvocation)]
         assert (invocation.status, invocation.stop_reason) == ("incomplete", "cancelled")
+        assert invocation.conversation[0].summary[0].text == "before close"
         assert [call.response_id for call in invocation.model_calls] == ["chatcmpl-1", "chatcmpl-2"]
 
     async def test_close_releases_the_sandbox_before_cancelling_a_running_activation(
