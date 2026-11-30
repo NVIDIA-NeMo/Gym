@@ -27,5 +27,11 @@ def test_lock_mirrors_dockerfile_manifest(stack: str) -> None:
     # Every pin is exact, so the hoisted copy must resolve to exactly the pinned version.
     resolved = {name: lock["packages"][f"node_modules/{name}"]["version"] for name in manifest["dependencies"]}
     assert resolved == manifest["dependencies"]
+    # npm does not record overrides in the lock root, so check their effect: exactly one copy, at the pinned version.
     for name, version in manifest.get("overrides", {}).items():
-        assert lock["packages"][f"node_modules/{name}"]["version"] == version, f"override {name} not applied"
+        copies = {
+            path: entry["version"]
+            for path, entry in lock["packages"].items()
+            if path == f"node_modules/{name}" or path.endswith(f"/node_modules/{name}")
+        }
+        assert copies == {f"node_modules/{name}": version}, f"override {name}={version} not applied: {copies}"
