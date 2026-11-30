@@ -96,21 +96,25 @@ class Deployment:
         children = psutil.Process(self.proc.pid).children()
         return [child for child in children if "resource_tracker" not in " ".join(child.cmdline())]
 
+    def private_sockets(self) -> list[str]:
+        """The private session sockets that accept connections, one for each live worker."""
+        accepting = []
+        for path in glob.glob(os.path.join(RUNTIME_ROOT, f"ng-{self.proc.pid}-*", "*.sock")):
+            if not re.fullmatch(r"[0-9a-f]{32}\.sock", os.path.basename(path)):
+                continue
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                with contextlib.suppress(OSError):
+                    probe.connect(path)
+                    accepting.append(path)
+        return accepting
+
     def wait_for_workers(self, *, exclude: int | None = None, timeout: float = 60) -> None:
         """Wait until every live worker's private session socket accepts connections."""
         deadline = time.time() + timeout
         while True:
             live = [worker for worker in self.workers() if worker.pid != exclude]
-            accepting = 0
-            for path in glob.glob(os.path.join(RUNTIME_ROOT, f"ng-{self.proc.pid}-*", "*.sock")):
-                if not re.fullmatch(r"[0-9a-f]{32}\.sock", os.path.basename(path)):
-                    continue
-                with socket.socket(socket.AF_UNIX) as probe:
-                    probe.settimeout(1)
-                    with contextlib.suppress(OSError):
-                        probe.connect(path)
-                        accepting += 1
-            if len(live) >= WORKERS and accepting >= WORKERS:
+            if len(live) >= WORKERS and len(self.private_sockets()) >= WORKERS:
                 return
             if time.time() > deadline:
                 raise TimeoutError(f"the workers did not start; see {self.log}")
@@ -169,12 +173,24 @@ def test_every_tool_call_runs_on_the_worker_that_runs_its_episode(deployment: De
 def test_every_mcp_request_runs_on_the_worker_that_runs_its_episode(deployment: Deployment) -> None:
     """Initialize, tools/list and tools/call each reach a random worker; each is routed by the token header."""
 
+    sockets = deployment.private_sockets()
+
     async def run_all() -> list[dict]:
-        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as client:
+        # Each episode starts on a chosen worker, through that worker's private socket, so every worker runs
+        # episodes. Through the public port, the first worker to wake can accept a whole burst of /run connections.
+        async with contextlib.AsyncExitStack() as stack:
+            clients = [
+                await stack.enter_async_context(
+                    aiohttp.ClientSession(
+                        connector=aiohttp.UnixConnector(path=path), cookie_jar=aiohttp.DummyCookieJar()
+                    )
+                )
+                for path in sockets
+            ]
 
             async def one(index: int) -> dict:
                 body = _run_body(2 * 10**5 + index, calls=MCP_CALLS, transport="mcp")
-                async with client.post(f"{deployment.url}/run", json=body) as response:
+                async with clients[index % len(clients)].post("http://worker/run", json=body) as response:
                     assert response.status == 200, await response.text()
                     return await response.json()
 
@@ -188,7 +204,8 @@ def test_every_mcp_request_runs_on_the_worker_that_runs_its_episode(deployment: 
         {200: MCP_EPISODES * MCP_CALLS}
     )
     assert all(set(result["ran_on"]) == {result["owner_pid"]} for result in results)
-    assert len({result["owner_pid"] for result in results}) > 1
+    # Every worker runs episodes, so most MCP requests that any one worker accepts belong to another worker.
+    assert len({result["owner_pid"] for result in results}) == WORKERS
 
 
 def test_a_tool_call_for_an_exited_workers_episode_gets_410(deployment: Deployment, tmp_path: Path) -> None:
