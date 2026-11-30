@@ -49,6 +49,7 @@ from nemo_gym.cli.utils import (
     print_rich_table,
     render_component_inspection,
 )
+from nemo_gym.client.usage_telemetry import begin_run, record_no_run
 from nemo_gym.config.config_types import (
     BaseNeMoGymCLIConfig,
     ConfigError,
@@ -1248,6 +1249,8 @@ def collect_rollouts():  # pragma: no cover
     configure_telemetry_env(telemetry_config_from_global_config(global_config_dict))
     init_telemetry(server_name="driver", server_type="driver")
     _interrupt_on_sigterm()
+    # No supervisor starts here, so the collection opens the usage telemetry run itself.
+    begin_run()
     try:
         _collect_and_rejudge(rch, config, global_config_dict, Path(config.output_jsonl_fpath))
         _check_collection_completion(
@@ -1688,6 +1691,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
     if agent.impl_name == ORACLE_AGENT:
         # The oracle runs the reference solution, not a model: its run is `gym dataset validate`, whose results
         # live under results/harbor/validation/ where no model run, resumed or not, can pick them up as its own.
+        record_no_run()
         validate_target(args, overrides, agent=agent, preparation_overrides=preparation_overrides)
         return
     prepared = _prepare_for_agent(args, preparation_overrides or overrides, agent, sandbox)

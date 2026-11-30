@@ -37,6 +37,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, _resolve_under_cwd_or_install, component_search_roots
 from nemo_gym.client.server_client import ServerClient, ServerStatus
+from nemo_gym.client.usage_telemetry import begin_run, note_run_components, record_library_run, run_status
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
     DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS,
@@ -705,6 +706,8 @@ class ServerSupervisor:  # pragma: no cover
     _server_shutdown_timeout_seconds: float = _GRACEFUL_SHUTDOWN_TIMEOUT_SEC
     # The file that holds a config too long for an environment variable, until shutdown.
     _config_dict_file: Path | None = None
+    # True while start() runs.
+    _starting: bool = False
 
     def start(self, global_config_dict_parser_config: GlobalConfigDictParserConfig) -> None:
         """Start the head server and every configured server, and wait until all of them are ready.
@@ -713,6 +716,15 @@ class ServerSupervisor:  # pragma: no cover
         Callers reach their own `shutdown()` only after this returns.
         Managed servers run in their own sessions, so shutdown owns delivery of their interrupt.
         """
+        # Opens this process's usage telemetry run, unless one is already open (see `begin_run`).
+        begin_run()
+        self._starting = True
+        try:
+            self._start_with_one_retry(global_config_dict_parser_config)
+        finally:
+            self._starting = False
+
+    def _start_with_one_retry(self, global_config_dict_parser_config: GlobalConfigDictParserConfig) -> None:
         for attempt in (1, 2):
             self._processes = dict()
             self._output_tails = dict()
@@ -729,8 +741,13 @@ class ServerSupervisor:  # pragma: no cover
                     self._startup.abort(_startup_outcome(error), error)
                 # The sidecar rewrote the model URLs in the config; a second start would point them at a stopped one.
                 sidecar_started = self._h2_ping_sidecar is not None
-                self.shutdown()
+                try:
+                    self.shutdown()
+                except BaseException:
+                    record_library_run(run_status(error))
+                    raise
                 if attempt == 2 or sidecar_started or not self._move_to_a_fresh_port(error):
+                    record_library_run(run_status(error))
                     raise
 
     def _move_to_a_fresh_port(self, error: BaseException) -> bool:
@@ -792,6 +809,7 @@ class ServerSupervisor:  # pragma: no cover
         self._startup.mark("init_telemetry")
 
         configured_servers = list(_configured_servers(global_config_dict))
+        note_run_components(global_config_dict)
 
         # Start or join Ray only when a configured server may use it. Servers inherit the cluster address through
         # the config dict below, so this has to happen before any of them are spawned.
@@ -1199,6 +1217,10 @@ Process `{process_name}` stderr:
                 sleep(max(0.0, min(sleep_interval, deadline - monotonic())))
 
     def shutdown(self) -> None:
+        """Stop every server this supervisor started, and record a library caller's usage telemetry run once."""
+        # A failed start may be retried on a fresh port, so start() records the run itself once it gives up.
+        if not self._starting:
+            record_library_run()
         # First, so that a shutdown cut short while it waits for the servers leaves no file. The config holds API
         # keys, and nothing that reads the file starts from here on.
         if self._config_dict_file is not None:
