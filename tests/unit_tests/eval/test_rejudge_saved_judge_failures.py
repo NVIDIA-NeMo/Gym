@@ -19,6 +19,7 @@ from nemo_gym.eval.rollout_reverification import (
     rejudge_saved_judge_failures,
     settle_rejudgments,
 )
+from nemo_gym.rollouts.rollout_collection import refresh_run_status
 from nemo_gym.rollouts.rollout_records import (
     is_rejudgment_failure_of,
     is_rejudgment_of,
@@ -27,6 +28,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils.path_utils import batch_status_path_for
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
 
@@ -508,6 +510,9 @@ async def test_a_regrade_that_answered_is_settled_when_a_later_one_disconnects(t
     from nemo_gym.eval.recovery.decision import RecoveryAction
 
     job, output, (answered, lost) = _job(tmp_path, judge_failures=2)
+    status = batch_status_path_for(output)
+    status.write_bytes(orjson.dumps({"schema_version": "1", "tracking": "enabled", "members": {}}))
+    refresh_run_status(output)
 
     async def reply(task, json):
         if task == 1:
@@ -524,6 +529,9 @@ async def test_a_regrade_that_answered_is_settled_when_a_later_one_disconnects(t
     assert failed == [lost] and due_judge_failures(output) == [lost]  # the lost one is withdrawn, not unknown
     decision = _decision(job)
     assert decision.action == RecoveryAction.REVERIFY, decision.reason
+    # The pass raised, yet the run status counts the grade it settled before the disconnect.
+    member = orjson.loads(status.read_bytes())["members"]["agent"]
+    assert (member["completed_rollout_count"], member["failures_by_class"]) == (2, {"judge_failed": 1})
 
 
 async def test_a_failed_pass_records_what_it_settled_and_is_not_counted_as_settling_nothing(tmp_path, monkeypatch):

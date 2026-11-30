@@ -287,6 +287,45 @@ def test_a_failed_recount_disables_the_status_after_an_aggregation_holding_it(tm
     assert json.loads(status.read_text())["tracking"] == "disabled"
 
 
+def test_a_recount_contending_with_an_aggregation_keeps_both_writes(tmp_path, monkeypatch) -> None:
+    """Each writer rewrites the whole status, so only the lock makes the recount read the aggregation's write instead
+    of racing it, and the status keeps both the recounted counts and the aggregation's outcome."""
+    output, _ = _run_with_judge_failures(tmp_path, judge_failures=1)
+    status = batch_status_path_for(output)
+    status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
+    refresh_run_status(output)
+    outdated = json.loads(status.read_text())
+    outdated["members"]["agent"]["completed_rollout_count"] = 0
+    status.write_text(json.dumps(outdated))
+    recount_wrote = threading.Event()
+    aggregation_holds_the_lock = threading.Event()
+    real_write = rollout_collection._atomic_write_json
+
+    def write_then_report(status_fpath, payload):
+        real_write(status_fpath, payload)
+        recount_wrote.set()
+
+    def aggregation():
+        with batch_status.run_status_lock(status):
+            aggregated = json.loads(status.read_text())
+            aggregation_holds_the_lock.set()
+            # A recount that ignored the lock writes in this window; one that waits for it cannot.
+            recount_wrote.wait(timeout=1)
+            aggregated["members"]["agent"]["aggregation_status"] = "complete"
+            status.write_text(json.dumps(aggregated))
+
+    monkeypatch.setattr(rollout_collection, "_atomic_write_json", write_then_report)
+    aggregating = threading.Thread(target=aggregation)
+    aggregating.start()
+    aggregation_holds_the_lock.wait(timeout=30)
+
+    refresh_run_status(output)
+    aggregating.join(timeout=30)
+
+    member = json.loads(status.read_text())["members"]["agent"]
+    assert (member["completed_rollout_count"], member["aggregation_status"]) == (2, "complete")
+
+
 @pytest.mark.parametrize("recount_fails", [False, True], ids=["recount", "failed-recount"])
 def test_a_recount_stops_waiting_for_a_stalled_writer_and_disables_the_status(
     tmp_path, monkeypatch, recount_fails
