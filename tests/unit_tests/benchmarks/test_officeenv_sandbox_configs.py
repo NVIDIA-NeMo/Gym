@@ -1,17 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The OfficeEnv sandbox server's harness configs and its sandboxless arm, resolved with a model config: each names its
-instances after itself, so several compose in one run without overriding each other. Resolving them needs no
-OfficeEnv, which the server's own tests do."""
+instances after itself, so several compose in one run without overriding each other, and each whose harness can be
+stopped in flight stops its run once the task has ended. Resolving them needs no OfficeEnv, which the server's own
+tests do."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServerConfig
-from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
+from environment_servers.single_agent_turn_legacy.app import (
+    SingleAgentTurnLegacyEnvironmentServer,
+    SingleAgentTurnLegacyEnvironmentServerConfig,
+)
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.config.global_config import (
     ROLLOUT_STOP_AGENT_TYPES,
     GlobalConfigDictParser,
@@ -34,8 +41,11 @@ HARNESSES = {
     "opencode": ("officeenv_sandbox_opencode.yaml", "opencode_agent", "company_", []),
     "openclaw": ("officeenv_sandbox_openclaw.yaml", "openclaw_agent", None, []),
     "stirrup": ("officeenv_sandbox_stirrup.yaml", "stirrup_agent", None, []),
-    "terminus_2": ("officeenv_sandbox_terminus_2.yaml", "terminus_2_sandboxed_agent", None, []),
+    "terminus_2": ("officeenv_sandbox_terminus_2.yaml", "terminus_2_agent", None, []),
 }
+# The harnesses whose runs Gym cannot stop in flight yet (not in ROLLOUT_STOP_AGENT_TYPES): their configs leave the run
+# going once the task has ended, and only close_tools_on_task_end keeps what they call then from the grade.
+UNSTOPPABLE = {"openclaw"}
 # The generic instances the harness configs inherit from, which no resolved config keeps under their own names
 GENERIC = {"single_agent_turn_legacy", *(agent_type for _, agent_type, _, _ in HARNESSES.values())}
 # The OfficeEnv server's instances (resources_servers/officeenv/configs/officeenv.yaml), and the sandboxless copies
@@ -99,20 +109,50 @@ def check_harness(resolved: dict, harness: str) -> None:
     assert binding["agent_server"] == {"type": "responses_api_agents", "name": agent}
     assert binding["resources_server"] == {"type": "resources_servers", "name": resources_server_of(harness)}
     assert binding["resources_tool_transports"] == transports
-    # A harness whose run the environment server stops at its task's end is one whose run can be stopped in flight.
-    if binding.get("end_on_task_state"):
-        assert agent_type in ROLLOUT_STOP_AGENT_TYPES and binding.get("max_episode_steps") is None
+    # Once a call ends the task, a harness left running calls the model on and on until its timeout. The environment
+    # server stops each harness's run at that call instead (end_on_task_state, with no step loop since the harness
+    # runs its own), which needs an agent whose run can be stopped in flight.
+    stoppable = agent_type in ROLLOUT_STOP_AGENT_TYPES
+    assert stoppable == (harness not in UNSTOPPABLE)
+    assert binding.get("end_on_task_state", False) is stoppable and binding.get("max_episode_steps") is None
     SingleAgentTurnLegacyEnvironmentServerConfig.model_validate(binding | {"name": f"{harness} environment"})
     assert list(resolved[agent]["responses_api_agents"]) == [agent_type]
     settings = resolved[agent]["responses_api_agents"][agent_type]
-    if binding["max_concurrent_episodes"] is not None:
-        assert binding["max_concurrent_episodes"] == settings["concurrency"]  # its own harness's cap
+    assert binding["max_concurrent_episodes"] == settings["concurrency"]  # its own harness's cap
     server = resolved[resources_server_of(harness)]["resources_servers"]["officeenv_sandbox"]
     # The MCP endpoint lists itself under a company's name, never an instance's
     assert server["mcp_server_name"] == "company" and server["expose_tools_over_mcp"]
     assert server["sandbox_config"].get("mcp_tool_prefix", "") == (prefix or "")
-    # Calls after the task ended are refused, so they cannot change the grade: only Pi's run is stopped at the end.
+    # Calls after the task ended are refused, so what an unstopped harness, or a process a harness left running, still
+    # calls cannot change the grade.
     assert server.get("close_tools_on_task_end") is True
+
+
+def test_every_harness_config_is_checked_here() -> None:
+    # The checks here run on the configs HARNESSES lists: a harness config left out of it would skip them, the end of
+    # its runs at the task's end among them.
+    binding = {
+        path.name
+        for path in (ROOT / CONFIGS).glob("*.yaml")
+        if any(re.fullmatch(r"officeenv_sandbox_\w+_environment_server", str(key)) for key in OmegaConf.load(path))
+    }
+    assert binding == {config for config, _, _, _ in HARNESSES.values()}
+
+
+@pytest.mark.parametrize("harness", [harness for harness in HARNESSES if harness not in UNSTOPPABLE])
+def test_each_harness_environment_server_starts_with_its_stop(harness: str) -> None:
+    # The environment server checks at startup that it can stop its agent's run in flight (ROLLOUT_STOP_AGENT_TYPES),
+    # and refuses to start otherwise.
+    _, config, resolved = resolve(harness_config(harness), DOCKER)
+    name = f"officeenv_sandbox_{harness}_environment_server"
+    binding = resolved[name]["environment_servers"]["single_agent_turn_legacy"]
+    client = ServerClient(head_server_config=BaseServerConfig(host="127.0.0.1", port=1), global_config_dict=config)
+    server = SingleAgentTurnLegacyEnvironmentServer(
+        config=SingleAgentTurnLegacyEnvironmentServerConfig.model_validate(binding | {"name": name}),
+        server_client=client,
+    )
+
+    assert server.config.end_on_task_state and server.config.max_episode_steps is None
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -152,19 +192,19 @@ def test_the_harness_configs_compose_in_one_run_without_overriding_each_other() 
 
     for harness in HARNESSES:
         check_harness(resolved, harness)
-    # Each harness keeps its own cap: Pi's and OpenCode's 8 beside Codex's, OpenClaw's and Stirrup's 32
+    # Each harness keeps its own cap: Pi's and OpenCode's 8 beside the others' 32
     caps = {
         harness: resolved[f"officeenv_sandbox_{harness}_environment_server"]["environment_servers"][
             "single_agent_turn_legacy"
         ]["max_concurrent_episodes"]
         for harness in HARNESSES
     }
-    assert caps == {"pi": 8, "codex": 32, "opencode": 8, "openclaw": 32, "stirrup": 32, "terminus_2": None}
+    assert caps == {"pi": 8, "codex": 32, "opencode": 8, "openclaw": 32, "stirrup": 32, "terminus_2": 32}
     servers = [resources_server_of(harness) for harness in HARNESSES]
     agents = [f"officeenv_sandbox_{harness}_agent" for harness in HARNESSES]
     environments = [f"officeenv_sandbox_{harness}_environment_server" for harness in HARNESSES]
     assert sorted(started) == sorted(["policy_model", *servers, *agents, *environments])
-    check_no_shared_server(started, resolved)  # no idle episodes' server beside the six harnesses'
+    check_no_shared_server(started, resolved)  # no idle episodes' server beside the harnesses'
     assert not GENERIC & set(resolved)
     # A row that names a harness's agent reaches that harness's environment server, the one that fronts it
     servers_by_agent = _environment_servers_by_agent(config)
@@ -186,7 +226,11 @@ def test_a_setting_of_the_episodes_server_reaches_each_harness_server() -> None:
         assert server["host"] == "10.1.2.3" and server["sandbox_config"]["image"] == "officeenv-sandbox:documents"
 
 
-@pytest.mark.parametrize("harnesses", [(), ("codex",), ("openclaw", "terminus_2")], ids=["alone", "codex", "two"])
+@pytest.mark.parametrize(
+    "harnesses",
+    [(), ("codex",), ("openclaw", "terminus_2"), ("opencode", "stirrup")],
+    ids=["alone", "codex", "two", "two more"],
+)
 def test_the_opensandbox_config_reaches_each_harness_server(monkeypatch, harnesses: tuple[str, ...]) -> None:
     # Listed after the other harness configs, as its README section says: the first of them pulls in the episodes'
     # config, which Gym merges once, there, so it does not reset the OpenSandbox settings that come after it.
