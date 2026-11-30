@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Synchronous admission through the official branch's single-controller runner.
+defaults: base.yaml
+grpo:
+  max_num_steps: 2
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  max_inflight_prompts: 4
+  max_buffered_rollouts: 4
+policy:
+  generation:
+    colocated:
+      resources:
+        num_nodes: 4
+        gpus_per_node: 8
+cluster:
+  num_nodes: 8
+  segment_size: 4

@@ -1,0 +1,9 @@
+SaaS-Bench: https://github.com/UniPat-AI/SaaS-Bench
+Task/app revision: bc95ed489aa4fc5bc74b0a227568ccd2d1a39756 (v1.1).
+Earlier runtime origin: 48c22deb18b98c0ed78f81e7f3be82bc162de2c8.
+Original runtime: Apache-2.0; tasks, inputs and graders: CC-BY-4.0.
+Original copyright: SaaS-Bench Authors. Original licenses are retained.
+NVIDIA extensions: https://gitlab-master.nvidia.com/pritamb/saas-bench
+Extension revision: 9b8b72b0c8950a9eb5ca50a7d75f26e072c56130.
+95 graders are external hash-pinned data; 11 v1.1 graders ship in this package.
+See VENDORING.md and runtime-manifest.json for sources and Gym adaptations.

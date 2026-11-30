@@ -1,0 +1,32 @@
+# OpenCode + browser-use MCP agent: legacy actor budgets, LLM-judge GRPO rewards.
+# NeMo-RL supplies model sampling and the capture-store transport. Never inherit
+# evaluation sampling_overrides or turn evaluation compaction on for training.
+config_paths:
+- benchmarks/saas_bench_v11/config.yaml
+saas_v11_purpose: grpo
+saas_training_capture_root: ${oc.env:SAAS_GRPO_CAPTURE_ROOT}
+saas_bench_agent:
+  responses_api_agents:
+    saas_bench_agent:
+      tasks_dir: ${oc.env:SAAS_GRPO_TASKS_DIR}
+      training_capture_root: ${saas_training_capture_root}
+      llm_rubric_manifest: ${oc.env:SAAS_GRPO_RUBRIC_MANIFEST}
+      llm_judge_config_path: ${oc.env:SAAS_GRPO_JUDGE_CONFIG}
+      llm_judge_secret_file: ${oc.env:SAAS_GRPO_JUDGE_SECRET_FILE,null}
+      concurrency: ${oc.select:saas_bench_concurrency,8}
+      slot_capacity: ${oc.select:saas_bench_slot_capacity,8}
+      max_steps: ${oc.select:saas_bench_max_steps,6}
+      agent_timeout: ${oc.select:saas_bench_agent_timeout,3600}
+      episode_timeout: ${oc.select:saas_bench_episode_timeout,5400}
+      datasets:
+      - name: saas_bench_v11_train
+        type: train
+        jsonl_fpath: ${oc.env:SAAS_GRPO_DATASET}
+        # Override with the supplied dataset's actual Gym license value.
+        license: TBD
+        prompt_config: null
+        num_repeats: 1
+saas_bench_environment_server:
+  environment_servers:
+    legacy_agent:
+      default_episode_timeout_seconds: 5760

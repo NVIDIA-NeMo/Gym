@@ -1,5 +1,9 @@
 # SaaS Bench evaluation
 
+For the v1.1 OpenCode + browser-use MCP agent, named evaluation profiles and
+frozen-rubric GRPO integration, see [the v1.1 guide](../../benchmarks/saas_bench_v11/README.md).
+The presets documented below retain their existing benchmark release and behavior.
+
 Two evaluation paths share the same 106 native benchmark tasks, fresh application
 state, and native final-state verifier scripts:
 

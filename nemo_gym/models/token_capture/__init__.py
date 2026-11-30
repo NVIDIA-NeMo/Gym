@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         project_main_chain_response,
         run_builder,
     )
+    from nemo_gym.models.token_capture.completion import completion_items
     from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_config
     from nemo_gym.models.token_capture.conformance import ConformanceError, ConformanceWarning, run_conformance
     from nemo_gym.models.token_capture.consumer import (
@@ -189,6 +190,7 @@ _PUBLIC_API = {
     "capture_tokens": "sink",
     "clear_token_captures_for_rollouts": "consumer",
     "commit_entry": "sink",
+    "completion_items": "completion",
     "compute_digest": "records",
     "cumulative_tokens": "records",
     "current_capture_context": "sink",
