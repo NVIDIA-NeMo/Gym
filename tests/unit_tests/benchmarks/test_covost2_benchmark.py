@@ -104,6 +104,7 @@ def test_format_rows_keep_the_validated_schema() -> None:
         "src_lang_name": "Chinese",
         "src_lang": "zh-CN",
         "use_cer": True,
+        "preserve_marks": False,
     }
 
     st = cv.format_st_row("de", "sv-SE", clip, 1.0, "/mnt/audio")
@@ -127,6 +128,20 @@ def test_only_chinese_and_japanese_are_scored_by_character_error_rate() -> None:
         for language in cv.ALL_LANGUAGES
     }
     assert {language for language, flag in use_cer.items() if flag} == {"ja", "zh-CN"}
+
+
+def test_only_tamil_and_japanese_preserve_combining_marks() -> None:
+    clip = {"id": "x", "sentence": "s", "translation": "t"}
+    flags = {
+        language: cv.format_asr_row(language, clip, 1.0, "/a")["extra_fields"]["preserve_marks"]
+        for language in cv.ALL_LANGUAGES
+    }
+    assert {language for language, flag in flags.items() if flag} == {"ta", "ja"}
+
+
+def test_primary_profiles_score_the_original_output() -> None:
+    profiles = audio_manifest.load_profiles(cv.PROFILES)
+    assert "cleanup_generation_loops" not in json.dumps(profiles)
 
 
 def test_the_source_is_pinned_to_one_revision() -> None:
@@ -279,7 +294,7 @@ def test_the_server_accepts_the_profiles(tmp_path: Path) -> None:
     pytest.importorskip("sacrebleu", reason="the scoring libraries are installed in the audio_eval server environment")
     from unittest.mock import MagicMock
 
-    from nemo_gym.client import ServerClient
+    from nemo_gym.client.server_client import ServerClient
     from resources_servers.audio_eval.app import AudioEvalConfig, AudioEvalResourcesServer
 
     server = AudioEvalResourcesServer(
@@ -307,3 +322,31 @@ def test_prepare_caps_and_audio_root(offline_covost: Path) -> None:
     assert not cv.is_prepared_data_current(cv.OUTPUT_FPATH)
     rows = _read(cv.prepare(max_samples_per_profile=2))
     assert [row["benchmark_profile"] for row in rows] == ["covost2.asr"] * 2 + ["covost2.st"] * 2
+
+
+def _score_asr(language: str, reference: str, hypothesis: str) -> dict:
+    import asyncio
+
+    from resources_servers.audio_eval._scoring.evaluation.evaluator.audio import AudioEvaluator
+
+    clip = {"id": "x", "sentence": reference, "translation": "t"}
+    row = cv.format_asr_row(language, clip, 1.0, "/a")
+    row.update(generation=hypothesis)
+    return asyncio.run(AudioEvaluator({"normalization_mode": "multilingual"}).eval_single(row))
+
+
+def test_tamil_vowel_signs_and_japanese_voicing_marks_are_scored() -> None:
+    """A one-word Tamil substitution that differs only in vowel signs is a 100% error, as is か versus が."""
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    pytest.importorskip("whisper_normalizer")
+    tamil = _score_asr("ta", "உனைக்காணும்", "உனைக்கிணும்")
+    assert (tamil["wer_errors"], tamil["wer_ref_words"], tamil["wer"]) == (1, 1, 1.0)
+    japanese = _score_asr("ja", "が", "か")
+    assert (japanese["wer_errors"], japanese["wer_ref_words"]) == (1, 1)
+
+
+def test_repeated_output_counts_as_insertions() -> None:
+    pytest.importorskip("jiwer", reason="the scoring libraries are installed in the audio_eval server environment")
+    pytest.importorskip("whisper_normalizer")
+    scored = _score_asr("en", "profit rose", " ".join(["profit"] * 20 + ["rose"]))
+    assert scored["wer_insertions"] == 19 and scored["wer"] == pytest.approx(9.5)

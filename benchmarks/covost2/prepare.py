@@ -60,6 +60,13 @@ LANGUAGE_NAMES = {
 ALL_LANGUAGES = tuple(LANGUAGE_NAMES)
 # Languages scored by character error rate.
 CER_LANGUAGES = frozenset({"zh-CN", "ja"})
+# Languages whose combining marks carry meaning, scored with mark-preserving normalization (the default strips them):
+# Tamil (an abugida: vowel signs are combining marks, so stripping them turns `உனைக்காணும்` into the same text as
+# `உனைக்கிணும்`) and Japanese (the voicing marks of kana: `が` versus `か`). The other languages keep the default
+# multilingual normalization, which folds Latin, Cyrillic and Arabic accents and diacritics (for example German
+# umlauts, Russian `й`, Arabic hamza and tashkeel) as the model-card protocol does; their marks are either optional
+# in Common Voice transcripts or fold into a base letter by convention.
+PRESERVE_MARKS_LANGUAGES = frozenset({"ta", "ja"})
 # The 17 languages of the model-card protocol: 17 ASR subsets and 26 translation pairs (92,901 and 232,680 rows).
 CARD_LANGUAGES = tuple("ar de en es et fr id it ja lv nl pt ru sl sv-SE tr zh-CN".split())
 LANGUAGE_SETS = {"card": CARD_LANGUAGES}
@@ -207,6 +214,7 @@ def format_asr_row(language: str, clip: dict, duration: float, audio_dir: str) -
             "src_lang_name": LANGUAGE_NAMES[language],
             "src_lang": language,
             "use_cer": language in CER_LANGUAGES,
+            "preserve_marks": language in PRESERVE_MARKS_LANGUAGES,
         },
     }
 
