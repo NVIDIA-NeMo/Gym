@@ -27,7 +27,6 @@ printf -v gym_config_args_escaped '%q ' "${gym_config_args[@]}"
 # Set to 1 for train-split configs (e.g. reward-profiling sweeps), where `gym eval prepare`
 # would abort with "No benchmark config found".
 SKIP_PREPARE=${SKIP_PREPARE:-0}
-VLLM_ROUTER_WHEEL=$VLLM_ROUTER_WHEEL
 NEMO_GYM_GIT_URL=${NEMO_GYM_GIT_URL:-https://github.com/NVIDIA-NeMo/Gym}
 NEMO_GYM_GIT_REF=${NEMO_GYM_GIT_REF:-main}
 TAU_2_MOUNT_BASE_GYM_DIR=${TAU_2_MOUNT_BASE_GYM_DIR:-""}
@@ -36,9 +35,6 @@ TAU_2_MOUNT_BASE_GYM_DIR=${TAU_2_MOUNT_BASE_GYM_DIR:-""}
 if [[ -n "$TAU_2_MOUNT_BASE_GYM_DIR" ]]; then
     MOUNTS="$MOUNTS,$TAU_2_MOUNT_BASE_GYM_DIR:$TAU_2_MOUNT_BASE_GYM_DIR"
 fi
-
-VLLM_ROUTER_WHEEL=$(readlink -f "$VLLM_ROUTER_WHEEL")
-MOUNTS="$MOUNTS,$(dirname "$VLLM_ROUTER_WHEEL"):$(dirname "$VLLM_ROUTER_WHEEL")"
 
 # pyxis --container-save exports the image when the step tears down, whatever the
 # inner script exited with, and it overwrites whatever already sits at the target.
@@ -58,11 +54,6 @@ set -xeuo pipefail
 
 # Hardlink, not clone to save space
 export UV_LINK_MODE=hardlink
-
-uv pip install --system --reinstall-package vllm-router "$VLLM_ROUTER_WHEEL"
-uv pip show --system vllm-router
-# Package metadata alone does not catch a wheel built against a newer system libc.
-python3 -c 'import vllm_router_rs'
 
 uv pip install --system fastokens==0.3.1
 
