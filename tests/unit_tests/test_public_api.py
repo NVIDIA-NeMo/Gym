@@ -116,7 +116,7 @@ EXPECTED_IN_PROCESS_TASK_SIGNATURES = {
 
 # The fields of the result types. The API is experimental, so a change is allowed; update this list in the same change.
 EXPECTED_IN_PROCESS_RESULT_FIELDS = {
-    "PlannedBenchmark": ["plan", "rows", "harbor"],
+    "PlannedBenchmark": ["plan", "rows", "harbor", "needs_model_sidecar"],
     "RolloutOutcome": ["reward", "failure", "masked", "prompt", "output", "raw"],
     "TaskFailure": [
         "kind",

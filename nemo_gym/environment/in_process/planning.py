@@ -42,6 +42,9 @@ class PlannedBenchmark:
     plan: EvalPlan
     rows: list[dict[str, Any]]
     harbor: Optional[HarborRun] = None
+    # Whether an agent or environment server runs the policy model as a sidecar of the task sandbox, so the runtime
+    # has to provide a model sidecar image. Planning only reads the setting, never the image.
+    needs_model_sidecar: bool = False
 
     def task_ids(self) -> list[str]:
         return [task.task_id.task_id for task in self.plan.tasks]
@@ -57,7 +60,11 @@ class PlannedBenchmark:
 
     def to_json(self) -> str:
         """The planned benchmark as JSON text, for handing it to another process; `from_json` reads it back."""
-        saved: dict[str, Any] = {"plan": self.plan.model_dump(mode="json", by_alias=True), "rows": self.rows}
+        saved: dict[str, Any] = {
+            "plan": self.plan.model_dump(mode="json", by_alias=True),
+            "rows": self.rows,
+            "needs_model_sidecar": self.needs_model_sidecar,
+        }
         if self.harbor is not None:
             saved["harbor"] = self.harbor.to_dict()
         return json.dumps(saved, allow_nan=False)
@@ -70,6 +77,7 @@ class PlannedBenchmark:
             plan=EvalPlan.model_validate(saved["plan"]),
             rows=saved["rows"],
             harbor=None if harbor is None else HarborRun.from_dict(harbor),
+            needs_model_sidecar=saved.get("needs_model_sidecar", False),
         )
 
 
@@ -113,7 +121,7 @@ def plan_benchmark(
             rows = _collated_rows(global_config_dict, work_dir)
     if task_ids is not None:
         rows = [row for row in rows if row_task_id(row) in set(task_ids)]
-    return PlannedBenchmark(plan=plan, rows=rows)
+    return PlannedBenchmark(plan=plan, rows=rows, needs_model_sidecar=_needs_model_sidecar(global_config_dict))
 
 
 def _plan_harbor_benchmark(
@@ -141,6 +149,29 @@ def _plan_harbor_benchmark(
             selected_task_ids=task_ids,
         )
     return PlannedBenchmark(plan=plan, rows=prepared.rows, harbor=prepared.run)
+
+
+def _needs_model_sidecar(global_config_dict: Mapping[str, Any]) -> bool:
+    """Whether an agent or environment server of the config sets `model_sidecar`.
+
+    Read without resolving interpolations: the sidecar's image may come from the runtime environment, which planning
+    does not have.
+    """
+    config = (
+        OmegaConf.to_container(global_config_dict, resolve=False)
+        if isinstance(global_config_dict, DictConfig)
+        else global_config_dict
+    )
+    for instance in config.values():
+        if not isinstance(instance, Mapping):
+            continue
+        for server_type in ("responses_api_agents", "environment_servers"):
+            servers = instance.get(server_type)
+            if isinstance(servers, Mapping) and any(
+                isinstance(server, Mapping) and server.get("model_sidecar") is not None for server in servers.values()
+            ):
+                return True
+    return False
 
 
 def _benchmark_config(config_path: str, overrides: Optional[Mapping[str, Any]]) -> DictConfig:
