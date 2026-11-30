@@ -129,6 +129,25 @@ NOOA has no model-call limit by default (`max_policy_calls`), and the recipe dec
 (`context_window`); match that value to the serving window when you change it. A run that reaches the three-hour worker
 ceiling is graded as it stands, as with OpenCode and Hermes.
 
+## Run OpenClaw rollouts
+
+`benchmarks/deepswe/openclaw.yaml` runs `openclaw_agent` on the same episode: the same agent sandbox, three-hour
+budget, episode bound and verifier as the OpenCode recipe. The agent sandbox has no network, so the recipe sets
+`sandbox_runtime_upload`: the Agent Server host downloads Node.js and the pinned OpenClaw release once per sandbox
+platform and uploads them at each seed. The host needs HTTPS access to nodejs.org and to the npm registry until that
+cache is warm; nothing has to be mounted or built beforehand.
+
+```bash
+gym env start \
+  --config benchmarks/deepswe/openclaw.yaml \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+  --config responses_api_models/<model>/configs/<model>.yaml
+```
+
+The recipe declares the 262144-token context window (`context_window`) and a 131072-token output limit per model call
+(`max_output_tokens`); match the window to the serving window when you change it. It raises the limit of one model
+call to 30 minutes (`model_timeout_seconds`). OpenClaw has no model-call limit.
+
 The resources server keeps each episode session until the Environment Server closes it. A session that is never
 closed expires after the agent sandbox's `ttl_s`, and shutdown stops what is left. Verify grades a session once: an
 identical retry returns the same verdict, and a verify after close is masked as a lost session.
