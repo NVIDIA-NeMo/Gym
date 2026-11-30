@@ -481,6 +481,8 @@ class SandboxSession[Artifacts]:
                 max_pause=pause_allowance_s or None,
                 pause_mode=self.pause_mode,
             )
+            if self.model_sidecar is not None:
+                self.model_sidecar.check_running()
             self.launch_started = True
             return asyncio.create_task(self._exec_launch(command_line, provider_timeout=provider_timeout))
 
@@ -681,6 +683,8 @@ class SandboxSession[Artifacts]:
         """Wait for the launch ``launch`` starts, then finish it: stop, collect, release; artifacts survive errors."""
         try:
             self._exec_task = await launch()
+            if self.model_sidecar is not None:
+                await self.model_sidecar.wait_for_activation(self._exec_task)
             try:
                 result = await asyncio.shield(self._exec_task)
             except NgFailureEvent as error:

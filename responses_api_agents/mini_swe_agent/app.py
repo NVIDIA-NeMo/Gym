@@ -178,6 +178,11 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     def validate_model_sidecar(self) -> "MiniSWEAgentConfig":
         if self.model_sidecar is not None and self.model_server.name != "policy_model":
             raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s
+            < self.sandbox_runner_timeout_seconds + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
         return self
 
 
@@ -304,6 +309,8 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             )
         mcp_grants = [access for access in grants if isinstance(access, MCPToolAccess)]
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("mini-SWE model_sidecar cannot export training-token capture")
         if owns_sandbox:
             if self.config.model_sidecar is not None:
                 raise AgentSeedRejectedError("mini-SWE model_sidecar requires a borrowed task sandbox")
@@ -425,8 +432,6 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                     global_config,
                     self.config.model_sidecar,
                     rollout_id=body.episode_id.capture_key,
-                    run_timeout_s=self.config.sandbox_runner_timeout_seconds
-                    + self.config.session_close_timeout_seconds,
                 )
         except BaseException as error:
             try:
@@ -549,12 +554,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         directory = state.session.session_dir
         capture_key = state.request.episode_id.capture_key
         sidecar = state.session.model_sidecar
+        model_base_url = self.resolve_model_base_url(self.config.model_server.name, capture_key)
+        if sidecar is not None:
+            model_base_url = sidecar.local_url(model_base_url)
         model_kwargs.update(
-            api_base=(
-                sidecar.base_url
-                if sidecar is not None
-                else self.resolve_model_base_url(self.config.model_server.name, capture_key)
-            ),
+            api_base=model_base_url,
             api_key="gym",
             timeout=max(1, timeout),
             max_retries=0,

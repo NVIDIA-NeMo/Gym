@@ -5,16 +5,17 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
 import re
+import shutil
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
-from math import isfinite
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -26,6 +27,11 @@ from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.client.server_client import apply_rollout_prefix
+from nemo_gym.config.config_types import ROLLOUT_PATH_PREFIX
+from nemo_gym.config.global_config import MODEL_CALL_SAMPLING_BLOCK, ModelCallSamplingConfig
+from nemo_gym.core.failure_kinds import MODEL_TRANSPORT_ERROR
+from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig
 from nemo_gym.sandbox.api import AsyncSandbox, AsyncSandboxSidecar
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxResources, SandboxSidecarSpec
 
@@ -43,6 +49,9 @@ class ModelSidecarConfig(BaseModel):
     registry_port: int = Field(default=19000, ge=1024, le=65535)
     start_timeout_s: float = Field(default=45, gt=0, allow_inf_nan=False)
     shutdown_timeout_s: float = Field(default=15, gt=0, allow_inf_nan=False)
+    capture_export_timeout_s: float = Field(default=120, gt=0, allow_inf_nan=False)
+    # Bounds the whole session, including idle time and continuation activations.
+    max_lifetime_s: float = Field(default=172800, gt=0, allow_inf_nan=False)
     cpu: float = Field(default=1, gt=0)
     memory_mib: int = Field(default=2048, gt=0)
     provider_options: dict[str, Any] = Field(default_factory=dict)
@@ -80,6 +89,18 @@ class ModelSidecarConfig(BaseModel):
         ]
 
 
+def _block(resolved_config: Mapping[str, Any], name: str) -> Any:
+    """One top-level setting of the resolved config as plain data, or None when the run sets none."""
+    value = resolved_config.get(name)
+    return OmegaConf.to_container(value, resolve=True) if isinstance(value, DictConfig) else value
+
+
+def _capture_config(resolved_config: Mapping[str, Any]) -> ModelCallCaptureConfig:
+    """The run's model-call capture settings, read without resolving the rest of the config."""
+    names = ("observability_enabled", "model_call_capture_dir", "trajectory_schema_version")
+    return ModelCallCaptureConfig.model_validate({n: resolved_config[n] for n in names if n in resolved_config})
+
+
 def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarConfig) -> dict[str, Any]:
     """Copy the resolved VLLM model, preserving sampling, conversion and failure policy.
 
@@ -112,10 +133,24 @@ def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarCo
         num_workers=1,
         entrypoint="app.py",
     )
-    return {
+    staged: dict[str, Any] = {
         "head_server": {"host": "127.0.0.1", "port": config.registry_port},
         "policy_model": {"responses_api_models": {"vllm_model": model}},
     }
+    # A training framework's sampling arrives in the URL. With the run's block, a call without it fails on this
+    # server, as on the host's; without the block the call would sample with the server's own settings.
+    block = _block(resolved_config, MODEL_CALL_SAMPLING_BLOCK)
+    if block is not None and "policy_model" in ModelCallSamplingConfig.model_validate(block).required_model_servers:
+        staged[MODEL_CALL_SAMPLING_BLOCK] = {"required_model_servers": ["policy_model"]}
+    capture = _capture_config(resolved_config)
+    if capture.observability_enabled:
+        # Records land in the sidecar; start_model_sidecar copies them to the run's capture directory at shutdown.
+        staged.update(
+            observability_enabled=True,
+            trajectory_schema_version=capture.trajectory_schema_version,
+            model_call_capture_dir=f"{config.remote_dir}/capture",
+        )
+    return staged
 
 
 _ID = re.compile(r"[A-Za-z0-9._-]+\Z")
@@ -131,6 +166,13 @@ if root.is_dir():
     (root / "config.json").unlink(missing_ok=True)
 """
 _READY = "NEMO_GYM_MODEL_SIDECAR_READY"
+_CAPTURE_PROBE = """import json, sys
+from nemo_gym.models.model_call_capture import CaptureStore
+store = CaptureStore(sys.argv[1], create=False)
+path = store.path_for(sys.argv[2])
+print(json.dumps({"path": str(path), "records": path.exists(),
+                  "incomplete": store.is_incomplete(sys.argv[2]) or store.has_pending(sys.argv[2])}))
+"""
 
 
 class ModelSidecarError(RuntimeError):
@@ -150,12 +192,52 @@ class ModelSidecar:
     registry_port: int
     rollout_id: str
     _stop: Callable[[], Awaitable[None]] = field(repr=False)
+    _run: asyncio.Task[SandboxExecResult] | None = field(default=None, repr=False)
     _shutdown_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
     @property
     def base_url(self) -> str:
-        """The task-local API URL with the active rollout context."""
+        """The sidecar API URL with the session's rollout context."""
         return f"{apply_rollout_prefix(self._origin, self.rollout_id)}/v1"
+
+    def check_running(self, *, operation: str = "model_sidecar_activation") -> None:
+        """Refuse a new activation after the model listener has exited."""
+        if self._run is None or not self._run.done():
+            return
+        # Preserve a provider event or cancellation exactly, without inferring a task-container OOM.
+        result = self._run.result()
+        raise NgFailureEvent(
+            boundary="model",
+            failure_kind=MODEL_TRANSPORT_ERROR,
+            failure_reason=f"Model sidecar exited ({result.error_type or result.return_code})",
+            operation=operation,
+            stage="agent",
+        )
+
+    async def wait_for_activation(self, activation: asyncio.Task[SandboxExecResult]) -> None:
+        """Observe the listener until the harness finishes, preserving an already settled harness outcome.
+
+        Waiting or cancelling this waiter never cancels either session-owned execution. A restored sidecar
+        without a live exec handle cannot be observed here and keeps the harness's existing wait path.
+        """
+        if self._run is None:
+            return
+        await asyncio.wait({activation, self._run}, return_when=asyncio.FIRST_COMPLETED)
+        if not activation.done():
+            self.check_running(operation="model_sidecar_execution")
+
+    def local_url(self, model_base_url: str) -> str:
+        """The sidecar form of ``model_base_url``, the URL the harness would call without a sidecar.
+
+        Everything the framework puts in that URL after the server's address belongs to the activation: the rollout,
+        the training-token tag, the sampling values and the trace context. The sidecar's server reads the same
+        segments, so only the address changes.
+        """
+        path = urlsplit(model_base_url).path
+        start = path.find(f"/{ROLLOUT_PATH_PREFIX}/")
+        if start < 0:
+            raise ModelSidecarError("The model URL carries no rollout segment to forward to the sidecar")
+        return f"{self._origin}{path[start:]}"
 
     async def shutdown(self) -> None:
         """Confirm sidecar shutdown once while the sandbox is still reachable."""
@@ -170,7 +252,6 @@ async def start_model_sidecar(
     config: ModelSidecarConfig,
     *,
     rollout_id: str,
-    run_timeout_s: float,
 ) -> ModelSidecar:
     """Stage a model-only config and wait for its model server and registry.
 
@@ -178,16 +259,17 @@ async def start_model_sidecar(
     """
     if not _ID.fullmatch(rollout_id):
         raise ValueError("rollout_id must be a valid Gym correlation key")
-    if not isfinite(run_timeout_s) or run_timeout_s <= 0:
-        raise ValueError("run_timeout_s must be finite and positive")
     token = uuid4().hex
     config = config.model_copy(update={"remote_dir": f"{config.remote_dir}/{token}"})
     staged = model_only_config(resolved_config, config)
     sidecar: AsyncSandboxSidecar = sandbox.sidecar(config.name)
     origin = sidecar.url(config.port)
     run: asyncio.Task[SandboxExecResult] | None = None
+    capture = _capture_config(resolved_config)
+    host_store = CaptureStore(capture.model_call_capture_dir) if capture.observability_enabled else None
+    serving = False
 
-    async def stop() -> None:
+    async def quiesce() -> None:
         try:
             async with asyncio.timeout(config.shutdown_timeout_s):
                 result = await sidecar.exec(
@@ -203,6 +285,72 @@ async def start_model_sidecar(
                 else:
                     # This only releases the exec waiter. A lost stop request leaves a quiescence gap.
                     run.cancel()
+
+    async def export_capture(*, incomplete: bool = False) -> None:
+        """Copy the rollout's model-call records to the run's capture directory, as the host's server would write."""
+        async with asyncio.timeout(config.capture_export_timeout_s):
+            probe = await sidecar.exec(
+                config.python,
+                "-c",
+                _CAPTURE_PROBE,
+                f"{config.remote_dir}/capture",
+                rollout_id,
+                timeout_s=config.capture_export_timeout_s,
+            )
+            _check_exec(probe, "capture probe")
+            found = json.loads(probe.stdout or "{}")
+            if found["records"]:
+                with TemporaryDirectory(prefix="nemo-gym-model-sidecar-") as local:
+                    records = Path(local) / "records.jsonl"
+                    await sidecar.download(found["path"], records)
+
+                    def append() -> None:
+                        try:
+                            with host_store.path_for(rollout_id).open("ab") as target, records.open("rb") as source:
+                                # Serialize with the host writers, without blocking other agent sessions.
+                                fcntl.flock(target.fileno(), fcntl.LOCK_EX)
+                                shutil.copyfileobj(source, target, length=1024 * 1024)
+                                target.flush()
+                                os.fsync(target.fileno())
+                            if incomplete or found["incomplete"]:
+                                host_store.mark_incomplete(rollout_id)
+                        except BaseException:
+                            host_store.mark_incomplete(rollout_id)
+                            raise
+
+                    writer = asyncio.create_task(asyncio.to_thread(append))
+                    try:
+                        await asyncio.shield(writer)
+                    finally:
+                        # A cancelled await cannot stop filesystem IO. Keep the download until its writer exits.
+                        await writer
+            elif incomplete or found["incomplete"]:
+                await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
+
+    async def stop() -> None:
+        quiesce_error: BaseException | None = None
+        try:
+            await quiesce()
+        except BaseException as error:
+            quiesce_error = error
+        try:
+            if serving and host_store is not None:
+                if run is not None and run.done() and not run.cancelled():
+                    # A failed serve exec can still have complete records of earlier model calls.
+                    await export_capture(incomplete=quiesce_error is not None)
+                else:
+                    await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
+        except BaseException:
+            if serving and host_store is not None:
+                try:
+                    await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
+                except Exception:
+                    _LOG.exception("Could not mark model-sidecar capture incomplete")
+            if quiesce_error is None:
+                raise
+            _LOG.exception("Could not export capture after an unclean model-sidecar shutdown")
+        if quiesce_error is not None:
+            raise quiesce_error
 
     ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     marker = f"{_READY} {token}"
@@ -236,8 +384,8 @@ async def start_model_sidecar(
                     token,
                     str(config.start_timeout_s),
                     str(config.shutdown_timeout_s / 3),
-                    str(run_timeout_s),
-                    timeout_s=config.start_timeout_s + run_timeout_s + config.shutdown_timeout_s,
+                    str(config.max_lifetime_s),
+                    timeout_s=config.start_timeout_s + config.max_lifetime_s + config.shutdown_timeout_s,
                     on_stdout=on_stdout,
                 )
             )
@@ -245,7 +393,8 @@ async def start_model_sidecar(
             if run.done():
                 _check_exec(run.result(), "startup")
                 raise ModelSidecarError("Model sidecar exited before readiness")
-            return ModelSidecar(origin, config.registry_port, rollout_id, stop)
+            serving = True
+            return ModelSidecar(origin, config.registry_port, rollout_id, stop, _run=run)
     except BaseException:
         cleanup = asyncio.create_task(stop())
         # The caller may release the sandbox as soon as this method returns or raises.
@@ -265,7 +414,7 @@ async def start_model_sidecar(
         ready.cancel()
 
 
-def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, run_timeout_s: float) -> int:
+def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, max_lifetime_s: float) -> int:
     from nemo_gym.config.global_config import (
         NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
         NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME,
@@ -308,6 +457,7 @@ def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, run_t
     except ServerStartupStopped as error:
         return 0 if error.clean else 1
 
+    expired = False
     try:
         resolved = get_global_config_dict()
         registry_port = resolved.head_server.port
@@ -323,16 +473,18 @@ def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, run_t
         if not stop_path.exists():
             supervisor.poll()
             print(f"{_READY} {token}", flush=True)
-        deadline = monotonic() + run_timeout_s
+        deadline = monotonic() + max_lifetime_s
         while not stop_path.exists():
             remaining = deadline - monotonic()
             if remaining <= 0:
+                expired = True
+                print("Model sidecar reached max_lifetime_s", file=sys.stderr, flush=True)
                 break
             supervisor.poll()
             sleep(min(0.1, remaining))
     finally:
         clean = supervisor.shutdown()
-    return 0 if clean else 1
+    return 0 if clean and not expired else 1
 
 
 if __name__ == "__main__":

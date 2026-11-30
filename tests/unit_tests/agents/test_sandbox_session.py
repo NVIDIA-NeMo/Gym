@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nemo_gym.agents.utils import supervisor_client
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 from nemo_gym.agents.utils.sandbox_session import (
     ExpiryUnsupportedError,
     SandboxCommand,
@@ -20,7 +21,7 @@ from nemo_gym.agents.utils.sandbox_session import (
     shell_assignments,
 )
 from nemo_gym.agents.utils.supervisor_client import is_harness_termination_failure
-from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
+from nemo_gym.core.failure_kinds import MODEL_TRANSPORT_ERROR, PROVIDER_OOM_KILLED, FailureClass, classify_failure
 from nemo_gym.core.failure_records import SandboxFailureDetails
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
@@ -1330,6 +1331,122 @@ async def test_borrowed_close_survives_a_task_that_moved_its_workdir(tmp_path, f
         activation.cancel()
         await asyncio.gather(activation, return_exceptions=True)
         await sandbox.stop()
+
+
+@pytest.mark.parametrize("outcome", ["clean_exit", "expired", "provider_error", "cancelled"])
+async def test_model_exit_during_staging_prevents_activation(session, outcome):
+    provider_failure = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind="provider_unavailable",
+        failure_reason="sidecar exec transport unavailable",
+    )
+    finished = asyncio.Event()
+
+    async def serve():
+        await finished.wait()
+        if outcome == "provider_error":
+            raise provider_failure
+        return SandboxExecResult(stdout="", stderr="", return_code=0 if outcome == "clean_exit" else 1)
+
+    run = asyncio.create_task(serve())
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", AsyncMock(), _run=run)
+
+    async def stage():
+        if outcome == "cancelled":
+            run.cancel()
+        else:
+            finished.set()
+        await asyncio.gather(run, return_exceptions=True)
+        return SandboxCommand(argv=["worker"])
+
+    collector = AsyncMock()
+    expected = asyncio.CancelledError if outcome == "cancelled" else NgFailureEvent
+    with pytest.raises(expected) as caught:
+        await execute(session, stage_activation=stage, collect=collector)
+    if outcome == "provider_error":
+        assert caught.value is provider_failure
+    elif outcome != "cancelled":
+        assert caught.value.failure_kind == MODEL_TRANSPORT_ERROR
+        assert classify_failure(failure_kind=caught.value.failure_kind, stage="agent") == FailureClass.EVALUATION
+    assert not session.launch_started
+    session.sandbox.exec.assert_not_awaited()
+    collector.assert_not_awaited()
+    await session.close(timeout=1)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["clean_exit", "expired", "provider_error", "provider_oom", "listener_cancelled", "caller_cancelled", "settled"],
+)
+async def test_model_listener_is_observed_until_the_harness_settles(session, outcome):
+    launched, ended = asyncio.Event(), asyncio.Event()
+    harness_result = asyncio.get_running_loop().create_future()
+    provider_failure = (
+        sandbox_oom("model sidecar was OOM killed", sandbox_id="model-sidecar")
+        if outcome == "provider_oom"
+        else NgFailureEvent(
+            boundary="sandbox",
+            failure_kind="provider_unavailable",
+            failure_reason="sidecar transport lost",
+        )
+    )
+
+    async def serve():
+        await ended.wait()
+        if outcome in {"provider_error", "provider_oom"}:
+            raise provider_failure
+        return SandboxExecResult(stdout="", stderr="", return_code=1 if outcome == "expired" else 0)
+
+    async def provider_exec(command, **kwargs):
+        if "exec bash " in command:
+            launched.set()
+            return await harness_result
+        return OK
+
+    listener = asyncio.create_task(serve())
+    stop = AsyncMock()
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", stop, _run=listener)
+    session.sandbox.exec.side_effect = provider_exec
+    collector = AsyncMock(return_value="transcript")
+    activation = asyncio.create_task(execute(session, collect=collector))
+    try:
+        await asyncio.wait_for(launched.wait(), 2)
+        if outcome == "settled":
+            # Complete both before the observer runs again: the settled harness owns its result.
+            harness_result.set_result(OK)
+            ended.set()
+            assert await asyncio.wait_for(activation, 2) == "transcript"
+            assert session.launch_return_code == 0
+            collector.assert_awaited_once()
+            await session.close(timeout=1)
+            stop.assert_awaited_once()
+            return
+        elif outcome == "caller_cancelled":
+            activation.cancel()
+        elif outcome == "listener_cancelled":
+            listener.cancel()
+        else:
+            ended.set()
+        expected = asyncio.CancelledError if outcome.endswith("cancelled") else NgFailureEvent
+        with pytest.raises(expected) as caught:
+            await asyncio.wait_for(activation, 2)
+        if outcome in {"provider_error", "provider_oom"}:
+            assert caught.value is provider_failure
+        elif outcome in {"clean_exit", "expired"}:
+            assert caught.value.failure_kind == MODEL_TRANSPORT_ERROR
+            assert caught.value.operation == "model_sidecar_execution"
+        if outcome == "caller_cancelled":
+            assert not listener.done()
+        assert session.execution_oom is None
+        assert session.cleanup == RECEIPT
+        collector.assert_awaited_once()
+        await session.close(timeout=1)
+        stop.assert_awaited_once()
+        session.sandbox.disconnect.assert_awaited_once()
+    finally:
+        activation.cancel()
+        listener.cancel()
+        await asyncio.gather(activation, listener, return_exceptions=True)
 
 
 def test_monotonic_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(session):

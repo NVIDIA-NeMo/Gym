@@ -9,6 +9,9 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
+from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
 import aiohttp
 import psutil
@@ -16,14 +19,22 @@ import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
 
+from nemo_gym.agents.utils import model_sidecar
 from nemo_gym.agents.utils.model_sidecar import (
+    ModelSidecar,
     ModelSidecarConfig,
     ModelSidecarError,
     _serve,
     model_only_config,
     start_model_sidecar,
 )
+from nemo_gym.client.server_client import apply_rollout_prefix
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME
+from nemo_gym.core.correlation import parse_path
+from nemo_gym.core.failure_kinds import MODEL_TRANSPORT_ERROR
+from nemo_gym.core.model_call_sampling import ModelCallSampling, encode_model_sampling
+from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.models.model_call_capture import CaptureStore
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime.supervisor import server_supervisor
@@ -164,14 +175,16 @@ class LocalSidecarSandbox:
                 await process.wait()
 
 
-def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=12):
+def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=12, max_lifetime_s=120):
     return ModelSidecarConfig(
         image="preinstalled-test-image",
+        python=sys.executable,
         remote_dir=str(tmp_path / "runtime"),
         port=unused_tcp_port_factory(),
         registry_port=unused_tcp_port_factory(),
         start_timeout_s=start_timeout_s,
         shutdown_timeout_s=9,
+        max_lifetime_s=max_lifetime_s,
     )
 
 
@@ -225,7 +238,7 @@ async def test_bootstrap_forwards_resolved_sampling_for_responses_and_stops(tmp_
     }
     runtime = None
     try:
-        runtime = await start_model_sidecar(sandbox, staged, config, rollout_id="ep.2", run_timeout_s=20)
+        runtime = await start_model_sidecar(sandbox, staged, config, rollout_id="ep.2")
         assert not calls
         async with aiohttp.ClientSession() as client:
             async with client.get(f"http://127.0.0.1:{runtime.registry_port}/server_instances") as response:
@@ -286,7 +299,6 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
             {"policy_model": {"responses_api_models": {"vllm_model": model}}},
             config,
             rollout_id="ep",
-            run_timeout_s=15,
         )
     )
     if failure == "cancelled-start":
@@ -331,7 +343,7 @@ def test_stop_during_model_spawn_reaps_child_and_preserves_shutdown_result(
     monkeypatch.setattr(server_supervisor, "run_command", spawn)
     monkeypatch.setenv("NEMO_GYM_OTEL_ENABLED", "0")
     try:
-        code = _serve(tmp_path, "test", start_timeout_s=5, grace_s=0.5, run_timeout_s=5)
+        code = _serve(tmp_path, "test", start_timeout_s=5, grace_s=0.5, max_lifetime_s=5)
         assert child is not None and child.poll() == (-signal.SIGKILL if force_shutdown else -signal.SIGINT)
         assert code == int(force_shutdown)
     finally:
@@ -356,10 +368,179 @@ async def test_forced_model_shutdown_is_reported(tmp_path, unused_tcp_port_facto
         {"policy_model": {"responses_api_models": {"vllm_model": model}}},
         config,
         rollout_id="ep",
-        run_timeout_s=20,
     )
     sandbox.child.send_signal(signal.SIGSTOP)
     with pytest.raises(ModelSidecarError, match="shutdown failed"):
         await runtime.shutdown()
     assert not sandbox.child.is_running()
     assert sandbox.launch.returncode == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_lifetime_is_reported_at_shutdown_not_as_a_clean_stop(tmp_path, unused_tcp_port_factory):
+    config = _local_config(tmp_path, unused_tcp_port_factory, max_lifetime_s=1)
+    sandbox = LocalSidecarSandbox(config=config)
+    model = {
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "api_key": "fake-test-secret",
+        "return_token_id_information": False,
+        "uses_reasoning_parser": False,
+    }
+    runtime = await start_model_sidecar(
+        sandbox, {"policy_model": {"responses_api_models": {"vllm_model": model}}}, config, rollout_id="ep"
+    )
+    # The model server leaves at its lifetime, while an agent may still call it.
+    await asyncio.wait_for(sandbox.launch.wait(), timeout=15)
+    # The exec waiter must have received the terminal process status before the next activation.
+    async with asyncio.timeout(2):
+        while not runtime._run.done():
+            await asyncio.sleep(0)
+    with pytest.raises(NgFailureEvent) as failure:
+        runtime.check_running()
+    assert failure.value.failure_kind == MODEL_TRANSPORT_ERROR
+    with pytest.raises(ModelSidecarError, match="shutdown failed"):
+        await runtime.shutdown()
+
+
+def test_local_url_keeps_every_segment_the_activation_carries():
+    sampling = encode_model_sampling(ModelCallSampling(temperature=0.3, top_p=0.9))
+    trace = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    # The framework's own builder, for a training-token activation behind a pod proxy, with sampling and trace context.
+    host = apply_rollout_prefix(
+        "http://pod-proxy.invalid/v0/pods/p1", "ep.2", token_capture=True, trace_context=False, model_sampling=sampling
+    )
+    sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep.2", AsyncMock())
+
+    local = urlsplit(sidecar.local_url(f"{host}/ng-trace/{trace}/v1"))
+
+    assert (local.scheme, local.netloc) == ("http", "gym-model:19001")
+    context, rest = parse_path(local.path)
+    assert (context.capture_key, context.token_capture, context.model_sampling) == ("ep.2", True, sampling)
+    assert (context.trace_parent, rest) == (trace, "/v1")
+    with pytest.raises(ModelSidecarError, match="no rollout segment"):
+        sidecar.local_url("http://host.invalid:8000/v1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["clean", "forced", "slow-disk", "cancel-export", "marker-failure"])
+async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
+    tmp_path, unused_tcp_port_factory, monkeypatch, shutdown
+):
+    sent = []
+
+    async def complete(request):
+        sent.append(await request.json())
+        return web.json_response(COMPLETION)
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", complete)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    config = _local_config(tmp_path, unused_tcp_port_factory).model_copy(
+        update={"upstream_base_url": f"http://127.0.0.1:{runner.addresses[0][1]}/v1"}
+    )
+    capture_dir = tmp_path / "host-capture"
+    # A run with a training framework's sampling and model-call capture: neither may stop at the sandbox boundary.
+    resolved = {
+        "policy_model": {
+            "responses_api_models": {
+                "vllm_model": {
+                    "model": "actual-model",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "unused",
+                    "uses_reasoning_parser": False,
+                    "return_token_id_information": False,
+                    "max_num_tries": 1,
+                }
+            }
+        },
+        "model_call_sampling": {"required_model_servers": ["policy_model", "judge_model"]},
+        "observability_enabled": True,
+        "model_call_capture_dir": str(capture_dir),
+    }
+    sandbox = LocalSidecarSandbox(config=config)
+    runtime = None
+    try:
+        runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep.2")
+        sampling = encode_model_sampling(ModelCallSampling(temperature=0.3, top_p=0.9))
+        host_url = apply_rollout_prefix(
+            "http://host.invalid:8000", "ep.2", trace_context=False, model_sampling=sampling
+        )
+        body = {"model": "caller-model", "input": "hello", "temperature": 0.11, "top_p": 0.12}
+        activations = 2 if shutdown == "clean" else 1
+        async with aiohttp.ClientSession() as client:
+            for activation in range(activations):
+                if activation:
+                    # Idle time exceeds either call's deadline; the session lease still keeps the model alive.
+                    await asyncio.sleep(1.1)
+                async with asyncio.timeout(1):
+                    async with client.post(f"{runtime.local_url(host_url + '/v1')}/responses", json=body) as response:
+                        assert response.status == 200, await response.text()
+            # The host's server refuses a call without the framework's values; so must the sidecar's.
+            async with client.post(f"{runtime.local_url(HOST_URL)}/responses", json=body) as response:
+                assert response.status >= 400
+        assert [(call["temperature"], call["top_p"]) for call in sent] == [(0.3, 0.9)] * activations
+        # The records are still in the sidecar; the run's capture directory gets them at shutdown.
+        assert not list(capture_dir.glob("*"))
+    finally:
+        try:
+            if runtime is not None:
+                if shutdown in {"forced", "marker-failure"}:
+                    if shutdown == "marker-failure":
+
+                        def fail_marker(*args):
+                            raise OSError("synthetic capture marker failure")
+
+                        monkeypatch.setattr(CaptureStore, "mark_incomplete", fail_marker)
+                    sandbox.child.send_signal(signal.SIGSTOP)
+                    with pytest.raises(ModelSidecarError, match="shutdown failed"):
+                        await runtime.shutdown()
+                elif shutdown in {"slow-disk", "cancel-export"}:
+                    started, released = Event(), Event()
+                    fsync = os.fsync
+
+                    def slow_fsync(fd):
+                        started.set()
+                        assert released.wait(3), "capture IO blocked the agent event loop"
+                        fsync(fd)
+
+                    monkeypatch.setattr(model_sidecar.os, "fsync", slow_fsync)
+                    close = asyncio.create_task(runtime.shutdown())
+                    try:
+                        assert await asyncio.to_thread(started.wait, 10)
+                        # This session can run while the capture writer is waiting on disk.
+                        if shutdown == "cancel-export":
+                            runtime._shutdown_task.cancel()
+                            await asyncio.sleep(0)
+                            assert not close.done(), "the downloaded file must outlive its capture writer"
+                            released.set()
+                            with pytest.raises(asyncio.CancelledError):
+                                await close
+                        else:
+                            released.set()
+                            await close
+                    finally:
+                        released.set()
+                        await asyncio.gather(close, return_exceptions=True)
+                else:
+                    await runtime.shutdown()
+        finally:
+            await runner.cleanup()
+
+    store = CaptureStore(capture_dir, create=False)
+    assert len(store.read("ep.2")) == activations
+    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export"})
+    assert sandbox.launch.returncode == int(shutdown in {"forced", "marker-failure"}), sandbox.results
+
+
+HOST_URL = "http://host.invalid:8000/ng-rollout/ep.2/v1"
+COMPLETION = {
+    "id": "fake-completion",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "actual-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+}

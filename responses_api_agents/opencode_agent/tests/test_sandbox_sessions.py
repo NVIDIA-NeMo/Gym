@@ -3118,6 +3118,7 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
     sandbox.disconnect.side_effect = lambda **kwargs: order.append("disconnect")
     sidecar = SimpleNamespace(
         base_url="http://gym-model:19001/ng-rollout/opencode-smoke.attempt-2/v1",
+        local_url=lambda url: sidecar.base_url,
         shutdown=AsyncMock(side_effect=lambda: order.append("shutdown")),
     )
     bootstrap = AsyncMock(return_value=sidecar)
@@ -3126,13 +3127,12 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
     monkeypatch.setattr(
         OpenCodeAgent,
         "resolve_model_base_url",
-        MagicMock(side_effect=AssertionError("host listener must not be resolved")),
+        MagicMock(return_value="http://host.invalid/ng-rollout/episode/v1"),
     )
     state = await agent._seed_agent_session_state(seed())
     assert bootstrap.await_args.args == (sandbox, {}, agent.config.model_sidecar)
     assert bootstrap.await_args.kwargs == {
         "rollout_id": state.request.episode_id.capture_key,
-        "run_timeout_s": agent.config.timeout + agent.config.session_close_timeout_seconds,
     }
     payload = agent._launch_payload(state, NeMoGymResponseCreateParamsNonStreaming(input=[]), prompt="fix", system="")
     config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
@@ -3208,3 +3208,15 @@ async def test_model_sidecar_rejects_unseeded_local_calls(setup):
             Request({"type": "http", "session": {}}), NeMoGymResponseCreateParamsNonStreaming(input=[])
         )
     sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("skip_capture", [False, True])
+async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_capture):
+    agent, sandbox = setup
+    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    from nemo_gym.core.episode_context import skip_token_capture_context
+
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+    with skip_token_capture_context(skip_capture):
+        with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
+            await agent._seed_agent_session_state(seed())
