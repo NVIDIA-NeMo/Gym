@@ -19,10 +19,11 @@ name: Suggest Reviewers
 # codeowners_suggestions.py (+ its unit tests) for the shared matching logic.
 # Python handles review requests; the pinned micromatch helper resolves globs.
 
-# Manual runs: dispatch this workflow from main with a PR number to (re)suggest
-# reviewers on an already-open PR, e.g.
+# Manual runs read the open PR from the API and skip drafts. The default
+# branch uses the protected App. Dispatches from other branches and tags
+# use the existing Gym App credential in the selected workflow run.
 #   gh workflow run suggest-reviewers.yml -f pr_number=1234
-# The PR is read from the API; drafts are still skipped.
+#   gh workflow run suggest-reviewers.yml --ref my-branch -f pr_number=1234
 
 on:
   workflow_run:
@@ -40,14 +41,30 @@ permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.workflow, inputs.pr_number || github.ref)
+    || format('route-{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
+
 jobs:
   route-reviewers:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     outputs:
+      selected-ref: ${{ steps.dispatch.outputs.selected-ref }}
       protected-handoff: ${{ steps.source.outputs.protected-handoff }}
     steps:
+      - id: dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "selected-ref=true" | tee -a "$GITHUB_OUTPUT"
+          fi
       - id: source
+        if: steps.dispatch.outputs.selected-ref != 'true'
         uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
         with:
           operation: reviewer-handoff
@@ -57,7 +74,9 @@ jobs:
     needs: route-reviewers
     if: needs.route-reviewers.outputs.protected-handoff == 'true'
     concurrency:
-      group: ${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}
+      group: >-
+        ${{ github.event_name == 'workflow_run' && format('{0}-refs/heads/{1}', github.workflow, github.event.workflow_run.head_branch)
+        || format('writer-{0}-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -68,4 +87,18 @@ jobs:
       protected-pr-app: true
     secrets:
       PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
+      SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+
+  suggest-reviewers-selected-ref:
+    needs: route-reviewers
+    if: github.event_name == 'workflow_dispatch' && needs.route-reviewers.outputs.selected-ref == 'true'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      app-id: ${{ vars.GYM_PR_APP_ID }}
+    secrets:
+      BOT_KEY: ${{ secrets.GYM_PR_APP_PRIVATE_KEY }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
