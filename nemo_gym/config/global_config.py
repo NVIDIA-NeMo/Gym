@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import difflib
 import logging
 import re
 import sys
@@ -317,13 +318,22 @@ ROLLOUT_STOP_AGENT_TYPES = frozenset(
         "terminus_2_agent",
     }
 )
+# Where a session agent keeps the config that composes it onto a benchmark whose resources server lends no
+# sandbox, relative to the harness's `configs/` folder. It leaves `resources_server.name` unset (`???`).
+AGENT_BENCHMARK_PROFILE = "profiles/benchmark.yaml"
 # Session agents whose swap-source template (`resources_server.name: ???`) runs on the host through /run.
 # Their sessions need an explicitly bound sandbox template, so a swap keeps the legacy_agent relay.
 HOST_RUN_SWAP_AGENT_TYPES = frozenset({"prime_agent", "simple_strands_agent"})
 # An environment server type that drives its agent through agent sessions, and keeps the agent's /run as a
 # fallback through a legacy_agent relay.
 SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE = "single_agent_turn_legacy"
+# The environment server types that run their one agent through an agent session. Any other type relays to the
+# agent's own /run or orders its own episode.
+_AGENT_SESSION_ENVIRONMENT_SERVER_TYPES = frozenset({SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE, "single_agent_turn"})
 LEGACY_AGENT_SERVER_TYPE = "legacy_agent"
+# The settings a resources server names the provider of the task sandboxes it creates with. One that lends them to
+# the agent (`SandboxAccess`) sets either.
+_RESOURCES_SERVER_SANDBOX_PROVIDER_KEYS = ("sandbox_provider", "sandbox_provider_ref")
 # Kept when a single_agent_turn_legacy server falls back to a legacy_agent relay; the rest only applies to sessions.
 _LEGACY_RELAY_KEPT_KEYS = (
     "entrypoint",
@@ -1352,9 +1362,128 @@ Use the name the composed config reports."""
 the check."""
         )
 
-    def _composed_instance_names(self, config_dict: DictConfig, *, selected_agent: Optional[str] = None) -> set:
-        """The instance names composition will produce, worked out before it runs."""
-        instances = self._agent_instances(config_dict)
+    def _benchmark_profile_advice(
+        self,
+        global_config_dict: DictConfig,
+        selected_config_path: str | None,
+        selected_instances: list[_AgentInstance],
+        *,
+        selected_agent: str | None = None,
+    ) -> str | None:
+        """What to tell the user who selected a session agent by name on a workload that binds another agent.
+
+        A session agent's own config sets `resources_server: null`, so selecting it adds an instance no task
+        routes to (see `_raise_on_ignored_agent_type`). A harness that can run a benchmark in a sandbox it creates
+        says how in `configs/profiles/benchmark.yaml`, which leaves `resources_server.name` unset and so composes
+        onto the workload's agent. The advice names that selection when the profile suits the workload: no
+        resources server creates the task's sandbox, and a single-agent-turn environment server runs every agent
+        through an agent session, and composing it would pass the pairing checks. Otherwise it says which of these
+        does not hold. Nothing is composed here: the user selects the profile.
+
+        Returns None when the selection is not a session agent with `resources_server: null`.
+        """
+        if not selected_config_path or not selected_instances:
+            return None
+        if self._agent_composition_sources(self._agent_instances(global_config_dict), selected_agent=selected_agent):
+            return None
+        if any(
+            instance.agent_type not in AGENT_SESSION_AGENT_TYPES
+            or self._resources_server_reference(instance.server_config) is not None
+            for instance in selected_instances
+        ):
+            return None
+
+        harness = ", ".join(sorted({instance.agent_type for instance in selected_instances}))
+        profile = Path(selected_config_path).parent / AGENT_BENCHMARK_PROFILE
+        if not profile.is_file():
+            return f"{harness} ships no benchmark profile ({profile}) to compose onto the workload's agent."
+        obstacle, targets = self._benchmark_profile_obstacle(global_config_dict, harness)
+        if obstacle:
+            return obstacle
+        selection = f"{profile.parents[2].name}/{Path(AGENT_BENCHMARK_PROFILE).with_suffix('')}"
+        # The checks composition would run on the profile, so the advice never names a selection that is refused.
+        composed = _AgentInstance(
+            name=harness, agent_type=selected_instances[0].agent_type, server_config=DictConfig({})
+        )
+        bound = [instance for instance in self._agent_instances(global_config_dict) if instance.name in targets]
+        try:
+            self._raise_on_unsupported_pairing(global_config_dict, composed, bound)
+        except UnsupportedAgentPairingError as refusal:
+            return f"Its benchmark profile, `--agent {selection}`, would be refused too:\n{refusal}"
+        return (
+            f"Did you mean `--agent {selection}`? That profile composes {harness} onto the workload's agent "
+            "and runs each task in a sandbox the agent creates; `--sandbox <provider>` chooses its provider."
+        )
+
+    def _benchmark_profile_obstacle(
+        self, global_config_dict: DictConfig, harness: str
+    ) -> tuple[str | None, list[str]]:
+        """Why the benchmark profile of `harness` would not run this workload's tasks in a sandbox the agent
+        creates, or None when it would, with the agent instances the profile would take the place of."""
+        # The profile is for a harness that creates its own sandbox. A resources server that names a sandbox
+        # provider creates the task's sandbox and lends it, which needs a binding the workload writes.
+        lenders: list[str] = []
+        custom: list[str] = []
+        in_sessions: set[str] = set()
+        for name, instance in global_config_dict.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            servers = instance.get(RESOURCES_SERVER_TYPE_KEY_NAME)
+            if isinstance(servers, DictConfig) and any(
+                isinstance(server, DictConfig) and server.get(key) is not None
+                for server in servers.values()
+                for key in _RESOURCES_SERVER_SANDBOX_PROVIDER_KEYS
+            ):
+                lenders.append(str(name))
+            servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+            for server_type, server in servers.items() if isinstance(servers, DictConfig) else ():
+                if server_type in _AGENT_SESSION_ENVIRONMENT_SERVER_TYPES and isinstance(server, DictConfig):
+                    in_sessions.update(ref.get("name") for ref in environment_server_agent_refs(server))
+                elif server_type != LEGACY_AGENT_SERVER_TYPE:
+                    custom.append(f"{name} ({server_type})")
+        if custom:
+            # Such a server orders its own episode, and may run several agents in different roles; composition
+            # would put the harness in place of each of them.
+            return (
+                f"The benchmark profile of {harness} takes the place of the one agent a single_agent_turn or "
+                f"{SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE} environment server runs, but the workload's episodes are "
+                f"ordered by {', '.join(sorted(custom))}, which needs a config that binds the agent."
+            ), []
+        if lenders:
+            return (
+                f"The benchmark profile of {harness} runs each task in a sandbox the agent creates, but "
+                f"{', '.join(sorted(lenders))} creates the task's sandbox and lends it to the agent, which needs a "
+                "config that binds the agent."
+            ), []
+        # The profile's agent runs a task in a sandbox only through an agent session. An agent the workload reaches
+        # through its own /run (a legacy_agent relay, or no environment server) would run the harness on the host.
+        targets = [
+            instance.name
+            for instance in self._agent_instances(global_config_dict)
+            if self._runs_against_a_resources_server(instance.server_config)
+            and not self._is_unbound_agent(instance.server_config)
+        ]
+        # A workload with no agent bound to a resources server has no instance for the profile to compose onto.
+        if not targets:
+            return (
+                f"The benchmark profile of {harness} composes onto an agent that is bound to a resources server, and "
+                "the workload has none: its agent owns its environment."
+            ), targets
+        relayed = sorted(set(targets) - in_sessions)
+        if relayed:
+            return (
+                f"The benchmark profile of {harness} runs a task only through an agent session, but the workload "
+                f"reaches {', '.join(relayed)} through the agent's own /run (a {LEGACY_AGENT_SERVER_TYPE} relay), "
+                "which owns the episode."
+            ), targets
+        return None, targets
+
+    def _composed_instance_names(
+        self, config_dict: DictConfig, *, selected_agent: str | None = None, exclude: Iterable[str] = ()
+    ) -> set[str]:
+        """The instance names composition will produce, worked out before it runs, leaving out the instances named
+        in `exclude`."""
+        instances = [instance for instance in self._agent_instances(config_dict) if instance.name not in exclude]
         sources = self._agent_composition_sources(instances, selected_agent=selected_agent)
         if len(sources) != 1:
             return set()
@@ -1365,7 +1494,7 @@ the check."""
         }
 
     def _hold_back_composed_agent_overrides(
-        self, cli_global_config_dict: DictConfig, config_dict: DictConfig, *, selected_agent: Optional[str] = None
+        self, cli_global_config_dict: DictConfig, config_dict: DictConfig, *, selected_agent: str | None = None
     ) -> DictConfig:
         """Take command line overrides naming an instance composition is about to create out of the dict.
 
@@ -1380,6 +1509,148 @@ the check."""
             with open_dict(cli_global_config_dict), open_dict(held):
                 held[name] = cli_global_config_dict.pop(name)
         return held
+
+    def _selected_agent_instances(self, selected_config_path: str | None) -> tuple[list[_AgentInstance], str | None]:
+        """The agent instances of the config an agent selection loaded, and the instance composition puts in place
+        of the workload's agent when the selection is a LangGraph agent."""
+        if not selected_config_path:
+            return [], None
+        selected_instances = self._agent_instances(_load_config_yaml(selected_config_path))
+        if any(instance.agent_type == "langgraph_agent" for instance in selected_instances):
+            if len(selected_instances) != 1:
+                raise AgentCompositionError("The selected LangGraph config must declare exactly one LangGraph agent.")
+            return selected_instances, selected_instances[0].name
+        return selected_instances, None
+
+    def _loaded_agent_instances(
+        self, extra_configs: list[DictConfig], *layers: DictConfig, also_load: Iterable[DictConfig] = ()
+    ) -> tuple[list[str], set[str]]:
+        """The agent instances of the loaded configs once inheritance is applied, and the agent types of those
+        the config files define.
+
+        Worked out on a copy, before the real merge, because an agent to run has to be loaded before it. Only an
+        instance of the merged configs counts, including one that composition of an unbound agent they load will
+        create. A block consumed by `_inherit_from`, and the unbound agent itself, which composition drops, are not
+        instances: such a name is the name of an agent to run.
+        """
+        # `also_load` supplies blocks to inherit from; what it defines is not an instance of the workload.
+        merged = OmegaConf.merge(*also_load, *extra_configs, *layers)
+        self._recursively_swap_keys(merged)
+        bound = [
+            instance
+            for instance in self._agent_instances(merged)
+            if not self._is_unbound_agent(instance.server_config)
+        ]
+        # A config may itself load an unbound agent, which composition puts in place of the bound ones under new
+        # names. Both the names it creates and the ones it renames away are instances to the caller: routing
+        # reports a renamed one with the name that replaced it (`_raise_on_outdated_routing`).
+        # Only a config file defines an instance. A block that env.yaml or the command line alone gives is a set
+        # of overrides, addressed to the agent's own block or to the instance composition will create.
+        in_configs = {name for extra_config in extra_configs for name in extra_config}
+        bound = [instance for instance in bound if instance.name in in_configs]
+        names = sorted({instance.name for instance in bound} | self._composed_instance_names(merged))
+        return names, {instance.agent_type for instance in bound}
+
+    def _config_for_named_agent(
+        self, name: str, config_path: str, workload_agent_types: set[str]
+    ) -> tuple[str | None, bool]:
+        """The config `--agent NAME` selects for an agent to run, and whether it is the agent's benchmark profile.
+
+        A workload whose agents are all of the named agent's type already runs it, so the plain name selects
+        nothing (None) and the workload keeps its own instances and their settings.
+
+        A session agent's own config sets `resources_server: null`, so it runs only where a workload binds an
+        agent of its type. On a workload with no agent of that type, the plain name selects the agent's benchmark
+        profile (`configs/profiles/benchmark.yaml`), which composes onto the workload's agent and runs each task
+        in a sandbox the agent creates. A name that spells out a config (`NAME/FLAVOR`) selects exactly that
+        config.
+        """
+        if "/" in name:
+            return config_path, False
+        instances, _ = self._selected_agent_instances(config_path)
+        agent_types = {instance.agent_type for instance in instances}
+        if agent_types and workload_agent_types == agent_types:
+            return None, False
+        profile = Path(config_path).parent / AGENT_BENCHMARK_PROFILE
+        if (
+            not instances
+            or not profile.is_file()
+            or any(
+                instance.agent_type not in AGENT_SESSION_AGENT_TYPES
+                or self._resources_server_reference(instance.server_config) is not None
+                for instance in instances
+            )
+            or workload_agent_types & agent_types
+        ):
+            return config_path, False
+        return str(profile), True
+
+    def unknown_agent_name_advice(self, global_config_dict: DictConfig) -> str | None:
+        """What to tell the user whose `agent_name` (`--agent`, or `+agent_name`) names no agent instance of the
+        config, or None when it names one or the config has no agent instance.
+
+        For a command that starts the servers of `global_config_dict`. It is advice and not a refusal: rows that
+        an environment server routes do not use the name, so such a run still collects, while rows routed by
+        agent name fail when they are dispatched. `--agent NAME` alone gets here only with a name that is neither
+        an instance nor an agent to run, since `parse` selects an agent to run.
+        """
+        selected = global_config_dict.get("agent_name")
+        instances = sorted(instance.name for instance in self._agent_instances(global_config_dict))
+        if not isinstance(selected, str) or not instances or selected in instances:
+            return None
+        folder = selected.partition("/")[0]
+        folders = sorted(
+            {
+                path.name
+                for root in component_search_roots()
+                for path in (root / AGENT_SERVER_TYPE_KEY_NAME).glob("*")
+                if path.is_dir() and not path.name.startswith(("_", "."))
+            }
+        )
+        message = (
+            f"agent_name '{selected}' names no agent instance of this config, so rows routed by agent name will "
+            f"not reach an agent. Agent instances: {', '.join(instances)}."
+        )
+        if selected in folders and any(
+            (root / AGENT_SERVER_TYPE_KEY_NAME / selected / "configs" / f"{selected}.yaml").is_file()
+            for root in component_search_roots()
+        ):
+            message += (
+                f" `{selected}` is an agent to run, not an instance: pass `--agent {selected}` on its own, without "
+                "`--agent-type` or `+agent_name`, to run it in place of the configured agent."
+            )
+        elif selected in folders:
+            message += (
+                f" `{selected}` is an agent folder that ships no config of that name: pass one of its configs as "
+                f"`--agent {selected}/FLAVOR` (`gym list agents`)."
+            )
+        elif close := difflib.get_close_matches(folder, [*instances, *folders], n=3):
+            message += f" Did you mean {' or '.join(f'`{match}`' for match in close)}?"
+        return message
+
+    def _hold_back_late_composed_agent_overrides(
+        self,
+        global_config_dict: DictConfig,
+        held_agent_overrides: DictConfig,
+        command_line_only: list[str],
+        *,
+        selected_agent: str | None = None,
+    ) -> None:
+        """Move into `held_agent_overrides` the merged instances that only the command line defines and that name
+        an instance composition is about to create, now that inheritance has given every agent its type.
+
+        Left in the config, such an override is a partial server under the composed instance's name, and
+        composition refuses to give two instances one name.
+        """
+        candidates = {name for name in command_line_only if name in global_config_dict}
+        if not candidates:
+            return
+        composed_names = self._composed_instance_names(
+            global_config_dict, selected_agent=selected_agent, exclude=candidates
+        )
+        for name in candidates & composed_names:
+            with open_dict(global_config_dict), open_dict(held_agent_overrides):
+                held_agent_overrides[name] = global_config_dict.pop(name)
 
     @staticmethod
     def _named_sandbox_provider_blocks(config: DictConfig) -> set[str]:
@@ -1476,9 +1747,13 @@ the check."""
                 composed[key] = MISSING
 
     def _raise_on_ignored_agent_type(
-        self, global_config_dict: DictConfig, selected_instances: List[_AgentInstance]
+        self,
+        global_config_dict: DictConfig,
+        selected_instances: list[_AgentInstance],
+        *,
+        profile_advice: str | None = None,
     ) -> None:
-        """Refuse an `--agent-type` selection that no task of the composed config runs on.
+        """Refuse an `--agent` or `--agent-type` selection that no task of the composed config runs on.
 
         Composition puts the selected agent in place of the workload's only when the selected config leaves
         `resources_server.name` unset (`???`) or is a LangGraph agent. Session agents (codex_agent, hermes_agent,
@@ -1487,6 +1762,8 @@ the check."""
         (those of type `split`, when the run sets one) must resolve, as rollout dispatch resolves it, to an agent of
         a type the selected config declares. A config that declares no agent instance selects nothing to check, and
         a dataset that cannot be routed is left to data preparation to report.
+        `profile_advice` says whether the session agent's benchmark profile would run these tasks, and how to
+        select it (`_benchmark_profile_advice`); the message leads with it.
         """
         selected_types = {instance.agent_type for instance in selected_instances}
         if not selected_types:
@@ -1537,10 +1814,11 @@ the check."""
         selected = ", ".join(f"{instance.name} ({instance.agent_type})" for instance in selected_instances)
         listing = "\n".join(dict.fromkeys(mismatches))
         message = (
-            f"--agent-type loaded {selected}, but these tasks would still run on another agent:\n{listing}\n\n"
-            "--agent-type puts the selected agent in place of the workload's only when its config leaves "
+            f"--agent loaded {selected}, but these tasks would still run on another agent:\n{listing}\n\n"
+            + (f"{profile_advice}\n\n" if profile_advice else "")
+            + "--agent puts the selected agent in place of the workload's only when its config leaves "
             "`resources_server.name` unset (`???`) or it is a LangGraph agent. Session agents set "
-            "`resources_server: null`, so they run only where the workload config binds them. Drop --agent-type to run "
+            "`resources_server: null`, so they run only where the workload config binds them. Drop --agent to run "
             "the configured agent, or run a config that binds the selected one: `gym list benchmarks` lists the "
             "benchmark configs that ship, and 'Swap the agent or the benchmark' in the Integrate Existing Agents guide "
             "shows how to write one."
@@ -1917,17 +2195,15 @@ For example, on the command line:
 
         # The config `--agent-type` loaded. Its LangGraph agent is the one composition puts in place of the workload's
         # agent, and after composition the workload must run the selected agent (see _raise_on_ignored_agent_type).
-        selected_agent = None
-        selected_instances: List[_AgentInstance] = []
         selected_config_path = cli_global_config_dict.pop("_selected_agent_config", None)
-        if selected_config_path:
-            selected_instances = self._agent_instances(_load_config_yaml(selected_config_path))
-            if any(instance.agent_type == "langgraph_agent" for instance in selected_instances):
-                if len(selected_instances) != 1:
-                    raise AgentCompositionError(
-                        "The selected LangGraph config must declare exactly one LangGraph agent."
-                    )
-                selected_agent = selected_instances[0].name
+        selected_instances, selected_agent = self._selected_agent_instances(selected_config_path)
+        # `--agent NAME` on a command that starts servers and collects rollouts, and the config NAME would load
+        # as an agent to run, if it is one. Which it is depends on the loaded configs (decided below).
+        named_agent = cli_global_config_dict.pop("_agent", None)
+        named_agent_config_path = cli_global_config_dict.pop("_agent_type_config", None)
+        # A command that starts servers without collecting rollouts has no instance to collect from.
+        named_agent_only_selects = bool(cli_global_config_dict.pop("_agent_only_selects", False))
+        named_agent_profile = False
 
         # The provider config `--sandbox` loaded for a run that composes its servers from configs.
         selected_sandbox_config_path = cli_global_config_dict.pop("_selected_sandbox_config", None)
@@ -1961,7 +2237,48 @@ Pass each config with --config (it builds the list for you), e.g.:
 
         # Returned in merge order: a config follows everything it pulled in, so it
         # overrides them; siblings in listed order, so a later one overrides earlier.
+        requested_config_paths = list(config_paths)
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
+        if named_agent is not None:
+            layers = (dotenv_extra_config, initial_global_config_dict, cli_global_config_dict)
+            try:
+                loaded_instances, workload_agent_types = self._loaded_agent_instances(extra_configs, *layers)
+            except InheritPathNotFoundError:
+                # The workload inherits from a block that only the agent's own config supplies.
+                if named_agent_config_path is None:
+                    raise
+                loaded_instances, _ = self._loaded_agent_instances(
+                    extra_configs, *layers, also_load=self.load_extra_config_paths([named_agent_config_path])[1]
+                )
+                # The workload needs the agent's config loaded, so the name always selects it.
+                workload_agent_types = set()
+            if named_agent in loaded_instances:
+                # The workload's own instance: the one to collect from. A command that only starts the servers
+                # has nothing to select, and starts the workload as its configs wrote it.
+                if not named_agent_only_selects:
+                    cli_global_config_dict["agent_name"] = named_agent
+            elif named_agent_config_path is not None:
+                # Selected as `--agent-type` selects it: loaded after the other configs and checked below. The
+                # plain name of a session agent selects its benchmark profile, and a workload that already runs
+                # only that agent keeps it (`_config_for_named_agent`).
+                named_config_path, named_agent_profile = self._config_for_named_agent(
+                    named_agent, named_agent_config_path, workload_agent_types
+                )
+                if named_config_path is not None:
+                    selected_config_path = named_config_path
+                    selected_instances, selected_agent = self._selected_agent_instances(selected_config_path)
+                    config_paths, extra_configs = self.load_extra_config_paths(
+                        [*requested_config_paths, selected_config_path]
+                    )
+            elif named_agent_only_selects:
+                raise AgentCompositionError(
+                    f"--agent {named_agent} names neither an agent to run (`gym list agents`) nor an agent instance "
+                    f"of the loaded configs ({', '.join(loaded_instances) or 'none'})."
+                )
+            else:
+                # Neither: kept as the instance name it was before this flag could select an agent, so a run that
+                # does not route by agent name resolves as it did. `unknown_agent_name_advice` reports it.
+                cli_global_config_dict["agent_name"] = named_agent
 
         if selected_sandbox_config_path:
             # The selected provider takes the place of the provider in the blocks of the same name that this run
@@ -2061,10 +2378,9 @@ Pass each config with --config (it builds the list for you), e.g.:
         # global_config_dict is the last config arg here since we want command line args to override everything else.
         # An agent override naming an instance no config defines is addressed to one composition is about to
         # create, so it is held back from this merge, which has nowhere to put it, and applied there instead.
+        loaded_config_dict = OmegaConf.merge(*extra_configs, initial_global_config_dict)
         held_agent_overrides = self._hold_back_composed_agent_overrides(
-            cli_global_config_dict,
-            OmegaConf.merge(*extra_configs, initial_global_config_dict),
-            selected_agent=selected_agent,
+            cli_global_config_dict, loaded_config_dict, selected_agent=selected_agent
         )
         # Rebuilt rather than reused: the command line dict was trimmed after the early merge above.
         global_config_dict = OmegaConf.merge(
@@ -2077,11 +2393,34 @@ Pass each config with --config (it builds the list for you), e.g.:
                 global_config_dict[CONFIG_PATHS_KEY_NAME] = config_paths
 
         self._recursively_swap_keys(global_config_dict)
+        # An agent that inherits its implementation (`_inherit_from`) has no agent type until the swap above, so
+        # the overrides addressed to the instance composed from it could not be recognized before the merge.
+        self._hold_back_late_composed_agent_overrides(
+            global_config_dict,
+            held_agent_overrides,
+            [name for name in cli_global_config_dict if name not in loaded_config_dict],
+            selected_agent=selected_agent,
+        )
 
         # Must run after the swap above (inherited bindings must exist to carry over) and before the
         # missing-value check below (it removes the unbound agent instance that still carries '???').
         # NOTE(martas): this is the logic for legacy config structure. after migration
         # to environment servers, this should be updated.
+        # Worked out before composition, which leaves a selection that nothing runs as it found it.
+        profile_advice = self._benchmark_profile_advice(
+            global_config_dict, selected_config_path, selected_instances, selected_agent=selected_agent
+        )
+        if named_agent_profile:
+            # The plain name asks for the agent, not for a config: refuse a workload its profile would not run
+            # in a sandbox the agent creates, instead of composing onto it.
+            obstacle, _ = self._benchmark_profile_obstacle(global_config_dict, named_agent)
+            if obstacle:
+                raise AgentCompositionError(
+                    f"--agent {named_agent} cannot run these tasks. {obstacle}\n\n"
+                    "Drop --agent to run the configured agent, or run a config that binds the selected one: "
+                    "`gym list benchmarks` lists the benchmark configs that ship, and 'Swap the agent or the "
+                    "benchmark' in the Integrate Existing Agents guide shows how to write one."
+                )
         if selected_sandbox_config_path:
             self._keep_only_selected_sandbox_provider(global_config_dict, selected_sandbox_blocks)
         self.compose_unbound_agent(global_config_dict, held_agent_overrides, selected_agent=selected_agent)
@@ -2093,7 +2432,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         # value surfaces as an opaque MissingMandatoryValue deep in the pipeline.
         self.raise_on_missing_values(global_config_dict)
         # Before the relays below, so an ignored selection fails before the warning about its unrouted instance.
-        self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
+        self._raise_on_ignored_agent_type(global_config_dict, selected_instances, profile_advice=profile_advice)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
 

@@ -353,15 +353,37 @@ class TestRunTargetWithABenchmark:
         )
         assert seen["build"].enabled is True
 
-    def test_agent_is_refused_rather_than_ignored(self, monkeypatch: MonkeyPatch, tmp_path, capsys) -> None:
+    def test_agent_and_agent_type_together_are_refused(self, monkeypatch: MonkeyPatch, tmp_path, capsys) -> None:
         path = _benchmark(tmp_path, "tb", _harbor_config())
         monkeypatch.setattr(cli_eval, "prepare_target", lambda *args, **kwargs: pytest.fail("must be refused"))
         args = argparse.Namespace(
-            _parser=argparse.ArgumentParser(), target=None, sandbox=None, agent="hermes_agent", agent_type=None
+            _parser=argparse.ArgumentParser(), target=None, sandbox=None, agent="pi_agent", agent_type="hermes_agent"
         )
         with pytest.raises(SystemExit):
             cli_eval.run_target(args, [], benchmark=harbor_benchmark(path))
-        assert "pass `--agent-type <harness>`" in capsys.readouterr().err
+        assert "pass `--agent hermes_agent` alone" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("agent", "expected"),
+    [
+        # Another agent runs its shipped config on the benchmark's tasks, as `--agent-type` selects it.
+        ("hermes_agent", "hermes_agent"),
+        # The benchmark's own agent instance is the default, so naming it changes nothing.
+        ("mini_swe_agent", "mini_swe_agent"),
+    ],
+)
+def test_agent_selects_the_agent_of_a_benchmark_that_names_a_target(tmp_path: Path, agent: str, expected: str) -> None:
+    path = _benchmark(tmp_path, "tb", _harbor_config())
+    benchmark = harbor_benchmark(path)
+    assert benchmark.agent.instance_name == "mini_swe_agent"
+    # The tokens the flag adds for a run that composes its servers do not reach this run's own config.
+    loaded = [f"+config_paths=[{path}]", f"+_agent='{agent}'", "+_agent_type_config='x.yaml'", "+limit=3"]
+    args = argparse.Namespace(target=None, agent=agent, agent_type=None)
+    selected, overrides, _ = cli_eval._benchmark_agent(args, loaded, benchmark)
+    assert selected.impl_name == expected
+    assert (selected is benchmark.agent) == (agent == "mini_swe_agent")
+    assert overrides == ["+limit=3"]
 
 
 @pytest.mark.parametrize("agent_type", [None, "hermes_agent"])

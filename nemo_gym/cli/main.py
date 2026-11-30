@@ -417,9 +417,88 @@ AGENT_TYPE = Flag(
     register=lambda p: p.add_argument(
         "--agent-type",
         metavar="NAME",
-        help="Agent (NAME or NAME/FLAVOR) to run the selected environment or benchmark.",
+        help="Being replaced by `--agent`, which accepts the same value: the agent (NAME or NAME/FLAVOR) to run.",
     ),
     translate_to_hydra=lambda args: _translate_agent_type(args),
+)
+
+
+def _translate_agent_to_run(args: argparse.Namespace) -> list[str]:
+    """`--agent NAME` on a command that starts servers without collecting rollouts: the agent to run.
+
+    The config parser selects it as it does for `gym eval run --agent NAME`, so both commands resolve the same
+    servers: the plain name of an agent that implements agent sessions selects its benchmark profile, and the
+    name of an instance the workload already has changes nothing. There is no instance to collect from here, so
+    the parser refuses a name that is neither.
+    """
+    name = getattr(args, "agent", None)
+    if not name:
+        return []
+    if getattr(args, "agent_type", None):
+        raise ValueError("Pass `--agent` or `--agent-type`, not both: each selects the agent to run.")
+    tokens = [f"+_agent={_hydra_quote(name)}", "+_agent_only_selects=true"]
+    try:
+        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent-type', name))}")
+    except ValueError:
+        # An instance name holds no `/`, so NAME/FLAVOR can only be a mistyped agent.
+        if "/" in name:
+            raise
+    return tokens
+
+
+# On commands that start servers without collecting rollouts, `--agent` only ever selects an agent to run.
+AGENT_SELECTOR = Flag(
+    register=lambda p: p.add_argument(
+        "--agent",
+        dest="agent",
+        metavar="NAME",
+        help="Agent (NAME or NAME/FLAVOR, see `gym list agents`) to run the selected environment or benchmark.",
+    ),
+    translate_to_hydra=_translate_agent_to_run,
+)
+
+
+def _translate_agent(args: argparse.Namespace) -> list[str]:
+    """`--agent NAME` on `gym eval run`: an agent instance to collect rollouts from, or an agent to run.
+
+    Which of the two it is depends on the configs the run loads, so the config parser decides: a name that is an
+    agent instance once the configs are merged is that instance, as before, and any other name is the agent
+    (NAME or NAME/FLAVOR) to run in place of the configured one, as `--agent-type NAME` selects it. Three cases
+    cannot be decided from the configs and keep one meaning: with `--no-serve` the name is an instance of the
+    servers already running, with a task TARGET it is the agent that runs the tasks, and next to `--agent-type`
+    it is an instance of the composed config.
+    """
+    name = getattr(args, "agent", None)
+    if not name:
+        return []
+    # argparse can capture a bare Hydra override in the optional TARGET slot; `main` restores it after this.
+    target = getattr(args, "target", None)
+    has_target = bool(target) and not _is_positional_hydra_override(target)
+    if getattr(args, "no_serve", False) or has_target or getattr(args, "agent_type", None):
+        return [f"+agent_name={name}"]
+    tokens = [f"+_agent={_hydra_quote(name)}"]
+    try:
+        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent-type', name))}")
+    except ValueError:
+        # Not an agent to load. An instance name holds no `/`, so NAME/FLAVOR can only be a mistyped agent. Any
+        # other name the parser accepts as an instance, or reports as neither.
+        if "/" in name:
+            raise
+    return tokens
+
+
+AGENT = Flag(
+    register=lambda p: p.add_argument(
+        "--agent",
+        "-a",
+        dest="agent",
+        metavar="NAME",
+        help=(
+            "Agent to run: an agent instance of the loaded configs to collect rollouts from, or an agent "
+            "(NAME or NAME/FLAVOR, see `gym list agents`) to run in place of the configured one."
+        ),
+    ),
+    translate_to_hydra=_translate_agent,
 )
 
 
@@ -434,6 +513,10 @@ def _translate_agent_type(args: argparse.Namespace) -> list[str]:
             "running, so it cannot be combined with `--no-serve`. Use `--agent` to name one of them."
         )
     config_path = asset_config_path("agent-type", name)
+    logger.warning(
+        "--agent-type is being replaced by --agent, which accepts the same value, and will be removed in a future "
+        f"release. Use `--agent {name}`."
+    )
     # The parser reads the selected config to compose its LangGraph agent (null-bound LangGraph configs also serve
     # independently wired session agents, so only an explicit selection replaces the workload's agent), and to refuse
     # a selection the composed config would not run, such as a session agent the workload's routes never bind.
@@ -975,7 +1058,7 @@ def _eval_run(args: argparse.Namespace, overrides: list[str]) -> None:
         )
     if sandbox := getattr(args, "sandbox", None):
         # No task TARGET consumed it: the run composes its servers from configs, where the provider is the one an
-        # agent creates its own sandboxes with, such as a session agent that `--agent-type` composes.
+        # agent creates its own sandboxes with, such as a session agent that `--agent` composes.
         if args.no_serve:
             logger.warning("--sandbox is ignored with --no-serve: the servers already running chose their provider.")
         else:
@@ -1581,6 +1664,7 @@ COMMANDS = {
             ENVIRONMENT,
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
+            AGENT_SELECTOR,
             AGENT_TYPE,
             SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
@@ -1638,6 +1722,7 @@ COMMANDS = {
             ENVIRONMENT,
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
+            AGENT_SELECTOR,
             AGENT_TYPE,
             SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
@@ -1656,6 +1741,7 @@ COMMANDS = {
             ENVIRONMENT,
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
+            AGENT_SELECTOR,
             AGENT_TYPE,
             SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
@@ -1711,7 +1797,7 @@ COMMANDS = {
             _bool_flag("resume", "resume_from_cache", "Resume from cached rollouts instead of recollecting."),
             AGENT_TYPE,
             ALLOW_UNSUPPORTED_PAIRING,
-            _value_flag("agent", "agent_name", "Agent to collect rollouts with.", aliases=("-a",)),
+            AGENT,
             EXCLUDE_TASKS,
             ONLY_TASKS,
             _value_flag("input", "input_jsonl_fpath", "Input tasks JSONL file.", aliases=("-i",)),
