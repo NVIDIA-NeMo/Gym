@@ -559,9 +559,9 @@ UNSET_PROXY_ENV = "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy
 
 class IdleNudgeConfig(BaseModel):
     """After OpenCode exits cleanly with time left, and its last assistant turn made no tool call, continue the same
-    session with ``text``, up to ``max_nudges`` times, unless that turn's text contains ``stop_on_text`` (the model's
+    session with ``text``, up to ``max_nudges`` times, unless that turn's text ends with ``stop_on_text`` (the model's
     explicit "done"). A turn cut off at the output token limit gets LENGTH_NOTE before the text. A turn that ended on an
-    API/provider error is not continued. Mirrors responses_api_agents/opencode_agent's IdleNudgeConfig."""
+    API/provider error is not continued."""
 
     text: str
     max_nudges: int = Field(default=3, ge=1)
@@ -618,8 +618,8 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     # Drop HTTP(S)_PROXY/ALL_PROXY before `opencode run` (see UNSET_PROXY_ENV). Off by default: the command line is
     # unchanged for every other benchmark, whose agent commands may need the proxy to reach the internet.
     opencode_unset_proxy_env: bool = False
-    # Continue the session when the model stops with budget left (same model and semantics as the ProgramBench
-    # opencode_agent's IdleNudgeConfig). `opencode run` exits on ANY reply without a tool call, which is also how it
+    # Continue the session when the model stops with budget left. `opencode run` exits on ANY reply without a tool call,
+    # which is also how it
     # says it is done; mini-swe-agent answers a reply without a command with a correction, and OpenHands with a
     # corrective message. Without this, a turn cut off at max_tokens mid-reasoning ends the task with an empty workspace
     # (NL2RepoBench, Super 3.5 at max_tokens 32000: 5 of 63 rollouts, 2026-11-02). Off unless configured.
@@ -805,10 +805,10 @@ def _monologue_stuck(opencode_export: Dict[str, Any]) -> bool:
     return len({history[i] for i in agent[-3:]}) == 1 and all(h is not None for h in history[first:last])
 
 
-async def _read_stuck_marker(sandbox: Any) -> Optional[str]:
+async def _read_stuck_marker(sandbox: Any, stuck_dir: str = STUCK_DIR) -> Optional[str]:
     """The scenario stuck_detector.mjs recorded, or None."""
     try:
-        res = await sandbox.exec(command=f"cat {STUCK_DIR}/stuck.json 2>/dev/null || true")
+        res = await sandbox.exec(command=f"cat {stuck_dir}/stuck.json 2>/dev/null || true")
         return json.loads(res.stdout).get("scenario") if (res.stdout or "").strip() else None
     except Exception:
         print("Reading the stuck marker failed", format_exc(), file=sys.stderr)
@@ -1424,6 +1424,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         run_flags: str,
         session_env: Optional[Dict[str, str]],
         deadline: float,
+        stuck_dir: str = STUCK_DIR,
     ) -> tuple[Any, int]:
         """Continue the session per ``idle_nudge`` while its last assistant turn made no tool call.
 
@@ -1438,12 +1439,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         latest_stdout = combined.stdout
         unset_proxy_str = f"{UNSET_PROXY_ENV} && " if self.config.opencode_unset_proxy_env else ""
         nudges = 0
-        check_remote = "/tmp/opencode_idle_check.json"
+        check_remote = f"/tmp/opencode_idle_check-{uuid4().hex}.json"  # per rollout: /tmp can be shared
         nudge_config = self.config.idle_nudge
         assert nudge_config is not None
         while nudges < nudge_config.max_nudges:
             if self.config.stuck_detector:
-                combined.stuck = await _read_stuck_marker(sandbox)
+                combined.stuck = await _read_stuck_marker(sandbox, stuck_dir)
                 if combined.stuck:
                     break  # the plugin ended the run, as OpenHands ends a stuck agent
             if "OpenCode run finished" not in latest_stdout:
@@ -1502,6 +1503,9 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     break  # the whole-task step budget is spent, as OpenHands stops at max_iterations
                 config = json.loads(config_content)
                 config.setdefault("agent", {}).setdefault("build", {})["steps"] = step_cap - used
+            remaining = deadline - time()  # the idle check took time too
+            if remaining < 60:
+                break
             nudges += 1
             print(
                 f"OpenCode session {session_id} stopped without a tool call ({reason}); nudge {nudges}",
@@ -1734,16 +1738,18 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     local_path.chmod(0o644)
                     await sandbox.upload(local_path, attachment.remote_path)
         stuck_setup = ""
+        # Per rollout: sandboxes can share /tmp, and the plugin writes its marker next to itself.
+        stuck_dir = f"{STUCK_DIR}/{uuid4().hex}"
         if self.config.stuck_detector:
             # Rides in the run command (base64) and loads from a file:// URL, outside the verified plugin uploads.
             plugin_b64 = base64.b64encode(STUCK_PLUGIN.read_bytes()).decode()
             stuck_setup = (
-                f"mkdir -p {STUCK_DIR} && rm -f {STUCK_DIR}/stuck.json "
-                f"&& echo {plugin_b64} | base64 -d > {STUCK_DIR}/stuck_detector.mjs && "
+                f"mkdir -p {stuck_dir} && rm -f {stuck_dir}/stuck.json "
+                f"&& echo {plugin_b64} | base64 -d > {stuck_dir}/stuck_detector.mjs && "
             )
             effective_config = {
                 **effective_config,
-                "plugin": [*effective_config.get("plugin", []), f"file://{STUCK_DIR}/stuck_detector.mjs"],
+                "plugin": [*effective_config.get("plugin", []), f"file://{stuck_dir}/stuck_detector.mjs"],
             }
         opencode_config_content = json.dumps(effective_config)
         observation_invocation_id = getattr(request.state, "_ng_observation_invocation_id", None)
@@ -1879,6 +1885,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     run_flags=f"{opencode_debug_str} {opencode_thinking_str}",
                     session_env=dict(xdg_env) or None,
                     deadline=run_started + self.config.sandbox_timeout,
+                    stuck_dir=stuck_dir,
                 )
                 stuck = result.stuck
         except NgFailureEvent as exc:
@@ -1972,7 +1979,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 error_type="timeout",
             )
         if self.config.stuck_detector and stuck is None:
-            stuck = await _read_stuck_marker(sandbox)
+            stuck = await _read_stuck_marker(sandbox, stuck_dir)
 
         if result.error_type != "timeout" and (result.error_type is not None or result.return_code == -1):
             # The provider returned a result that does not say how the command ended: an error type, or the -1
