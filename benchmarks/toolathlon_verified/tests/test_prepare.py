@@ -131,7 +131,8 @@ def test_preparation_stops_when_an_input_is_missing_or_nothing_can_be_prepared(
         prepare(None, tmp_path / "catalog.json", tmp_path / "rows.jsonl")
     with pytest.raises(SystemExit, match="export_tool_catalog.py"):
         prepare(checkout, tmp_path / "missing.json", tmp_path / "rows.jsonl")
-    (tmp_path / "empty.json").write_text(json.dumps(CATALOG | {"servers": {}}))
+    unlisted = {name: "did not connect within 240s" for name in [*CATALOG["servers"], *CATALOG["errors"]]}
+    (tmp_path / "empty.json").write_text(json.dumps(CATALOG | {"servers": {}, "errors": unlisted}))
     with pytest.raises(SystemExit, match="no task could be prepared"):
         prepare(checkout, tmp_path / "empty.json", tmp_path / "rows.jsonl")
     monkeypatch.setattr(prepare_module, "EXPECTED_TASKS", 108)
@@ -152,6 +153,17 @@ def test_a_task_whose_tools_collide_is_left_out(checkout, tmp_path, capsys) -> N
     (tmp_path / "clash.json").write_text(json.dumps(clash))
     prepared = rows(prepare(checkout, tmp_path / "clash.json", tmp_path / "rows.jsonl"))
     assert "tidy-desk" not in prepared and "duplicate tool names" in capsys.readouterr().out
+
+
+def test_a_server_name_the_checkout_does_not_configure_is_skipped_as_the_harness_does(checkout, tmp_path) -> None:
+    config = checkout / "tasks" / "finalpool" / "tidy-desk" / "task_config.json"
+    config.write_text(json.dumps({"needed_mcp_servers": ["filesystem", "web_search"], "needed_local_tools": []}))
+    prepared = rows(prepare(checkout, tmp_path / "catalog.json", tmp_path / "rows.jsonl"))
+    assert [tool["name"] for tool in prepared["tidy-desk"]["responses_create_params"]["tools"]] == [
+        "filesystem_read_file",
+        "filesystem_write_file",
+    ]
+    assert "query-sales" not in prepared  # configured, but its tools could not be listed
 
 
 def test_preparing_again_removes_the_statistics_of_the_previous_rows(checkout, tmp_path) -> None:

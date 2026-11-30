@@ -61,6 +61,10 @@ HARNESS_ENV = {"TOOLATHLON_OPENAI_BASE_URL": "http://127.0.0.1:9/v1", "TOOLATHLO
 # and a provider that gives the container the host's zone (enroot) mounts the host's zone file over that
 # target. "UTC" then reads as the host's zone. Etc/GMT has the same offset and a zone file of its own.
 CONTAINER_ENV = {"TZ": "Etc/GMT"}
+# The checkout's containerized runner overlays its Notion API schema on the one the image's Notion MCP server
+# ships, which changes that server's tool schemas.
+NOTION_SCHEMA_PATCH = "configs/notion-mcp-patches/notion-openapi.json"
+NOTION_SCHEMA = "node_modules/@notionhq/notion-mcp-server/scripts/notion-openapi.json"
 # The harness's Google MCP servers read their OAuth files from the home directory.
 SETUP_COMMAND = """
 set -e
@@ -77,6 +81,9 @@ if [ -f configs/gcp-oauth.keys.json ] && [ -f configs/google_credentials.json ];
     cp configs/gcp-oauth.keys.json "$dir/"
     cp configs/google_credentials.json "$dir/credentials.json"
   done
+fi
+if [ -f {notion_patch} ] && [ -d "$(dirname {notion_schema})" ]; then
+  cp {notion_patch} {notion_schema}
 fi
 """
 
@@ -139,6 +146,8 @@ class TaskSandbox:
             task=shlex.quote(self.task),
             project=remote_project,
             task_archive=remote_task,
+            notion_patch=NOTION_SCHEMA_PATCH,
+            notion_schema=NOTION_SCHEMA,
         )
         await self._checked("sandbox_setup_failed", "copy checkout", command, timeout_s=timeout_s, cwd="/")
 

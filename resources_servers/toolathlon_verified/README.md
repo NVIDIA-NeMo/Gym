@@ -45,6 +45,8 @@ been run so far.
   entries and fail a correct rollout. The zone is not named `UTC` because enroot mounts the host's zone file
   over the image's `Etc/UTC` file, so `UTC` reads as the host's zone there. `sandbox_config.env` cannot change
   the zone.
+- **Notion schema.** When the checkout has `configs/notion-mcp-patches/notion-openapi.json`, setup copies it over
+  the schema of the image's Notion MCP server, as the checkout's containerized runner does with a mount.
 - **Steps.** `simple_agent` counts model calls (`max_steps: 100`), as the upstream single-turn mode does.
 
 ## Scoring and failures
@@ -103,6 +105,13 @@ other and are scored as model failures.
 The account lock does not limit the request rate of an account. GitHub's secondary rate limit counts all content
 creation by one account, across tasks and runs; reduce the number of concurrent runs when rows masked as
 `github_rate_limited` or `preprocess_failed` appear.
+
+**Notion sign-in.** The Notion tasks' preprocess signs in through `configs/.mcp-auth` in the checkout. Its refresh
+token changes on every use, so a copy would go stale and would invalidate the checkout's own. The folder is
+therefore never copied: bind-mount it at `/workspace/configs/.mcp-auth` in every task container with the sandbox
+provider's own mount option, for example `sandbox_config.provider_options.mounts` on the enroot provider.
+Without the mount, the preprocess of a Notion task waits for a sign-in until `preprocess_timeout_s` and the rollout
+is masked as `preprocess_failed`.
 
 ## Isolation
 

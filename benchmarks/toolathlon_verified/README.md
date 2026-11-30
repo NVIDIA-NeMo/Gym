@@ -15,9 +15,17 @@ through 33 MCP servers. Each task's own evaluation script checks the resulting w
 
 ## Status
 
-Experimental. Smoke rollouts have run end to end on the enroot provider: three tasks that need no external
-account and one Google Cloud task, each graded by its own evaluation script. No score has been compared with the
-upstream harness yet, so do not report numbers from it as Toolathlon results.
+Experimental. One parity run exists, on the 73 default tasks with the enroot provider: three repeats through
+Gym and three through the checkout's own harness, with one model, endpoint, checkout and account set.
+
+| | Passes of 73, per repeat | Mean |
+|---|---|---|
+| Gym | 43, 44, 46 | 44.3 |
+| Checkout's harness | 45, 45, 43 | 44.3 |
+
+A Gym repeat and a harness repeat agree on 56 to 62 of the 73 tasks, and two repeats of the same side on 58 to
+61. That is one model on one host: rerun the comparison before relying on parity for another model or sandbox
+provider.
 
 ## What you need
 
@@ -47,7 +55,8 @@ python benchmarks/toolathlon_verified/prepare.py
 ```
 
 The catalog (`data/tool_catalog.json`) lists every MCP server's tools as the model sees them. A server that does
-not connect on your host is reported, and the tasks that need it are left out of the rows.
+not connect on your host is reported, and the tasks that need it are left out of the rows. A server name in a
+task that the checkout has no configuration for is dropped from that task, as the upstream harness does.
 
 `prepare.py` writes `data/toolathlon_verified_benchmark.jsonl` and prints every task it leaves out with the
 reason. Which tasks it prepares:
@@ -69,6 +78,11 @@ toolathlon_checkout: /path/to/Toolathlon
 toolathlon_task_image: /path/to/toolathlon-task-image.sqsh
 # Optional: a directory on a filesystem shared by every run that uses this account set.
 toolathlon_account_lock_dir: /shared/toolathlon-locks
+# Needed by the Notion tasks: the checkout's rotating Notion sign-in, shared with every task container.
+toolathlon_sandbox_config:
+  provider_options:
+    mounts:
+    - /path/to/Toolathlon/configs/.mcp-auth:/workspace/configs/.mcp-auth
 policy_base_url: https://your-endpoint/v1
 policy_api_key: ...
 policy_model_name: your-model
@@ -99,7 +113,7 @@ the web-search key has credits, and confirm the model endpoint answers.
 
 ## Known gaps
 
-- No parity run against the upstream harness yet.
+- Parity with the upstream harness has been measured for one model, on the 73 default tasks and enroot only.
 - The context tools of the upstream scaffold (`manage_context`, `history`, `handle_overlong_tool_outputs`) are
   not offered; see the resources server README.
 - The 35 local-service tasks need those services deployed for the task container. Gym does not deploy them.

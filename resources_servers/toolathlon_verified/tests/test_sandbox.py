@@ -120,6 +120,9 @@ async def test_copying_the_checkout_replaces_the_images_own_copy_of_the_task(box
     assert "rm -rf /workspace/tasks/finalpool/tidy-desk" in command
     assert command.index("rm -rf /workspace/tasks") < command.index("tar -xf /tmp/toolathlon-task.tar")
     assert "rm -f /tmp/toolathlon-project.tar /tmp/toolathlon-task.tar" in command
+    # The checkout's Notion schema replaces the image's only after the checkout's configs/ is in place.
+    overlay = "cp configs/notion-mcp-patches/notion-openapi.json node_modules/@notionhq/notion-mcp-server/scripts/"
+    assert command.index("tar -xf /tmp/toolathlon-project.tar") < command.index(overlay)
 
 
 @pytest.mark.asyncio

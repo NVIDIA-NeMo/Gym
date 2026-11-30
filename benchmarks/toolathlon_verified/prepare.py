@@ -94,7 +94,10 @@ def build_row(
     """One task's row, or the reason it cannot be prepared."""
     task = task_dir.name
     config = json.loads((task_dir / "task_config.json").read_text())
-    servers = config.get("needed_mcp_servers") or []
+    # The checkout's harness skips a server name it has no configuration for, with a warning. The catalog names
+    # every configured server, under "servers" or under "errors".
+    configured = set(catalog["servers"]) | set(catalog.get("errors") or {})
+    servers = [name for name in config.get("needed_mcp_servers") or [] if name in configured]
     local_tools = [name for name in config.get("needed_local_tools") or [] if name not in CONTEXT_TOOLS]
     local_services = sorted(LOCAL_SERVICE_SERVERS & set(servers))
     if local_services and not include_local_service_tasks:
