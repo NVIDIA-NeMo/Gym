@@ -69,6 +69,7 @@ A complete config is in `examples/slurm_vllm_service_wiring.yaml`.
 | Error | Cause |
 | --- | --- |
 | `does not match any service` | The name after `service:` is not under `services`. |
-| `unknown field` | Use one of `url`, `host`, `port`, `model`, `key`. |
+| `unknown field` | Use one of `url`, `host`, `port`, `model`, `api_key`. |
+| `takes one` | A `server_per_node` service has one URL per node, and the server's URL field takes a single URL (`openai_model`). Bind it to `vllm_model`, whose `base_url` takes a list. |
 | `is not a server type` | A reference without a field must sit under `vllm_model` or `openai_model`. Otherwise add a field, such as `service:judge.url`. |
 | `does not serve a model` | The service is a `ray` service. |

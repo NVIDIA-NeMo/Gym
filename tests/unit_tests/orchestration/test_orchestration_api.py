@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
 import pytest
 from pydantic import ValidationError
 
@@ -599,6 +601,64 @@ def test_a_server_per_node_service_references_every_nodes_url():
     run = config.driver.benchmarks["gsm8k"].run
     assert run["urls"] == [f"http://${{oc.env:GYM_POOL_MAIN_NODE_{i}}}:8000/v1" for i in range(3)]
     assert run["host"] == "${oc.env:GYM_SERVICE_SVC_HOST}"
+
+
+_THREE_NODES = {
+    "cluster": {
+        **POOLS["cluster"],
+        "node_pools": {"main": {"partition": "p", "nodes": 3, "gpus_per_node": 8}},
+    }
+}
+_PER_NODE_SERVICE = {**SERVICE, "node_pool": "main", "server_per_node": True}
+
+
+def _per_node_config(**run):
+    cfg = _run(**run)
+    return {**cfg, "compute": _THREE_NODES, "services": {"svc": _PER_NODE_SERVICE}}
+
+
+def test_several_urls_fit_a_field_known_to_take_a_list():
+    cfg = _per_node_config(m={"responses_api_models": {"vllm_model": "service:svc"}})
+    run = SubmitConfig.model_validate(cfg).driver.benchmarks["gsm8k"].run
+    assert len(run["m"]["responses_api_models"]["vllm_model"]["base_url"]) == 3
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"m": {"responses_api_models": {"openai_model": "service:svc"}}},
+        {"m": {"responses_api_models": {"openai_model": {"openai_base_url": "service:svc.url"}}}},
+    ],
+    ids=["string form", "dict form"],
+)
+def test_several_urls_for_a_field_known_to_take_one_are_rejected(run):
+    with pytest.raises(ValidationError, match=r"has 3 URLs, and openai_model\.openai_base_url takes one"):
+        SubmitConfig.model_validate(_per_node_config(**run))
+
+
+def test_several_urls_for_an_unknown_field_pass_through_with_a_warning():
+    cfg = _per_node_config(m={"responses_api_models": {"other_model": {"endpoint": "service:svc.url"}}})
+    with pytest.warns(UserWarning, match="binds 3 URLs to other_model.endpoint"):
+        run = SubmitConfig.model_validate(cfg).driver.benchmarks["gsm8k"].run
+    assert len(run["m"]["responses_api_models"]["other_model"]["endpoint"]) == 3
+
+
+def test_one_url_fits_any_field_without_a_warning():
+    cfg = _run(m={"responses_api_models": {"openai_model": "service:svc"}})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        SubmitConfig.model_validate(cfg)
+
+
+def test_the_api_key_field_of_a_reference_is_the_placeholder():
+    cfg = _run(k="service:judge.api_key")
+    run = SubmitConfig.model_validate({**cfg, "services": {"judge": JUDGE}}).driver.benchmarks["gsm8k"].run
+    assert run["k"] == "dummy"  # pragma: allowlist secret
+
+
+def test_the_old_key_field_name_is_no_longer_a_service_field():
+    with pytest.raises(ValidationError, match="unknown field 'key'"):
+        SubmitConfig.model_validate(_run(k="service:svc.key"))
 
 
 def test_unreferenced_pinned_service_defers_nothing():

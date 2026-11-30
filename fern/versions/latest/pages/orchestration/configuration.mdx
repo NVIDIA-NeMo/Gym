@@ -197,12 +197,12 @@ A benchmark's `run` config can point a model server at any entry in `services` i
 
 - **Whole server:** `service:NAME` as the value of a server type replaces it with that server's settings. The type picks the field names.
 
-  | Server type | URL field | Model field | Key field |
+  | Server type | URL field | Takes a list of URLs | Model field | Key field |
   | --- | --- | --- | --- |
-  | `vllm_model` | `base_url` | `model` | `api_key` |
-  | `openai_model` | `openai_base_url` | `openai_model` | `openai_api_key` |
+  | `vllm_model` | `base_url` | yes | `model` | `api_key` |
+  | `openai_model` | `openai_base_url` | no | `openai_model` | `openai_api_key` |
 
-- **One field:** `service:NAME.field` fills a single value. The fields are `url`, `host`, `port`, `model`, and `key`.
+- **One field:** `service:NAME.field` fills a single value. The fields are `url`, `host`, `port`, `model`, and `api_key`.
 
 ```yaml
 run:
@@ -216,7 +216,7 @@ run:
         openai_model: service:grader.model
 ```
 
-A deployed service's `model` is its `served_model_name`, or its `model`. `key` is always a placeholder, since neither vLLM nor a declarative service supplies one.
+A deployed service's `model` is its `served_model_name`, or its `model`. `api_key` is always a placeholder, since neither vLLM nor a declarative service supplies one. A `server_per_node` service has one URL per node, so its `url` is a list: it fits a field that takes a list, is an error for one known to take a single URL, and is passed through with a warning for any other field.
 
 Each field is either known at submit time or only once the job has nodes. A service pinned to a `node_pool` has a hostname of the second kind: submit exports it to the driver as `GYM_SERVICE_<SERVICE>_HOST` (service name upper-cased, non-alphanumerics replaced by `_`), and the reference becomes `${oc.env:GYM_SERVICE_<SERVICE>_HOST}`, which Hydra resolves when the driver runs. An unpinned service is reached on `localhost`. The variable is exported whenever any reference to that service is used, whichever field it names, so the job's environment shows which services were wired.
 
