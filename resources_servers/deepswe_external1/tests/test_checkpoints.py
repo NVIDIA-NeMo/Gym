@@ -19,6 +19,7 @@ import pytest
 import resources_servers.deepswe_external1.app as module
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, seed_restarts
 from resources_servers.deepswe.app import VerifierResult
 from resources_servers.deepswe.validate_golden import _empty_response
@@ -252,6 +253,73 @@ async def test_a_commit_after_the_capture_exports_the_patch_alone_and_a_restore_
     assert graded_patches(restored) == [PATCH], "the saved patch is graded byte for byte"
     for field in ("reward", "agent_sandbox_id", "model_patch", "model_patch_sha256", "model_patch_bytes"):
         assert again.json()[field] == first.json()[field], field
+    assert provider.live() == [] and verifiers.live() == []
+    await restored.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("integrity", "masked", "failure_kind"),
+    [
+        # The repository check after the failed collection exits non-zero: the agent broke its repository.
+        (
+            SandboxExecResult(stdout="", stderr="fatal: not a git repository", return_code=128),
+            False,
+            "deepswe_external1:invalid_submission",
+        ),
+        # The check never ran to an exit status: the sandbox could not answer, which says nothing about the patch.
+        (
+            SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type="timeout"),
+            True,
+            "environment_server_failed",
+        ),
+    ],
+    ids=["agent_broke_the_repository", "provider_failure"],
+)
+async def test_a_restore_keeps_the_outcome_of_a_collection_that_failed(
+    task: InlineTask,
+    tmp_path: Path,
+    verifiers: VerifierProvider,
+    integrity: SandboxExecResult,
+    masked: bool,
+    failure_kind: str,
+) -> None:
+    seeded = False
+
+    def results(command: str) -> SandboxExecResult | None:
+        if not seeded:  # the seed's own repository checks pass
+            return None
+        if "> /logs/artifacts/model.patch" in command:  # the collect hook
+            return SandboxExecResult(stdout="", stderr="collect failed", return_code=1)
+        if "cat-file -e" in command:  # the repository check after a failed collection
+            return integrity
+        return None
+
+    provider = AgentProvider(results)
+    config = checkpointing_config(tmp_path / "state")
+    server = make_server(provider, config)
+    async with http(server) as client:
+        await seed(client, episode_seed(task))
+        seeded = True
+        first = await client.post("/ng-rollout/r/verify", json=verify_body(task), headers=CLOSE_FOLLOWS)
+        await checkpoint(client, tmp_path / "ckpt")
+        cookies = dict(client.cookies)
+    await server.shutdown()
+
+    restored = make_server(provider, config)
+    async with http(restored) as client:
+        client.cookies.update(cookies)
+        await restore(client, tmp_path / "ckpt")
+        again = await client.post("/ng-rollout/r-a1/verify", json=verify_body(task))
+
+    assert first.status_code == 200, first.text
+    assert again.status_code == 200, again.text
+    assert first.json()["reward"] == 0.0
+    assert first.json()["mask_sample"] is masked and first.json()["failure_kind"] == failure_kind
+    for field in ("reward", "mask_sample", "failure_kind", "failure_stage", "agent_sandbox_id"):
+        assert again.json()[field] == first.json()[field], field
+    assert collections(provider) == 1, "the restored session reports the saved outcome without collecting again"
+    assert graded_patches(server) == [] and graded_patches(restored) == []
     assert provider.live() == [] and verifiers.live() == []
     await restored.shutdown()
 

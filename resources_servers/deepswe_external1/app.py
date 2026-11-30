@@ -147,18 +147,36 @@ python3 --version
 """
 
 
-def saved_capture(agent_sandbox_id: str | None, model_patch: bytes) -> dict[str, JsonValue]:
+def saved_capture(
+    agent_sandbox_id: str | None, model_patch: bytes, *, collection_error: Exception | None = None
+) -> dict[str, JsonValue]:
     """What ``/verify`` passes to ``capture_task_sandbox_patch``: the capture as a JSON value a checkpoint can store.
 
     ``agent_sandbox_id`` names the sandbox the patch was collected from. The patch is kept in base64: the output of
     ``git diff --binary`` need not be UTF-8, and a verify after a restore must grade the same bytes.
+    ``collection_error`` is why no patch could be collected, kept with whether the agent's own repository caused it,
+    so a verify after a restore reports the same outcome.
     """
-    return {"agent_sandbox_id": agent_sandbox_id, "model_patch_base64": b64encode(model_patch).decode("ascii")}
+    error: JsonValue = None
+    if collection_error is not None:
+        error = {
+            "invalid_submission": isinstance(collection_error, InvalidSubmissionError),
+            "message": str(collection_error),
+        }
+    return {
+        "agent_sandbox_id": agent_sandbox_id,
+        "model_patch_base64": b64encode(model_patch).decode("ascii"),
+        "collection_error": error,
+    }
 
 
-def loaded_capture(saved: dict[str, Any]) -> tuple[str | None, bytes]:
-    """The agent sandbox ID and the patch that ``saved_capture`` stored."""
-    return saved["agent_sandbox_id"], b64decode(saved["model_patch_base64"], validate=True)
+def loaded_capture(saved: dict[str, Any]) -> tuple[str | None, bytes, RuntimeError | None]:
+    """The agent sandbox ID, the patch and the collection error that ``saved_capture`` stored."""
+    error = saved.get("collection_error")
+    failure = None
+    if error is not None:
+        failure = (InvalidSubmissionError if error["invalid_submission"] else RuntimeError)(error["message"])
+    return saved["agent_sandbox_id"], b64decode(saved["model_patch_base64"], validate=True), failure
 
 
 class DeepsweExternal1ResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServerConfig):
@@ -576,13 +594,21 @@ class DeepsweExternal1ResourcesServer(DeepSWEResourcesServer, CheckpointedSandbo
 
                     async def capture() -> dict[str, JsonValue]:
                         sandbox = self._session_id_to_sandbox[session_id]
-                        return saved_capture(seeded_id, await self._collect_model_patch(sandbox, task))
+                        try:
+                            return saved_capture(seeded_id, await self._collect_model_patch(sandbox, task))
+                        except Exception as error:
+                            # Kept with the session, so a verify after a restore reports the same outcome: a
+                            # repository the agent broke stays a measured 0, any other failure stays masked.
+                            return saved_capture(seeded_id, b"", collection_error=error)
 
                     # An episode session keeps the capture with its sandbox's ID, so a verify cancelled after it
                     # reports the same sandbox and patch on retry. A failed stop below is masked instead, and that
                     # verdict is the one a retry replays. The capture is saved as a JSON value, so a checkpoint can
                     # export it and a verify after a restore grades the saved patch.
-                    agent_id, model_patch = loaded_capture(await self.capture_task_sandbox_patch(session_id, capture))
+                    saved = await self.capture_task_sandbox_patch(session_id, capture)
+                    agent_id, model_patch, collection_error = loaded_capture(saved)
+                    if collection_error is not None:
+                        raise collection_error
                     collect_time = monotonic() - started
                 finally:
                     for attempt in range(2):
