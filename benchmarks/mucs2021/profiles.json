@@ -2,7 +2,7 @@
   "defaults": {
     "request": "greedy",
     "skills": {
-      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.mucs2021.scorer::MUCS2021Evaluator ++eval_config.cleanup_generation_loops=true",
+      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.mucs2021.scorer::MUCS2021Evaluator",
       "METRICS_TYPE": "nemo_skills.dataset.mucs2021.scorer::MUCS2021Metrics"
     }
   },

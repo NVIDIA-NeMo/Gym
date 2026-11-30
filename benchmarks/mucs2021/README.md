@@ -51,18 +51,22 @@ The scorer follows the release's `compute_wer.py`:
 
 Both profiles use the `greedy` request preset (temperature 0, top-p 1, seed 0, thinking off, at most 256 output tokens),
 an instruction to transcribe verbatim, write the native script and the English words in the Latin alphabet, and use no
-sentence punctuation, and collapse generation loops before scoring (`cleanup_generation_loops`).
+sentence punctuation. The primary scores use the original model output: generation-loop cleanup is off, so a
+repeated word counts as the insertions it is (reference `profit rose` against `profit` 20 times and `rose` is 19
+insertions, 950% WER). Auxiliary scores on the loop-cleaned text will come with the generic `audio_eval` server option
+that publishes them next to the primary group.
 
 ## Metrics
 
-Published per language as `audio/mucs2021.hindi-english/pass@1/*` and `audio/mucs2021.bengali-english/pass@1/*`:
+`get_metrics()` returns exactly the keys below, under `pass@1`, per language as `audio/mucs2021.hindi-english/pass@1/*` and `audio/mucs2021.bengali-english/pass@1/*`:
 
 | Key | Meaning |
 | --- | --- |
-| `wer`, `twer` | Normal and transliterated WER of the language, in percent: the summed errors over the summed reference words of the non-empty references (the release's utterance-weighted average) |
+| `wer`, `twer` | Normal and transliterated WER of the language, in percent: the summed errors over the summed reference words of the non-empty references (the release's utterance-weighted average). Omitted when the group has no reference words |
 | `wer_errors`, `twer_errors`, `ref_words` | The pooled counts behind them |
 | `scored_entries`, `skipped_empty_references` | Rows scored and rows skipped for an empty reference |
-| `no_answer` | Percent of rows with an empty generation. This is the full share, not the halved share that the other `audio_eval` metrics publish |
+| `no_answer` | Percent of rows with an empty generation, from this metric's own counter: the full share. The other `audio_eval` metrics publish `BaseMetrics`' `no_answer` divided by two, the documented legacy half-rate scaling convention; it is not applied here (the choice is open for review) |
+| `num_entries`, `avg_tokens`, `gen_seconds` | Common `BaseMetrics` fields; `avg_tokens` and `gen_seconds` appear only when the rollouts carry token counts and timestamps |
 
 ## Run
 

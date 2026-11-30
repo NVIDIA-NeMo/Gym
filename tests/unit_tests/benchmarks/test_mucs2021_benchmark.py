@@ -47,7 +47,7 @@ def test_profile_contracts_resolve_through_the_server() -> None:
     for contract in audio_manifest.load_profiles(mucs.PROFILES)["profiles"].values():
         evaluator, settings = evaluator_settings(contract)
         assert resolve("evaluators", evaluator).__name__ == "MUCS2021Evaluator"
-        assert settings == {"cleanup_generation_loops": True}
+        assert settings == {}, "primary scores read the original output (no generation-loop cleanup)"
         assert resolve("metrics", contract["skills"]["METRICS_TYPE"]).__name__ == "MUCS2021Metrics"
 
 
@@ -217,8 +217,15 @@ def test_prepare_narrowing_and_row_cap(offline_archive: Path) -> None:
 
     with pytest.raises(ValueError, match="Empty or unknown"):
         mucs.prepare(languages="xx")
-    for bad_cap in (0, -1):
-        with pytest.raises(ValueError, match="positive integer"):
-            mucs.prepare(max_samples_per_profile=bad_cap)
     assert mucs.prepare(languages=["hindi-english", "bengali-english"]).is_file()
     assert mucs.is_prepared_data_current(mucs.OUTPUT_FPATH)
+
+
+@pytest.mark.parametrize("bad_cap", [True, 1.5, 0, -1, "3"])
+def test_row_cap_must_be_a_positive_integer_before_any_download(bad_cap, monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the archive must not be touched before the cap is validated")
+
+    monkeypatch.setattr(mucs.audio_manifest, "download", forbidden)
+    with pytest.raises(ValueError, match="positive integer"):
+        mucs.prepare(max_samples_per_profile=bad_cap)

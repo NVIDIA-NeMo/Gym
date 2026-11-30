@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import tarfile
+import tempfile
 import urllib.request
 from functools import cache
 from pathlib import Path
@@ -55,9 +56,15 @@ def fetch_assets(directory: Path) -> None:
             data = archive.extractfile(member).read()
             if hashlib.sha256(data).hexdigest() != ASSET_SHA256[path.name]:
                 raise ValueError(f"MUCS scoring asset {path.name} does not match its pinned SHA-256")
-            partial = directory / f"{path.name}.{os.getpid()}.partial"
-            partial.write_bytes(data)
-            os.replace(partial, directory / path.name)
+            # A unique temporary file per writer (threads of one process included), then an atomic replace.
+            descriptor, partial_name = tempfile.mkstemp(dir=directory, prefix=f"{path.name}.", suffix=".partial")
+            try:
+                with os.fdopen(descriptor, "wb") as partial_file:
+                    partial_file.write(data)
+                os.replace(partial_name, directory / path.name)
+            except BaseException:
+                Path(partial_name).unlink(missing_ok=True)
+                raise
             missing.discard(path.name)
             if not missing:
                 return

@@ -266,7 +266,11 @@ def prepare(
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
         max_samples_per_profile: Keep only the first N segments of each language (smoke runs).
     """
-    if max_samples_per_profile is not None and max_samples_per_profile < 1:
+    if max_samples_per_profile is not None and (
+        isinstance(max_samples_per_profile, bool)
+        or not isinstance(max_samples_per_profile, int)
+        or max_samples_per_profile < 1
+    ):
         raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
     selected = select_languages(languages)
     archive_path = audio_manifest.download(SOURCE_URL, DATA_DIR / "source" / Path(SOURCE_URL).name, SOURCE_SHA256)

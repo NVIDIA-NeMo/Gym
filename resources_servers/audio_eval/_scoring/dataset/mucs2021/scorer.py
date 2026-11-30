@@ -84,7 +84,12 @@ class MUCS2021Evaluator(BaseEvaluator):
 
 
 class MUCS2021Metrics(BaseMetrics):
-    """Corpus WER/tWER matching the official per-utterance weighted sum."""
+    """Corpus WER/tWER matching the official per-utterance weighted sum.
+
+    ``no_answer`` is this class's own counter: the full percentage of empty generations. The other ``audio_eval``
+    metrics publish ``BaseMetrics``' ``no_answer`` divided by two (the documented legacy half-rate scaling
+    convention); that scaling is deliberately not applied here.
+    """
 
     def __init__(self, compute_no_answer: bool = True, max_k: int = 1):
         super().__init__(compute_no_answer=compute_no_answer)
@@ -120,17 +125,16 @@ class MUCS2021Metrics(BaseMetrics):
             self.no_answer += 1
 
     def get_metrics(self):
-        if self.ref_words <= 0:
-            raise ValueError("MUCS 2021 has no non-empty reference words to score")
         values = {
-            "wer": round(100.0 * self.wer_errors / self.ref_words, 2),
-            "twer": round(100.0 * self.twer_errors / self.ref_words, 2),
             "wer_errors": self.wer_errors,
             "twer_errors": self.twer_errors,
             "ref_words": self.ref_words,
             "scored_entries": self.scored_entries,
             "skipped_empty_references": self.skipped_empty_references,
-            "no_answer": 100.0 * self.no_answer / self.total,
+            "no_answer": 100.0 * self.no_answer / max(self.total, 1),
         }
+        if self.ref_words > 0:  # a group whose references are all empty has no WER, but keeps its counts
+            values["wer"] = round(100.0 * self.wer_errors / self.ref_words, 2)
+            values["twer"] = round(100.0 * self.twer_errors / self.ref_words, 2)
         self.update_common_metrics(values)
         return {"pass@1": values}

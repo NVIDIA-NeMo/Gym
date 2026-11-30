@@ -7,6 +7,7 @@ The official maps are replaced by tiny ones; their download and verification are
 
 import asyncio
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -106,5 +107,38 @@ def test_mucs_metrics_contracts():
         mucs.MUCS2021Metrics(max_k=2)
     with pytest.raises(ValueError, match="exactly one prediction"):
         mucs.MUCS2021Metrics().update([])
-    with pytest.raises(ValueError, match="no non-empty reference words"):
-        mucs.MUCS2021Metrics().get_metrics()
+
+
+def test_mucs_repeated_output_is_scored_as_insertions(mapping_requests):
+    result = mucs.evaluate_mucs2021_sample(mucs_row("profit rose", " ".join(["profit"] * 20 + ["rose"])))
+    assert (result["wer_errors"], result["ref_words"]) == (19, 2)
+    metrics = mucs.MUCS2021Metrics()
+    metrics.update([result])
+    assert metrics.get_metrics()["pass@1"]["wer"] == 950.0
+
+
+def test_mucs_empty_hypothesis_is_an_empty_token_sequence(mapping_requests):
+    result = mucs.evaluate_mucs2021_sample(mucs_row("a b", ""))
+    assert result["pred_text"] == "" and (result["wer_errors"], result["ref_words"]) == (2, 2)
+
+
+def test_mucs_group_without_reference_words_keeps_counts_and_omits_wer(mapping_requests):
+    metrics = mucs.MUCS2021Metrics()
+    metrics.update([mucs.evaluate_mucs2021_sample(mucs_row("", "spurious"))])
+    values = metrics.get_metrics()["pass@1"]
+    assert "wer" not in values and "twer" not in values
+    assert (values["ref_words"], values["skipped_empty_references"], values["no_answer"]) == (0, 1, 0.0)
+    assert mucs.MUCS2021Metrics().get_metrics()["pass@1"]["ref_words"] == 0  # no rows at all: still no exception
+
+
+def test_mucs_metric_keys_match_the_readme_contract(mapping_requests):
+    metrics = mucs.MUCS2021Metrics()
+    metrics.update([mucs.evaluate_mucs2021_sample(mucs_row("a b", "a"))])
+    keys = set(metrics.get_metrics()["pass@1"])
+    assert keys == {
+        "wer", "twer", "wer_errors", "twer_errors", "ref_words", "scored_entries",
+        "skipped_empty_references", "no_answer", "num_entries",
+    }  # fmt: skip
+    readme = (Path(__file__).resolve().parents[3] / "benchmarks" / "mucs2021" / "README.md").read_text()
+    for key in keys:
+        assert f"`{key}`" in readme

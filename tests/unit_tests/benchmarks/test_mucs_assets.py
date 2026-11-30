@@ -8,6 +8,7 @@ The scorer that applies them is tested in ``resources_servers/audio_eval/tests/t
 import hashlib
 import io
 import tarfile
+import threading
 
 import pytest
 
@@ -95,3 +96,26 @@ def test_blank_mapping_rows_are_rejected(tmp_path):
 
 def test_assets_dir_is_under_the_gym_cache():
     assert mucs_assets.assets_dir().parts[-2:] == ("audio_eval", "mucs2021")
+
+
+def test_concurrent_cold_cache_writers_do_not_collide(downloads):
+    """Threads of one process each write their own temporary file, so neither fails at the atomic replace."""
+    _, _, cache = downloads
+    barrier = threading.Barrier(4)
+    errors = []
+
+    def writer():
+        try:
+            barrier.wait()
+            mucs_assets.fetch_assets(cache)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=writer) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert sorted(p.name for p in cache.iterdir()) == sorted(FILES), "no temporary file is left behind"
+    assert mucs_assets.read_mapping(cache / "punct.mapping.txt") == {"slash": "/"}
