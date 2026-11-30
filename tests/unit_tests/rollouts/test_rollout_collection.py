@@ -59,6 +59,7 @@ import nemo_gym.rollouts.rollout_perf
 import nemo_gym.rollouts.rollout_store
 import nemo_gym.rollouts.trajectory_builder
 import nemo_gym.server_runtime.base_server
+from nemo_gym.artifacts.exporters.base import HistogramMetric
 from nemo_gym.artifacts.rollout_rows import (
     NG_DISPATCH_DRAINED_KEY,
     NG_FAILURE_CLASS_KEY,
@@ -6540,6 +6541,9 @@ class TestRolloutCollection:
         monkeypatch: pytest.MonkeyPatch,
         empty_global_config: MagicMock,
     ) -> None:
+        sampler = MagicMock()
+        collect_metrics = MagicMock(return_value=sampler)
+        monkeypatch.setattr(nemo_gym.rollout_collection, "collect_inference_metrics", collect_metrics)
         input_fpath = tmp_path / "input.jsonl"
         input_fpath.write_text(
             json.dumps({"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}) + "\n"
@@ -6579,6 +6583,9 @@ class TestRolloutCollection:
         assert len(opened_files) == 3
         assert all(file.closed for file in opened_files)
         assert not upload_spool_fpath.exists()
+        collect_metrics.assert_called_once_with(config.inference_metrics)
+        sampler.__aenter__.assert_awaited_once()
+        sampler.__aexit__.assert_awaited_once()
 
     @pytest.mark.parametrize("window", [None, 3])
     @pytest.mark.parametrize("timing_report", [False, True])
@@ -7461,9 +7468,99 @@ class TestRolloutCollection:
         assert "ng_trajectory" in observed
         assert all("reward" not in record for record in failures)
 
-    async def test_run_from_config_sanity(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    @pytest.mark.parametrize("inference_metrics_enabled", [False, True])
+    async def test_task_completion_histogram_uses_progress_cadence(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        empty_global_config: MagicMock,
+        inference_metrics_enabled: bool,
     ) -> None:
+        input_path = tmp_path / "input.jsonl"
+        input_path.write_text(
+            "\n".join(
+                json.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "agent"}, "case": i})
+                for i in range(250)
+            )
+            + "\n"
+        )
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                futures = []
+                for row in examples:
+                    i = row["case"]
+                    # Zero reward is still a completed task. The final six rows
+                    # exercise unavailable/invalid timing and unsuccessful work.
+                    result = {"reward": 0.0}
+                    latency_ms = {244: None, 245: float("nan"), 246: -1.0}.get(i, (i + 1) * 1000.0)
+                    if i == 247:
+                        result[NG_FAILURE_CLASS_KEY] = "verify_failed"
+                    elif i == 248:
+                        result[NG_NO_PERSIST_KEY] = True
+                    elif i == 249:
+                        result[NG_DISPATCH_DRAINED_KEY] = True
+                        result[NG_NO_PERSIST_KEY] = True
+                    future = Future()
+                    future.set_result(_CompletedRollout(row=row, result=result, rollout_latency_ms=latency_ms))
+                    futures.append(future)
+                return futures
+
+        publish = MagicMock()
+        monkeypatch.setattr(nemo_gym.rollout_collection, "export_metrics", publish)
+        monkeypatch.setattr(nemo_gym.rollout_collection, "get_exporters", lambda: [object()])
+        monkeypatch.setattr(
+            nemo_gym.rollout_collection, "collect_inference_metrics", MagicMock(return_value=MagicMock())
+        )
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_path),
+            output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+            retain_results_in_memory=False,
+            upload_rollouts=False,
+            disable_aggregation=True,
+            disable_health_check=True,
+            inference_metrics={
+                "enabled": inference_metrics_enabled,
+                "endpoints": {"replica0": "http://localhost:8000/metrics"},
+            },
+        )
+        await Helper().run_from_config(config)
+
+        histogram_key = "progress/total/task_completion_time_seconds"
+        progress_calls = [call for call in publish.call_args_list if "progress/total/rollouts_per_min" in call.args[0]]
+        # 1..99%, then 99.5%; the final undispatched row emits no progress sample.
+        assert len(progress_calls) == 100
+        assert all(histogram_key in call.args[0] for call in progress_calls)
+        assert all(
+            "progress/total/rollouts_per_min" in call.args[0]
+            for call in publish.call_args_list
+            if histogram_key in call.args[0]
+        )
+        assert progress_calls[0].args[0][histogram_key] == HistogramMetric(values=(1.0, 2.0, 3.0))
+        assert progress_calls[-1].args[0][histogram_key] == HistogramMetric(
+            values=tuple(float(i) for i in range(1, 245))
+        )
+        for call in progress_calls:
+            if inference_metrics_enabled:
+                assert "step" not in call.kwargs
+                assert "progress/completion_pct" in call.args[0]
+            else:
+                assert "step" in call.kwargs
+
+    @pytest.mark.parametrize("inference_metrics_enabled", [False, True])
+    async def test_run_from_config_sanity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        empty_global_config: MagicMock,
+        inference_metrics_enabled: bool,
+    ) -> None:
+        sampler = MagicMock()
+        collect_metrics = MagicMock(return_value=sampler)
+        monkeypatch.setattr(nemo_gym.rollout_collection, "collect_inference_metrics", collect_metrics)
+        publish = MagicMock()
+        monkeypatch.setattr(nemo_gym.rollout_collection, "export_metrics", publish)
+        monkeypatch.setattr(nemo_gym.rollout_collection, "get_exporters", lambda: [object()])
         clear_captures = MagicMock()
         merge_capture = MagicMock()
         monkeypatch.setattr(
@@ -7485,6 +7582,10 @@ class TestRolloutCollection:
             output_jsonl_fpath=str(output_jsonl_fpath),
             limit=3,
             num_repeats=2,
+            inference_metrics={
+                "enabled": inference_metrics_enabled,
+                "endpoints": {"replica0": "http://localhost:8000/metrics"},
+            },
         )
 
         class TestRolloutCollectionHelper(RolloutCollectionHelper):
@@ -7532,6 +7633,18 @@ class TestRolloutCollection:
                 return metrics_fpath
 
         actual_returned_results = await TestRolloutCollectionHelper().run_from_config(config)
+        collect_metrics.assert_called_once_with(config.inference_metrics)
+        sampler.__aenter__.assert_awaited_once()
+        sampler.__aexit__.assert_awaited_once()
+        progress_calls = [c for c in publish.call_args_list if "progress/total/rollouts_per_min" in c.args[0]]
+        assert progress_calls
+        for call in progress_calls:
+            if inference_metrics_enabled:
+                assert "step" not in call.kwargs
+                assert 0 < call.args[0]["progress/completion_pct"] <= 100
+            else:
+                assert 0 < call.kwargs["step"] <= 100
+                assert "progress/completion_pct" not in call.args[0]
         empty_global_config.assert_called_once_with()
         clear_captures.assert_not_called()
         merge_capture.assert_not_called()
@@ -12220,30 +12333,20 @@ class TestRolloutCarriesTokenIds:
         assert rollout_carries_token_ids({"response": response}) is False
 
 
-class TestE2EInputJsonlFpathRejected:
-    def test_e2e_config_rejects_input_jsonl_fpath(self) -> None:
-        with pytest.raises(ConfigError, match=r"not supported when serving end-to-end"):
-            E2ERolloutCollectionConfig.model_validate(
-                {
-                    "output_jsonl_fpath": "out.jsonl",
-                    "split": "train",
-                    "input_jsonl_fpath": "my_data.jsonl",
-                }
-            )
+class TestE2EInputJsonlFpath:
+    @pytest.mark.parametrize("wrap", [dict, DictConfig])
+    @pytest.mark.parametrize("split", [None, "benchmark"])
+    def test_e2e_config_accepts_input_jsonl_fpath(self, wrap, split) -> None:
+        config = E2ERolloutCollectionConfig.model_validate(
+            wrap({"output_jsonl_fpath": "out.jsonl", "split": split, "input_jsonl_fpath": "my_data.jsonl"})
+        )
+        assert config.input_jsonl_fpath == "my_data.jsonl"
+        assert config.split == split
 
-    def test_e2e_config_rejects_input_jsonl_fpath_from_dictconfig(self) -> None:
-        # The CLI passes an OmegaConf DictConfig (a Mapping, not a dict). An isinstance(dict)
-        # check silently let input_jsonl_fpath through on the real path â€” pin the Mapping match.
-        with pytest.raises(ConfigError, match=r"not supported when serving end-to-end"):
-            E2ERolloutCollectionConfig.model_validate(
-                DictConfig(
-                    {
-                        "output_jsonl_fpath": "out.jsonl",
-                        "split": "train",
-                        "input_jsonl_fpath": "my_data.jsonl",
-                    }
-                )
-            )
+    @pytest.mark.parametrize("wrap", [dict, DictConfig])
+    def test_e2e_config_requires_input_or_split(self, wrap) -> None:
+        with pytest.raises(ConfigError, match="Provide.*--input.*--split"):
+            E2ERolloutCollectionConfig.model_validate(wrap({"output_jsonl_fpath": "out.jsonl"}))
 
     def test_e2e_config_accepts_without_input_jsonl_fpath(self) -> None:
         config = E2ERolloutCollectionConfig.model_validate({"output_jsonl_fpath": "out.jsonl", "split": "train"})

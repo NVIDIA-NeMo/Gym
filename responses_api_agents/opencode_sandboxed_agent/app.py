@@ -573,6 +573,10 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     # Opt-in mode gives setup and agent execution separate sandbox_timeout budgets.
     report_agent_sandbox_oom: bool = False
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    cache_prompt_date: bool = Field(
+        default=False,
+        description="Keep OpenCode's first rendered environment date for the runtime, including subagent calls.",
+    )
     network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: List[ResourcesServerRef] = Field(default_factory=list)
     artifacts_dir: Optional[str] = None
@@ -974,6 +978,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 raise FileNotFoundError(f"opencode plugin not found: {local}")
             uploads.append((local, f"/tmp/nemo-gym-plugin-{name}"))
         policy_plugins = []
+        if self.config.cache_prompt_date:
+            policy_plugins.append("cached-date.js")
         if self.config.output_token_policy == "remaining_context":
             policy_plugins.append("remaining-context.js")
         if self.config.tool_servers:
@@ -1725,12 +1731,33 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         try:
             session_id = _extract_opencode_session_id(session_list_result.stdout or "")
         except (ValueError, TypeError) as exc:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.session_list",
-                failure_reason=str(exc),
-            ) from exc
+            reason = command_failure_reason(f"Could not parse OpenCode session list: {exc}", session_list_result)
+            LOGGER.warning("%s; continuing to verification without an exported transcript", reason)
+            opencode_finished = "OpenCode run finished" in stdout_parts[-1]
+            self._sandbox_id_to_run_result[request.cookies["sandbox_id"]] = {
+                "opencode_failed": bool(run_error_type or result.error_type)
+                or result.return_code != 0
+                or not opencode_finished,
+                "opencode_exit_code": result.return_code,
+                "opencode_error_type": run_error_type or result.error_type,
+                "opencode_results_fpath": "",
+                "opencode_run_stdout": result_stdout,
+                "opencode_run_stderr": result.stderr or "",
+                "opencode_export_found": False,
+                "opencode_finished": opencode_finished,
+                "opencode_attachment_count": len(attachments),
+                "opencode_session_list_error": reason,
+            }
+            return NeMoGymResponse(
+                id=f"resp_{uuid4().hex}",
+                created_at=int(time()),
+                model=body.model or self.config.model_server.name,
+                object="response",
+                output=[],
+                tool_choice=body.tool_choice,
+                tools=body.tools,
+                parallel_tool_calls=body.parallel_tool_calls,
+            )
         try:
             export_result = await sandbox.exec(
                 command=(
@@ -2074,7 +2101,13 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     for record in observations.records
                 )
             )
-            if not run_result.get("opencode_export_found") and not confirmed_agent_oom:
+            # SWE verifiers can still grade the sandbox's files without an exported transcript.
+            session_list_parse_failed = bool(run_result.get("opencode_session_list_error"))
+            if (
+                not run_result.get("opencode_export_found")
+                and not confirmed_agent_oom
+                and not session_list_parse_failed
+            ):
                 raise NgFailureEvent(
                     boundary="harness",
                     failure_kind=AGENT_ROUTE_FAILED,
@@ -2091,6 +2124,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     self.config.execution_failure_reward_zero
                     and run_result.get("opencode_failed", False)
                     and not confirmed_agent_oom
+                    and not session_list_parse_failed
                 ),
             )
         finally:

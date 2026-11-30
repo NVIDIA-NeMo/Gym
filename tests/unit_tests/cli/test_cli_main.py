@@ -69,6 +69,7 @@ def _split_overrides(overrides: list[str]) -> tuple[set[str], set[str]]:
 
 # `gym <command>` -> the legacy ng_<command> function it dispatches to, for the config-accepting commands.
 CONFIG_COMMANDS = [
+    (["build-containers"], "nemo_gym.orchestration.build_containers:main"),
     (["env", "start"], "nemo_gym.cli.env:run"),
     (["env", "resolve"], "nemo_gym.cli.env:dump_config"),
     (["env", "validate"], "nemo_gym.cli.env:validate"),
@@ -145,6 +146,12 @@ class TestStorageFlag:
 
 
 class TestEvalRunFlags:
+    @pytest.mark.parametrize("stage", ["prepare", "run"])
+    @pytest.mark.parametrize("flag", ["--input", "-i"])
+    def test_input_flag_supported_by_both_launcher_stages(self, monkeypatch: MonkeyPatch, stage, flag) -> None:
+        _, overrides = _dispatch_for(monkeypatch, ["eval", stage, flag, "/data/mixed.jsonl"])
+        assert overrides == ["+input_jsonl_fpath=/data/mixed.jsonl"]
+
     @pytest.mark.parametrize(
         "flag_argv, expected_override",
         [

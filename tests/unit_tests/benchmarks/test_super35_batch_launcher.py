@@ -356,6 +356,55 @@ def test_check_runs_real_preflight_without_submitting(checkout, batch: str, vali
     assert not (root / "results").exists()
 
 
+def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> None:
+    """Resolve runtime and context settings for all eleven pairings, including their explicit overrides."""
+    monkeypatch.chdir(ROOT)
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(
+                GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+                {"config_paths": [str(BENCHMARK / "batch_configs/swe_20261118.yaml")]},
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    for benchmark in (
+        "swe_rebench",
+        "scale_swe",
+        "swemer_v1",
+        "swemer_v2",
+        "swe_next",
+        "deepswe_external1",
+        "swemer_ultra",
+        "r2e_gym",
+        "swe_gym",
+        "swemer_oml",
+        "swe_internal_v1",
+    ):
+        agent = config[f"{benchmark}_opencode_sandboxed_agent"].responses_api_agents.opencode_sandboxed_agent
+        assert agent.opencode_version == "1.17.11", benchmark
+        assert agent.opencode_max_context_window == 262144, benchmark
+        assert agent.sandbox_timeout == 3600, benchmark
+        assert agent.opencode_config.compaction.auto is False, benchmark
+        assert agent.opencode_config.compaction.prune is False, benchmark
+        assert agent.cache_prompt_date is True, benchmark
+        assert agent.remote_opencode_install_script_path == "/mnt/s3-data/data/harness/opencode/install.sh", benchmark
+        assert agent.remote_opencode_binary_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
+            benchmark
+        )
+        resources = config[agent.resources_server.name].resources_servers[benchmark]
+        env = resources.sandbox_config.env
+        for key, value in {
+            "OPENCODE_VERSION": "1.17.11",
+            "OPENCODE_DISABLE_AUTOUPDATE": "1",
+            "OPENCODE_DISABLE_SHARE": "1",
+            "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        }.items():
+            assert env[key] == value, (benchmark, key)
+
+
 @pytest.mark.parametrize("batch, expected_members", [("core", 11), ("swe", 2)])
 def test_recipes_resolve_without_local_pilot_files_or_credentials(
     monkeypatch, batch: str, expected_members: int
@@ -679,14 +728,11 @@ def test_shared_container_config_with_core_suite_covers_both_batches(monkeypatch
 def test_container_builder_forwards_configs_to_prepare_and_setup(checkout, extra_configs, skip_prepare: str) -> None:
     """Builds preserve config arguments and install dependencies without starting servers."""
     root, env = checkout
-    wheel = root / "router.whl"
-    wheel.touch()
     env.update(
         INPUT_CONTAINER="base.sqsh",
         OUTPUT_CONTAINER=str(root / "built.sqsh"),
         MOUNTS="",
         GYM_CONFIG="base with spaces.yaml",
-        VLLM_ROUTER_WHEEL=str(wheel),
         SKIP_PREPARE=skip_prepare,
     )
     extras = [arg for path in extra_configs for arg in ("--config", path)]
@@ -717,6 +763,69 @@ def test_container_builder_forwards_configs_to_prepare_and_setup(checkout, extra
     else:
         assert not (root / "prepare-args").exists()
     assert not (root / "INJECTED").exists()
+
+
+@pytest.mark.parametrize("existing_checkout", [False, True])
+def test_container_builder_uses_fetched_revision_and_preserves_config(checkout, existing_checkout: bool) -> None:
+    """Rebuilding an image fetches updated source without deleting its mounted configuration."""
+    root, env = checkout
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_AUTHOR_NAME="Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+        INPUT_CONTAINER="base.sqsh",
+        OUTPUT_CONTAINER=str(root / "built.sqsh"),
+        MOUNTS="",
+        GYM_CONFIG="base.yaml",
+        SKIP_PREPARE="1",
+        SKIP_SCICODE_DATA="1",
+        NEMO_GYM_GIT_REF="main",
+    )
+
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=10
+        ).stdout.strip()
+
+    upstream = root / "upstream with spaces"
+    upstream.mkdir()
+    git(upstream, "init", "-b", "main")
+    (upstream / "source.txt").write_text("original")
+    git(upstream, "add", "source.txt")
+    git(upstream, "commit", "-m", "Initial source")
+    container_opt = root / "opt"
+    container_opt.mkdir()
+    gym_dir = container_opt / "Gym"
+    if existing_checkout:
+        git(container_opt, "clone", str(upstream), str(gym_dir))
+        # The requested source repository may also differ from the base image's remote.
+        git(gym_dir, "remote", "set-url", "origin", str(root / "previous-remote"))
+    else:
+        gym_dir.mkdir()
+    (gym_dir / "env.yaml").write_text("mounted: true\n")
+    env["NEMO_GYM_GIT_URL"] = str(upstream)
+
+    capture = 'srun() { cat > "$CAPTURE/build-command"; touch "$OUTPUT_CONTAINER.partial"; }\n'
+    result = run_shell(capture + shlex.join(["source", str(BUILDER)]), root, env)
+    assert result.returncode == 0, result.stderr
+    # Exercise real Git and filesystem operations, but no installs or system changes.
+    stubs = "\n".join(f"{command}() {{ :; }}" for command in ("source", "uv", "apt-get", "python3", "rm", "gym"))
+    stubs += '\ncd() { if [[ "$1" == /opt ]]; then builtin cd "$CAPTURE/opt"; else builtin cd "$@"; fi; }\n'
+    stubs += "gdown() { return 1; }\n"
+    command = stubs + (root / "build-command").read_text()
+
+    for version in ("updated", "updated again"):
+        (upstream / "source.txt").write_text(version)
+        git(upstream, "commit", "-am", version)
+        result = run_shell(command, root, env)
+        assert result.returncode == 0, result.stderr
+        assert git(gym_dir, "rev-parse", "HEAD") == git(upstream, "rev-parse", "HEAD")
+        assert git(gym_dir, "remote", "get-url", "origin") == str(upstream)
+        assert (gym_dir / "source.txt").read_text() == version
+        assert (gym_dir / "env.yaml").read_text() == "mounted: true\n"
 
 
 @pytest.mark.parametrize("args", [["--config"], ["--unexpected", "config.yaml"]])
@@ -754,11 +863,9 @@ def test_container_builder_fails_on_missing_scicode_data_unless_skipped(
         OUTPUT_CONTAINER=str(root / "built.sqsh"),
         MOUNTS="",
         GYM_CONFIG="base.yaml",
-        VLLM_ROUTER_WHEEL=str(root / "router.whl"),
         SKIP_PREPARE="1",
         SKIP_SCICODE_DATA=skip,
     )
-    (root / "router.whl").touch()
     (root / "benchmarks/scicode/data").mkdir(parents=True, exist_ok=True)
     capture = 'srun() { cat > "$CAPTURE/build-command"; touch "$OUTPUT_CONTAINER.partial"; }\n'
     result = run_shell(capture + shlex.join(["source", str(BUILDER)]), root, env)

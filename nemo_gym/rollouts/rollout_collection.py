@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
+from nemo_gym.artifacts.exporters.base import HistogramMetric
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
 from nemo_gym.artifacts.rollout_rows import (
     NG_DISPATCH_DRAINED_KEY,
@@ -124,6 +125,7 @@ from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, Failu
 from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.metrics.inference_metrics import InferenceMetricsConfig, collect_inference_metrics
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
 from nemo_gym.rollouts.batch_status import (
     BatchStatusTracker,
@@ -1694,6 +1696,7 @@ def _normalize_health_check_ignored_checks(value) -> List[str]:
 class SharedRolloutCollectionConfig(
     RemovedRolloutOptionsMixin, UploadRolloutsConfigMixin, RunHealthConfig, BaseNeMoGymCLIConfig
 ):
+    inference_metrics: InferenceMetricsConfig = Field(default_factory=InferenceMetricsConfig)
     output_jsonl_fpath: str = Field(description="The output data jsonl file path.")
     batch_manifest_fpath: Optional[str] = Field(
         default=None,
@@ -2009,23 +2012,17 @@ class E2ERolloutCollectionConfig(SharedRolloutCollectionConfig):
     ```
     """
 
-    split: Union[Literal["train"], Literal["validation"], Literal["benchmark"]]
+    split: Optional[Literal["train", "validation", "benchmark"]] = None
+    input_jsonl_fpath: Optional[str] = Field(
+        default=None, min_length=1, description="Use this input JSONL directly instead of preparing a dataset split."
+    )
     reuse_existing_data_preparation: bool = False
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_input_jsonl_fpath(cls, data):
-        # This config has no input_jsonl_fpath field, so pydantic would silently drop it and
-        # e2e collection would overwrite it with the prepared split path — the user's file
-        # would be ignored without any indication. Match on Mapping, not dict: the CLI passes
-        # an OmegaConf DictConfig, which is a Mapping but not a dict.
-        if isinstance(data, Mapping) and "input_jsonl_fpath" in data:
-            raise ConfigError(
-                "`input_jsonl_fpath` (-i/--input) is not supported when serving end-to-end: the input is "
-                "always the prepared dataset for the requested split. Either add --no-serve to collect "
-                "rollouts from your own input file against already-running servers, or drop -i/--input "
-                "to use the prepared data."
-            )
+    def _require_input_or_split(cls, data):
+        if isinstance(data, Mapping) and data.get("input_jsonl_fpath") is None and data.get("split") is None:
+            raise ConfigError("Provide `--input` (input_jsonl_fpath) or `--split` for end-to-end collection.")
         return data
 
     @model_validator(mode="before")
@@ -4846,6 +4843,7 @@ executions → not run again (left to recovery)
         if len(dispatched_per_agent) > 1:
             print(f"Dispatching rollouts round-robin across {len(dispatched_per_agent)} agents")
         completed_count = 0
+        task_completion_times_s: list[float] = []
         sources_dropped = False
         collection_succeeded = False
         final_status_written = False
@@ -4907,6 +4905,8 @@ executions → not run again (left to recovery)
                 upload_spool = output_files.enter_context(upload_spool_fpath.open("w+b"))
                 for record in store.selected_records("success").values():
                     upload_spool.write(orjson.dumps(_rollout_for_export(record.read())) + b"\n")
+            await output_files.enter_async_context(collect_inference_metrics(config.inference_metrics))
+
             if run_timing is not None:
 
                 async def _timing_heartbeat() -> None:
@@ -5072,6 +5072,18 @@ executions → not run again (left to recovery)
                 if failure_class is not None:
                     result[NG_FAILURE_MAX_ATTEMPTS_KEY] = store.attempt_cap
                 completed_count += 1
+                # Completed rollouts only: failures and undispatched rows do not
+                # describe task completion time. Each repeat is one observation.
+                if (
+                    exporters_enabled
+                    and not no_persist
+                    and failure_class is None
+                    and not no_result
+                    and rollout_latency_ms is not None
+                    and math.isfinite(rollout_latency_ms)
+                    and rollout_latency_ms >= 0
+                ):
+                    task_completion_times_s.append(rollout_latency_ms / 1000)
                 if config.retain_results_in_memory:
                     rows.append(row)
                     results.append(result)
@@ -5230,7 +5242,13 @@ executions → not run again (left to recovery)
                     tqdm.write(print_str)
 
                     if get_exporters():
-                        step_metrics = {"progress/total/rollouts_per_min": rollouts_per_min}
+                        step_metrics: dict[str, float | HistogramMetric] = {
+                            "progress/total/rollouts_per_min": rollouts_per_min
+                        }
+                        if task_completion_times_s:
+                            step_metrics["progress/total/task_completion_time_seconds"] = HistogramMetric(
+                                values=tuple(task_completion_times_s)
+                            )
                         for agent_name, metrics in agent_name_to_metrics.items():
                             scored = agent_name_to_metric_counts[agent_name]["reward"]
                             if not scored:
@@ -5252,7 +5270,11 @@ executions → not run again (left to recovery)
                                 )
                             )
 
-                        export_metrics(step_metrics, step=int(current_pct))
+                        if config.inference_metrics.enabled:
+                            step_metrics["progress/completion_pct"] = current_pct
+                            export_metrics(step_metrics)
+                        else:
+                            export_metrics(step_metrics, step=int(current_pct))
 
                 # Last, so a cancellation here costs a health sample and never the bookkeeping above.
                 health_span_context = completed.dispatch_span_context

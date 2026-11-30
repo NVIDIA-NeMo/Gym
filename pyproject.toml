@@ -257,8 +257,16 @@ dependencies = [
 
 [project.optional-dependencies]
 all = [
+    # "nemo-gym[dev,inference-metrics,mlflow,ray,sandbox,wandb]",
     "nemo-gym[dev,mlflow,ray,sandbox,wandb]",
 ]
+
+# TODO before merge: enable this extra and its inclusion in all, refresh component lockfiles,
+# and replace the explicit Prometheus install in build_eval_container.sh with the extra.
+# inference-metrics = [
+#     # Prometheus text parser for optional inference metrics collection (Apache-2.0).
+#     "prometheus-client>=0.23.1",
+# ]
 
 # Ray: optional. Install it where `gym` runs when a configured server declares `ray_enabled = True`; those
 # servers also request this extra in their own manifests so their venvs get Ray, pinned to the parent's version.
@@ -899,6 +907,8 @@ layers = [
     "nemo_gym.eval.recovery",
     # rollouts/
     "nemo_gym.rollouts",
+    # Inference sampling publishes through artifacts; reward calculations remain below them.
+    "nemo_gym.metrics.inference_metrics",
     # data/
     "nemo_gym.data",
     # agents/
@@ -913,7 +923,7 @@ layers = [
     # artifacts/
     "nemo_gym.artifacts",
     # metrics/
-    "nemo_gym.metrics",
+    "nemo_gym.metrics.metrics_config : nemo_gym.metrics.reward_profile",
     # verification/
     "nemo_gym.verification",
     # trajectory/
@@ -935,6 +945,8 @@ layers = [
 # import-linter fails on an entry that matches no import, but not on a new entry, nor on one whose import no longer
 # points up. Review of this list is what keeps it from growing.
 ignore_imports = [
+    # Only the python -m compatibility entrypoint delegates to the CLI's --config handling.
+    "nemo_gym.orchestration.build_containers -> nemo_gym.cli.main",
     "nemo_gym.client.server_client -> nemo_gym.server_runtime._checkpoint.settings",
     "nemo_gym.config.global_config -> nemo_gym.server_runtime._checkpoint.settings",
     "nemo_gym.config.global_config -> nemo_gym.artifacts.exporters",

@@ -659,6 +659,7 @@ _COLLECTION_OPTIONS = frozenset(
         # too, so a run saved with it in its digest still resumes.
         "dispatch_connect_grace_s",
         # Timing/queue reports observe the run; they do not change task execution.
+        "inference_metrics",
         "dispatch_start_report_within_s",
         "dispatch_start_report_min_fraction",
         "dispatch_all_started_within_s",
@@ -824,8 +825,13 @@ def manifest_path_for(output: Path) -> Path:
 
 
 def _digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    # Preserve the saved manifest's JSON representation without materializing the
+    # entire repeated dataset as both a JSON string and a UTF-8 bytes buffer.
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    digest = hashlib.sha256()
+    for chunk in encoder.iterencode(value):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _without_runtime_options(value: Any) -> Any:

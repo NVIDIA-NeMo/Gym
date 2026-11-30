@@ -63,6 +63,9 @@ class PrepareBenchmarkConfig(BaseNeMoGymCLIConfig):
     """
 
     uv_venv_dir: Path = Field(default=WORKING_DIR, description="Writable root for isolated preparation environments")
+    input_jsonl_fpath: str | None = Field(
+        default=None, min_length=1, description="Use an existing input JSONL and skip benchmark preparation."
+    )
     use_cached_prepared_benchmarks: bool = Field(
         default=False, description="Skip benchmark preparation if the prepared file is already present"
     )
