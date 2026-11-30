@@ -7,7 +7,7 @@
       },
       "request": "greedy",
       "skills": {
-        "EVAL_ARGS": "++eval_type=ascend ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=ascend",
         "METRICS_TYPE": "ascend"
       }
     }

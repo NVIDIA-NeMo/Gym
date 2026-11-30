@@ -170,8 +170,11 @@ def cer_tokens(text: str) -> list[str]:
 def evaluate_ascend_sample(data_point: dict[str, Any]) -> dict[str, Any]:
     """Score one sample under both protocols (see the module docstring)."""
     reference = normalize_ascend(str(data_point["expected_answer"]))
-    raw_generation = str(data_point.get("generation") or "")
-    generation = raw_generation.strip()
+    generation = str(data_point.get("generation") or "").strip()
+    # The upstream-literal protocol tokenizes the original hypothesis: ``generation_raw`` when an earlier step replaced
+    # ``generation`` (for example by loop cleanup), else ``generation`` itself.
+    original = data_point.get("generation_raw")
+    raw_generation = str((data_point.get("generation") if original is None else original) or "")
     hypothesis = normalize_ascend(generation)
     reference_mer = mer_tokens(reference)
     reference_cer = cer_tokens(reference)

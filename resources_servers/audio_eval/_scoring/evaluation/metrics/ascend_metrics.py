@@ -47,6 +47,8 @@ class ASCENDMetrics(BaseMetrics):
         for values in metrics.values():
             values["success_rate"] = values.pop("correct", 0.0)
             if "no_answer" in values:
+                # BaseMetrics increments pass@1 once for an empty answer (there is no majority@1 increment at k=1);
+                # the division is the documented legacy half-rate scaling convention of the audio benchmarks.
                 values["no_answer"] = values["no_answer"] / 2.0
             # Both protocols share the reference, so the denominators are the same.
             if self.mer_ref_units > 0:

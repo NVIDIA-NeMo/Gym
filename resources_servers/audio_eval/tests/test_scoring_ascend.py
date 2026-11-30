@@ -125,3 +125,34 @@ def test_ascend_metrics_reject_multiple_generations():
         ASCENDMetrics(max_k=4)
     with pytest.raises(ValueError, match="exactly one prediction"):
         ASCENDMetrics().update([])
+
+
+def test_the_readme_lists_exactly_the_metric_keys_that_get_metrics_returns():
+    import re
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[3] / "benchmarks" / "ascend" / "README.md").read_text()
+    table = readme.split("## Metrics")[1].split("## Run")[0]
+    documented = set()
+    for line in table.splitlines():
+        if line.startswith("|") and not line.startswith("| Key") and not line.startswith("| ---"):
+            documented.update(re.findall(r"`([a-z_]+)`", line.split("|")[1]))
+    metrics = ASCENDMetrics()
+    metrics.update([two_rows()[0]])
+    assert documented == set(metrics.get_metrics()["pass@1"])
+
+
+def test_ascend_upstream_literal_reads_the_original_generation_when_one_was_cleaned():
+    result = evaluate_ascend_sample({"expected_answer": "好", "generation": "好", "generation_raw": "好" * 21})
+    assert result["cer_upstream_literal_errors"] == 20 and result["mer_upstream_literal_errors"] == 20
+    assert result["cer_errors"] == 0  # the adapted score reads `generation`, as the caller supplied it
+    # Without a raw copy the generation itself is the original (the primary profile does no cleanup).
+    plain = evaluate_ascend_sample({"expected_answer": "好", "generation": "好" * 21})
+    assert plain["cer_errors"] == plain["cer_upstream_literal_errors"] == 20
+
+
+def test_ascend_primary_scores_count_repeated_output_as_insertions():
+    result = evaluate_ascend_sample({"expected_answer": "profit rose", "generation": "profit " * 20 + "rose"})
+    assert (result["mer_errors"], result["mer_ref_units"]) == (19, 2)
+    assert result["mer"] == 9.5
+    assert result["mer_upstream_literal_errors"] == 19

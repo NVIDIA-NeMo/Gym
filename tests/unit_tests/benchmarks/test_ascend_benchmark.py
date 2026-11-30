@@ -55,7 +55,8 @@ def test_profile_contract_values() -> None:
     contract = audio_manifest.load_profiles(ascend.PROFILES)["profiles"]["ascend"]
     assert audio_manifest.request_controls(contract)["max_output_tokens"] == 256
     assert "++eval_type=ascend" in contract["skills"]["EVAL_ARGS"]
-    assert "++eval_config.cleanup_generation_loops=true" in contract["skills"]["EVAL_ARGS"].split()
+    # The primary scores read the original model output: no loop cleanup in any form.
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"]
     assert contract["skills"]["METRICS_TYPE"] == "ascend"
 
 
