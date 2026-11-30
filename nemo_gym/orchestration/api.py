@@ -39,6 +39,7 @@ from pydantic import (
 
 from nemo_gym.orchestration.deprecations import translate_deprecated
 from nemo_gym.orchestration.executors.script_templates import bash_var
+from nemo_gym.orchestration.plan import ResourceRequest
 from nemo_gym.orchestration.service_refs import (
     PLACEHOLDER_KEY,
     SERVER_TYPE_FIELDS,
@@ -201,6 +202,10 @@ class BaseServiceConfig(_HostEnvRefs, _StrictModel):
         """
         return {}
 
+    def resource_request(self) -> ResourceRequest:
+        """What this service needs from the allocation, from its own settings only. No GPUs unless it says so."""
+        return ResourceRequest(pool=self.node_pool)
+
 
 def walk_components(name: str, service: "BaseServiceConfig") -> list[tuple[str, "BaseServiceConfig"]]:
     """The parts of a service, then the service itself, as (path, config).
@@ -257,6 +262,14 @@ class VllmServiceConfig(BaseModelServiceConfig):
         if v < 1:
             raise ValueError(f"number_of_instances must be >= 1, got {v}")
         return v
+
+    def resource_request(self) -> ResourceRequest:
+        return ResourceRequest(
+            replicas=self.number_of_instances,
+            groups_per_replica=self.pipeline_parallel_size,
+            gpus_per_group=self.tensor_parallel_size,
+            pool=self.node_pool,
+        )
 
     @model_validator(mode="after")
     def _default_health_check(self) -> "VllmServiceConfig":
@@ -1053,9 +1066,9 @@ class SubmitConfig(_StrictModel):
                     "deployment - each node hosts an equal share of the data-parallel replicas."
                 )
 
-            self._validate_vllm_gpu_footprint(
-                service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve
-            )
+            from nemo_gym.orchestration.planner import check_capacity
+
+            check_capacity(service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve)
 
         self._validate_pd_services(compute)
 
@@ -1262,75 +1275,3 @@ class SubmitConfig(_StrictModel):
                     f"vllm_pd service '{name}' pins its router to node_pool '{pd.node_pool}', but the driver reaches "
                     f"it over localhost and runs on the first node. Pin it to '{pools[0]}' or leave node_pool unset."
                 )
-
-    def _validate_vllm_gpu_footprint(
-        self,
-        service_name: str,
-        service: "VllmServiceConfig",
-        total_nodes: int,
-        node_pools: dict[str, "NodePool"],
-        gpus_per_node_values: list[int],
-        is_ray_serve: bool,
-    ) -> None:
-        if not gpus_per_node_values:
-            return
-
-        max_gpus_per_node = max(gpus_per_node_values)
-        tp_pp = service.tensor_parallel_size * service.pipeline_parallel_size
-
-        if total_nodes > 1 and is_ray_serve:
-            # Ray Serve's placement-group scheduler packs the aggregate footprint across the cluster.
-            gpus_needed = tp_pp * service.number_of_instances
-            gpus_available = sum(pool.nodes * pool.gpus_per_node for pool in node_pools.values() if pool.gpus_per_node)
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size} x "
-                f"number_of_instances={service.number_of_instances} (ray_serve gateway)"
-            )
-            scope = f"the total GPUs across all nodes ({gpus_available})"
-        elif total_nodes > 1 and service.number_of_instances > 1:
-            # Multi-node data-parallel: each node runs its own equal share of the replicas with
-            # local tensor/pipeline parallelism (see _build_vllm_multi_instance_multi_node_command);
-            # the per-node share, not the total footprint, has to fit in that node's GPU count.
-            instances_per_node = service.number_of_instances // total_nodes
-            gpus_needed = tp_pp * instances_per_node
-            gpus_available = max_gpus_per_node
-            footprint = (
-                f"{instances_per_node} local replica(s) per node (number_of_instances="
-                f"{service.number_of_instances} / {total_nodes} nodes) x tensor_parallel_size="
-                f"{service.tensor_parallel_size} x pipeline_parallel_size={service.pipeline_parallel_size}"
-            )
-            scope = f"a single node's gpus_per_node ({max_gpus_per_node})"
-        elif total_nodes > 1:
-            # Single instance's TP/PP footprint spans the whole allocation via the ray backend.
-            gpus_needed = tp_pp
-            gpus_available = sum(pool.nodes * pool.gpus_per_node for pool in node_pools.values() if pool.gpus_per_node)
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size}"
-            )
-            scope = f"the total GPUs across all nodes ({gpus_available})"
-        else:
-            gpus_needed = tp_pp * service.number_of_instances
-            gpus_available = max_gpus_per_node
-            footprint = (
-                f"tensor_parallel_size={service.tensor_parallel_size} x "
-                f"pipeline_parallel_size={service.pipeline_parallel_size} x "
-                f"number_of_instances={service.number_of_instances}"
-            )
-            scope = f"the node pool's gpus_per_node ({max_gpus_per_node})"
-
-        if gpus_needed > gpus_available:
-            raise ValueError(
-                f"Service '{service_name}' requires {gpus_needed} GPUs ({footprint}), which exceeds {scope} "
-                f"on compute '{service.placement}'. Reduce number_of_instances/tensor_parallel_size/"
-                "pipeline_parallel_size, or add more nodes/GPUs."
-            )
-        elif gpus_needed < gpus_available:
-            warnings.warn(
-                f"Service '{service_name}' requires {gpus_needed} GPUs ({footprint}) but compute "
-                f"'{service.placement}' provides {scope}, leaving {gpus_available - gpus_needed} GPU(s) idle. "
-                "Increase number_of_instances/tensor_parallel_size or reduce gpus_per_node to use the full "
-                "allocation.",
-                stacklevel=2,
-            )

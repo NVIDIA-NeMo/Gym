@@ -450,17 +450,30 @@ def test_multi_node_dp_uneven_split_raises():
 
 
 def test_multi_node_single_instance_footprint_exact_fit_accepted():
-    # COMPUTE_MULTI_NODE has 2 nodes x 4 GPUs = 8 total; TP8 spans the whole allocation via ray.
+    # COMPUTE_MULTI_NODE has 2 nodes x 4 GPUs = 8 total; TP4 x PP2 puts one stage on each node.
     config = SubmitConfig.model_validate(
-        _config(services={"svc": {**SERVICE, "tensor_parallel_size": 8}}, compute=COMPUTE_MULTI_NODE)
+        _config(
+            services={"svc": {**SERVICE, "tensor_parallel_size": 4, "pipeline_parallel_size": 2}},
+            compute=COMPUTE_MULTI_NODE,
+        )
     )
-    assert config.services["svc"].tensor_parallel_size == 8
+    assert config.services["svc"].pipeline_parallel_size == 2
+
+
+def test_a_tensor_parallel_group_larger_than_a_node_is_rejected():
+    with pytest.raises(ValidationError, match=r"tensor_parallel_size=8.*exceeds gpus_per_node \(4\).*share one node"):
+        SubmitConfig.model_validate(
+            _config(services={"svc": {**SERVICE, "tensor_parallel_size": 8}}, compute=COMPUTE_MULTI_NODE)
+        )
 
 
 def test_multi_node_single_instance_footprint_exceeds_total_raises():
     with pytest.raises(ValidationError, match="exceeds the total GPUs across all nodes"):
         SubmitConfig.model_validate(
-            _config(services={"svc": {**SERVICE, "tensor_parallel_size": 9}}, compute=COMPUTE_MULTI_NODE)
+            _config(
+                services={"svc": {**SERVICE, "tensor_parallel_size": 4, "pipeline_parallel_size": 3}},
+                compute=COMPUTE_MULTI_NODE,
+            )
         )
 
 
@@ -487,11 +500,18 @@ def test_multi_node_dp_per_node_footprint_exceeds_raises():
 
 
 def test_multi_instance_per_instance_multi_node_tp_uses_ray_serve_gateway():
-    # TP5 exceeds a single node's GPU count (4), forcing the Ray Serve gateway path automatically.
+    # TP4 x PP2 exceeds a single node's GPU count (4), forcing the Ray Serve gateway path automatically.
     with pytest.raises(ValidationError, match="exceeds the total GPUs across all nodes"):
         SubmitConfig.model_validate(
             _config(
-                services={"svc": {**SERVICE, "tensor_parallel_size": 5, "number_of_instances": 2}},
+                services={
+                    "svc": {
+                        **SERVICE,
+                        "tensor_parallel_size": 4,
+                        "pipeline_parallel_size": 2,
+                        "number_of_instances": 2,
+                    }
+                },
                 compute=COMPUTE_MULTI_NODE,
             )
         )
@@ -534,7 +554,15 @@ def test_multi_instance_per_instance_multi_node_tp_number_of_instances_need_not_
     # 3 instances don't evenly divide 4 nodes - fine for the Ray Serve gateway path (opted in here).
     config = SubmitConfig.model_validate(
         _config(
-            services={"svc": {**SERVICE, "tensor_parallel_size": 8, "number_of_instances": 3, "use_ray_serve": True}},
+            services={
+                "svc": {
+                    **SERVICE,
+                    "tensor_parallel_size": 3,
+                    "pipeline_parallel_size": 2,
+                    "number_of_instances": 3,
+                    "use_ray_serve": True,
+                }
+            },
             compute=COMPUTE_4_NODES_6_GPUS,
         )
     )

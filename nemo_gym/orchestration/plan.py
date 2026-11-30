@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""What a service asks for, and where the planner put it.
+
+The models here depend on nothing else in `nemo_gym.orchestration`, so the job record can store a plan without
+importing the planner that computes it.
+"""
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ResourceRequest(BaseModel):
+    """What one component needs from the allocation, from its own settings only (never from the pools)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Data-parallel ranks of one engine.
+    replicas: int = Field(default=1, ge=1)
+    # Pipeline stages of one replica. Stages may sit on different nodes.
+    groups_per_replica: int = Field(default=1, ge=1)
+    # The tensor-parallel group: GPUs that must share one node. Zero for a router, a driver, a collector.
+    gpus_per_group: int = Field(default=0, ge=0)
+    # Replicas that depend on each other: placed whole or not at all.
+    coupled: bool = False
+    # Optional pin to a node pool.
+    pool: str | None = None
+
+    @property
+    def gpu_total(self) -> int:
+        return self.replicas * self.groups_per_replica * self.gpus_per_group
+
+
+class PlannedComponent(BaseModel):
+    """One component's slice of the plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # "llm/prefill"; the driver and the telemetry collector use their own names.
+    path: str
+    # The top-level service the component belongs to.
+    service: str
+    # Its key in the parent's `components()`, or "router" for the front of a composite; None for a plain service.
+    component: str | None = None
+    # Allocation node indexes. Several for a service that spans nodes.
+    nodes: list[int]
+    # Total GPUs requested, from `resource_request()`.
+    gpu_count: int = 0
+    # GPU ids on each node; None where nothing restricts them.
+    gpus: list[int] | None = None
+    # Port field name to value.
+    ports: dict[str, int] = {}
+
+
+class Plan(BaseModel):
+    """Where every component of one benchmark job runs. Output only: nothing reads it back to place anything."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    components: list[PlannedComponent]
+
+    def component(self, path: str) -> PlannedComponent:
+        return next(c for c in self.components if c.path == path)
