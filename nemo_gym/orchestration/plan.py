@@ -75,6 +75,8 @@ class Plan(BaseModel):
     components: list[PlannedComponent]
     # The supply: each node pool's allocation node indexes.
     pools: dict[str, list[int]] = {}
+    # Node index to the GPUs no component uses on it, where the pools say how many GPUs a node has.
+    idle_gpus: dict[int, int] = {}
 
     def component(self, path: str) -> PlannedComponent:
         return next(c for c in self.components if c.path == path)

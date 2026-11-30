@@ -54,6 +54,7 @@ from nemo_gym.orchestration.executors.slurm.script import (
 )
 from nemo_gym.orchestration.executors.utils import flatten_run_args as _flatten_run_args
 from nemo_gym.orchestration.plan import Plan, PlannedComponent
+from nemo_gym.orchestration.planner import plan_slurm
 from nemo_gym.orchestration.services import (
     _RAY_SERVE_GATEWAY_SOURCE_PATH,
     DeclarativeServiceConfig,
@@ -2724,11 +2725,26 @@ def test_tiers_sharing_a_data_parallel_rpc_port_are_refused(tmp_path):
         _pd_config(tmp_path, services=services)
 
 
-def test_a_tier_without_a_node_pool_is_refused(tmp_path):
+def test_a_tier_without_a_node_pool_is_refused_when_the_pools_do_not_say_their_gpus(tmp_path):
     services = _pd_services()
     del services["policy"]["prefill"]["node_pool"]
+    pools = {name: {k: v for k, v in pool.items() if k != "gpus_per_node"} for name, pool in _PD_POOLS.items()}
     with pytest.raises(ValueError, match="'policy-prefill' is a prefill/decode tier without a node_pool"):
-        _pd_config(tmp_path, services=services)
+        _pd_config(tmp_path, services=services, pools=pools)
+
+
+def test_tiers_without_a_node_pool_are_packed_onto_nodes_of_their_own(tmp_path):
+    services = _pd_services()
+    del services["policy"]["prefill"]["node_pool"]
+    del services["policy"]["decode"]["node_pool"]
+    config = _pd_config(tmp_path, services=services)
+    plan = plan_slurm(config, config.compute["hsg"])
+    prefill, decode = plan.component("policy/prefill"), plan.component("policy/decode")
+    assert set(prefill.nodes).isdisjoint(decode.nodes)
+    script = _pd_script(tmp_path, services=services)
+    router = _step(script, "policy")
+    assert f'--prefill "http://${{gym_nodes[{prefill.nodes[0]}]}}:8001"' in router
+    assert f'--decode "http://${{gym_nodes[{decode.nodes[0]}]}}:8002"' in router
 
 
 def test_a_tier_on_an_unknown_pool_is_refused(tmp_path):
@@ -3244,11 +3260,15 @@ def test_a_per_node_vllm_service_starts_one_single_node_server_on_every_pool_nod
     assert "ray" not in step and "--headless" not in step
 
 
-def test_without_server_per_node_the_pool_stays_one_engine_behind_one_url(per_node_config, render_per_node_script):
-    with pytest.warns(UserWarning, match=r"leaving \d+ GPU"):
-        config = per_node_config(server_per_node=False)
+def test_without_server_per_node_the_service_is_one_engine_on_the_nodes_it_needs(
+    per_node_config, render_per_node_script
+):
+    config = per_node_config(server_per_node=False)
     script = render_per_node_script(config)
-    assert "ray symmetric-run" in _step(script, "policy")
+    step = _step(script, "policy")
+    # TP4 fits one 4-GPU node, so it takes one node of the pool and leaves the others free.
+    assert "ray symmetric-run" not in step and "vllm serve /ckpt --port 8000" in step
+    assert '--nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1' in step
     assert "GYM_POOL_GPU_NODE_" not in script and "policy-node" not in script
     assert "+policy_base_url=http://localhost:8000/v1" in script
 

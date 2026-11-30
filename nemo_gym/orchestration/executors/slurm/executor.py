@@ -98,7 +98,7 @@ from nemo_gym.orchestration.jobs import (
     utc_timestamp,
 )
 from nemo_gym.orchestration.plan import Plan
-from nemo_gym.orchestration.planner import plan_slurm
+from nemo_gym.orchestration.planner import plan_slurm, warn_idle_gpus
 from nemo_gym.orchestration.services import DeclarativeServiceConfig, VllmPDServiceConfig
 from nemo_gym.utils.gym_commit import installed_gym_commit
 
@@ -174,6 +174,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         _validate_benchmark_names(benchmark_names)
         # Planning fails on a port two components both claim, before anything is staged, copied or queued.
         plan = plan_slurm(config, compute)
+        warn_idle_gpus(plan)
         # The remote lookup overlaps the other validation, staging, the SSH connect and the mount
         # check; it is joined before anything is copied or queued, so a bad ref still fails first.
         pool = ThreadPoolExecutor(max_workers=1)

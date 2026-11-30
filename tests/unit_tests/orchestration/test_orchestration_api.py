@@ -439,10 +439,23 @@ def test_multi_node_dp_evenly_divisible_accepted():
 
 
 def test_multi_node_dp_uneven_split_raises():
-    with pytest.raises(ValidationError, match="evenly divisible"):
-        SubmitConfig.model_validate(
-            _config(services={"svc": {**SERVICE, "number_of_instances": 3}}, compute=COMPUTE_MULTI_NODE)
+    from nemo_gym.orchestration.planner import plan_slurm
+
+    config = SubmitConfig.model_validate(
+        _config(
+            services={"svc": {**SERVICE, "tensor_parallel_size": 2, "number_of_instances": 3}},
+            compute=COMPUTE_MULTI_NODE,
         )
+    )
+    with pytest.raises(ValueError, match="evenly divisible"):
+        plan_slurm(config, config.compute["cluster"])
+
+
+def test_a_data_parallel_service_that_fits_one_node_needs_no_even_split():
+    config = SubmitConfig.model_validate(
+        _config(services={"svc": {**SERVICE, "number_of_instances": 3}}, compute=COMPUTE_MULTI_NODE)
+    )
+    assert config.services["svc"].number_of_instances == 3
 
 
 # ---------------------------------------------------------------------------
@@ -618,11 +631,18 @@ def test_gpu_footprint_exceeds_node_raises():
         SubmitConfig.model_validate(_config(services={"svc": service}, compute=COMPUTE_8_GPUS_PER_NODE))
 
 
-def test_gpu_footprint_underutilized_warns():
+def test_gpu_footprint_underutilized_is_reported_by_the_plan_not_the_validation():
+    from nemo_gym.orchestration.planner import plan_slurm, warn_idle_gpus
+
     service = {**SERVICE, "tensor_parallel_size": 2, "number_of_instances": 2}
-    with pytest.warns(UserWarning, match="leaving 4 GPU"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", message=".*so submit bound the only model service")
         config = SubmitConfig.model_validate(_config(services={"svc": service}, compute=COMPUTE_8_GPUS_PER_NODE))
-    assert config.services["svc"].number_of_instances == 2
+    plan = plan_slurm(config, config.compute["cluster"])
+    assert plan.idle_gpus == {0: 4}
+    with pytest.warns(UserWarning, match=r"leaves 4 GPU\(s\) of the allocation idle \(node 0: 4\)"):
+        warn_idle_gpus(plan)
 
 
 def test_gpu_footprint_no_node_pools_skips_validation():

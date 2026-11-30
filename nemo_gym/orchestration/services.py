@@ -275,7 +275,20 @@ class VllmServiceConfig(BaseModelServiceConfig):
         gpus_per_node_values = [] if planned.gpus_per_node is None else [planned.gpus_per_node]
         # A pinned service's data-parallel ranks coordinate on its own pool's head. Pointing them at the
         # allocation's head node instead would make two tiers of a prefill/decode pair coordinate through one rank 0.
-        head = f"${{gym_nodes[{planned.nodes[0]}]}}" if planned.pool is not None else '"$HEAD_NODE_IP"'
+        # A service that is not pinned but starts on a later node coordinates there too; the default is node 0.
+        head = (
+            f"${{gym_nodes[{planned.nodes[0]}]}}"
+            if planned.pool is not None or planned.nodes[0] != 0
+            else '"$HEAD_NODE_IP"'
+        )
+        env = dict(self.env)
+        if (
+            planned.gpus is not None
+            and planned.gpus_per_node is not None
+            and len(planned.gpus) < planned.gpus_per_node
+        ):
+            # The service shares its node: it sees only the GPUs the plan gave it.
+            env.setdefault("CUDA_VISIBLE_DEVICES", ",".join(str(gpu) for gpu in planned.gpus))
         kv_transfer = self._kv_transfer_flag()
         trust_remote_code = " --trust-remote-code" if self.trust_remote_code else ""
         resource_flags = (
@@ -378,8 +391,15 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 name=component_step_name(planned.path),
                 container=self.container,
                 mounts=self.mounts,
-                env=self.env,
-                processes=[Process(nodes=planned.nodes, pool=planned.pool, pre_command=pre_command, command=command)],
+                env=env,
+                processes=[
+                    Process(
+                        nodes=planned.nodes,
+                        pool=planned.pool if plan.pools.get(planned.pool) == planned.nodes else None,
+                        pre_command=pre_command,
+                        command=command,
+                    )
+                ],
                 ports=planned.ports,
                 health=self._health_target(every_node=per_node and isinstance(self, VllmNodeServiceConfig)),
             )
@@ -566,7 +586,12 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
                 mounts=self.mounts,
                 env=self.env,
                 processes=[
-                    Process(nodes=planned.nodes, pool=planned.pool, pre_command=self.pre_command, command=command)
+                    Process(
+                        nodes=planned.nodes,
+                        pool=planned.pool if plan.pools.get(planned.pool) == planned.nodes else None,
+                        pre_command=self.pre_command,
+                        command=command,
+                    )
                 ],
                 ports=planned.ports,
                 health=self._health_target(),
