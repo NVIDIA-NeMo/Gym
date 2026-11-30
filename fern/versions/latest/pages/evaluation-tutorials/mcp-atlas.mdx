@@ -192,11 +192,9 @@ used by the task set and capture its actual success and error formats without cr
 Ordinary closed/lost sessions verify as masked `session_lost`; closing an authentication-rejected session
 does not erase its rejection during the configured close retry window. HTTP 422 is a resource-boundary
 signal: Simple Agent presents the tool's 422 body to the model as tool output and may continue model
-turns. The later `/verify` 422 becomes `/run` HTTP 500; a startup `/seed_session` 422 can instead produce
-`/run` HTTP 500 before model turns. The collector default
-`route_failures_to_sidecar: false` stops collection at this failed `/run` after preserving unscored failure
-evidence. With the option set to `true`, collection records an ungraded, nonterminal agent failure row and
-continues. Inspect that evidence and fix credentials and scopes before using results. Confirm the complete
+turns; the later `/verify` 422, or a `/seed_session` 422 before any model turn, ends the episode as an
+environment-server failure, recorded ungraded in the failures sidecar and dropped from the score while
+collection continues. Inspect that evidence and fix credentials and scopes before using results. Confirm the complete
 expected task set and inspect failed rows before reporting an aggregate. The integration has not yet been baselined;
 retain `verified: false` until review and representative real model rollouts support it. Collect and inspect
 five genuine example rollouts with a model before treating the integration as validated.

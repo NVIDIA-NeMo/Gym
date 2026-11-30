@@ -13,8 +13,13 @@ from fastapi import HTTPException
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_runtime import ResourcesCloseSessionRequest, ResourcesParticipant
+from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.server_runtime import (
+    ResourcesCloseSessionRequest,
+    ResourcesParticipant,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
+)
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.mcp_atlas.app import (
     SERVICE_ENV_NAMES,
@@ -763,6 +768,43 @@ async def test_a_sandbox_the_provider_lost_after_a_program_tool_stays_an_infrast
     result = await server.verify(http_request(), body)
     assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
     assert handle.destroyed is False
+
+
+def typed_seed(session_id: str = "episode-1", metadata: dict | None = None) -> ResourcesSeedSessionRequest:
+    """The seed an Environment Server sends: the flat row as task_data under a session it names."""
+    return ResourcesSeedSessionRequest(
+        resources_session_id=session_id,
+        episode_id=EpisodeId(rollout_id="r1"),
+        task_id=TaskId(taskset="mcp_atlas", task_id="t1"),
+        task_data={"task_id": "t1", "verifier_metadata": META if metadata is None else metadata},
+    )
+
+
+async def test_an_environment_server_seed_binds_its_session_to_the_cookie(environment) -> None:
+    env, url = environment
+    server = make_server(url, judge_client("fulfilled", "fulfilled"))
+    request = SimpleNamespace(session={}, cookies={})
+    seed_response = await server.seed_session(request, typed_seed())
+    assert seed_response == ResourcesSeedSessionResponse(resources_session_id="episode-1")
+    # The cookie the Environment Server forwards on every later call names the same session.
+    assert request.session[SESSION_ID_KEY] == "episode-1"
+    assert server._rollouts["episode-1"].task.task_id == "t1"
+    assert await server.call_tool(http_request("episode-1"), "calculator_calculate", {"expression": "1"}) == "14"
+    # verify receives task_data's keys at the top level, so verifier_metadata is where the cookie path reads it.
+    result = await server.verify(http_request("episode-1"), verify_body("Created 2013, registered 2006."))
+    assert result.reward == 1.0 and result.tool_calls == 1
+    await server.close_resources_session(http_request("episode-1"), close_body("episode-1"))
+    assert "episode-1" not in server._rollouts
+
+
+async def test_an_environment_server_seed_without_verifier_metadata_is_rejected() -> None:
+    server = make_server("http://unused", judge_client())
+    server._backend = AsyncMock()
+    body = typed_seed().model_copy(update={"task_data": {"task_id": "t1"}})
+    with pytest.raises(HTTPException) as rejected:
+        await server.seed_session(SimpleNamespace(session={}, cookies={}), body)
+    assert rejected.value.status_code == 422
+    server._backend.start.assert_not_awaited()
 
 
 async def test_calls_after_the_sandbox_stopped_are_refused_and_masked(environment) -> None:

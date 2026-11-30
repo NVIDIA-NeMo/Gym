@@ -82,12 +82,11 @@ The affected session does not make further upstream tool calls or judge its answ
 rejects it without producing a reward or masked result. An ordinary closed or lost session instead
 returns a masked `session_lost` result; closing an authentication-rejected session does not erase its
 rejection during the configured close retry window. HTTP 422 is a resource-boundary signal. Simple Agent
-presents the tool's 422 body to the model as tool output and may continue model turns. It is the later
-`/verify` 422 that becomes `/run` HTTP 500. A startup `/seed_session` 422 can instead produce `/run` HTTP
-500 before model turns. With the collector default
-`route_failures_to_sidecar: false`, this failed `/run` stops collection after preserving unscored failure
-evidence. With the option set to `true`, collection records an ungraded, nonterminal agent failure row and
-continues. Inspect that evidence and fix the credentials/scopes before using results.
+presents the tool's 422 body to the model as tool output and may continue model turns; the later `/verify`
+422, or a `/seed_session` 422 before any model turn, ends the episode in the `single_agent_turn_legacy`
+Environment Server as an environment-server failure: the row is recorded ungraded in the failures sidecar
+and dropped from the score, and collection continues. Inspect that evidence and fix the credentials/scopes
+before using results.
 
 Successful HTTP 200 tool content is opaque data: text resembling an authentication or service error is
 not evidence of failure. Tools that need no credentials cannot establish a service-credential failure.

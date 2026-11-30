@@ -22,10 +22,10 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
+from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
@@ -39,9 +39,12 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
     ResourcesSeedRejectedError,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
     ResourcesSessionFences,
     ReverifyMode,
     SimpleResourcesServer,
+    reject_partial_typed_seed,
 )
 from nemo_gym.verification import JudgeError, call_judge
 
@@ -256,8 +259,28 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
             )
             raise
 
-    async def seed_session(self, request: Request, body: MCPAtlasSeedSessionRequest) -> BaseSeedSessionResponse:
-        session_id = request.session[SESSION_ID_KEY]
+    async def seed_session(
+        self,
+        request: Request,
+        body: ResourcesSeedSessionRequest
+        | Annotated[MCPAtlasSeedSessionRequest, BeforeValidator(reject_partial_typed_seed)],
+    ) -> ResourcesSeedSessionResponse | BaseSeedSessionResponse:
+        """Start the task's tools for an episode.
+
+        An Environment Server seeds with a typed request whose ``task_data`` is the row, and names the session;
+        binding that name to the cookie lets its later tool, verify and close calls find the rollout. A legacy
+        agent seeds with the row's ``verifier_metadata`` under its own cookie session.
+        """
+        typed = isinstance(body, ResourcesSeedSessionRequest)
+        if typed:
+            session_id = body.resources_session_id
+            request.session[SESSION_ID_KEY] = session_id
+            meta = body.task_data.get("verifier_metadata")
+            if not isinstance(meta, dict):
+                raise ResourcesSeedRejectedError("MCP-Atlas task_data must carry the row's verifier_metadata")
+        else:
+            session_id = request.session[SESSION_ID_KEY]
+            meta = body.verifier_metadata
         async with self.session_lock(session_id):
             if session_id in self._closed_sessions:
                 raise ValueError(f"MCP-Atlas session {session_id} is already closed")
@@ -265,7 +288,7 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
             if previous is not None and previous.configuration_error:
                 raise ResourcesSeedRejectedError(previous.configuration_error)
             try:
-                task = backend_task(body.verifier_metadata, backend=self.config.backend)
+                task = backend_task(meta, backend=self.config.backend)
             except BackendConfigurationError as exc:
                 raise ResourcesSeedRejectedError(str(exc)) from exc
             rollout = _Rollout(task=task)
@@ -283,6 +306,8 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                 if rollout.handle.missing_tools:
                     rollout.failures.append(("tools_missing", ", ".join(rollout.handle.missing_tools)))
             self._rollouts[session_id] = rollout
+            if typed:
+                return ResourcesSeedSessionResponse(resources_session_id=session_id)
             return BaseSeedSessionResponse()
 
     async def close_resources_session(
