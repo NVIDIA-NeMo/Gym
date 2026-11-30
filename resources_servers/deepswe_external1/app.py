@@ -29,7 +29,7 @@ from typing import Annotated, Any, ClassVar, Literal
 from uuid import uuid4
 
 from fastapi import Request
-from pydantic import BaseModel, BeforeValidator, Field, JsonValue, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, model_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef, get_global_config_dict
@@ -147,36 +147,53 @@ python3 --version
 """
 
 
+class PatchCollectionError(BaseModel):
+    """Why no patch could be collected, and whether the agent's own repository caused it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    invalid_submission: bool
+    message: str
+
+
+class SavedCapture(BaseModel):
+    """The capture as a checkpoint stores it; ``saved_capture`` writes it and ``loaded_capture`` reads it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The sandbox the patch was collected from.
+    agent_sandbox_id: str | None
+    # Base64: the output of ``git diff --binary`` need not be UTF-8, and a verify after a restore grades the same bytes.
+    model_patch_base64: str
+    # Set when no patch could be collected, so a verify after a restore reports the same outcome.
+    collection_error: PatchCollectionError | None = None
+
+
 def saved_capture(
     agent_sandbox_id: str | None, model_patch: bytes, *, collection_error: Exception | None = None
 ) -> dict[str, JsonValue]:
-    """What ``/verify`` passes to ``capture_task_sandbox_patch``: the capture as a JSON value a checkpoint can store.
-
-    ``agent_sandbox_id`` names the sandbox the patch was collected from. The patch is kept in base64: the output of
-    ``git diff --binary`` need not be UTF-8, and a verify after a restore must grade the same bytes.
-    ``collection_error`` is why no patch could be collected, kept with whether the agent's own repository caused it,
-    so a verify after a restore reports the same outcome.
-    """
-    error: JsonValue = None
+    """What ``/verify`` passes to ``capture_task_sandbox_patch``: the capture as a JSON value a checkpoint can store."""
+    error = None
     if collection_error is not None:
-        error = {
-            "invalid_submission": isinstance(collection_error, InvalidSubmissionError),
-            "message": str(collection_error),
-        }
-    return {
-        "agent_sandbox_id": agent_sandbox_id,
-        "model_patch_base64": b64encode(model_patch).decode("ascii"),
-        "collection_error": error,
-    }
+        error = PatchCollectionError(
+            invalid_submission=isinstance(collection_error, InvalidSubmissionError), message=str(collection_error)
+        )
+    capture = SavedCapture(
+        agent_sandbox_id=agent_sandbox_id,
+        model_patch_base64=b64encode(model_patch).decode("ascii"),
+        collection_error=error,
+    )
+    return capture.model_dump(mode="json")
 
 
-def loaded_capture(saved: dict[str, Any]) -> tuple[str | None, bytes, RuntimeError | None]:
+def loaded_capture(saved: JsonValue) -> tuple[str | None, bytes, RuntimeError | None]:
     """The agent sandbox ID, the patch and the collection error that ``saved_capture`` stored."""
-    error = saved.get("collection_error")
+    capture = SavedCapture.model_validate(saved)
+    error = capture.collection_error
     failure = None
     if error is not None:
-        failure = (InvalidSubmissionError if error["invalid_submission"] else RuntimeError)(error["message"])
-    return saved["agent_sandbox_id"], b64decode(saved["model_patch_base64"], validate=True), failure
+        failure = (InvalidSubmissionError if error.invalid_submission else RuntimeError)(error.message)
+    return capture.agent_sandbox_id, b64decode(capture.model_patch_base64, validate=True), failure
 
 
 class DeepsweExternal1ResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServerConfig):

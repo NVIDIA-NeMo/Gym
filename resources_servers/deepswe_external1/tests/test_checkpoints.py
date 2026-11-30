@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 import resources_servers.deepswe_external1.app as module
 from nemo_gym.client import ServerClient
@@ -23,7 +24,7 @@ from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, seed_restarts
 from resources_servers.deepswe.app import VerifierResult
 from resources_servers.deepswe.validate_golden import _empty_response
-from resources_servers.deepswe_external1.app import DeepsweExternal1ResourcesServer, saved_capture
+from resources_servers.deepswe_external1.app import DeepsweExternal1ResourcesServer, loaded_capture, saved_capture
 from resources_servers.deepswe_external1.inline_task import InlineTask
 from resources_servers.deepswe_external1.prepare_examples import task_row
 from resources_servers.swebench.testing.checkpoint_conformance import (
@@ -322,6 +323,19 @@ async def test_a_restore_keeps_the_outcome_of_a_collection_that_failed(
     assert graded_patches(server) == [] and graded_patches(restored) == []
     assert provider.live() == [] and verifiers.live() == []
     await restored.shutdown()
+
+
+def test_a_saved_capture_round_trips_and_a_malformed_one_is_refused() -> None:
+    assert loaded_capture(saved_capture("sb-1", PATCH)) == ("sb-1", PATCH, None)
+    sandbox_id, patch, error = loaded_capture(
+        saved_capture("sb-1", b"", collection_error=module.InvalidSubmissionError("gone"))
+    )
+    assert (sandbox_id, patch, type(error), str(error)) == ("sb-1", b"", module.InvalidSubmissionError, "gone")
+    # A checkpoint whose capture lost a field fails at restore, not later in grading.
+    malformed = saved_capture("sb-1", PATCH)
+    del malformed["model_patch_base64"]
+    with pytest.raises(ValidationError):
+        loaded_capture(malformed)
 
 
 @pytest.mark.asyncio
