@@ -6,6 +6,7 @@
 from typing import Any
 
 from resources_servers.audio_eval._scoring.evaluation.evaluator.audio import (
+    _wer_with_counts,
     evaluate_asr,
     extract_asr_text,
     preprocess_asr_text,
@@ -18,10 +19,16 @@ def evaluate_halas_sample(data_point: dict[str, Any]) -> dict[str, Any]:
     generation = extract_asr_text((data_point.get("generation") or "").strip())
 
     result = evaluate_asr(reference, generation, normalization_mode="standard")
+    if result.get("text") and not preprocess_asr_text(generation, mode="standard"):
+        # ``evaluate_asr`` scores an empty hypothesis as the placeholder word "empty", which adds a predicted word and a
+        # substitution. HALAS counts the actual empty token sequence: every reference word is a deletion.
+        result = {**_wer_with_counts(result["text"], ""), "is_correct": False, "text": result["text"], "pred_text": ""}
     duration = float(data_point.get("audio_duration") or 0.0)
     insertions = int(result.get("wer_insertions") or 0)
     ref_words = int(result.get("wer_ref_words") or 0)
-    pred_text = result.get("pred_text") or preprocess_asr_text(generation, mode="standard")
+    pred_text = result.get("pred_text")
+    if pred_text is None:
+        pred_text = preprocess_asr_text(generation, mode="standard")
     pred_words = len(pred_text.split()) if pred_text else 0
 
     result["generation"] = generation

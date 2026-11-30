@@ -17,8 +17,8 @@ clips that contain inserted words.
 
 One profile, `halas`: the `greedy` request preset (temperature 0, top-p 1, seed 0, thinking off, at most 256 output
 tokens), one repeat, and the prompt "Audio transcription. Language: as spoken. Wording: verbatim, including fillers and
-repetitions. Formatting: punctuation and capitalization. Output: transcript only." Generation loops are collapsed before
-scoring (`cleanup_generation_loops`). Text is normalized with the standard (Whisper) normalizer, so case and punctuation do
+repetitions. Formatting: punctuation and capitalization. Output: transcript only." The original model output is scored: generation
+loops are not collapsed, because repeated words are exactly the insertions this benchmark counts. Text is normalized with the standard (Whisper) normalizer, so case and punctuation do
 not count as errors.
 
 ## Metrics
@@ -33,7 +33,12 @@ every row):
 | `insertion_sample_rate`, `hallucination_proxy_rate` | Percent of clips with at least one inserted word (the same number under two names) |
 | `pred_words_per_minute` | Predicted words per minute of audio |
 | `substitutions`, `insertions`, `deletions`, `ref_words` | The pooled edit counts |
-| `no_answer` | Half of the share of empty generations, as in the other audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `num_entries`, `avg_tokens`, `gen_seconds` | Rows scored, mean generated tokens, and wall-clock seconds of generation |
+| `correct`, `success_rate` | Percent of rows with a row WER below 50 % (the same number under two names) |
+| `no_answer` | Percent of empty generations divided by two: `BaseMetrics` counts an empty answer once in `pass@1`, and the division is the documented legacy half-rate scaling convention of the audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+
+These are exactly the keys `get_metrics()` returns (a test asserts it). A model answer with no words is scored as an empty
+transcript: every reference word is a deletion and it contributes no predicted word.
 
 An insertion-based proxy is not the human hallucination label: it flags any inserted word, including a harmless one.
 The released per-system hallucination labels are carried in each row (`halas_released_system_*_count`) but are not scored.

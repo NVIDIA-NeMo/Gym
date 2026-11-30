@@ -60,7 +60,7 @@ def test_profile_contract_values() -> None:
 
 def test_profile_contract_resolves_through_the_server() -> None:
     contract = audio_manifest.load_profiles(halas.PROFILES)["profiles"]["halas"]
-    assert evaluator_settings(contract) == ("halas", {"cleanup_generation_loops": True})
+    assert evaluator_settings(contract) == ("halas", {})
     assert resolve("evaluators", "halas").__name__ == "HALASEvaluator"
     assert resolve("metrics", contract["skills"]["METRICS_TYPE"]).__name__ == "HALASMetrics"
 
@@ -217,3 +217,20 @@ def test_prepare_audio_root_and_row_cap_override(offline_prepare: Path) -> None:
     output = halas.prepare(audio_root="/data/halas", max_samples_per_profile=2)
     assert_capped_and_remapped_rows(halas, output, rows=2, audio_path="/data/halas/audio/0_A.wav")
     assert (offline_prepare / "audio" / "0_A.wav").is_file(), "audio is written locally whatever the row prefix"
+
+
+@pytest.mark.parametrize("cap", [True, 1.5, 0, -1, "2"])
+def test_prepare_rejects_a_row_cap_that_is_not_a_positive_integer_before_any_download(monkeypatch, cap) -> None:
+    def fail(*args, **kwargs):
+        raise AssertionError("the dataset must not be accessed for an invalid cap")
+
+    monkeypatch.setattr(halas, "hf_hub_download", fail)
+    monkeypatch.setattr(halas, "HfFileSystem", fail)
+    with pytest.raises(ValueError, match="positive integer"):
+        halas.prepare(max_samples_per_profile=cap)
+
+
+def test_profile_scores_the_original_generation() -> None:
+    contract = audio_manifest.load_profiles(halas.PROFILES)["profiles"]["halas"]
+    assert "cleanup_generation_loops" not in contract["skills"]["EVAL_ARGS"]
+    assert not evaluator_settings(contract)[1].get("cleanup_generation_loops")

@@ -195,8 +195,14 @@ def prepare(*, audio_root: str | None = None, max_samples_per_profile: int | Non
 
     Args:
         audio_root: Prefix of the audio paths in the rows (see ``audio_manifest.audio_prefix``).
-        max_samples_per_profile: Keep only the first N rows (smoke runs).
+        max_samples_per_profile: Keep only the first N rows (smoke runs); a positive integer, checked before any download.
     """
+    if max_samples_per_profile is not None and (
+        isinstance(max_samples_per_profile, bool)
+        or not isinstance(max_samples_per_profile, int)
+        or max_samples_per_profile < 1
+    ):
+        raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
     rows = load_halas_rows(max_samples_per_profile)
     audio_ids = {_audio_id(row) for row in rows}
     extract_audio(audio_ids, DATA_DIR / "audio")
