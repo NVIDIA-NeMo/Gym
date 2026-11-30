@@ -27,14 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
-from nemo_gym.orchestration.api import (
-    BenchmarkRunConfig,
-    DeclarativeServiceConfig,
-    KubernetesComputeConfig,
-    RayServiceConfig,
-    SubmitConfig,
-    VllmServiceConfig,
-)
+from nemo_gym.orchestration.api import BenchmarkRunConfig, KubernetesComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.script_templates import (
     render_driver_entrypoint,
     render_gym_cmd,
@@ -43,6 +36,7 @@ from nemo_gym.orchestration.executors.script_templates import (
 from nemo_gym.orchestration.executors.utils import flatten_run_args, render_target_args
 from nemo_gym.orchestration.jobs import LOGS_DIRNAME, ROLLOUTS_FILENAME
 from nemo_gym.orchestration.planner import plan_kubernetes
+from nemo_gym.orchestration.services import DeclarativeServiceConfig, RayServiceConfig, VllmServiceConfig
 
 
 GPU_RESOURCE_KEY = "nvidia.com/gpu"

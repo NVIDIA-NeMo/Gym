@@ -32,15 +32,8 @@ import pytest
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import OmegaConf
 
-from nemo_gym.orchestration.api import (
-    _RAY_SERVE_GATEWAY_SOURCE_PATH,
-    SAVED_CONFIG,
-    DeclarativeServiceConfig,
-    NodePool,
-    RayServiceConfig,
-    SubmitConfig,
-    VllmPDTierConfig,
-)
+from nemo_gym.orchestration.api import NodePool, SubmitConfig
+from nemo_gym.orchestration.config_base import SAVED_CONFIG
 from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME
 from nemo_gym.orchestration.executors.script_templates import (
     RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT_S,
@@ -61,6 +54,12 @@ from nemo_gym.orchestration.executors.slurm.script import (
 )
 from nemo_gym.orchestration.executors.utils import flatten_run_args as _flatten_run_args
 from nemo_gym.orchestration.plan import Plan, PlannedComponent
+from nemo_gym.orchestration.services import (
+    _RAY_SERVE_GATEWAY_SOURCE_PATH,
+    DeclarativeServiceConfig,
+    RayServiceConfig,
+    VllmPDTierConfig,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2036,7 +2035,8 @@ def test_build_sbatch_script_vllm_service_backend_omits_ray_prelude(submit_confi
 # Fixtures
 # ---------------------------------------------------------------------------
 
-from nemo_gym.orchestration.api import SlurmComputeConfig, VllmServiceConfig
+from nemo_gym.orchestration.api import SlurmComputeConfig
+from nemo_gym.orchestration.services import VllmServiceConfig
 
 
 @pytest.fixture

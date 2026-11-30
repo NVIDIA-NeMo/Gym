@@ -24,24 +24,8 @@ from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
 from nemo_gym.config.global_config import MODEL_CALL_CAPTURE_DIR_KEY_NAME, OBSERVABILITY_ENABLED_KEY_NAME
 from nemo_gym.data.gitlab_utils import gitlab_storage_extras
 from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
-from nemo_gym.orchestration.api import (
-    RUNTIME_ENV_PREFIX,
-    BenchmarkRunConfig,
-    DeclarativeServiceConfig,
-    NodePool,
-    RayServiceConfig,
-    ServiceConfig,
-    SlurmComputeConfig,
-    SubmitConfig,
-    VllmNodeServiceConfig,
-    VllmPDTierConfig,
-    VllmServiceConfig,
-    component_step_name,
-    effective_ray_serve,
-    ray_head_address_var,
-    ray_workers_var,
-    walk_components,
-)
+from nemo_gym.orchestration.api import BenchmarkRunConfig, NodePool, SlurmComputeConfig, SubmitConfig
+from nemo_gym.orchestration.config_base import RUNTIME_ENV_PREFIX
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
     COLLECTOR_FILE_SIGNALS,
@@ -97,6 +81,19 @@ from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME, LOGS_DIRNAME, R
 from nemo_gym.orchestration.plan import LaunchSpec, Plan, Process
 from nemo_gym.orchestration.planner import driver_node, plan_slurm, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
+from nemo_gym.orchestration.services import (
+    DeclarativeServiceConfig,
+    RayServiceConfig,
+    ServiceConfig,
+    VllmNodeServiceConfig,
+    VllmPDTierConfig,
+    VllmServiceConfig,
+    component_step_name,
+    effective_ray_serve,
+    ray_head_address_var,
+    ray_workers_var,
+    walk_components,
+)
 
 
 _SCRIPT_TEMPLATE = """\

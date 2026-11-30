@@ -118,7 +118,7 @@ def test_the_plan_is_empty_of_declarative_services():
 
 def _launch(config, name, path=None):
     plan = _plan(config)
-    from nemo_gym.orchestration.api import walk_components
+    from nemo_gym.orchestration.services import walk_components
 
     part = dict(walk_components(name, config.services[name]))[path or name]
     return part.launch(plan.component(path or name), plan)

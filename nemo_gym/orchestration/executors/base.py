@@ -30,7 +30,8 @@ from nemo_gym.eval.recovery.decision import (
 )
 from nemo_gym.eval.recovery.evidence import CollectedEvidence
 from nemo_gym.eval.recovery.policy import RecoveryOutcomePolicyConfig
-from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
+from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.config_base import HOST_ENV_REFS
 from nemo_gym.orchestration.jobs import (
     MANIFEST_NAME,
     PLAN_NAME,

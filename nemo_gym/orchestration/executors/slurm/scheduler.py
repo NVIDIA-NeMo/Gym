@@ -24,10 +24,7 @@ from typing import Any
 from nemo_gym.eval.recovery.decision import (
     LIVE_JOB_STATES,
 )
-from nemo_gym.orchestration.api import (
-    SlurmComputeConfig,
-    SubmitConfig,
-)
+from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.connection import (
     Connection,
 )
