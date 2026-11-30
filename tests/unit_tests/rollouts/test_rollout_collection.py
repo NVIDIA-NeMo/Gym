@@ -51,11 +51,13 @@ from anyio import CancelScope
 from omegaconf import DictConfig, OmegaConf
 from pydantic import ValidationError
 
+import nemo_gym.cli.eval
 import nemo_gym.client.http_client
 import nemo_gym.models.token_capture.delivery
 import nemo_gym.rollouts.batch_status
 import nemo_gym.rollouts.rollout_collection
 import nemo_gym.rollouts.rollout_perf
+import nemo_gym.rollouts.rollout_store
 import nemo_gym.rollouts.trajectory_builder
 import nemo_gym.server_runtime.base_server
 from nemo_gym.artifacts.rollout_rows import (
@@ -401,6 +403,134 @@ def driver_metric_reader(monkeypatch: pytest.MonkeyPatch):
 
     yield collected
     provider.shutdown()
+
+
+class TestResentRunIsRecorded:
+    """A /run that dropped after it may have been delivered, was resent, and answered is recorded on the saved row."""
+
+    async def _collect(self, tmp_path, monkeypatch, empty_global_config, errors: list) -> list[dict]:
+        source = tmp_path / "input.jsonl"
+        source.write_text(json.dumps(failing_row(0)) + "\n")
+        output = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(source),
+            output_jsonl_fpath=str(output),
+            route_failures_to_sidecar=True,
+            upload_rollouts=False,
+            disable_aggregation=True,
+            disable_health_check=True,
+            num_samples_in_parallel=1,
+        )
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            for error in errors:
+                _on_transport_failure(error, True)  # the client reports each dropped attempt, then resends
+            return FakeResponse(200, {"response": {"output": []}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        await RolloutCollectionHelper().run_from_config(config)
+        return [json.loads(line) for line in output.read_text().splitlines()]
+
+    @staticmethod
+    def _recorded(row: dict) -> list[dict]:
+        return [
+            event
+            for event in (row.get("_ng_failure_events") or {}).values()
+            if event.get("operation") == "scored_despite_failure"
+        ]
+
+    async def test_a_dropped_connection_that_was_resent_leaves_an_event_on_the_row(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        from aiohttp import ServerDisconnectedError
+
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [ServerDisconnectedError()])
+
+        # The result is as before, and the row says it may have run twice.
+        assert row["reward"] == 1.0 and row.get("_ng_failure_id") is None
+        (event,) = self._recorded(row)
+        assert (event["boundary"], event["failure_kind"]) == ("collection", "transport_peer_drop")
+        assert (
+            "may have run more than once" in event["failure_reason"]
+            and "ServerDisconnectedError" in event["failure_reason"]
+        )
+
+    async def test_a_refused_connection_that_was_retried_is_routine_and_not_recorded(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [_refused_connection()])
+
+        assert row["reward"] == 1.0
+        assert self._recorded(row) == []
+
+    async def test_a_run_that_was_not_resent_is_not_recorded(self, tmp_path, monkeypatch, empty_global_config):
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [])
+
+        assert self._recorded(row) == []
+
+    @pytest.mark.parametrize("dropped", [True, False])
+    async def test_a_shard_recorded_without_an_attempt_bound_still_records_a_resend(
+        self, tmp_path, monkeypatch, empty_global_config, dropped
+    ):
+        from aiohttp import ServerDisconnectedError
+
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            # run_examples sets no attempt bound, so the client's own retries do the resending.
+            assert "_max_num_tries" not in kwargs
+            _on_transport_failure(ServerDisconnectedError() if dropped else _refused_connection(), True)
+            return FakeResponse(200, {"response": {"output": []}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        [future] = list(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(0)], record_output_dir=tmp_path, record_shard="shard", route_failures_to_sidecar=True
+            )
+        )
+        _, result = await future
+
+        saved = [json.loads(line) for line in (tmp_path / "rollouts-shard.jsonl").read_text().splitlines()]
+        assert [r["reward"] for r in saved] == [result["reward"]] == [1.0]
+        events = [
+            e
+            for e in (saved[0].get("_ng_failure_events") or {}).values()
+            if e.get("operation") == "scored_despite_failure"
+        ]
+        assert [e["failure_kind"] for e in events] == (["transport_peer_drop"] if dropped else [])
+        assert saved[0].get("_ng_failure_id") is None
+
+    async def test_an_unbounded_dispatch_that_dropped_after_connecting_is_not_reported_as_not_sent(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        """A connection that dropped before the final refusal may have delivered /run, so the row says so."""
+        from aiohttp import ServerDisconnectedError
+
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            assert "_max_num_tries" not in kwargs  # run_examples sets no attempt bound
+            _on_transport_failure(ServerDisconnectedError(), True)  # connected, then dropped
+            refused = _refused_connection()
+            _on_transport_failure(refused, True)  # every later attempt was refused
+            raise refused
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        [future] = list(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(0)], record_output_dir=tmp_path, record_shard="shard", route_failures_to_sidecar=True
+            )
+        )
+        await future
+
+        failures = [json.loads(line) for line in (tmp_path / "rollouts-shard_failures.jsonl").read_text().splitlines()]
+        # Before the callback was always installed, nothing was recorded here and this read "not_sent".
+        assert [f["_ng_failure_record"]["delivery"] for f in failures] == ["possibly_delivered"]
 
 
 class TestRecoveryDriverMetrics:
@@ -1997,6 +2127,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             assert url_path == "/run"
             started.append((json[AGENT_REF_KEY_NAME]["name"], json[TASK_INDEX_KEY_NAME]))
@@ -2049,6 +2180,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             nonlocal active_total, max_active_total
             assert url_path == "/run"
@@ -2107,6 +2239,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             nonlocal active
             assert server_name == "gamma_environment_server"
@@ -3944,6 +4077,130 @@ class TestRolloutCollection:
         persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in persisted) == [0, 1]
 
+    async def test_allow_incomplete_aggregate_waits_until_nothing_is_left_to_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_text(
+            "\n".join(
+                json.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "my_agent"}, "x": i})
+                for i in range(2)
+            )
+            + "\n"
+        )
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs):
+            if json["x"] == 0:
+                raise http_error(500, "unhandled tool-call json")
+            return FakeResponse(200, {"reward": 1.0, "response": {"usage": {"total_tokens": 3}}})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+
+        # The failed rollout can still be retried, so the run is not yet at the point where its score is accepted.
+        with pytest.raises(RuntimeError, match="EVAL FAILED: 1/2 samples completed"):
+            await RolloutCollectionHelper().run_from_config(
+                RolloutCollectionConfig(
+                    input_jsonl_fpath=str(input_jsonl_fpath),
+                    output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+                    route_failures_to_sidecar=True,
+                    disable_health_check=True,
+                    require_complete=True,
+                    allow_incomplete_aggregate=True,
+                )
+            )
+        assert not (tmp_path / "output_aggregate_metrics.json").exists()
+
+    @pytest.mark.parametrize(
+        ("allow", "aggregation"),
+        [(True, "answers"), (False, "answers"), (True, "fails"), (True, "stalls"), (True, "nothing-scored")],
+        ids=["allowed", "not-allowed", "aggregation-fails", "aggregation-stalls", "nothing-scored"],
+    )
+    async def test_allow_incomplete_aggregate_writes_the_settled_score_of_a_run_with_nothing_left_to_retry(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        empty_global_config: MagicMock,
+        allow: bool,
+        aggregation: str,
+    ) -> None:
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+        rows = [
+            {
+                "responses_create_params": {"input": []},
+                AGENT_REF_KEY_NAME: {"name": "my_agent"},
+                TASK_INDEX_KEY_NAME: task_index,
+                ROLLOUT_INDEX_KEY_NAME: 0,
+            }
+            for task_index in range(3)
+        ]
+        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        # Two rollouts are scored (or none), and the rest are out of attempts: nothing is left to retry.
+        scored = 0 if aggregation == "nothing-scored" else 2
+        output_jsonl_fpath.write_bytes(b"".join(orjson.dumps({**r, "reward": 1.0}) + b"\n" for r in rows[:scored]))
+        _failures_path_for(output_jsonl_fpath).write_bytes(
+            b"".join(
+                orjson.dumps({**r, NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True}) + b"\n"
+                for r in rows[scored:]
+            )
+        )
+        metrics_fpath = tmp_path / "output_aggregate_metrics.json"
+        # An earlier segment's aggregate describes other rows, so it never survives as this run's.
+        metrics_fpath.write_text("[]")
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs):
+            assert url_path == "/aggregate_metrics"
+            if aggregation == "stalls":
+                await asyncio.Event().wait()
+            if aggregation == "fails":
+                return FakeResponse(500, {"detail": "boom"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        # The optional aggregate of an incomplete run is bounded, so a server that never answers cannot hold it.
+        monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.AGENT_COMPLETE_AGGREGATION_TIMEOUT_S", 0.01)
+        exported: dict = {}
+        monkeypatch.setattr(
+            "nemo_gym.rollouts.rollout_collection.export_metrics", lambda metrics, **kw: exported.update(metrics)
+        )
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples: list[dict], *args, **kwargs):
+                return []
+
+        with pytest.raises(
+            RuntimeError, match=f"EVAL FAILED: {scored}/3 samples completed. .*No tasks are eligible for retry"
+        ):
+            await Helper().run_from_config(
+                RolloutCollectionConfig(
+                    input_jsonl_fpath=str(tmp_path / "input.jsonl"),
+                    output_jsonl_fpath=str(output_jsonl_fpath),
+                    resume_from_cache=True,
+                    allow_unsafe_resume=True,
+                    disable_health_check=True,
+                    require_complete=True,
+                    allow_incomplete_aggregate=allow,
+                )
+            )
+
+        # The run stays rejected as incomplete either way, also when its optional aggregation fails or stalls. Only
+        # the opt-in publishes the score of the settled rollouts, and only when there are any.
+        assert metrics_fpath.exists() == (allow and scored > 0)
+        assert ("allow_incomplete_aggregate is set" in capsys.readouterr().out) == allow
+        if allow and aggregation == "answers":
+            assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
+        if aggregation in ("fails", "stalls"):
+            assert "aggregation_error" in orjson.loads(metrics_fpath.read_bytes())[0]
+        # No exporter receives the incomplete aggregate as the run's score, live or after the run.
+        assert not any(key.endswith("mean/reward") for key in exported)
+        (tmp_path / "output_resolved_config.yaml").write_text("require_complete: true\n")  # as the CLI saves it
+        assert f"{scored}/3 rollouts settled" in nemo_gym.rollouts.rollout_store.incomplete_run_export_error(
+            output_jsonl_fpath
+        )
+        # The coverage file beside the score is what marks the run as incomplete.
+        coverage = orjson.loads((tmp_path / "output_coverage.json").read_bytes())
+        assert (coverage["complete"], coverage["successful"], coverage["expected"]) == (False, scored, 3)
+
     async def test_a_complete_strict_run_writes_its_aggregate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -5650,7 +5907,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -5701,7 +5960,9 @@ class TestRolloutCollection:
                 assert examples == []
                 return []
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -5758,7 +6019,9 @@ class TestRolloutCollection:
                 )
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -7088,7 +7351,9 @@ class TestRolloutCollection:
                 )
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 aggregated["results"] = results
                 aggregated["rows"] = rows
                 return None
@@ -7188,7 +7453,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 aggregated["results"] = results
                 return None
 
@@ -7382,7 +7649,9 @@ class TestRolloutCollection:
 
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 """Compute aggregate metrics locally (no server needed)."""
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
@@ -7540,7 +7809,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -7623,7 +7894,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -7899,7 +8172,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
                 metrics_fpath.write_bytes(orjson.dumps([]))
                 return metrics_fpath
@@ -8523,7 +8798,9 @@ class TestRolloutCollection:
 
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         actual_returned_results = await TestRolloutCollectionHelper().run_from_config(config)
@@ -8617,7 +8894,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 captured["results"] = results
                 captured["rows"] = rows
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -8690,7 +8969,9 @@ class TestRolloutCollection:
                 future.set_result(_CompletedRollout(row=example, result={"case": "new"}, rollout_latency_ms=None))
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 captured["results"] = results
                 captured["rows"] = rows
                 return None
@@ -9246,7 +9527,7 @@ class TestRunExamplesAclose:
         consumed = asyncio.Queue()
         consumer_calls = 0
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             await gates[index].wait()
             return FakeResponse(200, {"task": index})
@@ -9295,7 +9576,7 @@ class TestRunExamplesAclose:
         gate = asyncio.Event()
         finished = asyncio.Event()
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             if index != 0:
                 await asyncio.Event().wait()
@@ -9339,7 +9620,7 @@ class TestRunExamplesAclose:
         finished = asyncio.Event()
         started, cancelled = [], []
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             started.append(index)
             try:
@@ -9542,7 +9823,7 @@ class TestRunExamplesAclose:
 
     @staticmethod
     def _helper(slow_task_indices: set, started: list, cancelled: list) -> RolloutCollectionHelper:
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             task_index = json[TASK_INDEX_KEY_NAME]
             started.append(task_index)
             if task_index in slow_task_indices:
@@ -9805,7 +10086,7 @@ class TestDispatchBudget:
         }
 
     def _helper(self, posted: list) -> RolloutCollectionHelper:
-        async def post(server_name, url_path, json, *, _resend_after_disconnect=True):  # noqa: A002
+        async def post(server_name, url_path, json, *, _resend_after_disconnect=True, _on_transport_failure=None):  # noqa: A002
             posted.append(json[TASK_INDEX_KEY_NAME])
             return MagicMock(status=200)
 
@@ -10312,7 +10593,7 @@ class TestDispatchOrderReachesTheServer:
 
         posted: list = []
 
-        async def post(server_name, url_path, json, *, _resend_after_disconnect=True):  # noqa: A002
+        async def post(server_name, url_path, json, *, _resend_after_disconnect=True, _on_transport_failure=None):  # noqa: A002
             posted.append(json[TASK_INDEX_KEY_NAME])
             await asyncio.sleep(0)
             return MagicMock(status=200)
@@ -10647,7 +10928,9 @@ class TestDisableAggregationAndCallerTaskIndex:
                     futures.append(fut)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 raise AssertionError("aggregator must not run when disable_aggregation=True")
 
         await Helper().run_from_config(config)
@@ -10732,7 +11015,9 @@ class TestRolloutAggregationHelper:
 
         captured: dict[str, list] = {}
 
-        async def fake_call(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def fake_call(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             captured["results"] = results
             captured["rows"] = rows
             captured["output_fpath"] = output_fpath
@@ -10792,7 +11077,9 @@ class TestRolloutAggregationHelper:
             )
         )
 
-        async def _noop(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _noop(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
             return m
@@ -10840,7 +11127,9 @@ class TestRolloutAggregationHelper:
         shard.write_text(json.dumps(record) + "\n")
         output_fpath = tmp_path / "rollouts.jsonl"
 
-        async def _noop(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _noop(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
             return m
@@ -10933,7 +11222,9 @@ class TestRolloutAggregationHelper:
         )
         output_fpath = tmp_path / "rollouts.jsonl"
 
-        async def fake_call(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def fake_call(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             metrics_path.write_text("[]")
             return metrics_path
