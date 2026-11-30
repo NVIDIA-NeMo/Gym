@@ -1131,9 +1131,15 @@ class TestCreateAndLifecycle:
 
     async def test_network_is_passed_to_sdk_create_only_when_set(self) -> None:
         default = await E2BProvider(create={"template": "base"}).create(_spec())
+        assert default.raw.create_kwargs["allow_internet_access"] is False
         assert "network" not in default.raw.create_kwargs
 
+        allowed = await E2BProvider(create={"template": "base", "allow_internet_access": True}).create(_spec())
+        assert allowed.raw.create_kwargs["allow_internet_access"] is True
+        assert "network" not in allowed.raw.create_kwargs
+
         handle = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
         assert handle.raw.create_kwargs["network"] == _NETWORK
 
     async def test_extension_params_create_through_rest_api_then_connect(self) -> None:
@@ -1154,7 +1160,7 @@ class TestCreateAndLifecycle:
             "templateID": "base",
             "timeout": 120,
             "secure": True,
-            "allow_internet_access": True,
+            "allow_internet_access": False,
             "network": {"denyOut": ["0.0.0.0/0"], "allowOut": ["pypi.org", "deb.debian.org"]},
             "envVars": {"FOO": "bar"},
             "metadata": {
@@ -1680,6 +1686,8 @@ def test_invalid_network_config_is_rejected(create: dict[str, object], message: 
         ("connection", {"request_timeout_s": float("nan")}, "connection.request_timeout_s must be >= 0"),
         ("create", {"timeout_s": 0}, "create.timeout_s must be > 0"),
         ("create", {"timeout_s": float("inf")}, "create.timeout_s must be > 0"),
+        ("create", {"allow_internet_access": "false"}, "create.allow_internet_access must be a boolean"),
+        ("create", {"allow_internet_access": None}, "create.allow_internet_access must be a boolean"),
         ("exec", {"default_timeout_s": -1}, "exec.default_timeout_s must be >= 0"),
         ("exec", {"request_timeout_s": -1}, "exec.request_timeout_s must be >= 0"),
         ("exec", {"reconnect_attempts": -1}, "exec.reconnect_attempts must be >= 0"),
@@ -2642,20 +2650,24 @@ class TestProviderOptions:
             await provider.create(_spec())
         # The operator's deny_out is gone from the sandbox with the policy, and kept without one.
         assert handle.raw.create_kwargs["network"] == {}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert FakeSandbox.instances[-1].create_kwargs["network"] == {"deny_out": ["10.0.0.0/8"]}
+        assert FakeSandbox.instances[-1].create_kwargs["allow_internet_access"] is False
         assert sum("replaces create.network" in record.getMessage() for record in caplog.records) == 1
 
     async def test_a_deny_by_default_network_policy_maps_to_deny_all_but_the_allowed(self) -> None:
-        provider = E2BProvider(create={"template": "base"})
+        provider = E2BProvider(create={"template": "base", "allow_internet_access": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.5"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": ["10.0.0.5"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
 
     async def test_an_allow_by_default_network_policy_denies_only_the_denied(self) -> None:
         provider = E2BProvider(create={"template": "base"})
         policy = {"defaultAction": "allow", "egress": [{"action": "deny", "target": "169.254.169.254"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["169.254.169.254"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
 
     @pytest.mark.parametrize(
         "policy",
@@ -2683,6 +2695,7 @@ class TestProviderOptions:
         provider = E2BProvider(create={"template": "base"}, snapshots={"keep_guest_clock": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.0/8"}]}
         await provider.create_from_snapshot("tmpl7:default", _spec(provider_options={"network_policy": policy}))
+        assert FakeApiClient.calls[-1]["json"]["allow_internet_access"] is False
         assert FakeApiClient.calls[-1]["json"]["network"] == {"denyOut": ["0.0.0.0/0"], "allowOut": ["10.0.0.0/8"]}
 
 
@@ -2883,6 +2896,7 @@ def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.Mon
     config = OmegaConf.to_container(loaded, resolve=True)
     # An unknown or misspelt key fails here, not when a job starts.
     provider = E2BProvider(**config["sandbox"]["e2b"])
+    assert provider._create.allow_internet_access is False
     if name == "agentenv.yaml":
         assert provider._create.renew_ttl_s == 1200.0 and provider._create.reachable_timeout_s == 120.0
         assert provider._create.timeout_s == 10800.0 and provider._create.auto_resume is False

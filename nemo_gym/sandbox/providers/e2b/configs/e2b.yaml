@@ -80,8 +80,8 @@ sandbox:
       restore_login_env: false
       # Secure the sandbox envd service with an access token.
       secure: true
-      # Permit outbound internet access. Set false for offline/untrusted workloads.
-      allow_internet_access: true
+      # Deny outbound internet access by default. Set true for workloads that need unrestricted egress.
+      allow_internet_access: false
       # Outbound traffic rules (CIDRs, IPs or hostnames). deny_out 0.0.0.0/0
       # with an allow_out list permits only the listed hosts, e.g.:
       #   network:

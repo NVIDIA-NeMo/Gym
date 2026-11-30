@@ -427,7 +427,8 @@ class E2BCreateConfig:
     # declares. A sandbox whose hook cannot be written is killed and the create fails. False, the default, leaves
     # login shells as the template has them.
     restore_login_env: bool = field(default=False, kw_only=True)
-    allow_internet_access: bool = True
+    # Deny all outbound egress by default; set True to allow unrestricted internet access.
+    allow_internet_access: bool = False
     secure: bool = True
     # Outbound traffic rules, passed as the SDK's ``network`` option:
     # ``allow_out``/``deny_out`` lists of CIDRs, IPs or hostnames. ``deny_out:
@@ -473,6 +474,8 @@ class E2BCreateConfig:
         _validate_optional_number("create.reachable_timeout_s", self.reachable_timeout_s, positive=True)
         if not isinstance(self.restore_login_env, bool):
             raise ValueError("create.restore_login_env must be a boolean")
+        if not isinstance(self.allow_internet_access, bool):
+            raise ValueError("create.allow_internet_access must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -843,6 +846,7 @@ class E2BProvider:
                     "allow_out rules; logged once per provider"
                 )
             kwargs["network"] = _network_options(network_policy)
+            kwargs["allow_internet_access"] = network_policy.get("defaultAction", "allow") == "allow"
         if spec.ready_timeout_s is not None:
             # E2B retains this on the returned sandbox connection. Subsequent
             # provider calls explicitly reapply connection.request_timeout_s
