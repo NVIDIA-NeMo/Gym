@@ -43,7 +43,7 @@ a list of entities in the prompt. Scored for WER and the named-entity metrics NE
 - **Metrics** (`audio/<profile>/pass@1/*`, and the same per domain label of the speech sets under
   `audio/<profile>-<domain>/pass@1/*`): `wer`, `ne_wer` and `ne_fnr` in percent, pooled over the corpus (total errors
   over total reference words or entities); `success_rate` (= `correct`) is the share of clips with a per-clip WER below
-  0.5; `no_answer` is the empty-generation share divided by two (the documented legacy half-rate scaling convention of the audio metrics; the base class increments it once per empty answer). WER of Mandarin counts
+  0.5; `no_answer` is the share (%) of empty generations. WER of Mandarin counts
   characters and of English counts words, so the two sets are not comparable with each other. Exactly one generation
   per clip is supported.
 - **Run:** see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).

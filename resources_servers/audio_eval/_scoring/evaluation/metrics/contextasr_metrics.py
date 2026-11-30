@@ -5,7 +5,7 @@
 # at commit da85a881d972e6fec847b90cf553a0bf9bf10638: https://github.com/NVIDIA-NeMo/Skills
 # Modifications: the Skills base-class import is replaced by this package's `BaseMetrics`; the terminal-display hooks
 # (`evaluations_to_print`, `metrics_to_print`) and `get_incorrect_sample` are removed; `max_k` other than 1 is
-# rejected when the object is built, `reset` clears the pooled counts, and `no_answer` is halved (see `get_metrics`).
+# rejected when the object is built, and `reset` clears the pooled counts.
 
 """Metrics aggregation for ContextASR-Bench evaluation.
 
@@ -99,11 +99,6 @@ class ContextASRMetrics(BaseMetrics):
         for _agg_mode, agg_metrics in metrics_dict.items():
             if "correct" in agg_metrics:
                 agg_metrics["success_rate"] = agg_metrics["correct"]
-            if "no_answer" in agg_metrics:
-                # Legacy half-rate scaling convention shared with the other audio metrics: the base class increments
-                # pass@1's no_answer once per empty answer (there is no second increment), and this division then
-                # reports half of the empty-answer share. Do not change it together with the base counter.
-                agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
 
             if self.wer_total_ref_words > 0:
                 agg_metrics["wer"] = round(100.0 * self.wer_total_errors / self.wer_total_ref_words, 2)

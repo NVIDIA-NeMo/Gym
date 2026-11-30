@@ -214,14 +214,14 @@ def test_row_without_a_generation_scores_as_empty():
     assert out["wer"] == 1.0 and out["wer_errors"] == 2 and out["ne_fnr_hits"] == 0 and out["ne_fnr_total"] == 1
 
 
-def test_no_answer_is_half_the_share_of_empty_generations():
+def test_no_answer_is_the_true_share_of_empty_generations():
     rows = [
         {"expected_answer": "ann bob", "generation": generation, "entity_list": ["ann"], "subset_for_metrics": "d"}
         for generation in ("ann bob", "", "ann", "   ")
     ]
     _, metrics = score_rows(rows, profile="ctx", contract=CONTRACT)
-    assert metrics["ctx"]["pass@1"]["no_answer"] == 25.0  # 2 of 4 generations are empty
-    assert metrics["ctx-d"]["pass@1"]["no_answer"] == 25.0
+    assert metrics["ctx"]["pass@1"]["no_answer"] == 50.0  # 2 of 4 generations are empty
+    assert metrics["ctx-d"]["pass@1"]["no_answer"] == 50.0
 
 
 def test_metrics_are_pooled_over_the_corpus_not_averaged_per_clip():
