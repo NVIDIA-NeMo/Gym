@@ -172,6 +172,8 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         submission_env = _submission_env_exports(compute) if not dry_run else []
         benchmark_names = list(config.driver.benchmarks)
         _validate_benchmark_names(benchmark_names)
+        # Planning fails on a port two components both claim, before anything is staged, copied or queued.
+        plan = plan_slurm(config, compute)
         # The remote lookup overlaps the other validation, staging, the SSH connect and the mount
         # check; it is joined before anything is copied or queued, so a bad ref still fails first.
         pool = ThreadPoolExecutor(max_workers=1)
@@ -212,7 +214,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     benchmark_names,
                     output,
                     planned_log_sources(config, compute),
-                    plan_slurm(config, compute),
+                    plan,
                 )
                 record.environment = self.submission_environment(
                     config,
