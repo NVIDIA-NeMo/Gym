@@ -1594,7 +1594,7 @@ async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_tra
     if rebound:
         connect = SimpleNamespace(connect=AsyncMock(return_value=sandbox))
         monkeypatch.setattr("responses_api_agents.opencode_agent.app.AsyncSandbox", connect)
-        session = SimpleNamespace(root_dir="/sessions/s")
+        session = SandboxSession(sandbox=sandbox, session_dir="/sessions/s", workdir="/app", harness="opencode")
         monkeypatch.setattr(SandboxSession, "rebind", staticmethod(lambda *_, **__: session))
         await restored_agent._rebind_restored_agent_session_state(restored, _borrowed_seed(attempt=2))
         assert restored.session is session
