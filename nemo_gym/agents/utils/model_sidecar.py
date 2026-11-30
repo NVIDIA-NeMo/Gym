@@ -165,6 +165,15 @@ if root.is_dir():
     (root / "stop").touch()
     (root / "config.json").unlink(missing_ok=True)
 """
+# A fresh exec can recover the supervisor's status after its original observation stream is lost.
+# The supervisor publishes this only after its model and registry children have been reaped.
+_WAIT_FOR_EXIT = """from pathlib import Path
+import sys, time
+path = Path(sys.argv[1]) / "exit"
+while not path.exists():
+    time.sleep(0.1)
+raise SystemExit(int(path.read_text()))
+"""
 _READY = "NEMO_GYM_MODEL_SIDECAR_READY"
 _CAPTURE_PROBE = """import json, sys
 from nemo_gym.models.model_call_capture import CaptureStore
@@ -209,7 +218,11 @@ class ModelSidecar:
         raise NgFailureEvent(
             boundary="model",
             failure_kind=MODEL_TRANSPORT_ERROR,
-            failure_reason=f"Model sidecar exited ({result.error_type or result.return_code})",
+            failure_reason=(
+                f"Model sidecar status unavailable ({result.error_type})"
+                if result.error_type is not None
+                else f"Model sidecar exited ({result.return_code})"
+            ),
             operation=operation,
             stage="agent",
         )
@@ -272,6 +285,7 @@ async def start_model_sidecar(
     host_store = CaptureStore(capture.model_call_capture_dir) if capture.observability_enabled else None
     serving = False
     capture_exported = False
+    process_exited = False
 
     async def quiesce() -> None:
         try:
@@ -341,8 +355,8 @@ async def start_model_sidecar(
             quiesce_error = error
         try:
             if serving and host_store is not None and not capture_exported:
-                if run is not None and run.done() and not run.cancelled():
-                    # A failed serve exec can still have complete records of earlier model calls.
+                if process_exited:
+                    # Export once the supervisor has stopped accepting calls, including a failed process exit.
                     await export_capture(incomplete=quiesce_error is not None)
                     capture_exported = True
                 else:
@@ -381,8 +395,11 @@ async def start_model_sidecar(
                 staged_path = Path(local) / "config.json"
                 staged_path.write_text(json.dumps(staged))
                 await sidecar.upload(staged_path, f"{config.remote_dir}/config.json")
-            run = asyncio.create_task(
-                sidecar.exec(
+
+            async def observe_process() -> SandboxExecResult:
+                nonlocal process_exited
+                deadline = monotonic() + config.start_timeout_s + config.max_lifetime_s + config.shutdown_timeout_s
+                result = await sidecar.exec(
                     config.python,
                     "-u",
                     "-m",
@@ -395,7 +412,19 @@ async def start_model_sidecar(
                     timeout_s=config.start_timeout_s + config.max_lifetime_s + config.shutdown_timeout_s,
                     on_stdout=on_stdout,
                 )
-            )
+                if result.error_type is not None:
+                    # Losing an exec stream says nothing about whether the remote listener is still running.
+                    result = await sidecar.exec(
+                        config.python,
+                        "-c",
+                        _WAIT_FOR_EXIT,
+                        config.remote_dir,
+                        timeout_s=max(0.1, deadline - monotonic()),
+                    )
+                process_exited = result.error_type is None
+                return result
+
+            run = asyncio.create_task(observe_process())
             await asyncio.wait({run, ready}, return_when=asyncio.FIRST_COMPLETED)
             if run.done():
                 _check_exec(run.result(), "startup")
@@ -496,10 +525,16 @@ def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, max_l
 
 if __name__ == "__main__":
     _root, _token, _start, _grace, _run = sys.argv[1:]
+    _exit = 1
     try:
         _exit = _serve(Path(_root), _token, float(_start), float(_grace), float(_run))
     except Exception as error:
         # Startup errors may contain values from the resolved model config.
         print(f"Model sidecar process failed ({type(error).__name__})", file=sys.stderr)
         _exit = 1
+    finally:
+        # The per-launch directory prevents a status from a previous model process being reused.
+        _status = Path(_root) / "exit.tmp"
+        _status.write_text(str(_exit))
+        _status.replace(Path(_root) / "exit")
     raise SystemExit(_exit)
