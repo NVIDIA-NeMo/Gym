@@ -63,7 +63,16 @@ def _install_census(monkeypatch, rows: list[dict]) -> None:
 def test_declaration_specifics() -> None:
     manifest = load_manifest(BENCHMARK / "manifest.yaml")
     assert manifest.canonical_split == "test" and manifest.prompt_source == "prepared" and manifest.experimental
-    assert manifest.licensing == "Apache-2.0"
+    assert manifest.licensing == "CC-BY-NC-4.0"
+    config = (BENCHMARK / "config.yaml").read_text()
+    assert "Creative Commons Attribution Non Commercial 4.0" in config and "Apache" not in config
+
+
+def test_readme_documents_the_license_and_every_metric_key() -> None:
+    readme = (BENCHMARK / "README.md").read_text()
+    assert "CC-BY-NC-4.0" in readme and "separately released under Apache-2.0" in readme
+    for key in ("accuracy", "total_sum", "correct_num", "fail_num", "num_leaves", "num_entries"):
+        assert f"`{key}`" in readme
 
 
 def test_profile_contract_values() -> None:

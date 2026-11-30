@@ -59,7 +59,8 @@ class AIRBenchFoundationMetrics(BaseMetrics):
         # calculator. Only the single-leaf calculators reproduce an official
         # accuracy; the mixed _all_ calculator intentionally has none.
         if len(self.leaves) == 1:
-            values["accuracy"] = (
-                round(100.0 * self.official_correct / self.official_total, 2) if self.official_total else 0.0
-            )
+            # With no parseable response there is no valid denominator: omit the
+            # accuracy (keeping the counts) so a zero cannot drag down averages.
+            if self.official_total:
+                values["accuracy"] = round(100.0 * self.official_correct / self.official_total, 2)
         return {"pass@1": values}

@@ -100,11 +100,34 @@ def test_single_leaf_reports_official_accuracy_over_parseable_responses_only():
     assert values["accuracy"] == 50.0 and values["num_entries"] == 3
 
 
-def test_single_leaf_without_any_parseable_response_has_zero_accuracy():
+def test_single_leaf_without_any_parseable_response_omits_accuracy():
     metrics = AIRBenchFoundationMetrics()
     metrics.update([foundation_scored("garbage")])
     values = metrics.get_metrics()["pass@1"]
-    assert values["accuracy"] == 0.0 and values["total_sum"] == 0 and values["fail_num"] == 1
+    assert "accuracy" not in values
+    assert (values["total_sum"], values["correct_num"], values["fail_num"], values["num_leaves"]) == (0, 0, 1, 1)
+
+
+def test_reported_metric_keys_are_exactly_the_documented_ones():
+    metrics = AIRBenchFoundationMetrics()
+    metrics.update([foundation_scored("B")])
+    assert set(metrics.get_metrics()["pass@1"]) == {
+        "accuracy",
+        "total_sum",
+        "correct_num",
+        "fail_num",
+        "num_leaves",
+        "num_entries",
+    }
+
+
+def test_all_unparseable_leaf_still_counts_in_the_mixed_group():
+    metrics = AIRBenchFoundationMetrics()
+    metrics.update([foundation_scored("garbage")])
+    metrics.update([foundation_scored("B", leaf=("Music_QA", "mus"))])
+    values = metrics.get_metrics()["pass@1"]
+    assert (values["total_sum"], values["fail_num"], values["num_leaves"]) == (1, 1, 2)
+    assert "accuracy" not in values
 
 
 def test_mixed_leaves_report_counts_but_no_invented_aggregate_accuracy():

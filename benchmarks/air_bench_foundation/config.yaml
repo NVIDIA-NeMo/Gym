@@ -18,7 +18,7 @@ air_bench_foundation_simple_agent:
         type: benchmark
         jsonl_fpath: benchmarks/air_bench_foundation/data/air_bench_foundation_benchmark.jsonl
         prepare_script: benchmarks/air_bench_foundation/prepare.py
-        license: Apache License 2.0 (stated by the AIR-Bench repository; the dataset card states Creative Commons Attribution Non Commercial 4.0 International)
+        license: Creative Commons Attribution Non Commercial 4.0 International (dataset card; the audio keeps its source-corpus terms)
 
 air_bench_foundation_environment_server:
   _inherit_from: audio_eval_environment_server
