@@ -916,6 +916,58 @@ async def test_worker_deadline_returns_saved_work_as_a_gradable_time_limit(saved
     s.disconnect.assert_awaited_once()
 
 
+def report_absent_files_as_not_found(s: MemorySandbox) -> NgFailureEvent:
+    """Make the sandbox answer a download of an absent file as a remote provider does: a failed request, HTTP 404."""
+    download = s.download
+    not_found = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind="provider_request_failed",
+        failure_reason="Sandbox download_file failed; remote outcome is unknown",
+        http_status=404,
+        operation="download_file",
+    )
+
+    async def download_or_not_found(source: str, destination: Path) -> None:
+        if source not in s.files:
+            raise not_found
+        await download(source, destination)
+
+    s.download = download_or_not_found
+    return not_found
+
+
+@pytest.mark.asyncio
+async def test_worker_killed_at_its_deadline_is_graded_on_its_checkpoint_when_the_provider_finds_no_result() -> None:
+    """A worker the supervisor had to kill publishes no result; its last checkpoint is the saved work."""
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    report_absent_files_as_not_found(s)
+    result = await r.run(payload().request)
+    assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
+    assert result.episode.response.status == "incomplete"
+    assert result.episode.response.output == artifact().response.output
+    assert r.session.capture_error is None
+    gaps = {gap.code: gap.detail for gap in finalize_run_result(result)[1].gaps}
+    assert "sandbox_capture_failed" not in gaps
+    assert "last saved checkpoint" in gaps["partial_checkpoint"]
+    await r.close()
+    s.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_deadline_stays_a_failure_when_the_provider_finds_neither_result_nor_checkpoint() -> None:
+    """With no checkpoint to prove the directory is readable, "not found" may be a lost sandbox: nothing is graded."""
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    not_found = report_absent_files_as_not_found(s)
+    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline"):
+        await r.run(payload().request)
+    assert r.session.capture_error is not_found
+    assert "sandbox_capture_failed" in {gap.code for gap in r.observations.gaps}
+    await r.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved", [None, "errored-result"])
 async def test_worker_deadline_without_a_saved_response_stays_a_non_retryable_failure(saved: str | None) -> None:
