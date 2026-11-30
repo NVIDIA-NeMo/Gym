@@ -27,7 +27,8 @@ import yaml
 from omegaconf import OmegaConf
 
 from nemo_gym.cli.main import COMMANDS, _eval_resubmit, _job_resubmit
-from nemo_gym.orchestration.api import SAVED_CONFIG, ResumeConfig, SubmitConfig
+from nemo_gym.orchestration.api import ResumeConfig, SubmitConfig
+from nemo_gym.orchestration.config_base import SAVED_CONFIG
 from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOperationError
 from nemo_gym.orchestration.executors.capabilities import Resubmittable
 from nemo_gym.orchestration.executors.connection import LocalConnection

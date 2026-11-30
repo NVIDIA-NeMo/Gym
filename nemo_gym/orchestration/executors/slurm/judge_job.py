@@ -39,11 +39,7 @@ from nemo_gym.eval.recovery.evidence import (
     JUDGE_JOB_JOURNAL_NAME,
     CollectedEvidence,
 )
-from nemo_gym.orchestration.api import (
-    NodePool,
-    SlurmComputeConfig,
-    SubmitConfig,
-)
+from nemo_gym.orchestration.api import NodePool, SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.connection import (
     Connection,
     get_connection,

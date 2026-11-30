@@ -497,7 +497,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     from rich.markup import escape
 
     from nemo_gym.config.config_types import ConfigError
-    from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
+    from nemo_gym.orchestration.api import SubmitConfig
+    from nemo_gym.orchestration.config_base import HOST_ENV_REFS
     from nemo_gym.orchestration.submit import is_inspectable, submit
 
     _reject_scratch_namespace_additions(overrides)

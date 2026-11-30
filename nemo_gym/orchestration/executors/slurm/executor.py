@@ -34,13 +34,8 @@ from nemo_gym import __version__
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
-from nemo_gym.orchestration.api import (
-    SAVED_CONFIG,
-    DeclarativeServiceConfig,
-    SlurmComputeConfig,
-    SubmitConfig,
-    VllmPDServiceConfig,
-)
+from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
+from nemo_gym.orchestration.config_base import SAVED_CONFIG
 from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOperationError
 from nemo_gym.orchestration.executors.capabilities import Inspectable, LogReadable, Resubmittable, Terminable
 from nemo_gym.orchestration.executors.connection import (
@@ -102,6 +97,7 @@ from nemo_gym.orchestration.jobs import (
 )
 from nemo_gym.orchestration.plan import Plan
 from nemo_gym.orchestration.planner import plan_slurm
+from nemo_gym.orchestration.services import DeclarativeServiceConfig, VllmPDServiceConfig
 from nemo_gym.utils.gym_commit import installed_gym_commit
 
 

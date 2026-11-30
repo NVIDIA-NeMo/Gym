@@ -20,7 +20,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.orchestration.api import HOST_ENV_REFS, SAVED_CONFIG, SubmitConfig
+from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.config_base import HOST_ENV_REFS, SAVED_CONFIG
 from nemo_gym.orchestration.deprecations import DEPRECATIONS, translate_deprecated
 
 

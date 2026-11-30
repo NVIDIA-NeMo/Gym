@@ -21,17 +21,15 @@ Executors render a plan and never size anything from a service type.
 
 import warnings
 
-from nemo_gym.orchestration.api import (
-    NodePool,
+from nemo_gym.orchestration.api import NodePool, SlurmComputeConfig, SubmitConfig
+from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME, otel_active
+from nemo_gym.orchestration.plan import Plan, PlannedComponent
+from nemo_gym.orchestration.services import (
     RayServiceConfig,
-    SlurmComputeConfig,
-    SubmitConfig,
     VllmPDServiceConfig,
     VllmServiceConfig,
     walk_components,
 )
-from nemo_gym.orchestration.executors.otel import COLLECTOR_SERVICE_NAME, otel_active
-from nemo_gym.orchestration.plan import Plan, PlannedComponent
 
 
 DRIVER_COMPONENT = "driver"
