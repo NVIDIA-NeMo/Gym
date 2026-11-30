@@ -6,7 +6,9 @@ integration_profile: custom-gym-verifier
 domain: other
 description: PerceptionBench short-answer VQA across ten atomic visual-perception capabilities
   (3,000 items), graded 0/1 by an LLM judge against reference answers.
-modality: image
+modality:
+- text
+- image
 licensing: Apache-2.0 AND CC-BY-NC-4.0
 authors:
 - hk1510

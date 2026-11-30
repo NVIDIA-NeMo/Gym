@@ -5,7 +5,9 @@ kind: benchmark
 integration_profile: custom-gym-agent-loop
 domain: games
 description: Deterministic gym_v adapter qualification tasks, not a published leaderboard suite.
-modality: multimodal
+modality:
+- text
+- image
 licensing: Apache-2.0
 authors:
   - Aroshan Ghias
