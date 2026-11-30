@@ -15,8 +15,20 @@ authors:
 - Tuomas Rintamaki
 maintainers:
 - trintamaki
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- data_analysis
+- data_analysis/data_visualization
+- reasoning
+- reasoning/quantitative_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+- coding
+- coding/code_generation
+domains:
+- data_science
 primary_metric: pass@1[avg-of-10]/all_pass
 requirements:
   gpu: false

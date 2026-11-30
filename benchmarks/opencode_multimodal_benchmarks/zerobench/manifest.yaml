@@ -15,8 +15,16 @@ authors:
 - NVIDIA NeMo Gym contributors
 maintainers:
 - katerynaCh
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/spatial_temporal_reasoning
+- multimodal_input_understanding/cross_modal_understanding
+domains:
+- general
 primary_metric: accuracy
 requirements:
   gpu: false

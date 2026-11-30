@@ -15,8 +15,19 @@ authors:
   - Jeff Peng
 maintainers:
 - JeffPengCoder
-capabilities: unknown
-domains: unknown
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/browser_and_web_tasks
+- tool_and_computer_use/env_feedback_interpretation
+- tool_and_computer_use/multi_step_tool_use
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+domains:
+- retail_ecommerce
+- general
 primary_metric: mean/reward
 requirements:
   gpu: false

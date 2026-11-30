@@ -15,8 +15,19 @@ authors:
 - NVIDIA
 maintainers:
 - bpritam14
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- tool_and_computer_use
+- tool_and_computer_use/web_search
+- tool_and_computer_use/multi_step_tool_use
+- coding
+- coding/code_generation
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+domains:
+- general
 primary_metric: agentvista/mean_score
 requirements:
   gpu: false

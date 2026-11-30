@@ -13,8 +13,19 @@ licensing: LicenseRef-NVIDIA-Evaluation-Dataset-License-Agreement
 authors: [Julien Veron Vialard]
 maintainers:
 - jveronvialard
-capabilities: unknown
-domains: unknown
+capabilities:
+- safety
+- safety/epistemic_and_autonomy_safety
+- human_ai_interaction
+- human_ai_interaction/other_dialogues
+- knowledge
+- knowledge/factual_knowledge
+- multilingual_and_multicultural
+- multilingual_and_multicultural/language_consistency
+- context_management
+- context_management/constraint_preservation
+domains:
+- artificial_intelligence
 primary_metric: mean/reward
 requirements:
   gpu: false

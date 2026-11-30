@@ -14,8 +14,17 @@ authors:
 - Guo Chen
 maintainers:
 - cg1177
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/scene_understanding
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
 primary_metric: Video_MME_v2_agentic/nonlinear_score
 requirements:
   gpu: false

@@ -15,8 +15,20 @@ authors:
   - Frederic Lafrance
 maintainers:
 - lafrancef
-capabilities: unknown
-domains: unknown
+capabilities:
+- coding
+- coding/repository_coding
+- coding/code_editing
+- coding/debugging_and_testing
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- human_ai_interaction
+- human_ai_interaction/human_in_the_loop_communication
+- human_ai_interaction/clarification_and_assumption_management
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+domains:
+- computer_science
 primary_metric: unknown
 requirements:
   gpu: false

@@ -13,8 +13,19 @@ authors:
 - Fuxiao Liu
 maintainers:
 - yfw
-capabilities: unknown
-domains: unknown
+capabilities:
+- coding
+- coding/code_generation
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- multimodal_generation_and_editing
+- multimodal_generation_and_editing/design_and_3d_generation_and_editing
+- data_analysis
+- data_analysis/data_visualization
+domains:
+- computer_science
+- arts_design
 requirements:
   gpu: false
   network: allowlist

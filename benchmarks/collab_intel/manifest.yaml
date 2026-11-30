@@ -12,8 +12,21 @@ authors:
 - cmunley1
 maintainers:
 - cmunley1
-capabilities: unknown
-domains: unknown
+capabilities:
+- human_ai_interaction
+- human_ai_interaction/human_in_the_loop_communication
+- reasoning
+- reasoning/social_reasoning
+- safety
+- safety/epistemic_and_autonomy_safety
+- safety/agentic_action_safety
+- multi_agent_orchestration
+- multi_agent_orchestration/failure_containment
+- coding
+- coding/code_generation
+domains:
+- business_management
+- computer_science
 primary_metric: collab_intel/score
 requirements:
   gpu: false

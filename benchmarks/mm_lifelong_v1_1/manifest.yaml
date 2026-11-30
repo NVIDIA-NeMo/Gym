@@ -14,8 +14,18 @@ authors:
 - Guo Chen
 maintainers:
 - cg1177
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/scene_understanding
+- retrieval_and_grounding
+- retrieval_and_grounding/long_context_learning
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- writing_and_editing
+- writing_and_editing/general_qa
+domains:
+- general
 primary_metric: mean/rubric_score
 requirements:
   gpu: false

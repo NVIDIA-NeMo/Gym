@@ -16,8 +16,20 @@ authors:
 - NVIDIA NeMo Gym contributors
 maintainers:
 - gerryche123
-capabilities: unknown
-domains: unknown
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- coding
+- coding/code_generation
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+- reasoning
+- reasoning/quantitative_reasoning
+domains:
+- general
+- mathematics
 requirements:
   gpu: false
   network: allowlist

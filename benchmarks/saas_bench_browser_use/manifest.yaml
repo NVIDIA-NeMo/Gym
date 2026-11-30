@@ -13,8 +13,16 @@ authors:
 - SaaS-Bench Authors
 maintainers:
 - bpritam14
-capabilities: unknown
-domains: unknown
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/browser_and_web_tasks
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+- planning_and_autonomy/task_planning
+domains:
+- business_management
 primary_metric: unknown
 requirements:
   gpu: false

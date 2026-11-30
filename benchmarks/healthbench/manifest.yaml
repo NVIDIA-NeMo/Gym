@@ -14,8 +14,19 @@ authors:
 - cparisien
 maintainers:
 - jin-nvidia
-capabilities: unknown
-domains: unknown
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- safety
+- safety/high_risk_domain_safety
+- knowledge/knowledge_uncertainty
+- human_ai_interaction
+- human_ai_interaction/clarification_and_assumption_management
+- human_ai_interaction/empathic_and_supportive_dialogue
+- writing_and_editing
+- writing_and_editing/general_qa
+domains:
+- medicine
 primary_metric: overall_score
 requirements:
   gpu: false
