@@ -55,6 +55,8 @@ set -xeuo pipefail
 # Hardlink, not clone to save space
 export UV_LINK_MODE=hardlink
 
+uv self update
+
 uv pip install --system fastokens==0.3.1
 
 apt-get update
