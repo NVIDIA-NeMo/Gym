@@ -30,7 +30,13 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.models import BaseResponsesAPIModelConfig, Body, SimpleResponsesAPIModel
+from nemo_gym.models import (
+    BaseResponsesAPIModelConfig,
+    Body,
+    NamespaceMap,
+    SimpleResponsesAPIModel,
+    sanitize_streaming_responses_body,
+)
 from nemo_gym.telemetry import MeteredSemaphore
 from responses_api_models.openai_model.provider_refusals import provider_refusal, refusal_response
 
@@ -292,6 +298,15 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
 
 class SimpleModelServer(SimpleResponsesAPIModel):
     config: SimpleModelServerConfig
+
+    def _sanitize_streaming_responses_body(self, body: dict) -> tuple[dict, NamespaceMap]:
+        """Preserve carrier custom tools for the Responses backend under the configured drop policy."""
+        return sanitize_streaming_responses_body(
+            body,
+            drop_custom_tools=self.config.drop_custom_tools,
+            drop_hosted_tools=self.config.drop_hosted_tools,
+            hoist_carrier_custom_tools=True,
+        )
 
     def _upstream_body(self, body: BaseModel) -> Dict[str, Any]:
         """extra_body, then the caller's fields, then request_overrides; the model is always the configured one."""

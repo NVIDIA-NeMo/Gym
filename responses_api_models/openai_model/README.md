@@ -2,6 +2,14 @@
 
 OpenAI-compatible model server using Gym's shared HTTP client.
 
+## Streaming harness tools
+
+The Responses route preserves custom tools declared in `additional_tools` input items,
+including Codex's `functions.exec`. Gym forwards their definitions in `tools`, restores
+namespaces on returned calls, and keeps their identity when the client replays tool results.
+No `function_bridge` setting is needed for a Responses backend. Explicit
+`drop_custom_tools` and `drop_hosted_tools` settings still apply.
+
 ## HTTP retries
 
 HTTP 404 and 408 are retryable by default, alongside the existing transient

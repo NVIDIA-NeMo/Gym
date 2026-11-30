@@ -51,9 +51,11 @@ if TYPE_CHECKING:
         start_model_execution,
     )
     from nemo_gym.models.responses_streaming import (
+        NamespaceMap,
         flatten_namespace_tools,
         is_responses_lifecycle_chunk,
         restore_namespace_tool_calls,
+        sanitize_streaming_responses_body,
         synthesize_responses_sse,
     )
     from nemo_gym.models.token_capture.external_capture import (
@@ -75,6 +77,8 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "NamespaceMap": "responses_streaming",
+    "sanitize_streaming_responses_body": "responses_streaming",
     "AnthropicConverter": "anthropic_converter",
     "BaseResponsesAPIModelConfig": "base_responses_api_model",
     "Body": "base_responses_api_model",

@@ -104,6 +104,72 @@ class TestApp:
     async def test_sanity(self) -> None:
         self._setup_server()
 
+    def test_code_mode_custom_tool_and_continuation(self) -> None:
+        server = self._setup_server()
+        tool = {"type": "custom", "name": "exec", "format": {"type": "text"}}
+        call = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_1",
+            "name": "functions__exec",
+            "input": "await tools.apply_patch('synthetic patch')",
+        }
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(return_value={**_response_data(), "output": [call]})
+        body = {
+            "model": "openai/openai/synthetic",
+            "stream": True,
+            "reasoning": {"effort": "xhigh"},
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "functions", "tools": [tool]}]},
+                {"type": "message", "role": "user", "content": "Edit a file."},
+            ],
+        }
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post("/v1/responses", json=body)
+            assert response.status_code == 200
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            returned = events[-1]["response"]["output"][0]
+            assert (returned["namespace"], returned["name"], returned["input"]) == ("functions", "exec", call["input"])
+            forwarded = server._client.create_response.call_args.kwargs
+            assert forwarded["tools"] == [{**tool, "name": "functions__exec"}]
+            assert forwarded["reasoning"]["effort"] == "xhigh"
+            body["input"].extend(
+                [
+                    returned,
+                    {"type": "custom_tool_call_output", "call_id": "call_1", "output": "patched"},
+                ]
+            )
+            assert client.post("/v1/responses", json=body).status_code == 200
+        replay = server._client.create_response.call_args.kwargs["input"]
+        assert replay[-2]["name"] == "functions__exec" and "namespace" not in replay[-2]
+        assert replay[-1]["output"] == "patched"
+
+    @pytest.mark.parametrize("drop_custom,drop_hosted", [(True, False), (False, True), (True, True)])
+    def test_code_mode_respects_explicit_tool_drop_policy(self, drop_custom: bool, drop_hosted: bool) -> None:
+        server = self._setup_server(drop_custom_tools=drop_custom, drop_hosted_tools=drop_hosted)
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_response = AsyncMock(return_value=_response_data())
+        custom = {"type": "custom", "name": "exec", "format": {"type": "text"}}
+        hosted = {"type": "web_search"}
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "stream": True,
+                    "tools": [hosted],
+                    "input": [
+                        {"type": "additional_tools", "tools": [custom]},
+                        {"role": "user", "content": "Answer the question."},
+                    ],
+                },
+            )
+        assert response.status_code == 200
+        forwarded = server._client.create_response.call_args.kwargs
+        assert forwarded.get("tools", []) == ([hosted] if not drop_hosted else []) + (
+            [custom] if not drop_custom else []
+        )
+
     async def test_session_key_headers_reach_the_upstream_client(self):
         assert self._setup_server(session_key_headers=["X-Session"])._client.session_key_headers == ["X-Session"]
         assert self._setup_server()._client.session_key_headers == []
