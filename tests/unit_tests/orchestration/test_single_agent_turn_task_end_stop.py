@@ -9,15 +9,18 @@ from typing import Any
 
 import orjson
 import pytest
-from aiohttp import ClientResponseError
+from aiohttp import ClientResponseError, web
+from aiohttp.test_utils import TestServer as HTTPTestServer
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict
 
 import environment_servers.single_agent_turn.app as single_agent_turn_app
 from environment_servers.single_agent_turn.app import (
+    SessionHandles,
     SingleAgentTurnEnvironmentServer,
     SingleAgentTurnEnvironmentServerConfig,
 )
+from nemo_gym.client import http_client
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.config.global_config import ROLLOUT_STOP_AGENT_TYPES
@@ -103,7 +106,7 @@ class _Client(ServerClient):
 
     The task has ended from the waiting read numbered ``ends_at_read`` on; ``waiting_reply`` answers the waiting reads
     instead, and ``first_reply`` the first read, made before the run. The stop answers ``stop_status`` (with
-    ``stopped: stop_stopped``) after ``stop_delay`` seconds, and ends the run unless ``stop_ends_run`` is false; with
+    ``stopped: stop_stopped``) after release if requested, and ends the run unless ``stop_ends_run`` is false; with
     ``release_ends_run`` the release ends it. ``events`` keeps the order of the calls and of the activation's answer,
     ``control`` the calls sent over the reserved control pool, and ``verified`` the bodies ``/verify`` got.
     """
@@ -121,7 +124,8 @@ class _Client(ServerClient):
     waiting_reply: Any = None
     first_reply: Any = None
     stop_stopped: bool = True
-    stop_delay: float = 0.0
+    stop_waits_for_release: bool = False
+    release_status: int = 200
     run_ended: Any = None
     read_times: list[float] = []
     control: list[str] = []
@@ -145,8 +149,8 @@ class _Client(ServerClient):
             return _Response(_reply())
         if url_path == STOP_PATH:
             self.stops.append(body)
-            if self.stop_delay:
-                await asyncio.sleep(self.stop_delay)
+            if self.stop_waits_for_release:
+                await self.run_ended.wait()
                 self.events.append("stop answered")
             if self.stop_status != 200:
                 if self.stop_status == 404:
@@ -159,6 +163,8 @@ class _Client(ServerClient):
             assert kwargs.get("cookies") == {"resources": "seeded"}
             if self.release_ends_run:
                 self.run_ended.set()
+            if self.release_status != 200:
+                return _ErrorResponse(self.release_status, b'{"detail": "release failed"}')
             return _Response({"released": True})
         if url_path == "/v1/agent_sessions/close":
             return _Response({"agent_session_id": body["agent_session_id"]})
@@ -225,18 +231,6 @@ def _fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(single_agent_turn_app, "TASK_STATE_POLL_SECONDS", 0.01)
 
 
-class _TimedEvents(list):
-    """The events, with the time each was first seen."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.times: dict[str, float] = {}
-
-    def append(self, event: str) -> None:
-        self.times.setdefault(event, asyncio.get_running_loop().time())
-        super().append(event)
-
-
 def _index(events: list[str], event: str) -> int:
     return events.index(event)
 
@@ -263,6 +257,76 @@ async def test_the_run_is_stopped_once_its_task_has_ended_and_the_call_released_
     # The stop and the release never wait for a connection that the running activation holds.
     assert client.control == [f"POST {STOP_PATH}", f"POST {RESOURCES_TASK_STATE_RELEASE_PATH}"]
     assert "ng_task_end_stop" not in client.verified[0]["response"]["metadata"]
+
+
+async def test_task_end_can_stop_a_run_holding_the_only_data_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    running, stopped = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def activate(request: web.Request) -> web.Response:
+        running.set()
+        await stopped.wait()
+        return web.json_response(_reply())
+
+    async def task_state(request: web.Request) -> web.Response:
+        if "wait_s" in request.query:
+            await running.wait()
+            events.append("task ended")
+            return web.json_response({"task_ended": True})
+        response = web.json_response({"task_ended": False})
+        response.force_close()
+        return response
+
+    async def stop(request: web.Request) -> web.Response:
+        events.append("stop")
+        stopped.set()
+        return web.json_response({"rollout_id": "rollout-a2", "stopped": True})
+
+    async def release(request: web.Request) -> web.Response:
+        events.append("release")
+        return web.json_response({"released": True})
+
+    agent, resources = web.Application(), web.Application()
+    agent.router.add_post(ACTIVATION_PATH, activate)
+    agent.router.add_post(STOP_PATH, stop)
+    resources.router.add_get(RESOURCES_TASK_STATE_PATH, task_state)
+    resources.router.add_post(RESOURCES_TASK_STATE_RELEASE_PATH, release)
+    for name in (
+        "_GLOBAL_AIOHTTP_CLIENT",
+        "_GLOBAL_AIOHTTP_CLIENT_LOOP",
+        "_GLOBAL_AIOHTTP_CONTROL_CLIENT",
+        "_GLOBAL_AIOHTTP_CLIENT_CONFIG",
+    ):
+        monkeypatch.setattr(http_client, name, None)
+    monkeypatch.setattr(http_client, "_GLOBAL_AIOHTTP_LONG_POLL_CLIENT", None, raising=False)
+    async with HTTPTestServer(agent) as agent_http, HTTPTestServer(resources) as resources_http:
+        server, fixture_client = _server()
+        config = fixture_client.global_config_dict
+        config.agent.responses_api_agents.codex_agent.update({"host": agent_http.host, "port": agent_http.port})
+        config.resources.resources_servers.officeenv.update({"host": resources_http.host, "port": resources_http.port})
+        server.server_client = ServerClient(
+            head_server_config=fixture_client.head_server_config, global_config_dict=config
+        )
+        http_client.set_global_aiohttp_client(
+            http_client.GlobalAIOHTTPAsyncClientConfig(
+                global_aiohttp_connector_limit=1,
+                global_aiohttp_connector_limit_per_host=1,
+                global_aiohttp_control_connector_limit=1,
+                global_aiohttp_control_connector_limit_per_host=1,
+            )
+        )
+        try:
+            episode = _request()
+            async with asyncio.timeout(3):
+                result = await server._run_to_task_end(
+                    episode, SessionHandles.new(), episode.task.task_input.responses_create_params
+                )
+            assert result.status == "completed"
+            assert events == ["task ended", "stop", "release"]
+        finally:
+            running.set()
+            stopped.set()
+            await http_client.close_global_aiohttp_client()
 
 
 @pytest.mark.parametrize(
@@ -371,16 +435,29 @@ async def test_the_call_is_released_after_the_stop_bound_when_the_run_goes_on(mo
 
 
 async def test_the_stop_bound_counts_from_the_time_the_stop_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A stop that answers only after the bound leaves no more time to wait for the run.
     monkeypatch.setattr(single_agent_turn_app, "RUN_STOP_WAIT_SECONDS", 0.05)
-    server, client = _server(stop_ends_run=False, release_ends_run=True, stop_delay=0.2)
-    events = _TimedEvents()
-    object.__setattr__(client, "events", events)
+    server, client = _server(stop_ends_run=False, release_ends_run=True, stop_waits_for_release=True)
+
+    # A stop that cannot answer until release used to hold the episode forever.
+    async with asyncio.timeout(2):
+        result = await server.run_request(_request())
+
+    assert result.failure is None
+    assert client.verified[0]["response"]["metadata"]["ng_task_end_stop"] == "unconfirmed"
+    assert "stop answered" not in client.events
+    assert client.events.count(f"POST {RESOURCES_TASK_STATE_RELEASE_PATH}") == 1
+    assert _index(client.events, f"POST {STOP_PATH}") < _index(
+        client.events, f"POST {RESOURCES_TASK_STATE_RELEASE_PATH}"
+    )
+
+
+async def test_failed_release_is_logged_and_the_completed_run_is_verified(caplog: pytest.LogCaptureFixture) -> None:
+    server, client = _server(release_status=500)
 
     result = await server.run_request(_request())
 
-    assert result.failure is None
-    assert events.times[f"POST {RESOURCES_TASK_STATE_RELEASE_PATH}"] - events.times["stop answered"] < 0.03
+    assert "Could not release the task end of resources session" in caplog.text
+    assert result.failure is None and result.result.reward == 1.0
 
 
 async def test_a_run_the_stop_did_not_stop_is_still_waited_for_before_the_release() -> None:

@@ -890,18 +890,19 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             await asyncio.wait({activation, watcher}, return_when=asyncio.FIRST_COMPLETED)
             if not activation.done() and watcher.result():
                 try:
-                    loop = asyncio.get_running_loop()
-                    deadline = loop.time() + RUN_STOP_WAIT_SECONDS
-                    if await self._stop_run(request):
-                        await asyncio.wait({activation}, timeout=max(0.0, deadline - loop.time()))
-                        unconfirmed = not activation.done()
-                        if unconfirmed:
-                            LOGGER.warning(
-                                "The run of rollout %s still runs %ss after its stop was sent; the call that ended its "
-                                "task is answered anyway, so the run may go on",
-                                request.episode_id.capture_key,
-                                RUN_STOP_WAIT_SECONDS,
-                            )
+                    async with asyncio.timeout(RUN_STOP_WAIT_SECONDS):
+                        if await self._stop_run(request):
+                            # Cancelling this wait at the deadline must leave the activation alive to return its reply.
+                            await asyncio.wait({activation})
+                except TimeoutError:
+                    unconfirmed = not activation.done()
+                    if unconfirmed:
+                        LOGGER.warning(
+                            "The run of rollout %s still runs %ss after its stop was sent; the call that ended its "
+                            "task is answered anyway, so the run may go on",
+                            request.episode_id.capture_key,
+                            RUN_STOP_WAIT_SECONDS,
+                        )
                 finally:
                     released = True
                     await self._release_task_end(handles)
@@ -974,7 +975,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 cookies=handles.resources_cookies,
                 _control=True,
             )
-            await release_http_response.read()
+            content = await release_http_response.read()
+            await raise_boundary_failure(release_http_response, content=content)
         except Exception:
             LOGGER.warning(
                 "Could not release the task end of resources session %s", handles.resources_session_id, exc_info=True
@@ -998,6 +1000,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 server_name=self.config.resources_server.name,
                 url_path=RESOURCES_TASK_STATE_PATH,
                 cookies=handles.resources_cookies,
+                **({"_long_poll": True} if watch else {}),
                 **({"params": query} if query else {}),
             )
             content = await state_http_response.read()
