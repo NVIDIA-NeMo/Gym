@@ -34,7 +34,7 @@ EXTERNAL_CREDENTIALS = {
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
         {
             "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
-            "PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY",
+            "MEMBERSHIP_APP_PRIVATE_KEY": "GYM_PR_APP_PRIVATE_KEY",
         },
     ),
     ".github/workflows/request-nvskills-ci.yml": (
@@ -124,11 +124,10 @@ def test_workflow_credentials() -> None:
     assert not violations, "\n".join(violations)
 
 
-def test_reviewer_workflows_use_the_protected_app() -> None:
-    """Keep reviewer and membership signing in the shared protected workflows."""
+def test_reviewer_workflow_uses_the_protected_app() -> None:
+    """Use the protected App after checking the reviewer handoff."""
     workflows = ROOT / ".github/workflows"
     reviewers = yaml.load((workflows / "suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    membership = yaml.load((workflows / "validate-codeowners-membership.yml").read_text(), Loader=yaml.BaseLoader)
     ci_name = yaml.load((workflows / "cicd-main.yml").read_text(), Loader=yaml.BaseLoader)["name"]
     assert set(reviewers["on"]) == {"workflow_run", "workflow_dispatch"}
     assert reviewers["on"]["workflow_run"] == {
@@ -158,17 +157,32 @@ def test_reviewer_workflows_use_the_protected_app() -> None:
         "group": "${{ github.workflow }}-${{ inputs.pr_number || format('refs/heads/{0}', github.event.workflow_run.head_branch) }}",
         "cancel-in-progress": "true",
     }
-    assert set(membership["on"]) == {"schedule", "workflow_dispatch"}
-    for workflow, name in [(reviewers, "suggest-reviewers"), (membership, "validate-codeowners-membership")]:
-        assert (
-            workflow["jobs"][name]["secrets"]["PR_AUTOMATION_SIGNING_KEY"]
-            == "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}"
-        )
-    assert reviewers["jobs"]["suggest-reviewers"]["with"] == {
+    assert writer["secrets"] == {
+        "PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+        "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
+    }
+    assert writer["with"] == {
         "pr_number": "${{ inputs.pr_number }}",
         "protected-pr-app": "true",
     }
-    assert membership["jobs"]["validate-codeowners-membership"]["with"] == {"protected-pr-app": "true"}
+
+
+def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
+    """Check the membership dispatch, schedule and team and roster credentials."""
+    path = ROOT / ".github/workflows/validate-codeowners-membership.yml"
+    membership = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    assert membership["on"] == {"schedule": [{"cron": "0 13 * * *"}], "workflow_dispatch": ""}
+    job = membership["jobs"]["validate-codeowners-membership"]
+    assert job["uses"] == (
+        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
+        "@8bc6c61aee47c4f5642b43a392514f2a8e35c44a"
+    )
+    assert job["with"] == {"membership_app_id": "${{ vars.GYM_PR_APP_ID }}"}
+    assert job["secrets"] == {
+        "MEMBERSHIP_APP_PRIVATE_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
+        "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+        "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
+    }
 
 
 def test_guardwords_receives_only_its_catalog_deploy_key() -> None:

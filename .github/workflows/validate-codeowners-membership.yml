@@ -30,8 +30,8 @@ jobs:
   validate-codeowners-membership:
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@8bc6c61aee47c4f5642b43a392514f2a8e35c44a
     with:
-      protected-pr-app: true
+      membership_app_id: ${{ vars.GYM_PR_APP_ID }}
     secrets:
-      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
       ROSTER_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      MEMBERSHIP_APP_PRIVATE_KEY: ${{ secrets.GYM_PR_APP_PRIVATE_KEY }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
