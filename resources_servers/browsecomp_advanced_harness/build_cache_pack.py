@@ -300,6 +300,21 @@ def _load_entry(item):
     return h, "ok", (st.st_size, st.st_mtime_ns, len(raw), hashlib.sha256(raw).hexdigest(), blob, length)
 
 
+class PackedOnlyEntriesError(RuntimeError):
+    """A rebuild would drop entries the current pack holds but the flat tree no longer has."""
+
+
+def _packed_digests(idx_path):
+    """The 64-hex keys a published .idx lists, or None if there is none or it does not parse."""
+    try:
+        with open(idx_path, "rb") as f:
+            data = f.read()
+        count, _ = read_index_head(data[:INDEX_HEAD_SIZE], len(data), idx_path)
+    except (OSError, ValueError):
+        return None
+    return {RECORD.unpack_from(data, INDEX_HEAD_SIZE + i * REC_SIZE)[0].hex() for i in range(count)}
+
+
 def is_built(root, kind, ab):
     """True if the shard's manifest says built and its files are at the recorded sizes."""
     m = load_shard_manifest(root, kind, ab)
@@ -315,6 +330,17 @@ def build_shard(root, kind, ab, tmp_dir, pool=None):
     t_start = time.time()
     names, tmp_files, other_files, misplaced = list_flat_shard(root, kind, ab)
     t_listed = time.time()
+    # After `candidates` deletions, the pack holds the only copy of those entries. Packing the flat tree alone would
+    # drop them, and nothing could restore them. Refuse before any file changes; `unpack` brings them back first.
+    # A retry of an interrupted build finds no such entries: deletions follow `finalize`.
+    previous = _packed_digests(shard_paths(pack_root, kind, ab)[0])
+    if previous:
+        packed_only = sorted(previous - set(names))
+        if packed_only:
+            raise PackedOnlyEntriesError(
+                f"{shard_key(kind, ab)}: {len(packed_only)} packed entries have no flat file, for example "
+                f"{_relpath(kind, packed_only[0])}. Run `unpack` for this shard first, then rebuild."
+            )
 
     os.makedirs(tmp_dir, exist_ok=True)
     local_dat = os.path.join(tmp_dir, f"{kind}_{ab}.dat")
@@ -477,17 +503,22 @@ def _sample_check(root, kind, digest, flat_raw, reader):
     flat_cache, pack_cache = _verify_caches(root)
     pack_cache._pack = reader
     before = pack_cache.stats()
-    if not _same(flat_cache._read(kind, norm), pack_cache._read(kind, norm, count_pack_hit=True)):
+    flat_obj = flat_cache._read(kind, norm)
+    if not _same(flat_obj, pack_cache._read(kind, norm, count_pack_hit=True)):
         return "sample_read_mismatch"
-    served = 1
+    # An entry SearchCache rejects (for example `results` that is not a list) is a miss from both copies, so no
+    # pack hit is expected for it.
+    served = int(flat_obj is not None)
     if kind == "search" and normalize_query(norm) == norm:
-        if not _same(flat_cache.get_search(norm), pack_cache.get_search(norm)):
+        flat_get = flat_cache.get_search(norm)
+        if not _same(flat_get, pack_cache.get_search(norm)):
             return "sample_get_mismatch"
-        served += 1
+        served += int(flat_get is not None)
     elif kind == "browse" and normalize_url(norm) == norm:
-        if not _same(flat_cache.get_extract(norm), pack_cache.get_extract(norm)):
+        flat_get = flat_cache.get_extract(norm)
+        if not _same(flat_get, pack_cache.get_extract(norm)):
             return "sample_get_mismatch"
-        served += 1
+        served += int(flat_get is not None)
     after = pack_cache.stats()
     if (
         after[f"{kind}_pack_hits"] - before[f"{kind}_pack_hits"] != served
@@ -761,9 +792,11 @@ def candidates(root, shards, out):
 def unpack_shard(root, kind, ab, dry_run=False):
     """Recreate the shard's missing flat files from the pack (rollback). Returns counts.
 
-    Never replaces an existing flat file: each file is written to a temp name,
-    stamped with the manifest mtime and published with os.link, which fails
-    instead of overwriting when the name appeared meanwhile."""
+    Never replaces an existing flat file: each file is written to a staging file
+    created exclusively for it (unique even across nodes and containers that
+    share the root and reuse PIDs), stamped with the manifest mtime and published
+    with os.link, which fails instead of overwriting when the name appeared
+    meanwhile."""
     m = load_shard_manifest(root, kind, ab)
     if not m or not m.get("built"):
         raise RuntimeError(f"{shard_key(kind, ab)} is not built")
@@ -784,15 +817,19 @@ def unpack_shard(root, kind, ab, dry_run=False):
                 counts["would_restore"] += 1
                 continue
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = f"{path}.{os.getpid()}.unpack.tmp"
-            with open(tmp, "wb") as f:
-                f.write(raw)
-            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+            # A per-write random suffix, created exclusively: PIDs repeat across nodes and containers sharing one
+            # root, and a shared staging file could be truncated under another restore.
+            tmp = f"{path}.{uuid.uuid4().hex}.unpack.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             try:
-                os.link(tmp, path)
-                counts["restored"] += 1
-            except FileExistsError:
-                counts["present"] += 1
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                os.utime(tmp, ns=(mtime_ns, mtime_ns))
+                try:
+                    os.link(tmp, path)
+                    counts["restored"] += 1
+                except FileExistsError:
+                    counts["present"] += 1
             finally:
                 os.unlink(tmp)
     finally:
@@ -812,21 +849,30 @@ def _cmd_build(args):
     shards = _selected(args)
     tmp_dir = args.tmp_dir or os.path.join(tempfile.gettempdir(), f"bcpack-{socket.gethostname()}-{os.getpid()}")
     built = skipped = 0
+    refused = []
     with _pool(args.workers) as pool:
         for kind, ab in shards:
             if not args.force and is_built(args.cache_root, kind, ab):
                 skipped += 1
                 print(json.dumps({"kind": kind, "ab": ab, "status": "already_built"}), flush=True)
                 continue
-            m = build_shard(args.cache_root, kind, ab, tmp_dir, pool=pool)
+            try:
+                m = build_shard(args.cache_root, kind, ab, tmp_dir, pool=pool)
+            except PackedOnlyEntriesError as e:
+                refused.append(shard_key(kind, ab))
+                print(json.dumps({"kind": kind, "ab": ab, "status": "refused", "detail": str(e)}), flush=True)
+                continue
             built += 1
             print(json.dumps(_brief(m)), flush=True)
     try:
         os.rmdir(tmp_dir)
     except OSError:
         pass
-    print(f"build: {built} shard(s) built, {skipped} already built, of {len(shards)} selected", flush=True)
-    return 0
+    print(
+        f"build: {built} shard(s) built, {skipped} already built, {len(refused)} refused, of {len(shards)} selected",
+        flush=True,
+    )
+    return 1 if refused else 0
 
 
 def _cmd_verify(args):

@@ -67,6 +67,7 @@ _HEAD_BYTES = 8192
 # inflate to more than _HEAD_BYTES.
 _PACK_PREFIX_BYTES = 4096
 _NORM_RE = re.compile(r'"norm":\s*"((?:[^"\\]|\\.)*)"')
+_FLAT_NAME_RE = re.compile(r"^[0-9a-f]{64}\.json$")
 
 
 def _norm_in_head(head):
@@ -142,10 +143,15 @@ def _scan_shard(task):
     """(norms, counts) of one shard: the flat files under search/<ab>/, then the packed entries without one."""
     cache_root, ab, pack_root = task
     norms, flat_names, counts = [], set(), Counter()
-    for dirpath, _, fnames in os.walk(os.path.join(cache_root, "search", ab)):
+    shard_dir = os.path.join(cache_root, "search", ab)
+    for dirpath, _, fnames in os.walk(shard_dir):
+        cd = os.path.relpath(dirpath, shard_dir)
         for fname in fnames:
             if fname.endswith(".json"):
-                flat_names.add(fname[: -len(".json")])
+                # Only a file at its canonical <ab>/<cd>/<digest>.json is what SearchCache reads before the pack, so
+                # only that one hides the packed copy. A misplaced copy elsewhere does not.
+                if _FLAT_NAME_RE.match(fname) and fname[:2] == ab and fname[2:4] == cd:
+                    flat_names.add(fname[: -len(".json")])
                 norm = _extract_norm(os.path.join(dirpath, fname))
                 if norm:
                     norms.append(norm)

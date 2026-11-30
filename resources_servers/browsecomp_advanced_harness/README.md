@@ -161,7 +161,8 @@ server restart. Right before you delete each file, make sure that it still has t
 
 To roll back, run `unpack`, which recreates the missing flat files. Then move `MANIFEST.json` aside and restart the
 servers. Rebuild a finalized pack between runs: stop the servers that read this root first, since they check the
-pack's file sizes only at startup.
+pack's file sizes only at startup. After deleting flat files, run `unpack` before you rebuild. `build` refuses a shard
+whose pack holds entries that have no flat file, because a rebuild from the flat files alone would drop them.
 
 ## Sessions
 

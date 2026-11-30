@@ -248,6 +248,19 @@ class TestPackEnabling:
         assert cache._pack is None and cache.stats()["pack_errors"] == 0
 
 
+class TestPackClose:
+    @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="counts descriptors through /proc")
+    def test_close_returns_the_pack_descriptors(self, packed_root) -> None:
+        _drop_flats(packed_root)
+        baseline = len(os.listdir("/proc/self/fd"))
+        for _ in range(4):
+            with SearchCache(packed_root) as cache:
+                assert cache.get_search("small query") == ("tavily", SMALL)  # opens one shard's .idx and .dat
+            cache.close()  # idempotent
+            assert cache.get_search("small query") is None  # a closed cache no longer reads the pack
+        assert len(os.listdir("/proc/self/fd")) == baseline
+
+
 class TestPackWithCacheFeatures:
     def test_read_only_serves_pack_and_writes_nothing(self, packed_root) -> None:
         _drop_flats(packed_root)
@@ -336,6 +349,29 @@ class TestPackWithCacheFeatures:
         assert n == 1
         assert counts == {"prefix": 0, "full": 1, "skipped_flat": 0, "unreadable": 0}
         assert open(os.path.join(root, "index", "search_norms.txt")).read() == normalize_query(long_query) + "\n"
+
+    def test_index_rebuild_a_misplaced_copy_does_not_hide_a_packed_norm(self, packed_root, capsys) -> None:
+        """SearchCache never reads <ab>/zz/<digest>.json, so the packed copy is the one it serves."""
+        _drop_flats(packed_root)
+        name = os.path.basename(_flat(packed_root, "search", "small query"))
+        misplaced = os.path.join(packed_root, "search", name[:2], "zz", name)
+        os.makedirs(os.path.dirname(misplaced))
+        with open(misplaced, "w") as f:
+            f.write("not json")
+        n, counts = self._rebuild(packed_root, capsys)
+        assert n == 3
+        assert counts == {"prefix": 3, "full": 0, "skipped_flat": 0, "unreadable": 0}
+
+    def test_index_rebuild_a_corrupt_canonical_file_still_hides_the_packed_copy(self, packed_root, capsys) -> None:
+        """Flat first: SearchCache reads the corrupt file as a miss and never falls back to the pack."""
+        _drop_flats(packed_root)
+        path = _flat(packed_root, "search", "small query")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("not json")
+        n, counts = self._rebuild(packed_root, capsys)
+        assert n == 2
+        assert counts == {"prefix": 2, "full": 0, "skipped_flat": 1, "unreadable": 0}
 
     def test_concurrent_reads(self, tmp_path, stage, monkeypatch) -> None:
         root = str(tmp_path / "cache")
@@ -482,6 +518,33 @@ class TestBuild:
         cache = SearchCache(root)
         assert all(cache.get_search(f"q{i}") == ("tavily", SMALL) for i in range(40))
 
+    def test_a_rebuild_refuses_to_drop_packed_only_entries(self, packed_root, stage, capsys) -> None:
+        """After a deletion the pack holds the only copy: a forced rebuild refuses that shard and leaves it as it was,
+        and after `unpack` the rebuild keeps both the restored entry and a new flat one."""
+        pruned = _flat(packed_root, "search", "small query")
+        ab = os.path.basename(pruned)[:2]
+        pack_root = scp.pack_root_of(packed_root)
+        shard_files = [*scp.shard_paths(pack_root, "search", ab), scp.shard_manifest_path(pack_root, "search", ab)]
+        before = [open(p, "rb").read() for p in shard_files]
+        os.remove(pruned)
+        SearchCache(packed_root).put_search("a new query", SMALL, provider="exa")
+        manifest = os.path.join(pack_root, scp.MANIFEST)
+        os.rename(manifest, manifest + ".aside")
+
+        assert bcp.main(["build", packed_root, "--force", "--workers", "1", "--tmp-dir", stage]) == 1
+        out = capsys.readouterr().out
+        assert '"status": "refused"' in out and "Run `unpack` for this shard first" in out
+        assert [open(p, "rb").read() for p in shard_files] == before
+
+        assert bcp.unpack_shard(packed_root, "search", ab)["restored"] == 1
+        assert bcp.main(["build", packed_root, "--force", "--workers", "1", "--tmp-dir", stage]) == 0
+        assert bcp.main(["verify", packed_root, "--workers", "1"]) == 0
+        assert bcp.finalize(packed_root)[1] == []
+        _drop_flats(packed_root)
+        cache = SearchCache(packed_root)
+        assert cache.get_search("small query") == ("tavily", SMALL)
+        assert cache.get_search("a new query") == ("exa", SMALL)
+
     def test_force_rebuild_retires_verified_manifest(self, tmp_path, stage) -> None:
         root = str(tmp_path / "cache")
         SearchCache(root).put_search("q", SMALL, provider="tavily")
@@ -553,6 +616,30 @@ class TestVerifyAndFinalize:
             f.write(b"x")
         n, skipped = bcp.candidates(root, scp.all_shards(), io.StringIO())
         assert n == 0 and f"search/{ab}" in skipped
+
+    def test_entries_searchcache_rejects_stay_misses_and_do_not_block_finalize(self, tmp_path, stage) -> None:
+        """Correctly keyed entries whose shape SearchCache rejects are a miss from the flat file and from the pack."""
+        root = str(tmp_path / "cache")
+        SearchCache(root).put_search("good query", SMALL, provider="tavily")
+        rejected = [
+            ("search", "q", {"query": "q", "norm": "q", "provider": "tavily", "results": {}}),
+            ("browse", "https://x.com/b", {"url": "https://x.com/b", "norm": "https://x.com/b", "content": []}),
+        ]
+        for kind, norm, obj in rejected:
+            path = _flat(root, kind, norm)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                json.dump(obj, f)
+        for kind, ab in scp.all_shards():
+            bcp.build_shard(root, kind, ab, stage)
+        for kind, ab in scp.all_shards():
+            r = bcp.verify_shard(root, kind, ab)
+            assert r["verified"], r["failures"]
+        assert bcp.finalize(root)[1] == []
+        _drop_flats(root)
+        cache = SearchCache(root)
+        assert cache.get_search("q") is None and cache.get_extract("https://x.com/b") is None
+        assert cache.get_search("good query") == ("tavily", SMALL)
 
     def test_corrupt_dat_fails_verify_and_blocks_finalize(self, tmp_path, stage) -> None:
         root = str(tmp_path / "cache")
@@ -650,6 +737,20 @@ class TestUnpack:
             assert open(paths[q], "rb").read() == raw
             assert os.stat(paths[q]).st_mtime_ns == mtime_ns  # matches the manifest again
         assert not [p for p in _tree(packed_root) if p.endswith(".tmp")]
+
+    def test_unpack_never_shares_a_staging_file_with_another_restore(self, packed_root) -> None:
+        """Another node or container with the same PID holds its staging file open under the PID-only name."""
+        _drop_flats(packed_root)
+        path = _flat(packed_root, "search", "small query")
+        os.makedirs(os.path.dirname(path))
+        other = f"{path}.{os.getpid()}.unpack.tmp"
+        with open(other, "wb") as f:
+            f.write(b"another restore's partial bytes")
+        for kind, ab in scp.all_shards():
+            bcp.unpack_shard(packed_root, kind, ab)
+        assert open(other, "rb").read() == b"another restore's partial bytes"
+        assert SearchCache(packed_root).get_search("small query") == ("tavily", SMALL)
+        assert [p for p in _tree(packed_root) if p.endswith(".unpack.tmp")] == [other]
 
     def test_unpack_dry_run_writes_nothing(self, packed_root) -> None:
         _drop_flats(packed_root)

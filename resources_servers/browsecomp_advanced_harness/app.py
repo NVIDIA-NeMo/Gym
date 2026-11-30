@@ -1202,6 +1202,8 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
                     yield maybe_state
             finally:
                 await asyncio.gather(*(close_shell(sid) for sid in list(self._shell_sessions)))
+                # No request is in flight after the main lifespan ends, so the pack's descriptors can close.
+                self._search_cache.close()
                 if self.config.dump_session_id_to_metrics_on_exit:
                     out_file = Path(__file__).parent / "session_id_metrics.json"
                     if is_nemo_gym_fastapi_worker():

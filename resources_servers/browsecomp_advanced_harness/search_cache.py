@@ -229,6 +229,21 @@ class SearchCache:
             if not self.read_only:
                 self._shard_path = os.path.join(index_dir, f"search_norms_{os.uname().nodename}_{os.getpid()}.txt")
 
+    def close(self) -> None:
+        """Close the pack's file descriptors and stop serving from it. Idempotent.
+
+        Call it when no read is in flight, for example at server shutdown. A read that races it gets a miss (a
+        counted pack error at worst), never an exception."""
+        pack, self._pack = self._pack, None
+        if pack is not None:
+            pack.close()
+
+    def __enter__(self) -> "SearchCache":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
     @property
     def pack_generation(self):
         """Generation id of the pack being served, or None when there is no pack."""
@@ -295,9 +310,10 @@ class SearchCache:
             with open(path, "r", encoding="utf-8") as f:
                 obj = json.load(f)
         except FileNotFoundError:
-            if self._pack is None:
+            pack = self._pack  # read once: close() can detach it while this read runs
+            if pack is None:
                 return None
-            obj = self._pack.load(kind, hashlib.sha256(norm_key.encode("utf-8")).digest())
+            obj = pack.load(kind, hashlib.sha256(norm_key.encode("utf-8")).digest())
             from_pack = True
         except (OSError, ValueError):
             return None  # unreadable, invalid UTF-8 or invalid JSON -> miss
