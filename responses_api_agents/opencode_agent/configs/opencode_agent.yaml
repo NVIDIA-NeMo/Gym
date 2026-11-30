@@ -18,6 +18,7 @@ opencode_agent:
 
       # Set this to the actual model context window; it is metadata, not an output-token limit.
       context_window: 262144
+      cache_prompt_date: false  # OpenCode 1: keep the first environment date for this runtime, even without capture
       timeout: 10800
       sandbox_install_timeout_seconds: 600
       session_close_timeout_seconds: 60

@@ -112,26 +112,34 @@ def test_existing_benchmarks_keep_legacy_bindings(recipe: str, prefix: str, monk
 
 
 @pytest.mark.parametrize("staged", [False, True])
-def test_nemotron_overlays_still_bind_existing_agents(staged: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nemotron_overlays_bind_opencode_sessions(staged: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     suffix = "_with_staged" if staged else ""
     config = _resolve_config(f"benchmarks/nemotron_3.5_super/eval_container_config{suffix}.yaml", monkeypatch)
-    for prefix, dataset, repeats in (
-        ("swebench_verified", "swebench_verified", 3),
-        ("swebench_multilingual", "swebench_multilingual", 3),
-        ("swebench_pro", "swebench_pro", 3),
-    ):
-        agent_name = f"{prefix}_opencode_sandboxed_agent"
-        assert f"{prefix}_opencode_agent" not in config
-        assert list(config[agent_name].responses_api_agents) == ["opencode_sandboxed_agent"]
+    for subset in ("verified", "multilingual", "pro"):
+        prefix = f"swebench_{subset}"
+        agent_name = f"{prefix}_opencode_agent"
+        assert f"{prefix}_opencode_sandboxed_agent" not in config
+        assert list(config[agent_name].responses_api_agents) == ["opencode_agent"]
         settings = get_first_server_config_dict(config, agent_name)
-        assert settings.resources_server.name == f"{prefix}_opencode_resources_server"
-        assert settings.remote_opencode_binary_path == "/mnt/s3-data/data/bxyu/opencode/opencode-linux-x64"
-        if staged:
-            assert [(item.name, item.num_repeats) for item in settings.datasets] == [(dataset, repeats)]
+        agent = OpenCodeAgentConfig.model_validate(
+            OmegaConf.to_container(settings, resolve=True) | {"name": agent_name}
+        )
+        assert agent.resources_server is None
+        if subset == "pro":
+            # The installer selects the pinned release for the task image's libc.
+            assert agent.sandbox_executable_path is None
+            assert agent.sandbox_executable_sha256 is None
         else:
-            assert settings.datasets == []
-        environment = get_first_server_config_dict(config, f"{prefix}_environment_server")
+            assert agent.sandbox_executable_path == "/mnt/s3-data/data/bxyu/opencode/opencode-linux-x64"
+        assert agent.opencode_version == "1.17.11"
+        assert agent.timeout == 3600
+        environment = get_first_server_config_dict(config, f"{prefix}_opencode_single_agent_turn")
         assert environment.agent_server.name == agent_name
+        assert environment.resources_server.name == f"{prefix}_opencode_agent_resources_server"
+        resources = get_first_server_config_dict(config, environment.resources_server.name)
+        assert [(item.name, item.taskset, item.num_repeats) for item in resources.datasets] == (
+            [(prefix, f"swebench:{subset}", 3)] if staged else []
+        )
 
 
 def _deepswe_agent_config(config: DictConfig) -> OpenCodeAgentConfig:

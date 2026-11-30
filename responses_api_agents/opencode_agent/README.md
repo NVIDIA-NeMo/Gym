@@ -239,7 +239,7 @@ also fails, because nothing confirms its required tools; a run that failed for a
 that cause. `context_window` and `max_output_tokens` are independent
 config settings; leave room for the prompt in the served model's context. Request-level overrides
 are not silently ignored.
-Session `opencode_config` permits only `permission`, `tools`, a boolean `snapshot`, `attachment`, `compaction.auto`,
+Session `opencode_config` permits only `permission`, `tools`, a boolean `snapshot`, `attachment`, `compaction.auto`, `compaction.prune: false`,
 the compaction buffer (`compaction.reserved` on OpenCode 1, `compaction.buffer` on OpenCode 2),
 `agent.build.steps` and subagents (below), preserving Gym capture.
 Omit `snapshot` to keep OpenCode's default. Setting it to `false` disables its file snapshot
@@ -254,7 +254,8 @@ to the scored call; a run that fills the context then ends with a context-limit 
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
-`compaction.prune`, which rewrites earlier tool output, stays refused. A session refuses a buffer of
+`compaction.prune: false` disables tool-output pruning. Enabling pruning stays refused because it rewrites earlier
+tool output and breaks the captured prefix. A session refuses a buffer of
 `context_window` or more, which would compact after every call.
 OpenCode 2 renamed the setting `compaction.buffer`; OpenCode 1.17.11 does not read that name, and 1.19.6 reads it
 as `reserved`. The
@@ -473,6 +474,21 @@ returns 422, as it did before the adapter applied request sampling.
 OpenCode sends `temperature` only for models that declare the capability, so a request
 temperature also sets `temperature: true` on the adapter's model entry. Without these
 fields the generated configuration is unchanged. Non-finite values return 422.
+
+### Stable prompt date
+
+Set `cache_prompt_date: true` to load `cached-date.js` in OpenCode 1. It keeps the first
+`Today's date:` value inside OpenCode's `<env>` system-prompt block for that runtime,
+including subagent calls, so crossing midnight does not invalidate the shared prompt
+prefix. It changes no other prompt content. The default is false; OpenCode 2 rejects
+the option because it uses a different plugin API.
+
+Sandbox sessions upload and load the plugin even with `token_id_capture: false` and
+observability disabled. Local calls also load it. Each new OpenCode process gets its
+own date; this is not a date persisted across restarts or checkpoint restores.
+Configure it under `opencode_agent.responses_api_agents.opencode_agent`, or the
+corresponding named pairing. The deprecated `opencode_sandboxed_agent` no longer owns
+this option.
 
 ### Owner-staged plugins
 

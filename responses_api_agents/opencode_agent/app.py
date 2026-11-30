@@ -635,8 +635,8 @@ def _session_opencode_config_error(opencode_config: Mapping[str, Any]) -> str | 
       tokens reach ``context_window`` minus this buffer; unset, the buffer is the smaller of 20000 and
       ``max_output_tokens``. It moves only that trigger. The config refuses the other version's name when it loads
       (``_compaction_buffer_name_error``); the seed refuses it again, and a buffer of ``context_window`` or more,
-      which would compact after every call. ``compaction.prune`` stays refused: it rewrites earlier tool output, so
-      later calls stop extending the earlier calls' prefix.
+      which would compact after every call. ``compaction.prune: false`` disables tool-output pruning; enabling
+      pruning is refused because it rewrites earlier tool output and breaks the captured prefix.
     - ``agent.build.steps`` (a positive integer): the step limit of OpenCode's ``build`` agent, which the session
       runs, for each prompt. From the call at the limit on, OpenCode adds an assistant message to each request that
       asks for a text answer. It still offers the tools, so a model that keeps calling them runs past the limit.
@@ -659,10 +659,12 @@ def _session_opencode_config_error(opencode_config: Mapping[str, Any]) -> str | 
     if "snapshot" in opencode_config and type(opencode_config["snapshot"]) is not bool:
         return "snapshot must be a boolean"
     compaction = opencode_config.get("compaction", {})
-    if not isinstance(compaction, Mapping) or compaction.keys() - {"auto", "reserved", "buffer"}:
-        return "compaction supports only auto and reserved (OpenCode 1), or auto and buffer (OpenCode 2)"
+    if not isinstance(compaction, Mapping) or compaction.keys() - {"auto", "reserved", "buffer", "prune"}:
+        return "compaction supports only auto, prune=false, reserved (OpenCode 1), and buffer (OpenCode 2)"
     if "auto" in compaction and not isinstance(compaction["auto"], bool):
         return "compaction.auto must be true or false"
+    if "prune" in compaction and compaction["prune"] is not False:
+        return "compaction.prune must be false to preserve earlier tool output"
     for key in ("reserved", "buffer"):
         if key in compaction and (type(compaction[key]) is not int or compaction[key] <= 0):
             return f"compaction.{key} must be a positive integer"
@@ -809,6 +811,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     timeout: int = 900
     extra_args: list[str] = []
     opencode_config: dict[str, Any] = Field(default_factory=dict)
+    cache_prompt_date: bool = Field(
+        default=False,
+        description="Keep OpenCode's first rendered environment date for the runtime, including subagent calls.",
+    )
     context_window: int = 262144
     max_output_tokens: int = 131072
     opencode_version: str = OPENCODE_VERSION
@@ -934,6 +940,12 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
         error = _compaction_buffer_name_error(self.opencode_version, self.opencode_config)
         if error is not None:
             raise ValueError(error)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_cached_date_version(self) -> Self:
+        if self.cache_prompt_date and _is_opencode2(self.opencode_version):
+            raise ValueError("cache_prompt_date requires OpenCode 1's experimental.chat.system.transform hook")
         return self
 
     @property
@@ -1124,6 +1136,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             nemo["models"] = {self.config.model: model}
         if self._model_call_capture_enabled() and not self._opencode2:
             apply_observability_patch(config)
+        if self.config.cache_prompt_date:
+            config.setdefault("plugin", []).append(Path(__file__).with_name("cached-date.js").as_uri())
         return config
 
     def _build_opencode2_local_config(self, rollout_id: Optional[str], label_file: Path) -> dict[str, Any]:
@@ -2396,6 +2410,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             self._check_sandbox_setup(command, await sandbox.exec(command, cwd="/", timeout_s=30))
             await sandbox.upload(OPENCODE2_PLUGIN_SOURCE, f"{plugin}/{OPENCODE2_PLUGIN_SOURCE.name}")
         else:
+            if self.config.cache_prompt_date:
+                await sandbox.upload(Path(__file__).with_name("cached-date.js"), f"{directory}/cached-date.js")
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
@@ -3229,6 +3245,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.output_token_policy == "remaining_context":
             # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
+        if self.config.cache_prompt_date:
+            config["plugin"].append((Path(state.persistent_directory) / "cached-date.js").as_uri())
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
         command = [f"{state.runtime}/opencode", "run", "--format", "json", "--title", "NeMo Gym"]

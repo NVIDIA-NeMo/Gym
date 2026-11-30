@@ -372,7 +372,6 @@ class TestOpenCodeSandboxedAgent:
     @mark.parametrize("stage_ripgrep", [False, True])
     @mark.parametrize("remaining_context", [False, True])
     @mark.parametrize("observability_enabled", [False, True])
-    @mark.parametrize("cache_prompt_date", [False, True])
     async def test_responses_sanity(
         self,
         opencode_export_test_data: Dict[str, Any],
@@ -381,11 +380,9 @@ class TestOpenCodeSandboxedAgent:
         stage_ripgrep: bool,
         remaining_context: bool,
         observability_enabled: bool,
-        cache_prompt_date: bool,
     ) -> None:
         config = self._create_config()
         config.artifacts_dir = str(tmp_path)
-        config.cache_prompt_date = cache_prompt_date
         config.output_token_policy = "remaining_context" if remaining_context else "fixed"
         if stage_ripgrep:
             binary = tmp_path / "rg with spaces"
@@ -553,10 +550,6 @@ class TestOpenCodeSandboxedAgent:
         assert expected_response == actual_response
         # Execution uploads plugins even when a resource supplied this sandbox.
         expected_uploads = []
-        if cache_prompt_date:
-            expected_uploads.append(
-                call(Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js")
-            )
         if remaining_context:
             expected_uploads.append(
                 call(Path(app_module.__file__).with_name("remaining-context.js"), "/tmp/nemo-gym-remaining-context.js")
@@ -567,7 +560,7 @@ class TestOpenCodeSandboxedAgent:
             expected_uploads.append(call(binary, "/tmp/nemo-gym-ripgrep-"))
         assert sandbox_mock.upload.await_args_list == expected_uploads
         # Each plugin upload is followed by its read-back; the patch and ripgrep stay plain uploads.
-        expected_calls = ["upload", "download"] * (int(cache_prompt_date) + int(remaining_context))
+        expected_calls = ["upload", "download"] * int(remaining_context)
         expected_calls += ["upload"] * (int(observability_enabled) + int(stage_ripgrep))
         assert [mock_call[0] for mock_call in sandbox_mock.mock_calls[: len(expected_calls) + 1]] == [
             *expected_calls,
@@ -2932,15 +2925,12 @@ async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch, liste
     assert not server._sandbox_id_to_run_result
 
 
-@mark.parametrize("cache_prompt_date", [False, True])
 @mark.parametrize("token_id_capture", [False, True])
 async def test_plugin_registration_and_upload_come_from_one_list(
-    monkeypatch: MonkeyPatch, cache_prompt_date: bool, token_id_capture: bool
+    monkeypatch: MonkeyPatch, token_id_capture: bool
 ) -> None:
     """Config-named and policy-driven plugins share one ordered list, one registration, one upload."""
     config = TestOpenCodeSandboxedAgent()._create_config()
-    assert config.cache_prompt_date is False
-    config.cache_prompt_date = cache_prompt_date
     config.opencode_plugins = ["nemo_gym_sentinel.js", "nemo_gym_web_guard.js"]
     config.output_token_policy = "remaining_context"
     config.tool_servers = [ResourcesServerRef(type="resources_servers", name="search")]
@@ -2957,7 +2947,6 @@ async def test_plugin_registration_and_upload_come_from_one_list(
     assert (await server._create_opencode_config(request))["plugin"] == [
         "file:///tmp/nemo-gym-plugin-nemo_gym_sentinel.js",
         "file:///tmp/nemo-gym-plugin-nemo_gym_web_guard.js",
-        *(["file:///tmp/nemo-gym-cached-date.js"] if cache_prompt_date else []),
         "file:///tmp/nemo-gym-remaining-context.js",
         "file:///tmp/nemo-gym-required-mcp.js",
         *(["file:///tmp/nemo-gym-stable-date.js"] if token_id_capture else []),
@@ -3115,15 +3104,6 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     assert Path(result.opencode_results_fpath) == export_path
     assert json.loads(export_path.read_text()) == export
     sandbox.stop.assert_awaited_once()
-
-
-@mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the OpenCode plugin hooks")
-def test_cached_date_plugin_hooks() -> None:
-    subprocess.run(
-        [shutil.which("node"), "--test", str(Path(__file__).with_name("test_cached_date.mjs"))],
-        check=True,
-        timeout=30,
-    )
 
 
 @mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the OpenCode plugin hooks")
