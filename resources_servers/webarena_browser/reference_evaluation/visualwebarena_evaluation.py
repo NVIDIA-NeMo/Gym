@@ -526,6 +526,13 @@ def _shopping_get_auth_token() -> str:
     return response.json()
 
 
+def _is_missing_dom_type_error(exc: Exception) -> bool:
+    message = str(exc)
+    return "TypeError:" in message and (
+        "Cannot read properties of null" in message or "Cannot read properties of undefined" in message
+    )
+
+
 async def _select_content(target: dict, page) -> Any:
     locator = target["locator"]
     if not locator.strip():
@@ -535,7 +542,12 @@ async def _select_content(target: dict, page) -> Any:
             await page.evaluate(f"() => {prep_action}")
         return str(await page.evaluate(_program_html_expression(locator)) or "")
     if locator.startswith("lambda:"):
-        selected = await page.evaluate(locator.removeprefix("lambda:"))
+        try:
+            selected = await page.evaluate(locator.removeprefix("lambda:"))
+        except Exception as exc:
+            if _is_missing_dom_type_error(exc):
+                return None
+            raise
         # Zero is an observed numeric value; empty selections remain misses.
         if isinstance(selected, (int, float)) and not isinstance(selected, bool):
             return selected
@@ -1536,7 +1548,12 @@ def _select_content_sync(target: dict, page) -> Any:
             page.evaluate(f"() => {prep_action}")
         return str(page.evaluate(_program_html_expression(locator)) or "")
     if locator.startswith("lambda:"):
-        selected = page.evaluate(locator.removeprefix("lambda:"))
+        try:
+            selected = page.evaluate(locator.removeprefix("lambda:"))
+        except Exception as exc:
+            if _is_missing_dom_type_error(exc):
+                return None
+            raise
         # Zero is an observed numeric value; empty selections remain misses.
         if isinstance(selected, (int, float)) and not isinstance(selected, bool):
             return selected

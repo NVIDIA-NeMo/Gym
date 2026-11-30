@@ -306,3 +306,20 @@ def test_webarena_driver_aborts_external_hosts_and_allows_local_sites(tmp_path) 
     handler(ext_route)
     ext_route.abort.assert_called_once_with("connectionrefused")
     ext_route.continue_.assert_not_called()
+
+
+def test_visualwebarena_lambda_locator_missing_dom_element_returns_none_not_infra_error() -> None:
+    from resources_servers.webarena_browser.reference_evaluation.visualwebarena_evaluation import _select_content_sync
+
+    class _NullSelectorPage:
+        def evaluate(self, _expr: str):
+            raise RuntimeError("Page.evaluate: TypeError: Cannot read properties of null (reading 'outerText')")
+
+    class _BrokenBrowserPage:
+        def evaluate(self, _expr: str):
+            raise RuntimeError("TargetClosedError: Target page, context or browser has been closed")
+
+    target = {"locator": "lambda:(() => document.querySelector('#missing').outerText)()"}
+    assert _select_content_sync(target, _NullSelectorPage()) is None
+    with pytest.raises(RuntimeError, match="TargetClosedError"):
+        _select_content_sync(target, _BrokenBrowserPage())
