@@ -50,7 +50,7 @@ All rates are percentages.
 | `verifier_id`, `verifier_config_digest`, `official_revision` | What produced the numbers (strings) |
 | `judge_model` | The model the judge server reported for the verifier replies (`completion.model`, recorded per row; strings). Rows from different judges are never aggregated: the metrics raise instead |
 | `num_entries`, `avg_tokens`, `gen_seconds` | Recordings scored, and generation token and time statistics when the rows carry them |
-| `no_answer` | Percent of recordings with an empty generation. Unlike the audio metrics of the other benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)), it is not halved |
+| `no_answer` | Percentage of recordings with an empty generation |
 
 ## Judge
 

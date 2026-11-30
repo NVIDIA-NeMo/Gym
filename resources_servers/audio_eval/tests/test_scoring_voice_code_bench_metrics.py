@@ -76,8 +76,8 @@ def test_voice_code_bench_metrics_aggregate_verified_entities_per_type():
     assert values["ctem::phone_number"] == 100 * 2 / 4  # 1 + 1 correct by type of 2 + 2 total
 
 
-def test_voice_code_bench_no_answer_is_the_plain_empty_generation_share():
-    # Unlike the audio metrics, which publish half of this share, nothing halves it here.
+def test_voice_code_bench_no_answer_is_the_percentage_of_empty_generations():
+    # One of two entries is empty, so the published share is exactly 50 percent.
     metrics = VoiceCodeBenchMetrics()
     metrics.update([vcb_row(generation="")])
     metrics.update([vcb_row()])
