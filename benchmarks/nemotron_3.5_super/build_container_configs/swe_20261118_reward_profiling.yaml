@@ -2,30 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 config_paths:
-  - benchmarks/nemotron_3.5_super/build_container_configs/swe_8n-11_reward_profiling.yaml
-
-num_samples_in_parallel: 7168
-
-slurm:
-  account: nemotron_rl_algo
-  partition: batch
-  qos: short
-
-slurm_run:
-  account: nemotron_n4_longeval
-  qos: n4_longeval
-  partition: batch_long
+  - benchmarks/nemotron_3.5_super/build_container_configs/swe_8n-11.yaml
 
 shared_run_warmup_env_vars:
-  NUM_PREFILL_NODES: 8
-  NUM_DECODE_NODES: 8
-  SEGMENT: 1
-  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super_withmetrics.sh
+  NUM_PREFILL_NODES: 6
+  NUM_DECODE_NODES: 10
+
+num_samples_in_parallel: 10240
 
 run:
   env:
     EXPERIMENT_NAME: swe_20261118/super_3.5_GA-BF16-p6d6-rewardprofiling
-    SBATCH_TIMELIMIT: "12:00:00"
+    SBATCH_TIMELIMIT: "24:00:00"
   # The input JSONL supplies the tasks. Clear R2E's unused catalog entry, whose
   # free-form license string is rejected by Gym's dataset schema. Disable
   # compaction/pruning for the six agents not covered by sandbox_utils.yaml.
