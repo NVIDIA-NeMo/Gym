@@ -179,6 +179,9 @@ Give the benchmark and the harness stable instance names. The outer keys, `bench
 config_paths:
   - resources_servers/swebench_pro/configs/swebench_pro.yaml
 
+environment_server_routes:
+  swebench/pro: experiment
+
 benchmark:
   _inherit_from: swebench_pro_resources_server
   resources_servers:
@@ -186,7 +189,7 @@ benchmark:
       datasets:
         - name: swebench_pro
           type: benchmark
-          taskset: onboarding
+          taskset: swebench/pro
           jsonl_fpath: benchmarks/swebench/data/swebench_pro_benchmark.jsonl
           prepare_script: benchmarks/swebench/pro/prepare.py
           num_repeats: 1
@@ -217,8 +220,6 @@ config_paths:
   - environment_servers/single_agent_turn/configs/single_agent_turn.yaml
 
 environment_routing_mode: taskset
-environment_server_routes:
-  onboarding: experiment
 
 experiment:
   _inherit_from: single_agent_turn
@@ -235,7 +236,7 @@ experiment:
       cleanup_timeout_seconds: 360
 ```
 
-With `taskset: onboarding`, collation wraps each prepared row in `task_id` and `task_input` and keeps the benchmark's task fields. `environment_server_routes` maps that taskset to the `experiment` instance, whose implementation is `single_agent_turn`. The collector assigns the episode identity and calls the instance's `/run` endpoint. `environment_routing_mode: taskset` rejects flat rows submitted by mistake. For the row contract, see [taskset data declarations](/main/environment-tutorials/resources-server-apis).
+With `taskset: swebench/pro`, collation wraps each prepared row in `task_id` and `task_input` and keeps the benchmark's task fields. The taskset is the benchmark's catalog name, as `gym list` prints it, so every result records which benchmark it ran; see **Taskset** in [Key Terminology](/main/about/concepts/key-terminology). `environment_server_routes` in `benchmark.yaml` maps that taskset to the `experiment` instance, whose implementation is `single_agent_turn`. The collector assigns the episode identity and calls the instance's `/run` endpoint. `environment_routing_mode: taskset` rejects flat rows submitted by mistake. For the row contract, see [taskset data declarations](/main/environment-tutorials/resources-server-apis).
 
 Prepare the dataset and inspect the resolved configuration:
 
@@ -281,12 +282,15 @@ agent:
 
 Before you run, check [Pi's runtime and request requirements](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/pi_agent/README.md): the same model and input must satisfy the new adapter's contract. Repeat the resolve and run commands with the output path `results/onboarding/swe-pro-pi/rollouts.jsonl`. Pi uses its own sandbox tools, so `resources_tool_transports: []` still applies.
 
-**Replace SWE-bench Pro with Terminal Bench 2.1.** Replace the whole `benchmark.yaml` with the following file, and keep whichever `agent.yaml` you selected. The dataset declaration selects the new preparation script and input, and `taskset: onboarding` keeps the route to `experiment`. The prepared rows supply each task's image (`docker_image`), the new Resources Server configuration supplies its resource requirements and verifier, and `run.yaml` still references `benchmark`. Repeat the prepare, resolve, and run commands with a new output directory.
+**Replace SWE-bench Pro with Terminal Bench 2.1.** Replace the whole `benchmark.yaml` with the following file, and keep whichever `agent.yaml` you selected. The dataset declaration selects the new preparation script and input and names the benchmark's taskset, `terminal_bench_2_1`, which the file's `environment_server_routes` maps to `experiment`. The prepared rows supply each task's image (`docker_image`), the new Resources Server configuration supplies its resource requirements and verifier, and `run.yaml` still references `benchmark`. Repeat the prepare, resolve, and run commands with a new output directory.
 
 ```yaml
 # experiments/onboarding/benchmark.yaml (Terminal Bench 2.1 replacement)
 config_paths:
   - resources_servers/terminal_bench_2_1/configs/terminal_bench_2_1.yaml
+
+environment_server_routes:
+  terminal_bench_2_1: experiment
 
 benchmark:
   _inherit_from: terminal_bench_2_1_resources_server
@@ -295,7 +299,7 @@ benchmark:
       datasets:
         - name: terminal_bench_2_1
           type: benchmark
-          taskset: onboarding
+          taskset: terminal_bench_2_1
           jsonl_fpath: benchmarks/terminal_bench_2_1/data/benchmark.jsonl
           prepare_script: benchmarks/terminal_bench_2_1/prepare.py
           num_repeats: 1
