@@ -27,7 +27,7 @@ from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     NeMoGymEasyInputMessage,
@@ -478,7 +478,8 @@ class TestAgenticSandboxSpec:
         sent = agent.server_client.post.call_args.kwargs["json"]
         assert "rtl_files" not in sent  # the model wrote nothing: scored as a miss, not masked
 
-    async def test_heavy_agent_sends_replayable_project_changes(self, tmp_path) -> None:
+    @pytest.mark.parametrize("deps_provision", ["archive", "baked"])
+    async def test_heavy_agent_sends_replayable_project_changes(self, tmp_path, deps_provision) -> None:
         import base64
         import hashlib
 
@@ -520,6 +521,8 @@ class TestAgenticSandboxSpec:
         box.exec.return_value = SimpleNamespace(return_code=0, stdout="", stderr="", error_type=None)
         agent = self._target_agent()
         agent.config.prepared_repository_dir = str(tmp_path)
+        agent.config.deps_provision = deps_provision
+        agent._deps_archive = tmp_path / "agent-deps.tar.gz"
         body = self._target_run_request()
         body.verifier_metadata["repository_workspace_sha256"] = digest
         await self._run_to_verification(agent, box, body)
@@ -533,7 +536,21 @@ class TestAgenticSandboxSpec:
         apply_changes(replay, sent["repository_changes"])
         assert snapshot(replay) == snapshot(project)
         box.start_with_setup.assert_awaited_once()
-        box.upload.assert_awaited_once_with(archive, "/code/.nv/repository.tar.gz")
+        box.upload.assert_any_await(archive, "/code/.nv/repository.tar.gz")
+        commands = [call.args[0] for call in box.exec.await_args_list]
+        python = f"{agent._agent_deps_dir()}/bin/python"
+        restore = next(i for i, command in enumerate(commands) if "repository_workspace.py restore" in command)
+        collect = next(i for i, command in enumerate(commands) if "repository_workspace.py collect" in command)
+        harness = next(i for i, command in enumerate(commands) if "agent_runner.py" in command)
+        assert commands[restore].startswith(python + " ")
+        assert commands[collect].startswith(python + " ")
+        assert restore < harness < collect
+        if deps_provision == "archive":
+            unpack = next(i for i, command in enumerate(commands) if command.startswith("tar -xzf "))
+            assert unpack < restore
+            box.upload.assert_any_await(agent._deps_archive, "/code/.nv/agent-deps.tar.gz")
+        else:
+            assert commands[0] == f"test -x {python}"
 
     async def test_present_target_file_is_sent_to_verification(self) -> None:
         box = self._target_box(
@@ -1301,3 +1318,40 @@ def test_sandbox_entrypoint_resolver_routes_the_untrained_role(tmp_path: Path, u
         "http://model/ng-rollout/rollout-1/v1",
         f"{untrained_url or 'http://model/ng-rollout/rollout-1'}/v1",
     ]
+
+
+class TestAggregateMetrics:
+    def _agent(self, **overrides) -> CVDPAgent:
+        config = CVDPAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="cvdp_agent",
+            simple_agent=True,
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="cvdp"),
+            **overrides,
+        )
+        return CVDPAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+    async def test_returns_the_resources_server_metrics(self) -> None:
+        agent = self._agent()
+        response = AsyncMock()
+        response.read.return_value = json.dumps({"key_metrics": {"mean/reward": 0.5, "mean/cid002/reward": 0.25}})
+        agent.server_client.post.return_value = response
+        body = AggregateMetricsRequest(verify_responses=[{"_ng_task_index": 0, "reward": 0.5, "category": "cid002"}])
+
+        result = await agent.aggregate_metrics(body)
+
+        agent.server_client.post.assert_called_once_with(server_name="cvdp", url_path="/aggregate_metrics", json=body)
+        assert result.key_metrics == {"mean/reward": 0.5, "mean/cid002/reward": 0.25}
+
+    async def test_skipped_verification_does_not_call_the_resources_server(self) -> None:
+        agent = self._agent(skip_verification=True)
+        body = AggregateMetricsRequest(verify_responses=[{"_ng_task_index": 0, "reward": 0.0}])
+
+        with pytest.warns(RuntimeWarning):
+            result = await agent.aggregate_metrics(body)
+
+        agent.server_client.post.assert_not_called()
+        assert result.key_metrics == {}
