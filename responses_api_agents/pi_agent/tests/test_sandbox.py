@@ -1161,7 +1161,10 @@ async def test_a_run_stopped_once_its_task_has_ended_answers_as_completed(setup)
     assert (response.status, response.incomplete_details) == ("completed", None)
     assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
     assert "stop_reason" not in response.metadata
-    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    close = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert [record.status for record in close.agent_observations.records if record.kind == "agent_invocation"] == [
+        "completed"
+    ]
 
 
 @pytest.mark.parametrize("deadline,captured", [(True, True), (False, True), (True, False)])

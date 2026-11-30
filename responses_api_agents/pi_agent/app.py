@@ -1496,9 +1496,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source="pi", gaps=[ObservationGap(code="observation_parse_failed")]
             )
-        # A run a rollout stop ended is marked; one stopped because its task had ended answers as completed.
-        response = self.report_rollout_stop(response, state.session)
-        if graded_error is not None or (response.status == "incomplete" and not error):
+        if graded_error is not None or (incomplete and not error):
             for record in state.observations.records:
                 if isinstance(record, AgentInvocation):
                     record.status = status if graded_error is not None else "incomplete"
@@ -1520,7 +1518,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                 # Classify a failed compaction call, not the overflow it was recovering from.
                 return self.report_outcome(response, compaction_failure or assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
