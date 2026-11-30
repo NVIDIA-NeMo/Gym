@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
+    RolloutStopRequest,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
@@ -1073,6 +1074,113 @@ async def test_close_cancels_active_opencode_before_detaching(setup, tmp_path):
     assert invocation.status == "incomplete"
     assert invocation.error_type == "cancelled"
     assert invocation.conversation[-1].content[0].text == "Fixed"
+
+
+def expire_on_marker(sandbox):
+    """Stand in for the supervisor's expire file: it ends OpenCode as at its time limit, or keeps it from starting."""
+    sandbox.uploads_independent_of_execs = True
+    upload = sandbox.upload
+
+    async def upload_and_expire(source, destination):
+        await upload(source, destination)
+        if destination.endswith("/expire.request"):
+            sandbox.result.update(timed_out=True, return_code=143 if sandbox.started.is_set() else None)
+            sandbox.exited.set()
+
+    sandbox.upload = upload_and_expire
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (
+            RolloutStopRequest(reason="task_ended", completed=True),
+            "completed",
+            {"reason": "task_ended", "completed": True},
+        ),
+        (RolloutStopRequest(reason="budget"), "incomplete", {"reason": "budget"}),
+    ],
+    ids=["task-ended", "budget"],
+)
+async def test_a_rollout_stop_ends_opencode_as_at_its_time_limit(setup, tmp_path, stop, status, marker):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await asyncio.wait_for(task, 10)
+
+    # The reply OpenCode's time limit would give, from what it saved, with the stop's marker and no failure kind.
+    assert (response.status, response.error) == (status, None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == marker
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert response.output
+    sandbox.request_stop.assert_not_awaited()
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    invocation = next(record for record in closed.agent_observations.records if record.kind == "agent_invocation")
+    assert invocation.status == status
+    # The sandbox's own record keeps the supervisor's timeout.
+    agent_sandbox = next(record for record in closed.agent_observations.records if record.kind == "sandbox")
+    assert agent_sandbox.outcome == "timeout"
+
+
+async def test_a_rollout_stop_that_cuts_a_step_short_leaves_its_usage_unknown(setup, tmp_path):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    # The stop came while the step whose tool call ended the task was running, so that step's message kept
+    # OpenCode's placeholder zeros, as at the agent timeout.
+    export = json.loads(sandbox.events)
+    stopped = {
+        "role": "assistant",
+        "time": {"created": 101},
+        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    export["usage_messages"] = [message["info"] for message in export["messages"]] + [stopped]
+    export["activation_message_ids"] = ["msg_user", "msg_answer", "msg_stopped"]
+    sandbox.events = json.dumps(export)
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await asyncio.wait_for(task, 10)
+
+    # Completed for the task's end, without a usage sum that would leave out the stopped step's tokens.
+    assert (response.status, response.error, response.usage) == ("completed", None, None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == {"reason": "task_ended", "completed": True}
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert [gap.detail for gap in closed.agent_observations.gaps if gap.code == "model_call_usage_unavailable"] == [
+        "msg_stopped: step stopped before OpenCode stored its usage"
+    ]
+
+
+async def test_a_rollout_stop_before_the_launch_never_starts_opencode(setup, monkeypatch):
+    agent, sandbox = setup
+    expire_on_marker(sandbox)
+    # The launch never started, so OpenCode left no session store.
+    monkeypatch.setattr(OpenCodeSandboxSession, "_download_database", AsyncMock(return_value=False))
+    request = Request(
+        {"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "opencode-smoke-a2"}}
+    )
+    session_id = (await agent.seed_agent_session(request, seed())).agent_session_id
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+
+    assert (response.status, response.output, response.error) == ("completed", [], None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == {"reason": "task_ended", "completed": True}
+    assert agent._session_records[session_id].state.session.expired_before_launch
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    [invocation] = [record for record in closed.agent_observations.records if record.kind == "agent_invocation"]
+    assert invocation.status == "completed"
+    # Nothing was there to capture, which is no capture failure.
+    assert {gap.code for gap in closed.agent_observations.gaps}.isdisjoint(
+        {"observation_capture_failed", "runtime_info_unavailable", "worker_exit_code_unavailable"}
+    )
 
 
 async def test_close_reports_the_cancel_on_the_sandbox_and_running_tools(setup, tmp_path):

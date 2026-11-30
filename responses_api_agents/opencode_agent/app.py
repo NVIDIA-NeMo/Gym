@@ -169,6 +169,7 @@ from responses_api_agents.opencode_agent.runtime import (
     published_release_digests,
 )
 from responses_api_agents.opencode_agent.sandbox import (
+    EMPTY_EXPORT,
     MODEL_RELAY_SCRIPT,
     RELAY_STATUS_FILE,
     OpenCodeSandboxSession,
@@ -2643,6 +2644,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "metadata.chat_template_kwargs reasoning_effort must be a non-empty string")
         return effort
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        # A session restored from a checkpoint has none until its replacement attempt re-binds it.
+        return state.session if isinstance(state, OpenCodeSandboxSession) else None
+
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
         # Sampling is applied to every OpenCode agent (see _session_response); other controls are rejected.
@@ -3180,6 +3185,21 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 kept: _StoppedLaunch | None = None
                 if state.launch_count > 0:
                     stopped = state.session.cleanup
+                    if await self._stopped_by_rollout(state, timeout=close_timeout):
+                        # A relaunch would forget the stop: the run ends with the stopped launch, as at its deadline.
+                        if stopped is None:
+                            raise RuntimeError(
+                                "OpenCode was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint stopped "
+                                "its launch before the harness started; it is not relaunched past the stop"
+                            )
+                        LOG.warning(
+                            "OpenCode session %s was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint "
+                            "stopped launch %d; reporting that launch's output as at its time limit",
+                            state.request.agent_session_id,
+                            state.launch_count,
+                        )
+                        state.session.cleanup = {**stopped, "timed_out": True}
+                        return
                     if stopped is not None and deadline is not None:
                         kept = _StoppedLaunch.of(state, stopped)
                         if budget_left() < _MIN_RELAUNCH_BUDGET_S:
@@ -3252,6 +3272,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 state.request.agent_session_id,
                 outcome.error or "pause not confirmed",
             )
+
+    @staticmethod
+    async def _stopped_by_rollout(state: OpenCodeSandboxSession, *, timeout: float) -> bool:
+        """Whether a rollout stop (POST /rollouts/{rollout_id}/stop) reached the launch a checkpoint stopped.
+
+        The stop's reason and ``completed`` are on the session until a relaunch rearms it; a stop without either is
+        found by its marker in the stopped launch's directory.
+        """
+        session = state.require_session()
+        if session.expire_completed or session.expire_reason is not None:
+            return True
+        return session.cleanup is not None and await state.rollout_stop_requested(timeout=timeout)
 
     async def _adopt_restored_launch(
         self,
@@ -3594,6 +3626,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         export = {}
         # A run whose output could not be read is a harness failure, never graded.
         output_captured = True
+        # A rollout stop (POST /rollouts/{rollout_id}/stop) ended the run before OpenCode saved a conversation, or
+        # before its launch: an empty run, as at its deadline, with nothing else to capture.
+        stopped_empty = failure is None and state.session.expired and state.session.artifacts == EMPTY_EXPORT
         observations = state.activation_observations if state.is_continuation else state.observations
         if observations is None:
             confirmed_oom = isinstance(failure, NgFailureEvent) and state.session.execution_oom is failure
@@ -3611,10 +3646,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             harness_session_id=state.harness_session_id if state.is_continuation else None,
                         )
                     ]
-                    if confirmed_oom
+                    if confirmed_oom or stopped_empty
                     else []
                 ),
-                gaps=[ObservationGap(code="observation_capture_failed")],
+                gaps=[] if stopped_empty else [ObservationGap(code="observation_capture_failed")],
             )
         if state.is_continuation:
             state.activation_observations = observations
@@ -3623,7 +3658,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         observations.gaps.extend(state.take_export_gaps())
         mcp_unconfirmed = None
         mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
-        if mcp_servers and not isinstance(failure, asyncio.CancelledError):
+        # A run that never reached OpenCode's MCP connections has none to check.
+        if mcp_servers and not isinstance(failure, asyncio.CancelledError) and not stopped_empty:
             error, mcp_unconfirmed = await self._check_mcp_grants(state, mcp_grants, observations)
         # Required Gym MCP tools that did not connect, or (below) were never confirmed: a setup failure.
         mcp_failed = error is not None
@@ -3681,9 +3717,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
-        if runtime is None:
+        if runtime is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
-        if result is not None and result["return_code"] is None:
+        if result is not None and result["return_code"] is None and not stopped_empty:
             observations.gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         outcome = classify_opencode_run(
             export,
@@ -3692,6 +3728,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             session_id=state.harness_session_id,
             stdout=state.activation_log,
             continuation=state.is_continuation,
+            rollout_stopped=state.session.expired,
         )
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
@@ -3837,7 +3874,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
             )
-        if response.status == "incomplete" and not context_limit:
+        # A run a rollout stop ended for its task's end answers as completed.
+        response = self.report_rollout_stop(response, state.session)
+        # A run a rollout stop ended states the stop (above), not a limit or a failure kind.
+        if response.status == "incomplete" and not context_limit and not state.session.expired:
             # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
             # A context-limit stop is reported below. A checkpoint pause that expired also ends the run as at its
             # time limit, but the run did not spend its time budget, so it states no time limit.
