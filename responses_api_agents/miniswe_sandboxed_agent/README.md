@@ -4,8 +4,7 @@
 > **`miniswe_sandboxed_agent` is deprecated in favor of `mini_swe_agent` agent sessions.**
 > For Harbor task folders without `[agent].user`, use `gym eval run <tasks> --agent mini_swe_agent/mini_swe_agent_sandboxed`
 > with the same model and sandbox options. See [the replacement's agent sessions](../mini_swe_agent/README.md#agent-sessions).
-> Both legacy and session configurations log one warning at startup. The legacy relay requires
-> `NEMO_GYM_ALLOW_LEGACY_RELAY=1`. No removal date is set for this adapter. Use the replacement for new integrations.
+> Both legacy `/run` and episode sessions require `NEMO_GYM_ALLOW_LEGACY_RELAY=1` at agent startup. No removal date is set for this adapter. Use the replacement for new integrations.
 >
 > Legacy `/run` benchmark presets (for example [`benchmarks/terminal_bench_4/miniswe_legacy_agent.yaml`](../../benchmarks/terminal_bench_4/miniswe_legacy_agent.yaml))
 > must stay on this adapter until their environment-server migration; changing only the agent name is insufficient.

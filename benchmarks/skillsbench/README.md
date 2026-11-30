@@ -8,6 +8,9 @@ The official repository stores tasks as BenchFlow `task.md` packages. Both prepa
 Harbor's `instruction.md`, `task.toml`, `environment/`, `tests/`, and `solution/` layout. They preserve the task
 prompt, verifier files, Docker build context, timeouts, CPU/memory/storage limits, and per-task network policy.
 
+The examples below use either `miniswe_sandboxed_agent` or `harbor_agent_general`. Export
+`NEMO_GYM_ALLOW_LEGACY_RELAY=1` before starting these agents and any separate legacy relay collector.
+
 There are two ways to run it:
 
 - **On the `harbor` environment server (default).** Each skill condition is a Harbor dataset entry,

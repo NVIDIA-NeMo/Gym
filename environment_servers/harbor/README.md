@@ -59,7 +59,7 @@ Pull it once, check the reference solutions with the oracle, then run a model:
 ```bash
 gym dataset pull terminal_bench_2_1
 gym dataset validate terminal_bench_2_1 --sandbox opensandbox
-gym eval run terminal_bench_2_1 --agent terminus_2_sandboxed_agent --sandbox opensandbox \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym eval run terminal_bench_2_1 --agent terminus_2_sandboxed_agent --sandbox opensandbox \
   --model-type openai_model --model <model> --model-url <url> --model-api-key <key>
 ```
 

@@ -81,10 +81,10 @@ fail for reasons outside Gym; read that task's `test-stdout.txt` before suspecti
 
 ## Run a model on two tasks
 
-Start with two tasks to check the setup end to end:
+The following examples use the older `terminus_2_sandboxed_agent` and explicitly enable it for each run. Start with two tasks to check the setup end to end:
 
 ```bash
-gym eval run terminal_bench_2_1 --only-tasks 'fix-git,regex-log' \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym eval run terminal_bench_2_1 --only-tasks 'fix-git,regex-log' \
   --agent terminus_2_sandboxed_agent --sandbox opensandbox \
   --model-type openai_model --model <model> --model-url <url> --model-api-key <key>
 ```
@@ -147,7 +147,7 @@ aggregate metrics stay in place. The rows file, the run config, `quality_summary
 are rewritten for the full run.
 
 ```bash
-gym eval run terminal_bench_2_1 --agent terminus_2_sandboxed_agent --sandbox opensandbox \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym eval run terminal_bench_2_1 --agent terminus_2_sandboxed_agent --sandbox opensandbox \
   --output results/harbor/terminal_bench_2_1/rollouts_full.jsonl --concurrency 16 \
   --model-type openai_model --model <model> --model-url <url> --model-api-key <key>
 ```

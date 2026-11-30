@@ -31,7 +31,13 @@ from nemo_gym.agents import (
     assert_model_url_reachable_from_sandbox,
 )
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, get_server_url, raise_for_status
-from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import (
+    OBSERVABILITY_ENABLED_KEY_NAME,
+    ModelServerRef,
+    ResourcesServerRef,
+    get_global_config_dict,
+    require_legacy_opt_in,
+)
 from nemo_gym.core import (
     FailureReportRow,
     NeMoGymEasyInputMessage,
@@ -253,6 +259,7 @@ class MiniSWESandboxedAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context: object) -> None:
         super().model_post_init(context)
+        require_legacy_opt_in(DEPRECATION_WARNING)
         _warn_deprecated_once()
         self._runs = {}
         self._sessions: dict[tuple[str, str], MiniSWESession] = {}

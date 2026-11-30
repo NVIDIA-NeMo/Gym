@@ -35,7 +35,7 @@ from pydantic import ValidationError
 from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ConfigError, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
@@ -96,6 +96,11 @@ def sandbox_oom(reason: str, *, sandbox_id: str = "task-5") -> NgFailureEvent:
     )
 
 
+@fixture(autouse=True)
+def enable_legacy_agent(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+
+
 class TestOpenCodeSandboxedAgent:
     def test_import_only_loads_shared_opencode_modules(self) -> None:
         code = (
@@ -134,6 +139,10 @@ class TestOpenCodeSandboxedAgent:
         with caplog.at_level(logging.WARNING, logger=app_module.__name__):
             for _ in range(2):
                 OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
+
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+        with raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+            OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
 
         warnings = [r.getMessage() for r in caplog.records if r.name == app_module.__name__]
         assert warnings == ([] if worker else [app_module.DEPRECATION_WARNING])

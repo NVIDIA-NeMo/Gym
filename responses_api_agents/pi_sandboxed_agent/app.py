@@ -42,7 +42,7 @@ from nemo_gym.agents import (
     verify_agent_response,
 )
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict, require_legacy_opt_in
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_REQUEST_FAILED,
@@ -146,6 +146,7 @@ class PiSandboxedAgent(PiAgent):
     def model_post_init(self, __context: Any) -> None:
         # Pi is preinstalled in the sandbox image, never installed on the Gym host.
         SimpleResponsesAPIAgent.model_post_init(self, __context)
+        require_legacy_opt_in(DEPRECATION_WARNING)
         _warn_deprecated_once()
         self.sem = Semaphore(self.config.concurrency)
 

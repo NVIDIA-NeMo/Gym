@@ -12,6 +12,7 @@ import pytest
 from omegaconf import OmegaConf
 from ray.exceptions import RayTaskError
 
+from nemo_gym.config import ConfigError
 from nemo_gym.models import CaptureStore, ModelCallCaptureConfig, install_model_call_capture
 from nemo_gym.server_runtime import entrypoint_ray_enabled
 from responses_api_agents.harbor_agent_general import app, skillsbench_app
@@ -23,6 +24,11 @@ from responses_api_agents.harbor_agent_general.skillsbench_app import (
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def enable_legacy_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
 
 
 @pytest.mark.parametrize(
@@ -73,6 +79,12 @@ def _config(opensandbox: bool, max_input_tokens: int = 131072, **overrides) -> S
     return SkillsBenchHarborAgentConfig.model_validate(
         raw | {"name": "skillsbench_harbor_agent", "host": "127.0.0.1", "port": 8080}
     )
+
+
+def test_skillsbench_entrypoint_requires_harbor_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="harbor_agent_general.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=True))
 
 
 def test_opensandbox_omits_unrelated_platform_s3_mount():

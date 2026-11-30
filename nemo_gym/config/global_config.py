@@ -2408,6 +2408,12 @@ def model_type_for(global_config_dict: DictConfig, model_server_name: Optional[s
 LEGACY_ENVIRONMENT_SERVER_SUFFIX = "_environment_server"
 
 
+def require_legacy_opt_in(migration: str) -> None:
+    """Raise a configuration error unless this process explicitly enables legacy execution."""
+    if getenv(ALLOW_LEGACY_RELAY_ENV_VAR_NAME) != "1":
+        raise ConfigError(f"{migration} To enable it temporarily, set {ALLOW_LEGACY_RELAY_ENV_VAR_NAME}=1.")
+
+
 def require_legacy_relay_opt_in(server_name: str) -> None:
     """Require an explicit process-level opt-in before running the agent's whole episode through a relay."""
     migration = (
@@ -2417,8 +2423,7 @@ def require_legacy_relay_opt_in(server_name: str) -> None:
         "or single_agent_turn_legacy for flat rows with a session-capable agent and resources server."
     )
     opt_in = f"{ALLOW_LEGACY_RELAY_ENV_VAR_NAME}=1"
-    if getenv(ALLOW_LEGACY_RELAY_ENV_VAR_NAME) != "1":
-        raise ConfigError(f"{migration} To run the legacy relay temporarily, set {opt_in}.")
+    require_legacy_opt_in(migration)
     warnings.warn(f"{migration} Continuing because {opt_in}.", FutureWarning, stacklevel=2)
 
 

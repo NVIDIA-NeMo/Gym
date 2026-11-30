@@ -71,6 +71,7 @@ if TYPE_CHECKING:
         get_hf_token,
         maybe_get_global_config_dict,
         model_call_sampling_config,
+        require_legacy_opt_in,
         require_legacy_relay_opt_in,
         taskset_environment_server_name,
     )
@@ -128,6 +129,7 @@ _PUBLIC_API = {
     "maybe_get_global_config_dict": "global_config",
     "maybe_get_server_instance_config": "config_types",
     "model_call_sampling_config": "global_config",
+    "require_legacy_opt_in": "global_config",
     "require_legacy_relay_opt_in": "global_config",
     "taskset_environment_server_name": "global_config",
     "visit_agent_server": "server_metadata",

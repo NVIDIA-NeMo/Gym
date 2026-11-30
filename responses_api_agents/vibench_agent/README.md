@@ -5,7 +5,7 @@
 > [`resources_servers/vibench/configs/vibench.yaml`](../../resources_servers/vibench/configs/vibench.yaml),
 > where `opencode_agent` builds the app in a sandbox the resources server owns, through an agent session. This agent
 > runs only from `resources_servers/vibench/configs/vibench_legacy_agent.yaml` and will be removed after the
-> Environment Server migration.
+> Environment Server migration. Starting it requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`.
 
 The build half of the [ViBench](https://github.com/ViBench/vibench-public) environment. It
 takes a product requirements document, builds a working web application in its own sandbox,

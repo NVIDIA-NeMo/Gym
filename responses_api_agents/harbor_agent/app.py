@@ -19,7 +19,6 @@ import re
 import sys
 from asyncio import Semaphore
 from datetime import datetime, timezone
-from os import getenv
 from pathlib import Path
 from typing import Any, Callable, Optional
 from uuid import uuid4
@@ -33,10 +32,10 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.config import (
-    ConfigError,
     ModelServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
+    require_legacy_opt_in,
 )
 from nemo_gym.config.global_config import ALLOW_LEGACY_RELAY_ENV_VAR_NAME
 from nemo_gym.core import (
@@ -239,8 +238,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
     def model_post_init(self, __context: Any) -> None:
         migration = "responses_api_agents/harbor_agent is deprecated. Use environment_servers/harbor for Harbor tasks."
         opt_in = f"{ALLOW_LEGACY_RELAY_ENV_VAR_NAME}=1"
-        if getenv(ALLOW_LEGACY_RELAY_ENV_VAR_NAME) != "1":
-            raise ConfigError(f"{migration} To start the legacy agent temporarily, set {opt_in}.")
+        require_legacy_opt_in(migration)
         LOGGER.warning("%s Continuing because %s.", migration, opt_in)
         self.sem = Semaphore(self.config.concurrency)
 

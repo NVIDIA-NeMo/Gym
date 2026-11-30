@@ -6,8 +6,11 @@ that dispatches to the relay. Only the literal value `1` enables it. NeMo Gym em
 The check applies to explicit relays, relays generated for an agent without an Environment Server, and relays selected
 when swapping agents. You can still inspect and prepare configs without running a relay.
 
-The deprecated [Harbor agent](../../responses_api_agents/harbor_agent/README.md) requires the same opt-in at
-startup, including deployments that serve its `/run` directly.
+The deprecated [harbor_agent](../../responses_api_agents/harbor_agent/README.md),
+[harbor_agent_general](../../responses_api_agents/harbor_agent_general/README.md) (including SkillsBench), and the Hermes, mini-SWE,
+OpenCode, Pi and Terminus 2 `*_sandboxed_agent` adapters require the same opt-in at startup. This includes
+direct `/run`, episode sessions on the mini-SWE and Terminus 2 adapters, and the `vibench_agent` subclass of
+OpenCode. The standard `terminal_bench_2_1/terminus_2` preset uses `terminus_2_agent`.
 
 To migrate, bind a session-capable agent to [single_agent_turn](../single_agent_turn/README.md) for typed tasks or
 [single_agent_turn_legacy](../single_agent_turn_legacy/README.md) for flat rows. Both drive agent and resources

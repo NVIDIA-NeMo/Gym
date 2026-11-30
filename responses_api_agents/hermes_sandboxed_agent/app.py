@@ -24,7 +24,7 @@ from nemo_gym.agents import (
     exec_timeout,
 )
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict, require_legacy_opt_in
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import CHECKPOINT_CLOSE_FOLLOWS_HEADER, BaseRunRequest, BaseVerifyResponse
@@ -167,6 +167,7 @@ class HermesSandboxedAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context):
         super().model_post_init(context)
+        require_legacy_opt_in(DEPRECATION_WARNING)
         _warn_deprecated_once()
         self._sem = asyncio.Semaphore(self.config.concurrency)
 

@@ -1,14 +1,10 @@
 # Harbor Agent for NeMo Gym
 
 > [!warning]
-> **Deprecated.** This agent is superseded by the Harbor task format, where Harbor tasks run through the Harbor
-> environment server with NeMo Gym's own sandboxed harnesses and the `harbor_oracle` agent, with no Harbor
-> dependency. The built-in benchmarks that still run through this agent (biomnibench_da, biomysterybench,
-> bixbench_hypothesis, genebench_pro, labbench2_pdf, legal_agent_bench, openthoughts_tblite and skillsbench) will be
-> migrated to the
-> [`harbor` environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor); no action is
-> needed from you yet, and they keep working as they are. New work should use the `harbor` environment server, whose
-> README links to its documentation.
+> **Deprecated and disabled by default.** For new Harbor tasks, use the
+> [Harbor environment server](../../environment_servers/harbor/README.md) with a session-capable harness.
+> To run an existing deployment, export `NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the process that starts this
+> agent, including its SkillsBench entrypoint. A separate rollout collector using the relay needs the same setting.
 
 This agent integrates the [Harbor Framework](https://www.harborframework.com/) into NeMo Gym.
 The rollouts are compeletely owned by Harbor and NeMo Gym acts as the orchestrator,

@@ -1,19 +1,13 @@
 # Harbor Terminus 2 Agent
 
 > [!WARNING]
-> **The legacy `/run` path is deprecated.** With `resources_server` set, as in the benchmark presets
-> (for example [`benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml`](../../benchmarks/terminal_bench_2_1/terminus_2_legacy_agent.yaml)),
-> this agent runs each episode through its own `/run` behind a `legacy_agent` environment server.
-> Running the relay requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1`. The agent also logs a deprecation
-> warning when it starts with a `resources_server`. Do not build new benchmarks, agents or configs on it.
+> **Deprecated and disabled by default.** Both legacy `/run` and episode sessions on this adapter require
+> `NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the process that starts the agent. When using the legacy relay,
+> also set the variable in the rollout collector.
 >
-> Episode sessions under an environment server are not deprecated: Harbor task folders run this agent
-> that way (`gym eval run <tasks> --agent terminus_2_sandboxed_agent`; see the
-> [`harbor` environment server](../../environment_servers/harbor/README.md)). Terminal Bench 2.1 runs that way from
-> its Harbor task folders (`gym eval run terminal_bench_2_1 --agent terminus_2_sandboxed_agent`; see
-> [`environments/harbor/terminal_bench_2_1`](../../environments/harbor/terminal_bench_2_1/README.md)). For other benchmarks, use a
-> session-capable harness such as `pi_agent`, `codex_agent`, `opencode_agent` or `openclaw_agent`; see
-> [Choose a harness](../../benchmarks/terminal_bench_2_1/README.md#choose-a-harness).
+> For Terminal-Bench 2.1, use `gym eval run --benchmark terminal_bench_2_1/terminus_2`. That preset starts
+> [`terminus_2_agent`](../terminus_2_agent/README.md) under the [Harbor environment server](../../environment_servers/harbor/README.md).
+> To reproduce an existing run with the older harness, keep its config and enable the opt-in.
 
 This agent runs Harbor's `Terminus2` control loop in the task sandbox supplied by
 the NeMo Gym resources server. It adapts the small Harbor environment interface

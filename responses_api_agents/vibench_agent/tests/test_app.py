@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from nemo_gym.client import ServerClient
+from nemo_gym.config import ConfigError
 from responses_api_agents.vibench_agent.app import (
     EXPORT_FILENAME,
     PRD_FILENAME,
@@ -27,6 +28,11 @@ from responses_api_agents.vibench_agent.app import (
     VibenchAgentConfig,
     rewrite_loopback_url_for_docker,
 )
+
+
+@pytest.fixture(autouse=True)
+def enable_legacy_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
 
 
 def make_agent(tmp_path: Path, **overrides) -> VibenchAgent:
@@ -47,6 +53,12 @@ def make_agent(tmp_path: Path, **overrides) -> VibenchAgent:
         **overrides,
     )
     return VibenchAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+def test_legacy_vibench_requires_opencode_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="opencode_sandboxed_agent.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        make_agent(tmp_path)
 
 
 class _FakeRequest:

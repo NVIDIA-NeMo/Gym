@@ -28,6 +28,7 @@ async def test_a_rejected_exec_limit_reaches_collection_as_a_terminal_failure_wi
 ):
     from responses_api_agents.miniswe_sandboxed_agent.models import MiniSWERunRequest
 
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     server = exec_limit_server(tmp_path, monkeypatch, 7200)
     ref = next(task["ref"] for task in preparation.load_manifest()["tasks"] if task["name"] == "leaky-bloch-meep")
     task = SimpleNamespace(

@@ -58,6 +58,7 @@ from nemo_gym.config import (
     ResourcesServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
+    require_legacy_opt_in,
 )
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
@@ -797,6 +798,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        require_legacy_opt_in(DEPRECATION_WARNING)
         _warn_deprecated_once()
 
         self._sem = Semaphore(self.config.concurrency) if self.config.concurrency else nullcontext()

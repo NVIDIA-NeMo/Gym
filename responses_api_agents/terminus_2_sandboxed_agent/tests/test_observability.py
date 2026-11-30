@@ -28,6 +28,7 @@ from responses_api_agents.terminus_2_sandboxed_agent.app import (
 
 @pytest.fixture
 def execution(monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     config = Terminus2AgentConfig(
         host="0.0.0.0",
         port=8080,
