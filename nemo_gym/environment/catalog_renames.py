@@ -46,6 +46,7 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "swebench/pro_v2_hard/opencode": "swebench/pro_v2_hard",
     "swebench/verified/opencode": "swebench/verified",
     "swebench/verified/opencode_legacy_agent": "swebench/verified",
+    "terminal_bench_2_1/openclaw": "terminal_bench_2_1",
     "terminal_bench_2_1/opencode": "terminal_bench_2_1",
     "terminal_bench_2_1/opencode_legacy_agent": "terminal_bench_2_1",
     "terminal_bench_2_1/terminus_2": "terminal_bench_2_1",
