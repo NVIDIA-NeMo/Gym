@@ -41,12 +41,19 @@ positive only if its reference occurrence aligns, by minimum edit distance, to i
 reference occurrences are false negatives and unmatched hypothesis occurrences are false positives. Counts are pooled
 over the corpus.
 
+The `global`-mode rule above (the clip's dictionary plus the other prompted keywords of the call; `contextless` and
+`local` score against the clip's dictionary) is this port's interpretation of the paper's description
+([arXiv:2604.07354](https://arxiv.org/abs/2604.07354), Sec. 2.5 and 4.3): the global context is the call-level keyword
+inventory and includes distractors, which count as false positives when the model produces them. The paper's scoring
+code was not public when this port was written (its footnote says "Code and dataset will be released upon
+acceptance"), and the pooled-over-corpus aggregation and the normalizer are this port's own, so these scores have not
+been compared with the paper's numbers.
+
 Metrics are published as `audio/<profile>/pass@1/*` and, per call, as `audio/<profile>-<call_id>/pass@1/*`, where the
 call is the released `file_id` without its `_chunkNN` suffix (the full `file_id` stays in each row for clip provenance):
 `wer` and `keyword_precision`, `keyword_recall`, `keyword_f1` (all in percent), plus `success_rate` (share of clips
-with WER below 50%), `no_answer`, `num_entries`, `avg_tokens` and `gen_seconds`. `no_answer` follows the documented
-legacy half-rate convention of the audio_eval metrics: the share of empty generations, divided by two (see the
-[audio_eval README](../../resources_servers/audio_eval/README.md)). A keyword metric is absent when its
+with WER below 50%), `no_answer`, `num_entries`, `avg_tokens` and `gen_seconds`. `no_answer` is the share (%) of
+empty generations. A keyword metric is absent when its
 denominator is zero. Only one generation per clip is supported.
 
 ## Run

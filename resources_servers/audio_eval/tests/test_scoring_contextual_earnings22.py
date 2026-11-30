@@ -247,11 +247,11 @@ def test_metrics_edge_cases():
     assert metrics.get_metrics()["pass@1"]["keyword_f1"] == 0.0
 
 
-def test_no_answer_is_half_the_empty_share():
+def test_no_answer_is_the_empty_share():
     metrics = ContextualEarnings22Metrics()
     metrics.update([_pred(generation="")])
     metrics.update([_pred(generation="hello")])
-    assert metrics.get_metrics()["pass@1"]["no_answer"] == 25.0
+    assert metrics.get_metrics()["pass@1"]["no_answer"] == 50.0
 
 
 def test_published_metric_keys_match_the_readme():
