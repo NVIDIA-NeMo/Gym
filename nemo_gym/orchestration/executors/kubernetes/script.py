@@ -41,6 +41,7 @@ from nemo_gym.orchestration.executors.script_templates import (
 )
 from nemo_gym.orchestration.executors.utils import flatten_run_args, render_target_args
 from nemo_gym.orchestration.jobs import ARTIFACTS_DIRNAME, LOGS_DIRNAME, ROLLOUTS_FILENAME
+from nemo_gym.orchestration.planner import plan_kubernetes
 
 
 GPU_RESOURCE_KEY = "nvidia.com/gpu"
@@ -158,6 +159,7 @@ _READINESS_FAILURE_THRESHOLD = 3
 
 def _sidecar_containers(config: SubmitConfig, compute: KubernetesComputeConfig) -> list[dict[str, Any]]:
     containers = []
+    plan = plan_kubernetes(config)
     for name, service in config.services.items():
         if isinstance(service, DeclarativeServiceConfig):
             continue
@@ -168,7 +170,7 @@ def _sidecar_containers(config: SubmitConfig, compute: KubernetesComputeConfig) 
         _reject_unsupported_mounts(service.mounts)
         # number_of_instances replicas all run in this one pod (vLLM's single-node data-parallel
         # mode -- see _vllm_command), so the pod needs GPUs for all of them.
-        gpu_count = service.tensor_parallel_size * service.pipeline_parallel_size * service.number_of_instances
+        gpu_count = plan.component(name).gpu_count
         container: dict[str, Any] = {
             "name": _dns_label(name),
             "image": service.container,
