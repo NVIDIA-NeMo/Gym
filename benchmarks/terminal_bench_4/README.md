@@ -21,6 +21,8 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   Harbor environment server, with the episode bound of `terminal_bench_4/miniswe`, Hermes's run limit raised to the
   tasks' 8-hour agent budget and its turn limit set by `tb4_max_steps` (500 by default, as mini-SWE's step limit).
   A task's own MCP servers and skills directory reach Hermes through its configuration.
+  A Hermes process that was killed before it wrote its output is graded on the sandbox as it left it
+  (`agent_outcome_policy` maps `agent_run_error` to `verify`), as a killed mini-SWE run is.
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.
