@@ -174,7 +174,36 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody) {
+/** Inspect only short SSE field lines. Never retain a policy data line or parse its contents. */
+export function outputItemDelivery(onDelivery) {
+    let line = "";
+    let skipped = false;
+    let delivered = false;
+    let outputItem = false;
+    return (chunk) => {
+        for (let start = 0; start < chunk.length;) {
+            const newline = chunk.indexOf(10, start);
+            const end = newline < 0 ? chunk.length : newline;
+            if (!skipped && line.length + end - start <= 64) line += chunk.toString("ascii", start, end);
+            else skipped = true;
+            if (newline < 0) return;
+            if (!skipped && (line === "" || line === "\r")) {
+                if (!delivered && outputItem) {
+                    delivered = true;
+                    onDelivery();
+                }
+                outputItem = false;
+            } else if (!skipped && line.startsWith("event:")) {
+                outputItem = /^event: ?response\.output_item\.done\r?$/.test(line);
+            }
+            line = "";
+            skipped = false;
+            start = newline + 1;
+        }
+    };
+}
+
+async function forward(incoming, outgoing, url, invocationId, record, nextDelivery, timeoutMs, compressBody) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
@@ -206,6 +235,16 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             return;
         }
         const attemptRecord = { status: upstream.statusCode };
+        const callId = upstream.headers["x-ng-model-call-id"];
+        const observeDelivery = outputItemDelivery(() => {
+            if (upstream.statusCode === 200 && typeof callId === "string" && callId && !compacting) {
+                attemptRecord.output_item_delivery = {
+                    model_call_id: callId,
+                    invocation_id: headers["x-session-id"],
+                    ordinal: nextDelivery(),
+                };
+            }
+        });
         if (upstream.statusCode === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
             // A cut-short or stalled body must not escape this request, and its attempt is still recorded.
             let error = null;
@@ -233,6 +272,7 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
         let evidence = compacting && upstream.statusCode === 200 ? [] : null;
         let evidenceBytes = 0;
         const error = await relay(upstream, outgoing, (chunk) => {
+            observeDelivery(chunk);
             if (evidence && evidenceBytes + chunk.length <= MAX_COMPACTION_RESPONSE_BYTES) {
                 evidence.push(chunk);
                 evidenceBytes += chunk.length;
@@ -254,9 +294,11 @@ export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { time
     const url = new URL(`${baseUrl}/responses`);
     const compressBody = gzipRequestsEnabled ? (await import("./request_gzip.mjs")).gzipBody : null;
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
+    let delivery = 0;
+    const nextDelivery = () => ++delivery;
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, nextDelivery, timeoutMs, compressBody).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });

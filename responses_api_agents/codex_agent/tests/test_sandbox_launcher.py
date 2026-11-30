@@ -549,3 +549,78 @@ def test_child_requests_keep_the_capture_route_but_have_separate_owners(tmp_path
         assert {gap.detail for gap in joined.gaps if gap.code == "model_call_ownership_unavailable"} == {
             f"capture:call-{index}:call_index={index}" for index in range(4, 9)
         }
+
+
+def test_output_delivery_waits_for_complete_sse_frame_without_buffering_data():
+    script = """
+const {outputItemDelivery} = await import(process.argv[1]);
+const events=[];
+const observe=outputItemDelivery(()=>events.push('delivered'));
+observe(Buffer.from('event: response.output_item.done\\r\\n'));
+if(events.length) throw Error('header is not an SSE event');
+observe(Buffer.from('data: ' + 'x'.repeat(1024*1024)));
+if(events.length) throw Error('unfinished data line is not an event');
+observe(Buffer.from('\\r\\n\\r'));
+if(events.length) throw Error('unfinished frame is not an event');
+observe(Buffer.from('\\n'));
+observe(Buffer.from('event: response.output_item.done\\ndata: {}\\n\\n'));
+if(events.length!==1) throw Error(JSON.stringify(events));
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script, LAUNCHER.as_uri()], check=True, timeout=10)
+
+
+def test_concurrent_stream_delivery_is_independent_of_header_order(tmp_path):
+    first_headers = Event()
+    second_finished = Event()
+    wire = b"event: response.output_item.done\ndata: {}\n\n"
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            first = body["input"] == "first"
+            if not first:
+                assert first_headers.wait(5)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("x-ng-model-call-id", "first" if first else "second")
+            self.end_headers()
+            if first:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                first_headers.set()
+                assert second_finished.wait(5)
+            self.wfile.write(wire)
+            self.wfile.flush()
+
+    attempts = tmp_path / "attempts.jsonl"
+    received = {}
+
+    def request(proxy, name):
+        with urlopen(
+            Request(
+                f"{proxy}/responses",
+                data=json.dumps(
+                    {"input": name, "client_metadata": {"session_id": "root", "thread_id": "root"}}
+                ).encode(),
+            )
+        ) as response:
+            received[name] = response.read()
+            if name == "second":
+                second_finished.set()
+
+    with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts, timeout=10) as proxy:
+        threads = [Thread(target=request, args=(proxy, name)) for name in ("first", "second")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+    rows = [json.loads(line)["output_item_delivery"] for line in attempts.read_text().splitlines()]
+    assert sorted(rows, key=lambda row: row["ordinal"]) == [
+        {"model_call_id": "second", "invocation_id": "invocation", "ordinal": 1},
+        {"model_call_id": "first", "invocation_id": "invocation", "ordinal": 2},
+    ]
+    assert received == {"first": b": keepalive\n\n" + wire, "second": wire}

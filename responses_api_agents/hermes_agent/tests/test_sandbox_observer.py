@@ -288,7 +288,7 @@ def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
 
     agent = Agent()
     configure_model_calls(agent, preserve_reasoning_history=False)
-    observer = SandboxHermesObserver().instrument(agent, terminal_response_ids=True)
+    observer = SandboxHermesObserver().instrument(agent, terminal_response_ids=True, turn_model_calls=True)
     if damage == "retry":
         agent.response = reply("discarded-retry", "discard me")
         agent._interruptible_api_call({})
@@ -318,6 +318,35 @@ def test_terminal_id_crosses_the_real_normalize_build_bridge(damage):
     assert restored.get("terminal_response_id") == (
         None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply"
     )
+    [turn] = [turn for turn in observer.finish(result, None)["turns"] if turn["invocation_id"] == "root"]
+    assert turn["response_id"] == (None if damage in {"missing", "duplicate", "edited", "copied"} else "root-reply")
     assert "gym_response_id" not in message
     assert result == {"messages": [message], "completed": True}
     assert observer._stored_message is None or observer._stored_message[0] is not response.choices[0].message
+
+
+@pytest.mark.parametrize("mutation", [False, True])
+def test_turn_bindings_survive_compaction_without_retaining_sdk_responses(mutation):
+    class RepliesAgent(_Agent):
+        replies = iter(("response-1", "response-2"))
+
+        def _interruptible_api_call(self, kwargs):
+            return {"id": next(self.replies)}
+
+    agent = RepliesAgent()
+    observer = SandboxHermesObserver().instrument(agent, turn_model_calls=True)
+    first = {"role": "assistant", "content": "first"}
+    agent._interruptible_api_call({})
+    agent._gym_on_assistant_message(first, "response-1")
+    compressed, _ = agent._compress_context([first], "system")
+    final = {"role": "assistant", "content": "final"}
+    agent._interruptible_api_call({})
+    agent._gym_on_assistant_message(final, "response-2")
+    if mutation:
+        final["content"] = "edited"
+    final["db_row"] = 42  # Bookkeeping is not answer content.
+    result = {"messages": [*compressed, final], "completed": True}
+    turns = observer.finish(result, None)["turns"]
+    assert [turn["response_id"] for turn in turns] == ["response-1", None if mutation else "response-2"]
+    assert [turn["sequence"] for turn in turns] == [1, 2]
+    assert len(observer._message_calls) == 2

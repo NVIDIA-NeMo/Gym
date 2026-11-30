@@ -46,6 +46,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -89,6 +90,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
@@ -494,8 +497,98 @@ class HermesAgent(SimpleResponsesAPIAgent):
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
         )
+        trajectory = None
+        if self._token_id_capture_configured():
+            trajectory = self._sandbox_trajectory(state, output or {}, observations)
+            trajectory = await qualify_captured_trajectory(
+                server_client=self.server_client,
+                model_ref=self.config.model_server,
+                capture_key=state.request.episode_id.capture_key,
+                trajectory=trajectory,
+            )
         return AgentCloseSessionResponse(
-            agent_session_id=state.request.agent_session_id, agent_observations=observations
+            agent_session_id=state.request.agent_session_id, agent_observations=observations, trajectory=trajectory
+        )
+
+    def _sandbox_trajectory(
+        self, state: HermesSandboxSession, output: dict, observations: AgentObservationBundle
+    ) -> TrajectoryRecord:
+        """Project the sandbox's explicit build-to-kept-message bindings."""
+        raw = output.get("observations") or {}
+        raw = raw if isinstance(raw, dict) else {}
+        invocations = {
+            item["invocation_id"]: item
+            for item in raw.get("invocations") or []
+            if isinstance(item, dict)
+            and isinstance(item.get("invocation_id"), str)
+            and isinstance(item.get("messages"), list)
+        }
+        turns = []
+        counts: dict[str, int] = {}
+        gaps = []
+        seen = set()
+        ambiguous = False
+        for binding in raw.get("turns") or []:
+            if not isinstance(binding, dict):
+                ambiguous = True
+                continue
+            owner, index = binding.get("invocation_id"), binding.get("message_index")
+            messages = (invocations.get(owner) or {}).get("messages") or [] if isinstance(owner, str) else []
+            if (
+                type(index) is not int
+                or index < 0
+                or index >= len(messages)
+                or not isinstance(messages[index], dict)
+                or messages[index].get("role") != "assistant"
+                or (owner, index) in seen
+            ):
+                gaps.append(ObservationGap(code="turn_model_call_evidence_unavailable"))
+                ambiguous = True
+                continue
+            seen.add((owner, index))
+            counts[owner] = counts.get(owner, 0) + 1
+            identity = binding.get("response_id")
+            turns.append(
+                TrajectoryTurn(
+                    invocation_id=owner,
+                    task_id=state.request.task_id.task_id,
+                    rollout_id=state.request.episode_id.capture_key,
+                    turn_no=counts[owner],
+                    timestamp=binding.get("timestamp") or 0.0,
+                    step_count=counts[owner],
+                    answer=[item.model_dump(mode="json") for item in normalize_hermes_messages([messages[index]])],
+                    model_calls=[ModelCallRef(model_ref=self.config.model_server, response_id=identity)]
+                    if isinstance(identity, str) and identity
+                    else [],
+                )
+            )
+        for owner, invocation in invocations.items():
+            for index, message in enumerate(invocation["messages"]):
+                if isinstance(message, dict) and message.get("role") == "assistant" and (owner, index) not in seen:
+                    counts[owner] = counts.get(owner, 0) + 1
+                    turns.append(
+                        TrajectoryTurn(
+                            invocation_id=owner,
+                            task_id=state.request.task_id.task_id,
+                            rollout_id=state.request.episode_id.capture_key,
+                            turn_no=counts[owner],
+                            timestamp=0.0,
+                            step_count=counts[owner],
+                            answer=[item.model_dump(mode="json") for item in normalize_hermes_messages([message])],
+                        )
+                    )
+                    gaps.append(ObservationGap(code="turn_model_call_evidence_unavailable", invocation_id=owner))
+        if ambiguous:
+            for turn in turns:
+                turn.model_calls = []
+        if not turns:
+            gaps.append(ObservationGap(code="turn_model_call_evidence_unavailable"))
+        return TrajectoryRecord(
+            task_id=state.request.task_id.task_id,
+            rollout_id=state.request.episode_id.capture_key,
+            invocations=[record for record in observations.records if isinstance(record, AgentInvocation)],
+            turns=turns,
+            gaps=gaps,
         )
 
     def _ensure_sigterm_handler(self) -> None:
@@ -818,6 +911,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             mcp_accesses=mcp_accesses,
         )
         payload["terminal_response_ids"] = True
+        payload["turn_model_calls"] = self._token_id_capture_configured()
         timeout = self._agent_timeout_sec(body)
         timed_out = False
         started = monotonic()

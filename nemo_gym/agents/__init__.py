@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from nemo_gym.agents.testing.checkpoint_conformance import HarnessFixture, check_harness_checkpointing
     from nemo_gym.agents.testing.failure_assertions import raises_agent_failure
     from nemo_gym.agents.utils.agent_context import resolve_agent_context_artifact
+    from nemo_gym.agents.utils.captured_calls import CapturedModelCalls, qualify_captured_trajectory
     from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
     from nemo_gym.agents.utils.run_with_checkpoint_pauses import (
         LaunchFinished,
@@ -117,6 +118,8 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "CapturedModelCalls": "utils.captured_calls",
+    "qualify_captured_trajectory": "utils.captured_calls",
     "captured_terminal_response_id": "utils.terminal_response",
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",

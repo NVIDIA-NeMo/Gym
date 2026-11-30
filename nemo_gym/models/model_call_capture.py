@@ -55,6 +55,7 @@ from nemo_gym.models.token_capture.config import token_capture_config
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore
 from nemo_gym.models.token_capture.protocols import (
+    CAPTURE_CALL_ID_HEADER,
     CaptureLedger,
     LineageResolver,
     ParentResolutionMode,
@@ -963,6 +964,20 @@ class _CaptureMiddleware:
             )
             sink_token = set_token_sink(capture_context)
             attach_capture_context(capture_context)
+
+        if capture_wanted and self._external_staging:
+            downstream_send = send
+            identity_header = CAPTURE_CALL_ID_HEADER.encode("ascii")
+
+            async def send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    headers = [
+                        (key, value) for key, value in message.get("headers", []) if key.lower() != identity_header
+                    ]
+                    if message.get("status") == 200:
+                        headers.append((identity_header, model_call_id.encode("ascii")))
+                    message = {**message, "headers": headers}
+                await downstream_send(message)
 
         # Training-only capture has no evaluation record.
         # Persist capture failure before forwarding a terminal event or finishing a JSON response.

@@ -48,6 +48,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -77,6 +78,7 @@ from nemo_gym.trajectory import (
     AgentObservationBundle,
     ObservationGap,
     SandboxObservation,
+    TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.claude_code_agent.observability import (
@@ -133,6 +135,25 @@ fi
 # moves to the background (`run_in_background`) can therefore hold the run open long after the final answer, up to
 # the agent timeout. Keep commands in the foreground, where the Bash tool's own timeout bounds them.
 _HEADLESS_RUN_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+
+
+def _returned_response_ids(events: str) -> list[str | None]:
+    """Provider reply order in the CLI stream, including delegated assistant messages."""
+    identities: list[str | None] = []
+    for line in events.split("\n"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant" or event.get("isApiErrorMessage") is True:
+            continue
+        message = event.get("message")
+        identity = message.get("id") if isinstance(message, dict) else None
+        identity = identity if isinstance(identity, str) and identity else None
+        # One provider reply can arrive as several adjacent content-block messages.
+        if identity is None or not identities or identities[-1] != identity:
+            identities.append(identity)
+    return identities
 
 
 class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -831,9 +852,17 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         """Confirm cleanup and return a bundle even when no activation ran."""
         assert isinstance(state, ClaudeCodeSandboxSession)
         await state.close(self.config.session_close_timeout_seconds)
+        if self._token_id_capture_configured() and state.trajectory is not None:
+            state.trajectory = await qualify_captured_trajectory(
+                server_client=self.server_client,
+                model_ref=self.config.model_server,
+                capture_key=state.request.episode_id.capture_key,
+                trajectory=state.trajectory,
+            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             cleanup_confirmed=state.session.cleanup_confirmed,
+            trajectory=state.trajectory,
             agent_observations=state.observations
             or AgentObservationBundle(
                 source="claude_code",
@@ -948,6 +977,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
         if artifacts is not None:
+            if self._token_id_capture_configured():
+                state.trajectory = TrajectoryRecord(
+                    task_id=state.request.task_id.task_id, rollout_id=state.request.episode_id.capture_key
+                )
             state.observations = await asyncio.to_thread(
                 parse_artifact_observations,
                 transcripts,
@@ -955,6 +988,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 status=status,
                 error_type=reason,
                 run_metadata=run_metadata,
+                trajectory=state.trajectory,
+                returned_response_ids=_returned_response_ids(artifacts.events)
+                if state.trajectory is not None
+                else None,
             )
         else:
             state.observations = AgentObservationBundle(

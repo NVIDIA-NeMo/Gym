@@ -70,6 +70,7 @@ from nemo_gym.agents import (
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
+    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
@@ -2469,10 +2470,23 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         # A capture that close finished after the activation returned reports its export failure here.
         observations.gaps.extend(state.take_export_gaps())
+        if (
+            self._token_id_capture_configured()
+            and state.trajectory is not None
+            and self.config.model_server is not None
+        ):
+            state.trajectory = await qualify_captured_trajectory(
+                server_client=self.server_client,
+                model_ref=self.config.model_server,
+                capture_key=state.request.episode_id.capture_key,
+                trajectory=state.trajectory,
+            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            trajectory=state.trajectory if state.is_continuation or self.config.return_session_trajectory else None,
+            trajectory=state.trajectory
+            if state.is_continuation or self.config.return_session_trajectory or self._token_id_capture_configured()
+            else None,
             cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
         )
 

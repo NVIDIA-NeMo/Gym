@@ -109,7 +109,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
                     kwargs[key] = configured
         return kwargs
 
-    summary_responses: list[dict[str, Any]] | None = None
+    summary_responses: list[tuple[dict[str, Any], str | None]] | None = None
 
     def capture_token_data(original_normalize: Any) -> Any:
         def normalize(response: Any, **kwargs: Any) -> Any:
@@ -133,7 +133,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             provider_data["gym_response_id"] = response_id
         normalized.provider_data = provider_data
         if summary_responses is not None:
-            summary_responses.append(bundle)
+            summary_responses.append((bundle, response_id))
         return normalized
 
     original_get_transport = agent._get_transport
@@ -177,7 +177,11 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
-                messages[-1].update(summary_responses[-1])
+                bundle, response_id = summary_responses[-1]
+                messages[-1].update(bundle)
+                callback = getattr(agent, "_gym_on_assistant_message", None)
+                if callable(callback):
+                    callback(messages[-1], response_id)
             return summary
         finally:
             summary_responses = None

@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
+from nemo_gym.agents import CapturedModelCalls
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     NeMoGymResponseInputItem,
@@ -27,6 +28,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
     normalize_operation_timing,
     tool_attempt_id,
 )
@@ -211,6 +214,191 @@ def terminal_message_id(transcript: str | None, *, rendered_messages: list[str])
     if not isinstance(identity, str) or not identity or final.get("phase") not in (None, "final_answer"):
         return None
     return identity if sum(message.get("id") == identity for message in messages) == 1 else None
+
+
+def codex_kept_trajectory(
+    transcript: str | None,
+    *,
+    task_id: str,
+    capture_key: str,
+    model_ref: ModelServerRef,
+    observations: AgentObservationBundle,
+    captured: CapturedModelCalls | None,
+    rendered_messages: list[str] | None,
+    model_attempts: list[dict],
+) -> TrajectoryRecord:
+    """Group persisted output items only through their original committed call identities."""
+    trajectory = TrajectoryRecord(
+        schema_version=observations.schema_version,
+        task_id=task_id,
+        rollout_id=capture_key,
+        invocations=[record for record in observations.records if isinstance(record, AgentInvocation)],
+    )
+    sessions = _session_transcripts(transcript)
+    roots = [metadata["id"] for metadata, _ in sessions or [] if metadata.get("source") in ("exec", "cli")]
+    if len(roots) != 1 or len({metadata["id"] for metadata, _ in sessions or []}) != len(sessions or []):
+        trajectory.gaps.append(ObservationGap(code="turn_invocation_unavailable"))
+        return trajectory
+    root = roots[0]
+    parents = {metadata["id"]: _parent_thread(metadata) for metadata, _ in sessions}
+    parsed = []
+    for metadata, text in sessions:
+        native_owner = metadata["id"]
+        ancestor, visited = native_owner, set()
+        while ancestor != root and ancestor in parents and ancestor not in visited:
+            visited.add(ancestor)
+            ancestor = parents[ancestor]
+        if ancestor != root:
+            trajectory.gaps.append(ObservationGap(code="turn_invocation_unavailable"))
+            continue
+        owner = capture_key if native_owner == root else f"{capture_key}.{native_owner}"
+        records = []
+        for line in _jsonl_lines(text):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                trajectory.gaps.append(
+                    ObservationGap(code="turn_model_call_evidence_unavailable", invocation_id=owner)
+                )
+                continue
+            if not isinstance(event, dict):
+                continue
+            payload = event.get("payload")
+            if (
+                event.get("type") == "event_msg"
+                and isinstance(payload, dict)
+                and payload.get("type") == "thread_rolled_back"
+            ):
+                trajectory.gaps.append(ObservationGap(code="turn_history_unavailable", invocation_id=owner))
+                return trajectory
+            if event.get("type") != "response_item" or not isinstance(payload, dict):
+                continue
+            kind = payload.get("type")
+            if not (kind == "message" and payload.get("role") == "assistant") and kind not in (
+                "reasoning",
+                "function_call",
+                "custom_tool_call",
+                "web_search_call",
+            ):
+                continue
+            records.append((event, payload))
+        if native_owner == root:
+            native_text = []
+            for _, item in records:
+                if item.get("type") != "message":
+                    continue
+                parts = item.get("content")
+                if not isinstance(parts, list) or any(
+                    not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts
+                ):
+                    trajectory.gaps.append(ObservationGap(code="turn_output_unavailable", invocation_id=owner))
+                    return trajectory
+                native_text.append("".join(part["text"] for part in parts))
+            if rendered_messages is None or native_text != rendered_messages:
+                trajectory.gaps.append(ObservationGap(code="turn_output_unavailable", invocation_id=owner))
+                return trajectory
+        parsed.append((owner, records))
+    if trajectory.gaps:
+        owner = capture_key + ".unattributed"
+        trajectory.invocations.append(AgentInvocation(invocation_id=owner))
+        trajectory.turns.append(
+            TrajectoryTurn(
+                invocation_id=owner,
+                task_id=task_id,
+                rollout_id=capture_key,
+                turn_no=1,
+                timestamp=0.0,
+                step_count=1,
+            )
+        )
+    helpers = {
+        ref.response_id
+        for record in observations.records
+        if isinstance(record, ContextCompactionObservation)
+        for ref in record.model_calls
+        if ref.model_ref == model_ref and ref.response_id
+    }
+    turn_counts = Counter()
+    for owner, records in parsed:
+        by_call = {}
+        for event, item in records:
+            witnesses = []
+            for field, kind in (("id", "item"), ("call_id", "tool")):
+                identity = item.get(field)
+                if isinstance(identity, str) and identity:
+                    witness = (
+                        captured.resolve(model_ref=model_ref, identity=identity, kind=kind, request_session_id=owner)
+                        if captured is not None
+                        else None
+                    )
+                    witnesses.append(witness)
+            ref = witnesses[0] if witnesses and all(value == witnesses[0] for value in witnesses) else None
+            if ref is not None and ref.response_id in helpers:
+                continue
+            turn = by_call.get(ref.model_call_id) if ref is not None else None
+            if turn is None:
+                turn_counts[owner] += 1
+                turn_no = turn_counts[owner]
+                observed_at = _timestamp(event)
+                turn = TrajectoryTurn(
+                    invocation_id=owner,
+                    task_id=task_id,
+                    rollout_id=capture_key,
+                    turn_no=turn_no,
+                    timestamp=observed_at.timestamp() if observed_at else 0.0,
+                    step_count=turn_no,
+                    answer=[],
+                    reasoning_content=[],
+                    model_calls=[ref] if ref is not None else [],
+                )
+                trajectory.turns.append(turn)
+                if ref is not None:
+                    by_call[ref.model_call_id] = turn
+            target = turn.reasoning_content if item.get("type") == "reasoning" else turn.answer
+            target.append(item)
+            if ref is None:
+                trajectory.gaps.append(ObservationGap(code="turn_model_call_unavailable", invocation_id=owner))
+    # Native item IDs choose membership. The proxy's completed output-item
+    # delivery orders those proven calls across concurrently running threads.
+    deliveries = defaultdict(list)
+    ordinals = Counter()
+    for attempt in model_attempts:
+        receipt = attempt.get("output_item_delivery")
+        if attempt.get("status") != 200 or attempt.get("transport_error") or not isinstance(receipt, dict):
+            continue
+        ordinal = receipt.get("ordinal")
+        if (
+            type(ordinal) is not int
+            or ordinal < 1
+            or not isinstance(receipt.get("model_call_id"), str)
+            or not isinstance(receipt.get("invocation_id"), str)
+        ):
+            continue
+        deliveries[receipt.get("model_call_id"), receipt.get("invocation_id")].append(ordinal)
+        ordinals[ordinal] += 1
+    ordered = []
+    for turn in trajectory.turns:
+        receipt = (
+            deliveries.get((turn.model_calls[0].model_call_id, turn.invocation_id), []) if turn.model_calls else []
+        )
+        if len(receipt) != 1 or ordinals[receipt[0]] != 1:
+            # A gap alone does not make partial references inadmissible to consumers.
+            # Retain the unresolved turn so selection cannot silently drop it.
+            turn.model_calls = []
+            trajectory.gaps.append(ObservationGap(code="turn_order_unavailable", invocation_id=turn.invocation_id))
+        ordered.append((receipt[0] if len(receipt) == 1 else float("inf"), turn))
+    previous = {}
+    conflicting = set()
+    for ordinal, turn in ordered:
+        if turn.model_calls and ordinal <= previous.get(turn.invocation_id, 0):
+            conflicting.add(turn.invocation_id)
+        previous[turn.invocation_id] = ordinal
+    for _, turn in ordered:
+        if turn.invocation_id in conflicting:
+            turn.model_calls = []
+            trajectory.gaps.append(ObservationGap(code="turn_order_unavailable", invocation_id=turn.invocation_id))
+    trajectory.turns = [turn for _, turn in sorted(ordered, key=lambda pair: pair[0])]
+    return trajectory
 
 
 def _child_status(transcript: str) -> Literal["completed", "incomplete", "unknown"]:

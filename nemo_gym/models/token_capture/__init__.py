@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         stamp_continuation,
     )
     from nemo_gym.models.token_capture.protocols import (
+        CAPTURE_CALL_ID_HEADER,
         CAPTURE_REFUSAL_HEADER,
         CaptureAdmissionError,
         CaptureInputError,
@@ -139,6 +140,7 @@ if TYPE_CHECKING:
 # Each name's submodule loads on first use.
 # Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "CAPTURE_CALL_ID_HEADER": "protocols",
     "CAPTURE_REFUSAL_HEADER": "protocols",
     "CONTEXT_LENGTH_EXCEEDED_ERROR_CODE": "records",
     "CallRecord": "staging.records",

@@ -50,6 +50,7 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -92,6 +93,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
@@ -295,6 +298,66 @@ def _terminal_response_id(terminal: dict[str, Any], *, rendered_message: dict[st
     ):
         return None
     return identity if sum(message.get("responseId") == identity for message in assistants) == 1 else None
+
+
+def _pi_kept_trajectory(
+    events: list[tuple[float, dict[str, Any]]],
+    *,
+    task_id: str,
+    capture_key: str,
+    model_ref: ModelServerRef,
+    observations: AgentObservationBundle,
+) -> TrajectoryRecord:
+    """Retain Pi's completed policy messages, excluding its failed/overflow retries."""
+    kept = []
+    gaps = []
+    for observed_at, event in events:
+        if event.get("type") == "compaction_start" and event.get("reason") == "overflow":
+            # Pi 1.5.2 removes a length reply before its overflow recovery retries it.
+            if kept and kept[-1][1].get("stopReason") == "length" and not kept[-1][2]:
+                kept.pop()
+        message = event.get("message")
+        if event.get("type") != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("error", "aborted"):
+            continue
+        unknown_owner = event.get("parentToolCallId")
+        if unknown_owner:
+            gaps.append(ObservationGap(code="turn_invocation_unavailable"))
+        kept.append((observed_at, message, bool(unknown_owner)))
+    turns = []
+    counts: dict[str, int] = {}
+    for timestamp, message, unknown_owner in kept:
+        identity = message.get("responseId")
+        items, _ = parse_pi_events(json.dumps({"type": "message_end", "message": message}))
+        owner = f"{capture_key}.unattributed" if unknown_owner else capture_key
+        turn_no = counts[owner] = counts.get(owner, 0) + 1
+        turns.append(
+            TrajectoryTurn(
+                invocation_id=owner,
+                task_id=task_id,
+                rollout_id=capture_key,
+                turn_no=turn_no,
+                timestamp=timestamp,
+                step_count=turn_no,
+                answer=[item.model_dump(mode="json") for item in items],
+                reasoning_content=[part for part in message.get("content") or [] if part.get("type") == "thinking"]
+                or None,
+                model_calls=[ModelCallRef(model_ref=model_ref, response_id=identity)]
+                if isinstance(identity, str) and identity and not unknown_owner
+                else [],
+            )
+        )
+    invocations = [record for record in observations.records if isinstance(record, AgentInvocation)]
+    if f"{capture_key}.unattributed" in counts:
+        invocations.append(AgentInvocation(invocation_id=f"{capture_key}.unattributed"))
+    return TrajectoryRecord(
+        task_id=task_id,
+        rollout_id=capture_key,
+        invocations=invocations,
+        turns=turns,
+        gaps=gaps,
+    )
 
 
 def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | None]]:
@@ -1041,10 +1104,18 @@ class PiAgent(SimpleResponsesAPIAgent):
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
         assert isinstance(state, PiSandboxSession)
         await state.close(self.config.session_close_timeout_seconds)
+        if self._token_id_capture_configured() and state.trajectory is not None:
+            state.trajectory = await qualify_captured_trajectory(
+                server_client=self.server_client,
+                model_ref=self.config.model_server,
+                capture_key=state.request.episode_id.capture_key,
+                trajectory=state.trajectory,
+            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=state.observations
             or AgentObservationBundle(source="pi", gaps=[ObservationGap(code="observation_capture_failed")]),
+            trajectory=state.trajectory,
         )
 
     def _validate_request(
@@ -1539,6 +1610,14 @@ class PiAgent(SimpleResponsesAPIAgent):
             LOG.exception("failed to build sandbox Pi observations")
             state.observations = AgentObservationBundle(
                 source="pi", gaps=[ObservationGap(code="observation_parse_failed")]
+            )
+        if self._token_id_capture_configured():
+            state.trajectory = _pi_kept_trajectory(
+                events,
+                task_id=state.request.task_id.task_id,
+                capture_key=state.request.episode_id.capture_key,
+                model_ref=self.config.model_server,
+                observations=state.observations,
             )
         # The invocation record takes the response's status where Pi's last stop reason does not decide it: a graded
         # agent error, a failed recovery of an overflowed or cut-off reply (Pi's events still end on that reply), and

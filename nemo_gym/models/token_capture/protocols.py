@@ -65,6 +65,8 @@ from nemo_gym.models.token_capture.staging.records import CaptureLedgerCommit
 
 # Internal worker acknowledgement: this call was refused before generation or staging.
 CAPTURE_REFUSAL_HEADER = "x-ng-capture-refused"
+# Server-owned identity of this external capture; it carries no response content.
+CAPTURE_CALL_ID_HEADER = "x-ng-model-call-id"
 ParentResolutionMode = Literal["fingerprint", "source_history"]
 
 

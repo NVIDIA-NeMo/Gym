@@ -126,7 +126,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         )
     configure_model_calls(agent, preserve_reasoning_history=payload["chat_template_kwargs_enabled"])
     observer = SandboxHermesObserver().instrument(
-        agent, capture_summaries=True, terminal_response_ids=payload.get("terminal_response_ids", False)
+        agent,
+        capture_summaries=True,
+        terminal_response_ids=payload.get("terminal_response_ids", False),
+        turn_model_calls=payload.get("turn_model_calls", False),
     )
     result = None
     error = None

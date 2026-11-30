@@ -97,6 +97,7 @@ def make_capture_harness(
     stream_keepalive_s=None,
     dynamo=False,
     custom_tool_strategy="passthrough",
+    server_client=None,
 ):
     """Allow paired RL tests to inject their staging transport and prefix reader.
 
@@ -106,17 +107,21 @@ def make_capture_harness(
     sink = sink if sink is not None else MemoryStagingSink()
     fetch_prefix = fetch_prefix if fetch_prefix is not None else sink.prefix
     capture = RolloutTokenCapture(sink=sink, weight_version_fn=lambda: 7)
-    config = {
-        "token_id_capture": {
-            "enabled": True,
-            "external_staging": True,
-            "parent_resolution": parent_resolution_mode,
-            "allow_system_suffix": allow_system_suffix,
-            "rebuild_response": False,
-            "lineage_store": "nemo_gym.models.token_capture.lineage:FileLineageStore",
-            "lineage_store_kwargs": {"root": str(tmp_path / "lineage")},
+    config = (
+        server_client.global_config_dict
+        if server_client is not None
+        else {
+            "token_id_capture": {
+                "enabled": True,
+                "external_staging": True,
+                "parent_resolution": parent_resolution_mode,
+                "allow_system_suffix": allow_system_suffix,
+                "rebuild_response": False,
+                "lineage_store": "nemo_gym.models.token_capture.lineage:FileLineageStore",
+                "lineage_store_kwargs": {"root": str(tmp_path / "lineage")},
+            }
         }
-    }
+    )
     if checkpoint:
         config["checkpoint"] = {"enabled": True, "control_auth_token": "test-control"}
     if dynamo:
@@ -140,7 +145,7 @@ def make_capture_harness(
             dynamo_frontend=dynamo,
             custom_tool_strategy=custom_tool_strategy,
         ),
-        server_client=MagicMock(spec=ServerClient, global_config_dict=config),
+        server_client=server_client or MagicMock(spec=ServerClient, global_config_dict=config),
     )
     app = model.setup_webserver()
     model.setup_exception_middleware(app)
@@ -1774,3 +1779,58 @@ def test_system_suffix_requires_worker_opt_in(monkeypatch, tmp_path, allow_syste
     assert admission.mode == ("candidate" if allow_system_suffix else "text")
     assert admission.parent_call_id == (parent.model_call_id if allow_system_suffix else None)
     assert admission.root_reason == (None if allow_system_suffix else "non_user_suffix")
+
+
+@pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
+def test_configured_sat_capture_commits_model_and_message_ownership(monkeypatch, tmp_path, mode):
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import BaseServerConfig
+
+    config = OmegaConf.create(
+        {
+            "token_id_capture": {
+                "enabled": True,
+                "external_staging": True,
+                "parent_resolution": mode,
+                "rebuild_response": False,
+                "lineage_store": "nemo_gym.models.token_capture.lineage:FileLineageStore",
+                "lineage_store_kwargs": {"root": str(tmp_path / "lineage")},
+            },
+            "opencode": {
+                "responses_api_agents": {
+                    "opencode_agent": {
+                        "model_server": {"type": "responses_api_models", "name": "policy"},
+                        "token_id_capture": True,
+                    }
+                }
+            },
+        }
+    )
+    server_client = ServerClient(
+        head_server_config=BaseServerConfig(host="localhost", port=8000),
+        global_config_dict=config,
+    )
+    header = server_client.assistant_message_header("policy")
+    assert isinstance(header, bytes)
+    harness = make_capture_harness(monkeypatch, tmp_path, server_client=server_client)
+    try:
+        response = harness.client.post(
+            "/ng-rollout/attempt/training-token-capture/v1/responses",
+            json={"input": HISTORY},
+            headers={
+                "x-session-id": "saved-session",
+                header.decode(): "saved-message",
+                "x-ng-model-call-id": "forged",
+            },
+        )
+        served = assert_clean(response)
+        [record] = harness.manifest("attempt").records
+        assert record.response_id == served["id"]
+        assert response.headers["x-ng-model-call-id"] == record.model_call_id != "forged"
+        assert record.model_ref.model_dump() == {"type": "responses_api_models", "name": "policy"}
+        assert record.client_session_id == "saved-session"
+        assert record.client_assistant_message_id == "saved-message"
+    finally:
+        harness.client.close()
+        asyncio.run(harness.ledger.close())

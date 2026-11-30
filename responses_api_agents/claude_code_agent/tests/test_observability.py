@@ -741,3 +741,56 @@ def test_captured_usage_counts_owned_calls_once_including_cache(broken):
         assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (45, 6, 51)
         assert usage.input_tokens_details.cached_tokens == 9
         assert usage.output_tokens_details.reasoning_tokens is None
+
+
+@pytest.mark.parametrize("order_gap", [False, True])
+async def test_kept_provider_replies_reach_sat_in_stream_order_across_compaction(tmp_path, order_gap):
+    from nemo_gym.agents import CapturedModelCalls
+    from nemo_gym.models.token_capture import FileLineageStore
+    from nemo_gym.models.token_capture.staging import CallRecord
+    from nemo_gym.trajectory import TrajectoryRecord
+    from responses_api_agents.claude_code_agent.app import _returned_response_ids
+    from responses_api_agents.claude_code_agent.observability import ClaudeCodeTranscripts
+    from tests.helpers.single_agent_turn import _graded_trajectory
+    from tests.unit_tests.agents.utils.test_terminal_response import POLICY, commit
+
+    first = _assistant("root", "2026-11-30T00:00:01Z", "reply-first", {"type": "thinking", "thinking": "plan"})
+    split = _assistant("root", "2026-11-30T00:00:02Z", "reply-first", {"type": "text", "text": "before"})
+    child = _assistant("root", "2026-11-30T00:00:03Z", "reply-child", {"type": "text", "text": "child"}, agent="child")
+    final = _assistant("root", "2026-11-30T00:00:06Z", "reply-final", {"type": "text", "text": "after"})
+    boundary = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "sessionId": "root",
+        "compactMetadata": {"trigger": "auto"},
+    }
+    retry = {
+        **final,
+        "isApiErrorMessage": True,
+        "message": {"role": "assistant", "id": "discarded", "content": "error"},
+    }
+    stream = [first, split, child, boundary, retry, final]
+    if order_gap:
+        stream.remove(child)
+    order = _returned_response_ids("\n".join(json.dumps(row) for row in stream))
+    assert order == (["reply-first", "reply-final"] if order_gap else ["reply-first", "reply-child", "reply-final"])
+    trajectory = TrajectoryRecord(task_id="task", rollout_id="rollout-1")
+    extract_claude_code_observations(
+        transcripts=ClaudeCodeTranscripts(records=[first, split, boundary, retry, final, child], files_read=2),
+        model_ref=POLICY,
+        trajectory=trajectory,
+        returned_response_ids=order,
+    )
+    ledger = FileLineageStore(tmp_path)
+    for name in ("first", "child", "final", "discarded"):
+        await commit(ledger, mode="fingerprint", kind="assistant", call_id=name, response_id=f"reply-{name}")
+    manifest = await ledger.manifest("rollout-1")
+    captured = CapturedModelCalls("rollout-1", tuple(CallRecord.model_validate(row) for row in manifest["records"]))
+    result = await _graded_trajectory(captured.qualify(trajectory))
+    turns = result["ng_trajectory"]["turns"]
+    selected = [turn["model_calls"][0]["model_call_id"] for turn in turns if turn["model_calls"]]
+    assert selected == (["first", "final"] if order_gap else ["first", "child", "final"])
+    assert len(turns) == 3
+    assert len(turns[0]["answer"]) == 1 and len(turns[0]["reasoning_content"]) == 1
+    assert "discarded" not in selected
+    assert bool(result["ng_trajectory"]["gaps"]) == order_gap

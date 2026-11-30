@@ -640,6 +640,8 @@ class CallRecord(_DigestWireModel, OmitsAbsentIdentity):
     client_session_id: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
     client_assistant_message_id: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
     response_message_ids: list[StrictStr] = Field(default_factory=list, exclude_if=lambda value: not value)
+    response_item_ids: list[StrictStr] = Field(default_factory=list, exclude_if=lambda value: not value)
+    response_tool_call_ids: list[StrictStr] = Field(default_factory=list, exclude_if=lambda value: not value)
     # The agent instance the request URL named and its agent kind, omitted for an unnamed agent,
     # and the model server that served the call. None of them is part of the staging digest.
     agent_instance: Identifier | None = None

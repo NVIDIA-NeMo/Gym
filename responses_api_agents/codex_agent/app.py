@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    CapturedModelCalls,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -95,6 +96,7 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.codex_agent.observability import (
     TESTED_CODEX_VERSION,
     associate_codex_compaction_calls,
+    codex_kept_trajectory,
     parse_codex_observations,
     parse_codex_usage,
     read_codex_observations,
@@ -864,10 +866,32 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, CodexSandboxSession):
             raise AgentSessionConflictError("Invalid Codex session state")
         await state.close(self.config.session_close_timeout_seconds)
+        observations = state.observations or AgentObservationBundle(
+            source="codex", gaps=[ObservationGap(code="agent_activation_interrupted")]
+        )
+        trajectory = None
+        if self._token_id_capture_configured():
+            captured = await CapturedModelCalls.read(
+                server_client=self.server_client,
+                capture_key=state.request.episode_id.capture_key,
+                model_ref=self.config.model_server,
+            )
+            trajectory = codex_kept_trajectory(
+                state.native_transcript,
+                task_id=state.request.task_id.task_id,
+                capture_key=state.request.episode_id.capture_key,
+                model_ref=self.config.model_server,
+                observations=observations,
+                captured=captured,
+                rendered_messages=state.rendered_messages,
+                model_attempts=state.model_attempts or [],
+            )
+            if captured is not None:
+                trajectory = captured.qualify(trajectory)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            agent_observations=state.observations
-            or AgentObservationBundle(source="codex", gaps=[ObservationGap(code="agent_activation_interrupted")]),
+            agent_observations=observations,
+            trajectory=trajectory,
         )
 
     def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
@@ -1666,16 +1690,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
             },
         )
-        native_id = terminal_message_id(
-            state.native_transcript,
-            rendered_messages=[
-                event["item"].get("text") or ""
-                for event in parse_events
-                if event.get("type") == "item.completed"
-                and isinstance(event.get("item"), dict)
-                and event["item"].get("type") == "agent_message"
-            ],
-        )
+        state.rendered_messages = [
+            event["item"].get("text") or ""
+            for event in parse_events
+            if event.get("type") == "item.completed"
+            and isinstance(event.get("item"), dict)
+            and event["item"].get("type") == "agent_message"
+        ]
+        native_id = terminal_message_id(state.native_transcript, rendered_messages=state.rendered_messages)
         if native_id is not None:
             from nemo_gym.agents import captured_terminal_response_id
 
