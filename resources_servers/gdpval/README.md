@@ -173,22 +173,27 @@ python -m resources_servers.gdpval.judge_telemetry /path/to/run/judge_telemetry
 ## Judge token usage and cost
 
 Comparison mode records the token usage of every judge response, including
-invalid responses that are retried, since the API bills them too. Each verify
-response carries `judge_response.judge_usage` with per-judge and total `calls`,
-`input_tokens`, `cached_input_tokens`, `output_tokens` and `reasoning_tokens`.
-The aggregate metrics sum them over the evaluation as
-`comparison/judge_usage/<judge>/<field>` and `comparison/judge_usage/total/<field>`.
+invalid responses that are retried and the responses of a matchup that fails
+afterwards, since the API bills them too. Each verify response carries
+`judge_response.judge_usage` with per-judge (`per_judge`) and total (`total`)
+`calls`, `input_tokens`, `cached_input_tokens`, `output_tokens` and
+`reasoning_tokens`. `token_usage_calls` counts the responses that reported
+both their input and their output tokens: when it is below `calls`, the token
+totals are incomplete. The aggregate metrics sum them over the evaluation as
+`comparison/judge_usage/per_judge/<judge>/<field>` and
+`comparison/judge_usage/total/<field>`.
 
 Cost is recorded two ways:
 
 - `reported_cost_usd`: the cost the endpoint reports per response, from
   `usage.cost` in the body (e.g. OpenRouter) or the `x-litellm-response-cost`
-  header (LiteLLM proxies). `reported_cost_calls` counts the responses that
-  reported one, so compare it with `calls` before trusting the sum.
+  header (LiteLLM proxies; a Gym model server in between copies the header
+  into `usage.cost`). `reported_cost_calls` counts the responses that reported
+  one, so compare it with `calls` before trusting the sum.
 - `estimated_cost_usd`: tokens priced at the rates set on a panel member. It is
-  present only when the member sets both an input and an output price; the
-  total and the aggregate metrics include it only when every judge involved has
-  prices.
+  present only when the member sets both an input and an output price and
+  every one of its responses reported its tokens; the total and the aggregate
+  metrics include it only when that holds for every judge involved.
 
 ```yaml
 judge_panel:

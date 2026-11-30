@@ -41,8 +41,10 @@ from resources_servers.gdpval.app import (
     GDPValResourcesServer,
     GDPValResourcesServerConfig,
     GDPValVerifyRequest,
+    _judge_usage_metrics,
     _strict_comparison_trial_failure,
 )
+from resources_servers.gdpval.judge_usage import empty_usage, merge_usage
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY
 
 
@@ -1344,9 +1346,33 @@ class TestApp:
         )
 
         captured: dict = {}
+        billed = {
+            "gpt-5.5": {
+                "calls": 2,
+                "input_tokens": 1000,
+                "cached_input_tokens": 200,
+                "output_tokens": 100,
+                "reasoning_tokens": 50,
+                "token_usage_calls": 2,
+                "reported_cost_calls": 0,
+                "reported_cost_usd": 0.0,
+            },
+            "gemini-3.1-pro": {
+                "calls": 1,
+                "input_tokens": 500,
+                "cached_input_tokens": 0,
+                "output_tokens": 40,
+                "reasoning_tokens": 0,
+                "token_usage_calls": 1,
+                "reported_cost_calls": 1,
+                "reported_cost_usd": 0.25,
+            },
+        }
 
         def fake_run_trials(**kwargs):
             captured.update(kwargs)
+            for name, usage in billed.items():
+                merge_usage(kwargs["usage_by_judge"].setdefault(name, empty_usage()), usage)
             # eval (B) wins both trials; attribute one to each panel member.
             return {
                 "winner": "[[B]]",
@@ -1362,15 +1388,6 @@ class TestApp:
                         "tie_count": 0,
                         "trials": 1,
                         "invalid_count": 1,
-                        "usage": {
-                            "calls": 2,
-                            "input_tokens": 1000,
-                            "cached_input_tokens": 200,
-                            "output_tokens": 100,
-                            "reasoning_tokens": 50,
-                            "reported_cost_calls": 0,
-                            "reported_cost_usd": 0.0,
-                        },
                     },
                     "gemini-3.1-pro": {
                         "win_count_a": 0,
@@ -1378,15 +1395,6 @@ class TestApp:
                         "tie_count": 0,
                         "trials": 1,
                         "invalid_count": 0,
-                        "usage": {
-                            "calls": 1,
-                            "input_tokens": 500,
-                            "cached_input_tokens": 0,
-                            "output_tokens": 40,
-                            "reasoning_tokens": 0,
-                            "reported_cost_calls": 1,
-                            "reported_cost_usd": 0.25,
-                        },
                     },
                 },
                 "trial_judges": ["gpt-5.5", "gemini-3.1-pro"],
@@ -1433,6 +1441,64 @@ class TestApp:
         assert usage["total"]["reported_cost_usd"] == pytest.approx(0.5)
         assert usage["total"]["reported_cost_calls"] == 2
         assert "estimated_cost_usd" not in usage["total"]
+
+    @pytest.mark.asyncio
+    async def test_verify_comparison_keeps_the_usage_of_a_failed_matchup(self, tmp_path) -> None:
+        """A matchup whose responses were all invalid is dropped from the votes, but the API billed its
+        responses: they stay in the rollout's judge usage and in the aggregate metrics."""
+        ref_root = tmp_path / "ref"
+        task_dir = ref_root / "task_task-1"
+        for i in range(2):
+            r = task_dir / f"repeat_{i}"
+            r.mkdir(parents=True)
+            (r / "finish_params.json").write_text("{}")
+        eval_dir = tmp_path / "eval" / "task_task-1" / "repeat_0"
+        eval_dir.mkdir(parents=True)
+        (eval_dir / "finish_params.json").write_text("{}")
+        server = _server(
+            reward_mode="comparison",
+            reference_deliverables_dir=str(ref_root),
+            preconvert_office_to_pdf=False,
+            num_comparison_trials=2,
+        )
+        matchups = iter(["all invalid", "judged"])
+
+        def fake_run_trials(**kwargs):
+            (judge,) = kwargs["judges"]
+            billed = {**empty_usage(), "calls": 2, "input_tokens": 200, "token_usage_calls": 2}
+            billed.update(reported_cost_calls=2, reported_cost_usd=0.2)
+            merge_usage(kwargs["usage_by_judge"].setdefault(judge.name, empty_usage()), billed)
+            if next(matchups) == "all invalid":
+                raise ValueError("All 2 pairwise judge responses were invalid")
+            return {
+                "winner": "[[B]]",
+                "win_count_a": 0,
+                "win_count_b": 2,
+                "tie_count": 0,
+                "task_count": 2,
+                "invalid_count": 0,
+                "per_judge": {
+                    judge.name: {"win_count_a": 0, "win_count_b": 2, "tie_count": 0, "trials": 2, "invalid_count": 0}
+                },
+                "trial_judges": [judge.name, judge.name],
+            }
+
+        with (
+            patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
+            patch("openai.OpenAI", return_value=MagicMock()),
+        ):
+            resp = await server.verify(_NO_SESSION, _verify_request(deliverables_dir=str(eval_dir)))
+
+        # Only the judged repeat votes.
+        assert (resp.total_wins, resp.judge_response["ref_repeat_count"]) == (2, 1)
+        total = resp.judge_response["judge_usage"]["total"]
+        assert (total["calls"], total["input_tokens"], total["reported_cost_calls"]) == (4, 400, 4)
+        assert total["reported_cost_usd"] == pytest.approx(0.4)
+        metrics = _judge_usage_metrics([resp.model_dump()])
+        assert metrics["comparison/judge_usage/total/calls"] == 4
+        assert metrics["comparison/judge_usage/total/reported_cost_usd"] == pytest.approx(0.4)
 
     @pytest.mark.asyncio
     async def test_verify_comparison_routes_audio_video_to_capable_judge(self, tmp_path) -> None:

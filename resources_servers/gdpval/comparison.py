@@ -2010,6 +2010,7 @@ def run_trials(
     transport_by_judge: Optional[dict[str, dict[str, Any]]] = None,
     invalid_response_retries: int = 0,
     request_attempts: int = REQUEST_MAX_ATTEMPTS,
+    usage_by_judge: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict:
     """Run ``num_trials`` judge calls, alternating swapped/unswapped positions.
 
@@ -2027,7 +2028,7 @@ def run_trials(
 
     Returns a dict with ``winner``, ``win_count_a``, ``win_count_b``,
     ``tie_count``, ``task_count`` (valid votes only), ``invalid_count``,
-    ``per_judge`` (per-member a/b/tie/valid/invalid counts and token usage keyed by judge name),
+    ``per_judge`` (per-member a/b/tie/valid/invalid counts keyed by judge name),
     and ``trial_judges`` (the judge name that graded each attempted trial,
     ordered by trial index — always present so the grader of every match is
     documented).
@@ -2035,6 +2036,10 @@ def run_trials(
     When ``return_raw_responses`` is True, the dict also carries
     ``raw_responses`` (per-trial judge completion strings, same ordering as
     ``trial_judges`` — trial ``i`` was swapped iff ``i % 2 != 0``).
+
+    Each judge response adds its token usage and reported cost to *usage_by_judge*
+    (see ``judge_usage``), keyed by judge name. The caller owns that dict, so the
+    usage of a matchup that raises is kept: the API billed those responses too.
     """
     if request_attempts < 1:
         raise ValueError("request_attempts must be positive")
@@ -2081,17 +2086,7 @@ def run_trials(
             "model": judge.model,
         }
         transport_receipt = (transport_by_judge or {}).get(judge.name)
-        jc = per_judge.setdefault(
-            judge.name,
-            {
-                "win_count_a": 0,
-                "win_count_b": 0,
-                "tie_count": 0,
-                "trials": 0,
-                "invalid_count": 0,
-                "usage": empty_usage(),
-            },
-        )
+        usage = usage_by_judge.setdefault(judge.name, empty_usage()) if usage_by_judge is not None else None
         format_reminder_added = False
         for _attempt in range(invalid_response_retries + 1):
             response_text = send_judge_request(
@@ -2104,7 +2099,7 @@ def run_trials(
                 telemetry=telemetry,
                 telemetry_context=request_context,
                 transport_receipt=transport_receipt,
-                usage=jc["usage"],
+                usage=usage,
             )
             judgement = parse_judgement(response_text)
             if judgement is not None:
@@ -2120,6 +2115,10 @@ def run_trials(
 
         # Per-judge tally (same A=submission_a / B=submission_b convention as the
         # global counts) so the panel's per-member balance is auditable.
+        jc = per_judge.setdefault(
+            judge.name,
+            {"win_count_a": 0, "win_count_b": 0, "tie_count": 0, "trials": 0, "invalid_count": 0},
+        )
         if judgement is None:
             if telemetry is not None and telemetry.enabled:
                 telemetry.emit(

@@ -1943,6 +1943,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                             telemetry=self._judge_telemetry,
                             telemetry_context=telemetry_context,
                             transport_by_judge=transport_receipts,
+                            # Filled as responses come back, so a matchup that fails keeps what it was billed.
+                            usage_by_judge=per_judge_usage,
                         )
                         result["transport_by_judge"] = transport_receipts
                         if media_exclusions:
@@ -1992,7 +1994,6 @@ class GDPValResourcesServer(SimpleResourcesServer):
                         agg["ties"] += jc.get("tie_count", 0)
                         agg["trials"] += jc.get("trials", 0)
                         agg["invalid_count"] += jc.get("invalid_count", 0)
-                        merge_usage(per_judge_usage.setdefault(jname, empty_usage()), jc.get("usage") or {})
                     per_ref_results.append({"ref_id": ref_id, "ref_repeat": ref_dir.name, **result})
 
                 # Only record references that produced at least one valid matchup;
@@ -2031,7 +2032,14 @@ class GDPValResourcesServer(SimpleResourcesServer):
             if transport_ineligible_matchups + permanent_error_matchups == attempted_matchups:
                 # Every error is one the same payload will hit again, so a retry cannot succeed.
                 return _permanent_judge_failure(
-                    body, "comparison", {"error": "permanent_judge_error", "ref_errors": ref_errors}
+                    body,
+                    "comparison",
+                    {
+                        "error": "permanent_judge_error",
+                        "ref_errors": ref_errors,
+                        # Responses that came back before the errors were billed.
+                        "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
+                    },
                 )
             # The judge could not grade this deliverable, which says nothing about the model. Raised as a judge
             # failure, it leaves the score as a masked row that keeps the saved answer, and recovery grades that
@@ -2407,25 +2415,34 @@ class GDPValResourcesServer(SimpleResourcesServer):
 
 
 def _judge_usage_metrics(verify_responses: List[Dict[str, Any]]) -> Dict[str, float]:
-    """Sum the judge usage of every rollout into ``comparison/judge_usage/...`` metrics, per judge and total.
+    """Sum the judge usage of every rollout into ``comparison/judge_usage/...`` metrics.
 
-    An estimated cost is reported only when every rollout that used the judge carried one, so a partial
-    sum never passes for the whole.
+    Each judge is under ``per_judge/<name>/`` and their sum under ``total/``, so no judge name can
+    collide with the total. An estimated cost is reported only when every rollout that used the judge
+    carried one, so a partial sum never passes for the whole.
     """
-    totals: Dict[str, Dict[str, Any]] = {}
+    per_judge: Dict[str, Dict[str, Any]] = {}
     estimates: Dict[str, List[Optional[float]]] = {}
     for vr in verify_responses:
         summary = (vr.get("judge_response") or {}).get("judge_usage") or {}
         for name, usage in (summary.get("per_judge") or {}).items():
-            for key in (name, "total"):
-                merge_usage(totals.setdefault(key, empty_usage()), usage)
-                estimates.setdefault(key, []).append(usage.get("estimated_cost_usd"))
+            merge_usage(per_judge.setdefault(name, empty_usage()), usage)
+            estimates.setdefault(name, []).append(usage.get("estimated_cost_usd"))
+    if not per_judge:
+        return {}
+    total = empty_usage()
     metrics: Dict[str, float] = {}
-    for key, usage in totals.items():
+    for name, usage in per_judge.items():
+        merge_usage(total, usage)
         for field, value in usage.items():
-            metrics[f"comparison/judge_usage/{key}/{field}"] = value
-        if all(estimate is not None for estimate in estimates[key]):
-            metrics[f"comparison/judge_usage/{key}/estimated_cost_usd"] = sum(estimates[key])
+            metrics[f"comparison/judge_usage/per_judge/{name}/{field}"] = value
+        if all(estimate is not None for estimate in estimates[name]):
+            metrics[f"comparison/judge_usage/per_judge/{name}/estimated_cost_usd"] = sum(estimates[name])
+    for field, value in total.items():
+        metrics[f"comparison/judge_usage/total/{field}"] = value
+    every_estimate = [estimate for values in estimates.values() for estimate in values]
+    if all(estimate is not None for estimate in every_estimate):
+        metrics["comparison/judge_usage/total/estimated_cost_usd"] = sum(every_estimate)
     return metrics
 
 

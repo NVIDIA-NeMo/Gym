@@ -3,7 +3,11 @@
 """Token usage and API cost of GDPVal's judge calls.
 
 Every judge response that comes back adds its ``usage`` to a per-judge total, including responses later
-discarded as invalid, since the API bills them too. Failed requests return no usage and are not counted.
+discarded as invalid and those of a matchup that fails afterwards, since the API bills them too. Failed
+requests return no usage and are not counted.
+
+``token_usage_calls`` counts the responses that reported both their input and their output tokens, so
+totals that miss some are visible as such.
 
 Cost comes from two independent sources, kept apart so neither is mistaken for the other:
 
@@ -11,7 +15,7 @@ Cost comes from two independent sources, kept apart so neither is mistaken for t
   (e.g. OpenRouter) or the ``x-litellm-response-cost`` header (LiteLLM proxies). ``reported_cost_calls``
   counts the responses that reported one, so a partial sum is visible as such.
 - ``estimated_cost_usd``: tokens times the per-million-token prices configured on the panel member,
-  present only when the member has prices.
+  present only when the member has prices and every response reported its tokens.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ USAGE_COUNTERS = (
     "cached_input_tokens",
     "output_tokens",
     "reasoning_tokens",
+    "token_usage_calls",
     "reported_cost_calls",
 )
 
@@ -48,8 +53,12 @@ def _field(obj: Any, name: str) -> Any:
     return value
 
 
+def _tokens(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def _count(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+    return _tokens(value) or 0
 
 
 def _cost(value: Any) -> Optional[float]:
@@ -66,8 +75,12 @@ def record_usage(totals: Dict[str, Any], response: Any, headers: Optional[Mappin
     """Add one chat-completion response's usage and reported cost to ``totals``."""
     usage = _field(response, "usage")
     totals["calls"] += 1
-    totals["input_tokens"] += _count(_field(usage, "prompt_tokens"))
-    totals["output_tokens"] += _count(_field(usage, "completion_tokens"))
+    input_tokens = _tokens(_field(usage, "prompt_tokens"))
+    output_tokens = _tokens(_field(usage, "completion_tokens"))
+    if input_tokens is not None and output_tokens is not None:
+        totals["token_usage_calls"] += 1
+    totals["input_tokens"] += input_tokens or 0
+    totals["output_tokens"] += output_tokens or 0
     totals["cached_input_tokens"] += _count(_field(_field(usage, "prompt_tokens_details"), "cached_tokens"))
     totals["reasoning_tokens"] += _count(_field(_field(usage, "completion_tokens_details"), "reasoning_tokens"))
     cost = _cost(_field(usage, "cost"))
@@ -91,12 +104,15 @@ def estimated_cost_usd(
     cached_input_usd_per_mtok: Optional[float],
     output_usd_per_mtok: Optional[float],
 ) -> Optional[float]:
-    """Price ``usage`` at per-million-token rates; None unless input and output prices are both set.
+    """Price ``usage`` at per-million-token rates.
 
-    Cached input tokens are billed at the cached rate when one is set, else at the input rate. Reasoning
+    None unless input and output prices are both set and every response reported its input and output
+    tokens: tokens that were not reported are unknown, not zero. Cached input tokens are billed at the cached rate when one is set, else at the input rate. Reasoning
     tokens are part of the output tokens, as the OpenAI usage schema counts them.
     """
     if input_usd_per_mtok is None or output_usd_per_mtok is None:
+        return None
+    if int(usage.get("token_usage_calls", 0) or 0) != int(usage.get("calls", 0) or 0):
         return None
     cached = int(usage.get("cached_input_tokens", 0) or 0)
     uncached = max(int(usage.get("input_tokens", 0) or 0) - cached, 0)
