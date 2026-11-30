@@ -100,7 +100,9 @@ class ContextASRMetrics(BaseMetrics):
             if "correct" in agg_metrics:
                 agg_metrics["success_rate"] = agg_metrics["correct"]
             if "no_answer" in agg_metrics:
-                # The base class counts an empty answer twice (as in the other audio metrics), so halve it.
+                # Legacy half-rate scaling convention shared with the other audio metrics: the base class increments
+                # pass@1's no_answer once per empty answer (there is no second increment), and this division then
+                # reports half of the empty-answer share. Do not change it together with the base counter.
                 agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
 
             if self.wer_total_ref_words > 0:

@@ -28,7 +28,7 @@ from resources_servers.audio_eval.score import evaluator_settings, resolve, scor
 
 CONTRACT = {
     "skills": {
-        "EVAL_ARGS": "++eval_type=contextasr ++eval_config.cleanup_generation_loops=true",
+        "EVAL_ARGS": "++eval_type=contextasr",
         "METRICS_TYPE": "contextasr",
     }
 }
@@ -117,6 +117,12 @@ def test_sample_without_entities_and_wrong_generation():
     assert out["ne_fnr"] == 0.0
 
 
+def test_repeated_output_counts_as_insertions_on_the_original_generation():
+    rows = [{"expected_answer": "profit rose", "generation": "profit " * 20 + "rose", "entity_list": []}]
+    _, metrics = score_rows(rows, profile="ctx", contract=CONTRACT)
+    assert metrics["ctx"]["pass@1"]["wer"] == 950.0  # 19 insertions over 2 reference words, no loop cleanup
+
+
 def test_a_clip_at_wer_one_half_is_not_correct():
     out = evaluate_contextasr_sample({"expected_answer": "one two", "generation": "one x", "entity_list": []})
     assert out["wer"] == 0.5 and out["is_correct"] is False
@@ -169,7 +175,7 @@ def test_corpus_metrics_through_score_rows():
     ]
     assert evaluator_settings(CONTRACT)[0] == "contextasr"
     scored, metrics = score_rows(rows, profile="ctx", contract=CONTRACT)
-    assert scored[0]["generation_raw"] == "alice visited new york with rob"
+    assert scored[0]["generation"] == "alice visited new york with rob" and "generation_raw" not in scored[0]
     result = metrics["ctx"]["pass@1"]
     # 1 word error out of 6 + 2 reference words.
     assert result["wer"] == 12.5
@@ -188,7 +194,7 @@ def test_every_benchmark_profile_resolves_to_these_modules():
     assert len(contracts) == 12
     for contract in contracts.values():
         name, settings = evaluator_settings(contract)
-        assert name == "contextasr" and settings == {"cleanup_generation_loops": True}
+        assert name == "contextasr" and settings == {}  # primary scores read the original output
         assert resolve("evaluators", name) is ContextASREvaluator
         assert resolve("metrics", contract["skills"]["METRICS_TYPE"]) is ContextASRMetrics
 
@@ -284,3 +290,12 @@ def test_update_common_metrics_with_timing_and_empty():
     metrics.update_common_metrics(agg)
     assert agg["gen_seconds"] == 10
     assert agg["avg_tokens"] == 4
+
+
+def test_the_published_metric_keys_are_the_ones_the_readme_lists():
+    rows = [{"expected_answer": "ann bob", "generation": "ann bob", "entity_list": ["ann"]}]
+    _, metrics = score_rows(rows, profile="ctx", contract=CONTRACT)
+    readme = (PROFILES.parent / "README.md").read_text()
+    keys = set(metrics["ctx"]["pass@1"])
+    for key in ("wer", "ne_wer", "ne_fnr", "success_rate", "no_answer"):
+        assert key in keys and f"`{key}`" in readme

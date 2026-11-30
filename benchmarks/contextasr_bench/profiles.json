@@ -8,7 +8,7 @@
       "preset": "greedy"
     },
     "skills": {
-      "EVAL_ARGS": "++eval_type=contextasr ++eval_config.cleanup_generation_loops=true",
+      "EVAL_ARGS": "++eval_type=contextasr",
       "METRICS_TYPE": "contextasr"
     }
   },

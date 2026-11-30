@@ -38,12 +38,12 @@ a list of entities in the prompt. Scored for WER and the named-entity metrics NE
   are longer. Those limits are chosen sizes, not validated ones. No system prompt is sent.
 - **Scoring:** the benchmark's own normalization (contractions expanded, punctuation removed, hyphens and apostrophes
   split, single letters merged, Chinese, Japanese and Korean text split into characters) and its entity matching
-  (exact for NE-FNR, edit-distance fuzzy for NE-WER), after the generation-loop cleanup. Only entities that occur in the
+  (exact for NE-FNR, edit-distance fuzzy for NE-WER), on the original model output (no generation-loop cleanup, so repetitions count as insertions; loop-cleaned auxiliary scores come with the generic `audio_eval` server option). Only entities that occur in the
   reference count.
 - **Metrics** (`audio/<profile>/pass@1/*`, and the same per domain label of the speech sets under
   `audio/<profile>-<domain>/pass@1/*`): `wer`, `ne_wer` and `ne_fnr` in percent, pooled over the corpus (total errors
   over total reference words or entities); `success_rate` (= `correct`) is the share of clips with a per-clip WER below
-  0.5; `no_answer` is half of the share of empty generations, as in the other audio benchmarks. WER of Mandarin counts
+  0.5; `no_answer` is the empty-generation share divided by two (the documented legacy half-rate scaling convention of the audio metrics; the base class increments it once per empty answer). WER of Mandarin counts
   characters and of English counts words, so the two sets are not comparable with each other. Exactly one generation
   per clip is supported.
 - **Run:** see the [audio_eval README](../../resources_servers/audio_eval/README.md#preparing-and-running-an-audio-benchmark).
