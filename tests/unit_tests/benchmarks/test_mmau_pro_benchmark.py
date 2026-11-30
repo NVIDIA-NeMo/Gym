@@ -19,10 +19,10 @@ from fastapi import HTTPException
 
 from benchmarks import audio_manifest
 from benchmarks.mmau_pro import prepare as mm
-from nemo_gym.client import ServerClient
+from nemo_gym.client.server_client import ServerClient
 from nemo_gym.environment.benchmarks import BenchmarkConfig
 from nemo_gym.environment.manifest import load_manifest
-from nemo_gym.verification import judge_failsafe
+from nemo_gym.verification.judge import judge_failsafe
 from resources_servers.audio_eval._scoring.evaluation.evaluator.mmau_pro import eval_mmau_pro
 from resources_servers.audio_eval._scoring.evaluation.metrics.mmau_pro_metrics import MMAUProMetrics
 from resources_servers.audio_eval.app import AudioEvalConfig, AudioEvalResourcesServer, AudioEvalVerifyRequest
@@ -332,12 +332,27 @@ def test_download_rejects_link_members_and_escaping_names(offline_prepare, tmp_p
         mm.download_audio([_row("x", "open", ["../escape.wav"])], tmp_path / "audio")
 
 
-def test_prepare_rejects_a_row_cap_below_one(offline_prepare: tuple[Path, _FakeHub]) -> None:
+@pytest.mark.parametrize("cap", [True, False, 1.5, 2.0, "2", 0, -1])
+def test_prepare_rejects_a_row_cap_that_is_not_a_positive_integer(
+    offline_prepare: tuple[Path, _FakeHub], monkeypatch: pytest.MonkeyPatch, cap: object
+) -> None:
     _, hub = offline_prepare
-    for cap in (0, -1):
-        with pytest.raises(ValueError, match="at least 1"):
-            mm.prepare(max_samples_per_profile=cap)
-    assert hub.opened == 0, "an invalid cap is rejected before anything is downloaded"
+
+    def no_dataset_access(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the dataset was read before the cap was validated")
+
+    monkeypatch.setattr(mm, "hf_hub_download", no_dataset_access)
+    with pytest.raises(ValueError, match="positive integer"):
+        mm.prepare(max_samples_per_profile=cap)
+    assert hub.opened == 0, "an invalid cap is rejected before any dataset access"
+
+
+def test_no_profile_enables_loop_cleanup() -> None:
+    """Primary scores read the original output; loop-cleaned scores belong to the server's auxiliary option."""
+    profiles = json.loads(mm.PROFILES.read_text())["profiles"]
+    assert set(profiles) == {"mmau-pro.instruction_following", "mmau-pro.open_ended"}
+    for contract in profiles.values():
+        assert "cleanup_generation_loops" not in json.dumps(contract)
 
 
 # --- the profiles through the audio_eval server: name lookup, judge path, 422 and masking ---------------------------

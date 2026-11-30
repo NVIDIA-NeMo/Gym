@@ -35,8 +35,8 @@ benchmark is the MMAU-Pro overall score.
   The units differ between the two profiles: for open-ended, every `avg_*` and `std_*` is the mean (or standard
   deviation) of the 1 to 5 scores as a percent of 5, and `success_rate` is equal to `avg_correctness`, not the share of
   correct answers; `good_response_rate` and `poor_response_rate` are the percent of answers with an overall score of at
-  least 4 and at most 2. A missing criterion in the judge's reply counts as 3. `no_answer` is half of the share of empty
-  answers, as in the other audio benchmarks.
+  least 4 and at most 2. A missing criterion in the judge's reply counts as 3. `no_answer` is the share of empty answers
+  divided by two (the legacy half-rate scaling convention of the other audio benchmarks).
 - Judge: the open-ended answers are graded by a chat-completions model you provide; the benchmark does not pin one.
   The official script uses a Qwen 2.5 judge and NeMo Skills a different hosted one, so scores are comparable only
   between runs with the same judge. The server requires a `judge_model_server` whenever any profile is judged, so it

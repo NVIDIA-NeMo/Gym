@@ -188,7 +188,27 @@ def test_open_ended_metrics():
     assert result["good_response_rate"] == 50.0
     assert result["poor_response_rate"] == 50.0
     assert result["num_entries"] == 2
-    assert result["no_answer"] == 25.0, "no_answer is half of the share of empty answers (1 of 2 is 50%)"
+    assert result["no_answer"] == 25.0, "no_answer is the empty share (1 of 2 is 50%) under the half-rate convention"
+    # The README lists exactly these open-ended keys.
+    assert set(result) == {
+        "num_entries",
+        "avg_tokens",
+        "no_answer",
+        "correct",
+        "success_rate",
+        "avg_correctness",
+        "std_correctness",
+        "avg_relevance",
+        "std_relevance",
+        "avg_completeness",
+        "std_completeness",
+        "avg_clarity",
+        "std_clarity",
+        "avg_overall",
+        "std_overall",
+        "good_response_rate",
+        "poor_response_rate",
+    }
 
 
 def test_instruction_following_metrics_through_score_rows():
@@ -204,6 +224,17 @@ def test_instruction_following_metrics_through_score_rows():
     assert result["success_rate"] == result["correct"] == round(100 / 3, 2)
     assert result["avg_tokens"] == 0
     assert "avg_correctness" not in result
+
+
+def test_instruction_following_scores_the_original_repeated_output():
+    """Without loop cleanup, a repeated word is not collapsed: the count constraint sees every copy."""
+    contract = {"skills": {"EVAL_ARGS": "++eval_type=mmau-pro", "METRICS_TYPE": "mmau_pro_instruction_following"}}
+    repeated = "profit " * 20 + "rose"
+    row = {"generation": repeated, "task_identifier": "Number Words (at most)", "kwargs": {"N": 2}}
+    scored, _ = score_rows([row], profile="mmau", contract=contract)
+    assert scored[0]["generation"] == repeated and scored[0]["is_correct"] is False
+    ok, _ = score_rows([{**row, "generation": "profit rose"}], profile="mmau", contract=contract)
+    assert ok[0]["is_correct"] is True
 
 
 def test_get_score_dict_branches():

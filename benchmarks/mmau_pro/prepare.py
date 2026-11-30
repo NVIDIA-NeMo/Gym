@@ -213,9 +213,13 @@ def prepare(
             local path.
         max_samples_per_profile: Keep only the first N rows of each category (smoke runs).
     """
+    if max_samples_per_profile is not None and (
+        isinstance(max_samples_per_profile, bool)
+        or not isinstance(max_samples_per_profile, int)
+        or max_samples_per_profile < 1
+    ):
+        raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
     selected = select_categories(categories)
-    if max_samples_per_profile is not None and max_samples_per_profile < 1:
-        raise ValueError(f"max_samples_per_profile must be at least 1, got {max_samples_per_profile}")
     by_category = {name: rows[:max_samples_per_profile] for name, rows in load_rows(selected).items()}
     download_audio([row for rows in by_category.values() for row in rows], AUDIO_DIR)
 
