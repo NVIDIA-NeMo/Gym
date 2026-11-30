@@ -238,11 +238,39 @@ class _Outcome:
 PROJECTED_ROW_BYTES = 64 << 20
 _CHUNK_BYTES = 1 << 20
 _STRUCTURE = re.compile(rb'["{}\[\],:]')
-_NESTED = re.compile(rb'["{}\[\]]')
+_BRACKET = re.compile(rb"[{}\[\]]")
 _IN_STRING = re.compile(rb'["\\]')
 _NON_SPACE = re.compile(rb"[^ \t\r\n]")
-# Inside a nested value only brackets matter: one match skips plain bytes and whole strings up to the next one.
-_NESTED_RUN = re.compile(rb'[^"\\\[\]{}]*(?:"[^"\\]*(?:\\.[^"\\]*)*"[^"\\\[\]{}]*)*')
+# Inside a nested value: the bytes between brackets and every string whose runs between escapes are at most 64
+# bytes long, in one match. It stops at a bracket, at the opening quote of a longer string, or where a string is
+# cut off by the end of the chunk. The atomic group prevents retrying a failed string at every shorter length.
+_NESTED_SHORT = re.compile(rb'[^"\\\[\]{}]*(?:"(?>[^"\\]{0,64}(?:\\.[^"\\]{0,64})*)"[^"\\\[\]{}]*)*')
+
+
+def _closing_quote(chunk: bytes, pos: int) -> int:
+    """The index of the quote that ends the string running from ``pos``, or -1 when it does not end in ``chunk``.
+
+    ``pos`` is the first byte after the opening quote or after an escape. The closing quote is the first one not
+    preceded by an odd run of backslashes. ``bytes.find`` skips the long runs between quotes at memory speed, which
+    a regular expression stepping over each byte cannot do.
+    """
+    end = chunk.find(b'"', pos)
+    while end != -1:
+        start = end
+        while start > pos and chunk[start - 1] == 0x5C:
+            start -= 1
+        if (end - start) % 2 == 0:
+            return end
+        end = chunk.find(b'"', end + 1)
+    return -1
+
+
+def _ends_in_escape(chunk: bytes, pos: int) -> bool:
+    """Whether ``chunk`` ends inside an escape: an odd run of backslashes after ``pos``."""
+    start = len(chunk)
+    while start > pos and chunk[start - 1] == 0x5C:
+        start -= 1
+    return (len(chunk) - start) % 2 == 1
 
 
 class _TopLevelProjector:
@@ -267,6 +295,10 @@ class _TopLevelProjector:
     def feed(self, chunk: bytes) -> None:
         pos, size = 0, len(chunk)
         copy_from = None if self._skipping else 0
+        # ``quote`` is the index of the next quote at or after ``pos`` inside a nested value, -1 when the chunk has none
+        # left, or -2 before the first search. It is found once per string, so that a run of brackets without strings is
+        # not searched again for each bracket.
+        quote = -2
         while pos < size:
             if self._in_string:
                 if self._escape:
@@ -275,9 +307,19 @@ class _TopLevelProjector:
                         self._key += chunk[pos : pos + 1]
                     pos += 1
                     continue
+                if self._key is None:
+                    # A value string: only its end matters.
+                    end = _closing_quote(chunk, pos)
+                    if end == -1:
+                        self._escape = _ends_in_escape(chunk, pos)
+                        break
+                    pos = end + 1
+                    self._in_string = False
+                    continue
+                # A top-level key is short. It is captured with the backslash of each escape dropped.
                 found = _IN_STRING.search(chunk, pos)
                 end = found.start() if found else size
-                if self._key is not None and len(self._key) <= 256:
+                if len(self._key) <= 256:
                     self._key += chunk[pos:end]
                 if found is None:
                     break
@@ -286,8 +328,7 @@ class _TopLevelProjector:
                     self._escape = True
                     continue
                 self._in_string = False
-                if self._key is not None:
-                    self._last_key, self._key = bytes(self._key), None
+                self._last_key, self._key = bytes(self._key), None
                 continue
             if self._await_value:
                 found = _NON_SPACE.search(chunk, pos)
@@ -300,12 +341,25 @@ class _TopLevelProjector:
                     copy_from, self._skipping = None, True
                 continue
             if self._depth >= 2:
-                pos = _NESTED_RUN.match(chunk, pos).end()
+                # Inside a nested value, only brackets matter, and only outside strings. Short strings and the bytes
+                # between them are matched in one step. After that, look for a bracket up to the next quote, and skip
+                # a longer string with ``_closing_quote``.
+                pos = _NESTED_SHORT.match(chunk, pos).end()
                 if pos >= size:
                     break
-            found = (_STRUCTURE if self._depth <= 1 else _NESTED).search(chunk, pos)
-            if found is None:
-                break
+                if quote != -1 and quote < pos:
+                    quote = chunk.find(b'"', pos)
+                found = _BRACKET.search(chunk, pos, size if quote == -1 else quote)
+                if found is None:
+                    if quote == -1:
+                        break
+                    pos = quote + 1
+                    self._in_string = True
+                    continue
+            else:
+                found = _STRUCTURE.search(chunk, pos)
+                if found is None:
+                    break
             char, pos = found.group(), found.end()
             if char == b'"':
                 self._in_string = True

@@ -70,6 +70,46 @@ def test_the_projection_equals_the_row_without_its_skipped_top_level_values(seed
     assert all(projected[key] is None for key in _SKIP & row.keys())
 
 
+@pytest.mark.parametrize("chunk", [1, 2, 3, 5, 8, 13])
+def test_the_projection_finds_string_ends_across_chunks_and_backslash_runs(chunk):
+    # A value string is skipped by finding each quote and counting the backslashes before it; a quote or an escape
+    # split across chunks must not end or extend a string.
+    rng = random.Random(chunk)
+    texts = ["\\" * n + '"' + "\\" * m for n in range(5) for m in range(4)] + ["", "a\\", '\\"}]', "x" * 40]
+    row = {
+        "keep": rng.sample(texts, 6),
+        "ng_trajectory": {"model_calls": [{"request": {"messages": rng.sample(texts, 8)}} for _ in range(4)]},
+        'k"ey\\': {"nested": rng.sample(texts, 4)},
+        "after": "tail",
+    }
+    data = json.dumps(row).encode()
+    projector = records._TopLevelProjector(_SKIP)
+    for start in range(0, len(data), chunk):
+        projector.feed(data[start : start + chunk])
+    assert json.loads(projector.result()) == row | {"ng_trajectory": None}
+
+
+def _project(data: bytes, cuts: list[int], skip: frozenset[str] = _SKIP) -> bytes:
+    projector = records._TopLevelProjector(skip)
+    for start, end in zip([0, *cuts], [*cuts, len(data)]):
+        projector.feed(data[start:end])
+    return projector.result()
+
+
+def test_the_projection_keeps_the_bytes_outside_a_skipped_value_of_a_malformed_row_at_every_cut():
+    # A skipped value is never parsed, so invalid contents are dropped; the kept bytes, including spacing and escapes,
+    # are copied as they are.
+    data = rb'{"ng_trajectory":["\q\"}]", bogus, ' + b'"s",' * 40 + rb'[]],  "ok":"a"}' + b"\n"
+    expected = rb'{"ng_trajectory":null,  "ok":"a"}' + b"\n"
+    assert all(_project(data, [cut]) == expected for cut in range(len(data) + 1))
+
+
+def test_a_top_level_key_with_escapes_is_matched_at_every_cut():
+    data = rb'{"k\"ey\\":{"x":"\\\""},"tail":1}'
+    expected = rb'{"k\"ey\\":null,"tail":1}'
+    assert all(_project(data, [cut], frozenset({'k"ey\\'})) == expected for cut in range(len(data) + 1))
+
+
 def _store(tmp_path, rows: int, trajectory_bytes: int):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
