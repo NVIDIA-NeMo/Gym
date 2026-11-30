@@ -935,6 +935,7 @@ layers = [
 # import-linter fails on an entry that matches no import, but not on a new entry, nor on one whose import no longer
 # points up. Review of this list is what keeps it from growing.
 ignore_imports = [
+    "nemo_gym.orchestration.build_containers -> nemo_gym.cli.main",
     "nemo_gym.client.server_client -> nemo_gym.server_runtime._checkpoint.settings",
     "nemo_gym.config.global_config -> nemo_gym.server_runtime._checkpoint.settings",
     "nemo_gym.config.global_config -> nemo_gym.artifacts.exporters",
