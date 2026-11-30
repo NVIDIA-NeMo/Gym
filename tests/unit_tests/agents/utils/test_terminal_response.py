@@ -42,19 +42,29 @@ def client(payload, monkeypatch):
     )
 
 
-async def commit(ledger, *, mode, kind):
+async def commit(
+    ledger,
+    *,
+    mode,
+    kind,
+    output_items=None,
+    call_id="c1",
+    response_id="served-root",
+    session_id="root",
+    assistant_id="saved-assistant",
+):
     context = CaptureContext(
         capture_key="rollout-1",
-        model_call_id="c1",
+        model_call_id=call_id,
         token_sink=None,
         lineage_store=ledger,
         external_staging=True,
         request_items=[{"role": "user", "content": "go"}],
-        capture_admission=CaptureAdmission(capture_key="rollout-1", model_call_id="c1", mode="text"),
+        capture_admission=CaptureAdmission(capture_key="rollout-1", model_call_id=call_id, mode="text"),
     )
     context.parent_resolution_mode = mode
-    context.client_session_id = "root"
-    context.client_assistant_message_id = "saved-assistant" if kind == "assistant" else None
+    context.client_session_id = session_id
+    context.client_assistant_message_id = assistant_id if kind == "assistant" else None
     context.model_ref = ModelRef(name="policy")
     if mode == "source_history":
         context.capture_admission = context.capture_admission.model_copy(
@@ -62,18 +72,18 @@ async def commit(ledger, *, mode, kind):
         )
     coords = CommitCoords(
         capture_key="rollout-1",
-        model_call_id="c1",
+        model_call_id=call_id,
         prev_len=0,
         weight_version=7,
         delta_len=3,
         cum_len=3,
         digest="0" * 64,
         extras_digest="1" * 64,
-        staging_key="rollout-1/c1",
+        staging_key=f"rollout-1/{call_id}",
         chain_hash="2" * 64,
         cumulative_hash="3" * 64,
     )
-    payload = {"id": "served-root", "ng_commit_coords": coords.model_dump(mode="json")}
+    payload = {"id": response_id, "ng_commit_coords": coords.model_dump(mode="json")}
     if kind == "assistant":
         payload.update(
             object="chat.completion",
@@ -89,7 +99,9 @@ async def commit(ledger, *, mode, kind):
         payload.update(
             object="response",
             status="completed",
-            output=[
+            output=output_items
+            if output_items is not None
+            else [
                 {
                     "id": "provider-message",
                     "type": "message",
