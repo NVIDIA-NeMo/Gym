@@ -67,8 +67,6 @@ class HALASMetrics(BaseMetrics):
         for _agg_mode, agg_metrics in metrics_dict.items():
             if "correct" in agg_metrics:
                 agg_metrics["success_rate"] = agg_metrics["correct"]
-            if "no_answer" in agg_metrics:
-                agg_metrics["no_answer"] = agg_metrics["no_answer"] / 2.0
 
             if self.wer_total_ref_words > 0:
                 agg_metrics["wer"] = round(100.0 * self.wer_total_errors / self.wer_total_ref_words, 2)

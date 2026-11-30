@@ -37,7 +37,7 @@ every row):
 | `substitutions`, `insertions`, `deletions`, `ref_words` | The pooled edit counts |
 | `num_entries`, `avg_tokens`, `gen_seconds` | Rows scored, mean generated tokens, and wall-clock seconds of generation |
 | `correct`, `success_rate` | Percent of rows with a row WER below 50 % (the same number under two names) |
-| `no_answer` | Percent of empty generations divided by two: `BaseMetrics` counts an empty answer once in `pass@1`, and the division is the documented legacy half-rate scaling convention of the audio benchmarks (see the [audio_eval README](../../resources_servers/audio_eval/README.md)) |
+| `no_answer` | Percent of empty generations (the true share: `BaseMetrics` counts an empty answer once in `pass@1`) |
 
 These are exactly the keys `get_metrics()` returns (a test asserts it). A model answer with no words is scored as an empty
 transcript: every reference word is a deletion and it contributes no predicted word.

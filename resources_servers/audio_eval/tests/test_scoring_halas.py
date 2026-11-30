@@ -69,14 +69,14 @@ def test_halas_repeated_words_are_counted_as_insertions_in_the_original_output()
     assert result["wer"] == pytest.approx(9.5)
 
 
-def test_halas_empty_answer_aggregates_with_other_rows():
+def test_halas_no_answer_is_true_empty_share_across_mixed_rows():
     metrics = HALASMetrics()
     metrics.update([evaluate_halas_sample({"expected_answer": "the cat", "generation": "", "audio_duration": 6})])
     metrics.update([evaluate_halas_sample({"expected_answer": "a b", "generation": "a b", "audio_duration": 6})])
     values = metrics.get_metrics()["pass@1"]
     assert values["wer"] == 50.0 and values["deletions"] == 2 and values["substitutions"] == 0
     assert values["pred_words_per_minute"] == 10.0  # 2 predicted words over 12 s
-    assert values["no_answer"] == 25.0  # half of the 50 % empty answers
+    assert values["no_answer"] == 50.0  # the true share of empty answers
 
 
 def test_halas_evaluator_scores_asynchronously():
@@ -128,13 +128,13 @@ def test_halas_metrics_pool_errors_over_the_corpus_not_per_row():
     assert metrics.get_metrics()["pass@1"]["wer"] == 10.0
 
 
-def test_halas_metrics_without_references_or_audio_omit_derived_rates():
+def test_halas_metrics_without_references_or_audio_omit_derived_rates_and_report_full_no_answer():
     metrics = HALASMetrics()
     metrics.update([{"generation": "", "is_correct": False}])
     values = metrics.get_metrics()["pass@1"]
     assert "wer" not in values and "pred_words_per_minute" not in values
-    # no_answer divides the pass@1 empty-answer share by two: the documented legacy half-rate scaling convention.
-    assert values["insertion_sample_rate"] == 0.0 and values["no_answer"] == 50.0
+    # no_answer is the true percentage of empty answers (1 of 1 here).
+    assert values["insertion_sample_rate"] == 0.0 and values["no_answer"] == 100.0
     assert values["num_entries"] == 1 and values["avg_tokens"] == 0 and "gen_seconds" not in values
 
 
