@@ -590,6 +590,51 @@ async def test_pinned_ripgrep_is_staged_where_opencode_looks_and_replaces_the_pa
     assert params["env"]["XDG_CACHE_HOME"] == f"{directory}/cache"
 
 
+async def test_local_ripgrep_is_uploaded_and_verified_before_activation(setup, tmp_path: Path) -> None:
+    agent, sandbox = setup
+    source = tmp_path / "rg"
+    source.write_text("#!/bin/sh\necho 'ripgrep fixture'\n")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    agent.config.local_ripgrep_binary_path = source
+    agent.config.sandbox_ripgrep_sha256 = digest
+    events = record(sandbox)
+
+    response, _ = await episode(agent, sandbox)
+
+    assert response.status == "completed"
+    directory = sandbox.directory
+    assert sandbox.files[f"{directory}/ripgrep-upload"] == source.read_text()
+    assert events[index(events, "install_opencode_runtime.sh")].startswith("NG_OPENCODE_SKIP_RIPGREP=1 bash ")
+    stage = index(events, VERSION_PROBE)
+    assert positional(events[stage]) == [
+        f"{directory}/ripgrep-upload",
+        digest,
+        f"{directory}/cache/opencode/bin/.pinned-rg",
+        f"{directory}/cache/opencode/bin/rg",
+    ]
+    assert stage < index(events, "--receipt")
+
+
+def test_local_ripgrep_checksum_failure_refuses_activation_and_cleans_up(setup, tmp_path: Path) -> None:
+    agent, sandbox = setup
+    source = tmp_path / "rg"
+    source.write_text("incorrect bytes")
+    agent.config.local_ripgrep_binary_path = source
+    agent.config.sandbox_ripgrep_sha256 = PIN
+
+    async def rejected(command, **kwargs):
+        return result(3, stderr="SHA-256 mismatch")
+
+    intercept(sandbox, VERSION_PROBE, rejected)
+    response = seed_status(agent)
+
+    assert response.status_code == 422
+    assert "SHA-256 mismatch" in response.json()["detail"]
+    sandbox.launch.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    assert not active_sessions(agent)
+
+
 async def test_ripgrep_download_lets_the_installer_go_on_without_rg(setup):
     agent, sandbox = setup
     agent.config.sandbox_ripgrep_download = True
@@ -903,6 +948,18 @@ SETTING_REFUSALS = {
     "digest without a file": (
         {"sandbox_ripgrep_sha256": PIN},
         "sandbox_ripgrep_sha256 pins a supplied file; set sandbox_ripgrep_path",
+    ),
+    "local file without a digest": (
+        {"local_ripgrep_binary_path": "/host/rg"},
+        "A supplied file requires sandbox_ripgrep_sha256",
+    ),
+    "local and sandbox ripgrep": (
+        {"local_ripgrep_binary_path": "/host/rg", "sandbox_ripgrep_path": "/mnt/rg", "sandbox_ripgrep_sha256": PIN},
+        "Set only one of local_ripgrep_binary_path and sandbox_ripgrep_path",
+    ),
+    "relative local ripgrep": (
+        {"local_ripgrep_binary_path": "rg", "sandbox_ripgrep_sha256": PIN},
+        "local_ripgrep_binary_path must be an absolute path on the agent server",
     ),
     "file without a digest": (
         {"sandbox_plugin_dependencies_path": "/mnt/deps.tar"},

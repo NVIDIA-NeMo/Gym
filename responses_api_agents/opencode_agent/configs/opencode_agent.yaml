@@ -30,6 +30,7 @@ opencode_agent:
       # (*_sha256), which is checked inside the sandbox.
       sandbox_ripgrep_path: null  # e.g. ripgrep 15.1.0, the build OpenCode 1.17.11 downloads
       sandbox_ripgrep_sha256: null
+      local_ripgrep_binary_path: null  # file on the agent server to upload instead; requires sandbox_ripgrep_sha256
       sandbox_ripgrep_download: false  # true: without rg, OpenCode downloads one on demand instead of setup failing
       sandbox_plugin_dependencies_path: null  # tar of package.json, package-lock.json and node_modules
       sandbox_plugin_dependencies_sha256: null

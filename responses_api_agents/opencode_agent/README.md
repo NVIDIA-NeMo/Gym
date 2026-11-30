@@ -519,6 +519,14 @@ uses only those bytes. A digest or health-check mismatch fails seed with 422. A 
 file, or a health check that times out or is ended by a signal (such as the OOM
 killer's), is a retryable setup error.
 
+For a ripgrep binary on the agent server instead, set `local_ripgrep_binary_path`
+to its absolute path and set `sandbox_ripgrep_sha256` to its digest. Use either
+`local_ripgrep_binary_path` or `sandbox_ripgrep_path`, not both. The adapter uploads
+the local file into each session's private directory with at most two uploads
+per worker of the agent server at once, then applies the same checksum and `--version`
+checks before activation. This also works when the sandbox's shared runtime mount
+is read-only and package downloads are unavailable.
+
 | Item | Fields | Where it goes | How to build it |
 | --- | --- | --- | --- |
 | ripgrep | `sandbox_ripgrep_path`, `sandbox_ripgrep_sha256` | `XDG_CACHE_HOME/opencode/bin/rg` in the session's private directories, where OpenCode 1.17.11 and 1.19.6 look after `PATH`; it stays off task shells' `PATH`. Must answer `--version`. Replaces the installer's package install | ripgrep 15.1.0, which OpenCode 1.17.11 and 1.19.6 would download (`ripgrep-15.1.0-<arch>-unknown-linux-musl`) |

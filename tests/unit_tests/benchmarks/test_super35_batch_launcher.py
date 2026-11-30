@@ -444,6 +444,13 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
         assert agent.sandbox_executable_path == "/mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode", (
             benchmark
         )
+        assert typed_agent.local_ripgrep_binary_path == Path(
+            "/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/pipeline/results/rg"
+        ), benchmark
+        assert agent.sandbox_ripgrep_path is None, benchmark
+        assert agent.sandbox_ripgrep_sha256 == "f401154e2393f9002ac77e419f9ee5521c18f4f8cd3e32293972f493ba06fce7", (
+            benchmark
+        )
         resources = config[environment.resources_server.name].resources_servers[benchmark]
         assert resources.allowed_agents == ["opencode_agent"]
         env = resources.sandbox_config.env

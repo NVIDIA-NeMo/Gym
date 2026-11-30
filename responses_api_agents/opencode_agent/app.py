@@ -462,10 +462,11 @@ def _without_empty_tools(opencode_config: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass(frozen=True, kw_only=True)
 class _PinnedFile:
-    """A file inside the sandbox that the session must use byte for byte."""
+    """A supplied file that the session must use byte for byte, uploaded when it is local."""
 
     digest: str
-    sandbox_path: str
+    sandbox_path: str | None = None
+    local_path: Path | None = None
 
 
 def _pinned_copy(target: str) -> str:
@@ -862,6 +863,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Either is a file already inside the sandbox and requires its SHA-256, which is checked there.
     sandbox_ripgrep_path: str | None = None
     sandbox_ripgrep_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    # Alternative to sandbox_ripgrep_path: upload from the agent server before checking the same SHA-256.
+    local_ripgrep_binary_path: Path | None = None
     # Sandbox sessions only. Without a pinned rg or one on the task PATH, setup fails; true lets OpenCode download
     # ripgrep on demand instead, which works only where the sandbox can reach GitHub.
     sandbox_ripgrep_download: bool = False
@@ -1037,6 +1040,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     # A re-bound session renders its configuration again, with the MCP grants of the seed that re-binds it.
     rebinds_tool_accesses: ClassVar[bool] = True
     _local_setup_task: asyncio.Task[str | None] | None = PrivateAttr(default=None)
+    _runtime_upload_sem: Semaphore = PrivateAttr(default_factory=lambda: Semaphore(2))
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -2160,9 +2164,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return state
 
     def _pinned_file(self, kind: str) -> _PinnedFile | None:
-        """Validate ``sandbox_<kind>_path`` and ``sandbox_<kind>_sha256`` before any sandbox is touched."""
+        """Validate the supplied path and SHA-256 before any sandbox is touched."""
         path_field, digest_field = f"sandbox_{kind}_path", f"sandbox_{kind}_sha256"
         path, digest = getattr(self.config, path_field), getattr(self.config, digest_field)
+        local_path = self.config.local_ripgrep_binary_path if kind == "ripgrep" else None
+        if local_path is not None:
+            if path:
+                raise AgentSeedRejectedError("Set only one of local_ripgrep_binary_path and sandbox_ripgrep_path")
+            if not digest:
+                raise AgentSeedRejectedError(f"A supplied file requires {digest_field}")
+            local_path = Path(local_path)
+            if not local_path.is_absolute():
+                raise AgentSeedRejectedError("local_ripgrep_binary_path must be an absolute path on the agent server")
+            return _PinnedFile(digest=digest.lower(), local_path=local_path)
         if not path:
             if digest:
                 raise AgentSeedRejectedError(f"{digest_field} pins a supplied file; set {path_field}")
@@ -2175,6 +2189,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
 
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
+        assert pin.sandbox_path is not None
         command = (
             f"set -- {quote(pin.sandbox_path)} {pin.digest} {quote(_pinned_copy(target))} {quote(target)}\n"
             + STAGE_EXECUTABLE
@@ -2185,6 +2200,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     async def _stage_archive(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Unpack a pinned tar archive into ``target`` once a private copy matches its SHA-256 and its members pass
         ``check_archive``, which runs here on a download of that copy."""
+        assert pin.sandbox_path is not None
         timeout = self.config.sandbox_install_timeout_seconds
         copy = _pinned_copy(target)
         command = f"set -- {quote(pin.sandbox_path)} {pin.digest} {quote(copy)}\n" + COPY_PINNED
@@ -2387,6 +2403,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         self._check_sandbox_setup(command, result)
         await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         if ripgrep is not None:
+            if ripgrep.local_path is not None:
+                # Keep uploads bounded independently of episode concurrency. The verified executable lives in
+                # the session's private cache, so its source is no longer needed after staging.
+                source = f"{directory}/ripgrep-upload"
+                async with self._runtime_upload_sem:
+                    await sandbox.upload(ripgrep.local_path, source)
+                ripgrep = _PinnedFile(digest=ripgrep.digest, sandbox_path=source)
             # OpenCode 1.17.11 runs the rg on PATH, else <XDG_CACHE_HOME>/opencode/bin/rg, else downloads one.
             # The private cache keeps the pin off task shells' PATH; an rg on the task PATH still takes precedence.
             await self._stage_executable(
