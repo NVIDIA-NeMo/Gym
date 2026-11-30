@@ -792,6 +792,13 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     is_responses_native: bool = False
 
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    translate_none_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
+            "for model templates that use a separate thinking switch."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -895,6 +902,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
                 "forward_unvalidated_reasoning_effort",
+                "translate_none_reasoning_effort",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -908,6 +916,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
                 "reasoning_effort, so the effort would be dropped"
             )
+        if self.translate_none_reasoning_effort and self.use_completions_api:
+            raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -1746,6 +1756,15 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
+        if self.config.translate_none_reasoning_effort:
+            template_kwargs = body_dict.get("chat_template_kwargs") or {}
+            effort = body_dict.get("reasoning_effort")
+            if effort is None:
+                effort = template_kwargs.get("reasoning_effort")
+            if effort == "none":
+                body_dict.pop("reasoning_effort", None)
+                template_kwargs.pop("reasoning_effort", None)
+                body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
         self._validate_single_choice_token_request(body_dict)
         if self._external_capture_handler is not None:
             body_dict = self._external_capture_handler.prepare_request(body_dict)
