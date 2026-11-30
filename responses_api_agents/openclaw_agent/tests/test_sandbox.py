@@ -2668,7 +2668,8 @@ def test_model_transport_and_context_errors_reach_environment(
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
-def test_later_openclaw_error_is_not_a_context_limit(setup):
+@pytest.mark.parametrize("top_level", [False, True])
+def test_later_openclaw_error_is_not_a_context_limit(setup, top_level):
     agent, sandbox = setup
     historical_error = "Context window exceeded: estimated input 130980 tokens leaves only 92 tokens for output."
     final_error = "The later model turn returned no final answer."
@@ -2676,7 +2677,8 @@ def test_later_openclaw_error_is_not_a_context_limit(setup):
     transcript[2]["message"].update(errorMessage=historical_error, content=[], usage={"input": 0, "output": 0})
     sandbox.events = "\n".join(json.dumps(event) for event in transcript)
     sandbox.stderr = f"{historical_error}\nauto-compaction recovery attempt succeeded\n"
-    sandbox.stdout = json.dumps({"meta": {"error": {"kind": "incomplete_turn", "message": final_error}}})
+    error = {"kind": "incomplete_turn", "message": final_error}
+    sandbox.stdout = json.dumps({"ok": False, "error": error} if top_level else {"meta": {"error": error}})
     sandbox.result["return_code"] = 1
 
     with TestClient(agent.setup_webserver()) as client:

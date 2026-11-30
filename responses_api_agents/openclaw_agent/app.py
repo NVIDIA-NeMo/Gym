@@ -590,16 +590,18 @@ _EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
 _SESSION_SETTINGS = {"retry": {"provider": {"maxRetries": 2}}}
 
 
-def _envelope_reports_error(envelope: dict[str, Any]) -> bool:
-    """Whether a 2026.11.5 stdout envelope reports that the run failed.
+def _envelope_error(envelope: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the error from either form of the 2026.11.5 stdout envelope.
 
     A rejected model request prints ``{"ok": false, "error": {...}}``; a run that ends on a model idle timeout or a
     context overflow prints its result envelope with ``meta.error``. Both exit 1.
     """
+    error = envelope.get("error")
+    if envelope.get("ok") is False and isinstance(error, dict):
+        return error
     meta = envelope.get("meta")
-    return (envelope.get("ok") is False and isinstance(envelope.get("error"), dict)) or (
-        isinstance(meta, dict) and isinstance(meta.get("error"), dict)
-    )
+    error = meta.get("error") if isinstance(meta, dict) else None
+    return error if isinstance(error, dict) else None
 
 
 def _runtime_matches(report: str, version: str) -> bool:
@@ -1430,7 +1432,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
-        envelope_error = meta.get("error") if isinstance(meta, dict) else None
+        envelope_error = _envelope_error(envelope)
         context_error = (
             envelope_error
             if isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow"
@@ -1535,7 +1537,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     result["return_code"] == 1
                     and (
                         artifacts.get("stderr.log", "").strip().rsplit("\n", 1)[-1].startswith("FailoverError: ")
-                        or _envelope_reports_error(envelope)
+                        or envelope_error is not None
                     )
                 )
             )
