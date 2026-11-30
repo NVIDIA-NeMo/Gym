@@ -5,7 +5,7 @@
     },
     "request": "greedy",
     "skills": {
-      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.preference-asr-public.scorer::PreferenceASREvaluator ++eval_config.cleanup_generation_loops=true",
+      "EVAL_ARGS": "++eval_type=nemo_skills.dataset.preference-asr-public.scorer::PreferenceASREvaluator",
       "METRICS_TYPE": "nemo_skills.dataset.preference-asr-public.scorer::PreferenceASRMetrics"
     }
   },

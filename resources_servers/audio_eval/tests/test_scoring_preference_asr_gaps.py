@@ -40,6 +40,7 @@ def test_preference_asr_metric_contracts():
         metrics.update([])
     with pytest.raises(ValueError, match="no predictions to score"):
         metrics.get_metrics()
-    with pytest.raises(ValueError, match="no reference words"):
-        scorer.PreferenceASRMetrics._wer({"ref_words": 0, "errors": 0})
+    # A zero denominator has no WER (the key is omitted by get_metrics); it never raises.
+    assert scorer.PreferenceASRMetrics._wer({"ref_words": 0, "errors": 0}) is None
+    assert scorer.PreferenceASRMetrics._wer({"ref_words": 0, "errors": 3}) is None
     assert scorer.PreferenceASRMetrics._wer({"ref_words": 8, "errors": 1}) == 12.5

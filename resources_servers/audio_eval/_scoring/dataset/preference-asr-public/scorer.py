@@ -30,7 +30,10 @@ def _normalized_counts(reference: str, hypothesis: str, normalizer) -> tuple[str
 
 
 def evaluate_preference_sample(data_point: dict[str, Any]) -> dict[str, Any]:
-    generation = str(data_point.get("generation") or "").strip()
+    # ``None`` or an absent field means no response was received. An empty string is a completed answer: for a
+    # row that asks to drop a filler word the correct transcript is empty, so it must not count as missing.
+    response = data_point.get("generation")
+    generation = str(response or "").strip()
     category = data_point.get("preference_type")
     source_dataset = data_point.get("preference_source_dataset")
     prompt_variant = data_point.get("preference_prompt_variant")
@@ -59,7 +62,8 @@ def evaluate_preference_sample(data_point: dict[str, Any]) -> dict[str, Any]:
         "standard_normalized_hypothesis": std_hyp,
         "preference_normalized_reference": pref_ref,
         "preference_normalized_hypothesis": pref_hyp,
-        "missing_prediction": not bool(generation),
+        "missing_prediction": response is None,
+        "empty_prediction": response is not None and not generation,
         "is_correct": pref_counts["errors"] == 0,
     }
     values.update({f"standard_{name}": value for name, value in std_counts.items()})
@@ -86,6 +90,7 @@ class PreferenceASRMetrics(BaseMetrics):
         self.aggregates = {metric: defaultdict(lambda: defaultdict(int)) for metric in ("standard", "preference")}
         self.prompt_variant: str | None = None
         self.missing_predictions = 0
+        self.empty_predictions = 0
 
     def _get_score_dict(self, prediction):
         return {"preference_exact": int(prediction.get("preference_errors", 1)) == 0}
@@ -100,6 +105,7 @@ class PreferenceASRMetrics(BaseMetrics):
         self.prompt_variant = variant
         super().update(predictions)
         self.missing_predictions += int(bool(prediction["missing_prediction"]))
+        self.empty_predictions += int(bool(prediction["empty_prediction"]))
         keys = (
             "overall",
             f"type:{prediction['preference_type']}",
@@ -113,10 +119,18 @@ class PreferenceASRMetrics(BaseMetrics):
                 target["entries"] += 1
 
     @staticmethod
-    def _wer(counts: dict[str, int]) -> float:
+    def _wer(counts: dict[str, int]) -> float | None:
+        """Corpus WER in percent, or ``None`` when the group has no reference words (a zero denominator)."""
         if counts["ref_words"] <= 0:
-            raise ValueError("Preference-ASR aggregate has no reference words")
+            return None
         return round(100.0 * counts["errors"] / counts["ref_words"], 2)
+
+    @classmethod
+    def _add_wer(cls, values: dict[str, Any], key: str, counts: dict[str, int]) -> None:
+        """Set ``key`` to the group's WER; omit it for a group with no reference words (counts stay reported)."""
+        wer = cls._wer(counts)
+        if wer is not None:
+            values[key] = wer
 
     def get_metrics(self):
         if self.total <= 0 or self.prompt_variant is None:
@@ -125,21 +139,22 @@ class PreferenceASRMetrics(BaseMetrics):
             "prompt_variant": self.prompt_variant,
             "coverage": round(100.0 * (self.total - self.missing_predictions) / self.total, 2),
             "missing_predictions": self.missing_predictions,
+            "empty_predictions": self.empty_predictions,
             "scored_entries": self.total,
         }
         for metric in ("standard", "preference"):
             overall = self.aggregates[metric]["overall"]
-            values[f"{metric}_wer"] = self._wer(overall)
+            self._add_wer(values, f"{metric}_wer", overall)
             for count in ("errors", "substitutions", "insertions", "deletions", "ref_words"):
                 values[f"{metric}_{count}"] = overall[count]
             for category in PREFERENCE_TYPES:
                 counts = self.aggregates[metric].get(f"type:{category}")
                 if counts:
-                    values[f"{metric}_wer_{category}"] = self._wer(counts)
+                    self._add_wer(values, f"{metric}_wer_{category}", counts)
                     values[f"entries_{category}"] = counts["entries"]
             for source_dataset in SOURCE_DATASETS:
                 counts = self.aggregates[metric].get(f"dataset:{source_dataset}")
                 if counts:
-                    values[f"{metric}_wer_{source_dataset}"] = self._wer(counts)
+                    self._add_wer(values, f"{metric}_wer_{source_dataset}", counts)
         self.update_common_metrics(values)
         return {"pass@1": values}

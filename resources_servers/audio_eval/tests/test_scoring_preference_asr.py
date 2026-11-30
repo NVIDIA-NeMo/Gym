@@ -65,9 +65,80 @@ def test_case_category_scores_the_requested_case_not_just_the_words():
     ]
 
 
-def test_missing_prediction_is_flagged():
-    result = scorer.evaluate_preference_sample(sample("standard", [], "hello world", ""))
-    assert result["missing_prediction"] and result["standard_deletions"] == 2
+def test_an_absent_response_is_missing_and_an_empty_answer_is_not():
+    absent = scorer.evaluate_preference_sample(sample("standard", [], "hello world", None))
+    assert absent["missing_prediction"] and not absent["empty_prediction"] and absent["standard_deletions"] == 2
+    empty = scorer.evaluate_preference_sample(sample("standard", [], "hello world", ""))
+    assert empty["empty_prediction"] and not empty["missing_prediction"] and empty["standard_deletions"] == 2
+
+
+# The released filler-removal rows (the manifest has five): the reference is empty, so the right answer is empty.
+def filler_row(generation, reference=""):
+    return sample("disfluencies", ["filler_words"], reference, generation, direction="remove", variant="instructed")
+
+
+def test_a_correct_empty_answer_to_an_empty_reference_is_correct_present_and_scored_without_error():
+    result = scorer.evaluate_preference_sample(filler_row(""))
+    assert result["is_correct"] and result["preference_errors"] == 0 and result["preference_ref_words"] == 0
+    assert result["empty_prediction"] and not result["missing_prediction"]
+    metrics = scorer.PreferenceASRMetrics()
+    metrics.update([{**filler_row(""), **result}])
+    values = metrics.get_metrics()["pass@1"]
+    assert values["coverage"] == 100.0 and values["missing_predictions"] == 0 and values["empty_predictions"] == 1
+    assert values["scored_entries"] == 1 and values["entries_disfluencies"] == 1
+    assert values["preference_ref_words"] == 0 and values["preference_errors"] == 0
+    for key in ("standard_wer", "preference_wer", "preference_wer_disfluencies", "preference_wer_ami"):
+        assert key not in values
+
+
+def test_a_nonempty_answer_to_an_empty_reference_is_counted_as_insertions():
+    result = scorer.evaluate_preference_sample(filler_row("hello there"))
+    assert not result["is_correct"] and result["preference_insertions"] == 2 and result["preference_ref_words"] == 0
+
+
+def test_an_empty_reference_group_does_not_abort_the_report_and_mixed_groups_still_aggregate():
+    metrics = scorer.PreferenceASRMetrics()
+    rows = [
+        filler_row(""),
+        filler_row("hello there"),
+        sample("disfluencies", ["filler_words"], "good morning all", "good morning", "remove", "instructed"),
+        sample("entities", [], "", "", "keep", "instructed"),
+    ]
+    rows[3]["preference_source_dataset"] = "voxpopuli"
+    for row in rows:
+        metrics.update([{**row, **scorer.evaluate_preference_sample(row)}])
+    values = metrics.get_metrics()["pass@1"]
+    # Mixed disfluencies group: 2 insertions + 1 deletion over 3 reference words.
+    assert values["preference_wer_disfluencies"] == pytest.approx(100.0, abs=0.01)
+    assert values["entries_disfluencies"] == 3 and values["entries_entities"] == 1
+    # The entities group and the voxpopuli corpus have only an empty reference: no WER, counts kept.
+    assert "preference_wer_entities" not in values and "preference_wer_voxpopuli" not in values
+    assert values["preference_wer_ami"] == pytest.approx(100.0, abs=0.01)
+    assert values["preference_ref_words"] == 3 and values["preference_insertions"] == 2
+    assert values["preference_wer"] == pytest.approx(100.0, abs=0.01)
+
+
+def test_the_metrics_return_exactly_the_documented_keys():
+    metrics = scorer.PreferenceASRMetrics()
+    for row in (sample("standard", [], "hello world", "hello world"), sample("case", ["lower_case"], "a b", "a b")):
+        metrics.update([{**row, **scorer.evaluate_preference_sample(row)}])
+    out = metrics.get_metrics()
+    assert set(out) == {"pass@1"}
+    counts = ("errors", "substitutions", "insertions", "deletions", "ref_words")
+    expected = {
+        "prompt_variant",
+        "coverage",
+        "missing_predictions",
+        "empty_predictions",
+        "scored_entries",
+        "num_entries",
+    }
+    for metric in ("standard", "preference"):
+        expected |= {f"{metric}_wer", f"{metric}_wer_standard", f"{metric}_wer_case", f"{metric}_wer_ami"}
+        expected |= {f"{metric}_{count}" for count in counts}
+    expected |= {"entries_standard", "entries_case"}
+    assert set(out["pass@1"]) == expected
+    assert "no_answer" not in out["pass@1"]
 
 
 def test_unsupported_rows_are_rejected():
@@ -103,8 +174,20 @@ def test_profiles_use_the_public_scorer():
     for contract in profiles.values():
         evaluator, settings = evaluator_settings(contract)
         assert evaluator == "nemo_skills.dataset.preference-asr-public.scorer::PreferenceASREvaluator"
-        assert settings == {"cleanup_generation_loops": True}
+        assert settings == {}  # the original model output is scored: no generation-loop cleanup
         assert resolve("evaluators", evaluator).__name__ == "PreferenceASREvaluator"
         assert resolve("metrics", contract["skills"]["METRICS_TYPE"]) is scorer.PreferenceASRMetrics
     with pytest.raises(KeyError):
         resolve("metrics", "nemo_skills.dataset.preference-asr.scorer::PreferenceASRMetrics")
+
+
+def test_repetitions_in_the_original_output_are_scored_as_insertions():
+    from resources_servers.audio_eval.score import score_rows
+
+    contract = load_profiles(ROOT / "benchmarks/preference_asr/profiles.json")["profiles"][
+        "preference-asr-public.default"
+    ]
+    row = sample("standard", [], "profit rose", "profit " * 20 + "rose")
+    scored, metrics = score_rows([row | {"id": "r"}], profile="preference-asr-public.default", contract=contract)
+    assert scored[0]["standard_insertions"] == 19 and scored[0]["preference_insertions"] == 19
+    assert "generation_raw" not in scored[0]

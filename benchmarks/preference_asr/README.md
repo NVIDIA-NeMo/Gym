@@ -30,14 +30,20 @@ disfluencies, casing), scored with a preference-aware word error rate next to th
   ```
 
 - Metrics, published as `audio/<profile>/pass@1/*` and again per preference category as
-  `audio/<profile>-<category>/pass@1/*` (the group of the rows of that category): `standard_wer` and `preference_wer`
-  (corpus WER in percent, total errors over total reference words, after the standard or the preference-aware
-  normalization), their substitution/insertion/deletion/reference-word counts, `preference_wer_<category>` and
-  `preference_wer_<corpus>` (and the `standard_` twins) for those present, `entries_<category>`, `coverage` (percent of
-  rows with a prediction), `missing_predictions`, `scored_entries`, and `no_answer`, which is half of the share of empty
-  generations (the convention of the other audio benchmarks, see the
-  [audio_eval README](../../resources_servers/audio_eval/README.md)). Default and instructed rows are never pooled: each
-  profile is scored alone.
+  `audio/<profile>-<category>/pass@1/*` (the group of the rows of that category). `get_metrics()` returns exactly
+  these keys (a test pins the set): `prompt_variant`, `num_entries`, `scored_entries`, `entries_<category>`,
+  `standard_wer` and `preference_wer` (corpus WER in percent, total errors over total reference words, after the
+  standard or the preference-aware normalization), their `_errors`, `_substitutions`, `_insertions`, `_deletions` and
+  `_ref_words` counts, `<standard|preference>_wer_<category>` and `<standard|preference>_wer_<corpus>` for the groups
+  present, `coverage` (percent of rows that received a response), `missing_predictions` (rows without a response),
+  and `empty_predictions` (rows whose completed response was empty). There is no `no_answer` key. A WER is omitted for
+  a group whose reference has no words (its counts and `entries_*` are still reported), so the released rows whose
+  right answer is empty (five filler-removal rows, 'Ignore filler words') never abort a report and a mixed group
+  still aggregates. A correct empty answer to such a row is counted as present, not missing; because the `audio_eval`
+  server turns a response with no text into an empty hypothesis, `empty_predictions` is the count to read for models
+  that stop without answering. Default and instructed rows are never pooled: each profile is scored alone.
+- Scoring uses the original model output: the profiles do not apply the generation-loop cleanup, so repeated text
+  counts as insertions.
 - Scorer: the preference-aware normalizer skips only the step the instruction tests (number and symbol normalization,
   filler removal when fillers are to be kept, lowercasing for the case category). It is rebuilt from the
   `whisper-normalizer` package and has not been compared number for number with the released scoring script.
