@@ -24,10 +24,9 @@ the original model output is scored, without generation-loop cleanup, so repeate
 | `contextual-earnings22.local` | the clip's own keyword dictionary |
 | `contextual-earnings22.global` | the keyword list of the whole call, which may include words absent from the clip |
 
-Keyword scoring uses the clip's own dictionary. In `global` mode it also includes the other keywords of the call
-that the prompt lists, so a prompted but unspoken name that the model writes is a false positive (in `contextless` and
-`local` mode the candidate vocabulary is the clip's dictionary); spellings that normalize to the same tokens (for
-example `GWENT` and `Gwent`) are one keyword. `modes` narrows the set:
+Keyword scoring uses the clip's own dictionary in every condition; the prompted list never widens the scored
+vocabulary, so in `global` mode a distractor that the model writes is not counted as a false positive. Spellings that
+normalize to the same tokens (for example `GWENT` and `Gwent`) are one keyword. `modes` narrows the set:
 
 ```bash
 gym eval prepare --benchmark contextual_earnings22 '+prepare_script_args.modes=[contextless,local]'
@@ -41,13 +40,17 @@ positive only if its reference occurrence aligns, by minimum edit distance, to i
 reference occurrences are false negatives and unmatched hypothesis occurrences are false positives. Counts are pooled
 over the corpus.
 
-The `global`-mode rule above (the clip's dictionary plus the other prompted keywords of the call; `contextless` and
-`local` score against the clip's dictionary) is this port's interpretation of the paper's description
-([arXiv:2604.07354](https://arxiv.org/abs/2604.07354), Sec. 2.5 and 4.3): the global context is the call-level keyword
-inventory and includes distractors, which count as false positives when the model produces them. The paper's scoring
-code was not public when this port was written (its footnote says "Code and dataset will be released upon
-acceptance"), and the pooled-over-corpus aggregation and the normalizer are this port's own, so these scores have not
-been compared with the paper's numbers.
+Scoring follows the OpenBench reference implementation
+([argmaxinc/OpenBench](https://github.com/argmaxinc/OpenBench), benchmark `earnings22-keywords`; keyword precision,
+recall and F-score in `src/openbench/metric/keyword_boosting_metrics/boosting_metrics.py`, the keyword list per clip
+in `src/openbench/runner/benchmark.py`): keywords are scored against the clip's own list (the dataset `dictionary`
+column) in every condition, and the `global` condition only prompts the model with the call-level list, including
+distractors. The context definitions are those of the paper
+([arXiv:2604.07354](https://arxiv.org/abs/2604.07354)). What still differs from OpenBench: this port normalizes with
+the Open ASR normalizer rather than OpenBench's Whisper normalizers and matches keyword occurrences with its own
+Levenshtein-based alignment rather than texterrors alignment and windowed n-grams; the pooled-over-corpus aggregation
+matches. These differences can shift the numbers slightly, and the scores have not been compared with the numbers
+Argmax published.
 
 Metrics are published as `audio/<profile>/pass@1/*` and, per call, as `audio/<profile>-<call_id>/pass@1/*`, where the
 call is the released `file_id` without its `_chunkNN` suffix (the full `file_id` stays in each row for clip provenance):

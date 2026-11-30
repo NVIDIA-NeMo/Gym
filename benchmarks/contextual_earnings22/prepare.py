@@ -5,7 +5,8 @@
 The 772 test clips of the pinned ``argmaxinc/contextual-earnings22`` revision are written as 16 kHz mono WAV files
 to ``data/audio``. Each clip is used in three conditions (profiles): ``contextless`` (no context), ``local`` (the
 clip's own keyword dictionary in the prompt) and ``global`` (the keyword list of the whole call, which may
-include words absent from the clip; those distractors are part of the keyword vocabulary that is scored). All three are prepared by default; ``modes`` narrows the set.
+include words absent from the clip). Keywords are scored against the clip's own dictionary in every condition, as in
+OpenBench; only the prompt differs. All three are prepared by default; ``modes`` narrows the set.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ SPLIT = "test"
 EXPECTED_ROWS = 772
 SAMPLING_RATE = 16000
 MIN_SAMPLES = 320
-PREPARATION_SCHEMA_VERSION = 3
+PREPARATION_SCHEMA_VERSION = 4
 DURATION_POLICY = "decoded_wav_frames_divided_by_16000"
 
 MODES = ("contextless", "local", "global")
@@ -63,17 +64,6 @@ def select_modes(modes: str | list[str] | tuple[str, ...] | None) -> tuple[str, 
 def call_id(file_id: str) -> str:
     """Parent call of a released ``file_id``: the ``_chunkNN`` suffix names the chunk, not the call."""
     return CHUNK_SUFFIX.sub("", file_id)
-
-
-def candidate_keywords(local_keywords: list[str], global_keywords: list[str], mode: str) -> list[str]:
-    """Vocabulary the keyword precision, recall and F1 are scored against.
-
-    The clip's own dictionary always; in ``global`` mode also every other keyword of the call that the model was
-    prompted with, so a prompted but unspoken name that appears in the output is a false positive.
-    """
-    if mode != "global":
-        return list(local_keywords)
-    return list(local_keywords) + [keyword for keyword in global_keywords if keyword not in local_keywords]
 
 
 def audio_filename(file_id: str, audio_start: float, index: int) -> str:
@@ -175,7 +165,6 @@ def format_source_row(sample: dict, mode: str, audio_dir: str) -> dict:
     """Skills-style source row of one clip in one condition."""
     audio_path = f"{audio_dir}/{sample['audio_filename']}"
     local_keywords, global_keywords = sample["local_keywords"], sample["global_keywords"]
-    scored_keywords = candidate_keywords(local_keywords, global_keywords, mode)
     if mode == "contextless":
         prompt = PROMPT_CONTEXTLESS
     elif mode == "local":
@@ -191,7 +180,7 @@ def format_source_row(sample: dict, mode: str, audio_dir: str) -> dict:
         ],
         "expected_answer": sample["norm_text"],
         "expected_answer_cased": sample["text"],
-        "keyword_list": scored_keywords,
+        "keyword_list": local_keywords,
         "local_keywords": local_keywords,
         "global_keywords": global_keywords,
         "subset_for_metrics": call_id(sample["file_id"]),

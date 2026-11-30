@@ -104,22 +104,18 @@ def test_open_asr_mode_uses_cased_reference_and_normalizer():
     assert evaluate_contextual_earnings22_sample(row)["wer"] > 0
 
 
-def test_global_distractor_is_a_false_positive():
-    """A prompted but unspoken name written by the model lowers precision when it is in the scored vocabulary."""
+def test_prompted_word_outside_the_clip_dictionary_is_not_a_false_positive():
+    """Keywords are scored against the clip's own list (as in OpenBench): a word that the global prompt listed but
+    the clip's dictionary does not contain, written by the model, is neither a true nor a false positive."""
     spoken = ["Anna", "Boris", "Eve", "Carl"]
     reference = "anna and boris and eve and carl joined"
-    hypothesis = reference + " katerina"
-    local_only = evaluate_contextual_earnings22_sample(
-        {"expected_answer": reference, "generation": hypothesis, "keyword_list": spoken}
+    out = evaluate_contextual_earnings22_sample(
+        {"expected_answer": reference, "generation": reference + " katerina", "keyword_list": spoken}
     )
-    assert (local_only["keyword_tp"], local_only["keyword_fp"]) == (4, 0)
-    with_distractor = evaluate_contextual_earnings22_sample(
-        {"expected_answer": reference, "generation": hypothesis, "keyword_list": spoken + ["Katerina"]}
-    )
-    assert (with_distractor["keyword_tp"], with_distractor["keyword_fp"], with_distractor["keyword_fn"]) == (4, 1, 0)
+    assert (out["keyword_tp"], out["keyword_fp"], out["keyword_fn"]) == (4, 0, 0)
     metrics = ContextualEarnings22Metrics()
-    metrics.update([{**with_distractor, "generation": hypothesis}])
-    assert metrics.get_metrics()["pass@1"]["keyword_precision"] == 80.0
+    metrics.update([{**out, "generation": reference + " katerina"}])
+    assert metrics.get_metrics()["pass@1"]["keyword_precision"] == 100.0
 
 
 def test_keyword_spellings_that_normalize_alike_are_one_keyword():

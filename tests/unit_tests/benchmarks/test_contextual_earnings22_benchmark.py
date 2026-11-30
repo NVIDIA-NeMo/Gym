@@ -77,9 +77,9 @@ def test_source_rows_carry_the_context_of_their_mode() -> None:
     assert contextless["messages"][0]["content"] == ce22.PROMPT_CONTEXTLESS
     assert local["messages"][0]["content"].startswith("This audio may contain the following words or phrases: Anna. ")
     assert "(some may not be present in the clip): Anna, Boris." in context["messages"][0]["content"]
-    # The scored vocabulary is the clip's dictionary, plus the prompted distractors in global mode.
-    assert contextless["keyword_list"] == local["keyword_list"] == ["Anna"]
-    assert context["keyword_list"] == ["Anna", "Boris"]
+    # Keywords are scored against the clip's own dictionary in every condition (as in OpenBench); the global prompt
+    # lists the call-level keywords, which never widen the scored vocabulary.
+    assert contextless["keyword_list"] == local["keyword_list"] == context["keyword_list"] == ["Anna"]
     assert context["local_keywords"] == ["Anna"] and context["global_keywords"] == ["Anna", "Boris"]
     assert local["id"] == "contextual-earnings22-local-111_chunk1:15.00:0"
     assert local["messages"][0]["audio"] == {"path": "/a/111_chunk1__000015.00__0.wav", "duration": 15.0}
@@ -95,13 +95,6 @@ def test_call_id_strips_only_the_chunk_suffix() -> None:
     assert ce22.call_id("4468919_trimmed_chunk0") == "4468919_trimmed"
     assert ce22.call_id("4469291") == "4469291"
     assert ce22.call_id("12_chunk3_extra") == "12_chunk3_extra"
-
-
-def test_global_candidates_extend_the_local_dictionary_without_duplicates() -> None:
-    local, everything = ["Anna", "Eve"], ["Katerina", "Anna", "Boris", "Eve"]
-    assert ce22.candidate_keywords(local, everything, "global") == ["Anna", "Eve", "Katerina", "Boris"]
-    assert ce22.candidate_keywords(local, everything, "local") == local
-    assert ce22.candidate_keywords(local, everything, "contextless") == local
 
 
 def test_audio_name_decode_and_wav_checks(tmp_path: Path) -> None:
@@ -175,8 +168,9 @@ def test_prepare_writes_every_mode_with_existing_audio(offline_prepare: Path) ->
     )
     assert rows[8]["keyword_list"] == ["Boris", "Eve"]
     assert "Boris, Eve" in rows[8]["responses_create_params"]["input"][0]["content"]
-    # Global row of the second clip of call 10: its own dictionary is empty, the prompted call list is scored.
-    assert rows[7]["keyword_list"] == ["Anna", "Eve"] and rows[1]["keyword_list"] == []
+    # Global row of the second clip of call 10: the prompt lists the call keywords, the scored list stays the clip's own.
+    assert rows[7]["keyword_list"] == rows[1]["keyword_list"] == []
+    assert "Anna, Eve" in rows[7]["responses_create_params"]["input"][0]["content"]
     assert [row["subset_for_metrics"] for row in rows[:3]] == ["10", "10", "11"], "chunk suffix not in the group"
 
     assert ce22.is_prepared_data_current(output)
