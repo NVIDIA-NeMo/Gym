@@ -184,3 +184,50 @@ def test_a_kubernetes_plan_places_nothing_and_counts_the_gpus_of_each_component(
     (component,) = plan_kubernetes(config).components
     assert (component.path, component.nodes, component.gpus, component.gpu_count) == ("policy", [], None, 4)
     assert component.ports == {"port": 8000}
+
+
+def test_two_components_on_one_node_cannot_claim_the_same_port():
+    with pytest.raises(ValueError, match=r"'policy' \(port\) and 'judge' \(port\) both use port 8000 on node 2"):
+        _plan(_config({"policy": _vllm(8000, "aux"), "judge": _vllm(8000, "aux")}))
+
+
+def test_the_port_namespace_is_shared_whatever_the_field_is_called():
+    pd = {
+        "type": "vllm_pd",
+        "container": "img",
+        "model": "/ckpt",
+        "port": 5600,
+        "prefill": {"node_pool": "gpu", "tensor_parallel_size": 8},
+        "decode": {"node_pool": "aux", "tensor_parallel_size": 8},
+    }
+    with pytest.raises(ValueError, match="port 5600 on node 0"):
+        _plan(_config({"llm": pd}))
+
+
+def test_the_same_port_on_different_nodes_does_not_conflict():
+    _plan(_config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8), "judge": _vllm(8000, "aux")}))
+
+
+def test_the_collectors_ports_are_held_on_the_driver_node():
+    config = _config({"policy": _vllm(4318, "gpu", tensor_parallel_size=8)})
+    config = config.model_copy(update={"otel": config.otel.model_copy(update={"enabled": True})})
+    with pytest.raises(
+        ValueError, match="the telemetry collector \\(OTLP HTTP\\) and 'policy' \\(port\\) both use port 4318"
+    ):
+        _plan(config)
+
+
+def test_the_data_parallel_rpc_port_is_only_held_by_ranks_that_span_nodes():
+    one_node = _plan(_config({"policy": _vllm(8000, "aux", tensor_parallel_size=2, number_of_instances=2)}))
+    assert one_node.component("policy").ports == {"port": 8000}
+    spanning = _plan(_config({"policy": _vllm(8000, "gpu", tensor_parallel_size=2, number_of_instances=8)}))
+    assert spanning.component("policy").ports == {"port": 8000, "data_parallel_rpc_port": 13345}
+
+
+def test_a_declared_port_field_must_be_an_integer_field():
+    from nemo_gym.orchestration.services import BaseServiceConfig
+
+    with pytest.raises(TypeError, match="port_fields names 'nope'"):
+
+        class _Broken(BaseServiceConfig):
+            port_fields = ("nope",)
