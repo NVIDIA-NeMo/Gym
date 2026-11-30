@@ -3443,7 +3443,7 @@ class TestIdleNudge:
         """exec answers by command; each download writes the next session export."""
 
         async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
-            if "nemo_gym_stuck/stuck.json" in command:
+            if "nemo_gym_stuck" in command and "stuck.json" in command:
                 return SimpleNamespace(stdout=stuck_marker, stderr="", return_code=0, error_type=None)
             if "session list" in command:
                 return SimpleNamespace(stdout='[{"id": "ses_1"}]', stderr="", return_code=0, error_type=None)
@@ -3631,7 +3631,9 @@ def test_stuck_detector_plugin_scenarios() -> None:
     if node is None:
         skip("node not installed")
     here = Path(__file__).parent
-    out = subprocess.run([node, str(here / "stuck_detector_check.mjs")], capture_output=True, text=True, cwd=here)
+    out = subprocess.run(
+        [node, str(here / "stuck_detector_check.mjs")], capture_output=True, text=True, cwd=here, timeout=60
+    )
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
 
 
@@ -3867,7 +3869,7 @@ def _resume_world(
     monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value=dict()))
     request = MagicMock(session={SESSION_ID_KEY: "s1"}, cookies={"sandbox_id": ""}, path_params={"rollout_id": "r"})
     # The required-MCP list comes from the servers seeded for this episode (#6611).
-    request.state = SimpleNamespace(_ng_opencode_mcp={"tools": {}})
+    request.state = SimpleNamespace(_ng_opencode_mcp={"company": {}})  # advertised under another name
     body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "build it"}])
     return server, request, body, commands
 
@@ -3881,7 +3883,7 @@ async def test_resume_runs_with_the_environment_of_the_first_launch(tmp_path: Pa
     [resume] = [c for c in commands if "opencode run --session" in c]
     shared = (
         "SEARCH_KEY='a b'",  # opencode_env
-        "NEMO_GYM_REQUIRED_MCP_SERVERS='[\"tools\"]'",  # the required-MCP list
+        "NEMO_GYM_REQUIRED_MCP_SERVERS='[\"company\"]'",  # the advertised name, not the config's
         "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000",
     )
     for value in shared:
@@ -3935,8 +3937,8 @@ async def test_the_stuck_plugin_is_written_and_registered_for_the_first_launch(
 
     [setup] = [c for c in commands if "stuck_detector.mjs" in c and "base64 -d" in c]
     [first] = [c for c in commands if "opencode run --title" in c]
-    assert "file:///tmp/nemo_gym_stuck/stuck_detector.mjs" in first  # in OPENCODE_CONFIG_CONTENT
-    assert "base64 -d > /tmp/nemo_gym_stuck/stuck_detector.mjs" in setup
+    plugin_dir = re.search(r"base64 -d > (/tmp/nemo_gym_stuck/[0-9a-f]{32})/stuck_detector\.mjs", setup).group(1)
+    assert f"file://{plugin_dir}/stuck_detector.mjs" in first  # in OPENCODE_CONFIG_CONTENT, per rollout
 
 
 async def test_the_proxy_variables_are_dropped_only_when_asked(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -4054,6 +4056,41 @@ async def test_a_failed_resume_is_an_attributed_failure_not_a_short_attempt(
         assert caught.value.operation == "opencode.execute" and caught.value.__cause__ is error
     assert "opencode run --session" in commands[-1]  # nothing ran after the failed resume
     assert server._sandbox_id_to_run_result == {}  # no row was recorded, so there is nothing to send to /verify
+
+
+async def test_concurrent_rollouts_do_not_share_the_stuck_marker_or_the_idle_check_file(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Sandboxes can share /tmp, so each rollout keeps its own marker directory and idle-check file."""
+    paths = []
+    for run in ("a", "b"):
+        server, request, body, commands = _resume_world(tmp_path / run, monkeypatch, stuck_detector=True)
+        await server.responses(request=request, body=body)
+        [setup] = [c for c in commands if "base64 -d > " in c]
+        stuck_dir = re.search(r"base64 -d > (\S+)/stuck_detector\.mjs", setup).group(1)
+        idle_check = re.search(r"> '?(/tmp/opencode_idle_check-[0-9a-f]+\.json)", " ".join(commands)).group(1)
+        assert any(f"cat {stuck_dir}/stuck.json" in c for c in commands)  # the marker is read where it was written
+        paths.append((stuck_dir, idle_check))
+    assert paths[0][0] != paths[1][0] and paths[0][1] != paths[1][1]
+
+
+async def test_a_resume_is_not_started_when_the_idle_check_used_up_the_time(monkeypatch: MonkeyPatch) -> None:
+    nudge = TestIdleNudge()
+    sandbox = nudge._sandbox([_export([{"type": "reasoning", "text": "cut"}])])
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(app_module, "time", lambda: clock["now"])
+    inner = sandbox.exec.side_effect
+
+    async def slow_check(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "session list" in command:
+            clock["now"] += 50  # 100 s left before the check, 50 s after it
+        return await inner(command, **kwargs)
+
+    sandbox.exec = AsyncMock(side_effect=slow_check)
+
+    result, nudges = await nudge._run(nudge._server(1), sandbox, nudge.FIRST, seconds_left=100)
+
+    assert nudges == 0 and nudge._resumes(sandbox) == []
 
 
 async def test_a_resume_that_times_out_keeps_its_partial_work_path() -> None:
