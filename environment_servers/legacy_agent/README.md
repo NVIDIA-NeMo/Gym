@@ -6,6 +6,9 @@ that dispatches to the relay. Only the literal value `1` enables it. NeMo Gym em
 The check applies to explicit relays, relays generated for an agent without an Environment Server, and relays selected
 when swapping agents. You can still inspect and prepare configs without running a relay.
 
+The deprecated [Harbor agent](../../responses_api_agents/harbor_agent/README.md) requires the same opt-in at
+startup, including deployments that serve its `/run` directly.
+
 To migrate, bind a session-capable agent to [single_agent_turn](../single_agent_turn/README.md) for typed tasks or
 [single_agent_turn_legacy](../single_agent_turn_legacy/README.md) for flat rows. Both drive agent and resources
 sessions. For task folders, use [harbor](../harbor/README.md). For example, the
