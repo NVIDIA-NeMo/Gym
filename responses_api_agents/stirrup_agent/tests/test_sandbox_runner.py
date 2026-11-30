@@ -296,8 +296,11 @@ def test_a_stop_after_an_accepted_finish_reports_that_the_answer_was_lost(tmp_pa
         model.close()
 
     assert output["stop_reason"] == "wall_time" and output["finish_accepted"] is True
-    # The reported history is the snapshot from the start of the turn: the accepted finish is not in it.
-    assert not any(item.get("name") == "finish" for item in output["output_items"])
+    # The reported history ends with the finishing turn's reply, but not with the finish tool's answer, so the output
+    # holds no acknowledged finish.
+    (finish_call,) = [item for item in output["output_items"] if item.get("name") == "finish"]
+    answered = {item["call_id"] for item in output["output_items"] if item["type"] == "function_call_output"}
+    assert finish_call["call_id"] not in answered
 
 
 def test_a_stop_without_an_accepted_finish_reports_none(tmp_path, resources):

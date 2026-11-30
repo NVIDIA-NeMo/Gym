@@ -259,7 +259,7 @@ class Observer:
         self._observed: list[Any] = []
         self._clock_offset = time.time() - time.perf_counter()
         # Set when a finish tool accepted a call. A finish ends the run, so an accepted one is always in the turn that
-        # was running: a stop during that turn's other calls loses it from the reported history.
+        # was running: a stop during that turn's other calls reports that turn's reply, but not the finish's answer.
         self.finish_names: set[str] = set()
         self.finish_accepted = False
 
@@ -488,7 +488,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             "model_error": model_error,
             "model_error_status": model_error_status,
             "invalid_output": invalid_output,
-            # A stop after an accepted finish whose turn the history lost: the answer exists but is not reported.
+            # A stop after an accepted finish whose answer the history lacks: the answer exists but is not reported.
             "finish_accepted": finish_params is None and observer.finish_accepted,
             **observer.report(status, history, output_items),
         }

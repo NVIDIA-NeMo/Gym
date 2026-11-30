@@ -50,6 +50,7 @@ def _stopped_without_output(resources_cookies: dict[str, str]) -> dict[str, Any]
         "model_error": None,
         "model_error_status": None,
         "invalid_output": None,
+        "finish_accepted": False,
         "observations": {
             "invocation_id": "root",
             "status": "incomplete",
