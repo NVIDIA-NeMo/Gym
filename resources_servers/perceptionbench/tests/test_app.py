@@ -152,8 +152,26 @@ class TestPromptAndVerdictParsing:
 
     @pytest.mark.parametrize(
         "non_boolean_verdict",
-        ["Not true", "not False", "The answer is true.", "True or False", "True (exact match)"],
-        ids=["not_true", "not_false", "prose", "both_tokens", "trailing_prose"],
+        [
+            "Not true",
+            "not False",
+            "The answer is true.",
+            "True or False",
+            "True (exact match)",
+            "!True",
+            "!False",
+            "**!True**",
+        ],
+        ids=[
+            "not_true",
+            "not_false",
+            "prose",
+            "both_tokens",
+            "trailing_prose",
+            "negated_true",
+            "negated_false",
+            "bold_negated_true",
+        ],
     )
     def test_non_boolean_verdicts_raise_parse_error(self, non_boolean_verdict: str) -> None:
         with pytest.raises(JudgeParseError, match="expected exact True or False"):
@@ -320,6 +338,20 @@ class TestVerify:
         result = await server.verify(_make_request("3"))
         assert (result.reward, result.judge_attempts) == (1.0, 1)
 
+    @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+    @pytest.mark.parametrize(
+        "value",
+        [{"text": "[reason]\nExact.\n[judge]\nTrue"}, ["[reason]\nExact.\n[judge]\nTrue"], 7],
+        ids=["dict", "list", "int"],
+    )
+    async def test_non_text_reasoning_field_is_retried_then_masked(self, field: str, value: object) -> None:
+        # Reasoning fields are untyped provider extras, so only a string can hold the reply.
+        server, client = _make_server(max_attempts=3)
+        client.post = AsyncMock(return_value=fixture_judge_reply("", **{field: value}))
+        row = await _verify_through_failsafe(server, _make_request("3"))
+        assert (row["reward"], row["mask_sample"], row["failure_kind"]) == (0.0, True, "judge_failed")
+        assert client.post.await_count == 3
+
     async def test_judge_retry_recovers_after_unparseable_first_reply(self) -> None:
         server, client = _make_server(max_attempts=3)
         client.post = AsyncMock(
@@ -346,8 +378,18 @@ class TestVerify:
             "[reason]\nNot wrong.\n[judge]\nnot False",
             "[reason]\nMatches.\n[judge]\nThe answer is true.",
             "",
+            "[reason]\nThe candidate is incorrect.\n[judge]\n!True",
         ],
-        ids=["no_markers", "empty_verdict", "ambiguous_verdict", "not_true", "not_false", "prose_verdict", "blank"],
+        ids=[
+            "no_markers",
+            "empty_verdict",
+            "ambiguous_verdict",
+            "not_true",
+            "not_false",
+            "prose_verdict",
+            "blank",
+            "negated_true",
+        ],
     )
     async def test_exhausted_unparseable_judge_replies_mask_row(self, unusable_reply: str) -> None:
         server, client = _make_server(max_attempts=3)

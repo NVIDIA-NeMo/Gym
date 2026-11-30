@@ -72,8 +72,8 @@ _ORPHAN_CLOSE_THINK_RE = re.compile(r"</(?:think|thinking)\s*>|<channel\|>", re.
 _LEADING_THINK_RE = re.compile(rf"^\s*(?:{_THINK_PAIR_RE.pattern})", re.IGNORECASE | re.DOTALL)
 _PLACEHOLDER_RE = re.compile(r"\{(problem|assistant_answer|reference_answer)\}")
 _BOOLEAN_VERDICT_RE = re.compile(r"^(true|false)$", re.IGNORECASE)
-# Emphasis, quotes and closing punctuation a judge may wrap around an otherwise exact verdict.
-_VERDICT_DECORATION = "*_`\"'.! \t\r\n"
+# Emphasis and quotes a judge may wrap around an otherwise exact verdict.
+_VERDICT_WRAPPING = "*_`\"' \t\r\n"
 
 
 class JudgeParseError(ValueError):
@@ -143,8 +143,9 @@ def parse_judge_verdict(raw_text: str) -> tuple[bool, str]:
     if "[reason]" not in before_judge:
         raise JudgeParseError("[reason] marker must precede [judge] marker")
     reason = before_judge.rsplit("[reason]", 1)[-1].strip()
-    # Formatting around a single True or False (`**True**`, `True.`) does not change the verdict.
-    verdict = verdict_part.strip().strip(_VERDICT_DECORATION)
+    # Formatting around a single True or False (`**True**`, `True.`) does not change the verdict. Punctuation is
+    # stripped only from the end, so a leading `!` (negation) still fails.
+    verdict = verdict_part.strip().strip(_VERDICT_WRAPPING).rstrip(".!").strip(_VERDICT_WRAPPING)
     match = _BOOLEAN_VERDICT_RE.fullmatch(verdict)
     if match is None:
         raise JudgeParseError(f"expected exact True or False after [judge], got {verdict!r}")
@@ -287,14 +288,11 @@ class PerceptionbenchResourcesServer(SimpleResourcesServer):
                 choice = completion.choices[0]
                 if choice.finish_reason != "stop":
                     raise JudgeParseError(f"judge reply did not finish (finish_reason={choice.finish_reason})")
-                # A reasoning judge can return its whole reply in a reasoning field and leave `content` empty.
+                # A reasoning judge can leave `content` empty and return its reply in a reasoning field. Those are
+                # untyped provider extras, so only a string counts.
                 message = choice.message
-                raw = (
-                    message.content
-                    or getattr(message, "reasoning_content", None)
-                    or getattr(message, "reasoning", None)
-                    or ""
-                )
+                extras = (getattr(message, "reasoning_content", None), getattr(message, "reasoning", None))
+                raw = message.content or next((text for text in extras if isinstance(text, str) and text), "")
                 passed, reason = parse_judge_verdict(raw)
             except JudgeParseError as error:
                 last_error = error
