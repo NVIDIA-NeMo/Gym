@@ -1,15 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Offline tests for benchmarks/beaver/prepare.py's rows: synthetic questions, no Hugging Face download."""
+"""Offline tests for benchmarks/beaver/prepare.py's rows: synthetic questions, no Hugging Face download.
 
+They live with ``beaver_sql``'s tests, not in ``tests/unit_tests``: ``prepare.py`` imports ``setup_beaver_mysql``, whose
+MySQL paths only this server's tests exercise, and the core suite's coverage gate counts every file that suite imports.
+"""
+
+from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
 from benchmarks.beaver.prepare import build_rows
-from nemo_gym.data.task_data import TaskDataValidator, find_server_dir, load_task_data_schema
+from nemo_gym.data import TaskDataValidator, load_task_data_schema
 from nemo_gym.data.task_selection import row_task_id
 from nemo_gym.eval.eval_plan import PlanBenchmark, PlanGym, build_eval_plan
+
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
 
 
 def _question(question_id: str) -> Dict[str, Any]:
@@ -64,7 +72,7 @@ def test_rows_match_the_servers_schema_with_no_undeclared_fields(include_evidenc
     domain_rows["dw"][0]["domain_knowledge"] = '["revenue is net of returns"]'
     validator = TaskDataValidator(
         server_name="beaver_sql",
-        adapter=load_task_data_schema(find_server_dir("beaver_sql")),
+        adapter=load_task_data_schema(SERVER_DIR),
         dataset_fpath="beaver.jsonl",
     )
     for index, row in enumerate(build_rows(domain_rows, SCHEMAS, include_evidence)):
