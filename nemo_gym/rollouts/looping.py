@@ -6,18 +6,16 @@
 import asyncio
 import logging
 import multiprocessing
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from typing import Mapping
 
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.metrics.looping import (
-    LoopingAssessment,
     LoopingLimits,
     assess_text,
     collect_response_text,
 )
-from nemo_gym.metrics.looping import LoopingReason as LoopingReason
 
 
 logger = logging.getLogger(__name__)
@@ -44,8 +42,8 @@ class LoopingAssessor:
         self._pool: ProcessPoolExecutor | None = None
         self._closed = False
 
-    async def assess(self, response: NeMoGymResponse | Mapping[str, object] | None) -> LoopingAssessment:
-        """Assess returned episode text from a Gym response or its serialized mapping."""
+    async def assess(self, response: NeMoGymResponse | Mapping[str, object] | None) -> bool | None:
+        """Return whether episode text has severe repetition, or None when assessment cannot finish."""
         pool = None
         try:
             async with asyncio.timeout(self._timeout_s):
@@ -53,10 +51,10 @@ class LoopingAssessor:
                 submitted = False
                 try:
                     if self._closed:
-                        return LoopingAssessment()
+                        return None
                     chunks = collect_response_text(response, self._limits)
                     if chunks is None:
-                        return LoopingAssessment()
+                        return None
                     if self._pool is None:
                         self._pool = ProcessPoolExecutor(
                             max_workers=self._max_workers, mp_context=multiprocessing.get_context("spawn")
@@ -80,7 +78,7 @@ class LoopingAssessor:
                 self._pool = None
                 pool.shutdown(wait=False, cancel_futures=True)
             logger.warning("Severe text looping assessment unavailable.", exc_info=True)
-            return LoopingAssessment()
+            return None
 
     def close(self) -> None:
         self._closed = True

@@ -12,7 +12,7 @@ import pytest
 from nemo_gym.core.responses_api_types import NeMoGymResponseOutputMessage
 from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
-from nemo_gym.metrics.looping import LoopingAssessment, LoopingLimits, assess_text, collect_response_text
+from nemo_gym.metrics.looping import LoopingLimits, assess_text, collect_response_text
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.rollouts.looping import LoopingAssessor
 
@@ -20,16 +20,16 @@ from nemo_gym.rollouts.looping import LoopingAssessor
 @pytest.mark.parametrize("period", [1, 73, 4096])
 def test_periodic_span_at_an_unaligned_boundary(period):
     unit = "".join(Random(period).choices("abcdefghijklmnopqrstuvwxyz0123456789", k=period))
-    assert assess_text(("prefix " * 9 + unit * max(16, (2048 + period - 1) // period) + "partial",)).is_looping is True
+    assert assess_text(("prefix " * 9 + unit * max(16, (2048 + period - 1) // period) + "partial",)) is True
 
 
 def test_paragraph_rules_and_work_exhaustion():
     paragraph = "".join(Random(17).choices("abcdefghijklmnopqrstuvwxyz ", k=2100))
-    assert assess_text(("\n\n".join([paragraph] * 5),)).is_looping is True
-    assert assess_text(("\n\n".join([paragraph] * 4),)).is_looping is False
+    assert assess_text(("\n\n".join([paragraph] * 5),)) is True
+    assert assess_text(("\n\n".join([paragraph] * 4),)) is False
     negative = (paragraph[:256] + paragraph[:256].upper()) * 8
-    assert assess_text((negative,)).is_looping is False
-    assert assess_text((negative,), LoopingLimits(search_work=2)).is_looping is None
+    assert assess_text((negative,)) is False
+    assert assess_text((negative,), LoopingLimits(search_work=2)) is None
 
 
 def test_content_defaults_selection_and_unreadable_text():
@@ -45,17 +45,26 @@ def test_content_defaults_selection_and_unreadable_text():
 
 async def test_spawned_assessment_recovers_after_worker_crash():
     assessor = LoopingAssessor()
+    processes = set()
     try:
-        assert (await assessor.assess({"output": [{"content": "loop " * 600}]})).is_looping is True
+        assert (await assessor.assess({"output": [{"content": "loop " * 600}]})) is True
         broken_pool = assessor._pool
+        processes.update(broken_pool._processes.values())
         with pytest.raises(BrokenProcessPool):
-            await asyncio.wrap_future(broken_pool.submit(os._exit, 1))
-        assert (await assessor.assess({"output": []})).is_looping is None
-        assert (await assessor.assess({"output": []})).is_looping is False
+            await asyncio.wait_for(asyncio.wrap_future(broken_pool.submit(os._exit, 1)), timeout=30)
+        assert (await assessor.assess({"output": []})) is None
+        assert (await assessor.assess({"output": []})) is False
         assert assessor._pool is not broken_pool
-        assert (await assessor.assess({})).is_looping is None
+        assert (await assessor.assess({})) is None
     finally:
+        if assessor._pool is not None:
+            processes.update((assessor._pool._processes or {}).values())
         assessor.close()
+        for process in processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -77,14 +86,14 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
-        assert (await asyncio.wait_for(task, 5)).is_looping is None
+        assert (await asyncio.wait_for(task, 5)) is None
     assessor._timeout_s = 30
     second = asyncio.create_task(assessor.assess({"output": []}))
     await asyncio.sleep(0)
     assert reader.call_count == 1
     assert pool.submit.call_args.args[1] == ()
-    future.set_result(LoopingAssessment(False))
-    assert (await second).is_looping is False
+    future.set_result(False)
+    assert (await second) is False
     assessor.close()
 
 

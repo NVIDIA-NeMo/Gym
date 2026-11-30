@@ -1704,6 +1704,7 @@ class TestRunVerificationPayloads:
             "_ng_result_type": "legacy_agent",
             "_ng_run_id": "source-run",
             "_ng_attempt_index": 2,
+            "is_looping": None,
         }
         mock_client = MagicMock()
         mock_client.global_config_dict = {}
@@ -1715,6 +1716,8 @@ class TestRunVerificationPayloads:
         sent = mock_client.post.await_args.kwargs["json"]
         assert "_ng_environment_server" not in sent and "_ng_result_type" not in sent
         assert "_ng_run_id" not in sent and "_ng_attempt_index" not in sent
+        assert "is_looping" not in sent
+        assert returned["is_looping"] is None
         assert returned["_ng_environment_server"] == "env_a"
         assert (returned["_ng_run_id"], returned["_ng_attempt_index"]) == ("source-run", 2)
 
@@ -3305,11 +3308,9 @@ class TestRunFromConfigResumeFromCache:
             input=self._row("agent_a", 0),
             rollout={"response": {"output": []}, "ng_trajectory": trajectory, "ng_agent_observations": evidence},
         )
-        pair.rollout.update(is_looping=None, reasons=[])
+        pair.rollout.update(is_looping=None)
         dispatched = []
-        self._patch(
-            monkeypatch, [pair], dispatched, result={"reward": 0.5, "is_looping": False, "reasons": ["replaced"]}
-        )
+        self._patch(monkeypatch, [pair], dispatched, result={"reward": 0.5, "is_looping": False})
         options = {} if forward is None else {"forward_agent_evidence": forward}
         config = self._make_config(tmp_path, resume_from_cache=resume, **options)
         assert config.forward_agent_evidence is bool(forward)
@@ -3325,7 +3326,7 @@ class TestRunFromConfigResumeFromCache:
         assert pair.rollout["ng_trajectory"] == trajectory
         assert pair.rollout["ng_agent_observations"] == evidence
         [saved] = self._read_jsonl(tmp_path / "output.jsonl")
-        assert saved["is_looping"] is None and saved["reasons"] == []
+        assert saved["is_looping"] is None
         assert saved["reward"] == 0.5
 
     async def test_resume_preserves_prior_output_and_reruns_only_missing(

@@ -111,10 +111,13 @@ from it.
 assess_looping: true
 ```
 
-This optional collection assessment defaults to false and is independent of health checks. It measures returned assistant/reasoning text before token rebuilding.
-Rows carry `is_looping` and `reasons`: true confirms severe repetition, false means checks finished, and null means unreadable text, limits or execution failure prevented assessment.
-`looping/rate` is flagged/assessed (absent when assessed is zero); `looping/coverage` is assessed/completed.
-Masked completed outputs are included; failed or imputed benchmark zeros are excluded. Aggregation pools counts before computing ratios.
+Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
+
+Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
+
+`looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. The counts are saved as `looping/flagged_total`, `looping/assessed_total`, and `looping/completed_total`. A completed output with `null` or no saved assessment is unchecked. Completed outputs excluded from quality scores by a mask still count; failed attempts and missing outputs assigned a zero score do not.
+
+Combined reports add the counts before computing these fractions. Rate is omitted when no outputs were checked; coverage is omitted when none completed.
 
 ### Startup Metrics
 

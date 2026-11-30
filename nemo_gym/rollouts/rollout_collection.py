@@ -1760,7 +1760,7 @@ class SharedRolloutCollectionConfig(
     output_jsonl_fpath: str = Field(description="The output data jsonl file path.")
     assess_looping: bool = Field(
         default=False,
-        description="Assess severe assistant/reasoning text repetition before token rebuilding; independent of health checks.",
+        description="Check returned assistant and reasoning text for severe repetition; disabled by default.",
     )
     batch_manifest_fpath: Optional[str] = Field(
         default=None,
@@ -5094,8 +5094,7 @@ executions → not run again (left to recovery)
                 _record_policy_model_server(result, global_config, self._agent_name_for_row(row, global_config))
 
                 if looping_assessor is not None:
-                    assessment = await looping_assessor.assess(result.get("response"))
-                    result.update(is_looping=assessment.is_looping, reasons=list(assessment.reasons))
+                    result["is_looping"] = await looping_assessor.assess(result.get("response"))
 
                 # Fold this rollout's captured model calls into its record (uniform across agents; no-op
                 # when capture is off), project ng_trajectory and assemble ng_perf. Never alters the

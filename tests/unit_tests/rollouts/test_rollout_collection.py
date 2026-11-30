@@ -852,7 +852,7 @@ class TestRolloutCollection:
         await RolloutCollectionHelper().run_from_config(config)
         saved = [orjson.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
         assert len(saved) == 8
-        assert all(row["is_looping"] is True and row["reasons"] == ["repeated_text"] for row in saved)
+        assert all(row["is_looping"] is True for row in saved)
         assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
 
         def identity(row: dict) -> tuple[str, int, int, int]:
@@ -9096,8 +9096,8 @@ class TestRolloutCollection:
             ]
         }
         agg = AggregateMetrics(
-            agent_metrics={"mean/reward": 0.5},
-            key_metrics={"mean/reward": 0.5},
+            agent_metrics={"mean/reward": 0.5, "looping/rate": 99},
+            key_metrics={"mean/reward": 0.5, "looping/rate": 99},
             group_level_metrics=[{"mean/reward": 1.0}, {"mean/reward": 0.0}],
         )
 
@@ -9141,6 +9141,8 @@ class TestRolloutCollection:
                 ROLLOUT_INDEX_KEY_NAME: 0,
                 AGENT_REF_KEY_NAME: {"name": "my_agent"},
                 "reward": 1.0,
+                "is_looping": True,
+                "mask_sample": True,
                 "response": {
                     "usage": {"tokens": 10},
                     "incomplete_details": {"reason": "max_output_tokens"},
@@ -9156,6 +9158,10 @@ class TestRolloutCollection:
             {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 1, "reward": 0.0, "response": {"usage": {"tokens": 15}}},
         ]
 
+        results[1]["is_looping"] = False
+        results[2]["is_looping"] = None
+        results[3]["_ng_failure_counts_as_zero"] = True
+
         output_fpath = tmp_path / "output.jsonl"
         metrics_fpath = await helper._call_aggregate_metrics(results, rows, output_fpath)
 
@@ -9165,9 +9171,16 @@ class TestRolloutCollection:
         written = json.loads(metrics_fpath.read_text())
         assert len(written) == 1
         assert written[0][AGENT_REF_KEY_NAME] == {"name": "my_agent"}
-        assert written[0]["agent_metrics"]["mean/reward"] == 0.5
-        assert written[0]["key_metrics"]["mean/reward"] == 0.5
         assert len(written[0]["group_level_metrics"]) == 2
+        for name in ("agent_metrics", "key_metrics"):
+            assert written[0][name] == {
+                "mean/reward": 0.5,
+                "looping/completed_total": 3,
+                "looping/assessed_total": 2,
+                "looping/flagged_total": 1,
+                "looping/rate": 0.5,
+                "looping/coverage": pytest.approx(2 / 3),
+            }
 
         # Provider metrics (including missing turns) must survive payload stripping.
         call_kwargs = mock_server_client.post.call_args

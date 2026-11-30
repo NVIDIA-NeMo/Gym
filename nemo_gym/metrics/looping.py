@@ -5,9 +5,9 @@
 
 import re
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from nemo_gym.core.responses_api_types import (
     NeMoGymResponse,
@@ -25,20 +25,6 @@ class LoopingLimits:
     max_text_chars: int = 2_000_000
     max_items: int = 8192
     search_work: int = 4_000_000
-
-
-class LoopingReason(StrEnum):
-    """Reasons for a confirmed severe looping assessment."""
-
-    REPEATED_TEXT = "repeated_text"
-
-
-@dataclass(frozen=True)
-class LoopingAssessment:
-    """Severe text repetition outcome; None means unassessed and reasons describe confirmed loops."""
-
-    is_looping: bool | None = None
-    reasons: tuple[LoopingReason, ...] = ()
 
 
 def _get(value: Any, name: str, default: Any = None) -> Any:
@@ -121,8 +107,8 @@ def collect_response_text(
     return tuple(chunks)
 
 
-def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()) -> LoopingAssessment:
-    """Apply paragraph and exact-period rules; return unknown if bounded search runs out.
+def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()) -> bool | None:
+    """Return True for severe repetition, False when absent, or None when a limit prevents assessment.
 
     Search units are indexed 64-character anchors, candidate periods, and individual
     character equality comparisons. Normalization and paragraph counting are linear.
@@ -131,21 +117,21 @@ def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()
     The index retains only the previous 4096 positions. Stop at the first severe witness.
     """
     if sum(map(len, chunks)) + max(0, len(chunks) - 1) * 2 > limits.max_text_chars:
-        return LoopingAssessment()
+        return None
     raw_text = "\n\n".join(chunks)
     paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", raw_text)]
     text = " ".join(raw_text.split())
     if len(text) > limits.max_text_chars:
-        return LoopingAssessment()
+        return None
     redundant = sum((count - 1) * len(p) for p, count in Counter(paragraphs).items() if len(p) >= 80 and count >= 5)
     if redundant >= 8192 and redundant >= 0.2 * len(text):
-        return LoopingAssessment(True, (LoopingReason.REPEATED_TEXT,))
+        return True
     anchors: dict[str, deque[int]] = defaultdict(deque)
     work = limits.search_work
     for pos in range(max(0, len(text) - 63)):
         work -= 1
         if work < 0:
-            return LoopingAssessment()
+            return None
         if pos > 4096:
             expired = text[pos - 4097 : pos - 4097 + 64]
             anchors[expired].popleft()
@@ -156,7 +142,7 @@ def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()
             for previous in reversed(anchors.get(anchor, ())):
                 work -= 1
                 if work < 0:
-                    return LoopingAssessment()
+                    return None
                 period = pos - previous
                 needed = max(2048, 16 * period)
                 if previous - 63 + needed > len(text):
@@ -165,7 +151,7 @@ def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()
                 while start > max(0, previous - 63):
                     work -= 1
                     if work < 0:
-                        return LoopingAssessment()
+                        return None
                     if text[start - 1] != text[start - 1 + period]:
                         break
                     start -= 1
@@ -175,13 +161,13 @@ def assess_text(chunks: tuple[str, ...], limits: LoopingLimits = LoopingLimits()
                 for index in range(start + period, end):
                     work -= 1
                     if work < 0:
-                        return LoopingAssessment()
+                        return None
                     if text[index] != text[index - period]:
                         break
                 else:
-                    return LoopingAssessment(True, (LoopingReason.REPEATED_TEXT,))
+                    return True
         anchors[anchor].append(pos)
-    return LoopingAssessment(False)
+    return False
 
 
 def looping_metrics(rows: Iterable[Mapping[str, object]]) -> dict[str, int | float]:
