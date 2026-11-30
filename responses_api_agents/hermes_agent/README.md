@@ -149,6 +149,13 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+A sandboxed Hermes process that ends before it writes its output is returned as well. Stopped at its deadline, it
+is a wall-time result with no transcript, verified like any other wall-time stop. Killed (an exit code above 128),
+it is a `failed` response with the cause `agent_run_error`: the shared `agent_outcome_policy` fails it without
+grading or repeating it, and a deployment maps `agent_run_error` to `verify` or `retry` in
+`agent_outcome_policy.by_failure_kind`. Any other exit without output may be a harness that never started, and
+stays an error.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.

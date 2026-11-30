@@ -54,6 +54,7 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -180,6 +181,8 @@ def _model_rejection_status(error: object) -> int | None:
 
 # Tolerance for clock skew between the agent host and the sandbox supervisor's deadline.
 _DEADLINE_SLACK_SEC = 2.0
+# Marks the result of a Hermes process that was killed before it wrote its output; Hermes never writes this key.
+_KILLED_RESULT_KEY = "gym_process_killed"
 
 
 def _agent_deadline_passed(result: dict[str, Any], *, elapsed: float, timeout: float) -> bool:
@@ -428,9 +431,38 @@ class HermesAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
+def _ended_without_output(session: SandboxSession[Any], error: BaseException) -> dict[str, Any] | None:
+    """The result of a Hermes process the supervisor saw end before it wrote its output, or ``None``.
+
+    Stopped at its deadline, the process used its whole budget: a wall-time result with no transcript. Ended by a
+    signal otherwise (an exit code above 128), it ran and was killed: a failed result whose cause the environment's
+    outcome policy decides on. Any other exit without output may be a harness that never started, and stays an
+    error.
+    """
+    cleanup, capture_error = session.cleanup, session.capture_error
+    if capture_error is None or (error is not capture_error and error.__cause__ is not capture_error):
+        return None
+    if cleanup is None or not cleanup["cleanup_confirmed"] or cleanup["error"]:
+        return None
+    if cleanup["timed_out"]:
+        return {"messages": [], "completed": False, "interrupted": True, "stop_reason": "wall_time"}
+    code = cleanup["return_code"]
+    if isinstance(code, int) and code > 128:
+        return {
+            "messages": [],
+            "completed": False,
+            "failed": True,
+            _KILLED_RESULT_KEY: True,
+            "error": f"Hermes was killed before it wrote its output (exit {code})",
+        }
+    return None
+
+
 class HermesAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Map the Hermes worker's result flags and errors to Gym outcome kinds."""
+        if native_result.get(_KILLED_RESULT_KEY):
+            return AgentOutcome(failure_kind=AGENT_RUN_ERROR)
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
@@ -900,6 +932,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
             timed_out = True
             output = artifacts
+        except Exception as error:
+            # A Hermes process that ran and ended without its output is returned with its cause, not raised.
+            ended = _ended_without_output(state.session, error)
+            if ended is None:
+                raise
+            LOG.warning("Hermes session %s ended without output: %s", agent_session_id, error)
+            output = {"result": ended}
         result = output.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
