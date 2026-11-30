@@ -176,10 +176,14 @@ def prepare(*, audio_root: str | None = None, max_samples_per_profile: int | Non
         audio_root: Directory rows use for ``data/`` when the model server sees the data directory somewhere other
             than its local path (for example ``/data/voicebench`` in a container that mounts it there). Default: the
             absolute local path.
-        max_samples_per_profile: Keep only the first N rows of every split (smoke runs).
+        max_samples_per_profile: Keep only the first N rows of every split (smoke runs); a positive integer.
     """
-    if max_samples_per_profile is not None and max_samples_per_profile < 1:
-        raise ValueError(f"max_samples_per_profile must be at least 1, got {max_samples_per_profile}")
+    if max_samples_per_profile is not None and (
+        isinstance(max_samples_per_profile, bool)
+        or not isinstance(max_samples_per_profile, int)
+        or max_samples_per_profile < 1
+    ):
+        raise ValueError(f"max_samples_per_profile must be a positive integer, got {max_samples_per_profile!r}")
     audio_dir = f"{audio_manifest.audio_prefix(DATA_DIR, audio_root)}/audio"
     options = {"audio_root": audio_root, "max_samples_per_profile": max_samples_per_profile}
     return audio_manifest.write_rows(

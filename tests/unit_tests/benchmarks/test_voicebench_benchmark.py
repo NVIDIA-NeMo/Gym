@@ -171,13 +171,15 @@ def test_a_split_with_the_wrong_row_count_fails_without_a_cap(offline_prepare: P
         voicebench.prepare()
 
 
-@pytest.mark.parametrize("cap", [0, -1])
-def test_prepare_rejects_a_row_cap_below_one_before_reading_anything(cap: int, monkeypatch) -> None:
+@pytest.mark.parametrize("cap", [True, False, 1.5, 0, -1, "2"])
+def test_prepare_rejects_a_row_cap_that_is_not_a_positive_integer_before_reading_anything(
+    cap: object, monkeypatch
+) -> None:
     def fail(*args, **kwargs):
         raise AssertionError("nothing may be read")
 
     monkeypatch.setattr(voicebench, "_shards", fail)
-    with pytest.raises(ValueError, match="at least 1"):
+    with pytest.raises(ValueError, match="positive integer"):
         voicebench.prepare(max_samples_per_profile=cap)
 
 
