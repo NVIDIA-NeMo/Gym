@@ -9,6 +9,8 @@ output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-
 shared_run_warmup_env_vars:
   NUM_PREFILL_NODES: 2
   NUM_DECODE_NODES: 2
+  MODEL: ${oc.env:PWD}/results/nt4-super-sa-2026428-step_30000
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh
 
 num_samples_in_parallel: 1024
 
