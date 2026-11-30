@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
 import asyncio
 import base64
 import hashlib
@@ -31,7 +30,7 @@ from nemo_gym.agents import (
     parse_cleanup_receipt,
     raises_agent_failure,
 )
-from nemo_gym.agents.utils.model_sidecar import ModelSidecarError
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
@@ -3220,3 +3219,33 @@ async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_ca
     with skip_token_capture_context(skip_capture):
         with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
             await agent._seed_agent_session_state(seed())
+
+
+async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(setup, monkeypatch):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    sidecar = ModelSidecar(
+        "http://gym-model:19001",
+        19000,
+        "rollout",
+        AsyncMock(side_effect=[ModelSidecarError("Model sidecar shutdown failed (1)"), None]),
+    )
+    monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
+    state = await agent._seed_agent_session_state(seed())
+
+    pending = await agent._close_agent_session_state(state)
+    assert pending.cleanup_pending
+    assert pending.cleanup_confirmed is False
+    assert not state.session.cleanup_confirmed
+    assert not state.session.closed
+    gap = state.session.model_sidecar_gap()
+    assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
+    sandbox.disconnect.assert_not_awaited()
+    response = await agent._close_agent_session_state(state)
+    assert state.session.cleanup_confirmed
+    assert not [g for g in response.agent_observations.gaps if g.code == "model_sidecar_shutdown_failed"]
+    assert state.session.model_sidecar_gap() is None
+    assert not response.cleanup_pending
+    assert sidecar._stop.await_count == 2
+    sandbox.disconnect.assert_awaited_once()

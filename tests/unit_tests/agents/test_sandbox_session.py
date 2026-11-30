@@ -1449,6 +1449,58 @@ async def test_model_listener_is_observed_until_the_harness_settles(session, out
         await asyncio.gather(activation, listener, return_exceptions=True)
 
 
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("fail_first", [False, True])
+async def test_sidecar_close_retries_borrowed_shutdown_before_release(session, owned, fail_first):
+    session.owns_sandbox = owned
+    settled = {"response": "submitted answer", "reward": 0.75}
+    collect = AsyncMock(return_value=settled)
+    assert await execute(session, collect=collect) is settled
+    listener_live = True
+
+    async def stop():
+        nonlocal listener_live
+        if fail_first and stop_helper.await_count == 1:
+            raise ConnectionError("stop request was not delivered")
+        listener_live = False
+
+    stop_helper = AsyncMock(side_effect=stop)
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", stop_helper)
+
+    async def stop_owner(**kwargs):
+        nonlocal listener_live
+        listener_live = False
+
+    session.sandbox.stop.side_effect = stop_owner
+    if fail_first and not owned:
+        await asyncio.gather(session.close(timeout=1), session.close(timeout=1))
+        assert session.cleanup_pending
+        assert not session.closed
+        assert not session.cleanup_confirmed
+        assert listener_live
+        assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
+        session.sandbox.stop.assert_not_awaited()
+        session.sandbox.disconnect.assert_not_awaited()
+        assert session.artifacts is settled
+        collect.assert_awaited_once()
+
+    await asyncio.gather(session.close(timeout=1), session.close(timeout=1))
+    await session.close(timeout=1)
+    assert session.closed and session.cleanup_confirmed
+    assert not listener_live
+    assert session.artifacts is settled
+    assert settled == {"response": "submitted answer", "reward": 0.75}
+    collect.assert_awaited_once()
+    assert stop_helper.await_count == (2 if fail_first and not owned else 1)
+    if owned:
+        session.sandbox.stop.assert_awaited_once()
+        session.sandbox.disconnect.assert_not_awaited()
+    else:
+        session.sandbox.stop.assert_not_awaited()
+        session.sandbox.disconnect.assert_awaited_once()
+        assert session.model_sidecar_gap() is None
+
+
 def test_monotonic_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(session):
     async def main():
         return await session.execute(

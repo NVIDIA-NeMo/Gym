@@ -2553,11 +2553,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         # A capture that close finished after the activation returned reports its export failure here.
         observations.gaps.extend(state.take_export_gaps())
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations = observations.model_copy(deep=True)
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
             trajectory=state.trajectory if state.is_continuation or self.config.return_session_trajectory else None,
-            cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
+            cleanup_confirmed=state.session.cleanup_confirmed
+            if state.is_continuation or state.session.model_sidecar is not None
+            else None,
+            cleanup_pending=state.session.cleanup_pending,
         )
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:

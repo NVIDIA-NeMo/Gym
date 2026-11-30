@@ -544,3 +544,52 @@ COMPLETION = {
     "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
     "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
 }
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_request_keeps_live_waiter_for_a_real_shutdown_retry(tmp_path, unused_tcp_port_factory):
+    class UndeliveredStopSandbox(LocalSidecarSandbox):
+        stop_calls = 0
+
+        async def sidecar_exec(self, handle, sidecar, argv, **kwargs):
+            if model_sidecar._STOP in argv:
+                self.stop_calls += 1
+                if self.stop_calls == 1:
+                    raise ConnectionError("stop request was not delivered")
+            return await super().sidecar_exec(handle, sidecar, argv, **kwargs)
+
+    config = _local_config(tmp_path, unused_tcp_port_factory)
+    sandbox = UndeliveredStopSandbox(config=config)
+    resolved = {
+        "policy_model": {
+            "responses_api_models": {
+                "vllm_model": {
+                    "model": "fake",
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "api_key": "gym",
+                    "uses_reasoning_parser": False,
+                    "return_token_id_information": False,
+                }
+            }
+        }
+    }
+    runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep")
+    try:
+        with pytest.raises(ConnectionError, match="not delivered"):
+            await asyncio.gather(runtime.shutdown(), runtime.shutdown())
+        assert sandbox.stop_calls == 1
+        assert not runtime._run.done()
+        assert sandbox.child.is_running()
+        async with aiohttp.ClientSession() as client:
+            async with client.get(f"http://127.0.0.1:{config.port}/readyz") as response:
+                assert response.status == 200
+        await asyncio.gather(runtime.shutdown(), runtime.shutdown())
+        await runtime.shutdown()
+        assert sandbox.stop_calls == 2
+        assert sandbox.launch.returncode == 0
+        assert not sandbox.child.is_running()
+        for port in (config.port, runtime.registry_port):
+            with socket.socket() as probe:
+                assert probe.connect_ex(("127.0.0.1", port)) != 0
+    finally:
+        await runtime.shutdown()

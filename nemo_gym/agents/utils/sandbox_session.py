@@ -49,6 +49,7 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.sandbox.utils import read_text, upload_text
+from nemo_gym.trajectory.trajectory_record import ObservationGap
 from nemo_gym.utils.deadlines import monotonic_timeout
 
 
@@ -254,6 +255,7 @@ class SandboxSession[Artifacts]:
     harness: str
     owns_sandbox: bool = False
     model_sidecar: ModelSidecar | None = field(default=None, init=False)
+    model_sidecar_error: BaseException | None = field(default=None, init=False)
     pausable: bool = False
     pause_mode: PauseMode = "stop"
     launch_started: bool = field(default=False, init=False)
@@ -362,15 +364,18 @@ class SandboxSession[Artifacts]:
     def closed(self) -> bool:
         """Whether sandbox release completed successfully."""
         task = self._close_task
-        return task is not None and task.done() and not task.cancelled() and task.exception() is None
+        return (
+            task is not None
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+            and (self.model_sidecar_error is None or self.sandbox_stopped)
+        )
 
     @property
     def cleanup_confirmed(self) -> bool:
         """Whether no launch occurred, termination was witnessed, or owned sandbox stopped."""
-        return self.sandbox_stopped or (
-            self.termination_error is None
-            and (not self.launch_started or bool(self.cleanup and self.cleanup["cleanup_confirmed"]))
-        )
+        return self.sandbox_stopped or (self.harness_cleanup_confirmed and self.model_sidecar_error is None)
 
     @property
     def root_dir(self) -> str:
@@ -1074,8 +1079,30 @@ class SandboxSession[Artifacts]:
         ) and self._exec_task is not None:
             await self._cancel_and_wait(self._exec_task, timeout=timeout)
 
+    @property
+    def harness_cleanup_confirmed(self) -> bool:
+        """Whether the task harness stopped, independently of auxiliary model cleanup."""
+        return self.sandbox_stopped or (
+            self.termination_error is None
+            and (not self.launch_started or bool(self.cleanup and self.cleanup["cleanup_confirmed"]))
+        )
+
+    def model_sidecar_gap(self) -> ObservationGap | None:
+        """The failed sidecar shutdown with its exception type, or None. The run's outcome stays as it was settled."""
+        error = self.model_sidecar_error
+        if error is None:
+            return None
+        return ObservationGap(code="model_sidecar_shutdown_failed", detail=f"{type(error).__name__}: {error}")
+
+    @property
+    def cleanup_pending(self) -> bool:
+        """A stopped task harness whose borrowed model helper still needs teardown."""
+        return not self.owns_sandbox and self.harness_cleanup_confirmed and self.model_sidecar_error is not None
+
     async def close(self, *, timeout: float) -> None:
         """Join finalization before release; concurrent/retried closes never duplicate capture."""
+        if self._close_task is not None and self._close_task.done() and self.cleanup_pending:
+            self._close_task = None
         self._close_task = _reuse_or_start(self._close_task, lambda: self._close(timeout=timeout))
         await asyncio.shield(self._close_task)
 
@@ -1100,8 +1127,15 @@ class SandboxSession[Artifacts]:
         if self.model_sidecar is not None:
             try:
                 await self.model_sidecar.shutdown()
-            except Exception:
+            except Exception as error:
+                self.model_sidecar_error = error
                 LOG.exception("%s model sidecar shutdown could not be confirmed", self.harness)
+                if not self.owns_sandbox:
+                    if not self.harness_cleanup_confirmed:
+                        raise
+                    return
+            else:
+                self.model_sidecar_error = None
         if self.owns_sandbox:
             if not self.sandbox_stopped:
                 try:
