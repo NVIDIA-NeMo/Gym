@@ -25,6 +25,9 @@ vllm:
 vllm_router:
   branch: bxyu/nemo-rl-pd
 
+mooncake:
+  branch: bxyu/v0.3.13.post1-rl
+
 # Use the output as CONTAINER in the RL launcher. Warm up and serve through RL:
 # Gym's serving stages would launch outside the vLLM actor environment.
 warmup: null
