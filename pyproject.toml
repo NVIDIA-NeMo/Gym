@@ -318,6 +318,8 @@ wandb = [
 vllm = [
     # Pin to the same version used by local_vllm_model / genrm_model server venvs.
     # Updated: Mon Nov 30, 2026 with vllm==0.33.0 (security bump)
+    # vllm 0.33.0 caps transformers below 5.21 and pins xgrammar==0.2.8, so the root lock holds transformers
+    # at 5.20.x for every extra until vllm moves; neither held-back version has an open advisory.
     "vllm==0.33.0",
     # Pin flashinfer to the exact version vllm 0.33.0 specifies, ensuring pre-compiled
     # CUDA kernels are used (avoids JIT compilation on first generation == slow step time).

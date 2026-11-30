@@ -30,10 +30,11 @@ from nemo_gym.utils import get_within_deadline
 
 
 try:
-    # vLLM 0.29 moved the OpenAI server entry points from vllm.entrypoints.openai.api_server to
-    # vllm.entrypoints.launchers; the old module is a deprecated shim that no longer exports these.
-    from vllm.entrypoints.launchers.cli_args import make_arg_parser, validate_parsed_serve_args
-    from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+    # vLLM 0.29 moved the OpenAI server entry points out of vllm.entrypoints.openai.api_server, and 0.33 moved
+    # the serve argument helpers again, to vllm.entrypoints.common; the old module is a deprecated shim that no
+    # longer exports these.
+    from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+    from vllm.entrypoints.common.startup import cli_env_setup
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 except ImportError:  # Older vLLM, such as the macOS pin in setup.py.
     from vllm.entrypoints.openai.api_server import (
