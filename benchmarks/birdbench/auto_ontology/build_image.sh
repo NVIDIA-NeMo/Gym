@@ -15,11 +15,10 @@
 # of an hour.
 set -euo pipefail
 
-# The one Auto Ontology that Gym runs: its main (a630ebd), NVIDIA/auto-ontology#543 (the openai version nemo-gym pins)
-# and the ReAct loop's extra tools (NVIDIA/auto-ontology#559), which BIRD-Interact's ask_user needs. Move it to
-# NVIDIA/auto-ontology once both merge.
-AUTO_ONTOLOGY_REPOSITORY=https://github.com/ffrujeri/auto-ontology.git
-AUTO_ONTOLOGY_COMMIT=6137967703a550a2c88860af22e9dc11fc49a64d
+# The one Auto Ontology that Gym runs: its main at the merge of NVIDIA/auto-ontology#559, which gives the ReAct loop
+# the ask_user tool that BIRD-Interact needs.
+AUTO_ONTOLOGY_REPOSITORY=https://github.com/NVIDIA/auto-ontology.git
+AUTO_ONTOLOGY_COMMIT=a00a390604be56e06ef317dbeedcf725e05c572d
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
