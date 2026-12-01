@@ -266,6 +266,10 @@ _PROMPT_TOKEN_FLOOR = re.compile(r"prompt contains at least (\d+) input tokens|u
 # Tokens a refitted request leaves unused in the window, against small differences between the prompt count the
 # server obtains and the one the engine checks.
 _REFIT_MARGIN_TOKENS = 16
+# Where ``_refit_output_budget`` leaves its ``/tokenize`` count of a refused call's prompt on the refusal, so that
+# ``_length_refusal_category`` can tell a prompt that fills the window from a budget that does when the refusal states
+# no prompt length.
+_MEASURED_PROMPT_TOKENS_ATTRIBUTE = "nemo_gym_measured_prompt_tokens"
 
 # The output budget keys the engine reads, in precedence order: chat takes ``max_completion_tokens`` before
 # ``max_tokens``, and /v1/completions has only ``max_tokens``.
@@ -396,9 +400,10 @@ def _length_refusal_category(
     fills all of it, so that no prompt fits; otherwise ``context_length_exceeded``.
 
     The budget is the one the engine received: on chat, ``max_completion_tokens`` before ``max_tokens``. A message that
-    names no window does not prove the budget wrong, so that refusal stays an overflow. Neither does one that shows a
-    prompt that alone fills the window, by its length or by vLLM's lower bound on it: no budget would make that prompt
-    fit, and NeMo RL's chat engine behind a Dynamo frontend refuses such a prompt before it applies the output cap.
+    names no window does not prove the budget wrong, so that refusal stays an overflow. Neither does a prompt that
+    alone fills the window, whether the message shows it (by its length or by vLLM's lower bound on it) or the
+    ``/tokenize`` count ``_refit_output_budget`` took of the refused call does: no budget would make that prompt fit,
+    and NeMo RL's chat engine behind a Dynamo frontend refuses such a prompt before it applies the output cap.
     """
     key = _effective_budget_key(outbound, _COMPLETIONS_BUDGET_KEYS if completions_api else _CHAT_BUDGET_KEYS)
     budget = None if key is None else outbound[key]
@@ -407,8 +412,12 @@ def _length_refusal_category(
     if window is None:
         return "context_length_exceeded"
     window_tokens = int(window.group(1))
-    prompt_tokens = _prompt_tokens_floor(message)
-    if prompt_tokens is not None and prompt_tokens >= window_tokens:
+    prompt_counts = [
+        count
+        for count in (_prompt_tokens_floor(message), getattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, None))
+        if count is not None
+    ]
+    if prompt_counts and max(prompt_counts) >= window_tokens:
         return "context_length_exceeded"
     # A budget equal to the window is at fault too: it leaves no token for a prompt, however short.
     if type(budget) is int and budget >= window_tokens:
@@ -416,17 +425,22 @@ def _length_refusal_category(
     return "context_length_exceeded"
 
 
-def _mark_propagated_overflow(error: ClientResponseError) -> str | None:
+def _mark_propagated_overflow(error: ClientResponseError, category: str) -> str | None:
     """Mark a length refusal the server propagates, and return the envelope code chosen for it.
 
-    A body that names the context window gets OpenAI's ``context_length_exceeded``, which tells
-    an OpenAI-compatible harness to compact its history and retry. A body that only names the
-    output-token parameter gets no code: compaction would not help, so the harness sees an
-    ordinary invalid request with the engine's own message. The attribute's presence is the mark,
-    so the ``None`` code marks the error all the same.
+    The code follows ``category``, the one ``_length_refusal_category`` recorded for the call, so
+    the harness and the trial read the refusal alike. A refusal recorded as
+    ``context_length_exceeded`` whose body names the context window gets OpenAI's
+    ``context_length_exceeded``, which tells an OpenAI-compatible harness to compact its history
+    and retry. A refusal recorded as ``invalid_output_token_parameter``, an output budget that
+    alone fills the window, gets no code, nor does a body that only names the output-token
+    parameter: compaction would not help, so the harness sees an ordinary invalid request with
+    the engine's own message. The attribute's presence is the mark, so the ``None`` code marks
+    the error all the same.
     """
     message = error.response_content.decode(errors="replace")
-    code = CONTEXT_LENGTH_EXCEEDED_ERROR_CODE if _names_context_window(message) else None
+    overflow = category == "context_length_exceeded" and _names_context_window(message)
+    code = CONTEXT_LENGTH_EXCEEDED_ERROR_CODE if overflow else None
     setattr(error, PROPAGATED_REFUSAL_CODE_ATTRIBUTE, code)
     return code
 
@@ -1077,8 +1091,11 @@ class VLLMModel(SimpleResponsesAPIModel):
         # OpenAI-compatible harnesses cannot match against "context_length_exceeded".
         return not is_propagated_refusal(error)
 
-    async def _propagate_context_refusal(self, error: ClientResponseError) -> bool:
-        """Preserve length errors in framework mode; settle only worker-acknowledged refusals."""
+    async def _propagate_context_refusal(self, error: ClientResponseError, category: str) -> bool:
+        """Preserve length errors in framework mode; settle only worker-acknowledged refusals.
+
+        ``category`` is the one recorded for the call, which chooses the propagated envelope's code.
+        """
         if self.config.dynamo_frontend:
             _lift_dynamo_capture_refusal(error)
         context = current_capture_context()
@@ -1094,7 +1111,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 await refuse(context.capture_key, context.model_call_id, identity=context.identity)
                 context.refused = True
         if source_history or self.config.propagate_context_overflow_errors:
-            code = _mark_propagated_overflow(error)
+            code = _mark_propagated_overflow(error, category)
             if not source_history:
                 await capture_engine_refusal(code)
             return True
@@ -1121,7 +1138,8 @@ class VLLMModel(SimpleResponsesAPIModel):
         fills the window), or when the lowered budget would not be lower. Calls admitted by an external capture worker
         are left alone: the worker has settled the refused call, so a second send under the same call id is not this
         server's to make. Through a Dynamo frontend, which has no ``/tokenize``, a refusal that states no prompt length
-        is left alone too.
+        is left alone too. A ``/tokenize`` count is left on ``error`` for ``_length_refusal_category``, so a refusal
+        kept because the counted prompt alone fills the window is recorded as the prompt's overflow.
         """
         if not (
             self.config.refit_output_budget_to_window or self.config.refit_output_budget_to_prompt
@@ -1151,6 +1169,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             prompt_tokens = await self._count_prompt_tokens(client, tokenize_body())
             if prompt_tokens is None:
                 return False
+            setattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, prompt_tokens)
         applied = int(window.group(1)) - prompt_tokens - _REFIT_MARGIN_TOKENS
         if applied < 1 or applied >= budget:
             return False
@@ -2152,7 +2171,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             if _is_context_length_error(e):
                 category = _length_refusal_category(e, body_dict)
                 execution["error_category"] = category
-                if await self._propagate_context_refusal(e):
+                if await self._propagate_context_refusal(e, category):
                     raise
                 res = self._create_empty_chat_completion()
                 # The backend rejected this request before model execution. Preserve
@@ -2536,7 +2555,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             if _is_context_length_error(e):
                 category = _length_refusal_category(e, completion_body, completions_api=True)
                 execution["error_category"] = category
-                if await self._propagate_context_refusal(e):
+                if await self._propagate_context_refusal(e, category):
                     raise
                 res = self._create_empty_chat_completion()
                 # The backend rejected this request before model execution. Preserve

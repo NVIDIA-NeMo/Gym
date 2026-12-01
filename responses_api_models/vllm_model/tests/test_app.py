@@ -10721,6 +10721,85 @@ async def test_a_budget_equal_to_the_window_is_refitted_by_default_from_a_tokeni
     assert "error_category" not in execution
 
 
+@mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize("counted", [_REFIT_WINDOW, 9000], ids=["prompt-equal-to-window", "prompt-over-window"])
+async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overflow(
+    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, counted: int
+) -> None:
+    """A budget equal to the window, refused with no prompt length, is counted with /tokenize. When the counted prompt
+    fills the window too, no budget would make it fit: the call is not resent, and the refusal is recorded, and
+    propagated, as the prompt's overflow, which is the cue for a harness to compact."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = propagate
+    refusal = _engine_bad_request_error(_REFIT_BUDGET_FILLS_WINDOW_V029)
+    client = _refit_engine(refusal, _refit_served(use_completions_api))
+    client.create_tokenize = AsyncMock(
+        return_value={"count": counted, "max_model_len": _REFIT_WINDOW, "tokens": list(range(counted))}
+    )
+    model._clients = [client]
+    request = _refit_request()
+
+    if propagate:
+        with raises(ClientResponseError) as raised:
+            await model.chat_completions(request, _refit_body({"max_tokens": _REFIT_WINDOW}))
+        assert raised.value is refusal
+        assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == "context_length_exceeded"
+    else:
+        result = await model.chat_completions(request, _refit_body({"max_tokens": _REFIT_WINDOW}))
+        assert result.choices[0].finish_reason == "length"
+
+    assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [_REFIT_WINDOW]
+    client.create_tokenize.assert_awaited_once()
+    execution = request.state.nemo_gym_model_execution
+    assert execution["error_category"] == "context_length_exceeded"
+    assert "output_budget_refit" not in execution
+
+
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize(
+    ("budget", "message", "category"),
+    [
+        (131072, _REFIT_STATED_PROMPT, "invalid_output_token_parameter"),
+        (131072, _REFIT_STATED_PROMPT_V029, "invalid_output_token_parameter"),
+        (_REFIT_WINDOW, _REFIT_BUDGET_FILLS_WINDOW_V029, "invalid_output_token_parameter"),
+        (_REFIT_FITTING_BUDGET, _REFIT_OVERFLOW_TOGETHER, "context_length_exceeded"),
+        (131072, "Input length (9000) exceeds model's maximum context length (8192).", "context_length_exceeded"),
+    ],
+    ids=[
+        "budget-over-window",
+        "budget-over-window-vllm-0.29",
+        "budget-equal-to-window",
+        "prompt-and-budget-overflow-together",
+        "prompt-over-window",
+    ],
+)
+async def test_a_propagated_length_refusal_carries_the_code_of_its_recorded_category(
+    monkeypatch: MonkeyPatch, use_completions_api: bool, budget: int, message: str, category: str
+) -> None:
+    """With window refitting off, the harness and the trial read a propagated length refusal alike. A budget that
+    alone fills the window is recorded ``invalid_output_token_parameter`` and reaches the harness with no code, since
+    compacting its history would not help; an overflow of the prompt is ``context_length_exceeded`` in both."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = True
+    model.config.refit_output_budget_to_window = False
+    refusal = _engine_bad_request_error(message)
+    client = _refit_engine(refusal)
+    model._clients = [client]
+    request = _refit_request()
+
+    with raises(ClientResponseError) as raised:
+        await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+
+    assert raised.value is refusal
+    assert request.state.nemo_gym_model_execution["error_category"] == category
+    assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == (
+        "context_length_exceeded" if category == "context_length_exceeded" else None
+    )
+    assert len(_generation_calls(client, use_completions_api)) == 1
+    client.create_tokenize.assert_not_awaited()
+
+
 # The body a baseline received for every policy call when its reasoning effort was not one the deployment serves.
 _REASONING_EFFORT_REFUSAL = "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low."
 

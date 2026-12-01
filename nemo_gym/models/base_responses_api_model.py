@@ -111,8 +111,9 @@ logger = logging.getLogger(__name__)
 _CHAT_KEEPALIVE_SECONDS = 15.0
 # A model server sets this attribute on an engine refusal it propagates on purpose (a length
 # refusal under its propagation setting). Its value is the envelope's string code:
-# ``CONTEXT_LENGTH_EXCEEDED_ERROR_CODE`` when the engine's message names the context window,
-# ``None`` for a refusal of the request's own output-token parameter. The mark is the attribute's
+# ``CONTEXT_LENGTH_EXCEEDED_ERROR_CODE`` when the prompt overflows the context window the engine's
+# message names, ``None`` for a refusal of the request's own output-token parameter, such as a
+# budget that alone fills the window. The mark is the attribute's
 # presence (``is_propagated_refusal``), so a ``None`` code stays distinct from an unmarked error.
 # The shared error handler lets a marked error through to the server's own middleware, which
 # answers with OpenAI's error envelope, and the chat-SSE error event reports it with the same
