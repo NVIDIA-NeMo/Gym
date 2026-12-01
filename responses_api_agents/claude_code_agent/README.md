@@ -374,6 +374,19 @@ response. Claude Code 2.1.312 wrote that event after four replies with the stop 
 reply and three that answered its request to resume. The activation is returned `incomplete` with
 `incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
 
+A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
+Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+request with the status 400 and a message that names the maximum context length or the maximum model length, such as
+`This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
+text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A request that the
+engine refused with the status 400 for another reason, such as an unsupported parameter value, stays `failed` with
+`model_request_error`. Gym's vLLM model server passes vLLM's refusal on to Claude Code when
+`propagate_context_overflow_errors` is `true`, and with either value for a call under token capture with
+`token_id_capture.parent_resolution: source_history`. Otherwise it answers the request with an empty reply that has the
+stop reason `max_tokens`, and the turn ends at the per-call output cap, as the paragraph above describes.
+
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
 agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the

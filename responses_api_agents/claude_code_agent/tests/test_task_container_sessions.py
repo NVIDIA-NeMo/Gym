@@ -152,14 +152,125 @@ async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
     assert instance.classify_outcome(metadata).failure_kind == "unknown"
 
 
+# The messages with which vLLM refuses a request above the model's context window, as the tests of the vLLM model
+# server quote them.
+PROMPT_AND_OUTPUT_ABOVE_WINDOW = (
+    "This model's maximum context length is 32768 tokens. However, you requested 256 output tokens and your prompt "
+    "contains 32818 input tokens, for a total of 33074 tokens. Please reduce the length of the input prompt or the "
+    "number of requested output tokens."
+)
+PROMPT_ABOVE_WINDOW = "Input length (32818) exceeds model's maximum context length (32768)."
+PROMPT_ABOVE_MODEL_LENGTH = (
+    "The decoder prompt (length 32818) is longer than the maximum model length of 32768. Make sure that "
+    "max_model_len is no smaller than the number of text tokens."
+)
+
+
+def refused_request(text, status=400):
+    """The result event of a turn that Claude Code 2.1.312 ended because a model request was refused.
+
+    Claude Code states the status and then the message of the error body, or the whole body when the body holds no
+    message of its own.
+    """
+    return failed_result(result=f"API Error: {status} {text}", terminal_reason="api_error", api_error_status=status)
+
+
+# The result event in which Claude Code 2.1.312 names the overflow itself. It wrote the event after a stand-in
+# endpoint had refused the request with the status 400 and a message in the wording of the Messages API. That
+# wording was not taken from a real endpoint.
+PROMPT_TOO_LONG_RESULT = failed_result(
+    terminal_reason="prompt_too_long",
+    api_error_status=400,
+    result=(
+        "Prompt is too long · the request is ~215000 tokens (limit 200000) but this conversation is only ~2435 "
+        "tokens — the rest is system prompt, tool definitions, and attachment content. A single-exchange "
+        "conversation cannot be compacted; reduce attached files/tools or start with less context."
+    ),
+)
+
+
 @pytest.mark.asyncio
-async def test_turn_that_did_not_fail_states_no_error_of_a_model_request(monkeypatch):
+@pytest.mark.parametrize(
+    "result",
+    [
+        refused_request(PROMPT_AND_OUTPUT_ABOVE_WINDOW),
+        refused_request(PROMPT_ABOVE_WINDOW),
+        refused_request(PROMPT_ABOVE_MODEL_LENGTH),
+        refused_request(json.dumps({"detail": json.dumps({"error": {"message": PROMPT_ABOVE_WINDOW, "code": 400}})})),
+        PROMPT_TOO_LONG_RESULT,
+    ],
+    ids=[
+        "the prompt and the output",
+        "the prompt",
+        "the decoder prompt",
+        "a body without a message",
+        "Claude Code's own reason",
+    ],
+)
+async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
+    parse_observations = app.parse_artifact_observations
+    recorded = {}
+
+    def record_ending(*args, **fields):
+        recorded.update(fields)
+        return parse_observations(*args, **fields)
+
+    monkeypatch.setattr(app, "parse_artifact_observations", record_ending)
+    instance = agent(anthropic_base_url="https://model.example")
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "incomplete" and response.error is None
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    # The observations are built from the same ending.
+    assert (recorded["status"], recorded["error_type"]) == ("incomplete", "context_limit")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "status", "action"),
+    [
+        (
+            "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.",
+            400,
+            OutcomeAction.VERIFY,
+        ),
+        ("max_completion_tokens=40000 cannot be greater than max_model_len (32768).", 400, OutcomeAction.VERIFY),
+        (PROMPT_ABOVE_WINDOW, 503, OutcomeAction.RETRY),
+    ],
+    ids=["a parameter value", "the output-token parameter", "the same message with another status"],
+)
+async def test_request_refused_for_another_reason_stays_a_failed_model_request(monkeypatch, text, status, action):
+    instance = agent(anthropic_base_url="https://model.example")
+    _, response = await launch(monkeypatch, instance, result=refused_request(text, status))
+    assert response.status == "failed" and response.error.message == f"API Error: {status} {text}"
+    outcome = {"failure_kind": "model_request_error", "status_code": status}
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
+    assert agent_outcome_policy(response) == action
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [{"api_error_status": 503}, {"api_error_status": 400, "result": f"API Error: 400 {PROMPT_ABOVE_WINDOW}"}],
+    ids=["503", "a request above the context window"],
+)
+async def test_turn_that_did_not_fail_states_no_error_of_a_model_request(monkeypatch, fields):
     """A result that ends a turn at the limit on turns can still state the status of a failed model request."""
-    result = failed_result(subtype="error_max_turns", terminal_reason="max_turns", api_error_status=503)
+    result = failed_result(subtype="error_max_turns", terminal_reason="max_turns", **fields)
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "incomplete"
     assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
+
+
+@pytest.mark.asyncio
+async def test_turn_that_completed_is_no_context_overflow(monkeypatch):
+    """The terminal reason `prompt_too_long` alone does not turn a completed turn into a context overflow."""
+    result = json.dumps(json.loads(RESULT) | {"terminal_reason": "prompt_too_long"})
+    instance = agent(anthropic_base_url="https://model.example")
+    _, response = await launch(monkeypatch, instance, result=result)
+    assert response.status == "completed"
+    assert response.error is None and response.metadata is None
 
 
 @pytest.mark.asyncio
