@@ -2273,6 +2273,32 @@ class TestAgentSelector:
         assert agent.sandbox_config.image == "ubuntu:24.04"
         assert agent.resources_server.name == "gpqa_mcqa_resources_server"
 
+    def test_env_yaml_block_for_the_benchmarks_own_agent_still_tunes_it_under_a_selection(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Composition reuses the instance's name when the selected agent is the benchmark's own type; an
+        env.yaml block for that instance is a setting of the benchmark, not an override held for composition."""
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text("gpqa_mcqa_simple_agent:\n  responses_api_agents:\n    simple_agent:\n      max_steps: 7\n")
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent-type", "simple_agent", "--model-type", "vllm_model"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        resolved = gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents == {"gpqa_mcqa_simple_agent": "simple_agent"}
+
     def test_agent_type_warning_names_the_selection_that_loads_the_same_config(self, monkeypatch: MonkeyPatch) -> None:
         """`--agent NAME` keeps a workload that already runs NAME, so it is not the same selection."""
         warnings: list[str] = []
@@ -2843,7 +2869,6 @@ my_agent:
             ("critpt", "claude_code_agent", "reaches critpt_benchmark_agent through the agent's own /run"),
             ("biomnibench_da", "claude_code_agent", "the workload has none: its agent owns its environment"),
             ("gpqa", "droid_agent", "droid_agent ships no benchmark profile"),
-            # The profile suits the workload, but selecting it would be refused, so it is not suggested.
             # Its environment servers order a multi-turn episode with a user simulator.
             ("bird_interact", "claude_code_agent", "ordered by bird_interact_a_interact (bird_interact)"),
         ],

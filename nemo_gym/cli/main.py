@@ -417,7 +417,7 @@ AGENT_TYPE = Flag(
     register=lambda p: p.add_argument(
         "--agent-type",
         metavar="NAME",
-        help="Being replaced by `--agent`, which accepts the same value: the agent (NAME or NAME/FLAVOR) to run.",
+        help="Being replaced by `--agent`: the agent (NAME or NAME/FLAVOR) whose shipped config to run.",
     ),
     translate_to_hydra=lambda args: _translate_agent_type(args),
 )
