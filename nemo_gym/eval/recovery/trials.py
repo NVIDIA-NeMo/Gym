@@ -159,6 +159,23 @@ def _cut_judge_reply(call: Mapping[str, Any]) -> bool:
     )
 
 
+def _rejected_judge_replies(grade: Mapping[str, Any], count: int) -> set[int] | None:
+    """The positions among a judge grade's ``count`` dependencies of the replies its verifier rejected and asked again,
+    or None when the saved ``rejected_dependencies`` are malformed. A row saved without them rejected none, and a
+    completed grade rests on at least one reply its verifier did not reject."""
+    rejected = grade.get("rejected_dependencies")
+    if rejected is None:
+        return set()
+    if (
+        not isinstance(rejected, list)
+        or not all(type(position) is int and 0 <= position < count for position in rejected)
+        or len(set(rejected)) != len(rejected)
+        or (grade.get("outcome") == "completed" and len(rejected) == count)
+    ):
+        return None
+    return set(rejected)
+
+
 # What a failed judge request that the verifier retried has to look like to count as a recovered grading attempt.
 _HTTP_ERROR_STATUS_MIN = 400
 
@@ -412,11 +429,13 @@ def _observed_trial_operations(
                 recovered["judge_recovered_operations"] += 1
         return True
 
-    def completed_once(call, *, judge=False, valid_grade=True, truncated=False):
+    def completed_once(call, *, judge=False, valid_grade=True, truncated=False, rejected=False):
         """One successful HTTP response with one completed physical attempt, ids unique in the run.
 
         ``truncated``: the policy's final answer that ran into its output cap (a length finish on an incomplete or
         chat response); the model answered, so it is a model fault the trial gate counts, not missing evidence.
+        ``rejected``: a judge reply the verifier rejected and asked again; the grade does not rest on it, so it may be
+        cut short.
         """
         meta = call["response_metadata"]
         operations, report = meta["model_operations"], meta["failure_report"]
@@ -443,7 +462,7 @@ def _observed_trial_operations(
                 )
                 or (
                     judge
-                    and not valid_grade
+                    and (not valid_grade or rejected)
                     and (
                         (meta.get("dialect") == "responses" and meta.get("response_status") == "incomplete")
                         or (
@@ -877,6 +896,12 @@ def _observed_trial_operations(
                 grading_ids.add(grade["operation_id"])
             if verifier is not None:
                 populations[3].add(verifier["invocation_id"])
+            # A judge reply the verifier rejected and asked again is no verdict: the grade rests on its other replies.
+            rejected = set()
+            if grade is not None and judge_calls is not None:
+                rejected = _rejected_judge_replies(grade, len(judge_calls))
+                if rejected is None:
+                    return False
             # A completed grade that rests on a judge reply cut by its output cap or a content filter has no valid
             # verdict behind it: where the caller counts those, it is an observed grading without a valid verdict.
             cut_reply = (
@@ -884,14 +909,19 @@ def _observed_trial_operations(
                 and judge_calls is not None
                 and grade["outcome"] == "completed"
                 and grading_failures is not None
-                and any(_cut_judge_reply(call) for call in judge_calls)
+                and any(_cut_judge_reply(call) for number, call in enumerate(judge_calls) if number not in rejected)
             )
             if (
                 grade is not None
                 and judge_calls is not None
                 and not all(
-                    completed_once(call, judge=True, valid_grade=grade["outcome"] == "completed" and not cut_reply)
-                    for call in judge_calls
+                    completed_once(
+                        call,
+                        judge=True,
+                        valid_grade=grade["outcome"] == "completed" and not cut_reply,
+                        rejected=number in rejected,
+                    )
+                    for number, call in enumerate(judge_calls)
                 )
             ):
                 return False

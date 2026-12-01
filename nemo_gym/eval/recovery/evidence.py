@@ -447,7 +447,8 @@ def session_reward(r):
 def trial_grading(value):
     if not isinstance(value, list):
         return None
-    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256")}
+    return [({k: item.get(k) for k in ("operation_id", "kind", "outcome", "result_binding_sha256",
+                                        "rejected_dependencies")}
              | {"dependencies": trial_refs(item.get("dependencies"))}) if isinstance(item, dict) else None
             for item in value]
 def trial_items(value, key, fields):

@@ -219,7 +219,8 @@ class GradingOperationObservation(ObservationModel):
     """A source-reviewed grading calculation actually executed inside a verifier invocation.
 
     ``llm_judge`` grades from judge calls made through ``call_judge``; its dependencies are those calls' model and
-    response ids, and it completes only when the reviewed call site marked an explicitly parsed verdict.
+    response ids, and it completes only when the reviewed call site marked an explicitly parsed verdict. A reply the
+    verifier rejected and asked again stays a dependency, and ``rejected_dependencies`` lists its position in them.
     """
 
     operation_id: str = Field(min_length=1)
@@ -227,6 +228,10 @@ class GradingOperationObservation(ObservationModel):
     outcome: Literal["completed", "failed", "unknown"] = "unknown"
     result_binding_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     dependencies: list[ModelCallRef] | None = None
+    rejected_dependencies: list[Annotated[int, Field(ge=0)]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class VerifierGradingRecord(ObservationModel):
