@@ -189,9 +189,13 @@ response separately; rewritten assistant rows do not carry the sampled response'
 For the existing forest training integration, configure `forest_training: true` and
 `selection_policy: all_captured` with `token_id_capture.parent_resolution: source_history`. Each usable captured
 response remains a whole sampled response, including unused outputs and retries that the framework's existing
-`all_captured` policy selects. This deliberately does not implement retained-only selection. Use the existing
-explicit `terminal_response_id` when the scored terminal is ambiguous, particularly with delegated calls. Later
-rewritten prompts remain separate text roots; they do not reuse sampled tokens for different model-visible text.
+`all_captured` policy selects. This deliberately does not implement retained-only selection. The worker exports
+a genuine `terminal_response_id`, used as the agent response's existing `id`, only when it witnesses the actual
+retained final assistant object and its served model response. This also covers inline thinking that Hermes
+separates into reasoning and visible answer. Unknown, copied, synthesized or later rewritten rows keep a local
+response ID; selection can then fail closed unless a genuine explicit terminal identity is available. Delegated
+calls never supply their parent's terminal identity. Later rewritten prompts remain separate text roots; they
+do not reuse sampled tokens for different model-visible text.
 The strict default returned-history policy may reject rewritten output and is not changed automatically.
 
 Every policy and compression call declares `ng_capture_parent_resolution: source_history` in request metadata.

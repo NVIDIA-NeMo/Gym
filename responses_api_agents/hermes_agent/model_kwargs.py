@@ -3,8 +3,40 @@
 
 """Shared model-request adaptation for host and sandbox Hermes runtimes (stdlib only)."""
 
+import hashlib
 import json
 from typing import Any
+
+
+def _message_identity_state(message: dict[str, Any]) -> bytes | None:
+    # Timestamp, persistence flags and token arrays do not change authored content. Refuse
+    # identity reuse when anything else is rewritten after the original construction hook.
+    excluded = {"timestamp", "prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts"}
+    if any(not isinstance(key, str) for key in message):
+        return None
+    payload = {key: value for key, value in message.items() if not key.startswith("_") and key not in excluded}
+    try:
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True).encode()).digest()
+    except (TypeError, ValueError):
+        return None
+
+
+def retained_terminal_response_id(agent: Any, result: dict[str, Any]) -> str | None:
+    """Identify a retained final assistant object without guessing from content or API-call order."""
+    if result.get("interrupted") or result.get("failed") or result.get("response_transformed"):
+        return None
+    messages = result.get("messages") or []
+    final = messages[-1] if messages else None
+    if not isinstance(final, dict) or final.get("role") != "assistant" or final.get("tool_calls"):
+        return None
+    witnesses = [entry for entry in getattr(agent, "_gym_message_response_ids", []) if entry[0] is final]
+    identities = {entry[1] for entry in witnesses}
+    state = _message_identity_state(final)
+    if len(identities) != 1 or state is None or any(entry[2] != state for entry in witnesses):
+        return None
+    response_id = identities.pop()
+    declared = result.get("terminal_response_id")
+    return response_id if declared in (None, response_id) else None
 
 
 class _SummaryCompatChildren(list):
@@ -109,7 +141,14 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
                     kwargs[key] = configured
         return kwargs
 
-    summary_responses: list[dict[str, Any]] | None = None
+    summary_responses: list[tuple[dict[str, Any], str | None]] | None = None
+    # Strong object references avoid ID reuse and never add adapter fields to native history.
+    agent._gym_message_response_ids = []
+
+    def remember_message(message: dict[str, Any], response_id: str | None) -> None:
+        state = _message_identity_state(message) if response_id is not None else None
+        if state is not None:
+            agent._gym_message_response_ids.append((message, response_id, state))
 
     def capture_token_data(original_normalize: Any) -> Any:
         def normalize(response: Any, **kwargs: Any) -> Any:
@@ -119,6 +158,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
 
     def attach_token_data(response: Any, normalized: Any) -> Any:
         raw = response.choices[0].message
+        response_id = getattr(response, "id", None)
+        if not isinstance(response_id, str) or not response_id.strip():
+            response_id = None
+        normalized.provider_data = {**(normalized.provider_data or {}), "gym_response_id": response_id}
         fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
         bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
         if bundle:
@@ -138,7 +181,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
                 ],
             }
         if summary_responses is not None:
-            summary_responses.append(bundle)
+            summary_responses.append((bundle, response_id))
         return normalized
 
     original_get_transport = agent._get_transport
@@ -168,6 +211,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         # Authoritative raw samples stay in Model Server capture; never rewrite replay to match them.
         if calls == provider_data.get("gym_sampled_tool_calls", []):
             message.update(provider_data.get("gym_training", {}))
+        remember_message(message, provider_data.get("gym_response_id"))
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
@@ -185,7 +229,9 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
-                messages[-1].update(summary_responses[-1])
+                bundle, response_id = summary_responses[-1]
+                messages[-1].update(bundle)
+                remember_message(messages[-1], response_id)
             return summary
         finally:
             summary_responses = None

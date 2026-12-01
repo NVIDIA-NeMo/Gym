@@ -186,3 +186,5 @@ def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_p
     assert invocations["root.child-1"]["spawned_by_tool_call_id"] == "call-delegate"
     response = _export_response(output["result"])
     assert [item.name for item in response.output if item.type == "function_call"] == ["delegate_task"]
+    assert output["result"]["terminal_response_id"] == "parent-final"
+    assert response.id == "parent-final"
