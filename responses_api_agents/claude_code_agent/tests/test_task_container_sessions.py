@@ -3,10 +3,12 @@
 """Opt-in sandbox-session settings for running Claude Code as a harness started in the task container."""
 
 import asyncio
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,6 +25,7 @@ from nemo_gym.agents import (
     agent_outcome_policy,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.trajectory import AgentInvocation
 from responses_api_agents.claude_code_agent import app
 from responses_api_agents.claude_code_agent import sandbox as adapter
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
@@ -32,9 +35,9 @@ from responses_api_agents.claude_code_agent.tests.test_sandbox import agent, res
 RESULT = json.dumps({"type": "result", "subtype": "success", "is_error": False, "usage": {"input_tokens": 1}})
 
 
-async def launch(monkeypatch, instance, prompt="Fix the code", result=RESULT):
-    """Run one sandbox activation with a stubbed execution; return the runner input and response."""
-    state = adapter.ClaudeCodeSandboxSession(
+def sandbox_session():
+    """A sandbox session before its activation."""
+    return adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
         session=SimpleNamespace(
@@ -44,7 +47,16 @@ async def launch(monkeypatch, instance, prompt="Fix the code", result=RESULT):
             artifacts=None,
         ),
     )
-    execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(result))
+
+
+async def launch(monkeypatch, instance, prompt="Fix the code", result=RESULT, *, state=None, transcripts=None):
+    """Run one sandbox activation with a stubbed execution; return the runner input and response.
+
+    The execution returns ``result`` as the CLI's events and ``transcripts`` as the archive of its native
+    transcripts. A ``state`` from ``sandbox_session`` holds the activation's observations afterwards.
+    """
+    state = state or sandbox_session()
+    execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(result, transcripts))
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", execute)
     body = NeMoGymResponseCreateParamsNonStreaming(input=prompt)
     response = await instance._sandbox_response(state, body, prompt=prompt, system=None)
@@ -189,6 +201,23 @@ PROMPT_TOO_LONG_RESULT = failed_result(
 )
 
 
+def transcript_archive(record):
+    """The archive of native transcripts that a sandbox session collects, with a transcript of one record."""
+    transcript = json.dumps(record).encode()
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
+        info = tarfile.TarInfo("projects/work/session.jsonl")
+        info.size = len(transcript)
+        archive.addfile(info, io.BytesIO(transcript))
+    return archive_bytes.getvalue()
+
+
+# The record that Claude Code 2.1.312 writes for the prompt into a session's transcript, with the fields that the
+# observation extraction reads from it. One record of a session is the smallest transcript from which the extraction
+# builds an invocation.
+PROMPT_RECORD = {"type": "user", "sessionId": "session", "message": {"role": "user", "content": "Fix the code"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result",
@@ -208,21 +237,16 @@ PROMPT_TOO_LONG_RESULT = failed_result(
     ],
 )
 async def test_request_above_the_context_window_is_incomplete_with_its_cause(monkeypatch, result):
-    parse_observations = app.parse_artifact_observations
-    recorded = {}
-
-    def record_ending(*args, **fields):
-        recorded.update(fields)
-        return parse_observations(*args, **fields)
-
-    monkeypatch.setattr(app, "parse_artifact_observations", record_ending)
     instance = agent(anthropic_base_url="https://model.example")
-    _, response = await launch(monkeypatch, instance, result=result)
+    state = sandbox_session()
+    transcripts = transcript_archive(PROMPT_RECORD)
+    _, response = await launch(monkeypatch, instance, result=result, state=state, transcripts=transcripts)
     assert response.status == "incomplete" and response.error is None
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
-    # The observations are built from the same ending.
-    assert (recorded["status"], recorded["error_type"]) == ("incomplete", "context_limit")
+    # The invocation that the observation extraction builds from the transcript states the same ending.
+    invocation = next(record for record in state.observations.records if isinstance(record, AgentInvocation))
+    assert (invocation.status, invocation.error_type) == ("incomplete", "context_limit")
 
 
 @pytest.mark.asyncio
