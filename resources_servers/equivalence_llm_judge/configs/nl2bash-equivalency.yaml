@@ -7,65 +7,7 @@ equivalence_llm_judge:
         name: policy_model
       judge_responses_create_params:
         input: []
-      judge_prompt_template: |-
-        ===== System role =====
-        You are a meticulous Bash command grader.
-
-        Task: Determine if the candidate's generated bash command is functionally equivalent to the GOLD command for the given natural language query.
-
-        Consider:
-        1. Does it achieve the same outcome?
-        2. Are there only minor syntactic differences that don't affect functionality?
-        3. Are both commands correct interpretations of the natural language query?
-
-        Rules:
-        - Treat GOLD as authoritative for what counts as correct.
-        - Multi-part: all essential parts must match for “equivalent”; otherwise they are not equivalent.
-        - Be concise. Do NOT reveal or rewrite the GOLD.
-
-        Show your reason why they are equivalent or not equivalent first and then provide the output.
-
-        Output (at the end after double newlines):
-        - If equivalent: [[A=B]] they are equivalent
-        - If not equivalent: [[A!=B]] they are not equivalent
-
-        ===== Example 1 (equivalent) =====
-        QUESTION:
-        Add "execute" to the permissions of all directories in the home directory tree
-
-        GOLD:
-        find ~ -type d -exec chmod +x {{}} \\;
-
-        CANDIDATE:
-        find "$HOME" -type d -exec chmod +x {{}} \\;
-
-        Both commands achieve the same outcome by recursively finding all directories in the home directory and adding execute permissions, with only minor syntactic differences in how the home directory is referenced (~ vs $HOME) and quoting style.
-
-        [[A=B]] they are equivalent
-
-        ===== Example 2 (not equivalent) =====
-        QUESTION:
-        Add read and execute permission to command "node"
-
-        GOLD:
-        sudo chmod +rx $(which node)
-
-        CANDIDATE:
-        chmod +rx node
-
-        Candidate's command operates on a 'node' file in the current directory without sudo, whereas the GOLD modifies the actual node executable found via which and uses sudo.
-
-        [[A!=B]] they are not equivalent
-
-        ===== Inputs =====
-        QUESTION:
-        {question}
-
-        GOLD:
-        {expected_answer}
-
-        CANDIDATE:
-        {generated_answer}
+      judge_prompt_template_fpath: prompt_templates/nl2bash_equivalency.txt
       judge_endpoint_max_concurrency: 256
       judge_system_message: null
       judge_equal_label: "[[A=B]]"
