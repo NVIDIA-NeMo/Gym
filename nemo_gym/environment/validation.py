@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import orjson
+import yaml
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import InterpolationResolutionError
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -38,14 +39,17 @@ from nemo_gym.config.global_config import (
 from nemo_gym.core.episode_types import MaterializedTask, is_materialized_task_row
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
 from nemo_gym.environment.manifest import (
+    LEGACY_MODALITY_REMOVED_IN,
     DatasetKind,
     EnvironmentKind,
     EnvironmentManifest,
     ManifestDataset,
     dump_manifest,
+    legacy_modality,
     load_manifest,
     resolve_manifest_config_path,
 )
+from nemo_gym.environment.registry import folder_in_other_catalog_tree
 from nemo_gym.server_runtime.base_resources_server import BaseRunRequest
 from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnTaskInput
 
@@ -228,6 +232,11 @@ class _StaticWiringParser(GlobalConfigDictParser):
             (("*", "responses_api_agents", "*", "sandbox_config", "image"), "static-validation-image"),
             (("*", "responses_api_models", "openai_model", "openai_base_url"), "https://judge.invalid/v1"),
             (("*", "responses_api_models", "openai_model", "openai_api_key"), "static-validation"),
+            # A model server's endpoint, key and model name are deployment settings: those of the policy and of any
+            # other model the environment runs, such as a user simulator.
+            (("*", "responses_api_models", "vllm_model", "base_url"), "https://model.invalid/v1"),
+            (("*", "responses_api_models", "vllm_model", "api_key"), "static-validation"),
+            (("*", "responses_api_models", "vllm_model", "model"), "static-validation"),
             (("*", "opensandbox", "connection", "domain"), "sandbox.invalid"),
             (("*", "opensandbox", "connection", "api_key"), "static-validation"),
         )
@@ -237,6 +246,11 @@ class _StaticWiringParser(GlobalConfigDictParser):
             if not pattern:
                 if node == "???" or (isinstance(node, str) and re.fullmatch(r"\$\{oc\.env:[^{}]+\}", node)):
                     OmegaConf.update(global_config_dict, ".".join(path), value)
+                elif isinstance(node, str) and (top_level := re.fullmatch(r"\$\{(\w+)\}", node)):
+                    # The leaf names a top-level setting that the deployment must supply.
+                    key = top_level.group(1)
+                    if isinstance(raw, dict) and raw.get(key) == "???":
+                        OmegaConf.update(global_config_dict, key, value)
                 return
             if not isinstance(node, dict):
                 return
@@ -700,6 +714,21 @@ def _profile_warnings(declared: str, inferred: str, evidence: str) -> tuple[str,
     return ()
 
 
+def _legacy_modality_warnings(manifest_path: Path) -> tuple[str, ...]:
+    """Ask for the list when a manifest still writes ``modality`` as text, which loads until it is removed."""
+    try:
+        written = yaml.safe_load(manifest_path.read_text(encoding="utf-8")).get("modality")
+    except (OSError, UnicodeError, YAMLError, AttributeError):
+        return ()  # load_manifest reports a manifest it cannot read.
+    read = legacy_modality(written)
+    if read is None:
+        return ()
+    return (
+        f"{manifest_path}: modality {written!r} is text; write the list [{', '.join(read)}] instead. Gym reads the "
+        f"text form until {LEGACY_MODALITY_REMOVED_IN}.",
+    )
+
+
 def _validate_prepare_script(path: Path) -> None:
     tree = _parse_python_file(path, "Dataset prepare script")
     if not any(isinstance(node, ast.FunctionDef) and node.name == "prepare" for node in tree.body):
@@ -964,6 +993,12 @@ def _validate_manifest_location(manifest_path: Path, manifest: EnvironmentManife
         raise EnvironmentValidationError(
             f"Manifest identity name '{manifest.name}' does not match its catalog path '{catalog_name}'."
         )
+    other_folder = folder_in_other_catalog_tree(catalog_directory, catalog_name) if catalog_directory else None
+    if other_folder is not None:
+        raise EnvironmentValidationError(
+            f"Name '{catalog_name}' is also used by {other_folder}. A top-level folder name is used in only one of "
+            "benchmarks/ and environments/, so rename one of the two folders."
+        )
 
     catalog_kind = catalog_directory.name if catalog_directory is not None else None
     expected_kind = {
@@ -1057,9 +1092,8 @@ def validate_environment(
         rollout_driver=composition.rollout_driver,
         grading_mode=composition.grading_mode,
         synchronized_fields=synchronized,
-        warnings=_profile_warnings(
-            manifest.integration_profile.value,
-            inferred_profile,
-            profile_evidence,
+        warnings=(
+            *_profile_warnings(manifest.integration_profile.value, inferred_profile, profile_evidence),
+            *_legacy_modality_warnings(resolved_manifest_path),
         ),
     )
