@@ -158,7 +158,7 @@ async def read_tool_arguments(request: Request) -> Any:
 
     A body with a JSON media type, or with none, is parsed, and any JSON value, not only an object, reaches the tool's
     argument check; a body of another media type reaches it as bytes; an empty body is ``None``. A body that does not
-    parse (not JSON, not UTF-8, or nested too deeply) is a 422.
+    parse (not JSON, not UTF-8, nested too deeply, or with an integer longer than Python converts) is a 422.
     """
     raw = await request.body()
     if not raw:
@@ -168,7 +168,8 @@ async def read_tool_arguments(request: Request) -> Any:
         return raw
     try:
         return json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as error:
+    # ValueError covers JSONDecodeError, UnicodeDecodeError and the int-conversion digit limit's plain ValueError.
+    except (ValueError, RecursionError) as error:
         raise HTTPException(status_code=422, detail=f"Tool arguments are not valid JSON: {error}") from error
 
 

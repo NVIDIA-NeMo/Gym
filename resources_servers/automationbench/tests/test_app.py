@@ -423,7 +423,9 @@ def test_mcp_returns_each_tool_text_as_direct_http_does() -> None:
 
 
 @pytest.mark.parametrize(
-    "body", [b"{not json", b"\xff", b"[" * 100_000], ids=["malformed", "not_utf8", "nested_too_deeply"]
+    "body",
+    [b"{not json", b"\xff", b"[" * 100_000, b"1" * 5000, b'{"text": ' + b"9" * 5000 + b"}"],
+    ids=["malformed", "not_utf8", "nested_too_deeply", "integer_too_long", "integer_too_long_in_an_object"],
 )
 def test_tool_arguments_that_are_not_json_are_refused(client, body):
     _post_seed(client, _seed())
