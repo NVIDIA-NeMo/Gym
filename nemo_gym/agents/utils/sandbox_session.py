@@ -1071,6 +1071,10 @@ class SandboxSession[Artifacts]:
             and (not self.launch_started or bool(self.cleanup and self.cleanup["cleanup_confirmed"]))
         )
 
+    def hold_model_sidecar(self, sidecar: ModelSidecar) -> None:
+        """Hold ``sidecar`` from before its process starts, so that close also reports the stop of a failed start."""
+        self.model_sidecar = sidecar
+
     @property
     def model_sidecar_stopped(self) -> bool:
         """Whether the sidecar shut down cleanly or its process was seen to exit after an unclean shutdown."""

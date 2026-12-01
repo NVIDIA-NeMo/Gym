@@ -317,12 +317,19 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     if failure == "invalid-config":
         # The sidecar sets its own key, so the server refuses a model without a name instead.
         del model["model"]
+    held = []
+
+    def hold(sidecar):
+        assert sandbox.launch is None, "the caller must hold the sidecar before its process starts"
+        held.append(sidecar)
+
     task = asyncio.create_task(
         start_model_sidecar(
             sandbox,
             {"policy_model": {"responses_api_models": {"vllm_model": model}}},
             config,
             rollout_id="ep",
+            on_launch=hold,
         )
     )
     if failure == "cancelled-start":
@@ -342,6 +349,12 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     assert sandbox.launch.returncode is not None, sandbox.results
     assert sandbox.child is not None and not sandbox.child.is_running()
     assert not list((tmp_path / "runtime").glob("*/config.json"))
+    # The caller held the sidecar through the failed start and saw its process exit.
+    (sidecar,) = held
+    assert sidecar.stopped
+    if failure == "readiness-timeout":
+        # Its shutdown reports the stop the failed start sent, which reached the server: it exited cleanly.
+        await sidecar.shutdown()
 
 
 @pytest.mark.parametrize("force_shutdown", [False, True], ids=["graceful", "forced"])

@@ -2975,6 +2975,7 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
     assert bootstrap.await_args.args == (sandbox, {}, agent.config.model_sidecar)
     assert bootstrap.await_args.kwargs == {
         "rollout_id": state.request.episode_id.capture_key,
+        "on_launch": state.session.hold_model_sidecar,
     }
     payload = agent._launch_payload(state, NeMoGymResponseCreateParamsNonStreaming(input=[]), prompt="fix", system="")
     config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
@@ -3099,3 +3100,58 @@ async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_o
     assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
     assert sidecar._stop.await_count == 1
     sandbox.disconnect.assert_awaited_once()
+
+
+class UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+async def test_a_sidecar_that_never_gets_ready_reports_on_close_whether_its_stop_arrived(setup, delivered):
+    agent, sandbox = setup
+    agent.config.model_server.name = "policy_model"
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    sidecar = UnreadyModelSidecar(delivered=delivered)
+    sandbox.sidecar = lambda name: sidecar
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"model": "served-model"}}}}
+    request, body = Request({"type": "http", "session": {}}), seed()
+
+    with patch("responses_api_agents.opencode_agent.app.get_global_config_dict", return_value=resolved):
+        with pytest.raises(TimeoutError):
+            await agent.seed_agent_session(request, body)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(body.agent_session_id)))
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.launch.assert_not_awaited()
+    if delivered:
+        # A confirmed cleanup leaves nothing to report beyond the seed's own error.
+        assert closed.cleanup_confirmed is None and closed.agent_observations is None
+    else:
+        assert closed.cleanup_confirmed is False
+        assert [gap.code for gap in closed.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1

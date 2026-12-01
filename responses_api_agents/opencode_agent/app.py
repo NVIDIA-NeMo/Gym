@@ -2148,6 +2148,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     global_config,
                     self.config.model_sidecar,
                     rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
                 )
         except BaseException as error:
             try:
@@ -2157,6 +2158,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     await sandbox.disconnect()
             except BaseException:
                 LOG.exception("OpenCode seed cleanup failed; retaining session %s", body.agent_session_id)
+                raise AgentSessionSetupError(state, error=error) from error
+            if not state.session.cleanup_confirmed:
+                # A cleanup left unconfirmed, such as a model sidecar's stop, stays for the close to report.
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state

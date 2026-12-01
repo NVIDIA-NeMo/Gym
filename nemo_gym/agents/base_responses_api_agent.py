@@ -1375,7 +1375,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         Raise AgentSeedRejectedError for a seed this agent cannot serve, such as a sandbox or a required grant it
         does not support: the seed answers a terminal 422 and binds nothing. An HTTPException keeps its explicit status;
         any other, unexpected exception answers 500, which an Environment Server retries as transient.
-        If setup fails and cleanup cannot finish, raise AgentSessionSetupError with the
+        If setup fails and cleanup cannot finish, or finishes unconfirmed, raise AgentSessionSetupError with the
         partial state and original error. The base retains it for close, never activation.
         """
         raise NotImplementedError("This agent does not implement episode sessions")
