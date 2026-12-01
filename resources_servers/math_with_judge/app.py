@@ -413,7 +413,7 @@ class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     # /verify runs in this server with no sandbox: Math-Verify passes SymPy's evaluating parser only numerals and
-    # arithmetic from the answer, so it runs nothing the model wrote (see the README's Where it runs).
+    # arithmetic from the answer, so it runs nothing the model wrote.
     verifier_mode: ClassVar[VerifierMode] = "none"
     # These judge messages are adapted from ones used in Arena Hard.
     # https://github.com/lmarena/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/utils/judge_utils.py
