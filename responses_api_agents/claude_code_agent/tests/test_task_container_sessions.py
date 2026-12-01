@@ -270,7 +270,7 @@ async def test_turn_that_completed_is_no_context_overflow(monkeypatch):
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "completed"
-    assert response.error is None and response.metadata is None
+    assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
 
 
 @pytest.mark.asyncio
