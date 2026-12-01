@@ -15,6 +15,7 @@ import os
 import signal
 import struct
 from typing import Any
+from uuid import uuid4
 
 from responses_api_agents.simple_agent.python_tool import PythonToolSpec
 
@@ -58,6 +59,10 @@ async def _receive(process: asyncio.subprocess.Process) -> dict[str, Any] | None
     assert process.stdout is not None
     try:
         (length,) = _LENGTH.unpack(await process.stdout.readexactly(_LENGTH.size))
+        # Each of stdout, stderr and result is capped at 1 Mi characters. An ASCII-escaped Unicode
+        # code point takes up to 12 bytes; leave room for framing fields and truncation markers.
+        if length > 40 * 1024 * 1024:
+            return None
         message = json.loads(await process.stdout.readexactly(length))
     except (asyncio.IncompleteReadError, ValueError):
         return None
@@ -122,22 +127,23 @@ class PythonTools:
         spec = self._specs[name]
         # One call at a time per worker, so each gets its own reply.
         async with self._locks[name]:
+            # A failed start is an infrastructure failure. Propagate it through the sandbox runner so the
+            # environment never grades a model that had no working tool.
+            process = self._workers.get(name) or await self._start(name)
+            request_id = uuid4().hex
             try:
-                process = self._workers.get(name) or await self._start(name)
-            except Exception as error:
-                # A worker that failed to start is started again on the next call.
-                return tool_output(success=False, error_message=str(error)), None
-            try:
-                await _send(process, {"code": arguments["code"]})
-                reply = await asyncio.wait_for(
-                    _receive(process), timeout=spec.config.timeout_seconds + KILL_GRACE_SECONDS
-                )
+                async with asyncio.timeout(spec.config.timeout_seconds + KILL_GRACE_SECONDS):
+                    await _send(process, {"id": request_id, "code": arguments["code"]})
+                    reply = await _receive(process)
+            except asyncio.CancelledError:
+                await self._stop(name)
+                raise
             except TimeoutError:
                 await self._stop(name)
                 return tool_output(success=False, error_message=f"code timed-out; {RESTARTS}"), None
             except (BrokenPipeError, ConnectionResetError):
                 reply = None
-            output = _reply_output(reply) if reply is not None else None
+            output = _reply_output(reply) if reply and reply.get("id") == request_id else None
             if output is None:
                 # The worker exited, or the code wrote into the reply channel: nothing it sends can be trusted now.
                 await self._stop(name)
@@ -165,8 +171,9 @@ class PythonTools:
                 "builtins": spec.config.builtins,
                 "memory_mib": spec.config.memory_mib,
             }
-            await _send(process, settings)
-            ready = await asyncio.wait_for(_receive(process), timeout=START_TIMEOUT_SECONDS)
+            async with asyncio.timeout(START_TIMEOUT_SECONDS):
+                await _send(process, settings)
+                ready = await _receive(process)
         except TimeoutError:
             await _kill(process)
             raise RuntimeError(f"Python worker did not start within {START_TIMEOUT_SECONDS:.0f} s") from None

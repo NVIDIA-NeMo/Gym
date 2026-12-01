@@ -22,6 +22,7 @@ import json
 from typing import Optional
 
 from fastapi import Request
+from pydantic import model_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.server_runtime import (
@@ -34,6 +35,22 @@ from nemo_gym.server_runtime import (
     lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+
+
+class _MathWithCodeSeed(BaseSeedSessionRequest):
+    @model_validator(mode="before")
+    @classmethod
+    def require_sandbox_for_python(cls, values: object) -> object:
+        # Only a legacy /run sends the model request as a cookie seed. The Environment Server's typed seed
+        # validates task_data here, independently of the model request it sends to the sandboxed agent.
+        if isinstance(values, dict):
+            params = values.get("responses_create_params") or {}
+            if isinstance(params, dict) and any(
+                isinstance(tool, dict) and tool.get("type") == "function" and tool.get("name") == "execute_python"
+                for tool in params.get("tools") or []
+            ):
+                raise ValueError("execute_python requires the sandboxed math_with_code Environment Server pairing")
+        return values
 
 
 class MathWithCodeResourcesServerConfig(BaseResourcesServerConfig):
@@ -59,6 +76,7 @@ class MathWithCodeResourcesServer(SimpleResourcesServer):
     # verify runs in this server and is lent no sandbox: it normalizes the boxed answer and compares strings and
     # floats, so it executes nothing.
     verifier_mode = "none"
+    seed_request_model = _MathWithCodeSeed
 
     # The server holds no state for a session, but implements the session hooks, so verify keeps masking a sample
     # whose session already closed instead of scoring it.

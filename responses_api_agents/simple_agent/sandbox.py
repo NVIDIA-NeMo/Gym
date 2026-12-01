@@ -143,13 +143,25 @@ def python_tool_runtime(config: PythonToolConfig) -> SandboxPythonRuntime | None
     return SandboxPythonRuntime(
         harness="simple_agent_python_tool",
         requirements=tuple(config.requirements),
-        import_check=_import_check(config),
+        import_check="import sys",
         constraints=(),
     )
 
 
+# EX_CONFIG distinguishes an import error from a killed or unavailable interpreter.
+_PRELOAD_CONFIG_ERROR = 78
+
+
 def _import_check(config: PythonToolConfig) -> str:
-    return f"import {', '.join(sorted(set(config.preload.values())))}" if config.preload else "import sys"
+    if not config.preload:
+        return "import sys"
+    imports = ", ".join(sorted(set(config.preload.values())))
+    return (
+        "import sys\n"
+        f"try:\n    import {imports}\n"
+        "except ImportError as error:\n    print(error, file=sys.stderr)\n"
+        f"    sys.exit({_PRELOAD_CONFIG_ERROR})"
+    )
 
 
 @functools.cache
@@ -272,7 +284,7 @@ class SandboxLoop:
             checked = await sandbox.exec(
                 f"{quote(python)} -I -c {quote(_import_check(config))}", cwd="/", timeout_s=min(timeout, 300)
             )
-            if checked.error_type is None and checked.return_code != 0:
+            if checked.error_type is None and checked.return_code == _PRELOAD_CONFIG_ERROR:
                 # The runtime runs but lacks a module: the agent's config is wrong, and no retry changes that.
                 detail = (checked.stderr or checked.stdout or "").strip()[-2000:]
                 raise AgentSeedRejectedError(
@@ -309,7 +321,10 @@ class SandboxLoop:
             prepared = await self.session.sandbox.exec(f"mkdir -p {quote(session_dir)}", cwd="/", timeout_s=30)
             _check(prepared, "prepare the activation directory")
             await upload_text(self.session.sandbox, path=input_path, text=json.dumps(payload))
-            return SandboxCommand(argv=[RUNTIME.python, "-E", "-s", self.runner_path, input_path, output_path])
+            return SandboxCommand(
+                argv=[RUNTIME.python, "-E", "-s", self.runner_path, input_path, output_path],
+                subreaper_python=RUNTIME.python if payload.get("python_tools") else None,
+            )
 
         async def collect() -> dict[str, Any]:
             try:

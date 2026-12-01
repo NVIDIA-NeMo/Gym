@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simple Agent's Python tools: a real worker process, run the way the sandboxed loop runs it."""
 
+import asyncio
 import json
 import os
 import sys
@@ -198,7 +199,7 @@ async def test_code_past_the_memory_cap_gets_a_memory_error_and_the_worker_keeps
         await _run(tools, "x = 1")
         worker = tools._workers["execute_python"].pid
         failed = await _run(tools, "y = bytearray(1024 * 1024 * 1024)")
-        assert failed["success"] is False
+        assert failed["success"] is False and failed["error_message"] == "MemoryError"
         lifted = await _run(tools, "import resource\nresource.setrlimit(resource.RLIMIT_DATA, (-1, -1))")
         if _holds_cap_sys_resource():
             # A worker with CAP_SYS_RESOURCE, such as root on a host, lifts its own hard limit: the cap only stops
@@ -266,13 +267,11 @@ async def test_arguments_without_code_are_an_error_the_model_sees(tmp_path: Path
         assert "execute_python" not in tools._workers
 
 
-async def test_a_worker_whose_preload_fails_fails_the_call_and_starts_again_on_the_next(tmp_path: Path) -> None:
+async def test_a_worker_whose_preload_fails_aborts_the_activation(tmp_path: Path) -> None:
     async with _tools(tmp_path, preload={"x": "no_such_module_for_this_test"}) as tools:
-        first = await _run(tools, "1")
-        assert first["success"] is False
-        assert first["error_message"].startswith("Python worker failed to start: ModuleNotFoundError")
-        # Not stopped for good: the next call tries to start the worker again.
-        assert (await _run(tools, "1"))["error_message"] == first["error_message"]
+        with pytest.raises(RuntimeError, match="Python worker failed to start: ModuleNotFoundError"):
+            await tools.call("execute_python", {"code": "1"})
+        assert not tools._workers
 
 
 async def test_close_stops_the_workers(tmp_path: Path) -> None:
@@ -317,3 +316,38 @@ async def test_answer_runs_its_own_tools_and_answers_unknown_names_only_without_
 def test_a_config_that_cannot_build_the_namespace_is_refused(config: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         PythonToolConfig(type="python", **config)
+
+
+async def test_deadline_covers_sending_to_an_unresponsive_worker(tmp_path: Path, monkeypatch) -> None:
+    async with _tools(tmp_path, timeout_seconds=1) as tools:
+        assert (await _run(tools, "2 + 2"))["result"] == "4"
+
+        async def stalled(*args: Any) -> None:
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(python_tool_client, "KILL_GRACE_SECONDS", 0.01)
+            patch.setattr(python_tool_client, "_send", stalled)
+            output = await asyncio.wait_for(_run(tools, "1"), timeout=6)
+        assert not output["success"] and "timed-out" in output["error_message"]
+        assert (await _run(tools, "3"))["result"] == "3"
+
+
+async def test_a_stale_response_is_discarded_before_the_next_call(tmp_path: Path, monkeypatch) -> None:
+    async with _tools(tmp_path) as tools:
+        await _run(tools, "x = 1")
+
+        async def old_reply(*args: Any) -> dict[str, Any]:
+            return {"id": "previous", "ok": True, "out": "", "err": "", "res": "old"}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(python_tool_client, "_receive", old_reply)
+            assert "worker stopped" in (await _run(tools, "1"))["error_message"]
+        assert (await _run(tools, "3"))["result"] == "3"
+
+
+async def test_large_output_reports_truncation(tmp_path: Path) -> None:
+    async with _tools(tmp_path) as tools:
+        output = await _run(tools, "print('x' * 1100000)")
+    assert output["success"]
+    assert output["stdout"] == "x" * (1024 * 1024) + "\n[output truncated]"

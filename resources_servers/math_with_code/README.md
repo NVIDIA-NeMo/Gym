@@ -107,15 +107,9 @@ gym dataset download --storage gitlab \
     --output data/open_math_reasoning_problems_tool.jsonl
 ```
 
-Revision 0.0.1 predates the Python tool, so its rows lack the opt-in. Add it before using them:
-```
-python -c "import json, sys
-for line in sys.stdin:
-    row = json.loads(line)
-    row['agent_context'] = {'agent': {'values': {'tools': ['execute_python']}}}
-    print(json.dumps(row))" < data/open_math_reasoning_problems_tool.jsonl > data/train.jsonl
-```
-
+The declared `train` split supplies the `execute_python` opt-in during dataset preparation, including for
+previously downloaded revision 0.0.1 rows. A row's explicit agent context takes precedence. When passing raw
+JSONL through `--input`, add the opt-in shown in the conversion example to each row that offers the tool.
 
 Start the servers. The Environment Server starts a sandbox for each attempt from the provider block named `sandbox`,
 so define one first (see [Sandboxes](https://docs.nvidia.com/nemo/gym/latest/infrastructure/sandbox)); its network
@@ -137,22 +131,18 @@ gym eval run --no-serve \
     --limit 1
 ```
 
-Each row opts into the tool with `"agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}`, as
-`data/example.jsonl` and the conversion script above do. The agent refuses a row that offers `execute_python` without
-the opt-in, before the model runs, so rows written before the tool moved (such as the `train` artifact's revision
-0.0.1) need the key added.
-
-
-
 ### The Python tool
 
 The agent config `math_with_code_simple_agent` defines `execute_python`: numpy, scipy and pandas at the versions this
 server pinned before, preloaded as `np`, `numpy`, `scipy`, `pd` and `pandas`, and the same short list of builtins (with
 `__import__`, so `import` works). It keeps Simple Agent's defaults for the rest: a 10-second limit per call, as this
-server had, and a 2 GiB memory cap per worker. Each attempt gets one worker, which keeps the names a call defines for
+server had, and a 2 GiB Linux memory cap per worker. Each activation gets one worker, which keeps the names a call defines for
 the next call. Errors and timeouts come back to the model as `success: false` with the message, as they did when this
 server ran the code. The sandbox gets 2 CPUs and 4 GiB on every provider, so code that asks for more than the cap gets a
-`MemoryError` instead of stopping the agent loop.
+`MemoryError` instead of stopping the agent loop. Compare scores across the migration with the same model and rows. The loop and worker now share the two
+CPUs and model-only egress. The worker starts with isolated Python settings, caps each output field at 1 Mi
+characters plus a truncation marker, and is replaced if the 10-second timeout plus 20-second grace expires.
+Malformed tool arguments return a structured error. A worker startup failure aborts the attempt before scoring.
 
 ### Sessions
 

@@ -7,6 +7,7 @@ import importlib.metadata
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -989,7 +990,7 @@ async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stage
         workdir="/workspace",
     )
     # The seed fails, not the first call, when the runtime cannot import the preloaded modules.
-    assert sandbox.commands[-1] == f"{runtime.python} -I -c 'import numpy'"
+    assert shlex.split(sandbox.commands[-1]) == [runtime.python, "-I", "-c", sandbox_module._import_check(PYTHON_TOOL)]
 
     loop = _LoopInProcess()
     state.sandbox_loop = loop
@@ -1009,22 +1010,38 @@ async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stage
     assert payload["python_tools"] == {"execute_python": spec.model_dump(mode="json")}
 
 
-async def test_a_tool_whose_runtime_lacks_a_preloaded_module_refuses_the_seed_for_good(installed_runtime) -> None:
-    sandbox = _FakeSandbox(fail="import numpy")
+@pytest.mark.parametrize("warm", [True, False])
+async def test_a_tool_whose_runtime_lacks_a_preloaded_module_refuses_the_seed_for_good(
+    installed_runtime, monkeypatch, warm
+) -> None:
+    assert sandbox_module.python_tool_runtime(PYTHON_TOOL).import_check == "import sys"
+    sandbox = _FakeSandbox()
+    monkeypatch.setattr(type(sandbox_module.RUNTIME), "is_installed", lambda runtime, sandbox: _resolved(warm))
+
+    async def check(command: str, **kwargs: Any) -> SandboxExecResult:
+        result = subprocess.run([sys.executable, *shlex.split(command)[1:]], capture_output=True, text=True)
+        return SandboxExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.returncode)
+
+    monkeypatch.setattr(sandbox, "exec", check)
     loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
+    tool = PYTHON_TOOL.model_copy(update={"preload": {"missing": "missing_simple_agent_preload_for_test"}})
 
-    with pytest.raises(AgentSeedRejectedError, match="'execute_python' cannot import its preloaded modules.*no such"):
-        await loop.install_python_tools({"execute_python": PYTHON_TOOL}, timeout=60)
+    with pytest.raises(
+        AgentSeedRejectedError, match="'execute_python' cannot import its preloaded modules.*No module named"
+    ):
+        await loop.install_python_tools({"execute_python": tool}, timeout=60)
+    assert installed_runtime == ([] if warm else [60])
 
 
+@pytest.mark.parametrize(("return_code", "error_type"), [(None, "timeout"), (137, None), (1, None)])
 async def test_a_sandbox_that_cannot_run_the_import_check_fails_the_seed_for_a_retry(
-    installed_runtime, monkeypatch
+    installed_runtime, monkeypatch, return_code, error_type
 ) -> None:
     sandbox = _FakeSandbox()
     loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
 
     async def timed_out(command: str, **kwargs: Any) -> SandboxExecResult:
-        return SandboxExecResult(stdout="", stderr="", return_code=None, error_type="timeout")
+        return SandboxExecResult(stdout="", stderr="", return_code=return_code, error_type=error_type)
 
     monkeypatch.setattr(sandbox, "exec", timed_out)
     with pytest.raises(RuntimeError, match="could not import the preloaded modules") as raised:
@@ -1069,7 +1086,7 @@ async def test_a_tool_without_requirements_runs_on_the_loops_runtime(installed_r
     )
 
     assert specs["calc"].python == sandbox_module.RUNTIME.python
-    assert sandbox.commands == [f"{sandbox_module.RUNTIME.python} -I -c 'import math'"]
+    assert len(sandbox.commands) == 1 and "import math" in shlex.split(sandbox.commands[0])[-1]
 
 
 async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: Path) -> None:
@@ -1177,6 +1194,23 @@ async def test_a_request_whose_tools_disagree_with_the_tasks_opt_in_is_refused_b
     with pytest.raises(HTTPException) as raised:
         await agent._create_session_episode(state, body, **_loop_arguments())
     assert raised.value.status_code == 422 and refusal in raised.value.detail
+
+
+async def test_python_tool_state_cannot_be_split_across_caller_driven_steps(monkeypatch) -> None:
+    from fastapi import HTTPException, Response
+
+    from responses_api_agents.simple_agent.app import AGENT_ACTIVATION_HEADER, AGENT_EPISODE_STEP_LIMIT_HEADER
+
+    agent = SimpleAgent(config=_config(), server_client=_client(1))
+    state = SimpleAgentSessionState(
+        request=_seed(), tool_access=None, resources_cookies=None, tools={"execute_python": PYTHON_TOOL}
+    )
+    monkeypatch.setattr(SimpleAgent, "_agent_session_id_from_request", lambda *args: "session")
+    monkeypatch.setattr(SimpleAgent, "_require_agent_session", lambda *args: state)
+    request = MagicMock(headers={AGENT_ACTIVATION_HEADER: "1", AGENT_EPISODE_STEP_LIMIT_HEADER: "3"})
+    with pytest.raises(HTTPException, match="Unset max_episode_steps") as rejected:
+        await agent.responses(request, Response(), NeMoGymResponseCreateParamsNonStreaming(input="1?"))
+    assert rejected.value.status_code == 422
 
 
 def test_a_request_outside_a_session_that_offers_a_python_tool_is_refused() -> None:

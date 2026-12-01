@@ -25,6 +25,24 @@ from typing import Any, BinaryIO
 
 
 _LENGTH = struct.Struct(">I")
+MAX_OUTPUT_CHARS = 1024 * 1024
+TRUNCATED = "\n[output truncated]"
+
+
+def _bounded(text: str) -> str:
+    return text if len(text) <= MAX_OUTPUT_CHARS else text[:MAX_OUTPUT_CHARS] + TRUNCATED
+
+
+class _CapturedOutput(io.StringIO):
+    """Retain at most one million characters of output in the worker."""
+
+    def write(self, text: str) -> int:
+        remaining = MAX_OUTPUT_CHARS - self.tell()
+        if len(text) <= remaining:
+            return super().write(text)
+        if remaining >= 0:
+            super().write(text[:remaining] + TRUNCATED)
+        return len(text)
 
 
 def read_message(stream: BinaryIO) -> Any:
@@ -53,7 +71,7 @@ def limit_memory(memory_mib: int | None) -> None:
     the sandbox keeps that capability (Docker drops it by default). The cap guards the agent loop against code that
     asks for too much by mistake; the sandbox's own memory limit is the boundary.
     """
-    if memory_mib is None:
+    if sys.platform != "linux" or memory_mib is None:
         return
     import resource
 
@@ -82,7 +100,7 @@ def run_code(code: str, globals_d: dict[str, Any], locals_d: dict[str, Any], tim
     ``SIGALRM`` stops code that runs past ``timeout_s`` seconds with ``TimeoutError("code timed-out")``; code that
     blocks the signal is stopped by the caller, which kills this process.
     """
-    stdout_capture, stderr_capture = io.StringIO(), io.StringIO()
+    stdout_capture, stderr_capture = _CapturedOutput(), _CapturedOutput()
 
     def _handle_timeout(signum: int, frame: Any) -> None:
         raise TimeoutError("code timed-out")
@@ -105,7 +123,7 @@ def last_expression_value(code: str, globals_d: dict[str, Any], locals_d: dict[s
     if last_line.startswith(("print", "import", "from", "def", "class", "if", "for", "while", "try", "with")):
         return None
     try:
-        return str(eval(last_line, globals_d, locals_d))
+        return _bounded(str(eval(last_line, globals_d, locals_d)))
     except Exception:
         return None
 
@@ -140,8 +158,8 @@ def main() -> int:
             reply = {"ok": True, "out": out, "err": err, "res": res}
         except Exception as error:
             # Code that raises SystemExit, such as sys.exit(), ends the worker; the next call reports it stopped.
-            reply = {"ok": False, "error": str(error)}
-        write_message(replies, reply)
+            reply = {"ok": False, "error": _bounded(str(error) or type(error).__name__)}
+        write_message(replies, {"id": request["id"], **reply})
     return 0
 
 

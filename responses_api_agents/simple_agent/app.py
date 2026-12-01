@@ -1292,6 +1292,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         # A caller that drives the session one step per activation names the step, by the activation's index, and the
         # episode's step limit, which it owns.
         episode_step = _episode_step(request) if state is not None else None
+        if episode_step is not None and state.tools:
+            raise HTTPException(422, "Python tool sessions require a single activation. Unset max_episode_steps.")
         participant = self.checkpoint_participant
         target = self._activation_target(state, rollout_id)
         if share_step and episode_step is not None and target is None:

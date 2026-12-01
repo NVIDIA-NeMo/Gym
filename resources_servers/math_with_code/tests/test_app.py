@@ -276,6 +276,15 @@ class TestResourcesSessions:
         assert client.post("/close_session", json=_close("rs-1")).status_code == 200
         assert "rs-1" not in server._session_episodes
 
+    def test_cookie_seed_that_offers_the_removed_python_tool_is_rejected(self) -> None:
+        server, app = _session_server()
+        row = VERIFY_BODY | {
+            "responses_create_params": {"input": "1?", "tools": [{"type": "function", "name": "execute_python"}]}
+        }
+        result = TestClient(app).post("/seed_session", json=row)
+        assert result.status_code == 422 and "Environment Server pairing" in result.text
+        assert server._session_episodes == {}
+
     def test_cookie_seed_keeps_working(self) -> None:
         server, app = _session_server()
         client = TestClient(app)
