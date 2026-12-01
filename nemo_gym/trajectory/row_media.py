@@ -34,11 +34,12 @@ changed. :func:`restore_row_media` gives back the row exactly as it was before.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -48,8 +49,17 @@ from nemo_gym.trajectory.trajectory_record import (
     NG_VERIFIER_INVOCATIONS_KEY,
     ObservationModel,
 )
-from nemo_gym.utils.data_url_blobs import BLOB_MIN_CHARS, SHA256_HEX_PATTERN, extract_data_urls, write_blob
+from nemo_gym.utils.data_url_blobs import (
+    BLOB_DIR_NAME,
+    BLOB_MIN_CHARS,
+    SHA256_HEX_PATTERN,
+    extract_data_urls,
+    fsync_directory,
+    write_blob,
+)
 
+
+logger = logging.getLogger(__name__)
 
 RowMedia = Literal["inline", "reference"]
 RowMediaRoot = Literal["model_call_capture_dir", "rollouts_dir"]
@@ -61,9 +71,14 @@ ROLLOUTS_ROOT: RowMediaRoot = "rollouts_dir"
 # The evidence keys Gym attaches to a row. The harness output and the task input stay as the harness returned them:
 # verification recovery and training read them.
 ROW_MEDIA_KEYS = (NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY, "ng_model_call_capture", NG_VERIFIER_INVOCATIONS_KEY)
-# The capture store's blob directory name; a row's blobs there share the delta capture format's files.
-CAPTURE_BLOB_DIR_NAME = "blobs"
-_DIR_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+# The fields whose data URLs are referenced: image and file fields, which readers accept as null. A data URL held as
+# text (a tool output or message that is a bare string) stays inline, since its field must stay a string.
+ROW_MEDIA_FIELDS = frozenset({"image_url", "url", "file_data", "uri"})
+# One name of a relative path: any file name a rollouts file can have (spaces, "@" and "+" included), but no
+# separator, and no leading dot, so "." and ".." can never step out of the root.
+_DIR_PART = re.compile(r"[^/\\\x00.][^/\\\x00]*")
+# The stem suffix of a run's failures sidecar (``failures_path_for``).
+_FAILURES_SUFFIX = "_failures"
 
 
 class RowMediaConfig(BaseModel):
@@ -87,7 +102,7 @@ class RowMediaReferences(ObservationModel):
     version: Literal[1] = ROW_MEDIA_VERSION
     root: RowMediaRoot
     dir: str = Field(description="This row's blob directory, relative to ``root``.")
-    blobs: list[tuple[list[Union[str, int]], str]] = Field(
+    blobs: list[tuple[list[str | int], str]] = Field(
         description="``[path, sha256]`` per replaced data URL: the path of keys and list indexes from the row."
     )
 
@@ -101,7 +116,7 @@ class RowMediaReferences(ObservationModel):
 
     @field_validator("blobs")
     @classmethod
-    def _valid_blobs(cls, value: list[tuple[list[Union[str, int]], str]]) -> list[tuple[list[Union[str, int]], str]]:
+    def _valid_blobs(cls, value: list[tuple[list[str | int], str]]) -> list[tuple[list[str | int], str]]:
         for path, digest in value:
             if not path or not SHA256_HEX_PATTERN.fullmatch(digest):
                 raise ValueError("each row media blob needs a nonempty path and a sha256 digest")
@@ -123,7 +138,7 @@ class RowMediaLocation:
 
 def capture_media_location(capture_dir: Path, rollout_id: str) -> RowMediaLocation:
     """The capture store's blob directory of ``rollout_id``, which delta capture lines also use."""
-    return RowMediaLocation(CAPTURE_ROOT, Path(capture_dir), f"{CAPTURE_BLOB_DIR_NAME}/{_dir_part(rollout_id)}")
+    return RowMediaLocation(CAPTURE_ROOT, Path(capture_dir), f"{BLOB_DIR_NAME}/{_dir_part(rollout_id)}")
 
 
 def rollouts_media_location(rollouts_fpath: Path, rollout_id: str) -> RowMediaLocation:
@@ -151,7 +166,7 @@ class RowMediaStats:
     written_bytes: int = 0
 
 
-def row_media_references(record: Any) -> Optional[RowMediaReferences]:
+def row_media_references(record: Any) -> RowMediaReferences | None:
     """The validated ``ng_row_media`` of a row, or ``None`` when its media is inline."""
     if not isinstance(record, dict) or record.get(NG_ROW_MEDIA_KEY) is None:
         return None
@@ -180,7 +195,9 @@ def reference_row_media(
     replaced: dict[str, Any] = {}
     for key in ROW_MEDIA_KEYS:
         if key in record:
-            value = extract_data_urls(record[key], [key], found, min_chars=min_chars, digests=digests)
+            value = extract_data_urls(
+                record[key], [key], found, min_chars=min_chars, digests=digests, keys=ROW_MEDIA_FIELDS
+            )
             if value is not record[key]:
                 replaced[key] = value
     if not found:
@@ -194,6 +211,9 @@ def reference_row_media(
         if write_blob(directory, digest, text):
             written += 1
             written_bytes += len(text)
+    if written:
+        # One directory fsync makes every new blob durable before the row names them.
+        fsync_directory(directory)
     record.update(replaced)
     entries = [list(entry) for entry in existing.blobs] if existing is not None else []
     entries.extend([path, digest] for path, digest, _ in found)
@@ -218,7 +238,7 @@ def restore_row_media(
     record: dict[str, Any],
     *,
     capture_dirs: Sequence[Path] = (),
-    rollouts_dir: Optional[Path] = None,
+    rollouts_dir: Path | None = None,
     in_place: bool = False,
 ) -> dict[str, Any]:
     """The row with every referenced data URL back in its place and no ``ng_row_media``: the row as written.
@@ -255,7 +275,8 @@ def restore_row_media(
                 searched = ", ".join(str(directory) for directory in candidates) or "no directory"
                 raise RowMediaUnavailable(
                     f"row media blob {digest} is not in {searched}. This row keeps its images in the run's "
-                    f"{references.root} (row_media: reference); pass that directory to restore_row_media."
+                    f"{references.root} (row_media: reference): pass that directory to restore_row_media, or to "
+                    "gym eval export atif as +model_call_capture_dir=<dir>."
                 )
             texts[digest] = text
         return text
@@ -281,7 +302,7 @@ def restore_row_media(
     return restored
 
 
-def _step(value: Any, step: Union[str, int], path: list[Any]) -> Any:
+def _step(value: Any, step: str | int, path: list[Any]) -> Any:
     if isinstance(value, dict) and isinstance(step, str) and step in value:
         child = value[step]
     elif isinstance(value, list) and type(step) is int and 0 <= step < len(value):
@@ -337,7 +358,7 @@ def require_inline_media(record: Any, *, reader: str, prefixes: Iterable[str] = 
     if paths:
         raise RowMediaUnavailable(
             f"{reader} needs images inline, but this row stores {len(paths)} by reference (row_media: reference), "
-            f"for example at {paths[0]!r}. Restore them first with nemo_gym.trajectory.row_media.restore_row_media."
+            f"for example at {paths[0]!r}. Restore them first with nemo_gym.trajectory.restore_row_media."
         )
 
 
@@ -352,12 +373,17 @@ def row_media_dirs(rollouts_fpath: Path) -> tuple[list[Path], Path]:
     rollouts_fpath = Path(rollouts_fpath)
     capture_dirs: list[Path] = []
     config_fpath = resolved_config_path_for(rollouts_fpath)
+    if not config_fpath.is_file() and rollouts_fpath.stem.endswith(_FAILURES_SUFFIX):
+        # A failures sidecar shares its run's saved config.
+        main_fpath = rollouts_fpath.with_name(rollouts_fpath.stem.removesuffix(_FAILURES_SUFFIX) + ".jsonl")
+        config_fpath = resolved_config_path_for(main_fpath)
     if config_fpath.is_file():
         from omegaconf import OmegaConf
 
         try:
             value = OmegaConf.select(OmegaConf.load(config_fpath), "model_call_capture_dir")
-        except Exception:
+        except Exception as error:  # A config that cannot be read names no capture dir; restoring then says so.
+            logger.warning("Could not read model_call_capture_dir from %s: %s", config_fpath, error)
             value = None
         if isinstance(value, str) and value:
             capture_dirs.append(Path(value))

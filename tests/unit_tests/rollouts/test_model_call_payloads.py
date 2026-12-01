@@ -15,6 +15,7 @@ from nemo_gym.models.model_call_capture import CaptureStore
 from nemo_gym.rollouts.model_calls import (
     merge_model_call_capture_into_record,
     model_call_payloads_from_config,
+    read_available_model_call_records,
     resolve_model_call_payloads,
 )
 from nemo_gym.rollouts.rollout_collection import enrich_run_result
@@ -91,7 +92,7 @@ def test_each_payload_mode_attaches_what_it_promises(tmp_path: Path, capture_for
     written = _capture_session(store, "0-0", 4)
     record = _record(4)
 
-    merge_model_call_capture_into_record(record, [tmp_path], payloads=payloads)
+    merge_model_call_capture_into_record(record, [tmp_path], model_call_payloads=payloads)
 
     calls = record["ng_model_call_capture"]["calls"]
     assert [call["model_call_id"] for call in calls] == ["c0", "c1", "c2", "c3"]
@@ -226,12 +227,111 @@ def test_the_merge_holds_one_call_at_a_time_unless_it_keeps_payloads(tmp_path: P
     _capture_session(delta, "0-0", 100, item_chars=4000)
     lines = full.path_for("0-0").read_bytes().splitlines()
     every_line_parsed = _peak(lambda: [orjson.loads(line) for line in lines])
+    largest_line_parsed = _peak(lambda: orjson.loads(max(lines, key=len)))
 
     def merge_peak(directory: Path, payloads: str) -> int:
-        return _peak(lambda: merge_model_call_capture_into_record(_record(100), [directory], payloads=payloads))
+        return _peak(
+            lambda: merge_model_call_capture_into_record(_record(100), [directory], model_call_payloads=payloads)
+        )
 
-    for directory in (tmp_path / "full", tmp_path / "delta"):
-        for payloads in ("reference", "none"):
-            assert merge_peak(directory, payloads) * 4 < every_line_parsed
+    for payloads in ("reference", "none"):
+        # A full-format line holds its whole history, so one call at a time costs about one parsed line.
+        assert merge_peak(tmp_path / "full", payloads) < 2 * largest_line_parsed
+        assert merge_peak(tmp_path / "delta", payloads) * 4 < every_line_parsed
     # Keeping the payloads holds the history once, since consecutive calls share their items.
     assert merge_peak(tmp_path / "delta", "inline") * 4 < every_line_parsed
+
+
+@pytest.fixture
+def payload_reads(monkeypatch) -> list[bool]:
+    """What each capture read asked for: ``True`` when it read request histories."""
+    reads: list[bool] = []
+    iter_available = CaptureStore.iter_available
+
+    def recording(self, rollout_id, *, payloads=True):
+        reads.append(payloads)
+        return iter_available(self, rollout_id, payloads=payloads)
+
+    monkeypatch.setattr(CaptureStore, "iter_available", recording)
+    return reads
+
+
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+@pytest.mark.parametrize(("payloads", "reads_histories"), [("inline", True), ("reference", False), ("none", False)])
+def test_only_an_inline_merge_reads_request_histories(
+    tmp_path: Path, payload_reads: list[bool], capture_format: str, payloads: str, reads_histories: bool
+) -> None:
+    _capture_session(CaptureStore(tmp_path, capture_format=capture_format), "0-0", 3)
+
+    merge_model_call_capture_into_record(_record(3), [tmp_path], model_call_payloads=payloads)
+
+    assert payload_reads == [reads_histories]
+
+
+async def test_a_v2_row_without_payloads_reads_no_request_histories(tmp_path: Path, payload_reads: list[bool]) -> None:
+    _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", 3)
+
+    await enrich_run_result(
+        _row(),
+        _record(3),
+        capture_dirs=[tmp_path],
+        observability_enabled=True,
+        include_payloads=False,
+        trajectory_schema_version="2.0",
+    )
+
+    assert payload_reads == [False]
+
+
+async def _referenced_trajectory(tmp_path: Path, calls: int = 3) -> dict:
+    _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", calls)
+    record = _record(calls)
+    await enrich_run_result(
+        _row(), record, capture_dirs=[tmp_path], observability_enabled=True, model_call_payloads="reference"
+    )
+    return record["ng_trajectory"]
+
+
+async def test_a_reference_to_a_line_that_now_holds_another_call_is_not_resolved(tmp_path: Path) -> None:
+    """A capture rewritten after the row was saved (a rerun of the same rollout) must not fill in another call."""
+    trajectory = await _referenced_trajectory(tmp_path)
+    store = CaptureStore(tmp_path, capture_format="delta")
+    store.delete("0-0")
+    for index in range(3):
+        store.record(
+            "0-0", {"model_call_id": f"other-{index}", "request": {"input": [{"role": "user", "content": "x"}]}}
+        )
+
+    resolved = resolve_model_call_payloads(trajectory, [tmp_path])
+
+    assert all(call.get("request") is None for call in resolved["model_calls"])
+    assert all(turn.get("question") is None for turn in resolved["turns"])
+
+
+async def test_resolving_leaves_the_given_trajectory_unchanged(tmp_path: Path) -> None:
+    trajectory = await _referenced_trajectory(tmp_path)
+    before = copy.deepcopy(trajectory)
+
+    resolved = resolve_model_call_payloads(trajectory, [tmp_path])
+
+    assert resolved["model_calls"][0]["request"] is not None
+    assert trajectory == before
+
+
+@pytest.mark.parametrize("as_given", [str, Path], ids=["str", "path"])
+async def test_one_capture_directory_can_be_given_on_its_own(tmp_path: Path, as_given) -> None:
+    trajectory = await _referenced_trajectory(tmp_path)
+
+    resolved = resolve_model_call_payloads(trajectory, as_given(tmp_path))
+
+    assert all(call["request"] is not None for call in resolved["model_calls"])
+
+
+def test_records_read_without_payloads_carry_no_request(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _capture_session(store, "0-0", 3)
+
+    records, unreadable = read_available_model_call_records(store, "0-0", payloads=False)
+
+    assert unreadable == 0 and [record.model_call_id for record in records] == ["c0", "c1", "c2"]
+    assert all(record.request is None and record.request_raw is None for record in records)

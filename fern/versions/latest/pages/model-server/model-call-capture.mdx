@@ -463,16 +463,29 @@ row_media: reference
 With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
 (`base_model_call_id`) and how many of its history items come first (`shared_prefix`); request fields equal to
 that line's are listed in `inherited_keys`; large `data:` URLs live in `blobs/<rollout_id>/<sha256>` and the line
-lists their JSON paths. Every Gym reader, including `CaptureStore.read()`, rebuilds full exchanges from both
-formats. A tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
+lists their JSON paths. Every Gym reader that reads through `CaptureStore`, including `CaptureStore.read()`,
+rebuilds full exchanges from both formats; the misalignment monitor reads lines as written and refuses `delta`. A
+tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
 `CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
 captures with `scripts/replay_capture_delta.py convert`.
 
-With `reference`, `ng_trajectory.model_calls[].request` and `turns[].question` are replaced by `payload_ref`
-(capture file, call index and model call id). Restore them with
-`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, [capture_dir])`. Keep the capture directory with the
-rows. `delete_model_call_capture` needs `inline`, and ATIF export needs the rows resolved first. The design and
-measurements are in [Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+With `reference`, `ng_trajectory.model_calls[].request` and the `turns[].question` of turns Gym builds from
+captured calls are replaced by `payload_ref` (capture file, call index and model call id). A turn an agent
+publishes in its own trajectory keeps the question it sent. Restore them with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dir)`; a reference whose line is unreadable, or
+now holds another call, stays a reference. The rows depend on the capture:
+
+- Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
+  Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- Give each run its own capture directory. A later run that reuses it for the same rollouts starts their capture
+  files again, and earlier rows' references then stay unresolved. Blobs are kept, so row media
+  (`row_media: reference`) still restores.
+- `delete_model_call_capture` needs `inline`.
+- Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
+  conformance checks and recovery trial evidence read `request` and find none.
+
+The design and measurements are in
+[Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
 
 A Codex row can still hold every screenshot three times: in the agent's observation records, in the trajectory's
 invocation conversation, and in its tool call outputs. With `row_media: reference`, those places hold `null` instead,

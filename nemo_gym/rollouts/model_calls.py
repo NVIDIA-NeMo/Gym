@@ -6,6 +6,7 @@
 import asyncio
 import copy
 import logging
+import os
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import closing
@@ -150,14 +151,21 @@ def read_referenced_requests(
     return resolved
 
 
-def resolve_model_call_payloads(trajectory: dict[str, Any], capture_dirs: Sequence[Path]) -> dict[str, Any]:
-    """A copy of a serialized ``ng_trajectory`` with the requests its rows only reference filled in.
+def resolve_model_call_payloads(
+    trajectory: dict[str, Any], capture_dirs: Sequence[str | Path] | str | Path
+) -> dict[str, Any]:
+    """A serialized ``ng_trajectory`` with the requests its rows only reference filled in; the input is unchanged.
 
     A run with ``model_call_payloads: reference`` writes ``payload_ref`` (capture file, call index, model call id)
     in place of ``model_calls[*].request`` and ``turns[*].question``. This reads those lines from the run's
-    ``model_call_capture_dir`` and restores both fields; entries whose line cannot be read keep only their
-    reference. Restored requests share their common items, so a whole rollout costs about its unique content.
+    ``model_call_capture_dir`` (one directory or several) and restores both fields; entries whose line cannot be
+    read, or now holds another call, keep only their reference. The result is a shallow copy, or the trajectory
+    itself when it references nothing. Restored requests share their common items, so a whole rollout costs about
+    its unique content: treat them as read-only.
     """
+    if isinstance(capture_dirs, (str, os.PathLike)):
+        capture_dirs = [capture_dirs]
+    capture_dirs = [Path(directory) for directory in capture_dirs]
     model_calls = trajectory.get("model_calls") or []
     turns = trajectory.get("turns") or []
     refs = [
@@ -218,9 +226,9 @@ def model_call_payloads_from_config(global_config_dict: Any) -> ModelCallPayload
     return ModelCallCaptureConfig.model_validate(global_config_dict).model_call_payloads
 
 
-def reference_record_media(
-    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Optional[Path]
-) -> Optional[RowMediaStats]:
+def reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
+) -> RowMediaStats | None:
     """Store the large data URLs of a finished record once and reference them in place (``row_media: reference``).
 
     The blobs go where the delta capture format keeps this rollout's, ``<capture dir>/blobs/<rollout id>``, so an
@@ -319,8 +327,10 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     Capture files are keyed by a deterministic rollout id (task-rollout-attempt), so without this a
     fresh run or a kill-shaped retry would append onto the previous attempt's capture for the same
     id. The caller passes only rows about to be dispatched, after assigning any retry suffix.
-    Their claims files, delta-format blobs and earlier Gym versions' pending markers go too, with one
-    listing of each directory per call.
+    Their claims files and earlier Gym versions' pending markers go too, with one listing of each
+    directory per call. Their blob directories stay: rows of an earlier run in the same capture dir may
+    name their media there (``row_media: reference``), and a blob is written once under its content's
+    digest, so the new capture reuses it.
     """
     if not capture_dirs:
         return
@@ -328,7 +338,7 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     for directory in capture_dirs:
         store = CaptureStore(directory)
         for rollout_id in rollout_ids:
-            store.delete(rollout_id)
+            store.delete(rollout_id, blobs=False)
         if rollout_ids:
             store.remove_pending_markers(rollout_ids)
 
@@ -368,27 +378,29 @@ def merge_model_call_capture_into_record(
     capture_dirs: list[Path],
     *,
     include_payloads: bool = False,
-    payloads: Optional[ModelCallPayloads] = None,
+    model_call_payloads: ModelCallPayloads | None = None,
 ) -> dict[str, Any]:
     """Attach captured model-call observability data to a rollout record in place.
 
     Keyed by the rollout id derived from the record's task/rollout/attempt indices, so the attached
     shape is identical for every agent harness. Adds
     ``ng_model_call_capture = {rollout_id, metrics, calls}`` where ``calls`` are derived observability
-    records. Raw request and response payloads remain in the capture store. ``payloads`` chooses what the
-    attachment copies: ``inline`` copies both, ``reference`` copies the response and names each request's capture
-    line in a ``payload_ref`` instead, ``none`` copies neither. Without it, ``include_payloads`` chooses between
-    ``inline`` and ``none``. Only ``inline`` reads requests at all: the other modes read the capture one line at a
-    time without request histories, so memory stays flat however long the rollout ran. Capture/read/join failures
-    are attached as ``gaps``. The harness output and reward are not modified. A rollout with no outstanding claim
-    has its claims file deleted.
+    records. Raw request and response payloads remain in the capture store. ``model_call_payloads`` chooses what
+    the attachment copies: ``inline`` copies both, ``reference`` copies the response and names each request's
+    capture line in a ``payload_ref`` instead, ``none`` copies neither. Without it, ``include_payloads`` chooses
+    between ``inline`` and ``none``. Only ``inline`` reads requests at all: the other modes read the capture one line
+    at a time without request histories, so memory grows with the responses kept, not with the conversation.
+    Capture/read/join failures are attached as ``gaps``. The harness output and reward are not modified. A rollout
+    with no outstanding claim has its claims file deleted.
     """
     if not capture_dirs:
         return record
     rollout_id = maybe_rollout_id_from_run_body(record)
     if rollout_id is None:
         return record
-    mode: ModelCallPayloads = payloads if payloads is not None else ("inline" if include_payloads else "none")
+    mode: ModelCallPayloads = (
+        model_call_payloads if model_call_payloads is not None else ("inline" if include_payloads else "none")
+    )
     gaps: list[ObservationGap] = []
     verifier_invocations: dict[str, "VerifierInvocation"] = {}
     store = _store_for_rollout(rollout_id, capture_dirs)

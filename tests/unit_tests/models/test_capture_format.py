@@ -3,8 +3,10 @@
 """The delta capture format: what it writes, and that every reader gets back the exchanges it was given."""
 
 import base64
+import copy
 import gc
 import hashlib
+import os
 import threading
 import tracemalloc
 from pathlib import Path
@@ -61,7 +63,7 @@ def _chat_exchange(call_id: str, messages: list) -> dict:
 
 
 def _session(*, calls: int = 12, compact_at: int | None = 7) -> list[dict]:
-    """A Codex-like session: every call re-sends the whole history, earlier images included; one compaction."""
+    """A session whose every call re-sends the whole history, earlier images included, with one compaction."""
     history: list = [{"role": "user", "content": "Solve the task."}]
     exchanges = []
     for index in range(calls):
@@ -177,6 +179,99 @@ def test_chat_dialect_round_trip(tmp_path: Path) -> None:
     assert _stored_lines(store, "0-0")[3][CAPTURE_FORMAT_KEY]["history_key"] == "messages"
 
 
+def test_a_changed_request_field_is_stored_not_inherited(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = _session(calls=4, compact_at=None)
+    for index, exchange in enumerate(exchanges):
+        exchange["request"]["instructions"] = f"phase {index % 3} " * 60
+        exchange["request"]["tools"] = [{"type": "function", "name": "shell", "description": f"v{index // 2} " * 40}]
+    expected = _write(store, "0-0", exchanges)
+
+    assert store.read("0-0") == expected
+
+
+def test_a_chat_call_never_extends_a_responses_call(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    first = {"role": "user", "content": "Solve the task. " * 20}
+    exchanges = [
+        _responses_exchange("p0", [first, {"role": "assistant", "content": "a"}]),
+        _chat_exchange("j0", [first, {"role": "user", "content": "grade"}]),
+    ]
+    expected = _write(store, "0-0", exchanges)
+
+    assert store.read("0-0") == expected
+
+
+def test_replacing_a_yielded_requests_history_does_not_change_later_calls(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _session(calls=4, compact_at=None))
+
+    read = []
+    for _, exchange in store.iter_available("0-0"):
+        read.append(copy.deepcopy(exchange))
+        exchange["request"]["input"] = []  # a consumer dropping what it no longer needs
+
+    assert read == expected
+
+
+def test_full_format_reads_never_swap_in_an_item_that_only_compares_equal(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path)
+    earlier = [{"role": "user", "content": "hi", "n": 1, "ok": True}]
+    later = [{"content": "hi", "role": "user", "n": 1.0, "ok": 1}]  # == earlier in Python, different JSON
+    lines = [
+        orjson.dumps({"model_call_id": call_id, "request": {"input": items}}) + b"\n"
+        for call_id, items in (("a", earlier), ("b", later))
+    ]
+    store.path_for("0-0").write_bytes(b"".join(lines))
+
+    assert [orjson.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
+
+
+@pytest.mark.parametrize("rollout_id", [".", ".."])
+def test_a_rollout_id_cannot_name_the_capture_directory(tmp_path: Path, rollout_id: str) -> None:
+    store = CaptureStore(tmp_path)
+    with pytest.raises(ValueError, match="Invalid rollout id"):
+        store.delete(rollout_id)
+
+
+def test_a_rollout_forgotten_while_still_writing_is_logged_once(tmp_path: Path, monkeypatch, caplog) -> None:
+    monkeypatch.setattr("nemo_gym.models.capture_format._RECENT_ROLLOUTS", 2)
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = _session(calls=2, compact_at=None)
+    expected = {}
+    for rollout_id in ("0-0", "1-0", "2-0", "0-0", "1-0"):  # 0-0 and 1-0 are forgotten, then write again
+        index = 0 if rollout_id not in expected else 1
+        expected.setdefault(rollout_id, []).append(orjson.loads(orjson.dumps(exchanges[index])))
+        store.record(rollout_id, exchanges[index])
+
+    assert [record.getMessage() for record in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert "forgot rollout 0-0" in caplog.records[0].getMessage()
+    assert {rollout_id: store.read(rollout_id) for rollout_id in expected} == expected
+
+
+def test_a_blob_read_that_fails_once_is_retried(tmp_path: Path, monkeypatch) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _session(calls=4, compact_at=None))
+    real_read_bytes = Path.read_bytes
+    failures = []
+
+    def flaky_read_bytes(path: Path) -> bytes:
+        if path.parent == store.blob_dir_for("0-0") and not failures:
+            failures.append(path)
+            raise OSError(5, "Input/output error")
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
+
+    assert store.read_available("0-0") == (list(enumerate(expected)), 0)
+    assert len(failures) == 1
+
+
+def test_an_unknown_capture_format_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="zstd"):
+        CaptureStore(tmp_path, capture_format="zstd")
+
+
 @pytest.mark.parametrize(
     "request_fields",
     [
@@ -267,12 +362,10 @@ def test_a_crash_between_blob_and_line_leaves_a_readable_capture(tmp_path: Path,
     exchanges = _session(calls=4, compact_at=None)
     expected = _write(store, "0-0", exchanges[:2])
 
-    real_fsync = __import__("os").fsync
-    calls = {"count": 0}
+    real_fsync = os.fsync
 
     def fail_on_line_fsync(fd: int) -> None:
         # Blob file, blob directory, then the line: fail the line's fsync, after its blob is durable.
-        calls["count"] += 1
         if Path(f"/proc/self/fd/{fd}").resolve() == store.path_for("0-0"):
             raise OSError("killed")
         real_fsync(fd)
@@ -288,6 +381,52 @@ def test_a_crash_between_blob_and_line_leaves_a_readable_capture(tmp_path: Path,
     expected += _write(store, "0-0", exchanges[3:])
     assert store.read("0-0") == expected
     assert len(list(store.blob_dir_for("0-0").iterdir())) == 2  # the dead write's blob is kept, harmlessly
+
+
+def test_a_line_that_reached_the_file_before_a_crash_finds_its_blobs(tmp_path: Path, monkeypatch) -> None:
+    """A line whose fsync never returned may still be in the file; the blobs it names are already there."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = _session(calls=3, compact_at=None)
+    _write(store, "0-0", exchanges[:2])
+    real_fsync = os.fsync
+
+    def fail_on_line_fsync(fd: int) -> None:
+        if Path(f"/proc/self/fd/{fd}").resolve() == store.path_for("0-0"):
+            raise OSError("killed")
+        real_fsync(fd)
+
+    monkeypatch.setattr("nemo_gym.models.model_call_capture.os.fsync", fail_on_line_fsync)
+    with pytest.raises(OSError, match="killed"):
+        store.record("0-0", exchanges[2])
+    monkeypatch.undo()
+
+    assert store.read_available("0-0")[1] == 0
+
+
+def test_a_line_whose_write_failed_is_never_a_base(tmp_path: Path, monkeypatch) -> None:
+    """A full disk tears a line after its head landed: the writer must not extend it, or the next line is lost."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = _session(calls=4, compact_at=None)
+    expected = _write(store, "0-0", exchanges[:2])
+    path = store.path_for("0-0")
+    start = path.stat().st_size
+    real_fsync = os.fsync
+
+    def torn_line(fd: int) -> None:
+        if Path(f"/proc/self/fd/{fd}").resolve() == path:
+            os.ftruncate(fd, start + (os.fstat(fd).st_size - start) // 2)
+            raise OSError(28, "No space left on device")
+        real_fsync(fd)
+
+    monkeypatch.setattr("nemo_gym.models.model_call_capture.os.fsync", torn_line)
+    with pytest.raises(OSError):
+        store.record("0-0", exchanges[2])
+    monkeypatch.undo()
+    expected += _write(store, "0-0", exchanges[3:])
+
+    read, invalid = store.read_available("0-0")
+    assert invalid == 1  # only the torn line
+    assert [exchange for _, exchange in read] == expected
 
 
 @pytest.mark.parametrize("capture_format", ["full", "delta"])
@@ -344,6 +483,8 @@ def test_a_missing_blob_makes_only_its_line_unreadable(tmp_path: Path) -> None:
 def test_a_blob_reference_cannot_leave_the_blob_directory(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path)
     (tmp_path / "secret").write_text("x")
+    # The directory exists, so only the digest check stops `../../secret` from resolving.
+    store.blob_dir_for("0-0").mkdir(parents=True)
     line = {
         "model_call_id": "c0",
         "request": {"input": [{"image_url": None}]},

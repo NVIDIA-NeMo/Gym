@@ -280,7 +280,12 @@ def _has_outstanding_claim(content: bytes) -> bool:
 
 
 def _validate_rollout_id(rollout_id: str) -> str:
-    if not rollout_id or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id):
+    # "." and ".." would name the capture directory or its parent as a rollout's blob directory.
+    if (
+        not rollout_id
+        or rollout_id in (".", "..")
+        or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id)
+    ):
         raise ValueError(f"Invalid rollout id: {rollout_id!r}")
     return rollout_id
 
@@ -523,15 +528,18 @@ class CaptureStore:
         for marker in stale:
             Path(marker).unlink(missing_ok=True)
 
-    def delete(self, rollout_id: str) -> None:
+    def delete(self, rollout_id: str, *, blobs: bool = True) -> None:
         """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
 
+        ``blobs=False`` keeps the blob directory: blobs are written once under their content's digest, so a capture
+        written again for the same rollout reuses them, and rows that reference their media there still restore.
         Earlier Gym versions' per-call pending markers stay: ``remove_pending_markers`` removes them in one listing.
         """
         self.path_for(rollout_id).unlink(missing_ok=True)
         self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
         self.delete_claims(rollout_id)
-        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+        if blobs:
+            shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
 
     def record(self, rollout_id: str, exchange: dict[str, Any]) -> None:
         """Append one exchange and fsync (durable across a killed box).
@@ -547,6 +555,8 @@ class CaptureStore:
         """
         path = self.path_for(rollout_id)
         writer = self._delta_writer
+        # Serialized and hashed before the lock, so a large request never holds up other writers or readers.
+        full_line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE) if writer is None else b""
         prepared = writer.prepare(exchange) if writer is not None else None
         # Readable as well: the last byte shows a partial line, and the delta writer reads back its base line's head.
         with path.open("a+b") as handle:
@@ -557,7 +567,7 @@ class CaptureStore:
                     handle.write(b"\n")
                     offset += 1
                 if writer is None:
-                    line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE)
+                    line = full_line
                 else:
                     assert prepared is not None
                     line = writer.encode(rollout_id, prepared, handle.fileno())
@@ -590,9 +600,7 @@ class CaptureStore:
             if stripped:
                 yield stripped
 
-    def iter_available(
-        self, rollout_id: str, *, payloads: bool = True
-    ) -> Iterator[tuple[int, Optional[dict[str, Any]]]]:
+    def iter_available(self, rollout_id: str, *, payloads: bool = True) -> Iterator[tuple[int, dict[str, Any] | None]]:
         """Yield ``(capture_index, exchange)`` for each line in append order, one at a time.
 
         ``capture_index`` is the line's position, as in ``read_available``. ``exchange`` is ``None`` for a line
@@ -621,7 +629,10 @@ class CaptureStore:
                 yield capture_index, exchange
 
     def read(self, rollout_id: str) -> list[dict[str, Any]]:
-        """Every exchange of a rollout; raises on a line that cannot be read."""
+        """Every exchange of a rollout; raises on a line that cannot be read.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         exchanges: list[dict[str, Any]] = []
         for line in self._lines(rollout_id):
@@ -630,7 +641,10 @@ class CaptureStore:
         return exchanges
 
     def read_available(self, rollout_id: str) -> tuple[list[tuple[int, dict[str, Any]]], int]:
-        """Read valid exchanges without letting one damaged line hide the rest."""
+        """Read valid exchanges without letting one damaged line hide the rest.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
         exchanges: list[tuple[int, dict[str, Any]]] = []
         invalid_count = 0
         for capture_index, exchange in self.iter_available(rollout_id):

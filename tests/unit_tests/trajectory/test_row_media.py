@@ -43,7 +43,7 @@ def _image_output(url: str) -> list[dict[str, Any]]:
 
 
 def _row(url: str = SCREENSHOT) -> dict[str, Any]:
-    """A finished row holding one screenshot where a Codex row holds it: observations, conversation, tool output."""
+    """A finished row holding one screenshot in observations, the invocation conversation and tool output."""
     tool_result = {"type": "function_call_output", "call_id": "view-1", "output": _image_output(url)}
     return {
         "responses_create_params": {"input": [{"role": "user", "content": _image_output(OTHER)}]},
@@ -125,13 +125,32 @@ def test_the_harness_output_and_task_input_keep_their_images(tmp_path: Path) -> 
     ],
 )
 def test_only_data_urls_at_or_over_the_threshold_are_referenced(tmp_path: Path, value: str, referenced: bool) -> None:
-    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": value}]}}
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": [{"image_url": value}]}]}}
 
     stats = reference_row_media(row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"))
 
     assert (stats.references == 1) is referenced
-    assert (row["ng_trajectory"]["tool_calls"][0]["output"] is None) is referenced
+    assert (row["ng_trajectory"]["tool_calls"][0]["output"][0]["image_url"] is None) is referenced
     assert (NG_ROW_MEDIA_KEY in row) is referenced
+
+
+@pytest.mark.parametrize("field", ["output", "content", "text"])
+def test_a_data_url_held_as_text_stays_inline(tmp_path: Path, field: str) -> None:
+    """A field that must be a string (a tool output or message that is the URL itself) cannot become null."""
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{field: SCREENSHOT}]}}
+
+    stats = reference_row_media(row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"))
+
+    assert stats.references == 0 and row["ng_trajectory"]["tool_calls"][0][field] == SCREENSHOT
+
+
+@pytest.mark.parametrize("field", ["image_url", "url", "file_data", "uri"])
+def test_a_data_url_in_an_image_or_file_field_is_referenced(tmp_path: Path, field: str) -> None:
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": [{field: SCREENSHOT}]}]}}
+
+    stats = reference_row_media(row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"))
+
+    assert stats.references == 1 and row["ng_trajectory"]["tool_calls"][0]["output"][0][field] is None
 
 
 def test_the_threshold_can_be_raised(tmp_path: Path) -> None:
@@ -251,13 +270,13 @@ def test_a_second_pass_adds_new_references_to_the_listing(tmp_path: Path) -> Non
     row = _row()
     location = rollouts_media_location(tmp_path / "rollouts.jsonl", "3-0")
     reference_row_media(row, location)
-    row["ng_trajectory"]["tool_calls"].append({"output": _image(b"late")})
+    row["ng_trajectory"]["tool_calls"].append({"output": [{"type": "input_image", "image_url": _image(b"late")}]})
 
     stats = reference_row_media(row, location)
 
     assert stats.references == 1 and len(row[NG_ROW_MEDIA_KEY]["blobs"]) == 6
     restored = restore_row_media(row, rollouts_dir=tmp_path)
-    assert restored["ng_trajectory"]["tool_calls"][-1]["output"] == _image(b"late")
+    assert restored["ng_trajectory"]["tool_calls"][-1]["output"][0]["image_url"] == _image(b"late")
     with pytest.raises(ValueError, match="already references"):
         reference_row_media(row, capture_media_location(tmp_path, "3-0"))
 
@@ -317,7 +336,15 @@ def test_the_exporter_view_of_an_inline_row_is_unchanged() -> None:
     assert NG_ROW_MEDIA_KEY not in _rollout_for_export(record)
 
 
-@pytest.mark.parametrize("make_row", [_row, evidence_record], ids=["codex-shaped", "conformance-evidence"])
+def _conformance_record() -> dict[str, Any]:
+    record = evidence_record()
+    record["ng_trajectory"]["model_calls"][1]["request"]["input"][2]["output"] = _image_output(SCREENSHOT)
+    return record
+
+
+@pytest.mark.parametrize(
+    "make_row", [_row, _conformance_record], ids=["images-in-three-places", "conformance-evidence"]
+)
 def test_the_health_digest_of_a_referenced_row_equals_the_original(tmp_path: Path, make_row) -> None:
     """The rollout health checks read tool output text, never image data, so referencing a row's images changes
     none of its findings."""
@@ -327,8 +354,7 @@ def test_the_health_digest_of_a_referenced_row_equals_the_original(tmp_path: Pat
     referenced = copy.deepcopy(row)
     reference_row_media(referenced, rollouts_media_location(tmp_path / "rollouts.jsonl", "3-0"), min_chars=64)
 
-    if make_row is _row:
-        assert referenced[NG_ROW_MEDIA_KEY]["blobs"]
+    assert referenced[NG_ROW_MEDIA_KEY]["blobs"]
     digest = evaluate_record(referenced, frozenset())
     assert digest.model_dump(mode="json") == evaluate_record(row, frozenset()).model_dump(mode="json")
 
@@ -400,14 +426,43 @@ def test_atif_export_restores_referenced_rows_from_the_run(tmp_path: Path) -> No
         export_rollouts_to_atif(_atif_config(referenced, tmp_path / "missing-atif"))
 
 
+def test_atif_export_takes_the_capture_dir_of_a_file_without_a_saved_config(tmp_path: Path) -> None:
+    """A run_examples shard has no saved config: the export is told where the capture dir is."""
+    inline = tmp_path / "inline" / "rollouts.jsonl"
+    shard = tmp_path / "shard" / "rollouts-step_1.jsonl"
+    inline.parent.mkdir()
+    shard.parent.mkdir()
+    inline.write_bytes(orjson.dumps(_atif_rollout()) + b"\n")
+    row = _atif_rollout()
+    reference_row_media(row, capture_media_location(tmp_path / "captures", "3-7"))
+    shard.write_bytes(orjson.dumps(row) + b"\n")
+    export_rollouts_to_atif(_atif_config(inline, tmp_path / "inline-atif"))
+
+    with pytest.raises(AtifExportError, match=r"\+model_call_capture_dir"):
+        export_rollouts_to_atif(_atif_config(shard, tmp_path / "unnamed-atif"))
+    export_rollouts_to_atif(
+        _atif_config(shard, tmp_path / "shard-atif").model_copy(
+            update={"model_call_capture_dir": tmp_path / "captures"}
+        )
+    )
+
+    assert (tmp_path / "shard-atif" / "3-7.json").read_bytes() == (tmp_path / "inline-atif" / "3-7.json").read_bytes()
+
+
+def test_a_failures_sidecar_finds_its_runs_capture_dir(tmp_path: Path) -> None:
+    (tmp_path / "rollouts_resolved_config.yaml").write_text(f"model_call_capture_dir: {tmp_path / 'captures'}\n")
+
+    assert row_media_dirs(tmp_path / "rollouts_failures.jsonl") == ([tmp_path / "captures"], tmp_path)
+
+
 def test_atif_conversion_asks_for_referenced_trajectory_images_to_be_restored(tmp_path: Path) -> None:
     from nemo_gym.trajectory.atif_export import gym_rollout_to_atif
 
     rollout = _atif_rollout()
-    rollout["ng_trajectory"]["tool_calls"][0]["output"] = SCREENSHOT
+    rollout["ng_trajectory"]["tool_calls"][0]["output"] = [{"type": "input_image", "image_url": SCREENSHOT}]
     reference_row_media(rollout, rollouts_media_location(tmp_path / "rollouts.jsonl", "3-7"))
 
-    with pytest.raises(AtifExportError, match=r"ng_trajectory\.tool_calls\.0\.output: .*restore_row_media"):
+    with pytest.raises(AtifExportError, match=r"ng_trajectory\.tool_calls\.0\.output.*restore_row_media"):
         gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
 
 
@@ -422,27 +477,27 @@ def test_the_listing_is_plain_json(tmp_path: Path) -> None:
 
 
 def test_a_record_s_media_goes_to_the_capture_dir_else_beside_the_rollouts(tmp_path: Path) -> None:
-    from nemo_gym.rollouts.model_calls import reference_record_media
+    from nemo_gym.rollouts.model_calls import reference_rollout_row_media
 
     with_capture, beside_rows, nowhere, anonymous = _row(), _row(), _row(), _row()
     anonymous.pop("_ng_rollout_id")
     anonymous.pop("_ng_task_index")
 
-    reference_record_media(with_capture, [tmp_path / "model-calls"], tmp_path / "rollouts.jsonl")
-    reference_record_media(beside_rows, [], tmp_path / "rollouts.jsonl")
+    reference_rollout_row_media(with_capture, [tmp_path / "model-calls"], tmp_path / "rollouts.jsonl")
+    reference_rollout_row_media(beside_rows, [], tmp_path / "rollouts.jsonl")
 
     assert with_capture[NG_ROW_MEDIA_KEY]["root"] == "model_call_capture_dir"
     assert (tmp_path / "model-calls" / "blobs" / "3-0").is_dir()
     assert beside_rows[NG_ROW_MEDIA_KEY]["dir"] == "rollouts_blobs/3-0"
-    assert reference_record_media(nowhere, [], None) is None and nowhere == _row()
-    assert reference_record_media(anonymous, [], tmp_path / "rollouts.jsonl") is None
+    assert reference_rollout_row_media(nowhere, [], None) is None and nowhere == _row()
+    assert reference_rollout_row_media(anonymous, [], tmp_path / "rollouts.jsonl") is None
 
 
 async def test_collection_keeps_a_row_inline_when_its_media_cannot_be_stored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     import nemo_gym.trajectory.row_media as row_media
-    from nemo_gym.rollouts.rollout_collection import _reference_record_media
+    from nemo_gym.rollouts.rollout_collection import _reference_rollout_row_media
 
     def failing(*args: Any) -> bool:
         raise OSError("disk full")
@@ -450,7 +505,7 @@ async def test_collection_keeps_a_row_inline_when_its_media_cannot_be_stored(
     monkeypatch.setattr(row_media, "write_blob", failing)
     row = _row()
 
-    await _reference_record_media(row, [], tmp_path / "rollouts.jsonl")
+    await _reference_rollout_row_media(row, [], tmp_path / "rollouts.jsonl")
 
     assert row == _row()
     assert "keeps them inline" in caplog.text
@@ -471,3 +526,80 @@ def test_behavior_inspection_refuses_a_referenced_record_and_matches_the_restore
     with pytest.raises(RowMediaUnavailable, match="Harness behavior inspection"):
         inspect_behavior(witness, record, **options)
     assert inspect_behavior(witness, restore_row_media(record, rollouts_dir=tmp_path), **options) == expected
+
+
+@pytest.mark.parametrize("name", ["my rollouts.jsonl", "gpt-4o@2024.jsonl", "run+1.jsonl"])
+def test_any_rollouts_file_name_can_keep_its_media_beside_it(tmp_path: Path, name: str) -> None:
+    row = _row()
+    reference_row_media(row, rollouts_media_location(tmp_path / name, "3-0"))
+
+    assert restore_row_media(row, rollouts_dir=tmp_path) == _row()
+
+
+@pytest.mark.parametrize("directory", ["../escape", "blobs/../../x", ".hidden/3-0", "/abs/3-0", "a\\b"])
+def test_a_listing_cannot_name_a_directory_outside_its_root(directory: str) -> None:
+    row = {**_row(), NG_ROW_MEDIA_KEY: {"version": 1, "root": "rollouts_dir", "dir": directory, "blobs": []}}
+
+    with pytest.raises(RowMediaUnavailable, match="malformed"):
+        restore_row_media(row, rollouts_dir=Path("/tmp"))
+
+
+@pytest.mark.parametrize("found_through", ["saved config", "given capture dir"])
+def test_a_conformance_bundle_restores_rows_that_keep_their_media_with_the_capture(
+    tmp_path: Path, found_through: str
+) -> None:
+    capture_dir = tmp_path / "model-calls"
+    run = tmp_path / "run"
+    run.mkdir()
+    record = _conformance_record()
+    reference_row_media(record, capture_media_location(capture_dir, "0-0"))
+    assert record[NG_ROW_MEDIA_KEY]["root"] == "model_call_capture_dir"
+    (run / "rollouts.jsonl").write_bytes(orjson.dumps(record) + b"\n")
+    if found_through == "saved config":
+        (run / "rollouts_resolved_config.yaml").write_text(f"model_call_capture_dir: {capture_dir}\n")
+
+    _, summary = conformance_cli.inspect_bundle(
+        run / "rollouts.jsonl",
+        output=tmp_path / "out",
+        capture_dir=capture_dir if found_through == "given capture dir" else None,
+    )
+
+    assert summary["verdict"] == "fulfilled"
+
+
+def test_the_exporter_view_drops_the_listing_when_it_keeps_no_reference(tmp_path: Path) -> None:
+    from nemo_gym.artifacts.rollout_rows import _rollout_for_export
+
+    record = evidence_record()
+    record["ng_trajectory"]["invocations"][0]["conversation"][2]["output"] = _image_output(SCREENSHOT)
+    reference_row_media(record, rollouts_media_location(tmp_path / "rollouts.jsonl", "0-0"))
+    assert record[NG_ROW_MEDIA_KEY]["blobs"]
+
+    assert NG_ROW_MEDIA_KEY not in _rollout_for_export(record)
+
+
+def test_an_unreadable_blob_is_row_media_unavailable(tmp_path: Path) -> None:
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": _image_output(SCREENSHOT)}]}}
+    location = rollouts_media_location(tmp_path / "rollouts.jsonl", "1-0")
+    reference_row_media(row, location)
+    [blob] = _blobs(location.directory)
+    blob.write_bytes(b"\xff\xfe not utf-8")
+
+    with pytest.raises(RowMediaUnavailable, match="unreadable"):
+        restore_row_media(row, rollouts_dir=tmp_path)
+
+
+def test_inline_call_payloads_and_verifier_invocations_are_referenced(tmp_path: Path) -> None:
+    row = {
+        "_ng_rollout_id": "1-0",
+        "ng_model_call_capture": {"calls": [{"request": {"input": _image_output(SCREENSHOT)}}]},
+        "ng_verifier_invocations": [{"request": {"input": _image_output(SCREENSHOT)}}],
+    }
+
+    stats = reference_row_media(row, rollouts_media_location(tmp_path / "rollouts.jsonl", "1-0"))
+
+    assert {path[0] for path, _ in row[NG_ROW_MEDIA_KEY]["blobs"]} == {
+        "ng_model_call_capture",
+        "ng_verifier_invocations",
+    }
+    assert (stats.references, stats.unique) == (2, 1)

@@ -115,8 +115,8 @@ class ModelCallPayloadRef(ObservationModel):
 
     Rows collected with ``model_call_payloads: reference`` carry this in place of ``TrajectoryModelCall.request``
     and ``TrajectoryTurn.question``. ``capture_file`` is relative to the run's ``model_call_capture_dir`` and
-    ``call_index`` is the line's position in it. ``nemo_gym.rollouts.model_calls.resolve_model_call_payloads``
-    restores the omitted fields.
+    ``call_index`` is the line's position in it, as on ``ModelCallRecord``. ``nemo_gym.rollouts.
+    resolve_model_call_payloads`` restores the omitted fields.
     """
 
     capture_file: str = Field(min_length=1)
