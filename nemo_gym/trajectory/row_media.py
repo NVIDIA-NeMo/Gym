@@ -48,7 +48,13 @@ from nemo_gym.trajectory.trajectory_record import (
     NG_VERIFIER_INVOCATIONS_KEY,
     ObservationModel,
 )
-from nemo_gym.utils.data_url_blobs import BLOB_MIN_CHARS, SHA256_HEX_PATTERN, extract_data_urls, write_blob
+from nemo_gym.utils.data_url_blobs import (
+    BLOB_MIN_CHARS,
+    SHA256_HEX_PATTERN,
+    extract_data_urls,
+    fsync_directory,
+    write_blob,
+)
 
 
 RowMedia = Literal["inline", "reference"]
@@ -194,6 +200,9 @@ def reference_row_media(
         if write_blob(directory, digest, text):
             written += 1
             written_bytes += len(text)
+    if written:
+        # One directory fsync makes every new blob durable before the row names them.
+        fsync_directory(directory)
     record.update(replaced)
     entries = [list(entry) for entry in existing.blobs] if existing is not None else []
     entries.extend([path, digest] for path, digest, _ in found)
