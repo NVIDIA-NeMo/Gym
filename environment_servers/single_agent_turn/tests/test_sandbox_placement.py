@@ -147,13 +147,14 @@ async def test_a_separate_verifiers_group_stops_when_the_episode_is_cancelled_du
     client.responses[0] = _seed_reply(verifier_mode="separate")
     client.slow_path = "/verify"
 
-    episode = asyncio.create_task(server.run_request(_request()))
-    while "/verify" not in _paths(client):
-        await asyncio.sleep(0.01)
-    assert provider.running() == ["sb-1"]
-    episode.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await episode
+    async with asyncio.TaskGroup() as tasks:
+        episode = tasks.create_task(server.run_request(_request()))
+        async with asyncio.timeout(5):
+            while "/verify" not in _paths(client):
+                await asyncio.sleep(0.01)
+        assert provider.running() == ["sb-1"]
+        episode.cancel()
+    assert episode.cancelled()
 
     assert provider.running() == []
 

@@ -28,12 +28,19 @@ async def run_loop(payload: dict[str, Any]) -> dict[str, Any]:
     """Run ``SimpleAgent._create_episode`` with the staged arguments and return its results as JSON."""
     from omegaconf import OmegaConf
 
-    from nemo_gym.client import ServerClient
+    from nemo_gym.client import (
+        GlobalAIOHTTPAsyncClientConfig,
+        ServerClient,
+        is_global_aiohttp_client_setup,
+        set_global_aiohttp_client,
+    )
     from nemo_gym.config import BaseServerConfig
     from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
     from nemo_gym.server_runtime import DirectHTTPToolAccess
     from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig, _cookie_values
 
+    if not is_global_aiohttp_client_setup():
+        set_global_aiohttp_client(GlobalAIOHTTPAsyncClientConfig.model_validate(payload.get("http_client", {})))
     config = SimpleAgentConfig.model_validate(payload["config"])
     model = payload["model_server"]
     # The only server the loop calls by name is its model server, at the address the sandbox reaches.

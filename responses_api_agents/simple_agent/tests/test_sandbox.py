@@ -4,6 +4,7 @@
 
 import asyncio
 import importlib.metadata
+import io
 import json
 import os
 import subprocess
@@ -13,13 +14,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
 from packaging.requirements import Requirement
 
-from nemo_gym.agents import AgentSeedSessionRequest, check_agent_seed_rejected
+from nemo_gym.agents import AgentSeedRejectedError, AgentSeedSessionRequest, check_agent_seed_rejected
 from nemo_gym.client import ServerClient
 from nemo_gym.config import BaseServerConfig
 from nemo_gym.core import (
@@ -34,6 +36,7 @@ from nemo_gym.core import (
     failure_report_for,
 )
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult
+from nemo_gym.server_runtime import DirectHTTPToolAccess
 from responses_api_agents.simple_agent import sandbox as sandbox_module
 from responses_api_agents.simple_agent import sandbox_runner
 from responses_api_agents.simple_agent.app import (
@@ -80,13 +83,16 @@ def _reply(text: str) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def _model_server(replies: list[tuple[Any, ...]]) -> AsyncIterator[tuple[int, list[Any]]]:
+async def _model_server(
+    replies: list[tuple[Any, ...]], *, record_headers: bool = False
+) -> AsyncIterator[tuple[int, list[Any]]]:
     """A model server on loopback that answers each request with the next reply, ``(status, body)`` or
     ``(status, body, headers)``, and records what it was sent."""
-    seen: list[tuple[str, dict[str, Any], str | None]] = []
+    seen: list[tuple[str, dict[str, Any], Any]] = []
 
     async def respond(request: web.Request) -> web.Response:
-        seen.append((request.path, await request.json(), request.headers.get("x-session-id")))
+        headers_seen = request.headers.copy() if record_headers else request.headers.get("x-session-id")
+        seen.append((request.path, await request.json(), headers_seen))
         status, body, *headers = replies[min(len(seen), len(replies)) - 1]
         return web.json_response(body, status=status, headers=headers[0] if headers else None)
 
@@ -229,11 +235,67 @@ async def test_the_sandboxed_loop_returns_what_the_in_process_loop_returns(repli
     assert "activation" not in payload["loop"]
 
 
+async def test_the_runner_sends_the_tool_grant_and_returns_updated_cookies(monkeypatch) -> None:
+    call = {
+        "type": "function_call",
+        "name": "lookup",
+        "call_id": "call-1",
+        "id": "fc-1",
+        "arguments": '{"q":"x"}',
+    }
+    replies = [
+        (200, _reply("") | {"output": [call]}),
+        (200, {"answer": "found"}, {"Set-Cookie": "updated=1"}),
+        (200, _reply("done")),
+    ]
+    traceparent = "00-00000000000000000000000000000001-0000000000000002-01"
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.is_trace_exporter_active", lambda: True)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.inject_trace_context", lambda h: h.update(traceparent=traceparent)
+    )
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.maybe_get_global_config_dict",
+        lambda: {"global_aiohttp_sock_connect_timeout_seconds": 3, "unrelated": "private"},
+    )
+    async with _model_server(replies, record_headers=True) as (port, seen):
+        agent = SimpleAgent(config=_config(), server_client=_client(port))
+        loop = _LoopInProcess()
+        grant = DirectHTTPToolAccess(
+            name="lookup",
+            required=True,
+            base_url=f"http://127.0.0.1:{port}/tools",
+            cookies={"session": "granted"},
+            headers={"x-tool-grant": "allowed"},
+        )
+        state = SimpleAgentSessionState(
+            request=_seed(sandbox_access=ACCESS, tool_accesses=[grant]),
+            sandbox_loop=loop,
+            model_server_endpoint=("127.0.0.1", port),
+            tool_access=grant,
+            resources_cookies=grant.cookies,
+        )
+        arguments = _loop_arguments() | {"tool_access": grant, "resources_server_cookies": grant.cookies}
+        response, _, _, cookies = await agent._create_session_episode(
+            state, NeMoGymResponseCreateParamsNonStreaming(input="look it up"), **arguments
+        )
+    assert [path for path, _, _ in seen] == [MODEL_PATH, "/tools/lookup", MODEL_PATH]
+    assert all(headers["traceparent"] == traceparent for _, _, headers in seen)
+    _, arguments, headers = seen[1]
+    assert arguments == {"q": "x"}
+    assert headers["Cookie"] == "session=granted"
+    assert headers["x-tool-grant"] == "allowed"
+    assert cookies == {"session": "granted", "updated": "1"}
+    assert response.output[-1].content[0].text == "done"
+    assert loop.payloads[0]["http_client"]["global_aiohttp_sock_connect_timeout_seconds"] == 3
+    assert "unrelated" not in loop.payloads[0]["http_client"]
+
+
 class _OneStepConfig(SimpleAgentConfig):
     max_steps: int | None = 1
 
 
 class _OneStepAgent(SimpleAgent):
+    runs_loop_in_lent_sandbox = True
     config: _OneStepConfig
 
 
@@ -268,13 +330,14 @@ async def test_a_subclass_config_default_reaches_the_sandboxed_loop() -> None:
     (payload,) = loop.payloads
     assert payload["config"]["max_steps"] == 1
     assert SimpleAgentConfig.model_validate(payload["config"]).max_steps == 1
+    assert agent._new_session_state(_seed(sandbox_access=ACCESS)).request.sandbox_access == ACCESS
 
 
 async def test_the_runner_unpacked_from_the_harness_archive_runs_the_loop(tmp_path: Path) -> None:
     """The archive holds everything the loop imports: the runner runs from it alone, as in the sandbox."""
     sandbox_module._harness_bytes.cache_clear()
-    archive = sandbox_module.harness_archive()
-    with tarfile.open(archive) as members:
+    content = sandbox_module._harness_bytes()
+    with tarfile.open(fileobj=io.BytesIO(content)) as members:
         names = set(members.getnames())
         members.extractall(tmp_path, filter="data")
     assert {
@@ -283,13 +346,9 @@ async def test_the_runner_unpacked_from_the_harness_archive_runs_the_loop(tmp_pa
         "responses_api_agents/simple_agent/app.py",
         "responses_api_agents/simple_agent/sandbox_runner.py",
     } <= names
-    # The same sources give the same archive, and a removed or changed file is written again.
-    content = archive.read_bytes()
+    # The same sources give the same archive.
     sandbox_module._harness_bytes.cache_clear()
     assert sandbox_module._harness_bytes() == content
-    archive.write_bytes(b"tampered")
-    assert sandbox_module.harness_archive().read_bytes() == content
-    assert archive.parent.stat().st_mode & 0o077 == 0
 
     runner = tmp_path / "responses_api_agents/simple_agent/sandbox_runner.py"
     async with _model_server([(200, _reply("42"))]) as (port, seen):
@@ -342,7 +401,7 @@ async def test_the_runner_reports_the_failures_its_loop_recovered_from(tmp_path:
     """A failure the model server recovered from and forwarded with its reply is observed in the sandbox as it is in
     process, and comes back with the output."""
     sandbox_module._harness_bytes.cache_clear()
-    with tarfile.open(sandbox_module.harness_archive()) as members:
+    with tarfile.open(fileobj=io.BytesIO(sandbox_module._harness_bytes())) as members:
         members.extractall(tmp_path, filter="data")
     runner = tmp_path / "responses_api_agents/simple_agent/sandbox_runner.py"
     recovered = FailureEvent(boundary="model", failure_kind="model_request_error", http_status=503)
@@ -397,7 +456,7 @@ def test_the_runner_reports_what_the_loop_raised(tmp_path: Path) -> None:
         "model_server": {"host": "127.0.0.1", "port": 9},
         "body": {"input": "hi"},
         # An argument the loop does not take fails it before any model call.
-        "loop": {"model_url_path": MODEL_PATH, "in_session": True, "max_steps": 1},
+        "loop": {"model_url_path": MODEL_PATH, "in_session": True, "unsupported_loop_argument": 1},
     }
     (tmp_path / "input.json").write_text(json.dumps(payload))
 
@@ -406,7 +465,7 @@ def test_the_runner_reports_what_the_loop_raised(tmp_path: Path) -> None:
     output = json.loads((tmp_path / "output.json").read_text())
     assert status == 1
     assert output["error_type"] == "TypeError"
-    assert "max_steps" in output["error"]
+    assert "unsupported_loop_argument" in output["error"]
 
 
 def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
@@ -473,7 +532,21 @@ async def test_the_seed_decides_where_the_loop_runs(installed_runtime, monkeypat
     assert lent.sandbox_loop is not None
     assert lent.model_server_endpoint == ("10.0.0.5", 8000)
     # The loop's runtime was installed in the borrowed sandbox and its runner checked there.
-    assert sandbox.commands[-1].endswith(f"{sandbox_module.runner_path()} --check")
+    assert sandbox.commands[-1].endswith(f"{lent.sandbox_loop.runner_path} --check")
+
+
+async def test_a_missing_provider_sdk_rejects_the_seed(monkeypatch) -> None:
+    async def missing_sdk(access: SandboxAccess) -> None:
+        raise ModuleNotFoundError("SDK unavailable")
+
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", missing_sdk)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url",
+        lambda name, require_reachable: "http://10.0.0.5:8000",
+    )
+    agent = SimpleAgent(config=_config(), server_client=_client(1))
+    with pytest.raises(AgentSeedRejectedError, match="cannot borrow the lent sandbox: SDK unavailable"):
+        await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS))
 
 
 async def test_an_agent_whose_model_server_the_sandbox_cannot_reach_is_refused(monkeypatch) -> None:
@@ -488,7 +561,7 @@ async def test_an_agent_whose_model_server_the_sandbox_cannot_reach_is_refused(m
 
 
 async def test_a_session_lent_a_sandbox_never_runs_its_loop_in_process() -> None:
-    agent = SimpleAgent(config=_config(), server_client=_client(1))
+    agent = SimpleAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
     # As a restore would rebuild it: lent a sandbox, but with no loop in it.
     state = SimpleAgentSessionState(request=_seed(sandbox_access=ACCESS), tool_access=None, resources_cookies=None)
 
@@ -583,15 +656,16 @@ async def test_an_agent_refuses_a_tool_grant_the_sandbox_cannot_reach(monkeypatc
 
 
 def test_a_subclass_that_changes_the_agent_loop_refuses_a_lent_sandbox() -> None:
-    class _OwnLoop(SimpleAgent):
-        async def _create_episode(self, body, **kwargs):  # noqa: ANN001, ANN003, ANN202
+    class _OwnLoop(_OneStepAgent):
+        async def responses(self, request, response, body):  # noqa: ANN001, ANN202
             raise AssertionError("not reached")
 
-    agent = _OwnLoop(config=_config(), server_client=_client(1))
+    config = _OneStepConfig.model_validate(_config().model_dump(exclude_unset=True))
+    agent = _OwnLoop(config=config, server_client=_client(1))
 
     detail = check_agent_seed_rejected(agent.setup_webserver(), _seed(sandbox_access=ACCESS))
 
-    assert "changes the agent loop" in detail
+    assert "has not declared" in detail
 
 
 class _FakeSandbox:
@@ -633,7 +707,7 @@ async def _resolved(value: Any) -> Any:
     return value
 
 
-async def test_install_unpacks_this_servers_sources_beside_the_runtime_and_checks_the_runner(
+async def test_install_unpacks_this_servers_sources_in_the_session_and_checks_the_runner(
     installed_runtime,
 ) -> None:
     sandbox = _FakeSandbox()
@@ -643,11 +717,10 @@ async def test_install_unpacks_this_servers_sources_beside_the_runtime_and_check
 
     assert installed_runtime == []
     archive = f"{loop.session.session_dir}/harness.tar.gz"
-    assert sandbox.files[archive] == sandbox_module.harness_archive().read_bytes()
-    harness = sandbox_module.harness_dir()
-    assert harness.startswith(sandbox_module.RUNTIME.directory)
+    assert sandbox.files[archive] == sandbox_module._harness_bytes()
+    harness = f"{loop.session.root_dir}/harness"
     assert any(f"tar -xzf {archive} -C {harness}" in command for command in sandbox.commands)
-    assert sandbox.commands[-1].endswith(f"{sandbox_module.runner_path()} --check")
+    assert sandbox.commands[-1].endswith(f"{loop.runner_path} --check")
 
 
 async def test_install_builds_a_missing_runtime_and_fails_the_seed_when_the_runner_cannot_import(
@@ -693,13 +766,47 @@ async def test_each_activation_stages_its_own_input_and_returns_what_the_runner_
         sandbox_module.RUNTIME.python,
         "-E",
         "-s",
-        sandbox_module.runner_path(),
+        loop.runner_path,
         f"{root}/activation-2/input.json",
         f"{root}/activation-2/output.json",
     ]
     assert json.loads(sandbox.files[f"{root}/activation-2/input.json"]) == {"body": 2}
     # Each activation's directory is made before its input is uploaded there.
     assert f"mkdir -p {root}/activation-2" in sandbox.commands
+
+
+async def test_overlapping_activations_collect_each_result_before_rearming(monkeypatch) -> None:
+    loop = sandbox_module.SandboxLoop.borrowed(_FakeSandbox(), workdir="/workspace")
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+    order: list[str] = []
+
+    async def execute(*, stage_activation, collect, timeout: float, close_timeout: float) -> dict:
+        current = loop.activations
+        if current == 1:
+            first_started.set()
+            await release_first.wait()
+        order.append(f"collect {current}")
+        return {"answer": current}
+
+    async def rearm(**kwargs: Any) -> None:
+        order.append("rearm")
+
+    async def run_second() -> dict:
+        second_started.set()
+        return await loop.run({}, timeout=5, close_timeout=1)
+
+    monkeypatch.setattr(loop.session, "execute", execute)
+    monkeypatch.setattr(loop.session, "begin_activation", rearm)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        first = group.create_task(loop.run({}, timeout=5, close_timeout=1))
+        await first_started.wait()
+        second = group.create_task(run_second())
+        await second_started.wait()
+        release_first.set()
+    assert (first.result(), second.result()) == ({"answer": 1}, {"answer": 2})
+    assert order == ["collect 1", "rearm", "collect 2"]
 
 
 async def test_an_activation_raises_what_the_loop_raised_or_its_missing_output(monkeypatch) -> None:
@@ -758,3 +865,11 @@ def test_the_model_servers_address_must_name_a_host_and_a_port() -> None:
     assert sandbox_module.model_server_endpoint("http://10.0.0.5:8000") == ("10.0.0.5", 8000)
     with pytest.raises(ValueError, match="names no host and port"):
         sandbox_module.model_server_endpoint("http://10.0.0.5")
+
+
+def test_the_runner_reconstructs_the_model_servers_ipv6_address() -> None:
+    url = "http://[fd00::2]:8000"
+    host, port = sandbox_module.model_server_endpoint(url)
+    client = _client(port)
+    client.global_config_dict.policy_model.responses_api_models.model.host = host
+    assert client._resolve_base_url("policy_model") == url
