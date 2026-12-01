@@ -246,6 +246,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "codex_agent",
         "copilot_agent",
         "crewai_agent",
+        "direct_vision_agent",
         "droid_agent",
         "goose_agent",
         "harbor_oracle_agent",
@@ -271,6 +272,34 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "terminus_2_agent",
         "terminus_2_sandboxed_agent",
         "wildclawbench_agent",
+    }
+)
+# Agent types whose sessions an environment server can drive one step per activation (single_agent_turn's
+# max_episode_steps): an activation that carries the episode's step limit (`x-ng-agent-episode-step-limit`) runs one
+# model call and the tool calls it makes, whatever the agent's own step limit. Keeping a session is not enough, since
+# another session agent runs its whole loop in an activation. A subset of AGENT_SESSION_AGENT_TYPES; a unit test keeps
+# it in step with the agent apps.
+STEP_DRIVEN_AGENT_TYPES = frozenset({"simple_agent"})
+# Agent types whose runs an environment server can stop in flight (POST /rollouts/{rollout_id}/stop, which ends the
+# harness in its sandbox): single_agent_turn's end_on_task_state without max_episode_steps stops a run so once its task
+# has ended. A subset of AGENT_SESSION_AGENT_TYPES; a unit test keeps it in step with the agent apps that return their
+# sandbox session for a stop (`_rollout_sandbox_session`).
+ROLLOUT_STOP_AGENT_TYPES = frozenset(
+    {
+        "cline_agent",
+        "codex_agent",
+        "crewai_agent",
+        "droid_agent",
+        "goose_agent",
+        "kimi_code_agent",
+        "langchain_deepagents_agent",
+        "mini_swe_agent",
+        "openhands_agent",
+        "pi_agent",
+        "prime_agent",
+        "qwen_code_agent",
+        "stirrup_agent",
+        "terminus_2_agent",
     }
 )
 # Session agents whose swap-source template (`resources_server.name: ???`) runs on the host through /run.
@@ -927,6 +956,36 @@ Duplicate config paths:
         """The agent's `model_server` block, or None when it declares none."""
         reference = OmegaConf.select(server_config, "model_server")
         return reference if isinstance(reference, DictConfig) else None
+
+    def raise_on_invalid_gzip_configuration(self, global_config_dict: DictConfig) -> None:
+        """Require gzip to be configured on a supported agent pointing to a model server."""
+        boolean = TypeAdapter(bool)
+        supported_agent_types = {"codex_agent", "hermes_agent", "opencode_agent", "pi_agent"}
+        key = "gzip_requests_enabled"
+        errors: List[str] = []
+        for agent in self._agent_instances(global_config_dict):
+            if key not in agent.server_config:
+                continue
+            setting = f"{agent.name}.{AGENT_SERVER_TYPE_KEY_NAME}.{agent.agent_type}.{key}"
+            if agent.agent_type not in supported_agent_types:
+                errors.append(f"'{setting}' is not supported by this agent type. Remove the setting.")
+                continue
+            try:
+                gzip_enabled = boolean.validate_python(agent.server_config[key])
+            except ValidationError:
+                errors.append(f"'{setting}' must be a boolean or a value accepted as a boolean.")
+                continue
+            if not gzip_enabled:
+                continue
+
+            reference = self._model_server_reference(agent.server_config)
+            if reference is None or reference.get("type") != MODEL_SERVER_TYPE_KEY_NAME:
+                errors.append(
+                    f"{setting}=true requires a model_server reference to a NeMo Gym model server "
+                    f"of type '{MODEL_SERVER_TYPE_KEY_NAME}'."
+                )
+        if errors:
+            raise ConfigError("Invalid gzip configuration:\n" + "\n".join(errors))
 
     def raise_on_unsupported_model_pairings(self, global_config_dict: DictConfig) -> None:
         """Reject resource/model bindings that explicitly disallow the selected model adapter.
@@ -1979,6 +2038,7 @@ Set the keys individually, in a config or as overrides, e.g.:
             probe_ports=not parse_config.offline,
             host_by_server_type=host_by_server_type,
         )
+        self.raise_on_invalid_gzip_configuration(global_config_dict)
 
         with open_dict(global_config_dict):
             # Head server defaults, filled per key so a config may pin just one.
