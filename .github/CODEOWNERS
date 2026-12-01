@@ -23,6 +23,7 @@
 
 # ── Enforced ──────────────────────────────────────────────────────────────
 .github/ @nvidia-nemo/automation
+.gitlab/ @nvidia-nemo/automation
 docker/ @nvidia-nemo/automation
 /pyproject.toml @nvidia-nemo/automation
 /uv.lock @nvidia-nemo/automation
