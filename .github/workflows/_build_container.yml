@@ -39,16 +39,16 @@ on:
 jobs:
   pre-flight:
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
     outputs:
       cache-from: ${{ steps.cache-from.outputs.LAST_PRS }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
       - name: Get last merged PR
         id: cache-from
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
           LAST_PRS=$(gh api graphql -f query='
             query {
@@ -60,7 +60,7 @@ jobs:
                 }
               }
             }' | jq -r '.data.repository.pullRequests.nodes[].number' | while read -r number; do
-              echo "nemoci.azurecr.io/${{ inputs.image-name }}-buildcache:$number"
+              echo "nemoci.azurecr.io/${IMAGE_NAME}-buildcache:$number"
             done)
 
           echo "LAST_PRS<<EOF" >> $GITHUB_OUTPUT
@@ -68,8 +68,11 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
   build:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_container.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_container.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     needs: [pre-flight]
+    permissions:
+      contents: read
+      id-token: write
     with:
       image-name: ${{ inputs.image-name }}
       dockerfile: ${{ inputs.dockerfile }}

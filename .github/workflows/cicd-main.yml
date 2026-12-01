@@ -41,7 +41,7 @@ permissions:
 
 jobs:
   ephemeral-runner-routing:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
       legacy_label: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
@@ -50,7 +50,7 @@ jobs:
 
   pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
@@ -116,6 +116,7 @@ jobs:
         with:
           ref: ${{ steps.revision.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Classify changes
         id: changes
@@ -192,6 +193,8 @@ jobs:
       }}
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     environment: ${{ contains(needs.pre-flight.outputs.registry, 'azure') && 'nemo-ci' || '' }}
+    permissions:
+      contents: read
     outputs:
       image: ${{ steps.image.outputs.image }}
     steps:
@@ -199,6 +202,7 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -275,11 +279,14 @@ jobs:
             artifact_name: gpu-e2e-qwen-vllm
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Run ${{ matrix.name }}
         uses: ./.github/actions/test-template
@@ -328,11 +335,14 @@ jobs:
             model: accounts/fireworks/models/gpt-oss-20b
             model_api_key_secret_name: FIREWORKS
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
 
       - name: Install uv
         run: |
@@ -475,7 +485,7 @@ jobs:
           fi
       - name: Notify Gym alerts channel
         if: steps.ref_check.outputs.allowed == 'true'
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

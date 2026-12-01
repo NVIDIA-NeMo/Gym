@@ -248,8 +248,9 @@ answer: the limit is the agent's own, so what it kept is its result. That row ke
 (attributed to the model, with no outcome action), so Gym's recovery still runs again a timeout whose window held a
 model-server, sandbox or tool-server fault and settles a clean one as final. An answer the `finish` tool accepted
 before the limit stopped the episode is graded. When the stop lands while other calls of the finishing response still
-run, Stirrup's saved history can lose that turn; the agent then reports `metadata.finish_accepted_unreported`, and the
-row stays unscored (`response_incomplete`) instead of becoming a no-answer. AA publishes no wall-clock limit, so when comparing with AA set the limit well above the
+run, Stirrup's saved history keeps that turn's reply but can lose the finish's answer. The agent then reports
+`metadata.finish_accepted_unreported`, and the row stays unscored (`response_incomplete`) instead of becoming a
+no-answer. AA publishes no wall-clock limit, so when comparing with AA set the limit well above the
 episodes' durations at the serving speed and report how many episodes it stopped. So does an episode Stirrup ends
 because every context-compaction summary was unusable (`metadata.stop_reason: compaction_failed`, classified
 `agent_invalid_output`): it is the model's result, scored zero as `candidate_no_answer` and never regenerated.

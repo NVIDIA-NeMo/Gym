@@ -7,12 +7,11 @@ name: Suggest Reviewers
 # `# suggest:` entries are invisible to GitHub's own CODEOWNERS parser, since
 # it ignores comment lines entirely, so they can never become required.
 #
-# Triggers the same way cicd-main.yml does: on a push to the pull-request/N
-# mirror branch NVIDIA's copy-pr-bot creates only after a vetter has approved
-# the PR ("ok to test"). This is a deliberate human gate against prompt
-# injection via PR content (a crafted filename or CODEOWNERS entry) running
-# unreviewed. _suggest_reviewers.yml resolves the real PR number/base/head
-# sha from this branch name via nv-gha-runners/get-pr-info.
+# Mirror CI starts after copy-pr-bot publishes the approved PR head. GitHub
+# runs this listener from the default branch. The shared workflow checks the
+# original CI actor, repository, workflow, live mirror and current PR head.
+# It reads the reviewer workflow at that SHA. Only mirrors that delegate
+# requests to the protected caller enter the writing job's concurrency group.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates so any NeMo repo with a
 # CODEOWNERS file can reuse it the same way. See that repo's
@@ -20,15 +19,17 @@ name: Suggest Reviewers
 # codeowners_suggestions.py (+ its unit tests) for the shared matching logic.
 # Python handles review requests; the pinned micromatch helper resolves globs.
 
-# Manual runs: dispatch this workflow from main with a PR number to (re)suggest
-# reviewers on an already-open PR, e.g.
+# Manual runs read the open PR from the API and skip drafts. The default
+# branch uses the protected App. Dispatches from other branches and tags
+# use the existing Gym App credential in the selected workflow run.
 #   gh workflow run suggest-reviewers.yml -f pr_number=1234
-# The PR is read from the API; drafts are still skipped.
+#   gh workflow run suggest-reviewers.yml --ref my-branch -f pr_number=1234
 
 on:
-  push:
-    branches:
-      - "pull-request/[0-9]+"
+  workflow_run:
+    workflows: ["CICD NeMo Gym"]
+    types: [requested]
+    branches: ["pull-request/[0-9]+"]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -36,17 +37,65 @@ on:
         required: true
         type: string
 
-concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pr_number || github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.workflow, inputs.pr_number || github.ref)
+    || format('route-{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
 
 jobs:
+  route-reviewers:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      selected-ref: ${{ steps.dispatch.outputs.selected-ref }}
+      protected-handoff: ${{ steps.source.outputs.protected-handoff }}
+    steps:
+      - id: dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "selected-ref=true" | tee -a "$GITHUB_OUTPUT"
+          fi
+      - id: source
+        if: steps.dispatch.outputs.selected-ref != 'true'
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/verify-review-context@60ab30e64eef6e68648a3c6c31c7521ac686420b
+        with:
+          operation: reviewer-handoff
+          pr-number: ${{ inputs.pr_number }}
+
   suggest-reviewers:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    needs: route-reviewers
+    if: needs.route-reviewers.outputs.protected-handoff == 'true'
+    concurrency:
+      group: >-
+        ${{ github.event_name == 'workflow_run' && format('{0}-refs/heads/{1}', github.workflow, github.event.workflow_run.head_branch)
+        || format('writer-{0}-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      protected-pr-app: true
+    secrets:
+      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
+      SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
+
+  suggest-reviewers-selected-ref:
+    needs: route-reviewers
+    if: github.event_name == 'workflow_dispatch' && needs.route-reviewers.outputs.selected-ref == 'true'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       pr_number: ${{ inputs.pr_number }}
       app-id: ${{ vars.GYM_PR_APP_ID }}
