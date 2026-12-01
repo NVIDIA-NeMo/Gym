@@ -251,21 +251,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 if state.result is not None:
                     state.result.resource_cookies.update(recovered.resource_cookies)
                     state.result.model_cookies.update(recovered.model_cookies)
-        evidence = self._session_evidence(state)
-        if self._token_id_capture_configured() and evidence.trajectory is not None:
-            from nemo_gym.agents import qualify_captured_trajectory
-
-            evidence = evidence.model_copy(
-                update={
-                    "trajectory": await qualify_captured_trajectory(
-                        server_client=self.server_client,
-                        model_ref=self.config.model_server,
-                        capture_key=state.request.episode_id.capture_key,
-                        trajectory=evidence.trajectory,
-                    )
-                }
-            )
-        return evidence
+        return self._session_evidence(state)
 
     def _session_evidence(self, state: NOOASessionState) -> AgentCloseSessionResponse:
         observations = state.runner.observations if isinstance(state.runner, SandboxNOOARunner) else None
@@ -295,9 +281,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            trajectory=state.result.trajectory
-            if state.result is not None and self._token_id_capture_configured()
-            else None,
             resources_cookies=dict(
                 state.result.resource_cookies if state.result is not None else state.resources_cookies
             )

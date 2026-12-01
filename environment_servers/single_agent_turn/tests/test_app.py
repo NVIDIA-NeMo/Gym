@@ -72,14 +72,36 @@ from tests.helpers.single_agent_turn import _agent_response, _Client, _environme
 @pytest.mark.parametrize(
     "verification", ["echo", "drops_declaration", "foreign_declaration", "replaces_id", "replaces_output"]
 )
-async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(verification):
+@pytest.mark.parametrize("declares_terminal", [False, True])
+async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(verification, declares_terminal):
     environment, client = _environment_server()
-    agent_reply = _agent_response().model_copy(update={"terminal_response_id": "served-parent"})
+    agent_reply = _agent_response().model_copy(
+        update={"terminal_response_id": "served-parent" if declares_terminal else None}
+    )
     client.responses[2] = _Response(agent_reply.model_dump(mode="json"))
+    close = orjson.loads(client.responses[3].body)
+    close["trajectory"] = {
+        "task_id": "task",
+        "rollout_id": "rollout",
+        "turns": [
+            {
+                "task_id": "task",
+                "rollout_id": "rollout",
+                "invocation_id": "root",
+                "turn_no": 1,
+                "step_count": 1,
+                "timestamp": 0,
+                "model_calls": [
+                    {"response_id": "served-parent", "model_ref": {"type": "responses_api_models", "name": "policy"}}
+                ],
+            }
+        ],
+    }
+    client.responses[3] = _Response(close)
     payload = orjson.loads(client.responses[4].body)
     payload["response"] = agent_reply.model_dump(mode="json")
     if verification == "drops_declaration":
-        payload["response"].pop("terminal_response_id")
+        payload["response"].pop("terminal_response_id", None)
     elif verification == "foreign_declaration":
         payload["terminal_response_id"] = "verifier-helper"
     elif verification == "replaces_id":
@@ -91,8 +113,9 @@ async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(
     wire = episode.model_dump(mode="json")["result"]
     if verification.startswith("replaces"):
         assert "terminal_response_id" not in wire
-    else:
+    elif declares_terminal:
         assert wire["terminal_response_id"] == "served-parent"
+    assert (wire.get("ng_trajectory") is None) == verification.startswith("replaces")
     assert wire["response"]["id"] == payload["response"]["id"]
     assert wire["reward"] == 1.0
     submitted = next(kwargs["json"] for _, path, kwargs in client.calls if path == "/verify")

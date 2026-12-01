@@ -109,7 +109,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
                     kwargs[key] = configured
         return kwargs
 
-    summary_responses: list[tuple[dict[str, Any], str | None]] | None = None
+    summary_responses: list[dict[str, Any]] | None = None
 
     def capture_token_data(original_normalize: Any) -> Any:
         def normalize(response: Any, **kwargs: Any) -> Any:
@@ -125,15 +125,8 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             # NormalizedResponse keeps only recognized provider fields. Carry the data
             # on this exact response, so retries, summaries and child turns cannot swap it.
             normalized.provider_data = {**(normalized.provider_data or {}), "gym_training": bundle}
-        # Preserve this exact response through Hermes's distinct NormalizedResponse.
-        response_id = getattr(response, "id", None)
-        provider_data = dict(normalized.provider_data or {})
-        provider_data.pop("gym_response_id", None)
-        if isinstance(response_id, str) and response_id:
-            provider_data["gym_response_id"] = response_id
-        normalized.provider_data = provider_data
         if summary_responses is not None:
-            summary_responses.append((bundle, response_id))
+            summary_responses.append(bundle)
         return normalized
 
     original_get_transport = agent._get_transport
@@ -157,9 +150,6 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
     def build_message(assistant_message: Any, finish_reason: str) -> dict[str, Any]:
         message = original_build_message(assistant_message, finish_reason)
         message.update((assistant_message.provider_data or {}).get("gym_training", {}))
-        callback = getattr(agent, "_gym_on_assistant_message", None)
-        if callable(callback):
-            callback(message, (assistant_message.provider_data or {}).get("gym_response_id"))
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
@@ -177,11 +167,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
-                bundle, response_id = summary_responses[-1]
-                messages[-1].update(bundle)
-                callback = getattr(agent, "_gym_on_assistant_message", None)
-                if callable(callback):
-                    callback(messages[-1], response_id)
+                messages[-1].update(summary_responses[-1])
             return summary
         finally:
             summary_responses = None

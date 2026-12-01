@@ -168,9 +168,6 @@ class CaptureContext:
     engine_refusal_recorded: bool = False
     # The agent instance the request URL named; ``None`` for an unnamed agent.
     agent_instance: str | None = None
-    # Harness-native reply identity; these labels never select calls by themselves.
-    client_session_id: str | None = None
-    client_assistant_message_id: str | None = None
     # The serving model server, from its own configuration, never from the request.
     model_ref: ModelRef | None = None
 

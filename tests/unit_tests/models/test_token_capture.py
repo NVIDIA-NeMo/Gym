@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 from time import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -1335,6 +1336,31 @@ def test_responses_call_captures_tokens_joined_to_eval_record(tmp_path):
     assert len(records) == 1
     # The training entry joins its eval record by the middleware-minted model_call_id.
     assert tokens[0].model_call_id == records[0].model_call_id
+
+
+@pytest.mark.parametrize(
+    "selection, incomplete",
+    [
+        ({"model_call_capture_servers": ["judge_model"]}, False),
+        ({"model_call_capture_sample_every": 4, "model_call_capture_min_free_gib": 5}, False),
+        ({"model_call_capture_min_free_gib": 5}, True),
+    ],
+    ids=["unlisted-server", "sampled-out", "low-disk"],
+)
+def test_training_tokens_survive_evaluation_capture_selection(tmp_path, monkeypatch, selection, incomplete) -> None:
+    monkeypatch.setattr("os.statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=1))
+    config = {**_both_enabled(tmp_path), "judge_model": {"responses_api_models": {"vllm_model": {}}}, **selection}
+    client = TestClient(_server(config).setup_webserver())
+
+    # The sampling hash of "4-2" falls outside the selected quarter.
+    response = client.post("/ng-rollout/4-2/training-token-capture/v1/responses", json={"input": "hi"})
+
+    assert response.status_code == 200
+    store = CaptureStore(tmp_path)
+    assert store.read("4-2") == []
+    assert store.is_incomplete("4-2") is incomplete
+    [entry] = TokenCaptureStore(tmp_path).read_entries("4-2")
+    assert entry.prompt_token_ids == PTOKS and entry.generation_token_ids == GTOKS
 
 
 def test_two_agent_instances_on_one_model_server_name_every_record(tmp_path):
@@ -3571,28 +3597,3 @@ def test_lineage_add_entry_indexes_responses_function_call_ids():
     ]
     resolved = lineage.resolve(echoed)
     assert resolved.status == ParentResolutionStatus.RESOLVED and resolved.match.model_call_id == "c-fc"
-
-
-def test_external_capture_keeps_request_message_labels_without_diagnostic_logging(tmp_path):
-    seen = []
-
-    class Peek(_CapturingModel):
-        async def responses(self, request: Request, body=Body()) -> NeMoGymResponse:
-            context = current_capture_context()
-            seen.append((context.client_session_id, context.client_assistant_message_id))
-            return _training_response("hi")
-
-    server_client = MagicMock(spec=ServerClient, global_config_dict=_external_mode(tmp_path))
-    server_client.assistant_message_header.return_value = b"x-assistant-message-id"
-    model = Peek(
-        config=BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name="srv"),
-        server_client=server_client,
-    )
-    with TestClient(model.setup_webserver()) as client:
-        response = client.post(
-            "/ng-rollout/labels-r0/training-token-capture/v1/responses",
-            json={"input": "hi"},
-            headers={"x-session-id": "session-root", "x-assistant-message-id": "message-root"},
-        )
-    assert response.status_code == 200, response.text
-    assert seen == [("session-root", "message-root")]

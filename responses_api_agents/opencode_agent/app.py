@@ -66,11 +66,9 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     abandon_launch,
-    captured_terminal_response_id,
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
-    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
@@ -134,7 +132,6 @@ from responses_api_agents.opencode_agent.continuation import (
     classify_opencode_run,
     opencode_error_event_error,
 )
-from responses_api_agents.opencode_agent.observability import _is_compaction_summary
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_DIRECTORY as OPENCODE2_PLUGIN_DIRECTORY
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_SOURCE as OPENCODE2_PLUGIN_SOURCE
@@ -742,6 +739,14 @@ def _continues_the_prompt(messages: Sequence[Mapping[str, Any]], index: int) -> 
     return index > 0 and messages[index - 1]["info"].get("summary") is True
 
 
+def _is_compaction_summary(info: Mapping[str, Any]) -> bool:
+    """Whether an exported assistant message is a compaction summary.
+
+    OpenCode 1.17 marks a summary ``summary: true`` and names ``compaction`` as its agent; either marker is enough.
+    """
+    return info.get("summary") is True or info.get("agent") == "compaction"
+
+
 def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
     """Whether the last prompt of an OpenCode export reached the step limit that ``steps`` sets.
 
@@ -775,16 +780,6 @@ def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
         ):
             passes += 1
     return passes >= steps
-
-
-def _export_session_id(export: dict[str, Any]) -> str | None:
-    """Read the root identity from a CLI export or Gym's database projection."""
-    info = export.get("info")
-    native = info.get("id") if isinstance(info, dict) else None
-    identities = [value for value in (native, export.get("session_id")) if value is not None]
-    if not identities or any(not isinstance(value, str) or not value for value in identities):
-        return None
-    return identities[0] if len(set(identities)) == 1 else None
 
 
 class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -2079,8 +2074,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 path_prefix=self.config.sandbox_path_prefix,
             ),
             opencode2=self._opencode2,
-            model_call_labels=self._opencode2
-            and (self._model_call_capture_enabled() or self._token_id_capture_configured()),
+            model_call_labels=self._opencode2 and self._model_call_capture_enabled(),
             checkpointed=checkpointed,
             keeps_processes=keeps_processes,
             relay_gen=1 if keeps_processes else 0,
@@ -2407,7 +2401,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
                 )
-            if self._model_call_capture_enabled() or self._token_id_capture_configured():
+            if self._model_call_capture_enabled():
                 await sandbox.upload(ASSISTANT_MESSAGE_PLUGIN_SOURCE, f"{directory}/{ASSISTANT_MESSAGE_PLUGIN_FILE}")
         if checkpointed:
             await sandbox.upload(REPROMPT_SCRIPT, f"{directory}/{REPROMPT_SCRIPT.name}")
@@ -2438,42 +2432,36 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "Closing OpenCode session %s, which was restored and never re-bound; returning its saved evidence",
                 state.request.agent_session_id,
             )
-        else:
-            if state.adoption is not None:
-                # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
-                # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
-                # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
-                try:
-                    await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
-                except Exception:
-                    pass
-            state.adoption, state.adoption_ended = None, False
-            await state.close(self.config.session_close_timeout_seconds)
+            return AgentCloseSessionResponse(
+                agent_session_id=state.request.agent_session_id,
+                agent_observations=state.observations
+                or AgentObservationBundle(
+                    schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
+                ),
+                trajectory=state.trajectory
+                if state.is_continuation or self.config.return_session_trajectory
+                else None,
+            )
+        if state.adoption is not None:
+            # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
+            # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
+            # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
+            try:
+                await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
+            except Exception:
+                pass
+        state.adoption, state.adoption_ended = None, False
+        await state.close(self.config.session_close_timeout_seconds)
         observations = state.observations or AgentObservationBundle(
             schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
         )
         # A capture that close finished after the activation returned reports its export failure here.
         observations.gaps.extend(state.take_export_gaps())
-        if (
-            self._token_id_capture_configured()
-            and state.trajectory is not None
-            and self.config.model_server is not None
-        ):
-            state.trajectory = await qualify_captured_trajectory(
-                server_client=self.server_client,
-                model_ref=self.config.model_server,
-                capture_key=state.request.episode_id.capture_key,
-                trajectory=state.trajectory,
-            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            trajectory=state.trajectory
-            if state.is_continuation or self.config.return_session_trajectory or self._token_id_capture_configured()
-            else None,
-            cleanup_confirmed=state.session.cleanup_confirmed
-            if state.session is not None and state.is_continuation
-            else None,
+            trajectory=state.trajectory if state.is_continuation or self.config.return_session_trajectory else None,
+            cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
         )
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
@@ -2538,11 +2526,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return texts[-1], system, media
 
     def _session_output(
-        self,
-        export: dict[str, Any],
-        observations: AgentObservationBundle,
-        *,
-        rendered_messages: list[tuple[dict[str, Any], bool]] | None = None,
+        self, export: dict[str, Any], observations: AgentObservationBundle
     ) -> list[NeMoGymResponseOutputItem]:
         output = []
         gym_reasoning = self.config.model_server is not None
@@ -2551,7 +2535,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 continue
             if self.config.exclude_compaction_summaries and _is_compaction_summary(message["info"]):
                 continue
-            output_start = len(output)
             parts = message.get("parts", [])
             # The empty-answer decision needs the whole message; each part still converts on its own.
             empty_answer = _empty_answer_part(parts) if gym_reasoning else None
@@ -2582,13 +2565,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     observations.gaps.append(
                         ObservationGap(code="agent_artifact_record_unparseable", detail=str(part.get("type")))
                     )
-            if rendered_messages is not None and len(output) > output_start:
-                rendered_messages.append(
-                    (
-                        message["info"],
-                        any(getattr(item, "type", None) == "message" for item in output[output_start:]),
-                    )
-                )
         return output
 
     @staticmethod
@@ -3239,7 +3215,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 config.setdefault("agent", {}).setdefault("build", {})["prompt"] = system
             else:
                 config["instructions"] = [f"{state.session.session_dir}/instructions.md"]
-        if self._model_call_capture_enabled() or self._token_id_capture_configured():
+        if self._model_call_capture_enabled():
             apply_observability_patch(
                 config, plugin_path=Path(state.persistent_directory) / ASSISTANT_MESSAGE_PLUGIN_FILE
             )
@@ -3342,7 +3318,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             options["mcpStartupMs"] = timeout_ms or 30000
         if state.is_continuation:
             options["activation"] = state.invocation_prefix
-        if self._model_call_capture_enabled() or self._token_id_capture_configured():
+        if self._model_call_capture_enabled():
             options["labelFile"] = f"{state.persistent_directory}/{OPENCODE2_LABEL_FILE}"
         replace = bool(system) and self.config.system_prompt_mode == "replace"
         config = opencode2_config.session_config(
@@ -3444,11 +3420,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 error = error or f"OpenCode output parse failed: {exc}"
                 output_captured = False
         output = []
-        rendered_messages: list[tuple[dict[str, Any], bool]] = []
         usage = None
         if export.get("messages"):
             try:
-                output = self._session_output(export, observations, rendered_messages=rendered_messages)
+                output = self._session_output(export, observations)
                 usage = self._session_usage(export)
                 if (
                     usage is None
@@ -3637,35 +3612,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
-        # The export is the root session's native message order, not completion
-        # order across its children. Never attribute a summary or mixed export.
-        root_messages = [info for info, _ in rendered_messages]
-        final = root_messages[-1] if rendered_messages and rendered_messages[-1][1] else {}
-        message_id = final.get("id")
-        root_session_id = _export_session_id(export)
-        if (
-            isinstance(message_id, str)
-            and message_id
-            and isinstance(root_session_id, str)
-            and root_session_id
-            and state.harness_session_id in (None, root_session_id)
-            and not _is_compaction_summary(final)
-            and all(info.get("sessionID") == root_session_id for info in root_messages)
-            and sum(info.get("id") == message_id for info in root_messages) == 1
-        ):
-            invocation_id = (
-                f"{state.invocation_prefix}:{root_session_id}" if state.is_continuation else root_session_id
-            )
-            identity = await captured_terminal_response_id(
-                server_client=self.server_client,
-                capture_key=state.request.episode_id.capture_key,
-                model_ref=self.config.model_server,
-                invocation_id=invocation_id,
-                native_message_id=message_id,
-                message_kind="assistant",
-            )
-            if identity is not None:
-                response = response.model_copy(update={"terminal_response_id": identity})
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

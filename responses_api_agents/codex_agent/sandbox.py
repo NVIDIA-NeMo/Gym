@@ -124,7 +124,6 @@ class CodexSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     native_transcript: str | None = None
-    rendered_messages: list[str] | None = None
     model_attempts: list[dict[str, JsonValue]] | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     # The time SandboxSession allows artifact capture (its close timeout), so the optional copy fits inside it.

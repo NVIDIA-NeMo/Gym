@@ -339,6 +339,43 @@ async def test_the_episode_ends_after_max_episode_steps_and_its_reply_says_so() 
     assert (response["status"], response["incomplete_details"]) == ("completed", None)
 
 
+def _scored_despite_failure_events(log: RequestFailureLog) -> list:
+    return [event for event in log.report.events.values() if event.operation == "scored_despite_failure"]
+
+
+async def test_an_episode_that_uses_its_whole_step_budget_records_the_limit_once() -> None:
+    server, client = _server([_reply(_tool_step(step)) for step in range(1, 3)], max_episode_steps=2)
+
+    with RequestFailureLog.capture() as log:
+        result = await server.run_request(_request())
+
+    # The reward and the response are as before; only the limit is recorded, once, not once per step.
+    assert result.result.reward == 1.0 and client.activations == 2
+    assert _verified_response(client)["metadata"] == {"ng_termination_reason": "max_episode_steps"}
+    (event,) = _scored_despite_failure_events(log)
+    assert (event.boundary.value, event.failure_kind, event.stage) == ("agent", "agent_limit", "agent")
+    assert "max_episode_steps (2)" in event.failure_reason
+    assert log.report.failure_id is None
+
+
+@pytest.mark.parametrize(
+    "steps, ended_after",
+    [
+        ([_reply(_tool_step(1)), _reply(_answer_step(2))], None),  # the model answered before the budget ran out
+        ([_reply(_tool_step(1)), _reply(_tool_step(2)), _reply(_tool_step(3))], 1),  # the task ended early
+    ],
+    ids=["answered-early", "task-ended-early"],
+)
+async def test_an_episode_that_ends_before_its_step_budget_records_no_limit(steps: list, ended_after) -> None:
+    server, client = _server(steps, max_episode_steps=3, ended_after=ended_after)
+
+    with RequestFailureLog.capture() as log:
+        await server.run_request(_request())
+
+    assert client.activations < 3
+    assert _scored_despite_failure_events(log) == []
+
+
 async def test_the_task_state_is_not_read_after_the_last_step() -> None:
     # A read after the last step would fail; the episode ends there either way, so it is verified.
     server, client = _server([_reply(_tool_step(1)), _reply(_tool_step(2))], max_episode_steps=2)

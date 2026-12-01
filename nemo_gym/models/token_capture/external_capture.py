@@ -431,30 +431,6 @@ class _BaseExternalCaptureHandler(ABC):
             agent_instance=context.agent_instance,
             agent_kind=context.agent_kind,
             model_ref=context.model_ref,
-            client_session_id=context.client_session_id,
-            client_assistant_message_id=context.client_assistant_message_id,
-            response_item_ids=[
-                item["id"]
-                for item in served_payload.get("output", [])
-                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
-            ],
-            response_tool_call_ids=[
-                item["call_id"]
-                for item in served_payload.get("output", [])
-                if isinstance(item, dict)
-                and item.get("type") in ("function_call", "custom_tool_call", "local_shell_call", "tool_search_call")
-                and isinstance(item.get("call_id"), str)
-                and item["call_id"]
-            ],
-            response_message_ids=[
-                item["id"]
-                for item in served_payload.get("output", [])
-                if isinstance(item, dict)
-                and item.get("type") == "message"
-                and item.get("role") == "assistant"
-                and isinstance(item.get("id"), str)
-                and item["id"]
-            ],
         )
         commit = CaptureLedgerCommit(
             capture_key=context.capture_key,

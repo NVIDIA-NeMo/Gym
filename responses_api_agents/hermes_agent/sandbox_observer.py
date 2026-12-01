@@ -5,10 +5,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
-from collections import Counter
 from collections.abc import Iterable
 from contextvars import ContextVar
 from copy import deepcopy
@@ -105,26 +103,8 @@ class SandboxHermesObserver:
         self._summary_usage_unknown = False
         self._summary_details_unknown = False
         self._gaps: list[dict[str, Any]] = []
-        self._terminal_ids = False
-        self._turn_calls = False
-        # References and hashes only; never retain another SDK response or copy a history per call.
-        self._message_calls: dict[int, tuple[dict[str, Any], str, str | None, str | None, float, int]] = {}
-        self._message_sequence = 0
-        self._call_counts: Counter[tuple[str, str]] = Counter()
-        # Retain only the current root message, not another copy of every turn
-        # or child transcript. Provider identity arrives through normalize_response.
-        self._stored_message: tuple[dict[str, Any], dict[str, Any], str] | None = None
 
-    def instrument(
-        self,
-        agent: Any,
-        *,
-        capture_summaries: bool = False,
-        terminal_response_ids: bool = False,
-        turn_model_calls: bool = False,
-    ) -> "SandboxHermesObserver":
-        self._terminal_ids = terminal_response_ids
-        self._turn_calls = turn_model_calls
+    def instrument(self, agent: Any, *, capture_summaries: bool = False) -> "SandboxHermesObserver":
         if capture_summaries:
             import agent.context_compressor as compressor
 
@@ -157,7 +137,6 @@ class SandboxHermesObserver:
                 "tools": list(self._tools.values()),
                 "compactions": list(self._compactions),
                 "gaps": list(self._gaps),
-                **({"turns": self._kept_turn_calls()} if self._turn_calls else {}),
             }
 
     def _instrument(self, agent: Any, invocation_id: str, *, wrap_conversation: bool) -> None:
@@ -167,10 +146,6 @@ class SandboxHermesObserver:
         self._chain_callback(agent, "tool_complete_callback", self._tool_completed, invocation_id)
         self._wrap_tool_execution(agent, invocation_id)
         self._wrap_model_calls(agent, invocation_id)
-        if self._turn_calls or (self._terminal_ids and invocation_id == "root"):
-            agent._gym_on_assistant_message = lambda message, response_id: self._remember_assistant_message(
-                message, response_id, invocation_id=invocation_id
-            )
         self._wrap_compaction(agent, invocation_id)
 
         children = getattr(agent, "_active_children", None)
@@ -244,8 +219,6 @@ class SandboxHermesObserver:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
                             response_ids.append(response_id)
-                        if self._turn_calls or (self._terminal_ids and invocation_id == "root"):
-                            self._call_counts[invocation_id, response_id] += 1
                 else:
                     self._gap("model_response_id_unavailable", invocation_id)
             except Exception as error:
@@ -253,76 +226,6 @@ class SandboxHermesObserver:
             return response
 
         agent._interruptible_api_call = call
-
-    @staticmethod
-    def _answer_fields(message: dict[str, Any]) -> dict[str, Any]:
-        return {
-            key: message[key]
-            for key in ("content", "api_content", "reasoning", "reasoning_content", "reasoning_details", "tool_calls")
-            if key in message
-        }
-
-    @classmethod
-    def _answer_digest(cls, message: dict[str, Any]) -> str | None:
-        try:
-            payload = json.dumps(cls._answer_fields(message), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-        except (TypeError, ValueError):
-            return None
-        return hashlib.sha256(payload.encode()).hexdigest()
-
-    def _remember_assistant_message(
-        self, message: dict[str, Any], response_id: str | None, *, invocation_id: str = "root"
-    ) -> None:
-        with self._lock:
-            if invocation_id == "root":
-                self._stored_message = (
-                    (message, deepcopy(self._answer_fields(message)), response_id)
-                    if isinstance(response_id, str) and response_id
-                    else None
-                )
-            if self._turn_calls:
-                self._message_sequence += 1
-                self._message_calls[id(message)] = (
-                    message,
-                    invocation_id,
-                    response_id,
-                    self._answer_digest(message),
-                    time(),
-                    self._message_sequence,
-                )
-
-    def _kept_turn_calls(self) -> list[dict[str, Any]]:
-        turns = []
-        for invocation_id, invocation in self._invocations.items():
-            for index, message in enumerate(invocation["messages"]):
-                if message.get("role") != "assistant":
-                    continue
-                binding = self._message_calls.get(id(message))
-                response_id = None
-                timestamp = 0.0
-                sequence = self._message_sequence + len(turns) + 1
-                if binding is not None:
-                    original, owner, identity, digest, timestamp, sequence = binding
-                    if (
-                        original is message
-                        and owner == invocation_id
-                        and digest is not None
-                        and self._answer_digest(message) == digest
-                        and isinstance(identity, str)
-                        and identity
-                        and self._call_counts[invocation_id, identity] == 1
-                    ):
-                        response_id = identity
-                turns.append(
-                    {
-                        "invocation_id": invocation_id,
-                        "message_index": index,
-                        "response_id": response_id,
-                        "timestamp": timestamp,
-                        "sequence": sequence,
-                    }
-                )
-        return sorted(turns, key=lambda turn: turn["sequence"])
 
     def _wrap_compaction(self, agent: Any, invocation_id: str) -> None:
         original = getattr(agent, _COMPACTION_METHOD, None)
@@ -371,8 +274,7 @@ class SandboxHermesObserver:
 
             token = _SUMMARY_CAPTURE.set(capture)
             failed = False
-            original_messages = args[0] if args else kwargs.get(_COMPACTION_MESSAGES_ARG, [])
-            before = deepcopy(original_messages)
+            before = deepcopy(args[0] if args else kwargs.get(_COMPACTION_MESSAGES_ARG, []))
             result = None
             try:
                 result = original(*args, **kwargs)
@@ -394,20 +296,6 @@ class SandboxHermesObserver:
                     )
                     last = deepcopy(result[0][-1]) if result[0] else None
                     self._history[invocation_id] = (retained + before[start:], len(result[0]), last)
-                    if self._turn_calls:
-                        # The existing history copy owns these exact pre-compaction messages.
-                        for original_message, preserved in zip(original_messages[start:], before[start:]):
-                            binding = self._message_calls.pop(id(original_message), None)
-                            if binding is not None and binding[0] is original_message:
-                                _, owner, identity, digest, observed_at, sequence = binding
-                                self._message_calls[id(preserved)] = (
-                                    preserved,
-                                    owner,
-                                    identity,
-                                    digest,
-                                    observed_at,
-                                    sequence,
-                                )
                 if failed or changed or response_ids:
                     after = getattr(compressor, _COMPRESSED_TOKENS_ATTR, None)
                     with self._lock:
@@ -514,22 +402,6 @@ class SandboxHermesObserver:
             messages = result.get("messages") or []
             start = self._continuation_start(invocation_id, messages)
             result["messages"] = [*self._history[invocation_id][0], *messages[start:]]
-        if self._terminal_ids and invocation_id == "root":
-            result.pop("terminal_response_id", None)
-            final = next(
-                (message for message in reversed(result.get("messages") or []) if message.get("role") == "assistant"),
-                None,
-            )
-            with self._lock:
-                binding = self._stored_message
-                if binding is not None:
-                    message, snapshot, response_id = binding
-                    if (
-                        message is final
-                        and self._answer_fields(final) == snapshot
-                        and self._call_counts[invocation_id, response_id] == 1
-                    ):
-                        result["terminal_response_id"] = response_id
         return result
 
     def _continuation_start(self, invocation_id: str, messages: list[dict[str, Any]]) -> int:

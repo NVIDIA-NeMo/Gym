@@ -43,14 +43,6 @@ def snapshot(
             if row["id"] in previous_ids:
                 continue
             info = json.loads(row["data"])
-            # SQLite owns these columns; unlike CLI exports, its JSON data omits them.
-            # Keep an ambiguous row renderable, without declaring a serving identity.
-            if isinstance(info, dict):
-                identity = {"id": row["id"], "sessionID": session_id}
-                if any(key in info and info[key] != value for key, value in identity.items()):
-                    info = {key: value for key, value in info.items() if key not in identity}
-                else:
-                    info.update(identity)
             parts = [
                 json.loads(part[0])
                 for part in source.execute(

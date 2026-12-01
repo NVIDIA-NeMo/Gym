@@ -48,7 +48,6 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
-    qualify_captured_trajectory,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -852,13 +851,6 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         """Confirm cleanup and return a bundle even when no activation ran."""
         assert isinstance(state, ClaudeCodeSandboxSession)
         await state.close(self.config.session_close_timeout_seconds)
-        if self._token_id_capture_configured() and state.trajectory is not None:
-            state.trajectory = await qualify_captured_trajectory(
-                server_client=self.server_client,
-                model_ref=self.config.model_server,
-                capture_key=state.request.episode_id.capture_key,
-                trajectory=state.trajectory,
-            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             cleanup_confirmed=state.session.cleanup_confirmed,

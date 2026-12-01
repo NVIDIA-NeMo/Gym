@@ -47,7 +47,6 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
-    CapturedModelCalls,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -96,11 +95,9 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.codex_agent.observability import (
     TESTED_CODEX_VERSION,
     associate_codex_compaction_calls,
-    codex_kept_trajectory,
     parse_codex_observations,
     parse_codex_usage,
     read_codex_observations,
-    terminal_message_id,
 )
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
@@ -141,11 +138,6 @@ _AGENTS_ENABLED_VERIFIED_WITH = "0.163.0"
 _COMPACTION_ADVISORY = (
     "Heads up: Long threads and multiple compactions can cause the model to be less accurate. "
     "Start a new thread when possible to keep threads small and targeted."
-)
-_SKILL_CONTEXT_BUDGET_ADVISORY = (
-    "Skill descriptions were shortened to fit the 2% skills context budget. "
-    "Codex can still see every skill, but some descriptions are shorter. "
-    "Disable unused skills or plugins to leave more room for the rest."
 )
 # Codex 0.168.0 to 0.172.0 print this notice for the `multi_agent` key of the [features] table, which the default
 # `features` setting writes. The notice states that the key keeps its effect, so it is a warning. The comparison
@@ -871,32 +863,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if not isinstance(state, CodexSandboxSession):
             raise AgentSessionConflictError("Invalid Codex session state")
         await state.close(self.config.session_close_timeout_seconds)
-        observations = state.observations or AgentObservationBundle(
-            source="codex", gaps=[ObservationGap(code="agent_activation_interrupted")]
-        )
-        trajectory = None
-        if self._token_id_capture_configured():
-            captured = await CapturedModelCalls.read(
-                server_client=self.server_client,
-                capture_key=state.request.episode_id.capture_key,
-                model_ref=self.config.model_server,
-            )
-            trajectory = codex_kept_trajectory(
-                state.native_transcript,
-                task_id=state.request.task_id.task_id,
-                capture_key=state.request.episode_id.capture_key,
-                model_ref=self.config.model_server,
-                observations=observations,
-                captured=captured,
-                rendered_messages=state.rendered_messages,
-                model_attempts=state.model_attempts or [],
-            )
-            if captured is not None:
-                trajectory = captured.qualify(trajectory)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            agent_observations=observations,
-            trajectory=trajectory,
+            agent_observations=state.observations
+            or AgentObservationBundle(source="codex", gaps=[ObservationGap(code="agent_activation_interrupted")]),
         )
 
     def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
@@ -1326,7 +1296,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
         deprecation_warnings = []
         startup_warnings = []
         compaction_warnings = []
-        skill_warnings = []
         started = False
         successful_exit = (
             cleanup is not None
@@ -1346,11 +1315,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
             # exact advisories visible without masking other errors or failed exits.
             # Their final classification also permits a gradable output/wall-time limit.
             if event.get("type") == "item.completed" and item.get("type") == "error":
-                # This catalog notice is not a failed model call. Require a
-                # confirmed successful process exit before treating it as advisory.
-                if successful_exit and cleanup["return_code"] == 0 and message == _SKILL_CONTEXT_BUDGET_ADVISORY:
-                    skill_warnings.append(message)
-                    continue
                 if message == _COMPACTION_ADVISORY:
                     compaction_warnings.append(message)
                     continue
@@ -1390,11 +1354,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         terminal_error = None if output_limited else _terminal_model_error(events, cleanup, failure, errors)
         reported_model_error = terminal_error is not None
         if not ((successful_exit and not errors) or gradable_limit or reported_model_error):
-            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *skill_warnings, *errors]
+            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
             deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
-            skill_warnings = []
         if errors and not output_limited:
             error = error or "; ".join(errors)
         if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not output_limited:
@@ -1465,7 +1428,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
             *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),
-            *(ObservationGap(code="skill_context_budget_advisory", detail=warning) for warning in skill_warnings),
             *(
                 ObservationGap(
                     code="mcp_server_skipped", detail=f"{name}: its name is not letters, digits, '-' and '_'"
@@ -1703,27 +1665,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
             },
         )
-        state.rendered_messages = [
-            event["item"].get("text") or ""
-            for event in parse_events
-            if event.get("type") == "item.completed"
-            and isinstance(event.get("item"), dict)
-            and event["item"].get("type") == "agent_message"
-        ]
-        native_id = terminal_message_id(state.native_transcript, rendered_messages=state.rendered_messages)
-        if native_id is not None:
-            from nemo_gym.agents import captured_terminal_response_id
 
-            identity = await captured_terminal_response_id(
-                server_client=self.server_client,
-                capture_key=state.request.episode_id.capture_key,
-                model_ref=self.config.model_server,
-                invocation_id=invocation_id,
-                native_message_id=native_id,
-                message_kind="output",
-            )
-            if identity is not None:
-                response = response.model_copy(update={"terminal_response_id": identity})
         response = self.report_rollout_stop(response, state.session)
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.

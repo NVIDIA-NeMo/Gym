@@ -139,15 +139,6 @@ def _custody_columns(record: CallRecord, staging_chain: tuple[str, ...] | list[s
         "last_output_item": record.last_output_item,
         "root_reason": record.root_reason,
         "source_capture_key": record.source_capture_key,
-        **({"client_session_id": record.client_session_id} if record.client_session_id is not None else {}),
-        **(
-            {"client_assistant_message_id": record.client_assistant_message_id}
-            if record.client_assistant_message_id is not None
-            else {}
-        ),
-        **({"response_message_ids": record.response_message_ids} if record.response_message_ids else {}),
-        **({"response_item_ids": record.response_item_ids} if record.response_item_ids else {}),
-        **({"response_tool_call_ids": record.response_tool_call_ids} if record.response_tool_call_ids else {}),
         **CallIdentity(agent_instance=record.agent_instance, model_ref=record.model_ref).columns(),
     }
 
@@ -244,11 +235,6 @@ def _manifest_from_rows(capture_key: str, rows: list[dict]) -> dict:
                     source_capture_key=row.get("source_capture_key"),
                     # A row written before the column existed reads as an unstated reason.
                     finish_reason=row.get("finish_reason") or None,
-                    client_session_id=row.get("client_session_id"),
-                    client_assistant_message_id=row.get("client_assistant_message_id"),
-                    response_message_ids=row.get("response_message_ids") or [],
-                    response_item_ids=row.get("response_item_ids") or [],
-                    response_tool_call_ids=row.get("response_tool_call_ids") or [],
                     **identity,
                 )
             )
