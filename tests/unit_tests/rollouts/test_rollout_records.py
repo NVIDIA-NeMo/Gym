@@ -769,7 +769,7 @@ async def test_aggregating_shards_without_attempt_history_adds_up_their_transpor
         + b"\n"
     )
 
-    async def aggregate(*args, raise_on_error=True):
+    async def aggregate(*args, raise_on_error=True, export=True, timeout_s=None):
         return None
 
     recorded = []
@@ -812,7 +812,7 @@ async def test_aggregation_keeps_the_transport_resends_of_runs_with_the_same_ind
         (tmp_path / "shard-b.jsonl").write_bytes(orjson.dumps(second) + b"\n")
         input_glob = str(tmp_path / "shard-*.jsonl")
 
-    async def aggregate(*args, raise_on_error=True):
+    async def aggregate(*args, raise_on_error=True, export=True, timeout_s=None):
         return None
 
     recorded = []
