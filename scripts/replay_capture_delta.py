@@ -40,13 +40,11 @@ from typing import Any
 
 import orjson
 
-from nemo_gym.models import CaptureStore
+from nemo_gym.models import CAPTURE_FORMAT_KEY, CaptureStore
 from nemo_gym.rollouts import merge_model_call_capture_into_record
 
 
 _CAPTURE_SUFFIX = ".capture.jsonl"
-# The key only a delta-format line has (``CAPTURE_FORMAT_KEY`` in ``nemo_gym/models/capture_format.py``).
-_DELTA_LINE_KEY = "capture_format"
 
 
 def _peak_rss_bytes() -> int:
@@ -84,7 +82,7 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
                 skipped += 1
                 with store.path_for(rollout_id).open("ab") as output:
                     output.write(stripped + b"\n")
-            elif _DELTA_LINE_KEY in exchange:
+            elif CAPTURE_FORMAT_KEY in exchange:
                 # Its rebuilt exchange could never equal the stored line, so every line would read as a mismatch.
                 raise ValueError(
                     f"{source} line {lines} is already in the delta format; convert a full-format capture"
@@ -172,12 +170,17 @@ def main(argv: list[str] | None = None) -> int:
     merge_parser.add_argument("rollout_id")
     merge_parser.add_argument("--payloads", choices=("inline", "reference", "none"), default="inline")
     args = parser.parse_args(argv)
-    if args.command == "convert":
-        report = convert(args.source, args.out_dir)
-        ok = report["mismatch_count"] == 0
-    else:
-        report = merge(args.capture_dir, args.rollout_id, args.payloads)
-        ok = True
+    try:
+        if args.command == "convert":
+            report = convert(args.source, args.out_dir)
+            ok = report["mismatch_count"] == 0
+        else:
+            report = merge(args.capture_dir, args.rollout_id, args.payloads)
+            ok = True
+    except (OSError, ValueError) as error:
+        # A wrong input path or file, not a fault of the format: say what to fix, without a traceback.
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     print(json.dumps(report, indent=2))
     return 0 if ok else 1
 
