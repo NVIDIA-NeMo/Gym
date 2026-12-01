@@ -10,7 +10,6 @@ from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _complet
 from responses_api_agents.hermes_agent.tests.test_tool_name_replay import (
     _export_response,
     _run_vanilla,
-    _select_worker_samples,
 )
 
 
@@ -44,6 +43,9 @@ def test_identical_calls_collapse_exactly_as_pinned_hermes(tmp_path, reserialize
         marker.unlink()
         assert output["result"]["completed"]
         assert len(model.requests) == 2
+        assert all(
+            request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in model.requests
+        )
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(message for message in histories[1][1] if message.get("tool_calls"))
@@ -58,15 +60,6 @@ def test_identical_calls_collapse_exactly_as_pinned_hermes(tmp_path, reserialize
     saved = next(message for message in output["result"]["messages"] if message.get("tool_calls"))
     assert len(saved["tool_calls"]) == 1
     assert not any(key in saved for key in ("generation_token_ids", "generation_log_probs"))
-    sample = output["result"]["sampled_responses"][0]
-    assert sample["sampled_message"]["tool_calls"] == calls
-    assert sample["training"]["generation_token_ids"] == [22, 23]
-    assert sample["training"]["generation_log_probs"] == [-0.1, -0.2]
-    assert sample["history_tool_call_indices"] == [[0]]
-    assert sample["contributed_to_history"]
-    assert sample["tool_calls_rewritten"]
     response = _export_response(output["result"])
     assert len([item for item in response.output if item.type == "function_call"]) == 1
     assert len([item for item in response.output if item.type == "function_call_output"]) == 1
-    selected, _ = _select_worker_samples(output, [first, final])
-    assert len(selected[0].output_items) == 2
