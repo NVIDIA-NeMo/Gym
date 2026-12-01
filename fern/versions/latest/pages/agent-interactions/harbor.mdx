@@ -172,9 +172,6 @@ Pass the file with `--config <file>`, or set one key with
 | `sandbox_ready_timeout_s` | `900` | Bound on one sandbox start. |
 | `image_pull_retries` | `2` | Retries of a sandbox start that failed on an image pull. |
 | `sandbox_provider_options` | `{}` | Provider options for every sandbox. |
-| `egress_allow_list` | `null` | Per-task egress allow-list file, such as `benchmarks/egress_allow_lists/terminal_bench_2_1.yaml`. Each task's sandbox reaches only its hosts, and a separate verifier only its grading hosts. OpenSandbox and E2B only. |
-| `egress_extra_hosts` | `[]` | Exact hosts every sandbox may also reach, such as a package mirror. |
-| `sandbox_model_server` | `null` | The model server a harness inside the sandbox calls. Its host is allowed for the agent's sandbox, never a separate verifier's. An explicit `sandbox_provider_options.network_policy` or a task's `[verifier].network_mode` wins over these three settings. |
 | `sandbox_metadata` | `{benchmark: harbor}` | Metadata added to every sandbox. |
 | `sandbox_resources_override` | none | Replaces only the task resources it names (`cpu`, `memory_mib`, `disk_gib`), except in Compose sidecars. |
 | `enforce_task_timeouts` | `true` | Bound each episode, from when the sandbox is ready, by its task's agent, collect-hook and verifier timeouts plus `harness_setup_allowance_s`, `verifier_grace_s`, 30 s per hook and a separate verifier's sandbox start (and any overlay build). A multi-step task sums them per step, plus step setup and health checks. The episode stays within `default_episode_timeout_seconds` unless a multi-step task needs more. `false` uses the default alone and refuses a multi-step task that does not fit in it with one sandbox start. |

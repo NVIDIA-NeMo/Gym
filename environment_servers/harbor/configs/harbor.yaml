@@ -23,12 +23,6 @@ harbor_environment_server:
       # Sandbox lifetime covers the full episode, final cleanup, and this slack.
       sandbox_ttl_slack_s: 900
       sandbox_provider_options: {}
-      # Limit each task's sandbox to the hosts a per-task allow-list file names (see
-      # benchmarks/egress_allow_lists/), plus egress_extra_hosts (such as a package mirror) and the host of
-      # sandbox_model_server, the model server a harness inside the sandbox calls. OpenSandbox and E2B only.
-      egress_allow_list: null
-      egress_extra_hosts: []
-      sandbox_model_server: null
       sandbox_metadata:
         benchmark: harbor
       artifacts_dir: ${results_dir}/harbor/verifier

@@ -13,71 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Endpoint, egress and authenticated MCP helpers for dedicated sandboxed agents."""
+"""Endpoint and authenticated MCP helpers for dedicated sandboxed agents."""
 
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any, Literal
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from nemo_gym.agents.base_responses_api_agent import AgentSeedRejectedError
 from nemo_gym.client.http_client import get_response_json, raise_for_status
 from nemo_gym.client.server_client import ServerClient, get_server_url
 from nemo_gym.config.config_types import ResourcesServerRef
 from nemo_gym.core.failure_kinds import AGENT_RUN_ERROR
 from nemo_gym.core.responses_api_types import NeMoGymResponse
-from nemo_gym.sandbox.providers.base import SandboxProvider, SandboxSpec
 from nemo_gym.server_runtime.base_resources_server import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest
 
 # Defined beside the other import-free helpers, so a resources server's sandbox lending can use them too.
 from nemo_gym.utils.network_policy import reachable_host as _reachable_host
 from nemo_gym.utils.network_policy import restricted_network_policy as restricted_network_policy
-
-
-SandboxNetworkAccess = Literal["inherit", "model_only", "model_and_tools"]
-
-
-def restrict_sandbox_network(
-    spec: SandboxSpec,
-    *,
-    network_access: SandboxNetworkAccess,
-    provider: SandboxProvider,
-    model_base_url: str,
-    tool_urls: Sequence[str] = (),
-    required_tool_urls: Sequence[str] = (),
-) -> SandboxSpec:
-    """Return ``spec`` with egress limited to the model server and, for ``model_and_tools``, the tool servers.
-
-    ``inherit`` leaves the provider's default network. Each allowed host is opened on every port and path, so
-    co-hosted services stay reachable. The policy is fixed when the sandbox is created: it applies only to a
-    sandbox the agent creates, never to a task sandbox borrowed from Resources.
-
-    ``tool_urls`` are the MCP grants the harness keeps; ``required_tool_urls`` are those of them the episode requires.
-    ``model_only`` blocks every tool host, so a required grant would fail only after the sandbox and the runtime
-    exist; it is refused here instead.
-
-    A configuration that cannot be enforced (an explicit provider policy as well, a provider without network
-    policies, an endpoint the sandbox cannot reach, or a required tool grant under ``model_only``) raises
-    ``AgentSeedRejectedError``, so the seed fails once with HTTP 422 instead of being retried; it is still a
-    ``ValueError``.
-    """
-    if network_access == "inherit":
-        return spec
-    provider_options = spec.provider_options or {}
-    if "network_policy" in provider_options:
-        raise AgentSeedRejectedError("Set network_access or sandbox_config.provider_options.network_policy, not both")
-    if network_access == "model_only" and required_tool_urls:
-        raise AgentSeedRejectedError(
-            "network_access model_only blocks the hosts of the required tool grants ("
-            + ", ".join(required_tool_urls)
-            + "); use model_and_tools"
-        )
-    urls = [model_base_url, *(tool_urls if network_access == "model_and_tools" else ())]
-    try:
-        policy = restricted_network_policy(provider.name, urls)
-    except ValueError as error:
-        raise AgentSeedRejectedError(str(error)) from error
-    return replace(spec, provider_options={**provider_options, "network_policy": policy})
 
 
 def sandbox_server_url(name: str, *, require_reachable: bool = False) -> str:

@@ -26,11 +26,3 @@ harbor_environment_server:
       # mini-SWE's seed install may take up to its sandbox_install_timeout_seconds (900 s); the server's default
       # allowance (300 s) would end a slow install, a full agent run and a long verifier as a task deadline.
       harness_setup_allowance_s: 900
-      # Under the providers' deny-all egress default, each task's sandbox reaches only the hosts its entry of the
-      # per-task allow-list names (a separate verifier only its grading hosts) and the host of the model server
-      # mini-SWE calls from inside the sandbox. Add a package mirror to `egress_extra_hosts`; a null
-      # `egress_allow_list` or `sandbox_model_server` drops that part. OpenSandbox and E2B only.
-      egress_allow_list: benchmarks/egress_allow_lists/terminal_bench_4.yaml
-      sandbox_model_server:
-        type: responses_api_models
-        name: policy_model

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from nemo_gym.utils.exception_inspection import bounded_text, explicit_causes
     from nemo_gym.utils.gym_commit import installed_gym_commit
     from nemo_gym.utils.http_deadline import get_within_deadline
-    from nemo_gym.utils.network_policy import load_egress_allow_list, reachable_host, task_egress_policy
+    from nemo_gym.utils.network_policy import reachable_host
     from nemo_gym.utils.path_utils import (
         aggregation_sources_path_for,
         failures_path_for,
@@ -54,12 +54,10 @@ _PUBLIC_API = {
     "installed_gym_commit": "gym_commit",
     "is_nemo_gym_fastapi_entrypoint": "server_process",
     "is_nemo_gym_fastapi_worker": "server_process",
-    "load_egress_allow_list": "network_policy",
     "materialized_path_for": "path_utils",
     "monotonic_timeout": "deadlines",
     "reachable_host": "network_policy",
     "resubmit_offset_path_for": "path_utils",
-    "task_egress_policy": "network_policy",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)
 __all__ = sorted(_PUBLIC_API)

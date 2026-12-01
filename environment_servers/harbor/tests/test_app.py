@@ -4253,9 +4253,6 @@ def test_server_config_holds_only_deployment_settings():
         "sandbox_ready_timeout_s",
         "sandbox_ttl_slack_s",
         "sandbox_provider_options",
-        "egress_allow_list",
-        "egress_extra_hosts",
-        "sandbox_model_server",
         "sandbox_metadata",
         "sandbox_resources_override",
         "gpu_sandbox_provider",
@@ -5886,87 +5883,3 @@ def test_an_episode_that_skips_token_capture_activates_the_agent_without_the_tra
     request = episode(task).model_copy(update={"skip_token_capture": skip_token_capture})
 
     assert server._agent_responses_path(request) == agent_path
-
-
-class TestTaskEgressPolicy:
-    """``egress_allow_list`` and ``sandbox_model_server`` as the egress policy of the sandboxes the server creates."""
-
-    @staticmethod
-    def _targets(spec: SandboxSpec) -> set[str]:
-        policy = spec.provider_options["network_policy"]
-        assert policy["defaultAction"] == "deny"
-        return {rule["target"] for rule in policy["egress"]}
-
-    @pytest.fixture
-    def server_and_task(self, tmp_path, monkeypatch):
-        server, task, _, _ = make_server(tmp_path, monkeypatch)
-        self.provider = "opensandbox"
-        monkeypatch.setattr(
-            "environment_servers.harbor.sandboxes.get_global_config_dict",
-            lambda: {"sandbox": {self.provider: {}}},
-        )
-        monkeypatch.setattr(
-            "environment_servers.harbor.sandboxes.get_server_url", {"policy_model": "http://10.0.0.7:8000"}.__getitem__
-        )
-        allow_list = tmp_path / "allow.yaml"
-        allow_list.write_text(
-            yaml.safe_dump(
-                {
-                    "version": 1,
-                    "all_tasks": [".github.com"],
-                    "tasks": {task.task_id: [".pypi.org"]},
-                    "grading": {"tasks": {task.task_id: ["golang.org"]}},
-                }
-            )
-        )
-        server.config.egress_allow_list = str(allow_list)
-        server.config.egress_extra_hosts = ["mirror.internal"]
-        server.config.sandbox_model_server = {"type": "responses_api_models", "name": "policy_model"}
-        server.config = type(server.config).model_validate(server.config.model_dump())
-        return server, task
-
-    def test_the_agent_reaches_its_tasks_hosts_and_the_model_server_and_a_verifier_its_grading_hosts(
-        self, server_and_task
-    ):
-        server, task = server_and_task
-        assert self._targets(server._sandbox_spec(task, "/app")) == {
-            "github.com",
-            "*.github.com",
-            "pypi.org",
-            "*.pypi.org",
-            "mirror.internal",
-            "10.0.0.7",
-        }
-        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier")
-        assert self._targets(verifier) == {"golang.org", "mirror.internal"}
-
-    def test_the_model_server_alone_limits_the_agent_and_leaves_a_verifier_to_the_provider(self, server_and_task):
-        server, task = server_and_task
-        server.config.egress_allow_list = None
-        server.config.egress_extra_hosts = []
-        assert self._targets(server._sandbox_spec(task, "/app")) == {"10.0.0.7"}
-        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier")
-        assert "network_policy" not in verifier.provider_options
-
-    def test_an_explicit_policy_wins(self, server_and_task):
-        server, task = server_and_task
-        explicit = {"defaultAction": "allow"}
-        server.config.sandbox_provider_options = {"network_policy": explicit}
-        assert server._sandbox_spec(task, "/app").provider_options["network_policy"] == explicit
-        server.config.sandbox_provider_options = {}
-        phase = {"defaultAction": "deny", "egress": []}
-        spec = server._sandbox_spec(task, None, role="verifier", network_policy=phase)
-        assert spec.provider_options["network_policy"] == phase
-
-    def test_a_provider_without_this_egress_policy_gets_none(self, server_and_task):
-        server, task = server_and_task
-        self.provider = "docker"
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
-
-    def test_a_model_server_the_sandbox_cannot_reach_is_refused(self, server_and_task, monkeypatch):
-        server, task = server_and_task
-        monkeypatch.setattr(
-            "environment_servers.harbor.sandboxes.get_server_url", lambda name: "http://127.0.0.1:8000"
-        )
-        with pytest.raises(ValueError, match="sandbox-reachable host"):
-            server._sandbox_spec(task, "/app")

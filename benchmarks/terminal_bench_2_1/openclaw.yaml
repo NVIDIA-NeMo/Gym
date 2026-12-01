@@ -17,15 +17,3 @@ openclaw_agent:
 
 # Eight rollouts per task, as on the resources-server path; `--num-repeats` replaces it.
 num_repeats: 8
-
-# Under the providers' deny-all egress default, each task's sandbox reaches only the hosts its entry of the per-task
-# allow-list names (a separate verifier only its grading hosts) and the host of the model server the harness calls
-# from inside the sandbox. Add a package mirror to `egress_extra_hosts`; a null `egress_allow_list` or
-# `sandbox_model_server` drops that part. OpenSandbox and E2B only.
-harbor_environment_server:
-  environment_servers:
-    harbor:
-      egress_allow_list: benchmarks/egress_allow_lists/terminal_bench_2_1.yaml
-      sandbox_model_server:
-        type: responses_api_models
-        name: policy_model

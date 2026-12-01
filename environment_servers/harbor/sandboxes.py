@@ -23,7 +23,6 @@ import shutil
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
-from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +35,8 @@ from environment_servers.harbor.overlay import HarborOverlayError
 from environment_servers.harbor.session import HarborSession, _task_sandbox_env, resolve_env_templates
 from environment_servers.harbor.users import _creation_user, _is_root
 from environment_servers.harbor.verifier import _verifier_image, _verifier_key, _verifier_runs_task_image
-from nemo_gym import PARENT_DIR
 from nemo_gym.agents import sandbox_server_url
-from nemo_gym.client import apply_rollout_prefix, get_server_url
+from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import get_global_config_dict, model_call_sampling_config
 from nemo_gym.core import (
     MODEL_SAMPLING_NULL,
@@ -83,19 +81,9 @@ from nemo_gym.sandbox import (
     service_gpus,
     service_resources,
 )
-from nemo_gym.utils import load_egress_allow_list, task_egress_policy
 
 
 LOGGER = logging.getLogger(__name__)
-
-# Providers that take the deny-by-default egress policy `task_egress_policy` builds.
-_EGRESS_POLICY_PROVIDERS = frozenset({"opensandbox", "e2b"})
-
-
-@cache
-def _egress_allow_list(path: str) -> dict[str, Any]:
-    return load_egress_allow_list(PARENT_DIR / path)
-
 
 # Added to `sandbox_ready_timeout_s` for this server's own deadline on a create. The provider caps its create
 # request at the ready timeout, so a pod that never schedules fails the request by then; the grace is room for
@@ -271,10 +259,6 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
-        elif "network_policy" not in provider_options:
-            task_policy = self._task_egress_policy(task, role, global_config_dict)
-            if task_policy is not None:
-                provider_options["network_policy"] = task_policy
         return SandboxSpec(
             image=image or task.image,
             ttl_s=ttl,
@@ -285,29 +269,6 @@ class HarborSandboxMixin:
             resources=resources,
             provider_options=provider_options,
             user=user,
-        )
-
-    def _task_egress_policy(
-        self, task: HarborTask, role: str, global_config_dict: Mapping[str, Any]
-    ) -> dict[str, object] | None:
-        """The egress policy from ``egress_allow_list`` and ``sandbox_model_server``; ``None`` when neither applies.
-
-        The task's hosts (its grading hosts for a separate verifier) and ``egress_extra_hosts`` are allowed, and for
-        every sandbox but a separate verifier's the model server's host. Only providers that take this egress policy
-        (OpenSandbox and E2B) get one. A model server the sandbox cannot reach raises ``ValueError``.
-        """
-        verifier = role == "verifier"
-        model_server = None if verifier else self.config.sandbox_model_server
-        if not (self.config.egress_allow_list or model_server):
-            return None
-        if self._task_provider_name(task, global_config_dict) not in _EGRESS_POLICY_PROVIDERS:
-            return None
-        return task_egress_policy(
-            _egress_allow_list(self.config.egress_allow_list) if self.config.egress_allow_list else None,
-            task.task_id,
-            grading=verifier,
-            extra_hosts=self.config.egress_extra_hosts,
-            server_urls=[get_server_url(model_server.name)] if model_server else (),
         )
 
     def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
