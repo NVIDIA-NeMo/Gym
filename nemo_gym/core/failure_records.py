@@ -20,6 +20,7 @@ Failure kinds live in ``nemo_gym.core.failure_kinds``; ``nemo_gym.core.failure_t
 import uuid
 from collections.abc import Mapping
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -104,6 +105,19 @@ class ModelFailureDetails(BaseModel):
 FailureDetails = SandboxFailureDetails | ModelFailureDetails
 
 
+class DeadlineDetails(BaseModel):
+    """The limit whose expiry the producer confirmed, with its optional measurements."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    limit: str | None = Field(default=None, min_length=1)
+    enforcer: str = Field(min_length=1)
+    evidence: Literal["internal", "external"]
+    configured_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    elapsed_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    fired_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
 class FailureEvent(BaseModel):
     """One observed failure: who observed it, what failed, and which failure caused it.
 
@@ -129,6 +143,7 @@ class FailureEvent(BaseModel):
     attempt_id: str | None = Field(default=None, max_length=128)
     stage: FailureStage | None = None
     http_status: int | None = Field(default=None, ge=100, le=599)
+    deadline: DeadlineDetails | None = None
     details: FailureDetails | None = None
     foreign_error: SdkErrorDetails | None = None
     cause_id: str | None = Field(default=None, max_length=128)

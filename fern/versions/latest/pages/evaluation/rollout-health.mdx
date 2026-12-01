@@ -367,18 +367,17 @@ Scope of this section:
 - Coverage is partial. Only the components listed below record timeout evidence. A rollout stopped by any other
   limit, or by a component that records none of these fields, is counted in `failed_without_signal` if it failed, and
   not at all if it landed.
-- It counts final outcomes. A rollout that timed out and then landed on a retry counts by its landed row, so the
-  earlier timed-out attempt is not counted.
-- Saved observability that keeps every failure event of a rollout, including attempts followed by a successful retry,
-  is follow-up work. These counts report final outcomes only and do not need to match it.
+- `timed_out` counts final rollout outcomes. A successful retry keeps its grade.
+- `observed_events` counts distinct confirmed deadline event IDs across final rows and the earlier attempts in
+  the failure sidecars. One event observed at several boundaries contributes once. Legacy flags carry no event ID.
 
 A rollout counts as timed out on one of two kinds of evidence:
 
-1. `typed`: a timeout record in the row's `timeouts` list. The component that enforces a limit attaches it to the
-   row; the operation records in `ng_trajectory` have no field for it. Each record has `event_id`, `limit`,
-   `enforcer`, `evidence` (`internal` or `external`), `configured_s`, `elapsed_s` and `fired_at`. A record listed
-   twice counts once by its `event_id`. An entry that is not a valid record is not evidence and is counted in
-   `invalid_events`. A typed record wins over a legacy signal.
+1. `typed`: the selected failure or its cause in `_ng_failure_events` carries a confirmed deadline. A scored
+   result can also name the failure kind that determined its grade. DeepSWE rows predating structured deadline
+   details retain the confirmed `deepswe:test_deadline` verifier event. The reader also accepts existing
+   `timeouts` lists and deduplicates both representations by origin event ID. A malformed entry in a `timeouts`
+   list counts in `invalid_events`. A typed record wins over a legacy signal.
 2. `legacy`: a field that a Gym component sets today when its own deadline fires. `by_limit` names it:
 
    | Signal | Set by |

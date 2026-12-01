@@ -38,7 +38,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
+
+from nemo_gym.core.failure_records import DeadlineDetails
+from nemo_gym.core.failure_transport import FailureReportRow
 
 
 if TYPE_CHECKING:
@@ -55,21 +58,10 @@ POLICY_MODEL_SERVER = "policy_model"
 Evidence = Literal["typed", "legacy"]
 
 
-class TimeoutEvent(BaseModel):
-    """One confirmed firing of one time limit, in the ``timeouts`` list of the rollout's row.
-
-    An event listed twice keeps its ``event_id``, so one firing counts once.
-    """
-
-    model_config = ConfigDict(extra="forbid")
+class TimeoutEvent(DeadlineDetails):
+    """A deadline with the origin event ID, also used to read existing row.timeouts entries."""
 
     event_id: str = Field(min_length=1)
-    limit: Optional[str] = Field(default=None, min_length=1)
-    enforcer: str = Field(min_length=1)
-    evidence: Literal["internal", "external"]
-    configured_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-    elapsed_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-    fired_at: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class LegacySignal(NamedTuple):
@@ -217,13 +209,13 @@ def read_rollout_timing(row: Mapping[str, Any], *, tool_boundary: str = "lifecyc
     policy_server = policy_server if isinstance(policy_server, str) and policy_server else POLICY_MODEL_SERVER
     policy_calls = [call for call in model_calls if _is_policy_call(call, policy_server)]
     other_calls = [call for call in model_calls if not _is_policy_call(call, policy_server)]
-    events, invalid_events = _timeout_events(row)
+    events, final, invalid_events = _deadline_evidence(row)
     speeds = (_tokens_per_s(call) for call in policy_calls)
     tool_spans = _tool_spans(trajectory, boundary=tool_boundary)
     elapsed_s = _number(row.get(ELAPSED_S_KEY))
     return RolloutTiming(
         failed=row.get("_ng_failure_class") is not None,
-        timed_out=classify_timeout(row),
+        timed_out=_classify_timeout(row, final),
         event_ids=tuple(event.event_id for event in events),
         invalid_events=invalid_events,
         elapsed_s=elapsed_s if elapsed_s and elapsed_s > 0 else None,
@@ -279,10 +271,44 @@ def _timeout_events(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], int]:
     return list(events.values()), invalid
 
 
+def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list[TimeoutEvent], int]:
+    """Collect distinct firings and separately select the deadline that determined this outcome."""
+    legacy, invalid = _timeout_events(row)
+    events = {event.event_id: event for event in legacy}
+    final = dict(events)
+    report = FailureReportRow.report(row)
+    selected = report.failure_id
+    causes = set()
+    while selected is not None and selected not in causes:
+        causes.add(selected)
+        selected = report.events[selected].cause_id
+    for event in report.events.values():
+        deadline = event.deadline
+        if deadline is None and (
+            event.failure_kind == "deepswe:test_deadline"
+            and event.boundary == "resources_server"
+            and event.stage == "verification"
+            and event.operation == "verify"
+        ):
+            # Older DeepSWE already recorded a confirmed in-sandbox deadline as a shared failure.
+            deadline = DeadlineDetails(limit="verifier_timeout_s", enforcer="deepswe", evidence="internal")
+        if deadline is None:
+            continue
+        observed = TimeoutEvent(event_id=event.event_id, **deadline.model_dump())
+        events[event.event_id] = observed
+        if event.event_id in causes or (not causes and row.get("failure_kind") == event.failure_kind):
+            final[event.event_id] = observed
+    return list(events.values()), list(final.values()), invalid
+
+
 def classify_timeout(row: Mapping[str, Any]) -> Optional[TimedOut]:
     """Why a rollout's record counts as timed out, or None: the one classifier for this section and the run timing
     table. A typed event wins over a legacy signal; of several events, the first one names the limit."""
-    events, _ = _timeout_events(row)
+    _, final, _ = _deadline_evidence(row)
+    return _classify_timeout(row, final)
+
+
+def _classify_timeout(row: Mapping[str, Any], events: list[TimeoutEvent]) -> Optional[TimedOut]:
     if events:
         return TimedOut("typed", events[0].limit, events[0].enforcer)
     for signal in LEGACY_TIMEOUT_SIGNALS:
@@ -411,6 +437,7 @@ class TimeoutsSection(BaseModel):
     by_limit: dict[str, int]
     by_enforcer: dict[str, int]
     events: int
+    observed_events: int
     invalid_events: int
     # Failures that no evidence ties to a time limit: not known to be timeouts, and not known not to be.
     failed_without_signal: int
@@ -427,7 +454,12 @@ def summarize_timeouts(timings: Iterable[RolloutTiming], attempts: Iterable[Roll
     """
     timings = list(timings)
     timed_out = [timing for timing in timings if timing.timed_out]
-    named = [timing.timed_out for timing in attempts if timing.timed_out]
+    observed_ids = {event_id for timing in timings for event_id in timing.event_ids}
+    named = []
+    for attempt in attempts:
+        observed_ids.update(attempt.event_ids)
+        if attempt.timed_out:
+            named.append(attempt.timed_out)
     by_limit = Counter(dict.fromkeys((t.limit or "unknown" for t in named), 0))
     by_limit.update(t.timed_out.limit or "unknown" for t in timed_out)
     by_enforcer = Counter(dict.fromkeys((t.enforcer for t in named if t.enforcer), 0))
@@ -441,6 +473,7 @@ def summarize_timeouts(timings: Iterable[RolloutTiming], attempts: Iterable[Roll
         by_limit=dict(sorted(by_limit.items())),
         by_enforcer=dict(sorted(by_enforcer.items())),
         events=sum(len(t.event_ids) for t in timed_out),
+        observed_events=len(observed_ids),
         invalid_events=sum(t.invalid_events for t in timings),
         failed_without_signal=sum(t.failed and not t.timed_out for t in timings),
         elapsed_s=_percentiles([t.elapsed_s for t in timed_out if t.elapsed_s], p50=50, p95=95),

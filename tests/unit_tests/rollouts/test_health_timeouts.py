@@ -94,6 +94,41 @@ def section(*rows: dict) -> dict:
 
 
 class TestEvidence:
+    def test_shared_verifier_deadline_counts_once_across_rows_and_retries(self) -> None:
+        kind = "deepswe:test_deadline"
+        observed = {
+            "event_id": "first",
+            "boundary": "resources_server",
+            "operation": "verify",
+            "stage": "verification",
+            "failure_kind": kind,
+        }
+        row = {"_ng_failure_events": {"first": observed}}
+        assert section(row)["timed_out"] == 0
+        assert section(row)["observed_events"] == 1
+        final = {**row, "failure_kind": kind, "evaluation_completed": True, "reward": 0.0}
+        assert section(final)["by_limit"] == {"verifier_timeout_s": 1}
+        both = {**final, "timeouts": [event("first", limit="verifier_timeout_s")]}
+        result = summarize_timeouts([read_rollout_timing(both)], [read_rollout_timing(final)])
+        assert (result.timed_out, result.events, result.observed_events) == (1, 1, 1)
+
+    def test_recovered_deadline_in_a_failed_row_is_only_an_observation(self) -> None:
+        row = {
+            "_ng_failure_id": "terminal",
+            "_ng_failure_events": {
+                "early": {
+                    "event_id": "early",
+                    "boundary": "agent",
+                    "failure_kind": "remote_agent:run_deadline",
+                    "deadline": {"limit": "wall", "enforcer": "agent", "evidence": "internal"},
+                },
+                "terminal": {"event_id": "terminal", "boundary": "agent", "failure_kind": "agent_route_failed"},
+            },
+        }
+        assert (section(row)["observed_events"], section(row)["timed_out"]) == (1, 0)
+        row["_ng_failure_events"]["terminal"]["cause_id"] = "early"
+        assert section(row)["timed_out"] == 1
+
     def test_a_typed_event_names_the_limit_and_its_enforcer(self) -> None:
         row = {"timeouts": [event(limit="default_episode_timeout_seconds")]}
 
