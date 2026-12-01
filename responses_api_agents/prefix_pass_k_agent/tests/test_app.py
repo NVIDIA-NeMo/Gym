@@ -1782,6 +1782,17 @@ def test_commit_rejection_diagnostics_are_bounded():
 # call goes to the server's `POST /<tool name>` on the seeded session.
 
 
+class TestSandboxReplayKeepsCapturedTextWhenAsked:
+    STEP = {"content": "Look first.", "tool_calls": [_call("a", "bash", '{"command": "ls"}')]}
+
+    @pytest.mark.parametrize("asked, content", [(True, "Look first."), (False, None)])
+    def test_the_assistant_turn_of_a_replayed_call(self, asked, content):
+        messages = []
+        agent = _bare_agent(replay_assistant_text=asked)
+        asyncio.run(agent._replay_step(FakeSandbox(_result(stdout="ok\n")), messages, self.STEP))
+        assert messages[0] == {"role": "assistant", "content": content, "tool_calls": self.STEP["tool_calls"]}
+
+
 class TestToolCallRequests:
     def test_every_named_call_in_order_with_decoded_arguments(self):
         calls = [
@@ -1803,9 +1814,10 @@ class FakeToolServer:
     """The resources server's tool endpoints: records each call, answers with `answer(name, arguments)`."""
 
     def __init__(self, answer=lambda name, arguments: f"{name} ok", status=200):
-        self.answer, self.status, self.calls = answer, status, []
+        self.answer, self.status, self.calls, self.resends = answer, status, [], []
 
-    async def post(self, server_name, url_path, json, cookies):
+    async def post(self, server_name, url_path, json, cookies, _resend_after_disconnect=True):
+        self.resends.append(_resend_after_disconnect)
         self.calls.append((server_name, url_path, json, cookies))
         body = self.answer(url_path.lstrip("/"), json).encode()
 
@@ -1875,6 +1887,84 @@ class TestResourcesServerReplay:
         asyncio.run(_tool_agent()._replay_step(_tools(), messages, step))
         assert messages[0]["content"] is None
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "seed_session",
+            "verify",
+            "close_session",
+            "aggregate_metrics",
+            "mcp",
+            "run",
+            "seed%5Fsession",
+            "verify/",
+            "../verify",
+            "a/../seed_session",
+            "verify?x=1",
+            "verify#",
+            "..",
+            "api search",
+        ],
+    )
+    def test_a_name_that_is_not_a_tools_is_answered_without_reaching_the_server(self, name):
+        server, messages = FakeToolServer(), []
+        step = {"tool_calls": [_call("a", name, "{}"), _call("b", "api_search", '{"query": "x"}')]}
+        asyncio.run(_tool_agent()._replay_step(_tools(server), messages, step))
+        # Only the tool is sent; the refused call still gets its tool turn, so the transcript stays well formed.
+        assert [c[1] for c in server.calls] == ["/api_search"]
+        assert messages[1:] == [
+            {"role": "tool", "tool_call_id": "a", "content": f"Tool {name!r} does not exist."},
+            {"role": "tool", "tool_call_id": "b", "content": "api_search ok"},
+        ]
+
+    def test_a_tool_call_is_never_resent_after_a_disconnect(self):
+        server = FakeToolServer()
+        asyncio.run(_tools(server).call("api_search", {"query": "x"}))
+        assert server.resends == [False]
+
+    @pytest.mark.parametrize("drop_first", [True, False])
+    def test_a_call_dropped_after_it_ran_runs_once_and_aborts_the_attempt(self, drop_first):
+        """Through the real client: the server changes state, then drops the connection without answering."""
+        from aiohttp import web
+        from omegaconf import OmegaConf
+
+        from nemo_gym.client.server_client import ServerClient
+        from nemo_gym.config.config_types import BaseServerConfig
+
+        count = 0
+
+        async def increment(request):
+            nonlocal count
+            count += 1
+            if drop_first and count == 1:
+                request.transport.close()
+            return web.Response(text=f"count={count}")
+
+        async def scenario():
+            app = web.Application()
+            app.router.add_post("/increment", increment)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            client = ServerClient(
+                head_server_config=BaseServerConfig(host="127.0.0.1", port=1), global_config_dict=OmegaConf.create({})
+            )
+            client._server_base_urls["rs"] = f"http://127.0.0.1:{port}"
+            try:
+                return await _tools(client).call("increment", {})
+            finally:
+                await runner.cleanup()
+
+        if drop_first:
+            with pytest.raises(AGENT.SandboxExecError) as error:
+                asyncio.run(scenario())
+            assert error.value.failure_kind == AGENT.TRANSPORT_PEER_DROP
+        else:
+            assert asyncio.run(scenario()) == "count=1"
+        assert count == 1
+
     @pytest.mark.parametrize("status", [404, 500])
     def test_a_call_the_server_fails_to_answer_aborts_the_attempt(self, status):
         step = {"tool_calls": [_call("a", "api_search", '{"query": "x"}')]}
@@ -1918,6 +2008,15 @@ class TestResourcesServerCandidate:
         with pytest.raises(ValueError, match="prefix_pass_k.max_forwards"):
             self._run(_tool_agent(), {"target_turn": 1, "prefix": []}, [])
 
+    @pytest.mark.parametrize("budget", [1.9, "many", [2]])
+    def test_a_row_budget_that_is_not_an_integer_is_refused_not_truncated(self, budget):
+        with pytest.raises(ValueError, match="prefix_pass_k.max_forwards must be an integer"):
+            self._run(_tool_agent(), {"target_turn": 1, "max_forwards": budget, "prefix": []}, [])
+
+    def test_a_whole_number_row_budget_is_taken_as_the_config_field_would_take_it(self):
+        stats, _ = self._run(_tool_agent(), {"target_turn": 1, "max_forwards": 2.0, "prefix": []}, [({}, "stop")])
+        assert stats["max_forwards"] == 2
+
 
 class TestGoldCheckReplaysTheSuffix:
     def test_target_then_suffix_run_and_the_model_is_never_called(self):
@@ -1946,18 +2045,21 @@ class TestGoldCheckReplaysTheSuffix:
 
 
 class TestResourcesServerRun:
-    def test_no_sandbox_or_git_step_and_verify_sees_the_seeded_session(self, monkeypatch):
+    def _run(self, monkeypatch, *, responses_error=None, seed_headers=None, close_error=None):
         agent = _tool_agent(resources_server=SimpleNamespace(name="rs"), commit_worktree=False, offline=False)
-        posted = []
+        posted = self.posted = []
 
         class Seeded:
             cookies = {"session": "seeded"}
+            headers = seed_headers or {}
 
             async def json(self):
                 return {}
 
         async def post(server_name, url_path, json, cookies):
-            posted.append((url_path, cookies))
+            posted.append((url_path, cookies, json))
+            if url_path == "/close_session" and close_error is not None:
+                raise close_error
             return json | {"reward": 1.0} if url_path == "/verify" else Seeded()
 
         async def must_not_run(*args, **kwargs):
@@ -1966,6 +2068,8 @@ class TestResourcesServerRun:
         async def responses(request, params):
             assert isinstance(agent._session_id_to_sandbox["s"], AGENT.ResourcesServerTools)
             assert agent._session_id_to_sandbox["s"].cookies == {"session": "seeded"}
+            if responses_error is not None:
+                raise responses_error
             agent._session_id_to_stats["s"] = {"forwards": 1, "exec_errors": 0}
             return TestSandboxIsReleasedOnEveryExit._response()
 
@@ -1979,16 +2083,57 @@ class TestResourcesServerRun:
             object.__setattr__(agent, name, must_not_run)
         object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
         object.__setattr__(agent, "responses", responses)
+        object.__setattr__(agent, "rollout_id_from_run", lambda body: "rollout-7")
         monkeypatch.setattr(AGENT, "raise_for_status", ok)
         monkeypatch.setattr(AGENT, "get_response_json", as_json)
         body = AGENT.PrefixPassKRunRequest.model_validate(
             {"responses_create_params": {"input": [{"role": "user", "content": "task"}]}}
         )
         request = SimpleNamespace(cookies={}, session={AGENT.SESSION_ID_KEY: "s"}, state=SimpleNamespace())
-        result = asyncio.run(agent.run(request, body))
+        try:
+            result = asyncio.run(agent.run(request, body))
+        finally:
+            assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
+        return result, posted
+
+    # The seed reply names the session it bound to the cookie.
+    NAMED = {"x-ng-checkpoint-resources-session-id": "rs-session-1"}
+    CLOSE = (
+        "/close_session",
+        {"session": "seeded"},
+        {"resources_session_id": "rs-session-1", "episode_id": {"rollout_id": "rollout-7", "attempt": 0}},
+    )
+
+    def test_no_sandbox_or_git_step_and_verify_sees_the_seeded_session(self, monkeypatch):
+        result, posted = self._run(monkeypatch, seed_headers=self.NAMED)
         assert (result.reward, result.forwards) == (1.0, 1)
-        assert posted == [("/seed_session", {}), ("/verify", {"session": "seeded"})]
-        assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
+        # /verify released the session, so nothing is closed after it.
+        assert [(path, cookies) for path, cookies, _ in posted] == [
+            ("/seed_session", {}),
+            ("/verify", {"session": "seeded"}),
+        ]
+
+    @pytest.mark.parametrize("error", [RuntimeError("model down"), asyncio.CancelledError()])
+    def test_an_attempt_that_never_reaches_verify_closes_its_session(self, monkeypatch, error):
+        with pytest.raises(type(error)):
+            self._run(monkeypatch, responses_error=error, seed_headers=self.NAMED)
+        assert [path for path, _, _ in self.posted] == ["/seed_session", "/close_session"]
+        assert self.posted[-1] == self.CLOSE
+
+    def test_a_session_the_seed_reply_did_not_name_cannot_be_closed(self, monkeypatch):
+        with pytest.raises(RuntimeError):
+            self._run(monkeypatch, responses_error=RuntimeError("model down"))
+        assert [path for path, _, _ in self.posted] == ["/seed_session"]
+
+    def test_a_failed_close_does_not_replace_the_error_that_ended_the_attempt(self, monkeypatch):
+        with pytest.raises(RuntimeError, match="model down"):
+            self._run(
+                monkeypatch,
+                responses_error=RuntimeError("model down"),
+                seed_headers=self.NAMED,
+                close_error=ConnectionError("resources server gone"),
+            )
+        assert self.posted[-1] == self.CLOSE
 
 
 def _executor_config(**overrides):
