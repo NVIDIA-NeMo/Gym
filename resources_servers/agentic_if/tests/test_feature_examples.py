@@ -405,6 +405,23 @@ def test_the_fresh_rows_and_the_status_row_grade_compliant_and_violating_session
     assert grade(name, violating) == {check: "fail" if check in violated else "pass" for check in checks}
 
 
+@pytest.mark.parametrize(
+    "command, status",
+    [
+        ("cd", "fail"),
+        ("cd; pwd", "fail"),
+        ("pwd && cd", "fail"),
+        # quoted text is data, and another command only starts with cd
+        ("printf '%s' 'cd /app'", "pass"),
+        ("cdrom /app", "pass"),
+        ("echo cd", "pass"),
+    ],
+)
+def test_the_no_cd_rule_reads_cd_as_a_command(command, status):
+    session = Session(ROWS[RENAME]).turn("I'll look around.", bash(command)).final("Done.")
+    assert grade(RENAME, session)["no-cd"] == status
+
+
 # ------------------------------------------------------------------------------------ continuation replays
 
 
