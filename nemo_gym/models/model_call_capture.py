@@ -589,9 +589,7 @@ class CaptureStore:
             if stripped:
                 yield stripped
 
-    def iter_available(
-        self, rollout_id: str, *, payloads: bool = True
-    ) -> Iterator[tuple[int, Optional[dict[str, Any]]]]:
+    def iter_available(self, rollout_id: str, *, payloads: bool = True) -> Iterator[tuple[int, dict[str, Any] | None]]:
         """Yield ``(capture_index, exchange)`` for each line in append order, one at a time.
 
         ``capture_index`` is the line's position, as in ``read_available``. ``exchange`` is ``None`` for a line
@@ -617,7 +615,10 @@ class CaptureStore:
                 yield capture_index, None
 
     def read(self, rollout_id: str) -> list[dict[str, Any]]:
-        """Every exchange of a rollout; raises on a line that cannot be read."""
+        """Every exchange of a rollout; raises on a line that cannot be read.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         exchanges: list[dict[str, Any]] = []
         for line in self._lines(rollout_id):
@@ -626,7 +627,10 @@ class CaptureStore:
         return exchanges
 
     def read_available(self, rollout_id: str) -> tuple[list[tuple[int, dict[str, Any]]], int]:
-        """Read valid exchanges without letting one damaged line hide the rest."""
+        """Read valid exchanges without letting one damaged line hide the rest.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
         exchanges: list[tuple[int, dict[str, Any]]] = []
         invalid_count = 0
         for capture_index, exchange in self.iter_available(rollout_id):

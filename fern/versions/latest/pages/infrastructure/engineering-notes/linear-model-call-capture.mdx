@@ -59,6 +59,15 @@ fsynced and renamed, together with their directories, before the line that names
 leaves an unreferenced blob, which is harmless. A writer killed in the middle of an append leaves a partial last
 line; the next append, in either format, ends that line first, so only it is lost and no later line extends it.
 
+**Files on shared storage.** Each new image of a rollout costs one blob file: a create, an fsync and a rename, plus
+one directory fsync per line that adds images. An image already written costs one stat. On the `61-0` capture below
+that is 128 blob files for 211 calls, in place of 25.9 GB of repeated requests. Deleting a rollout's capture removes
+its blob directory file by file.
+
+**Writer memory.** A writer remembers the last 6 calls of up to 1,024 rollouts: 16 bytes per history item of each.
+A model-server process that writes more rollouts at once forgets some while they are still active; their later
+lines are stored in full, and the writer logs it once.
+
 ## Readers
 
 `CaptureStore.read()` and `read_available()` return full exchanges from either format, line by line, so a file may

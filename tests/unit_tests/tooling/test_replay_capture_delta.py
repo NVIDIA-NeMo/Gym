@@ -78,3 +78,10 @@ def test_convert_refuses_a_capture_already_in_the_delta_format(tmp_path: Path) -
 
     with pytest.raises(ValueError, match="already in the delta format"):
         replay_capture_delta.convert(tmp_path / "delta" / "4-0.capture.jsonl", tmp_path / "again")
+
+
+def test_the_command_reports_a_wrong_input_without_a_traceback(tmp_path: Path, capsys) -> None:
+    missing = tmp_path / "9-0.capture.jsonl"
+
+    assert replay_capture_delta.main(["convert", str(missing), "--out-dir", str(tmp_path / "delta")]) == 2
+    assert capsys.readouterr().err.startswith("error: ")

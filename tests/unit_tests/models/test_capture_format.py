@@ -234,6 +234,39 @@ def test_a_rollout_id_cannot_name_the_capture_directory(tmp_path: Path, rollout_
         store.delete(rollout_id)
 
 
+def test_a_rollout_forgotten_while_still_writing_is_logged_once(tmp_path: Path, monkeypatch, caplog) -> None:
+    monkeypatch.setattr("nemo_gym.models.capture_format._RECENT_ROLLOUTS", 2)
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = _session(calls=2, compact_at=None)
+    expected = {}
+    for rollout_id in ("0-0", "1-0", "2-0", "0-0", "1-0"):  # 0-0 and 1-0 are forgotten, then write again
+        index = 0 if rollout_id not in expected else 1
+        expected.setdefault(rollout_id, []).append(orjson.loads(orjson.dumps(exchanges[index])))
+        store.record(rollout_id, exchanges[index])
+
+    assert [record.getMessage() for record in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert "forgot rollout 0-0" in caplog.records[0].getMessage()
+    assert {rollout_id: store.read(rollout_id) for rollout_id in expected} == expected
+
+
+def test_a_blob_read_that_fails_once_is_retried(tmp_path: Path, monkeypatch) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _session(calls=4, compact_at=None))
+    real_read_bytes = Path.read_bytes
+    failures = []
+
+    def flaky_read_bytes(path: Path) -> bytes:
+        if path.parent == store.blob_dir_for("0-0") and not failures:
+            failures.append(path)
+            raise OSError(5, "Input/output error")
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read_bytes)
+
+    assert store.read_available("0-0") == (list(enumerate(expected)), 0)
+    assert len(failures) == 1
+
+
 def test_an_unknown_capture_format_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="zstd"):
         CaptureStore(tmp_path, capture_format="zstd")

@@ -142,7 +142,12 @@ def main(argv: list[str] | None = None) -> int:
     convert_parser.add_argument("source", type=Path, help="A <rollout_id>.capture.jsonl file in the full format.")
     convert_parser.add_argument("--out-dir", type=Path, required=True, help="Where to write the delta capture.")
     args = parser.parse_args(argv)
-    report = convert(args.source, args.out_dir)
+    try:
+        report = convert(args.source, args.out_dir)
+    except (OSError, ValueError) as error:
+        # A wrong input path or file, not a fault of the format: say what to fix, without a traceback.
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     print(json.dumps(report, indent=2))
     return 0 if report["mismatch_count"] == 0 else 1
 
