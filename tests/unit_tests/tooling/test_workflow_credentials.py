@@ -232,7 +232,7 @@ def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
     job = membership["jobs"]["validate-codeowners-membership"]
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
-        "@7cd170039b236e6a92d5cfe8307c077f8c81c84a"
+        "@cac9f0e66fbc558b010c470f1d5eddff2fc8d349"
     )
     assert job["with"] == {"membership_app_id": "${{ vars.GYM_PR_APP_ID }}"}
     assert job["secrets"] == {
