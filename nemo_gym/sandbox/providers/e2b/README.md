@@ -246,11 +246,11 @@ E2B supplies the remote sandbox isolation boundary; a custom gateway's operator 
 deployment and security posture. The shipped config keeps `secure: true`, which protects the
 sandbox envd service with an access token.
 
-Outbound internet access is denied by default (`create.allow_internet_access: false`), except to the
-hosts `create.network_rule` allows: under `model_only`, the default, the run's model servers and
-`create.allowed_hosts`. Set
-`create.allow_internet_access: true` for workloads that require unrestricted egress, or allow
-specific destinations with `create.network` or a per-sandbox `provider_options.network_policy`.
+Outbound access is denied by default, except to the hosts `create.network_rule` allows: under
+`model_only`, the default, the run's model servers and `create.allowed_hosts`. Set
+`create.network_rule: inherit` for workloads that require unrestricted egress, which leaves egress to
+`create.allow_internet_access` (`true`), or allow specific destinations with `create.allowed_hosts`, a
+`create.network` of your own or a per-sandbox `provider_options.network_policy`.
 Values in `SandboxSpec.env` are injected into the remote sandbox, so pass only secrets that the
 workload needs. Keep E2B API credentials in the provider connection config or host environment,
 not in `SandboxSpec.env`.

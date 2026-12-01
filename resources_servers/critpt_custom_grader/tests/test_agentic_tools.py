@@ -440,8 +440,12 @@ async def test_command_that_outgrows_one_exec_argument_is_repairable(make_sessio
             {"network_policy": {"defaultAction": "deny", "egress": [{"action": "allow", "target": "*"}]}},
         ),
         ({"e2b": {"create": {"allow_internet_access": True}}}, {}),
-        ({"e2b": {"create": {"allow_internet_access": False, "network": {"allow_out": ["192.0.2.10"]}}}}, {}),
-        ({"e2b": {"create": {"allow_internet_access": False, "custom_extension_params": {"cache": "all"}}}}, {}),
+        # The default rule, model_only, still reaches the model servers.
+        ({"e2b": {"create": {"allow_internet_access": False}}}, {}),
+        ({"e2b": {"create": {"network_rule": "inherit"}}}, {}),
+        ({"e2b": {"create": {"network_rule": "no_network", "allowed_hosts": ["192.0.2.10"]}}}, {}),
+        ({"e2b": {"create": {"network_rule": "no_network", "network": {"allow_out": ["192.0.2.10"]}}}}, {}),
+        ({"e2b": {"create": {"network_rule": "no_network", "custom_extension_params": {"cache": "all"}}}}, {}),
     ],
 )
 def test_egress_enabled_or_unverified_provider_is_rejected(api, provider, options):
@@ -470,7 +474,8 @@ async def test_output_budget_stops_flood_and_session_remains_usable(make_session
     [
         ({"docker": {"create": {"network": "none"}}}, {}),
         ({"opensandbox": {}}, {"network_policy": {"defaultAction": "deny", "egress": []}}),
-        ({"e2b": {"create": {"allow_internet_access": False}}}, {}),
+        ({"e2b": {"create": {"network_rule": "no_network"}}}, {}),
+        ({"e2b": {"create": {"network_rule": "inherit", "allow_internet_access": False}}}, {}),
     ],
 )
 def test_explicit_offline_providers_are_accepted(api, monkeypatch, tmp_path, provider, options):

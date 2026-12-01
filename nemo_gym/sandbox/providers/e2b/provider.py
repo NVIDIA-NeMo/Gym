@@ -427,12 +427,13 @@ class E2BCreateConfig:
     # declares. A sandbox whose hook cannot be written is killed and the create fails. False, the default, leaves
     # login shells as the template has them.
     restore_login_env: bool = field(default=False, kw_only=True)
-    # Deny all outbound egress by default; set True to allow unrestricted internet access.
-    allow_internet_access: bool = False
-    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy, applied
-    # when ``allow_internet_access`` is false and ``network`` is unset. ``model_only``, the default, allows the
-    # hosts of the run's model servers and ``allowed_hosts``; ``no_network`` and ``hosts_only`` allow only
-    # ``allowed_hosts``; ``inherit`` adds nothing.
+    # E2B's own switch for outbound access. It applies only where ``network_rule`` does not: under ``inherit``, or
+    # beside a ``network`` of your own.
+    allow_internet_access: bool = True
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and
+    # ``allowed_hosts``; ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` leaves egress
+    # to ``allow_internet_access``. A ``network`` of your own (below) is used as written in place of the rule.
     network_rule: NetworkRule = field(default="model_only", kw_only=True)
     allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
     secure: bool = True
@@ -847,12 +848,11 @@ class E2BProvider:
             kwargs["network"] = {key: list(rules) for key, rules in self._create.network.items()}
         # A sandbox's own network policy overrides the provider-wide default.
         network_policy = (spec.provider_options or {}).get("network_policy")
-        if network_policy is None and not self._create.allow_internet_access and not self._create.network:
-            # No policy of its own: ``create.network_rule`` applies. An operator's own create.network is left as
-            # written, and a rule that allows no host keeps the plain deny-all of allow_internet_access.
-            rule = self._create.network_rule
-            if hosts := default_network_hosts(rule, self._create.allowed_hosts):
-                network_policy = self.network_options(rule, hosts, {})["network_policy"]
+        rule = self._create.network_rule
+        if network_policy is None and rule != "inherit" and not self._create.network:
+            # No policy of its own: ``create.network_rule`` applies, in place of ``allow_internet_access``.
+            hosts = default_network_hosts(rule, self._create.allowed_hosts)
+            network_policy = self.network_options(rule, hosts, {})["network_policy"]
         if network_policy is not None:
             if self._create.network and not self._warned_network_replaced:
                 self._warned_network_replaced = True

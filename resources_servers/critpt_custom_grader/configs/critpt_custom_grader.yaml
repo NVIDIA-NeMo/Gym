@@ -17,7 +17,7 @@ critpt_custom_grader:
       sandbox_provider: sandbox
       # Network isolation is the provider's job, not the grader's: the candidate sandbox runs untrusted code, so the
       # provider configuration must block its egress. docker: sandbox.docker.create.network: none; e2b:
-      # sandbox.e2b.create.allow_internet_access: false; daytona: sandbox.daytona.create.network_block_all: true;
+      # sandbox.e2b.create.network_rule: no_network; daytona: sandbox.daytona.create.network_block_all: true;
       # OpenSandbox: a deny-by-default network_policy in sandbox_spec.provider_options (an OpenSandbox key that
       # daytona, e2b and openshell reject). apptainer and enroot have no egress setting; local has no isolation at
       # all and suits trusted inputs only.
