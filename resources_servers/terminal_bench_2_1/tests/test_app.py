@@ -883,3 +883,48 @@ async def test_scored_task_failure_carries_no_failure_outcome_decision(tmp_path:
 def test_verifier_outcome_policy_rejects_actions_it_cannot_execute(action: str) -> None:
     with pytest.raises(ValueError, match="only retry and count_as_zero"):
         TerminalBench21OutcomePolicyConfig(default_action=action)
+
+
+async def test_create_sandbox_applies_the_tasks_egress_allow_list(monkeypatch, tmp_path: Path) -> None:
+    allow_list = tmp_path / "allow.yaml"
+    allow_list.write_text("version: 1\nall_tasks: [.github.com]\ntasks:\n  test-task: [.pypi.org]\n")
+    sandbox = AsyncMock()
+    sandbox.start_with_setup = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
+    monkeypatch.setattr(terminal_bench_app, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(terminal_bench_app, "resolve_provider_config", lambda *_: MagicMock())
+    monkeypatch.setattr(terminal_bench_app, "resolve_provider_metadata", lambda *_: {})
+    server = TerminalBench21ResourcesServer(
+        config=TerminalBench21ResourcesServerConfig(
+            sandbox_provider="test",
+            sandbox_config={},
+            egress_allow_list=str(allow_list),
+            egress_extra_hosts=["model.internal"],
+            host="",
+            port=0,
+            entrypoint="",
+            name="terminal_bench_2_1_resources_server",
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+
+    async def spec_for(task_name: str):
+        sandbox.start_with_setup.reset_mock()
+        await server._create_sandbox(
+            TerminalBench21SeedSessionRequest(
+                task_name=task_name, docker_image="image:latest", task_folder=str(tmp_path)
+            )
+        )
+        return sandbox.start_with_setup.call_args.args[0]
+
+    policy = (await spec_for("terminal-bench/test-task")).provider_options["network_policy"]
+    assert policy["defaultAction"] == "deny"
+    assert {rule["target"] for rule in policy["egress"]} == {
+        "github.com",
+        "*.github.com",
+        "pypi.org",
+        "*.pypi.org",
+        "model.internal",
+    }
+    unlisted = (await spec_for("terminal-bench/other")).provider_options["network_policy"]
+    assert {rule["target"] for rule in unlisted["egress"]} == {"github.com", "*.github.com", "model.internal"}

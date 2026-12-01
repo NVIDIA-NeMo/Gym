@@ -200,6 +200,26 @@ sandbox_config:
           target: "*.internal.example.com"   # the hosts the harness itself must reach
 ```
 
+### Per-task allow-lists for benchmarks
+
+Benchmarks whose tasks need the network (package indexes, upstream docs) ship a per-task allow-list under
+`benchmarks/egress_allow_lists/`, built from the hosts each task reached in historical runs. A
+`.example.com` entry opens `example.com` and every subdomain. Point a server's `egress_allow_list` at the file and
+each task's sandbox then reaches only its own hosts, plus the exact hosts in `egress_extra_hosts`. Add the model
+server and package mirror there when the agent runs inside the sandbox, because the lists leave those out.
+
+| Benchmark | Egress | Setting |
+|-----------|--------|---------|
+| Terminal-Bench 2.1 | per-task allow-list | `terminal_bench_2_1` resources server, `egress_allow_list`, `egress_extra_hosts` |
+| Terminal-Bench 4 | per-task allow-list; a separate verifier reaches only its grading hosts | `terminal_bench_4` resources server, `environment.egress_allow_list`, `environment.egress_extra_hosts` |
+| DeepSWE | deny-all, plus the model server | `enforce_agent_no_network` |
+| AutomationBench | none needed (no sandbox) | |
+| SWEep, Agent's Last Exam, PosttrainBench, ProgramBench | lists vendored for when those benchmarks land | |
+
+An explicit `provider_options.network_policy` or a task's `no-network` mode wins over the list. A task with no entry reaches only the
+file's `all_tasks` hosts and `egress_extra_hosts`. Only HTTP on port 80 and HTTPS on port 443 match by name on the
+Model Factory sandbox proxy; other ports need an IP rule.
+
 To omit the egress policy on a deployment without an egress sidecar (or when unrestricted egress
 is explicitly required), set `sandbox.opensandbox.create.network_policy: null`.
 

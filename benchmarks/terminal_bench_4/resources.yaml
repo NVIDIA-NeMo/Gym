@@ -22,6 +22,11 @@ terminal_bench_4:
         sandbox_provider_options:
           resource_requests: limits
         compose_image_configs: benchmarks/terminal_bench_4/compose-images.json
+        # Each task's sandbox reaches only the hosts its entry of this per-task allow-list names, and a separate
+        # verifier only its grading hosts. Add the model server's host (and your package mirror) to
+        # egress_extra_hosts when the agent runs inside the sandbox; null keeps the provider's default egress policy.
+        egress_allow_list: benchmarks/egress_allow_lists/terminal_bench_4.yaml
+        egress_extra_hosts: []
         # Non-root services cannot edit /etc/hosts or su; null drops the image's
         # explicit user. See the resources server README.
         compose_service_overrides:

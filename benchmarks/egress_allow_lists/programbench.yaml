@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Vendored unchanged from the Model Factory forge repository:
+#   pyforge/data-workspace/eval-common/poolside/eval_common/harbor/allow_lists/programbench.yaml.yaml
+#   revision 2fa91fb7e288eabff4cfed39bfc85324ead7b086 (main, 2026-11-30)
+# Format and semantics: nemo_gym/utils/egress_allow_list.py. Original header follows.
+#
+# Hosts each task's grading reaches under `grading_allow_list` or `per_phase_allow_list`, beyond internal_only: what
+# its verifier sandbox reached in oracle runs. The grading lists of the 2026-11-26 egress allow-list report (runs
+# 2026-10-15 to 11-25), less the model and CodeArtifact hosts internal_only already allows. The report's package-cache
+# addresses are left out because sandboxes reach the cache through the registry names. Tasks that reach nothing else
+# have no entry.
+version: 1
+grading:
+  tasks:
+    alecthomas--chroma.8d04def: [.go.dev, .golang.org, .google.com]
+    antonmedv--fx.86d0d34: [.golang.org]
+    antonmedv--walk.bf802ef: [.golang.org]
+    ast-grep--ast-grep.dde0fe0: [.rust-lang.org]
+    astaxie--bat.17d1080: [.badssl.com, .example.com, .example.org, .httpbin.org]
+    axodotdev--oranda.27d60c7: [.axo.dev, .axodotdev.host, .example.com, .github.com, .githubusercontent.com, .rust-lang.org]
+    bensadeh--tailspin.6278437: [.rust-lang.org]
+    blake3-team--blake3.15e83a5: [.crates.io]
+    canop--broot.d6c798e: [.crates.io]
+    cheat--cheat.b8098dc: [.github.com]
+    chmln--handlr.90e78ba: [.ubuntu.com]
+    cordx56--rustowl.655bc5c: [.crates.io, .github.com, .githubusercontent.com, .rust-lang.org]
+    cweill--gotests.2a672c5: [.golang.org]
+    dalance--amber.69a0f52: [.crates.io]
+    direnv--direnv.02040c7: [.example.com, .httpbin.org]
+    drew-alleman--datasurgeon.d257cee: [.githubusercontent.com]
+    ducaale--xh.4a6e44f: [.badssl.com, .httpbin.org]
+    duckdb--duckdb.bdb65ec: [.duckdb.org, .evil.com, .example.com]
+    eliukblau--pixterm.1a93fd5: [.badssl.com, .example.com, .httpbin.org]
+    epistates--treemd.825c6dd: [.ubuntu.com]
+    eradman--entr.8e2e8b4: [.ubuntu.com]
+    filosottile--age.706dfc1: [.golang.org]
+    foriequal0--git-trim.07c2f50: [.example.com, .github.com]
+    go-critic--go-critic.9aea378: [.golang.org]
+    guumaster--hostctl.d6d9699: [.example.com, .githubusercontent.com]
+    hairyhenderson--gomplate.05eb3aa: [.example.com]
+    halitechallenge--halite.822cfb6: [.crates.io]
+    hatoo--oha.8dc6349: [.badssl.com, .example.com, .example.org, .google.com, .httpbin.org]
+    hooklift--gowsdl.2a06cec: [.badssl.com, .example.com, .example.org, .httpbin.org]
+    hush-shell--hush.560c33a: [.crates.io]
+    incu6us--goimports-reviser.81bd549: [.golang.org]
+    isona--dirble.e2dea9f: [.example.com, .example.org, .httpbin.org, .postman-echo.com, .valid1.com]
+    jesseduffield--lazygit.1d0db51: [.example.com, .github.com, .golang.org]
+    jgm--pandoc.5caad90: [.example.com, .ubuntu.com, .zotero.org]
+    jhspetersson--fselect.c3559ca: [.ubuntu.com]
+    kisielk--errcheck.dacab89: [.golang.org]
+    ksxgithub--parallel-disk-usage.96978ed: [.rust-lang.org]
+    kyoh86--richgo.313114f: [.golang.org]
+    mkj--dropbear.75f699b: [.ubuntu.com]
+    nikolassv--bartib.6b9b5ce: [.ubuntu.com]
+    nukesor--pueue.8b9d6fe: [.crates.io]
+    nuta--nsh.bdd0702: [.ubuntu.com]
+    ogham--dog.721440b: [.badssl.com, .cloudflare-dns.com, .dns.google, .httpbin.org]
+    orf--gping.26eb5b9: [.ubuntu.com]
+    osgeo--gdal.0847f12: [.ubuntu.com]
+    pier-cli--pier.5e1bde9: [.rust-lang.org]
+    raviqqe--muffet.a882908: [.example.com]
+    rochacbruno--marmite.7d4bc2d: [.codeberg.org, .example.com, .github.com, .gitlab.com, .picsum.photos, .rust-lang.org]
+    rs--curlie.5dfcbb1: [.example.com, .httpbin.org]
+    rs--jplot.2a54bcc: [.example.com, .golang.org]
+    rust-embedded--svd2rust.1760b5e: [.crates.io, .github.com, .githubusercontent.com, stm32-rs.github.io]
+    rvben--rumdl.2d75c4d: [.open-vsx.org, .rust-lang.org, .visualstudio.com]
+    segmentio--chamber.5f93f5f: [.golang.org, chamber-test.s3.us-east-1.amazonaws.com]
+    sharkdp--hexyl.2e26437: [.crates.io]
+    simeg--eureka.df3796c: [.example.com, .ubuntu.com]
+    skeema--skeema.6a76243: [.ubuntu.com]
+    sstadick--hck.b66c751: [.rust-lang.org]
+    stranger6667--jsonschema.d52e881: [.badssl.com]
+    thezoraiz--ascii-image-converter.d05a757: [.httpbin.org]
+    tomarrell--wrapcheck.c058da1: [.golang.org]
+    tree-sitter--tree-sitter.5e23cca: [.github.com, .githubusercontent.com, .nodesource.com, .ubuntu.com]
+    tstack--lnav.ee34494: [.regex101.com]
+    typst--typst.88356d0: [.typst.org]
+    unhappychoice--gittype.34b72d0: [.github.com, .ossinsight.io]
+    wfxr--csview.8ac4de0: [.rust-lang.org]
+    y2z--monolith.8702e66: [.blackberry.com, .example.com, .example.org, .good.com, .httpbin.org, .mirnews.com, .notexample.com, .other-domain.com, .other.net, .trusted.com, fonts.googleapis.com]
+    yassinebridi--serpl.c48a9d7: [.rust-lang.org]
+    yoav-lavi--melody.f4af9b4: [.rust-lang.org]
+    zk-org--zk.10d93d5: [.ubuntu.com]

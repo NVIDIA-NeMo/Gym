@@ -180,3 +180,40 @@ async def test_a_capability_error_is_a_terminal_infrastructure_failure_in_the_ve
     assert verified["_ng_failure_type"] == "ProviderCapabilityError"
     assert verified[NG_TERMINAL_KEY] is True
     assert verified["reward"] == 0.0 and verified["evaluation_completed"] is False
+
+
+def _allow_list(tmp_path):
+    path = tmp_path / "allow.yaml"
+    path.write_text(
+        "version: 1\nall_tasks: [.github.com]\ntasks:\n  test: [.pypi.org]\ngrading:\n  tasks:\n    test: [.golang.org]\n"
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "verifier,targets",
+    [
+        (False, {"github.com", "*.github.com", "pypi.org", "*.pypi.org", "model.internal"}),
+        (True, {"golang.org", "*.golang.org", "model.internal"}),
+    ],
+    ids=["agent", "separate-verifier"],
+)
+def test_an_egress_allow_list_limits_each_role_to_its_hosts(tmp_path, monkeypatch, verifier, targets):
+    config = {"egress_allow_list": _allow_list(tmp_path), "egress_extra_hosts": ["model.internal"]}
+    env, *_ = make_environment(tmp_path, monkeypatch, verifier=verifier, config=config)
+    policy = env.build_spec().provider_options["network_policy"]
+    assert policy["defaultAction"] == "deny"
+    assert {rule["target"] for rule in policy["egress"]} == targets
+
+
+def test_an_explicit_network_policy_or_no_network_beats_the_egress_allow_list(tmp_path, monkeypatch):
+    explicit = {"defaultAction": "deny", "egress": []}
+    config = {"egress_allow_list": _allow_list(tmp_path), "sandbox_provider_options": {"network_policy": explicit}}
+    env, *_ = make_environment(tmp_path, monkeypatch, config=config)
+    assert env.build_spec().provider_options["network_policy"] == explicit
+
+    config = {"egress_allow_list": _allow_list(tmp_path)}
+    env, *_ = make_environment(
+        tmp_path, monkeypatch, config=config, task_config={"environment": {"network_mode": "no-network"}}
+    )
+    assert env.build_spec().provider_options["network_policy"] == explicit

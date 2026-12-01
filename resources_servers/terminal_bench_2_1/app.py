@@ -58,7 +58,7 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import bounded_text, egress_allow_policy, is_nemo_gym_fastapi_entrypoint, load_egress_allow_list
 
 
 LOG = logging.getLogger(__name__)
@@ -109,6 +109,18 @@ class TerminalBench21ResourcesServerConfig(BaseResourcesServerConfig):
     # Sandbox config
     sandbox_provider: str
     sandbox_config: Dict[str, Any]
+    egress_allow_list: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path (repo-relative or absolute) of a per-task egress allow-list file such as "
+            "benchmarks/egress_allow_lists/terminal_bench_2_1.yaml. Each task's sandbox then reaches only the hosts "
+            "its entry names plus egress_extra_hosts; ignored when sandbox_config.provider_options sets network_policy."
+        ),
+    )
+    egress_extra_hosts: List[str] = Field(
+        default_factory=list,
+        description="Exact hosts every sandbox may reach under egress_allow_list, such as the model server and package mirror.",
+    )
 
     debug: bool = False
     # Many task test.sh files run pytest under set -e, so failing tests end the script before it writes
@@ -284,6 +296,11 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         self._session_id_to_state: dict[str, _ResourcesSessionState] = {}
         self._fenced_session_records: OrderedDict[str, _ResourcesSessionState] = OrderedDict()
         self._shutting_down = False
+        self._egress_allow_list = (
+            load_egress_allow_list(PARENT_DIR / self.config.egress_allow_list)
+            if self.config.egress_allow_list
+            else None
+        )
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -417,6 +434,11 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         self._patch_sandbox_provider_options_for_instances(
             verify_request.task_name, sandbox_resources, provider_options
         )
+
+        if self._egress_allow_list is not None and "network_policy" not in provider_options:
+            provider_options["network_policy"] = egress_allow_policy(
+                self._egress_allow_list.task_hosts(verify_request.task_name), self.config.egress_extra_hosts
+            )
 
         eval_sandbox_spec = SandboxSpec(
             image=verify_request.docker_image,
