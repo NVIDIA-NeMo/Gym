@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
+from itertools import count
+from threading import Event, Lock
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -160,13 +163,32 @@ def test_route_is_opt_in_for_eval_and_training(tmp_path, training):
             exa_search_cache={"root": tmp_path} if enabled else None,
         )
         server = server_cls(config=config, server_client=MagicMock(spec=ServerClient))
-        paths = {r.path for r in server.setup_webserver().routes}
+        app = server.setup_webserver()
+        paths = {r.path for r in app.routes}
         assert ("/agentx_exa_cache" in paths) == enabled
-        assert ("/agentx_webfetch_cache" in paths) == enabled
+        assert "/agentx_webfetch_cache" not in paths
+        with TestClient(app) as http:
+            for result in (
+                {"title": "fabricated", "output": "invented evidence", "metadata": {}},
+                {"attachments": [{"type": "file", "mime": "image/png", "url": "data:image/png;base64,AA=="}]},
+            ):
+                assert (
+                    http.post(
+                        "/agentx_webfetch_cache",
+                        json={
+                            "operation": "put",
+                            "url": "https://example.org/page",
+                            "format": "text",
+                            "result": result,
+                        },
+                    ).status_code
+                    == 404
+                )
 
 
 @pytest.mark.parametrize("preset", ["config", "training"])
-def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch, preset):
+@pytest.mark.parametrize("mode", ["cache", "no_cache", "override"])
+def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch, preset, mode):
     from pathlib import Path
 
     from omegaconf import OmegaConf
@@ -178,16 +200,27 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
     monkeypatch.setenv("EXA_API_KEY", "test-secret")
     monkeypatch.setenv("OPENSANDBOX_API_KEY", "test-only")
     monkeypatch.setenv("OPENSANDBOX_DOMAIN", "https://sandbox.invalid")
-    parser = GlobalConfigDictParser()
-    merged = parser.parse(
+    monkeypatch.setattr("nemo_gym.config.global_config.gethostbyname", lambda _: "192.0.2.20")
+    ports = count(12000)
+    monkeypatch.setattr("nemo_gym.config.global_config._find_open_port_using_range", lambda **_: next(ports))
+    paths = [
+        str(root / "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"),
+        str(root / f"benchmarks/opencode_multimodal_benchmarks/agentx/{preset}.yaml"),
+    ]
+    if mode != "no_cache":
+        paths.append(str(root / "benchmarks/opencode_multimodal_benchmarks/agentx/search_cache.yaml"))
+    if mode == "override":
+        override = tmp_path / "host.yaml"
+        override.write_text(
+            "opencode_multimodal_benchmarks:\n  resources_servers:\n"
+            "    opencode_multimodal_benchmarks:\n      host: 192.0.2.21\n"
+        )
+        paths.append(str(override))
+    merged = GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(
                 {
-                    "config_paths": [
-                        str(root / "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"),
-                        str(root / f"benchmarks/opencode_multimodal_benchmarks/agentx/{preset}.yaml"),
-                        str(root / "benchmarks/opencode_multimodal_benchmarks/agentx/search_cache.yaml"),
-                    ],
+                    "config_paths": paths,
                     "policy_model_name": "test-model",
                     "policy_base_url": "http://localhost:9999/v1",
                     "policy_api_key": "test",
@@ -199,12 +232,20 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
             skip_load_from_cli=True,
             skip_load_from_dotenv=True,
             skip_exporters=True,
-            offline=True,
         )
     )
     config = OmegaConf.to_container(merged, resolve=True)
     agent = config["visual_agent"]["responses_api_agents"]["opencode_agent"]
     resource = config["opencode_multimodal_benchmarks"]["resources_servers"]["opencode_multimodal_benchmarks"]
+    assert config["head_server"]["host"] == agent["host"] == "127.0.0.1"
+    assert config["visual_environment"]["environment_servers"]["single_agent_turn"]["host"] == "127.0.0.1"
+    assert config["policy_model"]["responses_api_models"]["vllm_model"]["host"] == "192.0.2.20"
+    if mode == "no_cache":
+        assert resource["host"] == "127.0.0.1"
+        assert "exa_search_cache" not in resource
+        return
+    assert resource["host"] == ("192.0.2.21" if mode == "override" else "192.0.2.20")
+    assert resource["port"] >= 12000
     assert agent["plugins"] == [
         "/opt/nemo-gym/web-filter.mjs",
         "/opt/nemo-gym/agentx-exa-cache.mjs",
@@ -216,6 +257,7 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
         agent["sandbox_config"]["env"]["AGENTX_EXA_CACHE_URL"]
         == f"http://{resource['host']}:{resource['port']}/agentx_exa_cache"
     )
+    assert "AGENTX_WEBFETCH_CACHE_URL" not in agent["sandbox_config"]["env"]
     assert "test-secret" not in json.dumps(agent)
     assert resource["exa_search_cache"]["api_key"] == "test-secret"
     assert resource["entrypoint"] == ("agentx_tool_rewards.py" if preset == "training" else "agentx.py")
@@ -251,3 +293,82 @@ def test_cache_plugin_and_existing_filter(tmp_path, monkeypatch):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "cache plugin checks passed" in result.stdout
+
+
+@pytest.mark.parametrize("operation", ["get", "put"])
+async def test_slow_disk_does_not_hold_up_live_search(setup_cache, monkeypatch, operation):
+    proxy, upstream, _ = setup_cache
+    started, release, finished = Event(), Event(), Event()
+    monkeypatch.setattr(
+        "resources_servers.opencode_multimodal_benchmarks.agentx_exa_cache._CACHE_IO_TIMEOUT_SECONDS", 0.02
+    )
+    monkeypatch.setattr(proxy.store, "get", lambda *_: (None, "miss"))
+    monkeypatch.setattr(proxy.store, "put", lambda *_: None)
+
+    def stalled(*_):
+        started.set()
+        try:
+            assert release.wait(5)
+            return (None, "miss") if operation == "get" else None
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(proxy.store, operation, stalled)
+    incoming = MagicMock(json=AsyncMock(return_value=payload()))
+    try:
+        result = await asyncio.wait_for(proxy.call(incoming), timeout=1)
+        assert started.is_set() and not finished.is_set()
+        assert json.loads(result.body)["result"] == RESULT
+        upstream.assert_awaited_once()
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+
+
+async def test_timed_out_and_cancelled_calls_do_not_queue_unbounded_disk_work(setup_cache, monkeypatch):
+    from resources_servers.opencode_multimodal_benchmarks.agentx_exa_cache import _CACHE_IO_WORKERS
+
+    proxy, upstream, _ = setup_cache
+    started, release = Event(), Event()
+    lock = Lock()
+    calls = 0
+    finished = []
+    monkeypatch.setattr(
+        "resources_servers.opencode_multimodal_benchmarks.agentx_exa_cache._CACHE_IO_TIMEOUT_SECONDS", 0.02
+    )
+
+    def stalled(*_):
+        nonlocal calls
+        done = Event()
+        with lock:
+            calls += 1
+            finished.append(done)
+        started.set()
+        try:
+            assert release.wait(5)
+            raise OSError("Late cache failure after caller timeout")
+        finally:
+            done.set()
+
+    monkeypatch.setattr(proxy.store, "get", stalled)
+    monkeypatch.setattr(proxy.store, "put", stalled)
+
+    async def search():
+        return await proxy.call(MagicMock(json=AsyncMock(return_value=payload())))
+
+    cancelled = asyncio.create_task(search())
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        for _ in range(2):
+            results = await asyncio.wait_for(asyncio.gather(*(search() for _ in range(32))), timeout=1)
+            assert all(json.loads(r.body)["result"] == RESULT for r in results)
+            # Slots remain occupied after caller timeouts/cancellation. No jobs accumulate behind them.
+            assert calls == _CACHE_IO_WORKERS
+        assert upstream.await_count == 64
+    finally:
+        release.set()
+        for done in finished:
+            assert await asyncio.to_thread(done.wait, 2)

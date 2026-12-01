@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from aiohttp import ClientError, ClientTimeout
 from fastapi import Request
@@ -19,13 +21,34 @@ from resources_servers.opencode_search.exa_cache import ExaCache
 
 logger = logging.getLogger(__name__)
 
+# Cache I/O is optional. Limit both its request budget and outstanding disk work per server process.
+# A timed-out thread cannot be stopped; it retains its slot until the actual disk operation finishes.
+_CACHE_IO_TIMEOUT_SECONDS = 0.25
+_CACHE_IO_WORKERS = 4
+_CACHE_IO_POOL = ThreadPoolExecutor(max_workers=_CACHE_IO_WORKERS, thread_name_prefix="agentx-exa-cache")
+_CACHE_IO_SLOTS = BoundedSemaphore(_CACHE_IO_WORKERS)
+
+
+async def _cache_io(function, *args):
+    if not _CACHE_IO_SLOTS.acquire(blocking=False):
+        return None  # Busy/stalled cache: do not enqueue more work or delay live search.
+    try:
+        submitted = _CACHE_IO_POOL.submit(function, *args)
+    except BaseException:
+        _CACHE_IO_SLOTS.release()
+        raise
+    submitted.add_done_callback(lambda _: _CACHE_IO_SLOTS.release())
+    pending = asyncio.wrap_future(submitted)
+    # Consume failures even when the caller has already timed out or disconnected.
+    pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return await asyncio.wait_for(asyncio.shield(pending), timeout=_CACHE_IO_TIMEOUT_SECONDS)
+
 
 class AgentXExaCacheConfig(BaseModel, extra="forbid"):
     root: Path
     api_key: SecretStr = SecretStr("")
     upstream_url: str = "https://mcp.exa.ai/mcp"
     timeout_seconds: float = Field(default=25, gt=0)
-    webfetch_ttl_seconds: float = Field(default=86400, gt=0)
 
 
 def search_result(body: str) -> dict | None:
@@ -83,7 +106,8 @@ class AgentXExaCache:
         ).hexdigest()
         result = None
         try:
-            cached, _ = await asyncio.to_thread(self.store.get, "search", key)
+            entry = await _cache_io(self.store.get, "search", key)
+            cached = entry[0] if entry is not None else None
             if isinstance(cached, dict):
                 result = search_result(json.dumps({"result": cached}))
         except Exception as error:  # A cache error must not prevent a real search.
@@ -116,7 +140,7 @@ class AgentXExaCache:
                 if response is not None:
                     response.release()
             try:
-                await asyncio.to_thread(self.store.put, "search", key, result)
+                await _cache_io(self.store.put, "search", key, result)
             except Exception as error:
                 logger.warning("Agent-X Exa cache write failed: %s", type(error).__name__)
         # Cache provider content, never the request id or filtered text. The existing plugin filters every reply.

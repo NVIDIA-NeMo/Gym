@@ -13,7 +13,6 @@ from nemo_gym.server_runtime import observe_llm_judge_grading, observe_programma
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import JudgeError, record_parsed_judge_verdict
 from resources_servers.opencode_multimodal_benchmarks.agentx_exa_cache import AgentXExaCache, AgentXExaCacheConfig
-from resources_servers.opencode_multimodal_benchmarks.agentx_webfetch_cache import AgentXWebFetchCache
 from resources_servers.opencode_multimodal_benchmarks.app import (
     VisualBenchmarksConfig,
     VisualBenchmarksServer,
@@ -116,8 +115,6 @@ class AgentXServer(VisualBenchmarksServer):
         if self.config.exa_search_cache is not None:
             proxy = AgentXExaCache(self.config.exa_search_cache)
             app.post("/agentx_exa_cache")(proxy.call)
-            webfetch_cache = AgentXWebFetchCache(self.config.exa_search_cache)
-            app.post("/agentx_webfetch_cache")(webfetch_cache.call)
         return app
 
     async def verify(self, body: VisualVerifyRequest) -> AgentXVerifyResponse:

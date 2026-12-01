@@ -7,6 +7,8 @@ absolute_ip_server_types: [responses_api_models, resources_servers]
 opencode_multimodal_benchmarks:
   resources_servers:
     opencode_multimodal_benchmarks:
+      # Clear the sessions preset's loopback override so Gym resolves a sandbox-reachable address.
+      host: null
       exa_search_cache:
         root: ${oc.env:AGENTX_EXA_CACHE_ROOT}
         api_key: ${oc.env:EXA_API_KEY,""}
@@ -20,7 +22,6 @@ visual_agent:
       sandbox_config:
         env:
           AGENTX_EXA_CACHE_URL: http://${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.host}:${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.port}/agentx_exa_cache
-          AGENTX_WEBFETCH_CACHE_URL: http://${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.host}:${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.port}/agentx_webfetch_cache
         files:
           /opt/nemo-gym/agentx-webfetch-cache/package.json: |
             {"type":"module","dependencies":{"turndown":"7.2.0","htmlparser2":"10.0.0"}}
@@ -46,20 +47,44 @@ visual_agent:
                   if (await install.exited !== 0) throw new Error("WebFetch HTML dependency installation failed");
                 } finally { clearTimeout(timer); }
               }
-              const endpoint = process.env.AGENTX_WEBFETCH_CACHE_URL;
-              if (!endpoint) throw new Error("AGENTX_WEBFETCH_CACHE_URL is required");
               const limit = 5 * 1024 * 1024;
-              async function cache(body, abort) {
-                try {
-                  const response = await fetch(endpoint, {
-                    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-                    signal: AbortSignal.any([AbortSignal.timeout(2000), ...(abort ? [abort] : [])]),
-                  });
-                  if (response.ok) return await response.json();
-                } catch { /* Cache availability must not prevent a normal fetch. */ }
-                return {hit: false};
+              const ttl = Number(process.env.AGENTX_WEBFETCH_CACHE_TTL_SECONDS ?? 86400) * 1000;
+              if (!Number.isFinite(ttl) || ttl <= 0) throw new Error("AGENTX_WEBFETCH_CACHE_TTL_SECONDS must be positive");
+              // Private to this plugin process, and partitioned by OpenCode's tool-context session ID.
+              // Never accept an identity or cached result from tool arguments or a shared endpoint.
+              const entries = new Map();
+              const maxBytes = 32 * 1024 * 1024;
+              let bytesUsed = 0;
+              function remove(key) {
+                const entry = entries.get(key);
+                if (entry) bytesUsed -= entry.bytes;
+                entries.delete(key);
+              }
+              function get(key) {
+                const entry = entries.get(key);
+                if (!entry) return;
+                if (Date.now() - entry.created >= ttl) { remove(key); return; }
+                entries.delete(key);
+                entries.set(key, entry);
+                // Return a fresh object: downstream filtering must not mutate the stored raw result.
+                return JSON.parse(entry.json);
+              }
+              function put(key, sessionID, result) {
+                const json = JSON.stringify(result);
+                const bytes = Buffer.byteLength(json);
+                if (bytes > maxBytes) return;
+                for (const [k, entry] of entries) if (Date.now() - entry.created >= ttl) remove(k);
+                remove(key);
+                while (entries.size >= 128 || bytesUsed + bytes > maxBytes) remove(entries.keys().next().value);
+                entries.set(key, {sessionID, json, bytes, created: Date.now()});
+                bytesUsed += bytes;
               }
               return {
+                dispose: async () => { entries.clear(); bytesUsed = 0; },
+                event: async ({event}) => {
+                  if (event.type !== "session.deleted") return;
+                  for (const [key, entry] of entries) if (entry.sessionID === event.properties.info.id) remove(key);
+                },
                 "tool.definition": async (input, output) => {
                   if (input.toolID === "webfetch") output.jsonSchema = {...output.jsonSchema, required: ["url"]};
                 },
@@ -77,12 +102,13 @@ visual_agent:
                       const format = args.format ?? "markdown";
                       if (!["markdown", "text", "html"].includes(format)) throw new Error("Invalid WebFetch format");
                       await ctx.ask?.({permission: "webfetch", patterns: [args.url], always: ["*"], metadata: {url: args.url, format, timeout: args.timeout}});
-                      const key = {url: args.url, format};
-                      const cached = await cache({...key, operation: "get"}, ctx.abort);
                       if (ctx.abort?.aborted) throw ctx.abort.reason;
-                      if (cached.hit) {
+                      const sessionID = typeof ctx.sessionID === "string" && ctx.sessionID ? ctx.sessionID : null;
+                      const key = sessionID ? JSON.stringify([sessionID, args.url, format]) : null;
+                      const cached = key ? get(key) : undefined;
+                      if (cached) {
                         process.stderr.write("[agentx-webfetch-cache] hit\n");
-                        return cached.result;
+                        return cached;
                       }
                       const headers = {
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
@@ -145,7 +171,7 @@ visual_agent:
                       }
                       const policy = response.headers.get("cache-control") || "";
                       if (!/(?:no-store|no-cache|private|max-age\s*=\s*0\b)/i.test(policy) && !response.headers.has("set-cookie") && !url.username && !url.password) {
-                        await cache({...key, operation: "put", result}, ctx.abort);
+                        if (key) put(key, sessionID, result);
                       }
                       process.stderr.write("[agentx-webfetch-cache] miss\n");
                       return result;
