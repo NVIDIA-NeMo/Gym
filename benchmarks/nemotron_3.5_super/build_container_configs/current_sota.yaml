@@ -35,7 +35,7 @@ vllm:
 
 vllm_router:
   repo: https://github.com/bxyu-nvidia/router
-  branch: bxyu/fix-healthcheck
+  branch: bxyu/nemo-rl-pd
   cpus_per_task: 16
 
 mooncake:
