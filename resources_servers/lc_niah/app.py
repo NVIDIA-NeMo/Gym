@@ -144,9 +144,9 @@ class LCNIAHResourcesServer(SimpleResourcesServer):
         reasoning_text = _extract_reasoning_text(body.response)
         input_text = _extract_input_text(body.responses_create_params)
 
-        # An unreadable gold list is graded as an empty set, as before: it scores 1.0 for an empty prediction and 0.0
+        # An unreadable gold answer is graded as an empty set, as before: it scores 1.0 for an empty prediction and 0.0
         # for any other. That is bad task data, not a model result, so it is recorded.
-        if not self._expected_answer_is_a_list(body.expected_answer):
+        if self._expected_nodes(body.expected_answer) is None:
             observe_scored_despite_failure(
                 boundary=FailureBoundary.RESOURCES_SERVER,
                 failure_kind=VERIFIER_ERROR,
@@ -185,20 +185,24 @@ class LCNIAHResourcesServer(SimpleResourcesServer):
         )
 
     @staticmethod
-    def _expected_answer_is_a_list(answer: str) -> bool:
+    def _expected_nodes(answer: str) -> set | None:
+        """The gold node set, or ``None`` when the answer cannot be read as one (not JSON, not iterable, unhashable items).
+
+        ``_grade_answer`` and the record in ``verify`` share this parse, so the row is recorded exactly when it is
+        graded against the empty fallback set.
+        """
         try:
-            return isinstance(json.loads(answer), list)
+            return set(json.loads(answer))
         except (json.JSONDecodeError, TypeError):
-            return False
+            return None
 
     @classmethod
     def _grade_answer(cls, response: str, answer: str) -> float:
         predicted_list, parse_failed = cls._get_list(response)
         predicted_nodes = set(predicted_list)
 
-        try:
-            expected_nodes = set(json.loads(answer))
-        except (json.JSONDecodeError, TypeError):
+        expected_nodes = cls._expected_nodes(answer)
+        if expected_nodes is None:
             expected_nodes = set()
 
         if parse_failed:

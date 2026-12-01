@@ -247,7 +247,7 @@ class TestVerify:
         assert result.reasoning_overlap == approx(1.0)  # still reported for inspection
         assert result.reward == approx(1.0)  # base rule ignores the overlap
 
-    @pytest.mark.parametrize("expected_answer", ["not-json", "null", "42"])
+    @pytest.mark.parametrize("expected_answer", ["not-json", "null", "42", "[[1]]", '[{"a": 1}]'])
     async def test_unreadable_expected_answer_is_still_graded_as_an_empty_set_and_is_recorded(
         self, expected_answer: str
     ) -> None:
@@ -264,7 +264,7 @@ class TestVerify:
             "verification",
         )
 
-    @pytest.mark.parametrize("expected_answer", ['["a", "b"]', "[]"])
+    @pytest.mark.parametrize("expected_answer", ['["a", "b"]', "[]", '{"a": 1}'])
     async def test_readable_expected_answer_records_nothing(self, expected_answer: str) -> None:
         server = _make_server()
         request = _make_request(expected_answer=expected_answer, answer="Final Answer: [c]", input_text="graph prompt")
