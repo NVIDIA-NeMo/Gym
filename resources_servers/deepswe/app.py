@@ -457,12 +457,10 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         # name -> (host file to upload, whether it is a directory's archive to unpack)
         self._agent_runtimes: dict[str, tuple[Path, bool]] = {}
         self._agent_runtime_archive_dir: tempfile.TemporaryDirectory | None = None
-        # A runtime directory is copied whole into every agent sandbox, so it must not hold the Gym checkout or the
-        # tasks, whose verifier tests and reference patches the agent must never see.
-        held_paths = {
-            "the Gym repository": NEMO_GYM_ROOT.resolve(),
-            "the DeepSWE tasks": _resolve_repo_path(self.config.tasks_dir),
-        }
+        # A runtime is copied whole into every agent sandbox, so it must not hold the Gym checkout or the tasks, nor
+        # lie inside the tasks: their verifier tests and reference patches the agent must never see.
+        tasks_dir = _resolve_repo_path(self.config.tasks_dir)
+        held_paths = {"the Gym repository": NEMO_GYM_ROOT.resolve(), "the DeepSWE tasks": tasks_dir}
         for name, configured in self.config.agent_runtime_paths.items():
             if configured is None:
                 raise ValueError(
@@ -476,6 +474,11 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                         f"agent_runtime_paths.{name} is {source}, which holds {held}; give the harness runtime's own "
                         "file or directory"
                     )
+            if tasks_dir in source.parents:
+                raise ValueError(
+                    f"agent_runtime_paths.{name} is {source}, which is inside the DeepSWE tasks; give the harness "
+                    "runtime's own file or directory"
+                )
             if source.is_file():
                 self._agent_runtimes[name] = (source, False)
             elif source.is_dir():

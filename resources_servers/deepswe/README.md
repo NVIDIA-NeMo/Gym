@@ -166,8 +166,8 @@ The agent sandbox cannot download a harness runtime, so each config gets one in 
 each into every agent sandbox, after ripgrep and before the agent session starts: a file to
 `/tmp/nemo-gym-deepswe/<name>` as an executable, a directory's contents into `/tmp/nemo-gym-deepswe/<name>/`. It packs
 a directory once at startup and sends it as one gzip tar, which the sandbox's `tar` unpacks. A name left unset or
-blank (the environment variable is missing or empty), a path that does not exist, or a directory that holds the Gym
-checkout or the DeepSWE tasks stops the server at startup. The harness then checks what it finds there against its
+blank (the environment variable is missing or empty), a path that does not exist, a directory that holds the Gym
+checkout or the DeepSWE tasks, or a file or directory inside the tasks stops the server at startup. The harness then checks what it finds there against its
 pinned version and refuses the seed otherwise.
 
 Build a Node runtime with the harness's own installer on an x86_64 Linux host with network, at the version the

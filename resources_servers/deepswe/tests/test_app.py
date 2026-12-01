@@ -2062,6 +2062,25 @@ def test_an_agent_runtime_holding_the_checkout_or_the_tasks_refuses_to_start(
     pack.assert_not_called()
 
 
+@pytest.mark.parametrize("inside", ["task file", "task directory", "link into the tasks"])
+def test_an_agent_runtime_inside_the_tasks_refuses_to_start(
+    task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, inside: str
+) -> None:
+    # A file or directory under the tasks would put a task's verifier tests or reference patch in the agent sandbox.
+    pack = MagicMock()
+    monkeypatch.setattr(app_module, "_pack_runtime_directory", pack)
+    task = task_assets / "example-task"
+    link = tmp_path / "runtime-link"
+    link.symlink_to(task / "solution", target_is_directory=True)
+    runtime = {"task file": task / "task.toml", "task directory": task / "tests", "link into the tasks": link}[inside]
+    with pytest.raises(ValueError, match=r"agent_runtime_paths\.pi is .*, which is inside the DeepSWE tasks"):
+        DeepSWEResourcesServer(
+            config=_config(task_assets, agent_runtime_paths={"pi": runtime}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+    pack.assert_not_called()
+
+
 @pytest.mark.parametrize("name", ["rg", "", ".hidden", "-flag", "a/b", "..", "pi runtime"])
 def test_an_agent_runtime_name_is_one_plain_path_component(task_assets: Path, tmp_path: Path, name: str) -> None:
     with pytest.raises(ValueError, match="must be one path component"):
