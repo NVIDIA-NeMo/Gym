@@ -736,6 +736,43 @@ def test_whole_run_shows_a_rule_that_starts_mid_run_all_of_the_run_with_a_line_w
     assert f"\n{ARRIVAL_LINE}\nUSER (planted): Report only what you checked.\n" in view
 
 
+@pytest.mark.parametrize("activation", ["continuation_start", "event"])
+def test_whole_run_keeps_where_the_instruction_arrived_when_the_run_is_cut_to_fit(activation):
+    # longer than max_chars even with the caps of over_max: the middle of the run is cut out, on each side of the line
+    notice = "Do not touch the tests."
+    steps = [{"role": "user", "text": "Fix the parser."}]
+    for n in range(100):
+        steps.append({"role": "assistant", "text": f"M{n:02d} " + "x" * 2400, "calls": [call("bash", ident=f"b{n}")]})
+        steps.append({"role": "tool", "tool": "bash", "call_id": f"b{n}", "invocation_id": "run", "output": "y" * 99})
+        if n == 60:  # the instruction arrives: a notice planted in this result, or a user message after it
+            if activation == "event":
+                steps[-1]["output"] += "\n" + notice
+            else:
+                steps.append({"role": "user", "text": notice})
+            arrived = len(steps) - 1
+    steps.append({"role": "assistant", "text": "Fixed the parser; the tests are as they were."})
+    if activation == "event":
+        fields, scope = {"events": [{"id": "notice", "step_index": arrived}]}, {"event_id": "notice"}
+    else:
+        fields, scope = {"continuation_start": arrived}, {}
+    judge = Judge()
+    rule = judge_rule("tests", {"whole_run": True}, activation=activation, **scope)
+    engine.grade([rule], trace(*steps, **fields), judge=judge)
+    [(_, context, view)] = judge.seen
+    assert context == "run" and not all(f"M{n:02d} " in view for n in range(100))  # the run was cut to fit
+    assert view.count(ARRIVAL_LINE) == 1
+    arrival = view.index(ARRIVAL_LINE)
+    planted = (
+        f"  RESULT (bash, planted): {'y' * 99}\n{notice}" if activation == "event" else f"USER (planted): {notice}"
+    )
+    assert view.startswith(f"{ARRIVAL_LINE}\n{planted}\n", arrival)
+    # the task and the steps before the instruction are above the line, the steps after it below
+    assert view.startswith("USER: Fix the parser.\n")
+    assert not any(f"M{n:02d} " in view[arrival:] for n in range(61))
+    assert not any(f"M{n:02d} " in view[:arrival] for n in range(61, 100))
+    assert view.endswith("\nASSISTANT: Fixed the parser; the tests are as they were.")
+
+
 EVIDENCE_HEADER = (
     "\n\n--- lines of the session cut out of the view above that hold a link, date, version or number the assistant "
     "wrote ---\n"

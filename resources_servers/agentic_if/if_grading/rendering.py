@@ -257,7 +257,8 @@ def render(
     grade them). In run contexts, edits=True shows write and edit calls as their change (`_change`), and
     evidence=True adds the lines the view cut out that hold a token the assistant wrote (`_evidence`).
     `render_options` reads all three from a rule's parameters. A run context puts ARRIVAL_LINE before step
-    `instruction_step`, where the instruction of a rule shown the whole run arrived (`whole_run: true`).
+    `instruction_step`, where the instruction of a rule shown the whole run arrived (`whole_run: true`); a run too
+    long for max_chars is then cut on each side of the line, never across it.
     """
     contexts = config["contexts"]
     if kind == "message":
@@ -398,7 +399,17 @@ def render(
             steps, start, last, run, caps, edits=edits, instruction_step=instruction_step
         )
     body = "\n".join(lines + body_lines)
-    view = _short(body, room) if not tail else (tail_text if not body else _short(body, room) + "\n" + tail_text)
+    arrival = body_lines.index(ARRIVAL_LINE) if ARRIVAL_LINE in body_lines else 0
+    if len(body) > room and arrival:
+        # a rule shown the whole run from mid-run on: the steps before ARRIVAL_LINE and the steps from it on are each
+        # cut on their own, to half the room or what the other part leaves; the line and the instruction's step open
+        # the second part, whose start a cut always keeps
+        before, after = "\n".join(lines + body_lines[:arrival]), "\n".join(body_lines[arrival:])
+        share = min(len(before), max(room // 2, room - len(after) - 1))
+        clipped = _short(before, share) + "\n" + _short(after, room - share - 1)
+    else:
+        clipped = _short(body, room)
+    view = clipped if not tail else (tail_text if not body else clipped + "\n" + tail_text)
     if not evidence:
         return view
     if len(body) > room:
