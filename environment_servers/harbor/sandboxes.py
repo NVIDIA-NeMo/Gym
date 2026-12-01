@@ -81,6 +81,7 @@ from nemo_gym.sandbox import (
     service_gpus,
     service_resources,
 )
+from nemo_gym.utils import public_network_options
 
 
 LOGGER = logging.getLogger(__name__)
@@ -259,6 +260,15 @@ class HarborSandboxMixin:
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
+        elif role == "verifier" or task.config.environment.network_mode == "public":
+            # A phase that declares public internet (a verifier with no policy of its own is public) keeps it
+            # where the provider would deny egress by default.
+            try:
+                provider_config = resolve_provider_config(self._provider_ref(task), global_config_dict)
+            except ValueError:
+                provider_config = None  # no provider block yet: starting the sandbox reports that
+            if isinstance(provider_config, Mapping) and len(provider_config) == 1:
+                provider_options = public_network_options(provider_config, provider_options)
         return SandboxSpec(
             image=image or task.image,
             ttl_s=ttl,

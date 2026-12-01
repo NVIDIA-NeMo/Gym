@@ -5656,6 +5656,10 @@ class TestGeneralization:
         )
 
 
+# What a phase that declares public internet gets where the provider denies egress by default.
+PUBLIC_NETWORK = {"defaultAction": "allow", "egress": []}
+
+
 class TestVerifierNetwork:
     """``[verifier].network_mode`` is the separate verifier sandbox's egress policy, applied when it is created.
 
@@ -5705,8 +5709,8 @@ class TestVerifierNetwork:
         (spec,) = specs
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-        # The agent's own sandbox is created as before: public, with the deployment's options only.
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        # The agent's own sandbox is public, so it keeps the internet where the provider would deny it by default.
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
         assert verifier.stopped and agent.stopped
 
     async def test_allowlist_hosts_become_allow_rules_in_order_without_repeats(self, tmp_path, monkeypatch):
@@ -5860,11 +5864,24 @@ class TestVerifierNetwork:
         assert response.failure.stage == "seed" and response.failure.terminal and created == []
         assert "network policy cannot be changed after it started" in response.failure.failure_reason
 
-    def test_public_verifier_phase_adds_no_policy(self, tmp_path, monkeypatch):
+    def test_a_public_verifier_phase_keeps_its_internet(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
         assert server._verifier_network_policy(task) is None
         spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
-        assert "network_policy" not in spec.provider_options
+        # No phase policy of its own: an allow policy where the provider would deny egress by default.
+        assert spec.provider_options == {"network_policy": PUBLIC_NETWORK}
+
+    def test_a_public_phase_adds_no_policy_where_the_provider_leaves_egress_open(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict",
+            lambda: {"sandbox": {"opensandbox": {"create": {"network_rule": "inherit"}}}},
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"docker": {}}}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
 
 
 @pytest.mark.parametrize(
