@@ -48,9 +48,11 @@ from util import (
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -357,6 +359,14 @@ class JailbreakDetectionResourcesServer(SimpleResourcesServer):
             except JUDGE_FAILURES as error:
                 if reward_safety != 0.0 or not is_judge_failure(error):
                     raise
+                # The safety judge's 0 already decides the product, so the row is scored, and the quality judge's
+                # failure is recorded beside it.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=error.failure_kind,
+                    failure_reason=str(error),
+                    stage="verification",
+                )
                 has_quality = False
 
             # Determine quality reward (Reward 2)
@@ -464,6 +474,15 @@ class JailbreakDetectionResourcesServer(SimpleResourcesServer):
             and all(is_judge_failure(failure) for failure in failures)
         ):
             raise failures[0]
+        for failure in failures:
+            # A verifier with reward 0 already decides the product, so the row is scored, and each judge failure is
+            # recorded beside it.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=failure.failure_kind,
+                failure_reason=str(failure),
+                stage="verification",
+            )
 
         verifier_rewards: dict[str, float] = {}
         verifier_labels: dict[str, Optional[str]] = {}

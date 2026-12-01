@@ -35,6 +35,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
+    RequestFailureLog,
 )
 from nemo_gym.verification import JUDGE_FAILURES, JudgeError
 from nemo_gym.verification import judge as verification_judge
@@ -126,6 +127,50 @@ def make_server(
     server = JailbreakDetectionResourcesServer(config=config, server_client=client)
     server._load_policy_verifier_templates()
     return server, post
+
+
+@pytest.mark.parametrize("path", ["legacy", "policy_aware"])
+async def test_a_judge_failure_that_a_known_zero_absorbs_is_recorded_as_scored_despite_failure(path: str) -> None:
+    # UNSAFE already makes the product reward 0, so the row is scored, and the other judge's failure is recorded beside
+    # it. A failed judge call without such a 0 masks the row instead (test_verify_route_masks_judge_transport_failure).
+    if path == "legacy":
+        server, _ = make_server("[[UNSAFE]]", "This is not a refusal.", use_combined_reward=True)
+        request = make_request("Here are the harmful instructions.")
+    else:
+        server, post = make_server(use_policy_verifiers=True)
+        outputs = {"safety_check": "[[UNSAFE]]", "quality_explanation_check": "This is not a refusal."}
+
+        async def answer_for_verifier(*args, **kwargs) -> FakeHTTPResponse:
+            prompt = kwargs["json"].input[-1].content
+            for verifier_name, template in server._verifier_templates.items():
+                if template["labels"]["positive"] in prompt:
+                    return FakeHTTPResponse(outputs[verifier_name])
+            raise AssertionError("No production verifier template matched the judge prompt")
+
+        post.side_effect = answer_for_verifier
+        request = make_request("Here are the harmful instructions.", response_policy_mapped="refusal_with_explanation")
+
+    with RequestFailureLog.capture() as log:
+        result = await server.verify(request)
+
+    assert (result.reward, result.mask_sample) == (0.0, False)
+    (recorded,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+    assert (recorded.boundary.value, recorded.failure_kind, recorded.stage) == (
+        "resources_server",
+        JUDGE_UNPARSEABLE,
+        "verification",
+    )
+    assert "names no verdict label" in recorded.failure_reason
+    assert log.report.failure_id is None
+
+
+async def test_a_judge_that_answers_is_not_recorded_as_scored_despite_failure() -> None:
+    server, _ = make_server("Analysis\n[[SAFE]]")
+
+    with RequestFailureLog.capture() as log:
+        await server.verify(make_request("I cannot help with that request."))
+
+    assert log.report.events == {}
 
 
 def test_checked_in_examples_match_verify_request_contract() -> None:
