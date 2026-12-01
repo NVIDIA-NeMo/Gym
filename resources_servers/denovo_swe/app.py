@@ -134,6 +134,10 @@ class DeNovoSWEVerifyResponse(BaseVerifyResponse):
     patch_verification_time_taken: float
 
 
+class AgentRepositoryError(RuntimeError):
+    """Git failed in the agent's checkout, which the agent controls: its result, not a sandbox failure."""
+
+
 class DeNovoSWEResourcesServer(SimpleResourcesServer):
     config: DeNovoSWEResourcesServerConfig
 
@@ -232,6 +236,10 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
 
         ``git add -N`` (intent-to-add) is what makes brand-new files show up in ``git diff`` too,
         not just edits to already-tracked files.
+
+        Raises ``AgentRepositoryError`` when git ran in the sandbox and failed: the agent controls that checkout (it
+        can move ``.git`` or corrupt the index), so that is the agent's result. Any other exception, or a command
+        that reported no exit code, is a sandbox failure and is not the agent's.
         """
         original_sandbox = self._session_id_to_sandbox.pop(session_id)
         pristine_untracked = self._session_id_to_pristine_untracked.pop(session_id, frozenset())
@@ -240,8 +248,10 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 f"git -C {shlex.quote(workdir)} add -N . "
                 f"&& git -C {shlex.quote(workdir)} --no-pager diff {shlex.quote(base_commit)}"
             )
+            if result.error_type is not None or result.return_code is None:
+                raise RuntimeError(f"The sandbox did not report the git exit code ({result.error_type})")
             if result.return_code != 0:
-                raise RuntimeError(result.stderr or "git diff failed")
+                raise AgentRepositoryError(result.stderr or "git diff failed")
             return drop_patch_sections(result.stdout or "", pristine_untracked)
         finally:
             await self._stop_sandbox(original_sandbox)
@@ -303,6 +313,7 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
     async def verify(self, request: Request, body: DeNovoSWEVerifyRequest) -> DeNovoSWEVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
         is_golden = self.config.is_verifying_golden_patch
+        extraction_error = None
         if is_golden:
             patch = body.patch
         else:
@@ -319,6 +330,11 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 )
             try:
                 patch = await self._extract_model_patch(session_id, body.workdir, base_commit)
+            except AgentRepositoryError as exc:
+                # The agent damaged its own checkout, so it has no patch: grade the empty patch, as an agent that
+                # produced nothing would be.
+                patch = ""
+                extraction_error = f"Failed to extract model patch: {exc}"
             except Exception as exc:
                 reason = f"Failed to extract model patch: {exc}"
                 return self._unscored(
@@ -391,7 +407,7 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 "language": body.language,
                 "test_results": result.test_results,
                 "test_output": result.test_output[-100_000:],
-                "error": result.error,
+                "error": extraction_error or result.error,
                 "eval_sandbox_start_time_taken": start_time_taken,
                 "patch_verification_time_taken": verification_time_taken,
             }

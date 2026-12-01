@@ -288,14 +288,32 @@ _EXPECTED = {"name": "image_zoom_in_tool", "arguments": {"bbox_2d": [100, 100, 3
 
 
 @pytest.mark.asyncio
-async def test_verify_scorer_fault_is_masked_not_scored_zero(monkeypatch):
+async def test_verify_expected_action_that_cannot_be_scored_is_masked(monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError("scorer bug")
 
     monkeypatch.setattr(image_tools_app, "compute_argument_score", broken)
     result = await _server().verify(_verify_body(_EXPECTED, _CALL))
     assert result.reward == 0.0 and result.mask_sample is True
-    assert result.failure_kind == "verifier_error" and result.failure_reason == FailureCode.UNKNOWN_ERROR
+    assert result.failure_kind == "verifier_error" and result.failure_reason == FailureCode.EXPECTED_ACTION_INVALID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "[1]",  # arguments that are not an object
+        '"bbox"',
+        '{"bbox_2d": "abc", "img_idx": 0}',  # values of the wrong type
+        '{"bbox_2d": [1, 2], "img_idx": 0}',
+        '{"bbox_2d": [[1], [2], [3], [4]], "img_idx": "x"}',
+    ],
+)
+async def test_verify_malformed_model_call_is_an_unmasked_zero(arguments):
+    call = f'<tool_call>{{"name": "image_zoom_in_tool", "arguments": {arguments}}}</tool_call>'
+    result = await _server().verify(_verify_body(_EXPECTED, call))
+    assert result.reward == 0.0
+    assert result.mask_sample is False and result.failure_kind is None
 
 
 @pytest.mark.asyncio

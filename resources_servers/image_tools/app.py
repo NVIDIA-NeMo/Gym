@@ -328,6 +328,8 @@ class FailureCode(str, Enum):
     TOOL_NAME_MISMATCH = "tool_name_mismatch"
     TARGET_MISMATCH = "target_mismatch"
     ARGUMENT_BELOW_THRESHOLD = "argument_below_threshold"
+    # The model's call could not be scored: arguments that are not an object, or values of the wrong type.
+    MALFORMED_TOOL_CALL = "malformed_tool_call"
     UNKNOWN_ERROR = "unknown_error"
 
 
@@ -469,7 +471,9 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
 
         try:
             expected = extract_expected_action(body)
-            if expected is None:
+            e_name = expected["name"] if expected else None
+            e_args = _strip_ignored(expected["arguments"]) if expected else None
+            if expected is None or not self._expected_is_scorable(e_name, e_args):
                 # Bad task data, not a model result: the row cannot be scored.
                 state["failure_reason"] = FailureCode.EXPECTED_ACTION_INVALID
                 state["mask_sample"] = True
@@ -507,15 +511,18 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             # The demonstrated pivot is a single action; score the first call.
             rollout = rollout_calls[0]
             r_name = str(rollout.get("name", ""))
-            r_args = _strip_ignored(rollout.get("arguments") or {})
-            e_name = expected["name"]
-            e_args = _strip_ignored(expected["arguments"])
-
-            state["model_output"] = f"{r_name}({json.dumps(r_args)[:400]})"
             state["rollout_tool_name"] = r_name
             state["expected_tool_name"] = e_name
             family = tool_family(e_name)
             state["tool_family"] = family
+            raw_args = rollout.get("arguments") or {}
+            if not isinstance(raw_args, dict):
+                # The model's own malformed call: a real zero, not a verifier fault.
+                state["model_output"] = f"{r_name}({json.dumps(raw_args)[:400]})"
+                state["failure_reason"] = FailureCode.MALFORMED_TOOL_CALL
+                return self._build(body, state)
+            r_args = _strip_ignored(raw_args)
+            state["model_output"] = f"{r_name}({json.dumps(r_args)[:400]})"
 
             # --- Level 0 ---
             state["tool_name_match"] = verify_tool_name_match(r_name, e_name, self.config.unify_region_inspect_tools)
@@ -551,14 +558,25 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             if self.config.penalize_extra_tool_calls and len(rollout_calls) > 1:
                 state["reward"] = 0.0
 
-        except Exception as e:  # noqa: BLE001 - a scorer fault must not crash the rollout or become a model's zero
-            logger.exception(f"image_tools_pivot verify error: {type(e).__name__} {e}")
+        except Exception as e:  # noqa: BLE001 - must never crash the rollout
+            # The expected action scored against itself before the model's call was read, so what fails here is the
+            # model's output (for example a bbox of the wrong type): a real zero, logged to keep scorer bugs visible.
+            logger.exception(f"image_tools_pivot could not score the model's call: {type(e).__name__} {e}")
             state["reward"] = 0.0
-            state["failure_reason"] = FailureCode.UNKNOWN_ERROR
-            state["mask_sample"] = True
-            state["failure_kind"] = VERIFIER_ERROR
+            state["failure_reason"] = FailureCode.MALFORMED_TOOL_CALL
 
         return self._build(body, state)
+
+    def _expected_is_scorable(self, e_name: str, e_args: dict) -> bool:
+        """Whether the task's own expected action can be scored, so a later scoring error is the model's output."""
+        family = tool_family(e_name)
+        try:
+            verify_target_match(family, e_args, e_args)
+            compute_argument_score(family, e_args, e_args, self.config.numeric_tolerance)
+        except Exception:  # noqa: BLE001 - any failure here is bad task data
+            logger.exception("image_tools_pivot expected action is not scorable: %s", e_name)
+            return False
+        return True
 
     def _build(self, body: ImageToolsPivotVerifyRequest, state: dict[str, Any]) -> ImageToolsPivotVerifyResponse:
         logger.info(
