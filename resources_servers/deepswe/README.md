@@ -34,19 +34,18 @@ run) is run again on a fresh sandbox with the same collected patch, at most `inc
 malformed verdict, a provider timeout and a conclusive result are not run again, and a patch that breaks the test
 script stays an inconclusive, masked result after the bound as before.
 
-Tests that GNU `timeout` stops at the task's limit (`verifier.timeout_sec`) inside the verifier sandbox on the model's
-patch are a confirmed deadline: the failure kind `verifier_timeout`, classified as the model's, at the
-`verification` stage. This server's default for that kind is `count_as_zero`, so the patch scores 0
-(`verifier_timeout_s` records the limit). The default gives way to what the deployment writes: an explicit
-`outcome_policy.by_stage.verification.default_action: fail` (or `by_failure_class.model: fail`) leaves the deadline
-ungraded and masked. Setting `by_failure_kind: {"verifier_timeout": "retry"}` in the verification policy
-retests the same collected patch on a fresh sandbox within the verifier attempt budget. If every attempt reaches
-the deadline, collection can run a fresh episode within its own rollout budget. Each deadline remains observable.
-An explicit kind rule can also select `count_as_zero` or `fail`. A `retry` as the stage's default
-is for inconclusive attempts and does not apply to the deadline. `count_as_zero` is accepted only for the deadline's
-own rule: the other verification rules also decide inconclusive attempts. The applied action and classification are
-saved with the result (`failure_outcome_action`, `failure_outcome_attribution`). A timeout reported only by the
-sandbox provider, and a golden patch past the limit, stay inconclusive.
+When GNU `timeout` stops tests on the model's patch, DeepSWE reports `verifier_timeout` at the
+`verification` stage. The event records the task's configured limit (`verifier.timeout_sec`).
+
+The OpenCode benchmark recipe sets the resources server's
+`outcome_policy.by_stage.verification.by_failure_kind.verifier_timeout` to `retry`. DeepSWE then tests the
+same collected patch in a fresh sandbox, up to `inconclusive_verification_retries` additional times (default 2).
+If the patch still times out, single-agent-turn applies **its own verification policy**. Its default `retry`
+requests a fresh rollout. Set the environment policy to `count_as_zero` to grade the timeout zero, or `fail`
+to stop ungraded. Each timeout remains observable, including those recovered by a later attempt.
+
+Direct resources-server callers receive DeepSWE's own decision. Without the recipe override its default for this
+kind is `count_as_zero`. Provider-only timeouts and a golden patch past its limit stay inconclusive.
 
 ## Oracle checkpoint
 

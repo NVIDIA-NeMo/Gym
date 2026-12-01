@@ -2274,6 +2274,45 @@ async def test_a_transport_timeout_before_the_verification_deadline_keeps_its_ow
     assert all(e.failure_kind != "verifier_timeout" for e in episode.failure_report.events.values())
 
 
+async def test_counted_resources_timeout_reaches_collection_as_a_grade():
+    from nemo_gym.core import VERIFIER_TIMEOUT, FailureReportRow, StageOutcomePolicyConfig, failure_report_for
+    from nemo_gym.rollouts.rollout_collection import _episode_record
+
+    environment, client = _environment_server()
+    environment.config.outcome_policy = StageOutcomePolicyConfig(
+        by_stage={"verification": {"by_failure_kind": {VERIFIER_TIMEOUT: "count_as_zero"}}}
+    )
+    timeout = NgFailureEvent(
+        boundary="resources_server",
+        stage="verification",
+        operation="verify",
+        failure_kind=VERIFIER_TIMEOUT,
+        failure_reason="tests exceeded the limit",
+    )
+    report = failure_report_for(timeout)
+    client.responses[4] = _Response(
+        json.loads(client.responses[4].body)
+        | {
+            "reward": 0,
+            "mask_sample": True,
+            "evaluation_completed": False,
+            "failure_kind": VERIFIER_TIMEOUT,
+            "failure_outcome_action": "retry",
+            "_ng_failure_class": VERIFIER_TIMEOUT,
+            "_ng_failure_stage": "verification",
+            "_ng_failure_terminal": False,
+            **FailureReportRow.fields(report),
+            "failure_report": report.model_dump(mode="json"),
+        }
+    )
+    episode = await environment.run_request(_request())
+    row = _episode_record(episode.model_dump(mode="json"))
+    assert row["reward"] == 0 and not row["mask_sample"] and row["evaluation_completed"]
+    assert row["failure_outcome_action"] == "count_as_zero"
+    assert row["_ng_failure_id"] == timeout.event_id
+    assert "_ng_failure_class" not in row
+
+
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
     from nemo_gym.core import FailureReportRow, VerifierTimeoutDetails, failure_report_for
     from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
