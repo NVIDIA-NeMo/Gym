@@ -126,7 +126,7 @@ async def test_supplied_assistant_history_is_not_a_generated_turn(monkeypatch, m
 @pytest.mark.parametrize("mutation", ["marker", "other_text", "tool_args"])
 def test_only_known_tool_marker_cleanup_preserves_binding(mutation):
     root = _Agent()
-    observer = SandboxHermesObserver().instrument(root, turn_model_calls=True)
+    observer = SandboxHermesObserver().instrument(root, turn_model_calls=True, terminal_response_ids=True)
     served = root._interruptible_api_call({})
     message = {
         "role": "assistant",
@@ -139,3 +139,6 @@ def test_only_known_tool_marker_cleanup_preserves_binding(mutation):
         message["tool_calls"][0]["function"]["arguments"] = '{"edited":true}'
     raw = observer.finish({"messages": [message], "completed": True}, None)
     assert bool(raw["turns"][0]["response_id"]) == (mutation == "marker")
+
+    restored = observer.restore_messages({"messages": [message]})
+    assert bool(restored.get("terminal_response_id")) == (mutation == "marker")

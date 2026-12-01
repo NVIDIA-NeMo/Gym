@@ -547,7 +547,7 @@ class SandboxHermesObserver:
                     message, snapshot, response_id = binding
                     if (
                         message is final
-                        and self._answer_fields(final) == snapshot
+                        and self._answer_digest(final) == self._answer_digest(snapshot)
                         and self._call_counts[invocation_id, response_id] == 1
                     ):
                         result["terminal_response_id"] = response_id
