@@ -108,7 +108,21 @@ mini-SWE agent to the same mapping. The mapping requires `image`, a trusted imag
 server already installed. The default `python` resolves through the image's `PATH`. The sandbox provider must support
 sidecars and let the task reach the declared model port (19001 by default). Allow access to the upstream through
 the provider's network controls. For providers with one network policy per sandbox, configure that policy on the
-owning task sandbox, where it also applies to the sidecar.
+owning task sandbox, where it also applies to the sidecar. OpenSandbox runs each sidecar as a sandbox of its own,
+and when the task sandbox has a `network_policy`, a sidecar that names none reaches nothing. Give the model sidecar
+its own policy for the upstream there:
+
+```yaml
+model_sidecar:
+  image: <trusted image with Gym and the vLLM model server>
+  upstream_base_url: https://models.example.com/v1
+  provider_options:
+    network_policy:
+      defaultAction: deny
+      egress:
+        - action: allow
+          target: models.example.com
+```
 
 Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar, with two changes.
 The sidecar calls `upstream_base_url`, a required endpoint that the sandbox reaches through network authorization,
