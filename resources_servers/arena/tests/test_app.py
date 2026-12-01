@@ -29,15 +29,16 @@ from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
     JUDGE_NO_VERDICT,
+    FailureClass,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputRefusal,
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
+    classify_failure,
     rollout_context,
 )
-from nemo_gym.core.failure_kinds import FailureClass, classify_failure
 from nemo_gym.eval.recovery.grading import reverification_cause, saved_row_evidence
 from nemo_gym.server_runtime import observe_verifier
 from nemo_gym.verification import judge_failsafe
