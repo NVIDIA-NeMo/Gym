@@ -220,8 +220,8 @@ sandbox_model_server:
 
 | Benchmark | Egress | Setting |
 |-----------|--------|---------|
-| Terminal-Bench 2.1 | per-task allow-list | `terminal_bench_2_1` resources server: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
-| Terminal-Bench 4 | per-task allow-list; a separate verifier reaches only its grading hosts | `terminal_bench_4` resources server, under `environment`: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
+| Terminal-Bench 2.1 | per-task allow-list | `harbor` environment server (the `opencode`, `terminus_2` and `openclaw` presets) and `terminal_bench_2_1` resources server: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
+| Terminal-Bench 4 | per-task allow-list; a separate verifier reaches only its grading hosts | `harbor` environment server (the `miniswe` preset), and `terminal_bench_4` resources server under `environment`: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
 | DeepSWE | deny-all, plus the model server | `enforce_agent_no_network`, `sandbox_model_server` |
 | AutomationBench | none needed (no sandbox) | |
 | SWEep, Agent's Last Exam, PosttrainBench, ProgramBench | lists vendored for when those benchmarks land | |

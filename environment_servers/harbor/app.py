@@ -104,6 +104,7 @@ from nemo_gym.config import (
     AgentServerRef,
     AggregateMetrics,
     AggregateMetricsRequest,
+    ModelServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
 )
@@ -348,6 +349,16 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     cleanup_timeout_seconds: PositiveFloat = 180
     sandbox_ttl_slack_s: float = Field(default=900, ge=0)
     sandbox_provider_options: dict[str, Any] = Field(default_factory=dict)
+    # Per-task egress allow-list file (for example benchmarks/egress_allow_lists/terminal_bench_2_1.yaml). When set,
+    # each task's sandbox reaches only that task's hosts plus `egress_extra_hosts` (such as the package mirror), and
+    # a separate verifier only the task's grading hosts. `sandbox_model_server` names the model server a harness
+    # inside the sandbox calls: its host is added for the agent's sandbox, never a separate verifier's, so it must
+    # advertise a host the sandbox can reach (use_absolute_ip=true). With `sandbox_model_server` and no file, the
+    # agent's sandbox reaches only that host and `egress_extra_hosts`. These apply on OpenSandbox and E2B; an
+    # explicit `sandbox_provider_options.network_policy` and a task's `[verifier].network_mode` win over them.
+    egress_allow_list: str | None = None
+    egress_extra_hosts: list[str] = Field(default_factory=list)
+    sandbox_model_server: ModelServerRef | None = None
     sandbox_metadata: dict[str, str] = Field(default_factory=dict)
     # Replaces the task's declared cpus, memory_mb and storage_mb when set (keys: cpu, memory_mib, disk_gib).
     # Used to run a benchmark at fixed resources, for example to compare against another server.
