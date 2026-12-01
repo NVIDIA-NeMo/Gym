@@ -1014,6 +1014,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise
         return state
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        return state.session if isinstance(state, PiSandboxSession) else None
+
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
         assert isinstance(state, PiSandboxSession)
@@ -1484,8 +1487,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
-                **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
+                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
+                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                **(
+                    {"stop_reason": "wall_time"}
+                    if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+                    else {}
+                ),
             },
         )
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1530,7 +1538,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             if reported_error:
                 return self.report_outcome(response, assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
