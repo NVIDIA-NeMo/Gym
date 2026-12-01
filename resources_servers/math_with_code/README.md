@@ -153,14 +153,7 @@ the next call. Errors and timeouts come back to the model as `success: false` wi
 server ran the code. The sandbox gets 2 CPUs and 4 GiB on every provider, so code that asks for more than the cap gets a
 `MemoryError` instead of stopping the agent loop.
 
-### Where it runs
-
-| Agent | Verifier | Why |
-|---|---|---|
-| attempt group | `none` | The task has the `execute_python` Python tool, which runs in the agent's container. The verifier normalizes the boxed answer and compares strings and floats, so it executes nothing. |
-
-`math_with_code_environment_server` sets `sandbox_config`, the task sandbox the agent borrows. The Verifier column is
-this server's `verifier_mode`. See [Where it runs](../../environment_servers/single_agent_turn/README.md#where-it-runs).
+### Sessions
 
 This server keeps the session contract for `math_with_code_environment_server` (`single_agent_turn_legacy`): a
 `/verify` for a closed session returns a masked sample instead of a reward of 0.
