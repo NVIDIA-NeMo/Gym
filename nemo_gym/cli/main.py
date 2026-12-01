@@ -1039,7 +1039,8 @@ SANDBOX = Flag(
         metavar="PROVIDER",
         help=(
             "Sandbox provider (e.g. opensandbox, docker): for the task containers of a task TARGET, or for the "
-            "sandboxes an agent creates when the run composes a --benchmark, --environment or --config."
+            "sandboxes that servers and agents create from the `sandbox` block when the run composes a "
+            "--benchmark, --environment, --resources-server or --config."
         ),
     ),
 )
@@ -1047,7 +1048,8 @@ SANDBOX = Flag(
 
 def _translate_sandbox(args: argparse.Namespace) -> list[str]:
     """`--sandbox PROVIDER` on a command that starts servers without collecting rollouts: the provider config
-    the parser puts in place of the provider an agent selection loads, as `gym eval run --sandbox` does."""
+    the parser puts in place of the provider of the `sandbox` block this run creates sandboxes from, as
+    `gym eval run --sandbox` does."""
     name = getattr(args, "sandbox", None)
     if not name:
         return []
@@ -1062,7 +1064,10 @@ SANDBOX_SELECTOR = Flag(
     register=lambda p: p.add_argument(
         "--sandbox",
         metavar="PROVIDER",
-        help="Sandbox provider (e.g. opensandbox, docker) for the sandboxes the selected agent creates.",
+        help=(
+            "Sandbox provider (e.g. opensandbox, docker) for the sandboxes that servers and agents create from the "
+            "`sandbox` block."
+        ),
     ),
     translate_to_hydra=_translate_sandbox,
 )
