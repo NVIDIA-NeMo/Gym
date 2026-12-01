@@ -129,20 +129,18 @@ names the session for `/verify`, and `/close_session` ends it.
   is refused for `session_close_retry_window_seconds`, and a verify after a close is masked with
   `failure_kind: session_lost`. A close waits for a seed or verify in progress on the session. Close stops the
   task sandbox and any verifier sandbox whose stop has not succeeded yet.
-- **Stops.** The server waits up to `sandbox_stop_timeout_seconds` (default 120) for each stop, but never cuts
-  a stop short. A stop that is still running, or that failed, leaves the sandbox with the session. Close then
-  raises so the caller can retry, and a retried close or shutdown waits for that stop again or starts it again.
-  A task sandbox that does not stop after verify captured its patch fails that verify, and a retry grades the
-  captured patch.
+- **Stops.** Each stop waits for the provider's own stop, as on the other repository-task servers. A stop that
+  failed leaves the sandbox with the session: close then raises so the caller can retry, and a retried close or
+  shutdown starts it again. A task sandbox that does not stop after verify captured its patch fails that verify,
+  and a retry grades the captured patch. `sandbox_stop_timeout_seconds` is deprecated and ignored.
 - **Expiry.** A session that is never closed is closed by the server once its sandbox's `ttl_s` has passed
   (24 hours without one). A verify after that is masked with `failure_kind: session_expired`, or `session_lost`
   once the close retry window has passed.
-- **Shutdown.** When the server shuts down, it stops every sandbox its episode sessions still hold,
-  with the same bounded wait per stop. A session with a request still in
-  progress gets that long to finish, and then its sandboxes are stopped anyway. A stop that fails is logged,
+- **Shutdown.** When the server shuts down, it refuses new seeds and stops every sandbox it still holds, the
+  cookie path's included, after any request in progress on that session finishes. A stop that fails is logged,
   and the provider's TTL reclaims the sandbox.
 
 The cookie path that an Agent's `/run` uses grades and masks the same way: a verification without a verdict
 (including a capture lost to infrastructure) is masked with a `failure_kind`, and a repository the agent broke
 scores a completed 0. It does not replay, and a verify that finds no task sandbox is masked with
-`failure_kind: session_lost`. The sandboxes it still holds at shutdown are left to the provider's TTL.
+`failure_kind: session_lost`. A seed whose setup failed stops its sandbox, so a later verify grades nothing.

@@ -4,7 +4,6 @@
 
 import asyncio
 import logging
-from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -186,6 +185,14 @@ def test_environment_server_session_contract(server):
 def test_stop_timeout_must_be_positive_and_finite(timeout):
     with pytest.raises(ValidationError):
         config(sandbox_stop_timeout_seconds=timeout)
+
+
+def test_the_deprecated_stop_timeout_still_loads_and_is_ignored(caplog):
+    with caplog.at_level(logging.WARNING, logger=scale_swe_app.__name__):
+        ScaleSWEResourcesServer(
+            config=config(sandbox_stop_timeout_seconds=5), server_client=MagicMock(spec=ServerClient)
+        )
+    assert any("sandbox_stop_timeout_seconds is deprecated" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -666,60 +673,17 @@ async def test_close_waits_for_a_verification_in_progress(server, grading):
     assert after_close.mask_sample is True and after_close.failure_kind == "session_lost"
 
 
-async def test_slow_stop_at_close_is_waited_for_again_never_cut_short(server):
-    server.config.sandbox_stop_timeout_seconds = 0.01
-    await server.seed_session(SimpleNamespace(session={}), seed())
-    sandbox = server._session_id_to_sandbox["attempt"]
-    release = asyncio.Event()
-    cut_short = []
-
-    async def slow_stop(**_):
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            cut_short.append(True)
-            raise
-
-    sandbox.stop.side_effect = slow_stop
-    started = monotonic()
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(server.close_resources_session(SimpleNamespace(session={}), close()), timeout=5)
-    assert monotonic() - started < 2
-    assert server._session_id_to_sandbox["attempt"] is sandbox
-    assert "attempt" not in server._task_session_fences
-    release.set()
-    await server.close_resources_session(SimpleNamespace(session={}), close())
-    # The retried close joined the stop that was still running instead of starting another.
-    sandbox.stop.assert_awaited_once_with(timeout_s=None)  # the wait bounds the caller, never the stop
-    assert not cut_short
-    assert "attempt" in server._task_session_fences and not server._session_id_to_sandbox
-
-
-@pytest.mark.parametrize("stop_failure", ["error", "slow"])
-async def test_failed_seed_cleanup_is_bounded_and_keeps_the_sandbox_for_close(server, stop_failure):
-    server.config.sandbox_stop_timeout_seconds = 0.01
+async def test_a_failed_seed_whose_stop_fails_keeps_the_sandbox_for_close(server):
     sandbox = FakeSandbox(exec=AsyncMock(side_effect=OSError("exec stream lost")))
-    release = asyncio.Event()
-
-    async def stop(**_):
-        if sandbox.stop.await_count == 1:
-            if stop_failure == "slow":
-                await release.wait()
-                return
-            raise OSError("provider unavailable")
-
-    sandbox.stop.side_effect = stop
+    sandbox.stop.side_effect = [OSError("provider unavailable"), None]
     starts(server, sandbox)
 
-    started = monotonic()
     with pytest.raises(OSError, match="exec stream lost"):
-        await asyncio.wait_for(server.seed_session(SimpleNamespace(session={}), seed()), timeout=5)
-    assert monotonic() - started < 2
+        await server.seed_session(SimpleNamespace(session={}), seed())
     assert server._session_id_to_sandbox["attempt"] is sandbox
-    release.set()
     await server.close_resources_session(SimpleNamespace(session={}), close())
-    # A stop that failed is started again; a slow one is waited for again, not started twice.
-    assert sandbox.stop.await_count == (2 if stop_failure == "error" else 1)
+    # The stop that failed is started again by the close.
+    assert sandbox.stop.await_count == 2
     assert "attempt" in server._task_session_fences and not server._session_id_to_sandbox
 
 
@@ -742,8 +706,7 @@ async def test_failed_stop_after_capture_fails_the_verify_and_a_retry_grades_the
     assert not server._session_id_to_sandbox
 
 
-async def test_shutdown_stops_every_environment_server_sandbox_even_when_one_stop_fails(server, sandboxes, caplog):
-    server.config.sandbox_stop_timeout_seconds = 0.01
+async def test_shutdown_stops_every_sandbox_even_when_one_stop_fails(server, sandboxes, caplog):
     app = server.setup_webserver()
     lifespan = app.router.lifespan_context(app)
     await lifespan.__aenter__()
@@ -753,31 +716,18 @@ async def test_shutdown_stops_every_environment_server_sandbox_even_when_one_sto
     await server.seed_session(
         SimpleNamespace(session={SESSION_ID_KEY: "cookie"}), ScaleSWESeedSessionRequest.model_validate(ROW)
     )
-    failing, slow, cookie_sandbox = sandboxes
-    release = asyncio.Event()
+    failing, stopped, cookie_sandbox = sandboxes
     failing.stop.side_effect = OSError("provider unavailable")
 
-    async def slow_stop(**_):
-        await release.wait()
-
-    slow.stop.side_effect = slow_stop
-
-    started = monotonic()
-    with caplog.at_level(logging.ERROR, logger=scale_swe_app.__name__):
+    with caplog.at_level(logging.ERROR):
         await asyncio.wait_for(lifespan.__aexit__(None, None, None), timeout=5)
 
-    # Shutdown returned without raising, did not wait out the slow stop, and reached every Environment Server
-    # sandbox. The cookie path's sandbox is left to the provider's TTL, as before.
-    assert monotonic() - started < 2
-    failing.stop.assert_awaited_once()
-    slow.stop.assert_awaited_once()
-    cookie_sandbox.stop.assert_not_awaited()
-    # A sandbox whose stop failed or ran long stays owned; the provider TTL reclaims it.
-    assert set(server._session_id_to_sandbox) == {"first", "second", "cookie"}
-    assert sum("provider TTL is the backstop" in record.getMessage() for record in caplog.records) == 2
-    # Shutdown never cut the slow stop short; it finishes on its own.
-    release.set()
-    await asyncio.wait_for(asyncio.gather(*server._stop_tasks.values()), timeout=5)
+    # Shutdown returned without raising and reached every sandbox the server holds, the cookie path's included.
+    for sandbox in (failing, stopped, cookie_sandbox):
+        sandbox.stop.assert_awaited_once()
+    # A sandbox whose stop failed stays owned; the provider TTL reclaims it.
+    assert set(server._session_id_to_sandbox) == {"first"}
+    assert any("first" in record.getMessage() for record in caplog.records)
 
 
 async def test_seed_in_progress_at_shutdown_stops_its_own_sandbox(server, sandboxes):
@@ -914,38 +864,6 @@ def slow_verifier_stops(server, stop) -> None:
     server._create_sandbox.side_effect = create
 
 
-async def test_slow_verifier_stop_is_left_to_close_never_cut_short(server, grading, sandboxes):
-    server.config.sandbox_stop_timeout_seconds = 0.01
-    request = SimpleNamespace(session={})
-    await server.seed_session(request, seed())
-    release = asyncio.Event()
-    cut_short = []
-
-    async def slow_stop(**_):
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            cut_short.append(True)
-            raise
-
-    slow_verifier_stops(server, slow_stop)
-
-    result = await server.verify(request, verify_body())
-
-    # The verdict does not wait for the verifier's stop, but the session keeps the verifier for close.
-    assert result.reward == 1.0
-    task_sandbox, verifier = sandboxes
-    assert server._session_id_to_verifier_sandboxes == {"attempt": [verifier]}
-    with pytest.raises(TimeoutError):
-        await server.close_resources_session(SimpleNamespace(session={}), close())
-    assert "attempt" not in server._task_session_fences
-    release.set()
-    await server.close_resources_session(SimpleNamespace(session={}), close())
-    verifier.stop.assert_awaited_once()
-    assert not cut_short
-    assert not server._session_id_to_verifier_sandboxes and "attempt" in server._task_session_fences
-
-
 async def test_failed_verifier_stop_is_retried_before_verify_returns(server, grading, sandboxes):
     request = SimpleNamespace(session={})
     await server.seed_session(request, seed())
@@ -973,20 +891,6 @@ async def test_shutdown_retries_a_verifier_stop_that_failed(server, grading, san
     task_sandbox, verifier = sandboxes
     assert verifier.stop.await_count == 2
     assert not server._session_id_to_verifier_sandboxes and not server._session_id_to_sandbox
-
-
-async def test_shutdown_stops_a_busy_session_after_a_bounded_wait(server, sandboxes):
-    server.config.sandbox_stop_timeout_seconds = 0.01
-    app = server.setup_webserver()
-    lifespan = app.router.lifespan_context(app)
-    await lifespan.__aenter__()
-    await server.seed_session(SimpleNamespace(session={}), seed())
-    async with server._task_session_locks.locked("attempt"):  # A request still in progress on the session.
-        started = monotonic()
-        await asyncio.wait_for(lifespan.__aexit__(None, None, None), timeout=5)
-        assert monotonic() - started < 2
-        sandboxes[0].stop.assert_awaited_once()
-        assert not server._session_id_to_sandbox
 
 
 @pytest.mark.parametrize(
@@ -1124,17 +1028,3 @@ async def test_slow_task_stop_leaves_no_cookie_state(server, grading, sandboxes)
         "cookie" in server._session_id_to_pristine_untracked,
     )
     assert left == (False, False, False)
-
-
-async def test_slow_task_stop_leaves_no_stop_task(server, grading, sandboxes):
-    server.config.sandbox_stop_timeout_seconds = 0.05
-    request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
-    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
-
-    async def slow_stop(*args, **kwargs):
-        await asyncio.sleep(0.3)
-
-    sandboxes[0].stop.side_effect = slow_stop
-    await server.verify(request, verify_body())
-    await asyncio.sleep(0.5)
-    assert not server._stop_tasks, "a finished stop task of a cookie session was kept"

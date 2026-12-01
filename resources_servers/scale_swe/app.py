@@ -42,7 +42,6 @@ import logging
 import re
 import shlex
 import sys
-from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from time import time
@@ -125,12 +124,9 @@ class ScaleSWEResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerCo
         gt=0,
         allow_inf_nan=False,
         description=(
-            "How long an episode session waits for each sandbox stop: its task sandbox (at close, after a "
-            "failed seed, after patch capture) and each verifier sandbox. The stop itself is never cut short. One "
-            "that is still running, or that failed, stays with the session, and close or shutdown waits for it again "
-            "or retries it. Shutdown also uses it for every sandbox still held, cookie sessions included, and as "
-            "the longest wait for a session's request in progress. On the cookie path, the task sandbox stop after "
-            "patch capture gets this wait, but its verifier sandbox stops do not."
+            "Deprecated and ignored: sandbox stops and shutdown follow the shared session base, where each stop "
+            "waits for the provider's own stop and a stop that fails stays with the session for close to retry. "
+            "Still accepted, so configs that set it keep loading."
         ),
     )
     sandbox_provider: str
@@ -213,10 +209,8 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
 
     - an episode seed is refused in golden-patch mode (422), for task data that is not a row (422, without the
       values), during shutdown (503), and when the prepared checkout has no base commit (503);
-    - each stop gets a bounded wait (``sandbox_stop_timeout_seconds``) but is never cut short, and each grading
-      attempt's verifier sandbox stays with the session until its stop succeeds;
-    - shutdown waits a bounded time for a session's request in progress, never raises, and leaves what an agent's
-      ``/run`` still holds to the provider's TTL.
+    - each grading attempt's verifier sandbox stays with the session until its stop succeeds, since a verification
+      that retries on a fresh sandbox can start several.
 
     The cookie path of an agent's ``/run`` keeps its seed; its task sandbox is created on the shared provider
     (``new_task_sandbox``), so a checkpointing server says its episode restarts.
@@ -228,39 +222,16 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self.config.check_agent_network_provider(get_global_config_dict())
+        if "sandbox_stop_timeout_seconds" in self.config.model_fields_set:
+            LOG.warning("%s: sandbox_stop_timeout_seconds is deprecated and ignored", self.config.name)
         # Verifier sandboxes of episode sessions whose stop has not succeeded yet.
         self._session_id_to_verifier_sandboxes: dict[str, list[AsyncSandbox]] = {}
-        # Stops that a bounded wait gave up on, still running, so a later wait joins them instead of starting another.
-        self._stop_tasks: dict[AsyncSandbox, asyncio.Task[None]] = {}
         self._shutting_down = False
 
     async def shutdown(self) -> None:
-        """Refuse new episode seeds, then stop what sessions hold as the base does (``_stop_abandoned_session``)."""
+        """Refuse new episode seeds, then stop what sessions hold as the base does."""
         self._shutting_down = True
         await super().shutdown()
-
-    async def _stop_abandoned_session(self, session_id: str, stopping: asyncio.Semaphore) -> None:
-        """Stop every sandbox an episode session still holds at shutdown.
-
-        A request still in progress on the session gets ``sandbox_stop_timeout_seconds`` to finish; after that the
-        sandboxes are stopped without the session's lock. Never raises: a stop that fails or runs long is logged, and
-        the provider's TTL reclaims the sandbox. What an agent's ``/run`` still holds is left to the provider's TTL.
-        """
-        record = self._task_sessions.get(session_id)
-        if record is None or record.seed is None:
-            return
-        async with stopping, AsyncExitStack() as held:
-            try:
-                async with asyncio.timeout(self.config.sandbox_stop_timeout_seconds):
-                    await held.enter_async_context(self._task_session_locks.locked(session_id))
-            except TimeoutError:
-                LOG.warning("Scale-SWE session %s is still busy at shutdown; stopping its sandboxes", session_id)
-            try:
-                await self._stop_session_sandboxes(session_id)
-            except Exception:
-                LOG.exception(
-                    "Failed to stop Scale-SWE session %s on shutdown; provider TTL is the backstop", session_id
-                )
 
     def _inputs(self, body: ScaleSWEInstanceRequest, patch: str) -> VerificationInputs:
         return VerificationInputs(
@@ -334,59 +305,12 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
         except Exception:
             print("Failed to stop Scale-SWE sandbox", format_exc(), file=sys.stderr)
 
-    async def _wait_for_stop(self, sandbox: AsyncSandbox) -> None:
-        """Wait up to ``sandbox_stop_timeout_seconds`` for ``sandbox`` to stop, without ever cutting the stop short.
-
-        A stop still running after the wait goes on, and the next wait for the same sandbox joins it instead of
-        starting another; a stop that failed is started again. Raises the stop's error, or ``TimeoutError``.
-        """
-        task = self._stop_tasks.get(sandbox)
-        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
-            # No limit of the sandbox's own: this wait bounds the caller, and the stop goes on after it.
-            task = asyncio.create_task(sandbox.stop(timeout_s=None))
-            # Retrieve the error of a stop nobody waits for anymore, so it is not reported as never retrieved.
-            task.add_done_callback(lambda done: done.cancelled() or done.exception())
-            self._stop_tasks[sandbox] = task
-        try:
-            await asyncio.wait_for(asyncio.shield(task), self.config.sandbox_stop_timeout_seconds)
-        finally:
-            if task.done() and self._stop_tasks.get(sandbox) is task:
-                del self._stop_tasks[sandbox]
-
-    async def _stop_session_sandboxes(self, session_id: str) -> None:
-        """Stop every sandbox the session still holds, at once: its task sandbox and any verifier sandbox left over.
-
-        Each stop gets the bounded wait of ``_wait_for_stop``, and a sandbox is forgotten only once its stop succeeds.
-        If any stop failed or is still running, this raises and the session keeps that sandbox, so close, expiry or
-        shutdown can try again.
-        """
-        outcomes = await asyncio.gather(
-            self._stop_task_sandbox(session_id), self._stop_verifier_sandbox(session_id), return_exceptions=True
-        )
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
-
-    async def _stop_unclaimed_task_sandbox(self, session_id: str) -> None:
-        """Stop the task sandbox with the bounded wait of ``_wait_for_stop``, not with a stop cut short.
-
-        Under the session's export lock, as the checkpointed base stops it, so a commit never snapshots the sandbox
-        while this waits for its stop. The session's task state is forgotten once the sandbox stopped.
-        """
-        async with self._export_locks.locked(session_id):
-            sandbox = self._session_id_to_sandbox.get(session_id)
-            if sandbox is not None:
-                await self._wait_for_stop(sandbox)
-                if self._session_id_to_sandbox.get(session_id) is sandbox:
-                    del self._session_id_to_sandbox[session_id]
-            if session_id not in self._session_id_to_sandbox:
-                self._forget_task_sandbox_state(session_id)
-                await self._untrack(session_id)
-
     async def _stop_verifier_sandbox(self, session_id: str) -> None:
-        """Stop the verifier sandboxes of the session whose stop failed or ran long during its verification."""
+        """Stop the verifier sandboxes of the session whose stop failed during its verification."""
         held = list(self._session_id_to_verifier_sandboxes.get(session_id, []))
-        outcomes = await asyncio.gather(*(self._wait_for_stop(sandbox) for sandbox in held), return_exceptions=True)
+        outcomes = await asyncio.gather(
+            *(sandbox.stop(timeout_s=STOP_TIMEOUT_S) for sandbox in held), return_exceptions=True
+        )
         for sandbox, outcome in zip(held, outcomes):
             if outcome is None:
                 self._forget_verifier_sandbox(session_id, sandbox)
@@ -403,17 +327,17 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
                 del self._session_id_to_verifier_sandboxes[session_id]
 
     async def _stop_attempt_verifier_sandbox(self, session_id: str, sandbox: AsyncSandbox | None) -> None:
-        """Stop the verifier sandbox of one grading attempt; one whose stop fails or runs long stays with the session.
+        """Stop the verifier sandbox of one grading attempt; one whose stop fails stays with the session.
 
-        The sandbox is recorded before the wait, so even a cancelled verification leaves it for close and shutdown.
+        The sandbox is recorded before the stop, so even a cancelled verification leaves it for close and shutdown.
         """
         if sandbox is None:
             return
         self._session_id_to_verifier_sandboxes.setdefault(session_id, []).append(sandbox)
         try:
-            await self._wait_for_stop(sandbox)
+            await sandbox.stop(timeout_s=STOP_TIMEOUT_S)
         except Exception:
-            LOG.warning("Verifier sandbox of Scale-SWE session %s is not stopped yet; close retries", session_id)
+            LOG.warning("Verifier sandbox of Scale-SWE session %s did not stop; close retries", session_id)
         else:
             self._forget_verifier_sandbox(session_id, sandbox)
 
@@ -693,8 +617,8 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
         - A verification without a verdict, including a verifier run that never tested the patch, is masked with a
           registered failure_kind.
 
-        Only an episode session waits for verifier sandbox stops within ``sandbox_stop_timeout_seconds`` and replays
-        its verdict; the cookie path replays nothing.
+        Only an episode session keeps a verifier sandbox whose stop failed for close, and replays its verdict; the
+        cookie path replays nothing.
         """
         extraction_error = None
         unreadable_patch = None
