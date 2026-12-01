@@ -1,42 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Where the agent and the verifier of an attempt run: the agent's side derived from the task's tools and the agent's
-capabilities, the verifier's side declared by the Resources Server (``verifier_mode``)."""
+"""Agent placement under the attempt sandbox configuration and verifier placement under verifier_mode."""
 
 import asyncio
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import ClientResponseError, RequestInfo
-from multidict import CIMultiDict, CIMultiDictProxy
-from yarl import URL
 
+from environment_servers.single_agent_turn.tests.test_app import _SEARCH, _search_environment_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import MODEL_HOST, _lending_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import _Provider as _ModelOnlyProvider
-from nemo_gym.agents import AgentSeedSessionRequest
+from nemo_gym.agents import AGENT_OWNED_SANDBOX_ID_HEADER, AgentSeedSessionRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError
+from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, ResourcesPrepareSandboxRequest
-from tests.helpers.single_agent_turn import _environment_server, _request, _Response
+from tests.helpers.single_agent_turn import _environment_server, _request, _Response, _sandbox_access
 
 
 AGENT_PATH = "/ng-rollout/rollout-a2/v1/responses"
-# What Simple Agent declares on GET /v1/agent_sessions/capabilities: its loop runs in its own process when lent
-# nothing.
-IN_PROCESS_AGENT = {"runs_loop_without_sandbox": True}
+FUNCTION_TOOL = {"type": "function", "name": "run_python", "parameters": {}, "strict": True}
+CODE_INTERPRETER = {"type": "code_interpreter", "container": {"type": "auto"}}
 
 
 class _Provider(_ModelOnlyProvider):
     """The attempt sandbox provider, which can also cut all egress of a separate verifier's group."""
 
     capabilities = SandboxCapabilities(network_rules=frozenset({"inherit", "model_only", "no_network"}))
-
-
-def _server(provider: _Provider | None, *, agent: dict[str, Any] | None = None, **config: Any) -> tuple[Any, Any]:
-    """A lending server whose bound agent declares ``agent`` as its capabilities."""
-    server, client = _lending_server(provider, **config)
-    client.capabilities = agent or {}
-    return server, client
 
 
 def _recording(client: Any, provider: _Provider) -> list[tuple[str, list[str]]]:
@@ -68,65 +58,53 @@ def _paths(client: Any) -> list[str]:
     return [path for _, path, _ in client.calls]
 
 
-def _http_error(status: int) -> ClientResponseError:
-    url = URL("http://agent:8001/v1/agent_sessions/capabilities")
-    info = RequestInfo(url=url, method="GET", headers=CIMultiDictProxy(CIMultiDict()), real_url=url)
-    return ClientResponseError(info, (), status=status)
-
-
 def _with_tools(request: Any) -> Any:
     request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming.model_validate(
-        {"input": "task", "tools": [{"type": "function", "name": "run_python", "parameters": {}, "strict": True}]}
+        {"input": "task", "tools": [FUNCTION_TOOL]}
     )
     return request
 
 
-async def test_a_separate_verifier_of_a_task_an_in_process_agent_runs_gets_a_late_group_with_no_egress() -> None:
+def _bind_agent(client: Any, agent_type: str = "simple_agent", **settings: Any) -> None:
+    agents = client.global_config_dict.agent.responses_api_agents
+    config = agents.pop("test")
+    config.update(settings)
+    agents[agent_type] = config
+
+
+def _assert_refused_before_agent(result: Any, client: Any) -> None:
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+    assert "sandbox" in result.failure.failure_reason.lower()
+    assert "/v1/agent_sessions" not in _paths(client)
+    assert AGENT_PATH not in _paths(client)
+    assert "/verify" not in _paths(client)
+
+
+@pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
+async def test_a_separate_verifier_gets_a_fresh_group_after_the_agent_group_stops(tools: bool) -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate")
     seen = _recording(client, provider)
 
-    result = await server.run_request(_request())
-
-    assert result.failure is None, result.failure
-    assert result.result.reward == 1.0
-    # The agent was lent nothing, so its loop ran in the Agent Server process, and no group was held through its turn.
-    assert _agent_seed(client).sandbox_access is None
-    assert dict(seen)[AGENT_PATH] == []
-    # The verifier's group started after the agent closed, was lent to /verify, and stopped once it replied.
-    assert dict(seen)["/verify"] == ["sb-1"]
-    lent = SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY])
-    assert (lent.connection.descriptor["sandbox_id"], lent.workdir) == ("sb-1", "/workspace")
-    assert seen[-1] == ("/close_session", [])
-    # The verifier runs the model's output there, so its group reaches nothing, not even the model server.
-    assert provider.rules == [("no_network", [])]
-
-
-async def test_a_separate_verifier_after_an_agent_group_gets_a_fresh_group_once_the_agents_has_stopped() -> None:
-    provider = _Provider()
-    server, client = _server(provider)
-    client.responses[0] = _seed_reply(verifier_mode="separate")
-    seen = _recording(client, provider)
-
-    result = await server.run_request(_with_tools(_request()))
+    result = await server.run_request(_with_tools(_request()) if tools else _request())
 
     assert result.failure is None, result.failure
     assert _agent_seed(client).sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
     assert dict(seen)[AGENT_PATH] == ["sb-1"]
     # The agent's group is gone by /verify, which borrows a second group of its own with no egress.
     assert dict(seen)["/verify"] == ["sb-2"]
-    assert SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY]).connection.descriptor[
-        "sandbox_id"
-    ] == ("sb-2")
+    lent = SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY])
+    assert (lent.connection.descriptor["sandbox_id"], lent.workdir) == ("sb-2", "/workspace")
     assert provider.rules == [("model_only", [MODEL_HOST]), ("no_network", [])]
     assert provider.running() == []
 
 
-@pytest.mark.parametrize("tools", [False, True], ids=["in-process agent", "agent's group"])
+@pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
 async def test_a_separate_verifiers_group_stops_when_verify_fails(tools: bool) -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=None if tools else IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate")
     client.responses[4] = ConnectionResetError("resources went away during /verify")
     seen = _recording(client, provider)
@@ -135,15 +113,14 @@ async def test_a_separate_verifiers_group_stops_when_verify_fails(tools: bool) -
 
     assert result.result is None
     assert result.failure.stage == "verification"
-    verifier_group = "sb-2" if tools else "sb-1"
-    assert dict(seen)["/verify"] == [verifier_group]
-    assert list(provider.boxes)[-1] == verifier_group
+    assert dict(seen)["/verify"] == ["sb-2"]
+    assert list(provider.boxes) == ["sb-1", "sb-2"]
     assert provider.running() == []
 
 
 async def test_a_separate_verifiers_group_stops_when_the_episode_is_cancelled_during_verify() -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate")
     client.slow_path = "/verify"
 
@@ -152,19 +129,20 @@ async def test_a_separate_verifiers_group_stops_when_the_episode_is_cancelled_du
         async with asyncio.timeout(5):
             while "/verify" not in _paths(client):
                 await asyncio.sleep(0.01)
-        assert provider.running() == ["sb-1"]
+        assert provider.running() == ["sb-2"]
         episode.cancel()
     assert episode.cancelled()
 
     assert provider.running() == []
 
 
-async def test_a_shared_verifier_borrows_the_group_the_agent_borrowed() -> None:
+@pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
+async def test_a_shared_verifier_borrows_the_group_the_agent_borrowed(tools: bool) -> None:
     provider = _Provider()
-    server, client = _server(provider)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="shared")
 
-    result = await server.run_request(_with_tools(_request()))
+    result = await server.run_request(_with_tools(_request()) if tools else _request())
 
     assert result.failure is None, result.failure
     seed = _agent_seed(client)
@@ -174,95 +152,31 @@ async def test_a_shared_verifier_borrows_the_group_the_agent_borrowed() -> None:
     assert provider.running() == []
 
 
-async def test_a_shared_verifier_is_refused_when_the_agent_borrows_no_group_and_no_agent_runs() -> None:
+@pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
+async def test_a_verifier_in_resources_is_lent_nothing_after_the_agent_group_stops(
+    tools: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
-    client.responses[0] = _seed_reply(verifier_mode="shared")
-
-    result = await server.run_request(_request())
-
-    assert result.result is None
-    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
-    assert "declares verifier_mode 'shared', but the agent borrows no group to share" in result.failure.failure_reason
-    assert _paths(client) == ["/seed_session", "/close_session"]
-    assert provider.boxes == {}
-
-
-async def test_a_verifier_that_runs_in_the_resources_server_is_lent_nothing_and_the_agents_group_stops_first() -> None:
-    provider = _Provider()
-    server, client = _server(provider)
+    server, client = _lending_server(provider)
+    # Placement is fixed by configuration even for a no-tool Simple Agent. It needs no capability lookup.
+    _bind_agent(client)
+    monkeypatch.setattr(type(client), "get", AsyncMock(side_effect=AssertionError("unexpected placement lookup")))
     seen = _recording(client, provider)
 
-    result = await server.run_request(_with_tools(_request()))
+    result = await server.run_request(_with_tools(_request()) if tools else _request())
 
     assert result.failure is None, result.failure
+    assert _agent_seed(client).sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
     assert dict(seen)[AGENT_PATH] == ["sb-1"]
     # Undeclared means none: /verify runs in the Resources Server, after the agent's group has stopped.
     assert dict(seen)["/verify"] == []
     assert NG_SANDBOX_ACCESS_KEY not in _verify_body(client)
 
 
-async def test_a_task_without_tools_an_in_process_agent_and_a_verifier_in_resources_start_no_group() -> None:
-    server, client = _server(_Provider(), agent=IN_PROCESS_AGENT)
-
-    result = await server.run_request(_request())
-
-    assert result.failure is None, result.failure
-    assert _agent_seed(client).sandbox_access is None
-    assert NG_SANDBOX_ACCESS_KEY not in _verify_body(client)
-    assert server.sandboxes.keys == []
-
-
-@pytest.mark.parametrize(
-    "agent, error",
-    [
-        ({"runs_loop_without_sandbox": False}, None),
-        ({}, None),
-        ({}, _http_error(404)),
-    ],
-    ids=["declares it needs a container", "undeclared", "agent server without the route"],
-)
-async def test_an_agent_that_does_not_say_it_runs_without_a_sandbox_borrows_a_group_at_seed(
-    agent: dict[str, Any], error: Exception | None
-) -> None:
-    provider = _Provider()
-    server, client = _server(provider, agent=agent)
-    client.capabilities_error = error
-
-    result = await server.run_request(_request())
-
-    assert result.failure is None, result.failure
-    assert _agent_seed(client).sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
-    assert provider.rules == [("model_only", [MODEL_HOST])]
-    # The capabilities are asked once per process.
-    assert client.capability_requests == 1
-    await server._agent_capabilities()
-    assert client.capability_requests == 1
-
-
-async def test_a_capabilities_request_that_fails_otherwise_fails_the_attempt_for_a_retry() -> None:
-    server, client = _server(_Provider())
-    client.capabilities_error = _http_error(503)
-
-    result = await server.run_request(_request())
-
-    assert result.result is None
-    assert (result.failure.stage, result.failure.terminal) == ("seed", False)
-
-
-async def test_a_task_with_tools_never_asks_the_agent() -> None:
-    server, client = _server(_Provider(), agent=IN_PROCESS_AGENT)
-
-    result = await server.run_request(_with_tools(_request()))
-
-    assert result.failure is None, result.failure
-    assert _agent_seed(client).sandbox_access is not None
-    assert client.capability_requests == 0
-
-
 @pytest.mark.parametrize(
     "seed_fields, reason",
     [
+        ({"verifier_mode": "shared"}, "declares verifier_mode 'shared' at seed, but environment sets no"),
         ({"verifier_mode": "separate"}, "declares verifier_mode 'separate' at seed, but environment sets no"),
         ({"sandbox_group": {"image": "verifier:1"}}, "declares a sandbox group at seed, but environment sets no"),
     ],
@@ -281,22 +195,201 @@ async def test_a_declaration_that_needs_a_group_without_a_sandbox_provider_fails
     assert _paths(client) == ["/seed_session", "/close_session"]
 
 
-async def test_without_a_sandbox_provider_an_undeclared_attempt_runs_as_before() -> None:
+async def test_a_pure_model_task_can_run_without_a_sandbox() -> None:
     server, client = _environment_server()
+    _bind_agent(client)
 
-    result = await server.run_request(_with_tools(_request()))
+    result = await server.run_request(_request())
 
     assert result.failure is None, result.failure
     assert result.result.reward == 1.0
     assert _agent_seed(client).sandbox_access is None
     assert NG_SANDBOX_ACCESS_KEY not in _verify_body(client)
     assert server._owned_sandboxes == {}
-    assert client.capability_requests == 0
+
+
+@pytest.mark.parametrize(
+    "tool, execute_tools",
+    [(FUNCTION_TOOL, True), (CODE_INTERPRETER, True), (CODE_INTERPRETER, False)],
+    ids=["executable function", "hosted code", "hosted code with function execution disabled"],
+)
+async def test_a_row_with_executable_tools_requires_a_sandbox(tool: dict, execute_tools: bool) -> None:
+    server, client = _environment_server()
+    _bind_agent(client, execute_tools=execute_tools)
+    request = _request()
+    request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "tools": [tool]}
+    )
+
+    result = await server.run_request(request)
+
+    _assert_refused_before_agent(result, client)
+    assert _paths(client) == ["/seed_session", "/close_session"]
+    assert server._owned_sandboxes == {}
+
+
+@pytest.mark.parametrize(
+    "agent_type, settings",
+    [
+        ("langchain_deepagents_agent", {"entrypoint": "app.py", "tool_profile": "tavily_search"}),
+        ("langchain_deepagents_agent", {"entrypoint": "reasoning_search_agent.py"}),
+        ("agentic_mme_agent", {"entrypoint": "app.py"}),
+        ("agentvista_agent", {"entrypoint": "app.py"}),
+    ],
+    ids=["Tavily search", "Tavily compatibility entrypoint", "Agentic-MME image tools", "AgentVista search tools"],
+)
+async def test_an_agents_builtin_host_tools_require_a_sandbox(agent_type: str, settings: dict[str, str]) -> None:
+    server, client = _environment_server()
+    _bind_agent(client, agent_type, **settings)
+
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert _paths(client) == ["/seed_session", "/close_session"]
+
+
+@pytest.mark.parametrize("source", ["none", "environment", "resources"])
+async def test_embedded_nooa_is_refused_even_when_a_sandbox_is_available(source: str) -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider) if source == "environment" else _environment_server()
+    if source == "resources":
+        client.responses[0] = _seed_reply(sandbox_access=_sandbox_access("task-sandbox"))
+    # An omitted execution_mode selects embedded CodeAct.
+    _bind_agent(client, "nooa_agent", nooa={} if source == "none" else {"execution_mode": "embedded"})
+
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert "nooa.execution_mode to sandboxed" in result.failure.failure_reason
+    assert _paths(client) == ["/seed_session", "/close_session"]
+    assert provider.boxes == {}
+
+
+async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
+    server, client = _environment_server()
+    access = _sandbox_access("nooa-task")
+    client.responses[0] = _seed_reply(sandbox_access=access)
+    _bind_agent(client, "nooa_agent", nooa={"execution_mode": "sandboxed"})
+
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert _agent_seed(client).sandbox_access == SandboxAccess.model_validate(access)
+    assert AGENT_PATH in _paths(client)
+
+
+@pytest.mark.parametrize("transport", ["direct_http", "mcp"])
+async def test_a_resources_tool_grant_requires_a_sandbox_even_without_row_tools(transport: str) -> None:
+    server, client = _environment_server(resources_tool_transports=[transport])
+    client.responses[0] = _seed_reply(resources_tools={"server_name": "resources", "headers": {}})
+
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert _paths(client) == ["/seed_session", "/close_session"]
+
+
+@pytest.mark.parametrize("sandbox_id", ["sb-1", None], ids=["isolated harness", "no confirmation"])
+@pytest.mark.parametrize("external_tools", [True, False], ids=["resource grant and row tools", "builtin tools only"])
+async def test_agent_owned_sandbox_must_be_identified_at_seed_before_using_tools(
+    sandbox_id: str | None, external_tools: bool
+) -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"] if external_tools else [])
+    _bind_agent(client, "codex_agent", sandbox_provider="harness_provider")
+    if sandbox_id:
+        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = sandbox_id
+    else:
+        # Without the receipt, cleanup follows the seed immediately.
+        client.responses.pop(2)
+
+    result = await server.run_request(_with_tools(_request()) if external_tools else _request())
+
+    assert _agent_seed(client).sandbox_access is None
+    assert "/v1/agent_sessions/close" in _paths(client)
+    assert server._owned_sandboxes == {}
+    if sandbox_id:
+        assert result.failure is None, result.failure
+        assert AGENT_PATH in _paths(client)
+        assert result.result.reward == 1.0
+    else:
+        assert result.result is None
+        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+        assert "seed did not identify an isolated sandbox" in result.failure.failure_reason
+        assert AGENT_PATH not in _paths(client)
+        assert "/verify" not in _paths(client)
+
+
+async def test_a_static_agent_tool_grant_requires_a_sandbox_even_without_row_tools() -> None:
+    server, client = _environment_server()
+    _bind_agent(
+        client,
+        tool_accesses=[{"kind": "direct_http", "name": "search", "required": True, "base_url": "http://search:8000"}],
+    )
+
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert _paths(client) == ["/seed_session", "/close_session"]
+
+
+async def test_a_tool_server_grant_requires_a_sandbox_even_without_row_tools() -> None:
+    server, client = _search_environment_server(agent_tool_servers=[_SEARCH])
+    client.responses[0] = _seed_reply()
+
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    for server_name, path, _ in client.calls:
+        if path == "/seed_session":
+            assert any(name == server_name and p == "/close_session" for name, p, _ in client.calls)
+
+
+async def test_a_resources_lent_sandbox_reaches_the_agent_for_a_tool_task() -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    access = _sandbox_access("task-sandbox")
+    client.responses[0] = _seed_reply(sandbox_access=access)
+
+    result = await server.run_request(_with_tools(_request()))
+
+    assert result.failure is None, result.failure
+    seed = _agent_seed(client)
+    assert seed.sandbox_access == SandboxAccess.model_validate(access)
+    assert [grant.name for grant in seed.tool_accesses] == ["resources.direct_http"]
+    assert AGENT_PATH in _paths(client)
+    assert result.result.reward == 1.0
+    assert server._owned_sandboxes == {}
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        FUNCTION_TOOL,
+        {"type": "custom", "name": "edit"},
+        {"type": "namespace", "name": "coding", "description": "Coding tools", "tools": [FUNCTION_TOOL]},
+    ],
+    ids=["function", "custom", "namespace"],
+)
+async def test_simple_agent_can_predict_tool_calls_without_a_sandbox(tool: dict) -> None:
+    server, client = _environment_server()
+    _bind_agent(client, execute_tools=False)
+    request = _request()
+    request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "tools": [tool]}
+    )
+
+    result = await server.run_request(request)
+
+    assert result.failure is None, result.failure
+    assert _agent_seed(client).sandbox_access is None
+    activation = next(kwargs["json"] for _, path, kwargs in client.calls if path == AGENT_PATH)
+    assert [schema["name"] for schema in activation["tools"]] == [tool["name"]]
+    assert _agent_seed(client).tool_accesses == []
+    assert server._owned_sandboxes == {}
 
 
 async def test_the_separate_verifier_verifies_in_the_group_its_resources_server_declared() -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(
         verifier_mode="separate", sandbox_group={"image": "verifier:1", "files": {"tests/test_task.py": "assert True"}}
     )
@@ -304,16 +397,22 @@ async def test_the_separate_verifier_verifies_in_the_group_its_resources_server_
     result = await server.run_request(_request())
 
     assert result.failure is None, result.failure
-    spec = provider.boxes["sb-1"]["spec"]
+    verifier_access = SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY])
+    assert verifier_access.connection.descriptor["sandbox_id"] == "sb-2"
+    spec = provider.boxes["sb-2"]["spec"]
     assert (spec.image, spec.files) == ("verifier:1", {"tests/test_task.py": "assert True"})
-    assert NG_SANDBOX_ACCESS_KEY in _verify_body(client)
     assert provider.running() == []
 
 
 async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_with_the_agents_evidence() -> None:
-    provider = _Provider()
-    provider.fail_create = SandboxCreateError("provider unreachable")
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    class FailingVerifierProvider(_Provider):
+        async def create(self, spec: SandboxSpec) -> SandboxHandle:
+            if self.boxes:
+                raise SandboxCreateError("provider unreachable")
+            return await super().create(spec)
+
+    provider = FailingVerifierProvider()
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate")
 
     result = await server.run_request(_request())
@@ -329,7 +428,7 @@ async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_
 
 async def test_a_separate_verifier_on_a_provider_that_cannot_cut_egress_is_refused_before_the_agents_turn() -> None:
     provider = _ModelOnlyProvider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate")
 
     result = await server.run_request(_request())
@@ -340,43 +439,36 @@ async def test_a_separate_verifier_on_a_provider_that_cannot_cut_egress_is_refus
     assert provider.boxes == {}
 
 
-@pytest.mark.parametrize(
-    "agent, verifier_mode", [({}, "shared"), (IN_PROCESS_AGENT, "separate")], ids=["agent's group", "verifier's group"]
-)
-async def test_the_resources_server_prepares_the_first_group_before_anyone_borrows_it(
-    agent: dict[str, Any], verifier_mode: str
-) -> None:
+@pytest.mark.parametrize("verifier_mode", ["shared", "separate"])
+async def test_the_resources_server_prepares_the_agent_group_before_lending_it(verifier_mode: str) -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=agent)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(
         verifier_mode=verifier_mode, sandbox_group={"prepare": True, "env": {"TASK": "1"}}
     )
-    late = verifier_mode == "separate"
-    borrower = "/verify" if late else "/v1/agent_sessions"
-    client.responses.insert(4 if late else 1, _Response({"resources_session_id": "resources-session"}))
+    client.responses.insert(1, _Response({"resources_session_id": "resources-session"}))
     seen = _recording(client, provider)
 
     result = await server.run_request(_request())
 
     assert result.failure is None, result.failure
     paths = [path for path, _ in seen]
-    assert paths.index(PREPARE_SANDBOX_PATH) < paths.index(borrower)
+    assert paths.count(PREPARE_SANDBOX_PATH) == 1
+    assert paths.index(PREPARE_SANDBOX_PATH) < paths.index("/v1/agent_sessions")
     assert dict(seen)[PREPARE_SANDBOX_PATH] == ["sb-1"]
     _, _, kwargs = client.calls[paths.index(PREPARE_SANDBOX_PATH)]
     prepare = ResourcesPrepareSandboxRequest.model_validate(kwargs["json"])
     assert prepare.resources_session_id.startswith("resources-session-")
     assert prepare.task_data == {"instance_id": "task"}
     assert prepare.sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
-    # The Resources session's cookie names the episode, as on every other Resources call: after the agent's close,
-    # the one the close returned.
-    assert kwargs["cookies"] == {"session": "updated-cookie" if late else "cookie-value"}
+    assert kwargs["cookies"] == {"session": "cookie-value"}
     assert provider.boxes["sb-1"]["spec"].env["TASK"] == "1"
     assert provider.running() == []
 
 
 async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents_turn() -> None:
     provider = _Provider()
-    server, client = _server(provider, agent=IN_PROCESS_AGENT)
+    server, client = _lending_server(provider)
     client.responses[0] = _seed_reply(verifier_mode="separate", sandbox_group={"image": "verifier:1"})
     server.config.sandbox_config.workdir = None
 

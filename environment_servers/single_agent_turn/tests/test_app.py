@@ -60,6 +60,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
     SimpleServer,
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
@@ -67,7 +68,14 @@ from nemo_gym.server_runtime import (
     is_retryable_dependency_error,
 )
 from nemo_gym.trajectory import AgentObservationBundle, TrajectoryRecord
-from tests.helpers.single_agent_turn import _agent_response, _Client, _environment_server, _request, _Response
+from tests.helpers.single_agent_turn import (
+    _agent_response,
+    _Client,
+    _environment_server,
+    _request,
+    _Response,
+    _sandbox_access,
+)
 
 
 def test_module_exports_app_for_multi_worker_import(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,7 +105,7 @@ def test_the_trained_agents_activation_carries_the_episodes_sampling_values(toke
 
 
 async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them() -> None:
-    environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    environment_server, client = _environment_server()
     sampling = ModelCallSampling(temperature=0.6, top_p=0.95, max_output_tokens=64)
 
     result = await environment_server.run_request(_request().model_copy(update={"model_sampling": sampling}))
@@ -109,6 +117,7 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
 
 async def test_single_agent_turn_with_direct_resources_tools() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    client.responses[0] = _resources_seed_with_sandbox()
     result = await environment_server.run_request(_request())
 
     assert result.result is not None
@@ -182,14 +191,8 @@ async def test_the_tasks_agent_context_reaches_the_agent_seed_and_not_the_resour
 @pytest.mark.parametrize("listed_as", ["resources", "company", "company_x", "company-x"])
 async def test_single_agent_turn_translates_resources_mcp_metadata_to_canonical_tool_access(listed_as: str) -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http", "mcp"])
-    client.responses[0] = _Response(
-        {
-            "resources_session_id": "resources-session",
-            "resources_tools": {
-                "server_name": listed_as,
-                "headers": {"Authorization": "Bearer scoped"},
-            },
-        }
+    client.responses[0] = _resources_seed_with_sandbox(
+        resources_tools={"server_name": listed_as, "headers": {"Authorization": "Bearer scoped"}}
     )
 
     result = await environment_server.run_request(_request())
@@ -252,6 +255,7 @@ def _agent_seed_body(client: _Client) -> AgentSeedSessionRequest:
 async def test_the_agents_tool_servers_are_seeded_granted_and_closed() -> None:
     # An agent moved off the legacy_agent relay keeps the tool servers its /run seeded.
     environment_server, client = _search_environment_server(agent_tool_servers=[_SEARCH])
+    client.responses[0] = _resources_seed_with_sandbox()
 
     result = await environment_server.run_request(_request())
 
@@ -282,6 +286,7 @@ async def test_the_agents_tool_servers_are_seeded_granted_and_closed() -> None:
 
 async def test_tool_server_grants_follow_the_resources_servers_own() -> None:
     environment_server, client = _search_environment_server(own_tool_servers=[_SEARCH])
+    client.responses[0] = _resources_seed_with_sandbox()
     environment_server.config.resources_tool_transports = ["direct_http"]
 
     await environment_server.run_request(_request())
@@ -304,6 +309,7 @@ async def test_a_tool_server_without_mcp_tools_fails_the_episode_and_closes_its_
     environment_server, client = _search_environment_server(
         agent_tool_servers=[_SEARCH], search_seed={"resources_session_id": "search-session"}
     )
+    client.responses[0] = _resources_seed_with_sandbox()
 
     result = await environment_server.run_request(_request())
 
@@ -317,6 +323,7 @@ async def test_a_tool_server_without_mcp_tools_fails_the_episode_and_closes_its_
 
 async def test_an_episode_that_grants_tool_server_tools_is_a_restart() -> None:
     environment_server, client = _search_environment_server(agent_tool_servers=[_SEARCH])
+    client.responses[0] = _resources_seed_with_sandbox()
     restarts: list[list[str]] = []
 
     async def record_restart(request: object) -> None:
@@ -939,6 +946,7 @@ async def test_aggregation_returns_resources_repeat_rows_as_published_when_nothi
 
 async def test_environment_resources_binding_is_independent_of_the_agents() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    client.responses[0] = _resources_seed_with_sandbox()
     client.global_config_dict.agent.responses_api_agents.test.update(
         {"resources_server": {"type": "resources_servers", "name": "agents_resources"}}
     )
@@ -1267,7 +1275,7 @@ async def test_a_seed_reply_that_cannot_be_captured_makes_the_episode_a_restart(
     assert len(restarts) == (0 if restarting_seed is None else 1)
 
 
-@pytest.mark.parametrize("lends_sandbox", [False, True], ids=["agent_owns_sandbox", "agent_borrows_sandbox"])
+@pytest.mark.parametrize("lends_sandbox", [False, True], ids=["no_lent_sandbox", "agent_borrows_sandbox"])
 @pytest.mark.parametrize("rebinds", [False, True], ids=["agent_keeps_grants", "agent_rebinds_grants"])
 @pytest.mark.parametrize("transports", [["direct_http"], ["mcp"], ["direct_http", "mcp"]])
 async def test_an_episode_that_grants_mcp_access_restarts_unless_its_agent_borrows_a_sandbox_and_rebinds_grants(
@@ -1291,16 +1299,21 @@ async def test_an_episode_that_grants_mcp_access_restarts_unless_its_agent_borro
         restarts.append([path for _, path, _ in client.calls])
 
     object.__setattr__(environment_server, "checkpoint_restart", record_restart)
-    await environment_server.run_request(_request())
+    result = await environment_server.run_request(_request())
+
+    if not lends_sandbox:
+        # An agent-owned sandbox is outside this protocol. The tool grant needs a sandbox at seed.
+        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+        assert "sandbox" in result.failure.failure_reason
+        assert [path for _, path, _ in client.calls] == ["/seed_session", "/close_session"]
+        assert restarts == []
+        return
+
+    assert result.failure is None, result.failure
 
     # The MCP token names this attempt, and only a restore's re-seed carries the replacement attempt's token.
-    # A restore re-seeds only an episode whose agent borrows a sandbox, so without one the episode restarts,
-    # marked before the agent seed creates a session any checkpoint could export.
-    # An agent that keeps its token restarts too, as its own seed reply says;
-    # the reply is checked again here for an agent whose own check misses it.
+    # When the agent borrows the sandbox, its seed reply still determines whether it can rebind that token.
     expected = []
-    if "mcp" in transports and not lends_sandbox:
-        expected.append(["/seed_session"])
     if "mcp" in transports and not rebinds:
         expected.append(["/seed_session", "/v1/agent_sessions"])
     assert restarts == expected
@@ -1643,12 +1656,7 @@ def _checkpointed_agent(model_calls: list[str]) -> tuple[Any, httpx.AsyncClient]
 
 async def test_an_agent_reply_lost_to_a_restore_is_given_again_without_running_the_activation() -> None:
     from environment_servers.single_agent_turn.app import SessionHandles
-    from nemo_gym.server_runtime import (
-        EnvironmentParticipant,
-        EpisodeRecord,
-        ResourcesSeedSessionResponse,
-        task_digest,
-    )
+    from nemo_gym.server_runtime import EnvironmentParticipant, EpisodeRecord, task_digest
 
     request = _request()
     first_attempt = request.model_copy(update={"episode_id": request.episode_id.model_copy(update={"attempt": 1})})
@@ -1706,6 +1714,7 @@ async def test_with_checkpointing_on_a_direct_http_grant_names_the_seeding_attem
     from nemo_gym.server_runtime import EnvironmentParticipant
 
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
+    client.responses[0] = _resources_seed_with_sandbox()
     environment_server._checkpoint = EnvironmentParticipant(mode="exported")
     await environment_server.run_request(_request())
 
@@ -1825,13 +1834,28 @@ async def test_a_session_reports_the_tools_the_agent_executed_as_run_does(monkey
     environment, client = _environment_server(
         client_type=_AgentForwardingClient, resources_tool_transports=["direct_http"]
     )
-    # The agent answers its own calls; the Resources Server's seed, verification, and close are scripted.
-    del client.responses[1:4]
+    # Exercise the in-process Simple Agent directly to compare its real session evidence with its legacy /run.
+    request = _request()
+    handles = SessionHandles.new()
+    handles.resources_cookies = {"session": "cookie-value"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=session_agent.setup_webserver()), base_url="http://agent"
     ) as agent_http:
         client.agent = agent_http
-        response = await environment.run_request(_request())
+        await environment._seed_agent(
+            request, handles, ResourcesSeedSessionResponse(resources_session_id=handles.resources_session_id)
+        )
+        activation = await environment._invoke_agent(request, handles)
+        close = await environment._close_agent(request, handles)
+
+    # Feed those wire replies through the environment and collector with the sandbox loan a tool task requires.
+    environment, client = _environment_server(resources_tool_transports=["direct_http"])
+    client.responses[0] = _resources_seed_with_sandbox()
+    client.responses[2] = _Response(activation.model_dump(mode="json"))
+    client.responses[3] = _Response(close.model_dump(mode="json"))
+    response = await environment.run_request(request)
+    assert response.failure is None, response.failure
+    assert _agent_seed_body(client).sandbox_access is not None
     legacy = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)._legacy_result(
         response
     )
@@ -2097,7 +2121,7 @@ async def test_seed_observation_is_appended_only_to_the_agent_request(
     authored, prefix: list, seed_fields: dict
 ) -> None:
     environment, client = _environment_server()
-    client.responses[0] = _Response({"resources_session_id": "resources-session", **seed_fields})
+    client.responses[0] = _resources_seed_with_sandbox(**seed_fields)
     request = _request()
     params = NeMoGymResponseCreateParamsNonStreaming(
         input=authored,
@@ -2297,15 +2321,10 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
 # -- continuing a checkpoint after a restore -------------------------------------------------------------------
 
 
-def _sandbox_access(sandbox_id: str) -> dict:
-    return {
-        "connection": {
-            "kind": "direct",
-            "provider_config_ref": "opensandbox",
-            "descriptor": {"sandbox_id": sandbox_id},
-        },
-        "workdir": "/testbed",
-    }
+def _resources_seed_with_sandbox(**fields: object) -> _Response:
+    return _Response(
+        {"resources_session_id": "resources-session", "sandbox_access": _sandbox_access("lent"), **fields}
+    )
 
 
 def _restore_into(
