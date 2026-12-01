@@ -42,9 +42,9 @@ class PlannedBenchmark:
     plan: EvalPlan
     rows: list[dict[str, Any]]
     harbor: Optional[HarborRun] = None
-    # Whether an agent or environment server runs the policy model as a sidecar of the task sandbox, so the runtime
-    # has to provide a model sidecar image. Planning only reads the setting, never the image.
-    needs_model_sidecar: bool = False
+    # The supporting images the runtime has to provide, by name: "model-sidecar" when an agent or environment
+    # server runs the policy model as a sidecar of the task sandbox. Planning only reads the setting, never the image.
+    required_images: tuple[str, ...] = ()
 
     def task_ids(self) -> list[str]:
         return [task.task_id.task_id for task in self.plan.tasks]
@@ -63,7 +63,7 @@ class PlannedBenchmark:
         saved: dict[str, Any] = {
             "plan": self.plan.model_dump(mode="json", by_alias=True),
             "rows": self.rows,
-            "needs_model_sidecar": self.needs_model_sidecar,
+            "required_images": list(self.required_images),
         }
         if self.harbor is not None:
             saved["harbor"] = self.harbor.to_dict()
@@ -77,7 +77,7 @@ class PlannedBenchmark:
             plan=EvalPlan.model_validate(saved["plan"]),
             rows=saved["rows"],
             harbor=None if harbor is None else HarborRun.from_dict(harbor),
-            needs_model_sidecar=saved.get("needs_model_sidecar", False),
+            required_images=tuple(saved.get("required_images", ())),
         )
 
 
@@ -121,7 +121,7 @@ def plan_benchmark(
             rows = _collated_rows(global_config_dict, work_dir)
     if task_ids is not None:
         rows = [row for row in rows if row_task_id(row) in set(task_ids)]
-    return PlannedBenchmark(plan=plan, rows=rows, needs_model_sidecar=_needs_model_sidecar(global_config_dict))
+    return PlannedBenchmark(plan=plan, rows=rows, required_images=_required_images(global_config_dict))
 
 
 def _plan_harbor_benchmark(
@@ -151,8 +151,8 @@ def _plan_harbor_benchmark(
     return PlannedBenchmark(plan=plan, rows=prepared.rows, harbor=prepared.run)
 
 
-def _needs_model_sidecar(global_config_dict: Mapping[str, Any]) -> bool:
-    """Whether an agent or environment server of the config sets `model_sidecar`.
+def _required_images(global_config_dict: Mapping[str, Any]) -> tuple[str, ...]:
+    """The images the runtime must provide: "model-sidecar" when an agent or environment server sets `model_sidecar`.
 
     Read without resolving interpolations: the sidecar's image may come from the runtime environment, which planning
     does not have.
@@ -170,8 +170,8 @@ def _needs_model_sidecar(global_config_dict: Mapping[str, Any]) -> bool:
             if isinstance(servers, Mapping) and any(
                 isinstance(server, Mapping) and server.get("model_sidecar") is not None for server in servers.values()
             ):
-                return True
-    return False
+                return ("model-sidecar",)
+    return ()
 
 
 def _benchmark_config(config_path: str, overrides: Optional[Mapping[str, Any]]) -> DictConfig:
