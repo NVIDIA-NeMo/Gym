@@ -10,10 +10,10 @@ A task whose gold query returns nothing or times out is scored, with an empty go
 records ``gold_result`` (``empty_gold`` or ``nonempty_gold``), and the metrics report accuracy over all tasks and over
 ``nonempty_gold`` tasks: an empty gold result is matched by any query that returns nothing, so BEAVER publishes both.
 
-When the grader can't reach the data (no MySQL, wrong password, a database not loaded), or a gold query errors within
+When the verifier can't reach the data (no MySQL, wrong password, a database not loaded), or a gold query errors within
 the time limit (every gold query runs on a correctly set-up server, so the setup is wrong), the row is masked with
 ``failure_kind`` ``verifier_error`` instead of entering the score. Startup checks that every configured database is
-loaded and visible to the grader's user, so a setup gap fails there rather than scoring every query empty.
+loaded and visible to the verifier's user, so a setup gap fails there rather than scoring every query empty.
 """
 
 import asyncio
@@ -22,7 +22,7 @@ import logging
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, ClassVar
 
 from pydantic import ConfigDict, SecretStr
 
@@ -75,7 +75,7 @@ class FailureCode(str, Enum):
     UNKNOWN_ERROR = "unknown_error"
 
 
-def extract_sql_from_response(text: Optional[str]) -> Optional[str]:
+def extract_sql_from_response(text: str | None) -> str | None:
     """The SQL in the last complete ```` ```sql ```` block that contains a letter, or ``None`` when there is none.
 
     As ``bird_sql``'s ``extract_sql_from_response``, the fence tag is matched case-insensitively, comments are left in,
@@ -104,23 +104,23 @@ def extract_sql_from_response(text: Optional[str]) -> Optional[str]:
 class BeaverSqlResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     name: str = "beaver_sql"
-    # The grader's (read-only) user; the database is chosen per task. A DSN holding a password is refused: a run records
+    # The verifier's (read-only) user; the database is chosen per task. A DSN holding a password is refused: a run records
     # its DSN, so the password goes in mysql_password, set from the environment (`${oc.env:BEAVER_MYSQL_PASSWORD}`).
     # Gym redacts credential-named settings such as mysql_password in what a run saves.
     mysql_dsn: str = "mysql://beaver_reader@127.0.0.1:3306"
-    mysql_password: Optional[SecretStr] = None
-    # With an admin DSN, startup downloads the pinned dumps, loads any missing database and creates the grader's user.
-    mysql_admin_dsn: Optional[str] = None
-    mysql_admin_password: Optional[SecretStr] = None
+    mysql_password: SecretStr | None = None
+    # With an admin DSN, startup downloads the pinned dumps, loads any missing database and creates the verifier's user.
+    mysql_admin_dsn: str | None = None
+    mysql_admin_password: SecretStr | None = None
     # Databases checked (and, with mysql_admin_dsn, loaded) at startup. dw_real questions use dw.
-    databases: List[str] = ["dw"]
+    databases: list[str] = ["dw"]
     cache_dir: str = "resources_servers/beaver_sql/.beaver"
     max_concurrency: int = 8
     query_timeout_s: float = QUERY_TIMEOUT_S
     connection_timeout_s: int = CONNECTION_TIMEOUT_S
 
 
-def _secret(value: Optional[SecretStr]) -> Optional[str]:
+def _secret(value: SecretStr | None) -> str | None:
     return value.get_secret_value() if value is not None else None
 
 
@@ -130,8 +130,8 @@ class BeaverSqlVerifyRequest(BaseVerifyRequest):
     question: str
     gt_sql: str
     db_id: str
-    id: Optional[str] = None
-    category: Optional[str] = None
+    id: str | None = None
+    category: str | None = None
 
 
 class BeaverSqlVerifyResponse(BaseVerifyResponse):
@@ -140,20 +140,20 @@ class BeaverSqlVerifyResponse(BaseVerifyResponse):
     question: str
     gt_sql: str
     db_id: str
-    id: Optional[str] = None
-    category: Optional[str] = None
+    id: str | None = None
+    category: str | None = None
     model_output: str
-    extracted_sql: Optional[str] = None
+    extracted_sql: str | None = None
     had_codeblock: bool = False
     execution_match: bool = False
-    failure_reason: Optional[FailureCode] = None
+    failure_reason: FailureCode | None = None
     # "ok" or "timeout" (scored as an empty result); a gold query that errors masks the row before this is set.
-    gold_status: Optional[str] = None
-    gold_result: Optional[str] = None  # "empty_gold" or "nonempty_gold"
-    pred_status: Optional[str] = None  # "ok", "error", "timeout" or "missing"
+    gold_status: str | None = None
+    gold_result: str | None = None  # "empty_gold" or "nonempty_gold"
+    pred_status: str | None = None  # "ok", "error", "timeout" or "missing"
 
 
-def _observe_verifier_failure(reason: str, *, cause: Optional[BaseException] = None) -> None:
+def _observe_verifier_failure(reason: str, *, cause: BaseException | None = None) -> None:
     """Record a verifier failure for this request's failure report; the reply row names the same kind."""
     failure = NgFailureEvent(
         boundary=FailureBoundary.RESOURCES_SERVER,
@@ -198,7 +198,7 @@ async def _compare(gold: Any, pred: Any) -> bool:
     a cancellation meanwhile waits for it to end (holding the caller's permit, and both results, until then) and is
     raised after."""
     comparison = asyncio.ensure_future(asyncio.to_thread(results_match, gold, pred))
-    cancelled: Optional[asyncio.CancelledError] = None
+    cancelled: asyncio.CancelledError | None = None
     while not comparison.done():
         try:
             await asyncio.wait({comparison})
@@ -222,7 +222,7 @@ class BeaverSqlVerifier:
     """
 
     _runner: Any
-    _verifications: Optional[asyncio.Semaphore] = None  # None: no bound (the verifier fixture)
+    _verifications: asyncio.Semaphore | None = None  # None: no bound (the verifier fixture)
 
     async def verify(self, body: BeaverSqlVerifyRequest) -> BeaverSqlVerifyResponse:
         generated = body.response.output_text or ""
@@ -345,7 +345,7 @@ class BeaverSqlResourcesServer(BeaverSqlVerifier, SimpleResourcesServer):
         return p
 
     @staticmethod
-    def _score_fn(r: dict) -> Dict[str, float]:
+    def _score_fn(r: dict) -> dict[str, float]:
         """Accuracy plus the failure-breakdown scores for one rollout; every score is 0/1."""
         scores = {
             "accuracy": r.get("reward", 0.0) > 0,
@@ -357,7 +357,7 @@ class BeaverSqlResourcesServer(BeaverSqlVerifier, SimpleResourcesServer):
         }
         return {name: float(value) for name, value in scores.items()}
 
-    def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
+    def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         """pass@k over all tasks, and per ``gold_result`` (BEAVER's accuracy without empty gold) and ``category``."""
         metrics, *_ = compute_pass_majority_metrics(tasks, score_fn=self._score_fn, answer_key="extracted_sql")
         for field in ("gold_result", "category"):
@@ -369,8 +369,8 @@ class BeaverSqlResourcesServer(BeaverSqlVerifier, SimpleResourcesServer):
             metrics[f"{name}_count"] = int(sum(score[name] for score in scores))
         return metrics
 
-    def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        key: Dict[str, Any] = {}
+    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
+        key: dict[str, Any] = {}
         for name in ("mean/input_tokens", "mean/output_tokens"):
             if name in agent_metrics:
                 key[name] = agent_metrics[name]

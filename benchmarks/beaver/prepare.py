@@ -13,7 +13,7 @@ Sources, both gated on Hugging Face (MIT; accept the terms on each dataset page,
 
 - questions: ``beaverbench/beaver-query`` at ``HF_QUERY_REVISION``, one parquet file per domain;
 - schema: ``beaver_db.zip`` from ``beaverbench/beaver-table`` (see ``resources_servers/beaver_sql/setup_beaver_mysql``),
-  shared with the grader's download cache.
+  shared with the verifier's download cache.
 
 Sampling follows BEAVER's own download script (``data/download_hf.py``): ``random.Random(77).sample(rows, n)`` over
 a domain's rows in file order. For dw (5,787 questions) samples of up to 1,365 nest: the first 100 of a 300-question
@@ -23,14 +23,16 @@ method above 1,365). ``sample=0`` keeps every question.
 Evidence is each question's ``domain_knowledge`` items, one per line, as auto-ontology-eval builds it. BEAVER's
 leaderboard (Setting 0) gives no hints: prepare with ``include_evidence=False`` for numbers comparable with it.
 
-Prompt construction and evidence adapted from auto-ontology-eval (https://github.com/NVIDIA/auto-ontology-eval,
-``ontology_sql_eval/gym/tasks.py``, ``ddl.py`` and ``scripts/seed/seed_beaverbench.py`` at e727e4d6e, Apache-2.0).
+Prompt construction and evidence adapted from auto-ontology-eval (https://github.com/NVIDIA/auto-ontology-eval at
+commit e727e4d6e1e198355099de4803590bb3681793a4, Apache-2.0): ``ontology_sql_eval/gym/tasks.py``,
+``ontology_sql_eval/gym/ddl.py`` and ``scripts/seed/seed_beaverbench.py``.
 """
 
 import json
 import random
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 from resources_servers.beaver_sql.setup_beaver_mysql import DOMAIN_DB, create_table_statements, ensure_beaver_dumps
 
@@ -53,7 +55,7 @@ def output_fpath_for(domains: Sequence[str], sample: int, seed: int, include_evi
     return DATA_DIR / f"beaver_{'-'.join(domains)}_{size}_seed{seed}{suffix}.jsonl"
 
 
-def load_questions(domain: str) -> List[Dict[str, Any]]:
+def load_questions(domain: str) -> list[dict[str, Any]]:
     """A domain's questions, in file order, from the pinned revision."""
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
@@ -67,7 +69,7 @@ def load_questions(domain: str) -> List[Dict[str, Any]]:
     return pq.read_table(path).to_pylist()
 
 
-def sample_questions(rows: List[Dict[str, Any]], sample: int, seed: int = SAMPLE_SEED) -> List[Dict[str, Any]]:
+def sample_questions(rows: list[dict[str, Any]], sample: int, seed: int = SAMPLE_SEED) -> list[dict[str, Any]]:
     if sample <= 0 or sample >= len(rows):
         return rows
     return random.Random(seed).sample(rows, sample)
@@ -93,10 +95,10 @@ def schema_dump(dump_path: Path) -> str:
 
 
 def build_rows(
-    domain_rows: Dict[str, List[Dict[str, Any]]], schemas: Dict[str, str], include_evidence: bool
-) -> List[Dict[str, Any]]:
+    domain_rows: dict[str, list[dict[str, Any]]], schemas: dict[str, str], include_evidence: bool
+) -> list[dict[str, Any]]:
     rows = []
-    seen: Dict[str, str] = {}
+    seen: dict[str, str] = {}
     for domain, questions in domain_rows.items():
         for q in questions:
             task_id = str(q["id"])
@@ -129,7 +131,7 @@ def prepare(
     sample: int = 300,
     seed: int = SAMPLE_SEED,
     include_evidence: bool = True,
-    cache_dir: Optional[str] = None,
+    cache_dir: str | None = None,
 ) -> Path:
     """Write the prepared rows for ``domains`` and return the file's path.
 

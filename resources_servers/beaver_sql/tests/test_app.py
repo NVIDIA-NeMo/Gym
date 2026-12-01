@@ -5,7 +5,7 @@ import gc
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -68,13 +68,13 @@ def _request(text: str, gt_sql: str = "GOLD", **extra: Any) -> BeaverSqlVerifyRe
     )
 
 
-def _verifier(answers: Dict[str, Any]) -> BeaverSqlVerifier:
+def _verifier(answers: dict[str, Any]) -> BeaverSqlVerifier:
     verifier = BeaverSqlVerifier()
     verifier._runner = CannedRunner(answers)
     return verifier
 
 
-def _verify(answers: Dict[str, Any], text: str, **extra: Any):
+def _verify(answers: dict[str, Any], text: str, **extra: Any):
     return asyncio.run(_verifier(answers).verify(_request(text, **extra)))
 
 
@@ -227,8 +227,8 @@ class _GatedRunner:
         self._slots = asyncio.Semaphore(slots)
         self.lock = threading.Lock()
         self.live = self.peak = 0
-        self.events: List[str] = []
-        self.gate: Optional[asyncio.Event] = None  # when set, gold queries wait for it
+        self.events: list[str] = []
+        self.gate: asyncio.Event | None = None  # when set, gold queries wait for it
 
     async def run(self, db_id: str, sql: str):
         async with self._slots:
@@ -252,7 +252,7 @@ class _GatedRunner:
 def counted_comparisons(monkeypatch):
     """Patch the verifier's results_match to tell the runner when a comparison has finished."""
 
-    def install(runner: _GatedRunner, block: Optional[threading.Event] = None, started=None):
+    def install(runner: _GatedRunner, block: threading.Event | None = None, started=None):
         def compare(gold, pred):
             if started is not None:
                 started.set()
@@ -364,7 +364,7 @@ class TestBoundedVerifications:
         assert "never retrieved" not in caplog.text
 
 
-def _row(reward: float, gold_result: str, pred_status: str, category: str = "base", **extra: Any) -> Dict:
+def _row(reward: float, gold_result: str, pred_status: str, category: str = "base", **extra: Any) -> dict:
     return {
         "reward": reward,
         "gold_result": gold_result,

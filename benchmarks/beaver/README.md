@@ -46,7 +46,7 @@ model's (eval command).
 
 ## Gold check
 
-`gold_check.py` runs every gold query through the grader. On MySQL 8.0.46 with `--lower-case-table-names=1`, all
+`gold_check.py` runs every gold query through the verifier. On MySQL 8.0.46 with `--lower-case-table-names=1`, all
 6,925 questions of `dw`, `dw_real` and `neutron`:
 
 | Split | Rows | Empty | Error | Timeout |
@@ -62,7 +62,7 @@ made on macOS. The server refuses such a MySQL server; see its README for the `d
 ## Official evaluator check
 
 `official_check.py` scores the same predictions with BEAVER's official `eval/utils/ex_acc.py` (downloaded at commit
-`81a2a88a1`; the repository has no license file, so nothing from it is committed) and with the grader. Results are in
+`81a2a88a1`; the repository has no license file, so nothing from it is committed) and with the verifier. Results are in
 the PR that adds this benchmark.
 
 ## Preparing data and evaluating
@@ -78,7 +78,7 @@ gym eval prepare --benchmark beaver '+prepare_script_args.sample=0' '+prepare_sc
 Start MySQL (server README), then:
 
 ```bash
-export BEAVER_MYSQL_PASSWORD='<grader password>'
+export BEAVER_MYSQL_PASSWORD='<verifier password>'
 export BEAVER_MYSQL_ADMIN_PASSWORD='<admin password>'
 export BEAVER_MYSQL_ADMIN_DSN=mysql://root@127.0.0.1:3306
 gym eval run --benchmark beaver --model-type openai_model --split benchmark \
@@ -98,8 +98,8 @@ For `neutron` or `nova` questions, add the database to the server's `databases` 
 | `config.yaml`, `manifest.yaml` | Wiring and the benchmark's declaration |
 | `prepare.py` | Questions, sample, evidence and schema into `data/beaver_<splits>_<n>_seed<seed>[_noevidence].jsonl` |
 | `prompts/schema_only.yaml` | The prompt |
-| `gold_check.py` | Runs every gold query through the grader and counts the outcomes |
-| `official_check.py` | Scores predictions with the official evaluator and the grader, and counts disagreements |
+| `gold_check.py` | Runs every gold query through the verifier and counts the outcomes |
+| `official_check.py` | Scores predictions with the official evaluator and the verifier, and counts disagreements |
 
 ## Credits and licenses
 

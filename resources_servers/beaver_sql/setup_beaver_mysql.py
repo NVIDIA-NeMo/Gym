@@ -7,13 +7,14 @@ BEAVER ships its databases as mysqldump files in ``beaver_db.zip`` on the gated 
 one revision, and each dump is checked against its SHA-256, so every run loads the same data.
 
 ``ensure_beaver_mysql`` loads each requested ``db_id`` into a MySQL database of that name, records it in
-``_beaver_meta.loaded`` with the dump's hash and table count, and creates the read-only user the grader connects as.
+``_beaver_meta.loaded`` with the dump's hash and table count, and creates the read-only user the verifier connects as.
 It only drops or replaces databases it recorded itself: a database of the same name that it didn't load is an error,
-so pointing it at a shared server can't overwrite someone else's data. ``check_beaver_mysql`` is the grader's startup
-check: every ``db_id`` is loaded from the expected dump and the grader's user can see all of its tables.
+so pointing it at a shared server can't overwrite someone else's data. ``check_beaver_mysql`` is the verifier's startup
+check: every ``db_id`` is loaded from the expected dump and the verifier's user can see all of its tables.
 
 Questions and loader adapted from auto-ontology-eval's BEAVER seeder
-(https://github.com/NVIDIA/auto-ontology-eval, ``scripts/seed/seed_beaverbench.py`` at e727e4d6e, Apache-2.0).
+(https://github.com/NVIDIA/auto-ontology-eval, ``scripts/seed/seed_beaverbench.py`` at commit
+e727e4d6e1e198355099de4803590bb3681793a4, Apache-2.0).
 """
 
 import hashlib
@@ -21,9 +22,9 @@ import logging
 import re
 import shutil
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
 from urllib.parse import unquote, urlparse
 
 
@@ -46,7 +47,7 @@ class BeaverDump:
 
 # SHA-256 and table count of each dump in beaver_db.zip at HF_TABLE_REVISION (the zip itself: 818ffd77b7ff...).
 # nova.sql is about 2 GB; dw and neutron are 93 MB and 6 MB.
-DUMPS: Dict[str, BeaverDump] = {
+DUMPS: dict[str, BeaverDump] = {
     "dw": BeaverDump("beaver_db/dw.sql", "bf2535fd86bce88748bd8b5a9dd65691e08b82fc43a352d6f17defc00ade2ad0", 97),
     "nova": BeaverDump("beaver_db/nova.sql", "0c237eb9810c0d9d7b65e61e848516afab24409f604de0806c0d64f48b28d9fe", 109),
     "neutron": BeaverDump(
@@ -57,7 +58,7 @@ DUMPS: Dict[str, BeaverDump] = {
 }
 
 META_DB = "_beaver_meta"
-# The grader reads this one table of META_DB, granted as SHOW GRANTS names it.
+# The verifier reads this one table of META_DB, granted as SHOW GRANTS names it.
 _META_TABLE = f"`{META_DB}`.`loaded`"
 # ER_NONEXISTING_GRANT: REVOKE of a grant the account doesn't hold.
 _NO_SUCH_GRANT = 1141
@@ -84,16 +85,16 @@ _DSN_PASSWORD = re.compile(r"^[^:/?#]*://[^/?#@:]*:[^@]*@")
 
 
 class MySqlDsnError(Exception):
-    """A MySQL DSN the grader refuses. Its message never quotes the DSN. Not a ``ValueError``, so pydantic doesn't wrap
+    """A MySQL DSN the verifier refuses. Its message never quotes the DSN. Not a ``ValueError``, so pydantic doesn't wrap
     it, at server startup, in an error that prints the config holding the DSN."""
 
 
-def parse_mysql_dsn(dsn: str, password: Optional[str] = None) -> Dict[str, object]:
+def parse_mysql_dsn(dsn: str, password: str | None = None) -> dict[str, object]:
     """``mysql://user@host:port[/database]`` and the user's password as ``mysql.connector.connect`` keyword arguments.
 
     The password comes apart from the DSN (``mysql_password`` in the server's config, from the environment), and a DSN
     that holds one is refused: a run records its DSN as a setting, and a password must never be in it. The database
-    part is optional: the grader picks the database per query.
+    part is optional: the verifier picks the database per query.
     """
     holds_password = (
         "the MySQL DSN holds a password: leave it out of the DSN and set mysql_password (mysql_admin_password for "
@@ -118,7 +119,7 @@ def parse_mysql_dsn(dsn: str, password: Optional[str] = None) -> Dict[str, objec
     if extra:
         # A query can carry a password too (`?password=...`), and the driver would ignore it here anyway.
         raise MySqlDsnError("the MySQL DSN takes no query or fragment (mysql://user@host:port[/database])")
-    params: Dict[str, object] = {
+    params: dict[str, object] = {
         "user": unquote(username or ""),
         "password": password or "",
         "host": hostname or "127.0.0.1",
@@ -138,7 +139,7 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def ensure_beaver_dumps(cache_dir: Path, db_ids: List[str]) -> Dict[str, Path]:
+def ensure_beaver_dumps(cache_dir: Path, db_ids: list[str]) -> dict[str, Path]:
     """Download ``beaver_db.zip`` (once) and extract the dumps for ``db_ids``. Returns ``{db_id: dump path}``.
 
     Every extracted dump is checked against ``DUMPS``; a mismatch (a partial extract, another revision) is an error.
@@ -147,7 +148,7 @@ def ensure_beaver_dumps(cache_dir: Path, db_ids: List[str]) -> Dict[str, Path]:
         _dump(db_id)
     cache_dir = Path(cache_dir)
     dumps_dir = cache_dir / "dumps"
-    out: Dict[str, Path] = {}
+    out: dict[str, Path] = {}
     missing = [db_id for db_id in db_ids if not _dump_is_current(dumps_dir / f"{db_id}.sql", db_id)]
     if missing:
         zip_path = _download_dump_zip(cache_dir)
@@ -198,7 +199,7 @@ def dump_statements(dump_path: Path) -> Iterator[str]:
     mysqldump writes each ``INSERT`` on one line, with newlines inside values escaped, so a statement ends at a line
     that ends with ``;``. Comment lines are skipped; ``/*!...*/;`` lines are statements and are kept.
     """
-    current: List[str] = []
+    current: list[str] = []
     with open(dump_path, encoding="utf-8") as f:
         for line in f:
             stripped = line.strip()
@@ -216,12 +217,12 @@ def dump_statements(dump_path: Path) -> Iterator[str]:
         raise ValueError(f"{dump_path} ends inside a statement")
 
 
-def create_table_statements(dump_path: Path) -> List[str]:
+def create_table_statements(dump_path: Path) -> list[str]:
     """The ``CREATE TABLE`` statements of a dump, verbatim, in dump order."""
     return [s for s in dump_statements(dump_path) if s.lstrip().upper().startswith("CREATE TABLE")]
 
 
-def _connect(dsn: str, password: Optional[str] = None, **overrides):
+def _connect(dsn: str, password: str | None = None, **overrides):
     import mysql.connector
 
     params = parse_mysql_dsn(dsn, password)
@@ -238,12 +239,12 @@ def _ensure_meta(cur) -> None:
     )
 
 
-def _recorded(cur) -> Dict[str, str]:
+def _recorded(cur) -> dict[str, str]:
     cur.execute(f"SELECT db_id, dump_sha256 FROM `{META_DB}`.loaded")
     return dict(cur.fetchall())
 
 
-def _existing_databases(cur) -> List[str]:
+def _existing_databases(cur) -> list[str]:
     cur.execute("SELECT schema_name FROM information_schema.schemata")
     return [row[0] for row in cur.fetchall()]
 
@@ -292,8 +293,8 @@ def load_dump(conn, db_id: str, dump_path: Path, owned: bool) -> int:
     return tables
 
 
-def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: Optional[str], db_ids: List[str]) -> None:
-    """Create the grader's user (from ``reader_dsn``) if it doesn't exist, and grant it ``SELECT`` on the BEAVER databases
+def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: str | None, db_ids: list[str]) -> None:
+    """Create the verifier's user (from ``reader_dsn``) if it doesn't exist, and grant it ``SELECT`` on the BEAVER databases
     and the meta table.
 
     An existing user keeps its password (this never resets an account it may not own); the startup check then refuses it
@@ -304,7 +305,7 @@ def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: Optio
     params = parse_mysql_dsn(reader_dsn, reader_password)
     user, password = str(params["user"]), str(params["password"])
     if not user or user == admin_user:
-        raise RuntimeError("the grader's DSN must use its own read-only user, not the loader's")
+        raise RuntimeError("the verifier's DSN must use its own read-only user, not the loader's")
     # The host is a parameter too: the driver's C extension leaves a literal '%%' as two characters.
     cur.execute("CREATE USER IF NOT EXISTS %s@%s IDENTIFIED BY %s", (user, "%", password))
     # The meta database is granted by its table: in a database-level grant `_` is a wildcard (unless partial_revokes is
@@ -322,14 +323,14 @@ def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: Optio
 
 def ensure_beaver_mysql(
     cache_dir: Path,
-    db_ids: List[str],
+    db_ids: list[str],
     admin_dsn: str,
     reader_dsn: str,
     *,
-    admin_password: Optional[str] = None,
-    reader_password: Optional[str] = None,
+    admin_password: str | None = None,
+    reader_password: str | None = None,
 ) -> None:
-    """Load every ``db_id`` not yet loaded from the pinned dump, then create the grader's read-only user.
+    """Load every ``db_id`` not yet loaded from the pinned dump, then create the verifier's read-only user.
 
     Idempotent. A ``db_id`` recorded with another dump hash, or recorded but missing from the server, is reloaded; a
     database of that name this module didn't record is never touched (error).
@@ -377,8 +378,8 @@ def ensure_beaver_mysql(
 _GRANT = re.compile(r"^GRANT (.+?) ON (\S+) TO ")
 
 
-def grader_privilege_problems(grants: List[str]) -> List[str]:
-    """The grants (``SHOW GRANTS`` lines) that give the grader's user more than reading BEAVER: a role, any privilege
+def verifier_privilege_problems(grants: list[str]) -> list[str]:
+    """The grants (``SHOW GRANTS`` lines) that give the verifier's user more than reading BEAVER: a role, any privilege
     but ``SELECT`` and ``USAGE``, ``SELECT`` beyond the BEAVER databases and the meta table (``*.*`` would expose
     the ``mysql`` system tables; ``_beaver_meta``.* every database its wildcards match), or grant authority
     (``WITH GRANT OPTION``), which would let it pass its access on."""
@@ -401,9 +402,9 @@ def grader_privilege_problems(grants: List[str]) -> List[str]:
 
 
 def check_beaver_mysql(
-    reader_dsn: str, db_ids: List[str], connection_timeout: Optional[int] = 10, *, password: Optional[str] = None
+    reader_dsn: str, db_ids: list[str], connection_timeout: int | None = 10, *, password: str | None = None
 ) -> None:
-    """Raise unless the grader's user holds only ``SELECT`` and can read every table of every ``db_id``, loaded from the
+    """Raise unless the verifier's user holds only ``SELECT`` and can read every table of every ``db_id``, loaded from the
     pinned dump.
 
     Run at startup: a missing database or grant would otherwise score every model query as an empty result, and a user
@@ -414,7 +415,7 @@ def check_beaver_mysql(
         cur = conn.cursor()
         require_case_insensitive_names(cur)
         cur.execute("SHOW GRANTS")
-        extra = grader_privilege_problems([g for (g,) in cur.fetchall()])
+        extra = verifier_privilege_problems([g for (g,) in cur.fetchall()])
         # Privileges can also come through roles: an active one, or a mandatory one the user could activate.
         cur.execute("SELECT CURRENT_ROLE(), @@GLOBAL.mandatory_roles")
         current_role, mandatory = cur.fetchone()
@@ -423,7 +424,7 @@ def check_beaver_mysql(
         if mandatory:
             extra.append(f"mandatory roles {mandatory}")
         if extra:
-            message = "the grader's MySQL user must hold only SELECT (and USAGE); it also has: " + "; ".join(extra)
+            message = "the verifier's MySQL user must hold only SELECT (and USAGE); it also has: " + "; ".join(extra)
             if any(g.startswith(f"GRANT SELECT ON `{META_DB}`.* TO ") for g in extra):
                 message += (
                     f". Its SELECT on `{META_DB}`.* comes from an earlier version of this loader: start once with "
@@ -434,7 +435,7 @@ def check_beaver_mysql(
             cur.execute(f"SELECT db_id, dump_sha256, tables FROM `{META_DB}`.loaded")
         except Exception as e:
             raise RuntimeError(
-                f"BEAVER MySQL has no {META_DB}.loaded table visible to the grader; set mysql_admin_dsn to load the data"
+                f"BEAVER MySQL has no {META_DB}.loaded table visible to the verifier; set mysql_admin_dsn to load the data"
             ) from e
         loaded = {db_id: (sha, tables) for db_id, sha, tables in cur.fetchall()}
         problems = []
@@ -452,9 +453,9 @@ def check_beaver_mysql(
             cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = %s", (db_id,))
             visible = [name for (name,) in cur.fetchall()]
             if len(visible) != tables:
-                problem = f"{db_id}: the grader's user sees {len(visible)} of {tables} tables"
+                problem = f"{db_id}: the verifier's user sees {len(visible)} of {tables} tables"
                 if not visible:
-                    # The grader can't tell a missing database from one it has no grant on.
+                    # The verifier can't tell a missing database from one it has no grant on.
                     problem += " (the database is missing or not granted to it: start with mysql_admin_dsn to load it"
                     problem += " and grant it)"
                 problems.append(problem)
@@ -469,7 +470,7 @@ def check_beaver_mysql(
                     unreadable.append(name)
             if unreadable:
                 problems.append(
-                    f"{db_id}: the grader's user can't read {len(unreadable)} tables, e.g. {unreadable[:3]}"
+                    f"{db_id}: the verifier's user can't read {len(unreadable)} tables, e.g. {unreadable[:3]}"
                 )
         cur.close()
     finally:

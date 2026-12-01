@@ -34,9 +34,10 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -49,9 +50,9 @@ logger = logging.getLogger(__name__)
 QUERY_TIMEOUT_S = 10.0
 CONNECTION_TIMEOUT_S = 10
 
-# Any failure to connect means the grader couldn't reach the data, and so does losing the connection during a query
+# Any failure to connect means the verifier couldn't reach the data, and so does losing the connection during a query
 # (2006, 2013, 2055): the row is masked. Every other error is the query's, scored as an empty result. That includes
-# access denied (1044, 1142): the grader's user may only read, so a query that writes, creates a temporary table or
+# access denied (1044, 1142): the verifier's user may only read, so a query that writes, creates a temporary table or
 # uses another database fails, as it would for a read-only user anywhere. It also includes the server running short of
 # a resource (sort memory 1038, temporary table space 1114, ...): a runaway query causes those itself. (A gold query
 # that errors for any reason is masked by the verifier instead; see app.py.)
@@ -68,7 +69,7 @@ _KILL_IO_TIMEOUT_S = 2
 
 
 class MySqlUnavailableError(RuntimeError):
-    """The grader couldn't reach the data; the row must be masked, not scored."""
+    """The verifier couldn't reach the data; the row must be masked, not scored."""
 
 
 @dataclass
@@ -76,8 +77,8 @@ class QueryOutcome:
     """A query's result: ``frame`` when ``status`` is ``ok``, else an empty result, unless ``oversized``."""
 
     status: Literal["ok", "error", "timeout", "missing"]
-    frame: Optional[pd.DataFrame] = None
-    error: Optional[str] = None
+    frame: pd.DataFrame | None = None
+    error: str | None = None
     seconds: float = 0.0
     # Returned more rows than MAX_RESULT_*: a non-empty result that matches nothing, as it would officially fail to
     # match any gold result (all far smaller).
@@ -93,11 +94,11 @@ def missing_prediction() -> QueryOutcome:
     return QueryOutcome(status="missing")
 
 
-def _approx_bytes(rows: List[Tuple[Any, ...]]) -> int:
+def _approx_bytes(rows: list[tuple[Any, ...]]) -> int:
     return sum(len(c) if isinstance(c, (str, bytes, bytearray)) else 8 for row in rows for c in row)
 
 
-def _rows_as_text(frame: pd.DataFrame) -> List[Tuple[Any, ...]]:
+def _rows_as_text(frame: pd.DataFrame) -> list[tuple[Any, ...]]:
     """Every cell as stripped text, typed column by column as pandas inferred it."""
     text = frame.astype(str)
     return [
@@ -126,11 +127,11 @@ class _Attempt:
 
     notify: Callable[[], None] = lambda: None
     notify_done: Callable[[], None] = lambda: None
-    connection_id: Optional[int] = None
-    outcome: Optional[QueryOutcome] = None
-    unavailable: Optional[BaseException] = None
-    started: Optional[float] = None
-    ended: Optional[float] = None
+    connection_id: int | None = None
+    outcome: QueryOutcome | None = None
+    unavailable: BaseException | None = None
+    started: float | None = None
+    ended: float | None = None
     finished: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
@@ -153,7 +154,7 @@ class MySqlRunner:
         self,
         dsn: str,
         *,
-        password: Optional[str] = None,
+        password: str | None = None,
         max_concurrency: int = 8,
         timeout_s: float = QUERY_TIMEOUT_S,
         connection_timeout_s: int = CONNECTION_TIMEOUT_S,
@@ -249,7 +250,7 @@ class MySqlRunner:
             except RuntimeError as e:  # the executor has shut down: nothing can stop the query, so only wait
                 logger.debug("BEAVER stop not started: %s", e)
         waiter = asyncio.ensure_future(released.wait())
-        cancelled: Optional[asyncio.CancelledError] = None
+        cancelled: asyncio.CancelledError | None = None
         try:
             while not attempt.done.is_set() and (remaining := deadline - loop.time()) > 0:
                 try:
@@ -314,7 +315,7 @@ class MySqlRunner:
                 else:
                     attempt.outcome = QueryOutcome(status="error", error=f"mysql {e.errno}")
             except MemoryError as e:
-                # The grader ran out of memory: not the query's fault.
+                # The verifier ran out of memory: not the query's fault.
                 attempt.unavailable = e
             except Exception as e:
                 # Anything else reading the result (an undecodable value, say) fails the query, as it does officially.
@@ -344,7 +345,7 @@ class MySqlRunner:
         whether its thread is done. Runs on the runner's own threads; the slot's wait doesn't depend on it.
 
         ``KILL QUERY`` sent just before the query starts would stop nothing, so it is repeated every second. Each attempt
-        is bounded by ``_KILL_IO_TIMEOUT_S``. The grader's user may kill its own connections' queries without extra
+        is bounded by ``_KILL_IO_TIMEOUT_S``. The verifier's user may kill its own connections' queries without extra
         privileges.
         """
         deadline = time.monotonic() + grace_s
@@ -389,9 +390,9 @@ class CannedRunner:
     """A stand-in for ``MySqlRunner`` that answers each query from a table: ``{sql: (columns, rows) | "error" |
     "timeout" | "unavailable"}``. Used by the verifier fixture and the unit tests."""
 
-    def __init__(self, answers: Dict[str, Any]) -> None:
+    def __init__(self, answers: dict[str, Any]) -> None:
         self.answers = answers
-        self.calls: List[Tuple[str, str]] = []
+        self.calls: list[tuple[str, str]] = []
 
     async def run(self, db_id: str, sql: str) -> QueryOutcome:
         self.calls.append((db_id, sql))

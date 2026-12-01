@@ -4,7 +4,7 @@ Execution-based text-to-SQL verification on [BEAVER](https://beaverbench.github.
 scored with BEAVER's official execution accuracy (`ex_acc`). The benchmark that uses it is
 [`benchmarks/beaver`](../../benchmarks/beaver/README.md).
 
-Binary reward, no LLM judge. The grader runs the gold query and the model's query on MySQL and scores them as BEAVER's
+Binary reward, no LLM judge. The verifier runs the gold query and the model's query on MySQL and scores them as BEAVER's
 official evaluator ([`eval/utils/ex_acc.py`](https://github.com/beaverbench/beaver/blob/81a2a88a1a2e236281c5d09b3171edd7580f8ec9/eval/utils/ex_acc.py))
 does (`ex_acc.py` here):
 
@@ -25,16 +25,16 @@ does (`ex_acc.py` here):
 The `DataFrame` step is deliberate: pandas types a column from all of its values, so an integer column with a NULL
 prints `5.0`, and a DATETIME column of midnights prints as dates. pandas is pinned below 3 because pandas 3 keeps NULL
 as missing where pandas 2 prints `None`; the official evaluator is set up for Python 3.10, which pandas 3 doesn't
-support. `benchmarks/beaver/official_check.py` checks the grader against the official file on the same predictions.
+support. `benchmarks/beaver/official_check.py` checks the verifier against the official file on the same predictions.
 
 Each row records `gold_result` (`empty_gold` or `nonempty_gold`). The metrics report accuracy over all tasks
 (`pass@1[avg-of-k]/accuracy`) and over tasks whose gold returns rows (`nonempty_gold/pass@1[avg-of-k]/accuracy`): an
 empty gold result is matched by any query that returns nothing, so BEAVER publishes both.
 
-**Grading path:** the resources server grades (path A, `observe_programmatic_grading`). **Failures:** when the grader
+**Grading path:** the resources server grades (path A, `observe_programmatic_grading`). **Failures:** when the verifier
 can't reach the data (it can't connect within the 10 seconds, the connection is lost during a query, or the password is
-wrong), when the grader runs out of memory, or when a gold query errors within the 10 seconds, the row is masked with
-`failure_kind` `verifier_error` and `failure_reason` `database_unavailable`; a crash in the grader is masked as
+wrong), when the verifier runs out of memory, or when a gold query errors within the 10 seconds, the row is masked with
+`failure_kind` `verifier_error` and `failure_reason` `database_unavailable`; a crash in the verifier is masked as
 `unknown_error`. Any other error in the model's query is the query's and scores as an empty result. That includes
 access denied, and the server running short of memory, threads, disk or temporary space (MySQL errors 1021, 1030,
 1037, 1038, 1041, 1114, 1135), which a runaway query causes itself. A request cancelled while its query runs stops the
@@ -72,31 +72,31 @@ dataset page, then `hf auth login`. The zip is pinned to revision `86f2c4ec` and
 | `nova` | 2.1 GB | 109 | 1,053 |
 
 With `mysql_admin_dsn` set, startup downloads the zip into `cache_dir`, loads each database in `databases` that isn't
-loaded yet (about 15 s for dw), records it with its dump hash in `_beaver_meta.loaded`, and creates the grader's user
+loaded yet (about 15 s for dw), records it with its dump hash in `_beaver_meta.loaded`, and creates the verifier's user
 from `mysql_dsn` with `SELECT` on those databases and on the `_beaver_meta.loaded` table only (a grant on all of
 `_beaver_meta` would reach other databases: in a database-level grant `_` is a wildcard unless `partial_revokes` is
 on). The loader never drops or replaces a database it didn't record itself. A database it did record is its own: it is
 dropped and loaded again when its dump changes, so other clients must not reuse those names on the same server. The
 admin user needs `CREATE USER`, and all privileges with `GRANT OPTION` on `_beaver_meta` and the BEAVER databases at the
-database level (root has them): the loader creates and fills those databases, grants the grader `SELECT`, and revokes
+database level (root has them): the loader creates and fills those databases, grants the verifier `SELECT`, and revokes
 the database-level grant on `_beaver_meta` that earlier versions made. Without `mysql_admin_dsn`, startup only checks
-that every database is loaded from the pinned dump and that the grader's user sees all its tables.
+that every database is loaded from the pinned dump and that the verifier's user sees all its tables.
 
-The grader's user can only read: a query that writes or creates a temporary table fails, and is scored as an empty
+The verifier's user can only read: a query that writes or creates a temporary table fails, and is scored as an empty
 result; `LOAD_FILE()` returns NULL. (The official evaluator connects as `MYSQL_USER`, which BEAVER's README example sets
-to root.) Startup reads every table as the grader, and refuses a grader user that holds anything beyond `SELECT` on the
+to root.) Startup reads every table as the verifier, and refuses a verifier user that holds anything beyond `SELECT` on the
 BEAVER databases and `_beaver_meta.loaded`: another privilege, a role, `SELECT` elsewhere, or grant authority
 (`WITH GRANT OPTION`). The loader creates that user if it doesn't exist and never changes an existing user's password;
-it refuses a grader DSN that names its own (admin) user, runs one loader at a time per server (`GET_LOCK`), and creates
+it refuses a verifier DSN that names its own (admin) user, runs one loader at a time per server (`GET_LOCK`), and creates
 a database only if no one else has, even between its check and its load.
 
 ## Configuration
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mysql_dsn` | `mysql://beaver_reader@127.0.0.1:3306` | The grader's read-only user, without a password |
-| `mysql_password` | `${oc.env:BEAVER_MYSQL_PASSWORD,null}` | The grader's password |
-| `mysql_admin_dsn` | `null` | Set to load data and create the grader's user at startup |
+| `mysql_dsn` | `mysql://beaver_reader@127.0.0.1:3306` | The verifier's read-only user, without a password |
+| `mysql_password` | `${oc.env:BEAVER_MYSQL_PASSWORD,null}` | The verifier's password |
+| `mysql_admin_dsn` | `null` | Set to load data and create the verifier's user at startup |
 | `mysql_admin_password` | `${oc.env:BEAVER_MYSQL_ADMIN_PASSWORD,null}` | The admin user's password |
 | `databases` | `[dw]` | Databases checked (and loaded) at startup; add `neutron` or `nova` for those questions |
 | `cache_dir` | `resources_servers/beaver_sql/.beaver` | Download cache for `beaver_db.zip` (git-ignored) |
@@ -109,7 +109,7 @@ with an error that doesn't quote it. The passwords come from the environment, an
 settings such as `mysql_password` in everything a run saves:
 
 ```bash
-export BEAVER_MYSQL_PASSWORD='<grader password>'
+export BEAVER_MYSQL_PASSWORD='<verifier password>'
 export BEAVER_MYSQL_ADMIN_PASSWORD='<admin password>'
 export BEAVER_MYSQL_ADMIN_DSN=mysql://root@127.0.0.1:3306
 gym env start --model-type vllm_model --resources-server beaver_sql \
@@ -126,11 +126,11 @@ one query at a time; lower `max_concurrency` on a slower server, or when you sco
 **Driver.** `mysql-connector-python` 26.10.0 with its C extension, as the official evaluator's default. It runs a
 string with several statements and returns the first statement's result (`SELECT 1; SELECT 2` gives `1`), so an
 answer whose first statement is a `SET` returns no rows. Statements after the first would run on after the result is
-read, so when the driver reports more results pending, the grader kills that connection (`KILL CONNECTION`). On 12
+read, so when the driver reports more results pending, the verifier kills that connection (`KILL CONNECTION`). On 12
 such probes (`SELECT 1; SELECT 2`, a trailing comment, `SET @x = 3; SELECT @x`, ...) the official `ex_acc.py` and this
-grader returned the same result.
+verifier returned the same result.
 
-**Known limits.** All grader connections share one MySQL user, so a model answer can `KILL QUERY` another rollout's
+**Known limits.** All verifier connections share one MySQL user, so a model answer can `KILL QUERY` another rollout's
 query, which then scores as a timeout; nothing stops that short of a user per connection. A gold query runs again for
 every rollout, so with `--num-repeats` above 1 a gold near the time limit can time out on some rollouts and not others
 (and its task's `gold_result` subset follows the first rollout); report `gold-sql-timeout_count` with the headline.
@@ -145,7 +145,7 @@ never matches; and statements after the first are stopped rather than left runni
 `gym env test --resources-server beaver_sql` runs the unit tests and the verifier fixture with a fake driver. With
 `BEAVER_MYSQL_TEST_ADMIN_DSN` and `BEAVER_MYSQL_TEST_DSN` set (DSNs without passwords, on a MySQL 8 server with
 `--lower-case-table-names=1`) and their passwords in `BEAVER_MYSQL_TEST_ADMIN_PASSWORD` and
-`BEAVER_MYSQL_TEST_PASSWORD`, a live test also loads a one-table dump and checks that the grader's user can't write. With `BEAVER_OFFICIAL_EX_ACC`
+`BEAVER_MYSQL_TEST_PASSWORD`, a live test also loads a one-table dump and checks that the verifier's user can't write. With `BEAVER_OFFICIAL_EX_ACC`
 pointing at a copy of the official `ex_acc.py`, the comparison cases also run against it.
 
 ## Licensing information

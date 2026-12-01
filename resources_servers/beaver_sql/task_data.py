@@ -9,15 +9,13 @@ prompt inputs (``evidence_section``, ``sql_context``) and provenance. tests/test
 types and requiredness equal to the request model's.
 """
 
-from typing import Optional
-
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class TaskData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    task_id: Optional[str] = Field(
+    task_id: str | None = Field(
         default=None,
         description="Stable task id: BEAVER's question id, which names its domain (dw_12, dw_real_12, nova_3).",
         json_schema_extra={"consumed_by": ["provenance"]},
@@ -36,37 +34,37 @@ class TaskData(BaseModel):
         description="BEAVER MySQL database both queries run on: dw (dw and dw_real questions), nova or neutron.",
         json_schema_extra={"consumed_by": ["verify"]},
     )
-    id: Optional[str] = Field(
+    id: str | None = Field(
         default=None,
         description="BEAVER's question id as in the source data; logging and echo only.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
-    category: Optional[str] = Field(
+    category: str | None = Field(
         default=None,
         description="BEAVER question category with spaces as underscores (e.g. 'complex_query'); subset metrics.",
         json_schema_extra={"consumed_by": ["metrics"]},
     )
-    domain: Optional[str] = Field(
+    domain: str | None = Field(
         default=None,
         description="BEAVER query split the question comes from: dw, dw_real, nova or neutron.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
-    detailed_category: Optional[str] = Field(
+    detailed_category: str | None = Field(
         default=None,
         description="BEAVER's finer question category, as in the source data.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
-    evidence: Optional[str] = Field(
+    evidence: str | None = Field(
         default=None,
         description="The question's domain knowledge, one item per line; empty when prepared without evidence.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
-    evidence_section: Optional[str] = Field(
+    evidence_section: str | None = Field(
         default=None,
         description="The evidence as the prompt shows it (a '### Evidence' section), or empty.",
         json_schema_extra={"consumed_by": ["prompt"]},
     )
-    sql_context: Optional[str] = Field(
+    sql_context: str | None = Field(
         default=None,
         description=(
             "The database's CREATE TABLE statements, shown in the prompt. Not read by verify(), which drops it."

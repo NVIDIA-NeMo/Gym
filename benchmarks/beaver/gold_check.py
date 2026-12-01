@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Gold check for BEAVER: run every gold query the way the grader does and count the outcomes.
+"""Gold check for BEAVER: run every gold query the way the verifier does and count the outcomes.
 
-Each gold query runs through the ``beaver_sql`` grader's own ``MySqlRunner`` (the grader's user, 10 seconds,
+Each gold query runs through the ``beaver_sql`` verifier's own ``MySqlRunner`` (the verifier's user, 10 seconds,
 ``KILL QUERY`` on a timeout), once, and is classed as:
 
 - ``nonempty``: ran and returned rows. A correct model query can match it.
@@ -24,7 +24,7 @@ import os
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from resources_servers.beaver_sql.ex_acc import MySqlRunner, MySqlUnavailableError
 
@@ -36,11 +36,11 @@ def gold_class(status: str, empty: bool) -> str:
 
 
 async def check(
-    rows: List[Dict[str, Any]], dsn: str, concurrency: int, password: Optional[str] = None
-) -> List[Dict[str, Any]]:
+    rows: list[dict[str, Any]], dsn: str, concurrency: int, password: str | None = None
+) -> list[dict[str, Any]]:
     runner = MySqlRunner(dsn, password=password, max_concurrency=concurrency)
 
-    async def one(row: Dict[str, Any]) -> Dict[str, Any]:
+    async def one(row: dict[str, Any]) -> dict[str, Any]:
         try:
             outcome = await runner.run(row["db_id"], row["gt_sql"])
         except MySqlUnavailableError as e:
@@ -57,8 +57,8 @@ async def check(
     return await asyncio.gather(*(one(r) for r in rows))
 
 
-def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    summary: Dict[str, Any] = {"tasks": len(results), "by_class": dict(Counter(r["class"] for r in results))}
+def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
+    summary: dict[str, Any] = {"tasks": len(results), "by_class": dict(Counter(r["class"] for r in results))}
     for domain in sorted({r["domain"] for r in results if r.get("domain")}):
         summary[f"by_class/{domain}"] = dict(Counter(r["class"] for r in results if r.get("domain") == domain))
     summary["errors"] = dict(Counter(r["error"] for r in results if r["class"] == "error"))
@@ -79,9 +79,9 @@ def main() -> None:
     parser.add_argument("prepared", help="Prepared BEAVER rows (benchmarks/beaver/data/beaver_*.jsonl)")
     parser.add_argument("out_dir")
     parser.add_argument(
-        "--dsn", required=True, help="The grader's MySQL DSN (read-only user; password in BEAVER_MYSQL_PASSWORD)"
+        "--dsn", required=True, help="The verifier's MySQL DSN (read-only user; password in BEAVER_MYSQL_PASSWORD)"
     )
-    parser.add_argument("--concurrency", type=int, default=8, help="Queries at a time; the grader's default is 8")
+    parser.add_argument("--concurrency", type=int, default=8, help="Queries at a time; the verifier's default is 8")
     args = parser.parse_args()
 
     rows = [json.loads(line) for line in Path(args.prepared).read_text().splitlines() if line.strip()]

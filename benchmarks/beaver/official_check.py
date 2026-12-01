@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Check the ``beaver_sql`` grader against BEAVER's official evaluator on the same predictions.
+"""Check the ``beaver_sql`` verifier against BEAVER's official evaluator on the same predictions.
 
 Downloads the official ``eval/utils/ex_acc.py`` at a pinned commit of https://github.com/beaverbench/beaver into a
 local cache (the repository has no license file, so nothing from it is committed here) and scores every prediction
@@ -8,9 +8,9 @@ twice on the same MySQL server:
 
 - officially: ``execute_sql_with_timeout`` for the gold and the predicted query, a failure as an empty DataFrame, then
   ``compare_results``, as in the official ``evaluate_ex_acc.py``;
-- with Gym's grader: ``MySqlRunner`` and ``results_match`` from ``resources_servers/beaver_sql/ex_acc.py``.
+- with Gym's verifier: ``MySqlRunner`` and ``results_match`` from ``resources_servers/beaver_sql/ex_acc.py``.
 
-Predictions come from a rollouts file (any rows with ``id`` and ``model_output``; the SQL is taken with the grader's
+Predictions come from a rollouts file (any rows with ``id`` and ``model_output``; the SQL is taken with the verifier's
 own ``extract_sql_from_response``) or, with ``--gold-as-prediction``, are the gold queries themselves. Writes
 ``results.jsonl`` (id, both verdicts, timings) and prints agreement counts. A disagreement where any query took more
 than 8 seconds is reported apart: it may be timing near the 10-second limit, not a rule difference. When the rollouts
@@ -32,7 +32,7 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from resources_servers.beaver_sql.app import extract_sql_from_response
 from resources_servers.beaver_sql.ex_acc import MySqlRunner, missing_prediction, results_match
@@ -58,7 +58,7 @@ def load_official(cache_dir: Path):
     return module
 
 
-def official_verdict(official, creds: Dict[str, Any], gold_sql: str, pred_sql: Optional[str]) -> Dict[str, Any]:
+def official_verdict(official, creds: dict[str, Any], gold_sql: str, pred_sql: str | None) -> dict[str, Any]:
     """One task scored as the official ``evaluate_ex_acc.py`` does."""
     import pandas as pd
 
@@ -85,7 +85,7 @@ def official_verdict(official, creds: Dict[str, Any], gold_sql: str, pred_sql: O
     }
 
 
-async def gym_verdict(runner: MySqlRunner, db_id: str, gold_sql: str, pred_sql: Optional[str]) -> Dict[str, Any]:
+async def gym_verdict(runner: MySqlRunner, db_id: str, gold_sql: str, pred_sql: str | None) -> dict[str, Any]:
     gold = await runner.run(db_id, gold_sql)
     pred = missing_prediction() if pred_sql is None else await runner.run(db_id, pred_sql)
     return {
@@ -97,7 +97,7 @@ async def gym_verdict(runner: MySqlRunner, db_id: str, gold_sql: str, pred_sql: 
     }
 
 
-def tasks_from(prepared: List[Dict[str, Any]], rollouts: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+def tasks_from(prepared: list[dict[str, Any]], rollouts: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     gold = {row["id"]: row for row in prepared}
     if rollouts is None:
         return [{"id": r["id"], "db_id": r["db_id"], "gt_sql": r["gt_sql"], "pred_sql": r["gt_sql"]} for r in prepared]
@@ -120,14 +120,14 @@ def tasks_from(prepared: List[Dict[str, Any]], rollouts: Optional[List[Dict[str,
 
 
 async def check(
-    tasks: List[Dict[str, Any]], dsn: str, official, concurrency: int, password: Optional[str] = None
-) -> List[Dict[str, Any]]:
+    tasks: list[dict[str, Any]], dsn: str, official, concurrency: int, password: str | None = None
+) -> list[dict[str, Any]]:
     runner = MySqlRunner(dsn, password=password, max_concurrency=concurrency)
     params = parse_mysql_dsn(dsn, password)
     pool = ThreadPoolExecutor(max_workers=concurrency)
     loop = asyncio.get_running_loop()
 
-    async def one(task: Dict[str, Any]) -> Dict[str, Any]:
+    async def one(task: dict[str, Any]) -> dict[str, Any]:
         creds = {k: params[k] for k in ("host", "port", "user", "password")}
         creds["database"] = task["db_id"]
         off = await loop.run_in_executor(pool, official_verdict, official, creds, task["gt_sql"], task["pred_sql"])
@@ -154,9 +154,9 @@ async def check(
         pool.shutdown(wait=True)
 
 
-def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     disagree = [r for r in results if r["official"] != r["gym"]]
-    summary: Dict[str, Any] = {
+    summary: dict[str, Any] = {
         "tasks": len(results),
         "official_matches": sum(r["official"] for r in results),
         "gym_matches": sum(r["gym"] for r in results),
@@ -182,7 +182,7 @@ def main() -> None:
     parser.add_argument("prepared", help="Prepared BEAVER rows (benchmarks/beaver/data/beaver_*.jsonl)")
     parser.add_argument("out_dir")
     parser.add_argument(
-        "--dsn", required=True, help="The grader's MySQL DSN (read-only user; password in BEAVER_MYSQL_PASSWORD)"
+        "--dsn", required=True, help="The verifier's MySQL DSN (read-only user; password in BEAVER_MYSQL_PASSWORD)"
     )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--rollouts", help="Rollouts with id and model_output")

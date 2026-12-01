@@ -8,7 +8,7 @@ import threading
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import mysql.connector
 import pandas as pd
@@ -24,7 +24,7 @@ from resources_servers.beaver_sql.ex_acc import (
 )
 
 
-def _ok(rows: List[tuple], columns: List[str] = None) -> QueryOutcome:
+def _ok(rows: list[tuple], columns: list[str] = None) -> QueryOutcome:
     if columns is None:
         columns = [f"c{i}" for i in range(len(rows[0]))] if rows else ["c0"]
     return QueryOutcome(status="ok", frame=pd.DataFrame(rows, columns=columns))
@@ -110,16 +110,16 @@ class _FakeServer:
     rows). Records KILL QUERY and KILL CONNECTION targets; ``more_results`` is what a connection reports as still
     pending after its first result (a string with several statements)."""
 
-    def __init__(self, script: Dict[str, Any], connect_delay: float = 0.0, connect_error: Exception = None) -> None:
+    def __init__(self, script: dict[str, Any], connect_delay: float = 0.0, connect_error: Exception = None) -> None:
         self.script = script
         self.connect_delay = connect_delay
         self.connect_error = connect_error
         self.fetch_delay = 0.0
-        self.executed: List[str] = []
-        self.killed: List[int] = []
-        self.killed_connections: List[int] = []
+        self.executed: list[str] = []
+        self.killed: list[int] = []
+        self.killed_connections: list[int] = []
         self.more_results = False
-        self.connects: List[Dict[str, Any]] = []
+        self.connects: list[dict[str, Any]] = []
         self.next_id = 100
         self.lock = threading.Lock()
         self.interrupt = threading.Event()
@@ -128,8 +128,8 @@ class _FakeServer:
         # was killed first.
         self.close_delay = 0.0
         self.drain_s = 0.0
-        self.opened: Dict[int, float] = {}
-        self.closed: Dict[int, float] = {}
+        self.opened: dict[int, float] = {}
+        self.closed: dict[int, float] = {}
 
     def connect(self, **params: Any) -> "_FakeConnection":
         self.connects.append(params)
@@ -173,7 +173,7 @@ class _FakeCursor:
     def __init__(self, conn: _FakeConnection) -> None:
         self.conn = conn
         self.description = None
-        self._rows: List[tuple] = []
+        self._rows: list[tuple] = []
 
     def execute(self, sql: str) -> None:
         server = self.conn.server
@@ -200,7 +200,7 @@ class _FakeCursor:
         columns, self._rows = answer
         self.description = [(c,) for c in columns]
 
-    def fetchmany(self, size: int) -> List[tuple]:
+    def fetchmany(self, size: int) -> list[tuple]:
         chunk, self._rows = self._rows[:size], self._rows[size:]
         if chunk and self.conn.server.fetch_delay:
             time.sleep(self.conn.server.fetch_delay)
@@ -209,7 +209,7 @@ class _FakeCursor:
 
 @pytest.fixture
 def fake(monkeypatch):
-    def install(script: Dict[str, Any], **kwargs: Any) -> _FakeServer:
+    def install(script: dict[str, Any], **kwargs: Any) -> _FakeServer:
         server = _FakeServer(script, **kwargs)
         monkeypatch.setattr(mysql.connector, "connect", server.connect)
         return server
@@ -245,7 +245,7 @@ def test_runner_rows_and_params(fake) -> None:
     [
         (mysql.connector.errors.ProgrammingError("syntax", errno=1064), "error"),
         (mysql.connector.errors.DatabaseError("max_execution_time", errno=3024), "timeout"),
-        # Refused because the grader's user may only read: the query's error, not the server's.
+        # Refused because the verifier's user may only read: the query's error, not the server's.
         (mysql.connector.errors.ProgrammingError("access denied to database", errno=1044), "error"),
         (mysql.connector.errors.ProgrammingError("unknown database", errno=1049), "error"),
         (ValueError("bad value"), "error"),
@@ -377,7 +377,7 @@ def test_kill_query_failure_is_ignored(fake, monkeypatch) -> None:
     assert runner.kill_failures == 1
 
 
-def test_runner_grader_out_of_memory_is_unavailable(fake) -> None:
+def test_runner_verifier_out_of_memory_is_unavailable(fake) -> None:
     fake({"Q": MemoryError()})
     with pytest.raises(MySqlUnavailableError):
         _run(MySqlRunner("mysql://r@h"), "Q")

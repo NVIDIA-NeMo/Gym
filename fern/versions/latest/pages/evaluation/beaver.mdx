@@ -21,7 +21,7 @@ has the scoring rules and the server settings.
   dataset page, then run `hf auth login`.
 - **MySQL 8.0 with case-insensitive table names.** BEAVER's dumps come from a case-insensitive server, and many gold
   queries spell tables in another case, so the server must start with `--lower-case-table-names=1`. That setting can
-  only be chosen when the data directory is created, and the grader refuses a server without it:
+  only be chosen when the data directory is created, and the verifier refuses a server without it:
 
   ```bash
   docker run -d --name beaver-mysql -p 127.0.0.1:3306:3306 \
@@ -34,7 +34,7 @@ has the scoring rules and the server settings.
 hf auth login
 gym eval prepare --benchmark beaver
 
-export BEAVER_MYSQL_PASSWORD='<grader password>'
+export BEAVER_MYSQL_PASSWORD='<verifier password>'
 export BEAVER_MYSQL_ADMIN_PASSWORD='<admin password>'
 export BEAVER_MYSQL_ADMIN_DSN=mysql://root@127.0.0.1:3306
 gym eval run --benchmark beaver --model-type openai_model --split benchmark \
@@ -42,7 +42,7 @@ gym eval run --benchmark beaver --model-type openai_model --split benchmark \
     '+beaver_sql_resources_server.resources_servers.beaver_sql.mysql_admin_dsn=${oc.env:BEAVER_MYSQL_ADMIN_DSN}'
 ```
 
-With the admin DSN, the server loads the pinned dumps into MySQL on its first start and creates a read-only grader
+With the admin DSN, the server loads the pinned dumps into MySQL on its first start and creates a read-only verifier
 user. Keep passwords in the environment: the server refuses a DSN that holds one, because a run records its DSNs.
 
 ## Read the results

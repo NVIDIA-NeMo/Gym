@@ -4,7 +4,7 @@ import hashlib
 import os
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import mysql.connector
 import pytest
@@ -148,22 +148,22 @@ def test_ensure_beaver_dumps_rejects_another_dump(tmp_path, tiny, monkeypatch) -
 class _FakeMySql:
     """Just enough of a MySQL server for the loader: databases, the meta table, users and grants."""
 
-    def __init__(self, lower_case_table_names: int = 1, databases: Optional[List[str]] = None) -> None:
+    def __init__(self, lower_case_table_names: int = 1, databases: list[str] | None = None) -> None:
         self.lctn = lower_case_table_names
         self.databases = set(databases or [])
-        self.loaded: Dict[str, tuple] = {}
-        self.tables: Dict[str, int] = {}
-        self.visible: Optional[Dict[str, int]] = None
-        self.statements: List[str] = []
-        self.users: Dict[str, str] = {}
-        self.grants: List[tuple] = []
-        # What the grader's SHOW GRANTS returns, and tables it may see but not read.
-        self.show_grants: Optional[List[str]] = None
+        self.loaded: dict[str, tuple] = {}
+        self.tables: dict[str, int] = {}
+        self.visible: dict[str, int] | None = None
+        self.statements: list[str] = []
+        self.users: dict[str, str] = {}
+        self.grants: list[tuple] = []
+        # What the verifier's SHOW GRANTS returns, and tables it may see but not read.
+        self.show_grants: list[str] | None = None
         self.unreadable: set = set()
         self.lock_free = True
         self.system_tables_readable = True  # whether the admin may read mysql.* (a provisioner may not)
         self.current_role, self.mandatory_roles = "NONE", ""
-        self.connects: List[Dict[str, Any]] = []
+        self.connects: list[dict[str, Any]] = []
 
     def connect(self, **params: Any) -> "_FakeConn":
         self.connects.append(params)
@@ -171,7 +171,7 @@ class _FakeMySql:
 
 
 class _FakeConn:
-    def __init__(self, server: _FakeMySql, params: Dict[str, Any]) -> None:
+    def __init__(self, server: _FakeMySql, params: dict[str, Any]) -> None:
         self.server, self.params = server, params
 
     def cursor(self) -> "_FakeCur":
@@ -187,8 +187,8 @@ class _FakeConn:
 class _FakeCur:
     def __init__(self, conn: _FakeConn) -> None:
         self.conn, self.server = conn, conn.server
-        self.result: List[tuple] = []
-        self.db: Optional[str] = None
+        self.result: list[tuple] = []
+        self.db: str | None = None
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         s = self.server
@@ -259,7 +259,7 @@ class _FakeCur:
             if sql.split("`")[3] in s.unreadable:
                 raise mysql.connector.errors.ProgrammingError("SELECT command denied", errno=1142)
 
-    def fetchall(self) -> List[tuple]:
+    def fetchall(self) -> list[tuple]:
         return self.result
 
     def fetchone(self) -> tuple:
@@ -466,12 +466,12 @@ def test_check_reads_every_table(tmp_path, tiny, fake_mysql) -> None:
         "GRANT `admin_role`@`%` TO `beaver_reader`@`%`",
         # With partial_revokes off, `_` is a wildcard here: this also reads e.g. a database `zbeaverzmeta`.
         "GRANT SELECT ON `_beaver_meta`.* TO `beaver_reader`@`%`",
-        # Grant authority: the grader could hand its access to other accounts.
+        # Grant authority: the verifier could hand its access to other accounts.
         "GRANT SELECT ON `tiny`.* TO `beaver_reader`@`%` WITH GRANT OPTION",
         "GRANT USAGE ON *.* TO `beaver_reader`@`%` WITH GRANT OPTION",
     ],
 )
-def test_check_refuses_a_grader_that_can_do_more_than_read_beaver(tmp_path, tiny, fake_mysql, grant) -> None:
+def test_check_refuses_a_verifier_that_can_do_more_than_read_beaver(tmp_path, tiny, fake_mysql, grant) -> None:
     server = fake_mysql()
     ensure_beaver_mysql(tmp_path, ["tiny"], ADMIN, READER)
     server.show_grants = ["GRANT USAGE ON *.* TO `beaver_reader`@`%`", grant]
@@ -479,9 +479,9 @@ def test_check_refuses_a_grader_that_can_do_more_than_read_beaver(tmp_path, tiny
         check_beaver_mysql(READER, ["tiny"])
 
 
-def test_grader_privilege_problems_accepts_select_on_beaver() -> None:
+def test_verifier_privilege_problems_accepts_select_on_beaver() -> None:
     assert (
-        setup.grader_privilege_problems(
+        setup.verifier_privilege_problems(
             [
                 "GRANT USAGE ON *.* TO `beaver_reader`@`%`",
                 "GRANT SELECT ON `dw`.* TO `beaver_reader`@`%`",
@@ -501,12 +501,12 @@ def test_the_loader_needs_no_read_access_to_the_system_tables(tmp_path, tiny, fa
     check_beaver_mysql(READER, ["tiny"])
 
 
-def test_a_grader_with_the_old_meta_database_grant_is_moved_to_the_table(tmp_path, tiny, fake_mysql) -> None:
+def test_a_verifier_with_the_old_meta_database_grant_is_moved_to_the_table(tmp_path, tiny, fake_mysql) -> None:
     server = fake_mysql()
     server.system_tables_readable = False
     server.users["beaver_reader@%"] = "theirs"
     server.grants.append(("`_beaver_meta`.*", "beaver_reader@%"))
-    # Started without an admin DSN, the grader is refused with what to do about it.
+    # Started without an admin DSN, the verifier is refused with what to do about it.
     with pytest.raises(RuntimeError, match="must hold only SELECT.*earlier version.*start once with mysql_admin_dsn"):
         check_beaver_mysql(READER, ["tiny"])
     ensure_beaver_mysql(tmp_path, ["tiny"], ADMIN, READER)
@@ -531,7 +531,7 @@ _LIVE_READER_PASSWORD = os.environ.get("BEAVER_MYSQL_TEST_PASSWORD")
     not (_LIVE_ADMIN and _LIVE_READER), reason="set BEAVER_MYSQL_TEST_ADMIN_DSN and BEAVER_MYSQL_TEST_DSN"
 )
 def test_live_load_check_and_read_only(tmp_path, tiny) -> None:
-    """On a real MySQL 8 server with --lower-case-table-names=1: load, check, and the grader's user can't write."""
+    """On a real MySQL 8 server with --lower-case-table-names=1: load, check, and the verifier's user can't write."""
     import asyncio
 
     from resources_servers.beaver_sql.ex_acc import MySqlRunner
@@ -572,7 +572,7 @@ def test_live_load_check_and_read_only(tmp_path, tiny) -> None:
         finally:
             admin.close()
     finally:
-        # Leave the server as found: the test database, its record and the grader's grant on it go.
+        # Leave the server as found: the test database, its record and the verifier's grant on it go.
         conn = setup._connect(_LIVE_ADMIN, _LIVE_ADMIN_PASSWORD)
         try:
             cur = conn.cursor()

@@ -7,7 +7,7 @@ MySQL paths only this server's tests exercise, and the core suite's coverage gat
 """
 
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 import pytest
 
@@ -20,14 +20,14 @@ from nemo_gym.eval.eval_plan import PlanBenchmark, PlanGym, build_eval_plan
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
 
-def _question(question_id: str) -> Dict[str, Any]:
+def _question(question_id: str) -> dict[str, Any]:
     return {"id": question_id, "question": f"q {question_id}", "sql": "SELECT 1", "category": "simple query"}
 
 
 SCHEMAS = {"dw": "BEGIN TRANSACTION;\nCOMMIT;", "nova": "BEGIN TRANSACTION;\nCOMMIT;"}
 
 
-def _domain_rows() -> Dict[str, List[Dict[str, Any]]]:
+def _domain_rows() -> dict[str, list[dict[str, Any]]]:
     # BEAVER's ids name their domain: dw_N, dw_real_N, nova_N, neutron_N.
     return {
         "dw": [_question("dw_1"), _question("dw_2")],
@@ -36,7 +36,7 @@ def _domain_rows() -> Dict[str, List[Dict[str, Any]]]:
     }
 
 
-def _plan(rows: List[Dict[str, Any]]):
+def _plan(rows: list[dict[str, Any]]):
     return build_eval_plan(
         rows,
         benchmark=PlanBenchmark(name="beaver", config_paths=["benchmarks/beaver/config.yaml"]),
