@@ -180,3 +180,23 @@ async def test_a_capability_error_is_a_terminal_infrastructure_failure_in_the_ve
     assert verified["_ng_failure_type"] == "ProviderCapabilityError"
     assert verified[NG_TERMINAL_KEY] is True
     assert verified["reward"] == 0.0 and verified["evaluation_completed"] is False
+
+
+def test_a_public_task_keeps_its_internet_and_a_no_network_task_stays_fully_denied(tmp_path, monkeypatch):
+    public, *_ = make_environment(tmp_path, monkeypatch)
+    assert public.settings.network_mode == "public"
+    assert public.build_spec().provider_options["network_policy"] == {"defaultAction": "allow", "egress": []}
+
+    offline, *_ = make_environment(tmp_path, monkeypatch, task_config={"environment": {"network_mode": "no-network"}})
+    assert offline.build_spec().provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
+
+
+def test_a_public_task_sends_no_policy_where_the_provider_leaves_egress_open(tmp_path, monkeypatch):
+    provider = {"opensandbox": {"connection": {"domain": "example.invalid"}, "create": {"network_rule": "inherit"}}}
+    env, *_ = make_environment(tmp_path, monkeypatch, config={"sandbox_provider": provider})
+    assert "network_policy" not in env.build_spec().provider_options
+
+    explicit = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}
+    config = {"sandbox_provider_options": {"network_policy": explicit}}
+    env, *_ = make_environment(tmp_path, monkeypatch, config=config)
+    assert env.build_spec().provider_options["network_policy"] == explicit

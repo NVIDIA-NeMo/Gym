@@ -32,6 +32,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
+from nemo_gym.utils import public_network_options
 from resources_servers.terminal_bench_4.compose_config import merge_patch, prebuilt_compose, resolve_compose
 from resources_servers.terminal_bench_4.task import Settings, Task, resolve_env
 
@@ -295,6 +296,9 @@ class Environment:
             options["run_args"] = [*([run_args] if isinstance(run_args, str) else run_args), "--network", "none"]
         elif settings.network_mode == "no-network":
             options["network_policy"] = {"defaultAction": "deny", "egress": []}
+        elif "docker" not in self.provider_config:
+            # A task that declares public internet keeps it where the provider would deny egress by default.
+            options = public_network_options(resolve_provider_config(self.provider_config), options)
         resources = SandboxResources(
             cpu=settings.cpus,
             memory_mib=settings.memory_mb,

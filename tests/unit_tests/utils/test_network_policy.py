@@ -3,7 +3,12 @@
 import pytest
 
 from nemo_gym.utils import network_policy
-from nemo_gym.utils.network_policy import check_default_network, default_network_hosts, model_server_hosts
+from nemo_gym.utils.network_policy import (
+    check_default_network,
+    default_network_hosts,
+    model_server_hosts,
+    public_network_options,
+)
 
 
 def test_model_server_hosts_are_the_reachable_hosts_of_the_configs_model_servers(monkeypatch: pytest.MonkeyPatch):
@@ -36,3 +41,28 @@ def test_check_default_network_returns_the_hosts_and_refuses_an_unknown_rule():
     assert check_default_network("create", "model_only", ["pypi.org"]) == ("pypi.org",)
     with pytest.raises(ValueError, match="create.network_rule must be one of"):
         check_default_network("create", "model_and_tools", [])
+
+
+ALLOW_ALL = {"defaultAction": "allow", "egress": []}
+
+
+@pytest.mark.parametrize(
+    "provider_config", [{"opensandbox": {}}, {"e2b": None}, {"e2b": {"create": {"template": "t"}}}]
+)
+def test_a_public_task_gets_an_allow_policy_where_the_provider_denies_by_default(provider_config):
+    options = public_network_options(provider_config, {"template": "base"})
+    assert options == {"template": "base", "network_policy": ALLOW_ALL}
+
+
+@pytest.mark.parametrize(
+    ("provider_config", "options"),
+    [
+        ({"docker": {}}, {}),
+        ({"opensandbox": {"create": {"network_rule": "inherit"}}}, {}),
+        ({"e2b": {"create": {"network": {"deny_out": ["10.0.0.0/8"]}}}}, {}),
+        ({"opensandbox": {}}, {"network_policy": {"defaultAction": "deny", "egress": []}}),
+    ],
+    ids=["no-deny-default", "rule-inherit", "own-e2b-network", "own-policy"],
+)
+def test_a_public_task_keeps_its_options_where_no_default_rule_would_deny_it(provider_config, options):
+    assert public_network_options(provider_config, options) == options

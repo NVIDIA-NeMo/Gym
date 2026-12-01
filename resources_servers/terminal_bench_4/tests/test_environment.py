@@ -84,6 +84,10 @@ def environment_config(**overrides):
     )
 
 
+# What a task that declares public internet gets where the provider denies egress by default.
+PUBLIC_NETWORK = {"defaultAction": "allow", "egress": []}
+
+
 def make_environment(tmp_path, monkeypatch, *, compose=False, verifier=False, config=None, task_config=None):
     raw = {
         "environment": {
@@ -170,7 +174,7 @@ def test_specs_keep_resource_units_and_task_deployment(tmp_path, monkeypatch, ag
     assert agent_spec.resources.gpu == (agent_gpus or None)
     assert verifier_spec.resources.gpu == (verifier_gpus or None) and verifier_spec.resources.gpu_type is None
     assert agent_spec.env == {"TASK": "value", "OVERRIDE": "global"}
-    assert agent_spec.provider_options == {"resource_requests": "limits"}
+    assert agent_spec.provider_options == {"resource_requests": "limits", "network_policy": PUBLIC_NETWORK}
     assert "credential" not in str(agent_spec)
     for role in (env, verifier):
         connection = role.provider_config["opensandbox"]["connection"]
@@ -480,7 +484,7 @@ def test_task_images_fill_dockerfile_only_roles(tmp_path):
     verifier = Environment(task, config, "session__verifier", tmp_path / "result", verifier=True).build_spec()
     assert agent.image == "mirror.invalid/tbsci/lake-ice:env-" + "ab" * 32
     assert verifier.image == "mirror.invalid/terminal-bench-science/lake-ice:tests"
-    assert "network_policy" not in agent.provider_options
+    assert agent.provider_options["network_policy"] == PUBLIC_NETWORK
     assert verifier.provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
     assert (agent.resources.cpu, agent.resources.memory_mib, agent.resources.disk_gib) == (2, 4096, 10)
     # As in Harbor, an explicit [verifier.environment] does not inherit the task's resources.

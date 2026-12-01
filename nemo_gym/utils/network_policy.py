@@ -4,6 +4,7 @@
 
 import ipaddress
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 from urllib.parse import urlsplit
 
 from nemo_gym.config.global_config import MODEL_SERVER_TYPE_KEY_NAME, maybe_get_global_config_dict
@@ -82,3 +83,30 @@ def default_network_hosts(rule: str, allowed_hosts: Iterable[str]) -> list[str]:
     """The hosts a provider's default ``rule`` allows: for ``model_only`` the run's model servers, then
     ``allowed_hosts``."""
     return [*(model_server_hosts() if rule == "model_only" else ()), *allowed_hosts]
+
+
+# Providers whose default ``create.network_rule`` denies egress, and that take an explicit ``network_policy``.
+_DEFAULT_DENY_PROVIDERS = frozenset({"opensandbox", "e2b"})
+
+
+def public_network_options(provider_config: Mapping[str, Any], provider_options: Mapping[str, Any]) -> dict[str, Any]:
+    """``provider_options`` for a sandbox whose task declares public internet access.
+
+    Where the provider ``provider_config`` names (a resolved block, ``{name: settings}``) would apply a restricted
+    default rule, an allow-by-default ``network_policy`` is added, so the task keeps the internet it declares.
+    Unchanged when the options already carry a policy, when the provider has no such default, and when its
+    ``create.network_rule`` is ``inherit`` or it has a ``create.network`` of its own: such a deployment already
+    leaves egress open, and may not accept a policy at all.
+    """
+    options = dict(provider_options)
+    (name,) = provider_config
+    settings = provider_config[name]
+    create = (settings.get("create") if isinstance(settings, Mapping) else None) or {}
+    if (
+        name not in _DEFAULT_DENY_PROVIDERS
+        or "network_policy" in options
+        or create.get("network_rule", "model_only") == "inherit"
+        or create.get("network")
+    ):
+        return options
+    return {**options, "network_policy": {"defaultAction": "allow", "egress": []}}
