@@ -2660,16 +2660,63 @@ def test_a_verifier_environments_restriction_is_the_separate_verifiers_network(t
     assert (task.config.environment.network_mode, task.config.environment.allowed_hosts) == ("public", None)
 
 
-@pytest.mark.parametrize(("explicit", "expected"), [("no-network", "no-network"), ("public", "public")])
-def test_an_explicit_verifier_policy_wins_over_its_environments_restriction(tmp_path, explicit, expected):
-    """As in Harbor (`resolve_verifier_phase_policy`), an explicit `[verifier].network_mode` is the verifier's policy
-    whatever `[verifier.environment]` restricts, so a task that declares both loads with the explicit one."""
+PYPI_ALLOWLIST = 'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]'
+
+
+@pytest.mark.parametrize(
+    ("explicit", "restriction", "network"),
+    [
+        # The environment's own policy: Harbor makes no switch around grading, so one policy for the sandbox is Harbor's.
+        ('network_mode = "no-network"', "allow_internet = false", ("no-network", None)),
+        ('network_mode = "no-network"', 'network_mode = "no-network"', ("no-network", None)),
+        (PYPI_ALLOWLIST, PYPI_ALLOWLIST, ("allowlist", ["pypi.org"])),
+        # Any other: Harbor would start the verifier under the environment's policy and switch only to grade.
+        ('network_mode = "public"', "allow_internet = false", None),
+        ('network_mode = "no-network"', PYPI_ALLOWLIST, None),
+        (PYPI_ALLOWLIST, "allow_internet = false", None),
+        (PYPI_ALLOWLIST, 'network_mode = "allowlist"\nallowed_hosts = ["example.org"]', None),
+    ],
+)
+def test_an_explicit_verifier_policy_must_be_its_restricted_environments(tmp_path, explicit, restriction, network):
+    """Harbor starts a separate verifier under its `[verifier.environment]` policy and switches to an explicit
+    `[verifier]` one only around grading (`Trial._phase_network_policy`). Gym applies one policy for the verifier
+    sandbox's whole lifetime, image startup and health checks included, so next to a restricted environment an explicit
+    `[verifier]` policy loads only when it is the environment's (no switch in Harbor either). One that would need the
+    switch is refused rather than applied from the sandbox's creation."""
     toml = SEPARATE_VERIFIER_TOML.replace(
-        'environment_mode = "separate"', f'environment_mode = "separate"\nnetwork_mode = "{explicit}"'
+        'environment_mode = "separate"', f'environment_mode = "separate"\n{explicit}'
     )
-    task = load_task(write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + "allow_internet = false\n"))
-    verifier = task.config.verifier
-    assert (verifier.network_mode, verifier.environment.network_mode) == (expected, "public")
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    if network is None:
+        with pytest.raises(HarborTaskError, match=r"differs from the restricted \[verifier\.environment\] one"):
+            load_task(folder)
+        return
+    verifier = load_task(folder).config.verifier
+    assert (verifier.network_mode, verifier.allowed_hosts) == network
+    assert (verifier.environment.network_mode, verifier.environment.allowed_hosts) == ("public", None)
+
+
+@pytest.mark.parametrize(
+    ("hosts", "restriction", "table"),
+    [
+        # `[verifier]` hosts with no mode of their own, which the inherited policy used to overwrite.
+        ('allowed_hosts = ["example.org"]', "allow_internet = false", "verifier"),
+        ('allowed_hosts = ["example.org"]', PYPI_ALLOWLIST, "verifier"),
+        # Hosts on a restricted environment that is not an allowlist.
+        ("", 'network_mode = "no-network"\nallowed_hosts = ["example.org"]', "verifier.environment"),
+    ],
+)
+def test_each_tables_allowed_hosts_are_checked_against_its_own_mode_before_inheriting(
+    tmp_path, hosts, restriction, table
+):
+    """`allowed_hosts` is only valid next to `network_mode = "allowlist"` in the same table, as in Harbor. Each table is
+    checked as written before `[verifier]` inherits the environment's restriction, so a `[verifier]` with hosts and no
+    mode is refused as it is without a `[verifier.environment]`, not overwritten by the inherited policy."""
+    toml = SEPARATE_VERIFIER_TOML.replace('environment_mode = "separate"', f'environment_mode = "separate"\n{hosts}')
+    folder = write_task(tmp_path / "any-task", toml=toml + VERIFIER_IMAGE_TABLE + restriction + "\n")
+    message = f"[{table}] allowed_hosts is only valid when network_mode='allowlist'"
+    with pytest.raises(HarborTaskError, match=re.escape(message)):
+        load_task(folder)
 
 
 def test_a_verifier_environments_restriction_with_steps_or_stray_hosts_is_still_refused(tmp_path):
