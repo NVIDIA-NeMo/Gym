@@ -145,7 +145,7 @@ def merge(capture_dir: Path, rollout_id: str, payloads: str) -> dict[str, Any]:
     """Time the finished-rollout merge of one capture; return the report."""
     record = {"_ng_rollout_id": rollout_id, "_ng_task_index": 0, "_ng_rollout_index": 0}
     started = time.monotonic()
-    merge_model_call_capture_into_record(record, [capture_dir], payloads=payloads)
+    merge_model_call_capture_into_record(record, [capture_dir], model_call_payloads=payloads)
     elapsed = time.monotonic() - started
     capture = record.get("ng_model_call_capture") or {}
     return {

@@ -105,7 +105,9 @@ even for a row that keeps no payloads; it no longer reads their requests to do s
 | `none` | Omitted | Omitted (as `include_model_call_payloads=False`) |
 
 `payload_ref` is `{capture_file, call_index, model_call_id}`, relative to the run's `model_call_capture_dir`.
-`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dirs)` restores both omitted fields.
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dirs)` restores both omitted fields, and leaves a
+reference whose line is unreadable or now holds another call. The turns are those Gym builds from captured calls; a
+turn an agent publishes in its own trajectory keeps its question.
 Responses stay inline: each holds only its own call's output, so they grow linearly, and the health checks and the
 tool-request evidence read them.
 

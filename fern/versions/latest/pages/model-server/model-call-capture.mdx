@@ -467,11 +467,20 @@ tool that reads `*.capture.jsonl` lines directly must handle `capture_format` li
 `CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
 captures with `scripts/replay_capture_delta.py convert`.
 
-With `reference`, `ng_trajectory.model_calls[].request` and `turns[].question` are replaced by `payload_ref`
-(capture file, call index and model call id). Restore them with
-`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, [capture_dir])`. Keep the capture directory with the
-rows. `delete_model_call_capture` needs `inline`, and ATIF export needs the rows resolved first. The design and
-measurements are in [Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+With `reference`, `ng_trajectory.model_calls[].request` and the `turns[].question` of turns Gym builds from
+captured calls are replaced by `payload_ref` (capture file, call index and model call id). A turn an agent
+publishes in its own trajectory keeps the question it sent. Restore them with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dir)`; a reference whose line is unreadable, or
+now holds another call, stays a reference. The rows depend on the capture:
+
+- Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
+  Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- `delete_model_call_capture` needs `inline`.
+- Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
+  conformance checks and recovery trial evidence read `request` and find none.
+
+The design and measurements are in
+[Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
 
 ## If you build a custom agent
 

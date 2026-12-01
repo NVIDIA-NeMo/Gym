@@ -7608,7 +7608,7 @@ class TestRolloutCollection:
         monkeypatch.setattr(
             nemo_gym.rollouts.rollout_collection,
             "merge_model_call_capture_into_record",
-            lambda record, *args, **kwargs: placements.append(kwargs["payloads"]),
+            lambda record, *args, **kwargs: placements.append(kwargs["model_call_payloads"]),
         )
         monkeypatch.setattr(
             nemo_gym.rollouts.rollout_collection,
@@ -15085,6 +15085,26 @@ class TestLiveHealthEvaluation:
 
         assert sorted(outcome for outcome, _ in evaluated) == ["failed", "scored"]
 
+    async def test_live_health_is_given_the_run_capture_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        # A referenced row's overflow is judged from the capture, so the live check needs the run's capture dirs.
+        given: list[list[Path]] = []
+        self._install(monkeypatch, bodies={0: {"reward": 1.0, "response": {}}})
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection,
+            "_record_rollout_health",
+            lambda result, outcome, ignored, span_context=None, capture_dirs=(): given.append(list(capture_dirs)),
+        )
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "is_metrics_exporter_active", lambda: True)
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "model_call_capture_dirs_from_config", lambda _: [tmp_path / "cap"]
+        )
+
+        await RolloutCollectionHelper().run_from_config(self._config(tmp_path, rows=1))
+
+        assert given == [[tmp_path / "cap"]]
+
     async def test_resuming_completed_rows_does_not_repeat_health_metrics(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -16607,6 +16627,50 @@ class TestEnrichRunResult:
             call["response"]["output"][0]["content"][0]["text"] for call in result["ng_trajectory"]["model_calls"]
         ]
         assert texts == ["first", "second"]
+
+    @staticmethod
+    def _run_examples_helper(global_config: dict) -> RolloutCollectionHelper:
+        """A helper whose one dispatched row returns an empty response at once."""
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                [example] = examples
+                future = asyncio.get_running_loop().create_future()
+                future.set_result(
+                    _CompletedRollout(row=example, result={"response": {"output": []}}, rollout_latency_ms=7.0)
+                )
+                return iter([future])
+
+        return Helper()
+
+    async def test_run_examples_places_payloads_as_the_global_config_says(self, tmp_path: Path) -> None:
+        self._store_call(tmp_path, "g1_g0_a0", "c1", "first")
+        config = {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(tmp_path),
+            "model_call_payloads": "reference",
+        }
+
+        [enriched] = list(self._run_examples_helper(config).run_examples([self._row()], enrich_results=True))
+        _, result = await enriched
+
+        [call] = result["ng_model_call_capture"]["calls"]
+        assert "request" not in call and call["payload_ref"]["call_index"] == 0
+
+    async def test_run_examples_refuses_to_delete_captures_its_rows_reference(self, tmp_path: Path) -> None:
+        config = {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(tmp_path),
+            "model_call_payloads": "reference",
+        }
+
+        with pytest.raises(ValueError, match="model_call_payloads"):
+            self._run_examples_helper(config).run_examples(
+                [self._row()], enrich_results=True, delete_model_call_capture=True
+            )
 
     async def test_metadata_only_keeps_the_capture_file(self, tmp_path: Path) -> None:
         from nemo_gym.models.model_call_capture import CaptureStore

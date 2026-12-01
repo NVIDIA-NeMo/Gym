@@ -167,10 +167,15 @@ def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
             # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
             from nemo_gym.rollouts.model_calls import iter_capture_requests
 
-            heads[capture_file] = {
-                index: (model_call_id, _conversation_head({"request": request}))
-                for index, model_call_id, request in iter_capture_requests(capture_dirs, capture_file)
-            }
+            try:
+                heads[capture_file] = {
+                    index: (model_call_id, _conversation_head({"request": request}))
+                    for index, model_call_id, request in iter_capture_requests(capture_dirs, capture_file)
+                }
+            except OSError as error:
+                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
+                heads[capture_file] = {}
+                raise PayloadUnavailable(f"capture {capture_file} cannot be read: {error}") from error
         found = heads[capture_file].get(call_index)
         if found is None or ref.get("model_call_id") not in (None, found[0]):
             raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
