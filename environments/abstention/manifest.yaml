@@ -29,6 +29,7 @@ domains:
 - general
 - law
 - medicine
+- computer_science
 requirements:
   gpu: true
   network: no-network

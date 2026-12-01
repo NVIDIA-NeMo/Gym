@@ -17,7 +17,6 @@ capabilities:
 - reasoning
 - reasoning/deductive_reasoning
 - reasoning/quantitative_reasoning
-- reasoning/inductive_reasoning
 - planning_and_autonomy
 domains:
 - mathematics

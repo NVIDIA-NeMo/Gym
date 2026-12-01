@@ -19,6 +19,8 @@ capabilities:
 - reasoning/deductive_reasoning
 - planning_and_autonomy
 - planning_and_autonomy/self_verification
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
 - knowledge
 - knowledge/procedural_knowledge
 domains:
