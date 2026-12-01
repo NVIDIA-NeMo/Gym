@@ -197,6 +197,11 @@ are not universal requirements.
   substitute a per-call token limit for a total-response budget. When an
   adapter implements only a subset of the API, consider an explicit supported
   set so future fields cannot silently pass through validation.
+- **Every caught failure in `verify()` and `run()` has an owner.** A broad `except` that returns a zero reward or a padded
+  `completed` response is a finding unless the failure is the model's own. Ask which of three it is: the model's (scored),
+  not the model's (raised or masked with a `failure_kind`), or carried on (reward kept, `observe_scored_despite_failure`
+  called). The PR needs a test for the failure and one for a real wrong answer that stays 0. See "When verification
+  fails" in the Verification Patterns docs page.
 - **Attribute failures before changing scores or masks.** Distinguish provider
   outages from model outcomes and preserve gradable partial work when the
   benchmark contract allows it. An exception alone does not establish an

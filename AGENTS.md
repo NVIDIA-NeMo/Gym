@@ -161,6 +161,15 @@ For guidance on how to build environments, see `fern/versions/latest/pages/envir
 - **Use NeMo Gym's Model Server for inference** — standardizes different model providers behind a common format and manages token IDs needed for training. Route every policy model call through it: capture and training see only those calls.
 - **Hydra YAML for configuration** — pass configuration through Gym's Hydra config system so it's composable and reproducible across runs.
 - **Graceful error handling** — environments must handle tool failures and bad model outputs with meaningful error responses, not crash the server.
+- **A failure is not a score.** Before `verify()` or an agent's `run()` returns a reward, sort every failure it caught. The
+  model's own failure (a wrong, missing or malformed answer, its own output budget) is scored, and 0 is right. A failure
+  the model cannot have caused (a sandbox, provider or judge outage, broken task data, a crashed harness) is never scored
+  as the model's result: raise a typed failure so Gym records it and can retry it, or mask the sample with a
+  `failure_kind` when a retry cannot help. Where the code must carry on and return a result anyway, keep the reward and
+  call `observe_scored_despite_failure(...)` from `nemo_gym.core`, so the row says so. An exception alone does not say
+  whose failure it is: score the task's own expected answer first to tell bad task data from a bad model output. Never
+  write `except Exception: return reward 0.0`. Test the failure, a real wrong answer that stays 0, and a pass. See
+  [Verification patterns](fern/versions/latest/pages/build-verifiers/verification-patterns/index.mdx#when-verification-fails).
 - **Async endpoints** — the `/run` endpoint must be async. Use `asyncio.Semaphore` for concurrency control if shelling out to external processes.
 - **Test skip guards** — tests should skip gracefully if external tools aren't installed (e.g. `pytest.mark.skipif(shutil.which("tool") is None, ...)`).
 
