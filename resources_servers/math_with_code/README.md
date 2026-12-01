@@ -145,12 +145,13 @@ the opt-in, before the model runs, so rows written before the tool moved (such a
 
 ### The Python tool
 
-The agent config `math_with_code_simple_agent` defines `execute_python`: a 10-second limit per call, numpy, scipy and
-pandas at the versions this server pinned before, preloaded as `np`, `numpy`, `scipy`, `pd` and `pandas`, and the same
-short list of builtins (with `__import__`, so `import` works). Each attempt gets one worker, which keeps the names a call
-defines for the next call. Errors and timeouts come back to the model as `success: false` with the message, as they did
-when this server ran the code. The sandbox gets 2 CPUs and 4 GiB on every provider, and the worker may allocate
-at most 2 GiB: code that asks for more gets a `MemoryError` instead of stopping the agent loop.
+The agent config `math_with_code_simple_agent` defines `execute_python`: numpy, scipy and pandas at the versions this
+server pinned before, preloaded as `np`, `numpy`, `scipy`, `pd` and `pandas`, and the same short list of builtins (with
+`__import__`, so `import` works). It keeps Simple Agent's defaults for the rest: a 10-second limit per call, as this
+server had, and a 2 GiB memory cap per worker. Each attempt gets one worker, which keeps the names a call defines for
+the next call. Errors and timeouts come back to the model as `success: false` with the message, as they did when this
+server ran the code. The sandbox gets 2 CPUs and 4 GiB on every provider, so code that asks for more than the cap gets a
+`MemoryError` instead of stopping the agent loop.
 
 ### Where it runs
 

@@ -54,14 +54,14 @@ class PythonToolConfig(BaseModel):
         description="The builtins the code may use. Unset, all of them.",
     )
     memory_mib: int | None = Field(
-        default=None,
+        default=2048,
         ge=64,
         description=(
-            "The most memory, in MiB, the tool's worker may allocate (its RLIMIT_DATA). Code that asks for more gets "
-            "a MemoryError in the tool's output, instead of the sandbox running out of memory and stopping the agent "
-            "loop with it. Code that holds CAP_SYS_RESOURCE, such as root in a sandbox that keeps it, can raise the "
-            "limit, so the sandbox's memory limit is the boundary: keep this below it, since the sandbox also holds "
-            "the loop. Unset, only the sandbox's limit applies."
+            "The most memory, in MiB, the tool's worker may allocate (its RLIMIT_DATA). The default cap sits below "
+            "the sandbox's memory, which also holds the agent loop, so a runaway call gets a MemoryError in the "
+            "tool's output instead of the sandbox running out of memory and stopping the loop with it. Keep it below "
+            "the sandbox's memory. Code that holds CAP_SYS_RESOURCE, such as root in a sandbox that keeps it, can "
+            "raise the limit, so the sandbox's memory limit is the boundary. Null relies on the sandbox's limit only."
         ),
     )
 

@@ -211,6 +211,21 @@ async def test_code_past_the_memory_cap_gets_a_memory_error_and_the_worker_keeps
         assert tools._workers["execute_python"].pid == worker
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces RLIMIT_DATA")
+async def test_the_worker_is_capped_at_2048_mib_by_default_and_null_keeps_the_inherited_limit(tmp_path: Path) -> None:
+    import resource
+
+    read_limit = "import resource\nresource.getrlimit(resource.RLIMIT_DATA)"
+    inherited = resource.getrlimit(resource.RLIMIT_DATA)
+    capped = 2048 * 1024 * 1024
+    if inherited[1] != resource.RLIM_INFINITY:
+        capped = min(capped, inherited[1])
+    async with _tools(tmp_path) as tools:
+        assert (await _run(tools, read_limit))["result"] == str((capped, capped))
+    async with _tools(tmp_path, memory_mib=None) as tools:
+        assert (await _run(tools, read_limit))["result"] == str(inherited)
+
+
 async def test_code_larger_than_a_pipe_buffer_runs(tmp_path: Path) -> None:
     async with _tools(tmp_path) as tools:
         code = f"text = '{'a' * 300_000}'\nlen(text)"
