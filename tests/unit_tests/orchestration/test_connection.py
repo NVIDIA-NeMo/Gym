@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import shutil
 import signal
 import subprocess
@@ -65,6 +66,17 @@ def test_local_connection_writes_a_private_file_owner_only(tmp_path):
     LocalConnection().write_text(target, "secret: x\n", private=True)
 
     assert oct(target.stat().st_mode & 0o777) == oct(0o600)
+
+
+def test_local_connection_writes_a_readable_file_under_a_private_umask(tmp_path):
+    target = tmp_path / "gym-job.json"
+    previous = os.umask(0o077)
+    try:
+        LocalConnection().write_text(target, '{"a": 1}\n', readable=True)
+    finally:
+        os.umask(previous)
+
+    assert oct(target.stat().st_mode & 0o777) == oct(0o644)
 
 
 def _script_for(monkeypatch: MonkeyPatch, remote: Path, content: str, **kwargs) -> str:
@@ -145,6 +157,16 @@ def test_ssh_connection_writes_a_private_file_owner_only(monkeypatch: MonkeyPatc
 
     assert oct(target.stat().st_mode & 0o777) == oct(0o600)
     assert target.read_text() == "secret: x\n"
+
+
+def test_ssh_connection_writes_a_readable_file_under_a_private_umask(monkeypatch: MonkeyPatch, tmp_path):
+    target = tmp_path / "gym-job.json"
+
+    script = _script_for(monkeypatch, target, '{"a": 1}\n', readable=True)
+    subprocess.run(["bash", "-s"], input="umask 077\n" + script, text=True, check=True)
+
+    assert oct(target.stat().st_mode & 0o777) == oct(0o644)
+    assert target.read_text() == '{"a": 1}\n'
 
 
 _SSH_BOUND_ENV = (

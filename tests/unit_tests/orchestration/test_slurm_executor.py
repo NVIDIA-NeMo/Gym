@@ -219,6 +219,27 @@ def test_run_dir_is_readable_by_other_users_but_secrets_are_not(tmp_path, monkey
     assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(manifest_mode)
 
 
+def test_benchmark_folders_stay_readable_when_the_submitter_umask_is_private(tmp_path, monkeypatch):
+    # The copy keeps modes, so folders staged under umask 077 would land owner-only on the cluster.
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    previous = os.umask(0o077)
+    try:
+        record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    finally:
+        os.umask(previous)
+
+    run_dir = Path(record.run_dir)
+    bench_dir = run_dir / "bench_a"
+    for directory in (bench_dir, bench_dir / "logs", bench_dir / "artifacts"):
+        assert oct(directory.stat().st_mode & 0o777) == oct(0o755), directory
+    # Readers find a run by its manifest; job.sh and the resolved config keep the submitter's private mode.
+    assert oct((run_dir / MANIFEST_NAME).stat().st_mode & 0o777) == oct(0o644)
+    assert oct((bench_dir / "job.sh").stat().st_mode & 0o777) == oct(0o600)
+    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(0o600)
+
+
 def test_run_records_a_failed_benchmark_without_disturbing_the_others(tmp_path, monkeypatch):
     conn = _FakeConnection(
         ["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:1:sbatch: error: bad account \n__GYM_JOB:bench_c:0:333 "]

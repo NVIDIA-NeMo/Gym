@@ -41,7 +41,7 @@ class Connection(ABC):
     def run(self, commands: list[str]) -> str: ...
 
     @abstractmethod
-    def write_text(self, remote: Path, content: str, *, private: bool = False) -> None: ...
+    def write_text(self, remote: Path, content: str, *, private: bool = False, readable: bool = False) -> None: ...
 
     def close(self) -> None:
         pass
@@ -65,12 +65,14 @@ class LocalConnection(Connection):
         # as it does over SSH.
         return _checked(["bash", "-s"], input="\n".join(commands), context="local commands")
 
-    def write_text(self, remote: Path, content: str, *, private: bool = False) -> None:
+    def write_text(self, remote: Path, content: str, *, private: bool = False, readable: bool = False) -> None:
         remote.parent.mkdir(parents=True, exist_ok=True)
         if private:
             remote.touch(mode=0o600)
             remote.chmod(0o600)
         remote.write_text(content, encoding="utf-8")
+        if readable:
+            remote.chmod(0o644)
 
 
 # Optional bounds on the SSH layer, read when a connection is created. Each is a positive number of seconds (the count
@@ -207,7 +209,7 @@ class SSHConnection(Connection):
             timeout_s=self._command_timeout_s,
         )
 
-    def write_text(self, remote: Path, content: str, *, private: bool = False) -> None:
+    def write_text(self, remote: Path, content: str, *, private: bool = False, readable: bool = False) -> None:
         # A quoted heredoc delimiter: the payload reaches the file byte for byte,
         # with no parameter or command substitution applied to it on the way.
         # The heredoc supplies the newline before the delimiter, so a payload
@@ -217,6 +219,9 @@ class SSHConnection(Connection):
         payload = content.removesuffix("\n")
         umask = "umask 077\n" if private else ""
         script = f"{umask}cat > {shlex.quote(str(remote))} <<'GYM_EOF'\n{payload}\nGYM_EOF\n"
+        if readable:
+            # The remote shell's umask may be 077; other readers of the run need this file.
+            script += f"chmod 644 {shlex.quote(str(remote))}\n"
         _checked(
             ["ssh", *self._ssh_opts(), self._hostname, "bash", "-s"],
             input=script,
