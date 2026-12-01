@@ -9,7 +9,7 @@ import requests
 from omegaconf import OmegaConf
 
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.config.harness_version import portable_harness_pin
+from nemo_gym.config.harness_version import agent_bundle_pin
 from nemo_gym.server_runtime.supervisor import harness_version as versions
 
 
@@ -99,12 +99,12 @@ def test_wrapped_latest_reaches_runtime_settings(monkeypatch, wrapper, name):
     source = versions.resolve_harness_version(wrapper, config)
     assert config.agent_kwargs[f"{name}_version"] == (sha if name == "hermes" else release)
     assert source == (f"git+https://github.com/NousResearch/hermes-agent.git@{sha}" if name == "hermes" else None)
-    suffix, install_env = portable_harness_pin(f"{name}_agent", config.agent_kwargs)
+    suffix, install_env = agent_bundle_pin(f"{name}_agent", config.agent_kwargs)
     assert suffix
     assert install_env == ({"HERMES_SPEC": source} if name == "hermes" else {"OPENCODE_VERSION": release})
     if name == "hermes":
         config.agent_kwargs.hermes_repo = "https://github.com/team/fork"
-        fork_suffix, fork_env = portable_harness_pin("hermes_agent", config.agent_kwargs)
+        fork_suffix, fork_env = agent_bundle_pin("hermes_agent", config.agent_kwargs)
         assert fork_suffix != suffix
         assert fork_env == {"HERMES_SPEC": f"git+https://github.com/team/fork.git@{sha}"}
 

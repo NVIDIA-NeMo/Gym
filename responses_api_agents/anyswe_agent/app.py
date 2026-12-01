@@ -36,7 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
-from nemo_gym.config.harness_version import hermes_source_spec, portable_agent_kwargs, portable_harness_pin
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
 from nemo_gym.core import (
     AGENT_LIMIT,
     AGENT_TIMEOUT,
@@ -481,7 +481,7 @@ class GymAgentHarnessProcessor(BaseModel):
         return hashlib.sha256(b"".join(path.read_bytes() for path in sources if path.exists())).hexdigest()
 
     def setup(self) -> Path:
-        suffix, install_env = portable_harness_pin(self._agent_key, self.config.agent_kwargs)
+        suffix, install_env = agent_bundle_pin(self._agent_key, self.config.agent_kwargs)
         deps_dir = Path(__file__).parent / f"anyswe_{self._agent_key}{suffix}_deps"
         sentinel = deps_dir / ".installed"
         script = Path(__file__).parent / "setup_scripts" / f"{self._agent_key}_deps.sh"
@@ -672,13 +672,14 @@ class AnySweAgent(SimpleResponsesAPIAgent):
             if getattr(params.body, key, None) is not None
         }
         model_name = _model_name(params)
-        kwargs = portable_agent_kwargs(
+        kwargs, launch_env = agent_launch_settings(
             params.agent_server_module,
             params.agent_kwargs,
             runtime_dir=runtime_dir,
             runtime_source=params.agent_runtime_source,
         )
-        env = {
+        return {
+            **launch_env,
             "NGSWE_AGENT_DEPS_DIR": runtime_dir,
             "NGSWE_MODEL_NAME": model_name,
             "NGSWE_MODEL_URL": params.model_server_url,
@@ -688,11 +689,6 @@ class AnySweAgent(SimpleResponsesAPIAgent):
             "NGSWE_AGENT_KWARGS_B64": base64.b64encode(json.dumps(kwargs).encode()).decode(),
             "NGSWE_SAMPLING_B64": base64.b64encode(json.dumps(sampling).encode()).decode(),
         }
-        if params.agent_server_module == "responses_api_agents.hermes_agent.app" and (
-            source := hermes_source_spec(kwargs)
-        ):
-            env["HERMES_SPEC"] = source
-        return env
 
     @staticmethod
     def _instance_dict(params: AnySweInstanceConfig) -> Dict[str, Any]:

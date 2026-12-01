@@ -742,10 +742,13 @@ def _sandbox_result(return_code: int = 0, error_type: str | None = None) -> Simp
 
 
 class TestRunAgentEnv:
-    def test_hermes_fork_pin_reaches_the_task_process(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("runtime_source", ["auto", "baked"])
+    def test_hermes_fork_pin_reaches_the_task_process(self, tmp_path: Path, runtime_source: str) -> None:
         sha = "f" * 40
         cfg = _make_instance_config(
-            tmp_path, agent_kwargs={"hermes_version": sha, "hermes_repo": "https://github.com/team/fork.git"}
+            tmp_path,
+            agent_runtime_source=runtime_source,
+            agent_kwargs={"hermes_version": sha, "hermes_repo": "https://github.com/team/fork.git"},
         )
         env = RunTerminalAgent(config=cfg)._agent_env(cfg)
         assert env["HERMES_SPEC"] == f"git+https://github.com/team/fork.git@{sha}"

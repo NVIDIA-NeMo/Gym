@@ -36,7 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
-from nemo_gym.config.harness_version import hermes_source_spec, portable_agent_kwargs, portable_harness_pin
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
 from nemo_gym.core import (
     AGENT_TIMEOUT,
     PROVIDER_UNAVAILABLE,
@@ -308,7 +308,7 @@ class GymAgentHarnessProcessor(BaseModel):
     def setup(self) -> Path:
         """Install agent deps into a portable prefix (idempotent, hash-keyed)."""
         agent_dir = PARENT_DIR / "responses_api_agents" / self._agent_key
-        suffix, install_env = portable_harness_pin(self._agent_key, self.config.agent_kwargs)
+        suffix, install_env = agent_bundle_pin(self._agent_key, self.config.agent_kwargs)
         deps_dir = self._parent / "deps" / f"anyterminal_{self._agent_key}{suffix}_deps"
         sentinel = deps_dir / ".installed"
         script = agent_dir / "scripts" / f"{self._agent_key}_deps.sh"
@@ -663,21 +663,18 @@ class RunTerminalAgent(BaseModel):
             if getattr(cfg.body, k, None) is not None
         }
         model_name = cfg.agent_kwargs.get("model") or cfg.body.model or "model"
-        kwargs = portable_agent_kwargs(
+        kwargs, launch_env = agent_launch_settings(
             cfg.agent_server_module,
             cfg.agent_kwargs,
             runtime_dir="/agent_deps_mount",
             runtime_source=cfg.agent_runtime_source,
         )
         env = {
+            **launch_env,
             "NGTB_MODEL_NAME": model_name,
             "NGTB_AGENT_KWARGS": json.dumps(kwargs),
             "NGTB_SAMPLING": json.dumps(sampling),
         }
-        if cfg.agent_server_module == "responses_api_agents.hermes_agent.app" and (
-            source := hermes_source_spec(kwargs)
-        ):
-            env["HERMES_SPEC"] = source
         if cfg.model_server_url:
             env["NGTB_MODEL_URL"] = cfg.model_server_url
         return env

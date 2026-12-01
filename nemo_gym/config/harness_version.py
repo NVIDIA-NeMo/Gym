@@ -50,7 +50,7 @@ def hermes_source_spec(settings: Mapping[str, object]) -> str | None:
     return f"git+{hermes_repository(settings)}.git@{revision}"
 
 
-def portable_harness_pin(agent: str, settings: Mapping[str, object]) -> tuple[str, dict[str, str]]:
+def agent_bundle_pin(agent: str, settings: Mapping[str, object]) -> tuple[str, dict[str, str]]:
     """Return a cache directory suffix and installer environment for a versioned portable bundle."""
     name = agent.removesuffix("_agent")
     version = settings.get(f"{name}_version")
@@ -69,19 +69,23 @@ def portable_harness_pin(agent: str, settings: Mapping[str, object]) -> tuple[st
     return "_" + hashlib.sha256(version.encode()).hexdigest()[:16], env
 
 
-def portable_agent_kwargs(
+def agent_launch_settings(
     module: str, settings: Mapping[str, object], *, runtime_dir: str, runtime_source: str
-) -> dict[str, object]:
-    """Use the selected portable OpenCode 2 binary for local calls inside the task sandbox."""
+) -> tuple[dict[str, object], dict[str, str]]:
+    """Return agent kwargs and the environment to set before the task process imports the agent."""
     kwargs = dict(settings)
+    env: dict[str, str] = {}
+    name = _MODULE_NAMES.get(module)
     version = kwargs.get("opencode_version")
-    # The auto installer verified this binary. Supplied bundles use the adapter's version-checked installer.
-    if (
-        runtime_source == "auto"
-        and module == "responses_api_agents.opencode_agent.app"
+    if name == "hermes" and (source := hermes_source_spec(settings)):
+        env["HERMES_SPEC"] = source
+    elif (
+        name == "opencode"
+        and runtime_source == "auto"
         and isinstance(version, str)
         and version.startswith("2.")
         and kwargs.get("command", "opencode") == "opencode"
     ):
+        # The auto installer verified this binary. Supplied bundles use the adapter's version-checked installer.
         kwargs["command"] = shlex.quote(f"{runtime_dir}/bin/opencode")
-    return kwargs
+    return kwargs, env
