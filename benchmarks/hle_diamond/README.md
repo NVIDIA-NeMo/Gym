@@ -1379,8 +1379,8 @@ effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The 
 offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web_tools_web_fetch`; the
 rows made 1 and 4 `web_search` calls and no `web_fetch` call. This shows the preset runs; it is not a
 score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Not yet shown: how a 60,000-character `web_fetch` reply reaches the model
-through Pi, and the image rows.
+(OpenSandbox cell runs). A reply at the 60,000-character cap reaches the model whole
+(Long `web_fetch` replies). Not yet shown: the image rows.
 
 ### Upstream web tools on Hermes (`hermes_hle_tools`)
 
@@ -1402,8 +1402,7 @@ What differs:
   (`hermes_agent.yaml` defaults to 1.0).
 - **Tool results:** Hermes wraps each MCP result in an `<untrusted_tool_result>` notice before the model
   reads it, and by its own rule moves a result above 50,000 characters to a file. A `web_fetch` page at the
-  60,000-character cap is therefore not read inline. This was read from Hermes's source and not yet
-  observed.
+  60,000-character cap is therefore not read inline, which a run confirmed (Long `web_fetch` replies).
 - **Rows:** the 728 text rows.
 
 The agent is `hle_diamond_hermes_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
@@ -1415,7 +1414,7 @@ offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `searc
 `mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
 runs; it is not a score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Not yet shown: a large `web_fetch` reply, and the image rows.
+(OpenSandbox cell runs). Not yet shown: the image rows.
 
 ### Upstream web tools on Codex (`codex_hle_tools`)
 
@@ -1443,9 +1442,8 @@ The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` re
 effort, judge `openai/openai/gpt-5.6-luna` at `medium`). Both rows completed and were judged. The rows
 made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. This
 shows the preset runs; it is not a score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Not yet shown: whether Codex cuts a large
-`web_fetch` reply before the model reads it (the largest tool result in this run was about 13,700
-characters), and the image rows.
+(OpenSandbox cell runs). Codex cuts a reply at the 60,000-character cap to about 12,000
+characters (Long `web_fetch` replies). Not yet shown: the image rows.
 
 ### Upstream web tools on OpenClaw (`openclaw_hle_tools`)
 
@@ -1479,7 +1477,8 @@ effort, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed and w
 model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`, `write` and the two `web_tools__*`
 tools; the row made 5 `web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
 it is not a score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Not yet shown: a `web_fetch` reply of any size, and the image rows.
+(OpenSandbox cell runs). A reply at the 60,000-character cap reaches the model whole
+(Long `web_fetch` replies). Not yet shown: the image rows.
 
 ### Upstream web tools on OpenCode 2 (`opencode2_hle_tools`)
 
@@ -1499,9 +1498,9 @@ effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The 
 offered `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `write` and the two `web_tools_*`
 tools; one row made a `web_search` call and neither a `web_fetch` call. This shows the preset runs; it
 is not a score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Not yet shown: how OpenCode 2 passes a large `web_fetch` reply to
-the model (OpenCode 1 hides a reply above 50 KiB), the image rows, and whether the `skill` tool offered
-despite `skill: deny` can do anything.
+(OpenSandbox cell runs). OpenCode 2 shows the first 50 KiB of a reply at the
+60,000-character cap and saves the rest to a file (Long `web_fetch` replies). Not yet shown: the image rows, and whether the
+`skill` tool offered despite `skill: deny` can do anything.
 
 ### OpenSandbox cell runs
 
@@ -1533,7 +1532,38 @@ The Pi, OpenCode 1, OpenCode 2 and Hermes rows had first run on 2026-11-26 with 
 `azure/openai/o3-mini`, also completed and judged; the table shows the reruns.
 
 Not shown by these runs: any score, more than one row per preset, the image rows, `opencode_reference`
-and the full-set presets, and how each harness handles a `web_fetch` reply near the 60,000-character cap.
+and the full-set presets.
+
+### Long `web_fetch` replies
+
+`web_fetch` returns at most 60,000 characters of a page and ends a cut page with
+`[Content truncated at 60,000 characters; N characters omitted]`. Each harness then applies its own limit on
+tool output, so the same reply does not reach the model the same way. Measured on 2026-12-01, one row per
+preset on local Docker with open egress: the note told the model to fetch one page of about 503,000
+characters, so the tool's reply was 61,742 characters with its JSON wrapper, and the captured model calls
+show what the model was sent.
+
+| Preset | What the model was sent for that reply | Rest of the reply |
+| --- | --- | --- |
+| `pi_hle_tools` | all 61,742 characters | nothing withheld |
+| `openclaw_hle_tools` | all of it (61,761 characters in OpenClaw's wrapper) | nothing withheld |
+| `opencode2_hle_tools` | the first 50 KiB (51,386 characters with the notice) | saved to a file the notice names |
+| `codex_hle_tools` | 12,020 characters: the start and the end, the middle replaced by a "chars truncated" mark | not kept anywhere |
+| `hermes_hle_tools` | a 2,559-character preview | saved to a file the notice names |
+| `opencode_hle_tools` (OpenCode 1) | none of it: a 318-character notice | saved to a file the notice names |
+
+Where the reply went to a file, the model could read it with the harness's own file tools, and did: on
+Hermes and OpenCode 2 it read the end of the file and quoted the tool's truncation mark correctly. On
+OpenCode 1 the saved reply is one long line and `read` cuts a line at 2,000 characters, so the model saw
+only the start of the page in this run and did not reach the end. On Codex the middle of the page is lost.
+
+So a long page is fully visible to the model only on Pi and OpenClaw. On the other four presets a page
+near the cap is partly or wholly out of the model's direct view, which upstream's setup does not do: state
+this next to every with-tools number from those presets. One page, one row per preset, one model: the
+sizes are each harness's rule, but how well a model recovers the hidden part was not measured.
+
+In the same runs `web_search` replies of 34,000 to 43,000 characters reached the model whole on Pi,
+OpenCode 1, OpenCode 2, Hermes and OpenClaw.
 
 ### Search exclusions
 
