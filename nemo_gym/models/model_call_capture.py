@@ -29,6 +29,8 @@ import logging
 import os
 import re
 import time
+import zlib
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Optional, TypedDict
@@ -36,11 +38,13 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import orjson
-from fastapi import Request, Response
-from pydantic import BaseModel, model_validator
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 
-from nemo_gym.config.config_types import ROLLOUT_PATH_PREFIX, TOKEN_CAPTURE_PATH_SEGMENT
-from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER, rollout_context
+from nemo_gym.core.correlation import CorrelationPathError, client_session_id, resolve
+from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, VERIFIER_INVOCATION_HEADER, rollout_context
+from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
@@ -60,7 +64,7 @@ from nemo_gym.models.token_capture.protocols import (
     installed_lineage_store,
     installed_token_sink,
 )
-from nemo_gym.models.token_capture.records import UNCOMMITTED_CALL_REASON
+from nemo_gym.models.token_capture.records import UNCOMMITTED_CALL_REASON, CallIdentity, ModelRef, agent_kind_of
 from nemo_gym.models.token_capture.sink import CaptureContext, reset_token_sink, set_token_sink
 from nemo_gym.models.token_capture.store import make_token_store
 from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
@@ -118,6 +122,15 @@ class ModelCallCaptureConfig(BaseModel):
     observability_enabled: bool = False
     trajectory_schema_version: Literal["1.0", "2.0"] = "1.0"
     model_call_capture_dir: Optional[Path] = None
+    # Which model servers write evaluation capture records. None (the default) records every model server; a list
+    # records only the named servers, e.g. the judge and simulator servers and not the policy. Unlisted servers still
+    # strip the rollout prefix and keep token capture.
+    model_call_capture_servers: Optional[list[str]] = None
+    # Sample by logical rollout ID so all Gym attempts of a rollout share the same decision.
+    model_call_capture_sample_every: int = Field(default=1, ge=1)
+    # Stop recording new calls while the capture directory's filesystem has less free space than
+    # this (checked at most every 30 s per process). 0 disables the check.
+    model_call_capture_min_free_gib: float = Field(default=0.0, ge=0)
 
     @model_validator(mode="after")
     def validate_capture_dir(self) -> "ModelCallCaptureConfig":
@@ -128,6 +141,58 @@ class ModelCallCaptureConfig(BaseModel):
         if not self.model_call_capture_dir.is_absolute():
             raise ValueError("model_call_capture_dir must be an absolute path")
         return self
+
+    def records_server(self, model_server_name: Optional[str]) -> bool:
+        """Whether this model server writes evaluation capture records."""
+        return self.model_call_capture_servers is None or model_server_name in self.model_call_capture_servers
+
+
+class _CaptureGate:
+    """Per-rollout sampling and a free-space floor for the evaluation capture store."""
+
+    _SPACE_CHECK_INTERVAL_S = 30.0
+
+    def __init__(self, root: Path, *, sample_every: int, min_free_gib: float) -> None:
+        self._root = root
+        self._sample_every = sample_every
+        self._min_free_bytes = int(min_free_gib * 2**30)
+        self._space_checked_at: Optional[float] = None
+        self._space_ok = True
+
+    @staticmethod
+    def group_of(capture_key: str) -> str:
+        try:
+            return EpisodeId.from_capture_key(capture_key).rollout_id
+        except ValueError:
+            # A caller can use an opaque correlation key outside Gym's episode ID grammar.
+            return capture_key
+
+    def samples(self, rollout_id: str) -> bool:
+        if self._sample_every <= 1:
+            return True
+        return zlib.crc32(self.group_of(rollout_id).encode()) % self._sample_every == 0
+
+    def has_space(self) -> bool:
+        if not self._min_free_bytes:
+            return True
+        now = time.monotonic()
+        if self._space_checked_at is None or now - self._space_checked_at >= self._SPACE_CHECK_INTERVAL_S:
+            self._space_checked_at = now
+            try:
+                stat = os.statvfs(self._root)
+                space_ok = stat.f_bavail * stat.f_frsize >= self._min_free_bytes
+            except OSError:
+                space_ok = False
+            if space_ok != self._space_ok:
+                logger.warning(
+                    "Model-call capture at %s %s: free space is %s the %.1f GiB floor.",
+                    self._root,
+                    "resumed" if space_ok else "paused",
+                    "back above" if space_ok else "below",
+                    self._min_free_bytes / 2**30,
+                )
+            self._space_ok = space_ok
+        return self._space_ok
 
 
 _PENDING_SUFFIX = ".capture.pending"
@@ -264,16 +329,14 @@ class CaptureStore:
         return exchanges, invalid_count
 
 
+# Request-state key under which the capture middleware leaves the agent instance the stripped prefix named.
+AGENT_INSTANCE_STATE_KEY = "nemo_gym_agent_instance"
+
 _OBSERVED_PATHS = {
     "/v1/responses": "responses",
     "/v1/chat/completions": "chat",
     "/v1/messages": "messages",
 }
-
-
-# A client may declare its persisted session ID for exact correlation with an AgentInvocation.
-# It is correlation evidence, not authentication; absence is fail-safe.
-_CLIENT_SESSION_HEADER = b"x-session-id"
 
 
 _TERMINAL_SSE_LINES: dict[str, dict[bytes, str]] = {
@@ -359,15 +422,6 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
                 if isinstance(payload, dict) and payload.get("error") is not None:
                     return "error"
     return None
-
-
-# Consumer side of the URL-prefix protocol: strip /ng-rollout/<id> before routing, key capture by
-# <id>. The constant + producer (apply_rollout_prefix) are in server_utils.
-_ROLLOUT_PATH_RE = re.compile(
-    rf"^/{re.escape(ROLLOUT_PATH_PREFIX)}/(?P<rollout_id>[^/]+)"
-    rf"(?:/(?P<token_capture>{re.escape(TOKEN_CAPTURE_PATH_SEGMENT)}))?"
-    rf"(?P<rest>/.*)$"
-)
 
 
 def make_capture_store(config: ModelCallCaptureConfig) -> Optional[CaptureStore]:
@@ -468,7 +522,11 @@ def _reconstruct_anthropic_sse(events: list[dict[str, Any]]) -> Optional[dict[st
         etype = event.get("type")
         if etype == "message_start":
             msg = event.get("message") or {}
-            message = {k: msg.get(k) for k in ("id", "type", "role", "model", "stop_reason") if msg.get(k) is not None}
+            message = {
+                k: msg.get(k)
+                for k in ("id", "type", "role", "model", "stop_reason", "native_stop_reason", "native_finish_reason")
+                if msg.get(k) is not None
+            }
             usage.update(msg.get("usage") or {})
         elif etype == "content_block_start":
             blocks[event.get("index", len(blocks))] = dict(event.get("content_block") or {})
@@ -518,6 +576,8 @@ def _reconstruct_chat_sse(events: list[dict[str, Any]]) -> Optional[dict[str, An
     response_id: Optional[str] = None
     role = "assistant"
     finish_reason: Optional[str] = None
+    stop_reason: Optional[str | int] = None
+    native_finish_reason: Optional[str] = None
     saw_choice = False
     for chunk in events:
         model = chunk.get("model") or model
@@ -551,6 +611,10 @@ def _reconstruct_chat_sse(events: list[dict[str, Any]]) -> Optional[dict[str, An
                     slot["function"]["arguments"] += fn["arguments"]
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
+            if choice.get("stop_reason") is not None:
+                stop_reason = choice["stop_reason"]
+            if choice.get("native_finish_reason") is not None:
+                native_finish_reason = choice["native_finish_reason"]
     if not saw_choice:
         return None
     message: dict[str, Any] = {"role": role, "content": "".join(content_parts) or None}
@@ -565,6 +629,10 @@ def _reconstruct_chat_sse(events: list[dict[str, Any]]) -> Optional[dict[str, An
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
     }
+    if stop_reason is not None:
+        result["choices"][0]["stop_reason"] = stop_reason
+    if native_finish_reason is not None:
+        result["choices"][0]["native_finish_reason"] = native_finish_reason
     if response_id is not None:
         result["id"] = response_id
     if usage:
@@ -640,6 +708,7 @@ def _record(
     *,
     verifier_invocation_id: Optional[str] = None,
     client_session_id: Optional[str] = None,
+    agent_instance: Optional[str] = None,
     client_assistant_message_id: Optional[str] = None,
     rollout_id: str,
     model_call_id: str,
@@ -653,6 +722,7 @@ def _record(
     response_raw: Optional[str] = None,
     execution: Optional[ModelExecutionOutcome] = None,
     failure: BaseException | None = None,
+    caller_server: Optional[str] = None,
 ) -> None:
     """Append one exchange (success or failure). Best-effort: never raises."""
     request_body = None
@@ -683,8 +753,13 @@ def _record(
         }
         if verifier_invocation_id is not None:
             exchange["verifier_invocation_id"] = verifier_invocation_id
+        if caller_server is not None:
+            exchange["caller_server"] = caller_server
         if client_session_id is not None:
             exchange["client_session_id"] = client_session_id
+        if agent_instance is not None:
+            exchange["agent_instance"] = agent_instance
+            exchange["agent_kind"] = agent_kind_of(agent_instance)
         if execution is not None:
             exchange.update(execution)
             if execution["local_response_reason"] == "context_length_exceeded":
@@ -738,7 +813,9 @@ async def _fail_uncommitted_external_call(context: CaptureContext | None) -> Non
     try:
         # A disconnected caller must not cancel the write before it reaches the ledger.
         await asyncio.shield(
-            ledger.record_failure(context.capture_key, context.model_call_id, UNCOMMITTED_CALL_REASON)
+            ledger.record_failure(
+                context.capture_key, context.model_call_id, UNCOMMITTED_CALL_REASON, identity=context.identity
+            )
         )
     except Exception:
         logger.exception(
@@ -773,13 +850,19 @@ class _CaptureMiddleware:
         delta_records: bool = False,
         external_staging: bool = False,
         parent_resolution_mode: ParentResolutionMode = "fingerprint",
+        allow_system_suffix: bool = False,
         token_capture_enabled: bool = False,
         assistant_message_header: bytes | None = None,
         non_generating_requests: frozenset[tuple[str, str]] = frozenset(),
+        capture_gate: "_CaptureGate | None" = None,
     ) -> None:
         self._app = app
         self._store = store
+        # Sampling and free-space floor, applied per call before it is recorded.
+        self._capture_gate = capture_gate
         self._model_server_name = model_server_name
+        # Every capture record names the serving model server from this server's own configuration.
+        self._model_ref = ModelRef(name=model_server_name) if model_server_name else None
         self._assistant_message_header: bytes | None = (
             assistant_message_header.lower() if assistant_message_header else None
         )
@@ -793,6 +876,7 @@ class _CaptureMiddleware:
         # doubles as the per-rollout capture ledger.
         self._external_staging = external_staging
         self._parent_resolution_mode = parent_resolution_mode
+        self._allow_system_suffix = allow_system_suffix
         self._capture_ledger: CaptureLedger | None = (
             lineage_store if external_staging and isinstance(lineage_store, CaptureLedger) else None
         )
@@ -809,15 +893,28 @@ class _CaptureMiddleware:
 
         path = scope.get("path", "")
         rollout_from_path: Optional[str] = None
+        agent_instance: Optional[str] = None
         token_capture_requested = False
         capture_prefix = ""
-        prefix_match = _ROLLOUT_PATH_RE.match(path)
-        if prefix_match:
-            rollout_from_path = prefix_match.group("rollout_id")
-            token_capture_requested = prefix_match.group("token_capture") is not None
-            capture_prefix = path[: prefix_match.start("rest")]
-            path = prefix_match.group("rest")
+        try:
+            # Under run_webserver the trace middleware has already resolved this path, so this reads its result;
+            # a stack without it resolves here.
+            resolved = resolve(scope)
+        except CorrelationPathError as error:
+            # 404, not 400: the agent outcome policy grades a 400 as the model's request error.
+            logger.warning(f"Refusing a malformed correlation prefix: {error}")
+            await JSONResponse({"detail": str(error)}, status_code=404)(scope, receive, send)
+            return
+        if resolved is not None and resolved[0].capture_key is not None:
+            correlation, rest = resolved
+            rollout_from_path = correlation.capture_key
+            agent_instance = correlation.agent_instance
+            token_capture_requested = correlation.token_capture
+            capture_prefix = path[: len(path) - len(rest)]
+            path = rest
             scope = scope_with_routed_path(scope, path)
+            # Handlers that build their own capture context (context measurement) need the stripped name.
+            scope["state"][AGENT_INSTANCE_STATE_KEY] = agent_instance
 
         method = str(scope.get("method") or "").upper()
         dialect = _OBSERVED_PATHS.get(path)
@@ -837,18 +934,6 @@ class _CaptureMiddleware:
         # Installed sinks are resolved for each request.
         token_sink = self._configured_sink or installed_token_sink() or self._token_store
         capture_wanted = token_capture_requested and (token_sink is not None or self._token_capture_enabled)
-        if (
-            capture_wanted
-            and self._parent_resolution_mode == "source_history"
-            and dialect is not None
-            and dialect not in ("responses", "chat")
-        ):
-            await Response(
-                content='{"detail":"Source-history capture currently requires Responses or Chat"}',
-                status_code=422,
-                media_type="application/json",
-            )(scope, receive, send)
-            return
         if token_capture_requested and dialect is None and token_sink is not None:
             marked_incomplete = False
             response_started = False
@@ -859,7 +944,9 @@ class _CaptureMiddleware:
                     return
                 marked_incomplete = True
                 try:
-                    await token_sink.mark_incomplete(rollout_from_path, "")
+                    await token_sink.mark_incomplete(
+                        rollout_from_path, "", identity=CallIdentity(agent_instance, self._model_ref)
+                    )
                     logger.warning(
                         f"Marked rollout {rollout_from_path} incomplete because unclassified model request "
                         f"{method} {path} {reason}. Declare the exact request on the model server only if its "
@@ -900,7 +987,21 @@ class _CaptureMiddleware:
             if not known_non_generating and not response_started:
                 await _mark_unobserved_incomplete("completed without starting a response")
             return
-        if (self._store is None and not capture_wanted) or rollout_from_path is None or dialect is None:
+        store = self._store
+        gate = self._capture_gate
+        if store is not None and gate is not None and rollout_from_path is not None and dialect is not None:
+            if not gate.samples(rollout_from_path):
+                store = None
+            elif not gate.has_space():
+                # Free space can change between calls, leaving an otherwise plausible partial record.
+                try:
+                    store.mark_incomplete(rollout_from_path)
+                except (OSError, ValueError):
+                    logger.warning(
+                        "Could not mark rollout %s capture as incomplete.", rollout_from_path, exc_info=True
+                    )
+                store = None
+        if (store is None and not capture_wanted) or rollout_from_path is None or dialect is None:
             # Publish the id to this handler's current_rollout_id() even on the plain
             # forward path -- this is the common case for a model server with capture
             # disabled, and the id is already known here from the prefix above.
@@ -910,10 +1011,12 @@ class _CaptureMiddleware:
 
         rollout_id = rollout_from_path
         model_call_id = uuid4().hex
+        request_state["nemo_gym_model_call_identity"] = {"rollout_id": rollout_id, "model_call_id": model_call_id}
         verifier_invocation_id = _unique_request_header(
             scope.get("headers") or [], VERIFIER_INVOCATION_HEADER.encode("ascii")
         )
-        client_session_id = _unique_request_header(scope.get("headers") or [], _CLIENT_SESSION_HEADER)
+        caller_server = _unique_request_header(scope.get("headers") or [], CALLER_SERVER_HEADER.encode("ascii"))
+        session_id = client_session_id(scope)
         client_assistant_message_id = (
             _unique_request_header(scope.get("headers") or [], self._assistant_message_header)
             if self._assistant_message_header is not None
@@ -936,14 +1039,17 @@ class _CaptureMiddleware:
                 delta_records=self._delta_records,
                 external_staging=self._external_staging,
                 parent_resolution_mode=self._parent_resolution_mode,
+                allow_system_suffix=self._allow_system_suffix,
                 admitted_at=time.time(),
+                agent_instance=agent_instance,
+                model_ref=self._model_ref,
             )
             sink_token = set_token_sink(capture_context)
             attach_capture_context(capture_context)
 
         # Training-only capture has no evaluation record.
         # Persist capture failure before forwarding a terminal event or finishing a JSON response.
-        if self._store is None:
+        if store is None:
             streaming = False
             sse_event_buffer = bytearray()
 
@@ -1014,7 +1120,7 @@ class _CaptureMiddleware:
                     defer_response = terminal is not None
                     if terminal is not None:
                         state["stream_terminal"] = terminal
-                if defer_response or not message.get("more_body", False):
+                if state["streaming"] and (defer_response or not message.get("more_body", False)):
                     deferred_response_messages.append(dict(message))
                     return
             await send(message)  # forward unchanged -> streaming is preserved
@@ -1026,7 +1132,7 @@ class _CaptureMiddleware:
         # Claimed before the call is forwarded, for its whole lifetime. A claim taken only at
         # write time does not exist while the call is in flight, so a reader can look, see nothing
         # outstanding, and snapshot the rollout before the row lands.
-        self._store.mark_pending(rollout_id, model_call_id)
+        store.mark_pending(rollout_id, model_call_id)
         try:
             with rollout_context(rollout_id):
                 await self._app(scope, _receive, _send)
@@ -1041,12 +1147,13 @@ class _CaptureMiddleware:
             try:
                 await asyncio.to_thread(
                     _record,
-                    self._store,
+                    store,
                     dialect,
                     self._model_server_name,
                     bytes(request_body),
                     verifier_invocation_id=verifier_invocation_id,
-                    client_session_id=client_session_id,
+                    client_session_id=session_id,
+                    agent_instance=agent_instance,
                     client_assistant_message_id=client_assistant_message_id,
                     rollout_id=rollout_id,
                     model_call_id=model_call_id,
@@ -1060,11 +1167,12 @@ class _CaptureMiddleware:
                     response_raw=upstream_body.decode("utf-8", errors="replace") if upstream_body else None,
                     execution=request_state.get("nemo_gym_model_execution"),
                     failure=exc,
+                    caller_server=caller_server,
                 )
             except Exception:
                 logger.warning("Model-call capture finalization failed.", exc_info=True)
             finally:
-                self._store.clear_pending(rollout_id, model_call_id)
+                store.clear_pending(rollout_id, model_call_id)
                 await _fail_uncommitted_external_call(capture_context)
                 await _flush_deferred_response()
             raise
@@ -1082,7 +1190,7 @@ class _CaptureMiddleware:
         stream_terminal = state["stream_terminal"]
         ttft_ms = state["ttft_ms"]
         request_bytes = bytes(request_body)
-        store, model_server_name = self._store, self._model_server_name
+        model_server_name = self._model_server_name
 
         def _parse_and_record() -> None:
             # Off the event loop: body parse + SSE reassembly is best-effort and fully guarded, so a
@@ -1124,7 +1232,8 @@ class _CaptureMiddleware:
                     model_server_name,
                     request_bytes,
                     verifier_invocation_id=verifier_invocation_id,
-                    client_session_id=client_session_id,
+                    client_session_id=session_id,
+                    agent_instance=agent_instance,
                     client_assistant_message_id=client_assistant_message_id,
                     rollout_id=rollout_id,
                     model_call_id=model_call_id,
@@ -1137,6 +1246,7 @@ class _CaptureMiddleware:
                     ttft_ms=ttft_ms,
                     response_raw=response_raw,
                     execution=request_state.get("nemo_gym_model_execution"),
+                    caller_server=caller_server,
                 )
             finally:
                 store.clear_pending(rollout_id, model_call_id)
@@ -1243,9 +1353,31 @@ def install_model_call_capture(
                 await _close_capture_endpoints()
 
         app.router.lifespan_context = _capture_lifespan
+
+    if config.observability_enabled and config.model_call_capture_servers and global_config_dict is not None:
+        unknown = [
+            name
+            for name in config.model_call_capture_servers
+            if not isinstance(entry := global_config_dict.get(name), Mapping) or "responses_api_models" not in entry
+        ]
+        if unknown:
+            logger.warning("Unknown model_call_capture_servers entries in this configuration: %s", unknown)
+
+    # Only the configured servers record, through the sampling and free-space gate.
+    store = make_capture_store(config) if config.records_server(model_server_name) else None
+    capture_gate = (
+        _CaptureGate(
+            store.root,
+            sample_every=config.model_call_capture_sample_every,
+            min_free_gib=config.model_call_capture_min_free_gib,
+        )
+        if store is not None
+        else None
+    )
     app.add_middleware(
         _CaptureMiddleware,
-        store=make_capture_store(config),
+        store=store,
+        capture_gate=capture_gate,
         assistant_message_header=assistant_message_header,
         model_server_name=model_server_name,
         token_store=token_store,
@@ -1255,6 +1387,9 @@ def install_model_call_capture(
         external_staging=external_staging,
         parent_resolution_mode=(
             capture_settings.token_id_capture.parent_resolution if capture_settings is not None else "fingerprint"
+        ),
+        allow_system_suffix=(
+            capture_settings.token_id_capture.allow_system_suffix if capture_settings is not None else False
         ),
         token_capture_enabled=capture_settings.enabled if capture_settings is not None else False,
         non_generating_requests=non_generating_requests,

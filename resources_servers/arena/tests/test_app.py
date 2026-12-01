@@ -35,6 +35,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
 )
+from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.arena.app import (
     ArenaResourcesServer,
     ArenaResourcesServerConfig,
@@ -610,7 +611,7 @@ class TestArenaResourcesServer:
         # No judge calls should have been made
         server.server_client.post.assert_not_called()
 
-    @mark.parametrize("category", ["lmarena_v3", "vision_arena_v1"])
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4", "vision_arena_v1"])
     async def test_verify_self_comparison_from_response_model_skips_judge(
         self, server: ArenaResourcesServer, category
     ):
@@ -676,7 +677,7 @@ class TestArenaResourcesServer:
         # No judge calls should have been made for an empty/whitespace response
         server.server_client.post.assert_not_called()
 
-    @mark.parametrize("category", ["lmarena_v3", "vision_arena_v1"])
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4", "vision_arena_v1"])
     async def test_verify_max_token_response_returns_zero_without_judging(
         self, server: ArenaResourcesServer, category
     ):
@@ -800,14 +801,76 @@ class TestArenaResourcesServer:
             await asyncio.wait_for(server.verify(self._make_verify_request("My answer.")), timeout=2)
         assert state == {"calls": 2, "cancelled": True}
 
-    async def test_verify_unparseable_judge_output(self, server: ArenaResourcesServer):
-        # Judge doesn't output a valid verdict label → 0.0 for both rounds
-        self._setup_judge_responses(server, ["I cannot decide.", "unclear"])
+    def _setup_judge_texts(
+        self, server: ArenaResourcesServer, texts: list[str], incomplete_reasons: list[str | None] | None = None
+    ) -> None:
+        """Mock the judge with raw reply texts; a reason marks that reply as cut (``incomplete``)."""
+        post_mocks = []
+        for i, text in enumerate(texts):
+            reply = _make_response(f"judge-{i}", _make_output_message(text))
+            reason = incomplete_reasons[i] if incomplete_reasons else None
+            if reason:
+                reply |= {"status": "incomplete", "incomplete_details": {"reason": reason}}
+            post_mocks.append(_make_post_mock(json.dumps(reply)))
+        server.server_client.post = AsyncMock(side_effect=post_mocks)
+
+    @mark.parametrize(
+        "texts,reasons,expected",
+        [
+            (
+                ["I cannot decide.", "unclear"],
+                None,
+                "game 1 (no verdict label in the judge output) and game 2 (no verdict label in the judge output)",
+            ),
+            (
+                ["[[A>B]]", "The answer is [[B"],
+                [None, "max_output_tokens"],
+                "game 2 (judge output incomplete: max_output_tokens)",
+            ),
+            (["", "[[B>A]]"], ["content_filter", None], "game 1 (judge output incomplete: content_filter)"),
+        ],
+    )
+    async def test_verify_a_game_without_verdict_is_a_judge_failure_not_a_loss(
+        self, server: ArenaResourcesServer, texts, reasons, expected
+    ):
+        self._setup_judge_texts(server, texts, reasons)
+
+        with raises(JudgeError) as failure:
+            await server.verify(self._make_verify_request("Answer."))
+
+        assert str(failure.value) == f"The judge gave no verdict for {expected}"
+
+    async def test_verify_a_game_without_verdict_is_masked_and_typed_judge_failed(self, server: ArenaResourcesServer):
+        request = self._make_verify_request("Answer.")
+        self._setup_judge_texts(server, ["[[A>B]]", "cut off mid-sentence"], [None, "max_output_tokens"])
+
+        result = await judge_failsafe(server.verify)(body=request)
+
+        data = json.loads(result.body)
+        assert data["_ng_failure_class"] == "judge_failed"
+        assert data["failure_kind"] == "judge_failed"
+        assert data["mask_sample"] is True
+        assert data["reward"] == 0.0
+        assert "game 2 (judge output incomplete: max_output_tokens)" in data["failure_reason"]
+        assert data["response"] == request.response.model_dump(mode="json")  # kept for re-judging
+
+    @mark.parametrize(
+        "texts,reward",
+        [
+            (["[[A>B]]", "[[B>A]]"], 1.0),
+            (["[[A=B]]", "[[A=B]]"], 0.5),
+            (["[[BB]]", "[[BB]]"], 0.5),
+            (["[[B>A]]", "[[A>B]]"], 0.0),
+            (["[[A>B]]", "[[A>B]]"], 0.5),
+        ],
+    )
+    async def test_verify_genuine_verdicts_keep_their_scores(self, server: ArenaResourcesServer, texts, reward):
+        self._setup_judge_texts(server, texts)
 
         result = await server.verify(self._make_verify_request("Answer."))
-        assert result.reward == approx(0.0)
-        assert result.games[0].verdict is None
-        assert result.games[1].verdict is None
+
+        assert result.reward == approx(reward)
+        assert all(game.verdict is not None for game in result.games)
 
     async def test_verify_generation_only_skips_judge(self, server: ArenaResourcesServer):
         server.config.generation_only = True
@@ -1396,7 +1459,8 @@ class TestArenaResourcesServer:
         assert metrics["win_rate"] == approx(0.5, abs=0.05)
         assert metrics["verbosity_acceptance_rate"] == approx(0.5)
 
-    def test_compute_metrics_v3_unjudged_model_outputs_score_zero(self, config: ArenaResourcesServerConfig):
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4"])
+    def test_compute_metrics_unjudged_model_outputs_score_zero(self, config: ArenaResourcesServerConfig, category):
         config.style_control_method = "reference_length"
         config.style_length_ratio_range = (0.5, 1.75)
         config.style_short_reference_max_tokens = 100
@@ -1407,7 +1471,7 @@ class TestArenaResourcesServer:
         reference_server = ArenaResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
         win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0)
-        win["category"] = "lmarena_v3"
+        win["category"] = category
         win["style_reference_token_count"] = 10
         truncated = {
             "reward": 0.0,
@@ -1418,7 +1482,7 @@ class TestArenaResourcesServer:
             "policy_answer": "Truncated answer",
             "policy_reasoning": "",
             "baseline_answer": "Baseline answer",
-            "category": "lmarena_v3",
+            "category": category,
             "style_reference_token_count": 10,
             "games": None,
         }

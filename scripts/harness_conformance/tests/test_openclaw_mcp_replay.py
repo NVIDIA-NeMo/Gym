@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from scripts.harness_conformance import episode
-from scripts.harness_conformance.provider import OpenClawProbe
+from scripts.harness_conformance.probes import OpenClawProbe
 from scripts.harness_conformance.runner import run_process
 
 from nemo_gym.client import ServerClient
@@ -28,11 +28,20 @@ class McpProbe(OpenClawProbe):
     async def seed_sandbox(self) -> dict:
         return {"resources_tools": {"server_name": GRANT, "headers": {}}}
 
-    def resources_app(self, *, server_client: ServerClient | None = None) -> FastAPI:
-        from mcp.server.fastmcp import FastMCP
+    def resources_app(
+        self, *, server_client: ServerClient | None = None, sandbox_access: dict | None = None
+    ) -> FastAPI:
+        app = super().resources_app(server_client=server_client, sandbox_access=sandbox_access)
+        http_options = {"stateless_http": True, "json_response": True}
+        try:
+            from mcp.server.mcpserver import MCPServer
+        except ImportError:
+            from mcp.server.fastmcp import FastMCP
 
-        app = super().resources_app(server_client=server_client)
-        mcp = FastMCP("dataset", stateless_http=True, json_response=True)
+            mcp = FastMCP("dataset", **http_options)
+            http_options = {}
+        else:
+            mcp = MCPServer("dataset")
 
         @mcp.tool()
         def bash_command(token: str) -> str:
@@ -47,7 +56,7 @@ class McpProbe(OpenClawProbe):
         for name in ("apply_patch", "lookup", "LOOKUP"):
             mcp.add_tool(bash_command, name=name)
 
-        mcp_app = mcp.streamable_http_app()
+        mcp_app = mcp.streamable_http_app(**http_options)
         app.mount("/", mcp_app)
         app.router.lifespan_context = mcp_app.router.lifespan_context
         return app
@@ -117,7 +126,7 @@ if __name__ == "__main__":
         ]
         return result
 
-    with patch.object(episode, "_config", config), patch.object(episode, "OpenClawProbe", McpProbe):
+    with patch.object(episode, "_config", config), patch("scripts.harness_conformance.probes.OpenClawProbe", McpProbe):
         asyncio.run(
             episode.run_episode(
                 harness="openclaw", scenario_name="tool_success", directory=Path(sys.argv[1]), timeout=150

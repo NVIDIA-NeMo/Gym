@@ -6,7 +6,8 @@ Evaluate a model's chat capabilities on diverse conversational prompts. An LLM j
 
 | Benchmark | Prompts | Main differences |
 |---|---:|---|
-| `lmarena_v3` | 3,713 | Recommended. Exact human-battle opponents, equal verdict weights, `both bad` as a tie, reference-length style control. |
+| [`lmarena_v4`](../../benchmarks/lmarena_v4/README.md) | 2,328 | Recommended. Gemini 3.8 Flash judge, upper-length-only style control. |
+| `lmarena_v3` | 3,713 | Legacy/deprecated. Exact human-battle opponents, equal verdict weights, `both bad` as a tie, reference-length style control. |
 | ↳ Subset of Super3.5's difficulty level | 2,328 | `config_super35_gemini38flash_judge.yaml`; Gemini 3.8 Flash judge. |
 | ↳ Subset of Nano3.5's difficulty level | 1,371 | `config_nano35_gemini38flash_judge.yaml`; Gemini 3.8 Flash judge. |
 | `lmarena_v2` | 1,475 | Legacy/deprecated. Synthetic baselines, strong verdict weight 3, `both bad` excluded, Bradley-Terry style control. |
@@ -89,7 +90,7 @@ Each JSONL row contains:
 
 | Metric | Meaning |
 |---|---|
-| `mean/reward` | Arithmetic mean of rewards returned by Arena verification; empty responses receive zero; a failed judge call returns a masked `judge_failed` response containing the existing answer, rather than a zero-valued game. `[[BB]]` is assigned a 0.5 reward. No bootstrap is applied. |
+| `mean/reward` | Arithmetic mean of rewards returned by Arena verification; empty responses receive zero; a failed judge call, or a judge game with no verdict (output cut at its token cap, filtered, empty or without a label), returns a masked `judge_failed` response containing the existing answer, rather than a zero-valued game. `[[BB]]` is assigned a 0.5 reward. No bootstrap is applied. |
 | `win_rate_no_SC` | Raw judge score computed from valid judgments, excluding failures. |
 | `win_rate` | Style-controlled win rate. |
 | `*_ci95_lower`, `*_ci95_upper` | Bootstrap 95% confidence interval, resampling individual judge games. |
@@ -171,8 +172,8 @@ No model calls are needed:
 
 ```bash
 resources_servers/arena/.venv/bin/python resources_servers/arena/scripts/compute_rollout_scores.py \
-    results/lmarena_v3/my-model/judged.jsonl \
-    --version lmarena_v3
+    results/lmarena_v4/my-model/judged.jsonl \
+    --version lmarena_v4
 ```
 
 ## Scripts

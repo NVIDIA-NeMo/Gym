@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shlex
 import signal
@@ -29,6 +30,7 @@ import httpx  # noqa: E402
 from openai import APIStatusError  # noqa: E402
 from openai.types.responses import FunctionToolParam  # noqa: E402
 from pydantic import BaseModel, ConfigDict, create_model  # noqa: E402
+from stirrup.core.exceptions import ContextOverflowError  # noqa: E402
 from stirrup.core.models import (  # noqa: E402
     ImageContentBlock,
     Tool,
@@ -251,9 +253,15 @@ class Observer:
         self.response_ids: list[str] = []
         self.usages: list[dict[str, Any]] = []
         self.shell: LocalShell | None = None
-        # Keyed by the identity of the message Stirrup puts in the history for the call.
+        # Keyed by the identity of the message Stirrup puts in the history for the call. ``_observed`` keeps each
+        # message alive, so that the identity of one in a turn Stirrup later drops is never given to another.
         self._tools: dict[int, dict[str, Any]] = {}
+        self._observed: list[Any] = []
         self._clock_offset = time.time() - time.perf_counter()
+        # Set when a finish tool accepted a call. A finish ends the run, so an accepted one is always in the turn that
+        # was running: a stop during that turn's other calls reports that turn's reply, but not the finish's answer.
+        self.finish_names: set[str] = set()
+        self.finish_accepted = False
 
     def watch_model_calls(self, client: DynamicMaxTokensChatCompletionsClient) -> None:
         # ``_client`` is the ``openai.AsyncOpenAI`` client Stirrup's ChatCompletionsClient sends every call with.
@@ -313,6 +321,8 @@ class Observer:
             shell = self.shell
             shell.last_exit_code, shell.last_timed_out = None, False
             message = await run_tool(agent, tool_call, run_metadata)
+            if message.success and tool_call.name in self.finish_names:
+                self.finish_accepted = True
             if shell.last_timed_out:
                 status = ToolStatus.TIMEOUT
             elif not message.success or shell.last_exit_code not in (None, 0):
@@ -331,6 +341,7 @@ class Observer:
                 "timing_source": "harness",
                 "status": status,
             }
+            self._observed.append(message)
             return message
 
         agent_class.run_tool = observed_run_tool
@@ -393,6 +404,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES),
     ) as http:
         finish_names = payload["finish_tool_names"]
+        observer.finish_names = set(finish_names or [])
         task_tools = [remote_tool(spec, http) for spec in payload["tools"]]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
         shell = LocalShell(payload["workdir"], scratch)
@@ -411,9 +423,16 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             tool_response_as_user=True,
             skip_input_file_listing=True,
             min_compaction_summary_words=payload["min_compaction_summary_words"],
+            # None never summarizes (JSON carries no infinity); a payload without the key keeps Stirrup's default.
+            **(
+                {"context_summarization_cutoff": payload["context_summarization_cutoff"] or math.inf}
+                if "context_summarization_cutoff" in payload
+                else {}
+            ),
             **({"system_prompt": system_prompt} if system_prompt else {}),
         )
         observer.watch_compaction(agent)
+        turn = _RunningTurn.watch(agent)
         started = time.time()
         stop_reason = None
         model_error = None
@@ -423,9 +442,13 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             try:
                 finish_params, history, _ = await session.run(messages)
             except asyncio.CancelledError:
-                # SIGTERM from the supervisor, at the deadline or on a close: report the turns completed so far.
+                # SIGTERM from the supervisor, at the deadline, on a rollout stop or on a close: report the live
+                # conversation, which holds the turns that answered and, while a turn's tool calls run, that turn's
+                # reply, whose calls have no answers. A stop once the task has ended lands so: the call that ended the
+                # task waits for its answer until the run is over, and that call is the run's last.
                 asyncio.current_task().uncancel()
-                finish_params, history = None, _completed_turns(session, messages)
+                finish_params = None
+                history = turn.history(_completed_turns(session, messages))
                 stop_reason = _stop_reason(payload)
             except APIStatusError as error:
                 if not _rejected_by_model(error):
@@ -434,10 +457,23 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
                 finish_params, history = None, _completed_turns(session, messages)
                 stop_reason, model_error = "model_error", str(error)
                 model_error_status = error.status_code
+            except ContextOverflowError as error:
+                # With ``context_overflow_recovery`` on, Stirrup had no further completed turn to drop. The episode
+                # ends on the Model Server's own rejection, reported as the clause above reports it. A rejected
+                # compaction summary request comes after the snapshot, so the turn before it is not in the history.
+                rejection = _provider_rejection(error)
+                if rejection is None:
+                    raise
+                finish_params, history = None, _completed_turns(session, messages)
+                stop_reason, model_error = "model_error", str(rejection)
+                model_error_status = rejection.status_code
             except CompactionSummaryError as error:
                 # The policy model's own summaries were unusable; the episode is graded on the turns so far.
                 finish_params, history = None, [*_completed_turns(session, messages)[:-1], error.messages]
                 stop_reason, invalid_output = "compaction_failed", str(error)
+        if finish_params is None and stop_reason is None:
+            # Stirrup returned on its own without a finish call: the turn budget ran out. Graded like a timeout.
+            stop_reason = "max_turns"
         if model_error is not None or invalid_output is not None:
             status = InvocationStatus.FAILED
         else:
@@ -452,6 +488,8 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             "model_error": model_error,
             "model_error_status": model_error_status,
             "invalid_output": invalid_output,
+            # A stop after an accepted finish whose answer the history lacks: the answer exists but is not reported.
+            "finish_accepted": finish_params is None and observer.finish_accepted,
             **observer.report(status, history, output_items),
         }
 
@@ -462,9 +500,57 @@ def _completed_turns(session: Any, messages: list[Any]) -> list[list[Any]]:
     return [list(messages)] if state is None else [*state.full_msg_history, state.msgs]
 
 
+class _RunningTurn:
+    """Stirrup's live conversation (``step``): the messages its last policy call was sent, which Stirrup extends with
+    the turn once its tool calls have answered, and the turn's reply while those calls run.
+
+    A compaction summary is not a turn: its request is a new message list, so its reply is never kept, although it can
+    call tools, since its first attempts offer them.
+    """
+
+    def __init__(self) -> None:
+        self.messages: list[Any] | None = None
+        self.reply: Any = None
+
+    @classmethod
+    def watch(cls, agent: Any) -> _RunningTurn:
+        turn = cls()
+        step, generate = agent.step, agent._client.generate
+
+        async def recorded_step(messages: list[Any], *args: Any, **kwargs: Any) -> Any:
+            turn.messages, turn.reply = messages, None
+            result = await step(messages, *args, **kwargs)
+            turn.reply = None
+            return result
+
+        async def recorded_generate(messages: list[Any], *args: Any, **kwargs: Any) -> Any:
+            reply = await generate(messages, *args, **kwargs)
+            if messages is turn.messages:
+                turn.reply = reply
+            return reply
+
+        # On the instance, which Stirrup's session agent shares (SessionAgent.from_agent), as watch_compaction does.
+        agent.step = recorded_step
+        agent._client.generate = recorded_generate
+        return turn
+
+    def history(self, completed: list[list[Any]]) -> list[list[Any]]:
+        """``completed`` ending with the live conversation and, while its tool calls run, the running turn's reply."""
+        if self.messages is None:
+            return completed
+        return [*completed[:-1], [*self.messages, *([self.reply] if self.reply is not None else [])]]
+
+
 def _rejected_by_model(error: APIStatusError) -> bool:
     """Whether the Model Server refused the request itself (such as a context overflow), which no retry can fix."""
     return error.status_code in _REJECTION_STATUSES
+
+
+def _provider_rejection(error: BaseException | None) -> APIStatusError | None:
+    """The Model Server rejection a context overflow was raised for, found on its exception chain, or None."""
+    while error is not None and not isinstance(error, APIStatusError):
+        error = error.__cause__ or error.__context__
+    return error
 
 
 def _stop_reason(payload: dict[str, Any]) -> str:

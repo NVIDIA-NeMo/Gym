@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
@@ -32,11 +33,13 @@ from uuid import uuid4
 
 import orjson
 from aiohttp import ClientResponseError
+from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
+from nemo_gym.config.global_config import model_call_sampling_config
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletion,
@@ -81,6 +84,7 @@ from nemo_gym.models.responses_streaming import (
     validate_streaming_responses_params,
 )
 from nemo_gym.models.token_capture.config import NonGeneratingRequest, token_capture_config
+from nemo_gym.models.token_capture.harness_notes import trailing_harness_note
 from nemo_gym.models.token_capture.protocols import (
     CaptureAdmissionError,
     CaptureInputError,
@@ -97,6 +101,8 @@ from nemo_gym.models.token_capture.sink import (
 from nemo_gym.server_runtime._checkpoint.control import install_control_routes, install_participant
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
+from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingMiddleware
+from nemo_gym.server_runtime.request_handling.request_gzip import GzipRequestMiddleware
 from nemo_gym.telemetry.endpoints import traced_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.server_process import is_nemo_gym_fastapi_worker
@@ -215,6 +221,35 @@ def _plain(value: Any) -> Any:
     return value
 
 
+async def _cancel_and_wait_for_backend(backend: asyncio.Task[Any]) -> None:
+    # Disconnects cancel the enclosing AnyIO scope at every checkpoint. Protect the backend's own
+    # asynchronous teardown from that cancellation and from another cleanup owner cancelling it twice.
+    with CancelScope(shield=True):
+        if not backend.done() and not backend.cancelling():
+            backend.cancel()
+        await asyncio.gather(backend, return_exceptions=True)
+
+
+class _BackendStreamingResponse(StreamingResponse):
+    """A keepalive stream that owns the backend call its body waits for.
+
+    The body's own cleanup runs only once iteration starts. A client that disconnects after the
+    handler returns but before the first chunk would otherwise leave the call generating.
+    """
+
+    def __init__(self, content: AsyncIterator[str | bytes], *, backend: "asyncio.Task[Any]") -> None:
+        super().__init__(
+            content, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+        self.backend = backend
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _cancel_and_wait_for_backend(self.backend)
+
+
 def _orjson_dispatch_response(content: Any) -> Any:
     """Serialize a completed non-streaming model response with orjson.
 
@@ -247,6 +282,12 @@ class ModelCheckpointConfig(BaseModel):
 
 
 class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
+    gzip_max_decoded_bytes: int = Field(
+        default=256 * 1024 * 1024,
+        gt=0,
+        lt=sys.maxsize,
+        description="Maximum decoded size in bytes for a gzip-compressed request body.",
+    )
     # Exact successful routes whose responses cannot contain policy-generated content.
     token_id_capture_non_generating_requests: list[NonGeneratingRequest] = Field(default_factory=list)
     drop_hosted_tools: bool = Field(
@@ -266,6 +307,15 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "them. A backend that expresses function tools only (a vLLM chat route, for example) answers "
             "a request carrying one with 422, and the client retries the whole request. Off by default "
             "so a backend with free-form tool support keeps them."
+        ),
+    )
+    include_response_created: bool = Field(
+        default=True,
+        description=(
+            "Include the full response.created snapshot in buffered Responses SSE output. Disable for "
+            "clients that accept output-item events followed by a terminal event, to avoid echoing tools "
+            "and instructions in an initial snapshot. Applies to all Responses SSE clients of this model "
+            "server. Minimal response.created keepalive events are unaffected."
         ),
     )
     stream_keepalive_s: Optional[float] = Field(
@@ -421,6 +471,13 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         app.post("/v1/embeddings")(self.embeddings)
 
         self.setup_policy_checkpoint(app, capture_ledger)
+        # Added after policy admission and capture, so it runs before them and they see the values the provider receives.
+        sampling_config = model_call_sampling_config(self.server_client.global_config_dict)
+        app.add_middleware(
+            ModelSamplingMiddleware,
+            required=sampling_config is not None and self.config.name in sampling_config.required_model_servers,
+        )
+        app.add_middleware(GzipRequestMiddleware, max_decoded_bytes=self.config.gzip_max_decoded_bytes)
         return app
 
     def setup_policy_checkpoint(self, app: FastAPI, capture_ledger: CaptureLedger | None) -> None:
@@ -496,7 +553,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
 
             app.router.lifespan_context = lifespan_with_coordinator
             gate = link.gate
-        # Outermost of this app's middleware: a refused call must not register capture intent.
+        # Outside capture: a refused call must not register capture intent.
         app.add_middleware(PolicyAdmissionMiddleware, gate=gate)
         app.state.nemo_gym_policy_gate = gate
 
@@ -590,17 +647,15 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             # first, so a call that finishes sooner keeps the buffered events and HTTP error statuses.
             done, _ = await asyncio.wait({pending}, timeout=keepalive_s)
         except BaseException:
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
             raise
         if done:
             return await self._stream_buffered_responses(request, pending, ns_map)
-        return StreamingResponse(
+        return _BackendStreamingResponse(
             self._responses_keepalive_events(
                 request, pending, ns_map, keepalive_s, response_id, failure_log=failure_log
             ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            backend=pending,
         )
 
     async def _stream_buffered_responses(
@@ -662,9 +717,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             async for event in served.body_iterator:
                 yield _with_stream_report(event, report)
         finally:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
 
     def _streamed_responses_failure(self, exc: Exception) -> tuple[Optional[str], str]:
         """The ``(code, message)`` of the ``response.failed`` event that reports a failure after keepalives.
@@ -698,7 +751,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         )
         response_json["output"] = restore_namespace_tool_calls(response_json.get("output") or [], ns_map)
         streamed = await self._stream_served_response(
-            response_json, synthesize_responses_sse(response_json, include_created=include_created)
+            response_json,
+            synthesize_responses_sse(
+                response_json, include_created=include_created and self.config.include_response_created
+            ),
         )
         if "usage" in response_json:
             # The SSE usage reports an unknown detail count as 0; capture records Gym's own usage instead.
@@ -763,9 +819,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
             if done:
                 return await completed_stream(await pending)
         except BaseException:
-            if not pending.done():
-                pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+            await _cancel_and_wait_for_backend(pending)
             raise
 
         async def events() -> AsyncIterator[str | bytes]:
@@ -827,15 +881,9 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 if last is not None:
                     yield last
             finally:
-                if not pending.done():
-                    pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+                await _cancel_and_wait_for_backend(pending)
 
-        return StreamingResponse(
-            events(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return _BackendStreamingResponse(events(), backend=pending)
 
     async def _invoke_chat_completions(
         self, request: Request, params: NeMoGymChatCompletionCreateParamsNonStreaming
@@ -847,7 +895,16 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         # Exact prefix supply and capture share this decision.
         if current_capture_context() is not None:
             self._validate_capture_request(params)
-            request_messages = _request_messages(params)
+            note = trailing_harness_note(list(params.messages))
+            if note is not None:
+                # The harness, not the model, wrote this assistant message, and its next request drops it. The
+                # model reads it as a user message, and lineage leaves it out (see harness_notes).
+                params = params.model_copy(
+                    update={"messages": [*params.messages[:-1], {"role": "user", "content": note}]}
+                )
+                request_messages = _request_messages(params)[:-1]
+            else:
+                request_messages = _request_messages(params)
             try:
                 await resolve_parent(request_messages)
                 await register_call_intent()

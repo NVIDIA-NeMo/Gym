@@ -1,5 +1,15 @@
 # Harbor Agent for NeMo Gym
 
+> [!warning]
+> **Deprecated.** This agent is superseded by the Harbor task format, where Harbor tasks run through the Harbor
+> environment server with NeMo Gym's own sandboxed harnesses and the `harbor_oracle` agent, with no Harbor
+> dependency. The built-in benchmarks that still run through this agent (biomnibench_da, biomysterybench,
+> bixbench_hypothesis, genebench_pro, labbench2_pdf, legal_agent_bench, openthoughts_tblite and skillsbench) will be
+> migrated to the
+> [`harbor` environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor); no action is
+> needed from you yet, and they keep working as they are. New work should use the `harbor` environment server, whose
+> README links to its documentation.
+
 This agent integrates [Harbor](https://github.com/laude-institute/harbor) into NeMo Gym.
 It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and returns NeMo Gym-compatible outputs.
 
@@ -59,6 +69,7 @@ Common `harbor_environment_kwargs` for this environment:
 - `singularity_image_cache_dir`: cache directory for converted `.sif` images.
 - `singularity_force_pull`: force re-pull/re-convert the image instead of using cache.
 - `singularity_no_mount`: override/suppress selected Singularity default mounts.
+- `singularity_server_startup_timeout_sec`: seconds to wait for the container to become ready, including `setup.sh`, per start attempt (up to 3; default 60). The whole start is still bounded by the task's `build_timeout_sec` × `harbor_timeout_multiplier`.
 - `workdir`: override container working directory.
 
 Singularity does not enforce cgroups-based memory limits on most HPC clusters (no
@@ -258,10 +269,10 @@ jq -C . responses_api_agents/harbor_agent/example/example_output.jsonl | less -R
 ## Other datasets through this bridge
 
 Datasets that need their own materialization/download pipeline (rather than a
-checked-in `example/*.jsonl`) live under `environments/<name>/` and reuse this same
+checked-in `example/*.jsonl`) live in a folder of their own and reuse this same
 Harbor agent bridge — only the dataset alias in `harbor_datasets` and the
 `--environment-type`/config differ. See
-[`environments/biomnibench_da`](../../environments/biomnibench_da) for a worked
+[`benchmarks/biomnibench_da/terminus_2`](../../benchmarks/biomnibench_da/terminus_2) for a worked
 example (BiomniBench-DA data-analysis tasks): dataset download + materialization
 script, docker/singularity configs, and an LLM-judge verifier, all wired to this
 agent via `harbor_agent_import_path`/`harbor_datasets` the same way as the Quick

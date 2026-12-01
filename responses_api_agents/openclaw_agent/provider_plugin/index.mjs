@@ -12,11 +12,12 @@ function withMcpAliases({ tools, config }, reserved) {
   if (!tools.some((tool) => tool.name.includes("__"))) return tools;
   // Session plugins live outside the installation. Read metadata from the CLI's
   // own SDK so it shares the registry used to materialize the granted tools.
-  const { getPluginToolMeta } = createRequire(process.argv[1])("openclaw/plugin-sdk/agent-harness");
+  const { getPluginToolMeta } = createRequire(process.argv[1])("openclaw/plugin-sdk/agent-harness-runtime");
   const aliases = new Map();
   for (const tool of tools) {
     const mcp = getPluginToolMeta(tool)?.mcp;
     if (mcp?.operation !== "tool" || !Object.hasOwn(config.mcp.servers, mcp.serverName)) continue;
+    if (mcp.deniedBySession || mcp.excludedFromOpenClawCatalog) continue;
     const name = mcp.toolName;
     if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name)) continue;
     const key = name.toLowerCase();
@@ -43,7 +44,8 @@ export default {
         return withMcpAliases(context, reserved);
       },
       buildReplayPolicy() {
-        writeFileSync(new URL("policy.ready", import.meta.url), "nemo-gym-replay-v1\n");
+        // Newer CLIs execute a staged copy of this module in their plugin cache.
+        writeFileSync(process.env.NEMO_GYM_OPENCLAW_REPLAY_RECEIPT, "nemo-gym-replay-v1\n");
         // Matches OpenClaw's buildOpenAICompatibleReplayPolicy("openai-completions", { sanitizeToolCallIds: false,
         // dropReasoningFromHistory: false }): tool-call IDs and reasoning replay unchanged, and the
         // openai-completions turn repairs of the generic policy stay on.

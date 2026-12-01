@@ -32,6 +32,7 @@ console.log(JSON.stringify({ id: plugin.id, providers: providers.map((p) => p.id
 """
     result = subprocess.run(
         ["node", "--input-type=module", "-e", script, (tmp_path / "provider_plugin/index.mjs").as_uri()],
+        env={**os.environ, "NEMO_GYM_OPENCLAW_REPLAY_RECEIPT": str(tmp_path / PROVIDER_REPLAY_RECEIPT)},
         capture_output=True,
         text=True,
         errors="replace",
@@ -96,6 +97,7 @@ console.log(JSON.stringify({
 """
         loaded = await sandbox.exec(
             shlex.join(["node", "--input-type=module", "-e", script, f"file://{directory}/provider_plugin/index.mjs"]),
+            env={"NEMO_GYM_OPENCLAW_REPLAY_RECEIPT": f"{directory}/{PROVIDER_REPLAY_RECEIPT}"},
             timeout_s=30,
         )
         assert loaded.return_code == 0 and not loaded.error_type, loaded.stderr or loaded.stdout
