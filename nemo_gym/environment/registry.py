@@ -24,6 +24,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.global_config import CONFIG_PATHS_KEY_NAME
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
 from nemo_gym.environment.manifest import (
@@ -346,15 +347,57 @@ def discover_environments() -> Dict[str, EnvironmentEntry]:
     return environments
 
 
+def _configs_loaded_by_entries(
+    entries: Iterable[EnvironmentCatalogEntry], roots: list[Path]
+) -> frozenset[tuple[CatalogKind, Path]]:
+    """The resolved config files that environment and benchmark entries load, each with the loading entry's kind.
+
+    An entry loads its own config and every file that config lists in ``config_paths``. A relative path is found as
+    the config loader finds it, under the first of ``roots`` that has the file. Files those files list are not
+    followed.
+    """
+    loaded: set[tuple[CatalogKind, Path]] = set()
+    for entry in entries:
+        if entry.resources_server_selector is not None:
+            continue
+        loaded.add((entry.kind, entry.config_path.resolve()))
+        try:
+            raw = yaml.safe_load(entry.config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            continue
+        included = raw.get(CONFIG_PATHS_KEY_NAME) if isinstance(raw, dict) else None
+        for value in included if isinstance(included, list) else ():
+            if not isinstance(value, str):
+                continue
+            path = Path(value)
+            candidates = [path] if path.is_absolute() else [root / path for root in roots]
+            found = next((candidate for candidate in candidates if candidate.is_file()), None)
+            if found is not None:
+                loaded.add((entry.kind, found.resolve()))
+    return frozenset(loaded)
+
+
 def discover_environment_catalog() -> tuple[EnvironmentCatalogEntry, ...]:
-    """Discover manifest and legacy runnable units across all workload locations."""
+    """Discover manifest and legacy runnable units across all workload locations.
+
+    A resources server config that an environment or benchmark entry of the same kind loads is listed only as that
+    entry, whatever the entry's name. An entry of the other kind does not hide it: a benchmark that loads a server
+    config for its server leaves the config's own training sets listed.
+    """
+    roots = component_search_roots()
     entries: Dict[tuple[CatalogKind, str], EnvironmentCatalogEntry] = {}
-    for root in component_search_roots():
+    for root in roots:
         for kind, subdir in (("environment", ENVIRONMENTS_SUBDIR), ("benchmark", BENCHMARKS_SUBDIR)):
             discovered = _discover_registry_tree(root / subdir, kind, claimed=frozenset(entries))
             entries.update(discovered)
         entries.update(_discover_resource_workloads(root / RESOURCES_SERVERS_SUBDIR, claimed=frozenset(entries)))
-    return tuple(sorted(entries.values(), key=lambda entry: (entry.name.casefold(), entry.name, entry.kind)))
+    loaded = _configs_loaded_by_entries(entries.values(), roots)
+    listed = (
+        entry
+        for entry in entries.values()
+        if entry.resources_server_selector is None or (entry.kind, entry.config_path.resolve()) not in loaded
+    )
+    return tuple(sorted(listed, key=lambda entry: (entry.name.casefold(), entry.name, entry.kind)))
 
 
 # The outputs of the legacy five-example server contract. A server that has either one stays on that contract.
