@@ -119,7 +119,7 @@ class HostWorkerChannel:
 
 
 class HostWorkerLauncher:
-    """Runs each worker as a process on this machine. A debug setting: the eval's code runs on the host."""
+    """Runs each worker as a process on this machine, so the eval's code runs on the host."""
 
     def __init__(self, python: Path, run_dir: Path, *, keep_homes: bool = False) -> None:
         self._python = python
