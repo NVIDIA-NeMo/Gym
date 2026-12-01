@@ -1496,7 +1496,7 @@ the check."""
     def _hold_back_composed_agent_overrides(
         self, cli_global_config_dict: DictConfig, config_dict: DictConfig, *, selected_agent: str | None = None
     ) -> DictConfig:
-        """Take command line overrides naming an instance composition is about to create out of the dict.
+        """Take command line or env.yaml overrides naming an instance composition is about to create out of the dict.
 
         That instance does not exist yet, so merging them now would build a partial server beside it.
         Returned to be applied to the composed agent instead.
@@ -2491,17 +2491,26 @@ Pass each config with --config (it builds the list for you), e.g.:
                 )
             selected_sandbox_blocks = OmegaConf.create(OmegaConf.to_container(selected_sandbox_config, resolve=False))
 
+        # An agent override naming an instance no config file defines is addressed to one composition is about
+        # to create, so it is held back from the merge below, which has nowhere to put it, and applied there
+        # instead. env.yaml and the command line can both carry one; the command line's wins.
+        config_files_dict = OmegaConf.merge(*extra_configs, initial_global_config_dict)
+        held_dotenv_overrides = self._hold_back_composed_agent_overrides(
+            dotenv_extra_config, config_files_dict, selected_agent=selected_agent
+        )
+
         # Dot env overrides previous configs
         extra_configs_from_files = list(extra_configs)
         extra_configs.append(dotenv_extra_config)
 
         # Merge config dicts
         # global_config_dict is the last config arg here since we want command line args to override everything else.
-        # An agent override naming an instance no config defines is addressed to one composition is about to
-        # create, so it is held back from this merge, which has nowhere to put it, and applied there instead.
         loaded_config_dict = OmegaConf.merge(*extra_configs, initial_global_config_dict)
-        held_agent_overrides = self._hold_back_composed_agent_overrides(
-            cli_global_config_dict, loaded_config_dict, selected_agent=selected_agent
+        held_agent_overrides = OmegaConf.merge(
+            held_dotenv_overrides,
+            self._hold_back_composed_agent_overrides(
+                cli_global_config_dict, loaded_config_dict, selected_agent=selected_agent
+            ),
         )
         # Rebuilt rather than reused: the command line dict was trimmed after the early merge above.
         global_config_dict = OmegaConf.merge(
@@ -2541,7 +2550,8 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._hold_back_late_composed_agent_overrides(
             global_config_dict,
             held_agent_overrides,
-            [name for name in cli_global_config_dict if name not in loaded_config_dict],
+            [name for name in cli_global_config_dict if name not in loaded_config_dict]
+            + [name for name in dotenv_extra_config if name not in config_files_dict],
             selected_agent=selected_agent,
         )
 
