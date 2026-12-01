@@ -113,12 +113,15 @@ gym env start \
 `benchmarks/deepswe/nooa.yaml` runs `nooa_agent` (NOOA's BenchAgent, in sandboxed mode) on the same episode: the same
 agent sandbox, three-hour budget, episode bound and verifier as the OpenCode recipe. The agent sandbox has no network,
 so NOOA installs its runtime from an offline bundle that you build once per checkout, outside the task sandbox, on a
-host with Docker. The bundle is bound to the checkout's tracked source: build it again after any change.
+host with Docker. The bundle is bound to the checkout's tracked source: build it again after any change. Build it on
+`manylinux_2_28`, which has ready-made wheels for the current scipy and numpy and which the DeepSWE task images can
+run; the default builder image (`manylinux2014`) builds them from source.
 
 ```bash
 export NOOA_SWE_RUNTIME_WHEELHOUSE=/absolute/path/to/new-runtime-bundle
 python -m responses_api_agents.nooa_agent.offline_runtime \
-  --output "$NOOA_SWE_RUNTIME_WHEELHOUSE" --target x86_64/gnu
+  --output "$NOOA_SWE_RUNTIME_WHEELHOUSE" --target x86_64/gnu \
+  --builder-image quay.io/pypa/manylinux_2_28_x86_64:latest
 gym env start \
   --config benchmarks/deepswe/nooa.yaml \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
