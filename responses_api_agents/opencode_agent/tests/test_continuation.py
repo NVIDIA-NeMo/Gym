@@ -1204,7 +1204,10 @@ def test_missing_native_step_diagnostics_survive_http_close(setup, tmp_path):
         request = start(client)
         assert activate(client, 1).status_code == 200
         receipt = close(client, request)
-        assert receipt["trajectory"]["turns"] == []
+        (turn,) = receipt["trajectory"]["turns"]
+        assert turn["source_message_id"] == "a0"
+        assert turn["model_calls"] == []
+        assert turn["step_count"] == 0
         gap = next(gap for gap in receipt["trajectory"]["gaps"] if gap["code"] == "turns_unavailable")
         native, lifecycle = gap["detail"].split("; capture_lifecycle=")
         metadata = json.loads(native.split("; native_capture_diagnostics=")[1])

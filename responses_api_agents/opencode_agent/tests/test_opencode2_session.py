@@ -61,6 +61,33 @@ def opencode2(setup):  # noqa: F811
         yield agent, sandbox
 
 
+async def test_capture_routes_opencode2_through_id_observing_relay(opencode2):
+    from omegaconf import OmegaConf
+
+    agent, sandbox = opencode2
+    agent.server_client.global_config_dict = OmegaConf.merge(
+        agent.server_client.global_config_dict,
+        {
+            "token_id_capture": {
+                "enabled": True,
+                "all_agents": True,
+                "external_staging": True,
+                "rebuild_response": False,
+            },
+        },
+    )
+    record(sandbox)
+    await episode(agent, sandbox)
+    params, config = launch_config(sandbox)
+    assert config["providers"][opencode2_config.PROVIDER]["settings"]["baseURL"] == (
+        f"http://127.0.0.1:{agent.config.sandbox_model_relay_port}/v1"
+    )
+    script = next(value for name, value in sandbox.files.items() if name.endswith("/params.sh"))
+    assert "MODEL_RELAY_COMMAND_ENV=" in script and "NEMO_GYM_REPLY_IDS_FILE=" in script
+    assert f"{sandbox.directory}/reply_ids.mjs" in sandbox.files
+    assert f"{sandbox.directory}/model_relay.mjs" in sandbox.files
+
+
 async def test_a_session_installs_the_pinned_release_and_runs_opencode_2_standalone(opencode2):
     agent, sandbox = opencode2
     events = record(sandbox)

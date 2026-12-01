@@ -264,6 +264,8 @@ class OpenCodeSandboxSession(AgentSessionState):
     restored: dict[str, JsonValue] | None = None
     keeps_processes: bool = False
     relay_gen: int = 0
+    reply_receipts: list[dict[str, object]] = field(default_factory=list)
+    terminal_response_id: str | None = None
     adoption: RestoredLaunch | None = None
     # The restored launch had ended before the re-bind checked it: its take-over only collects what it left.
     adoption_ended: bool = False
@@ -633,7 +635,14 @@ class OpenCodeSandboxSession(AgentSessionState):
                     f"{self.persistent_directory}/{MODEL_RELAY_SCRIPT.name}",
                 ],
                 # The relay's process alone: OpenCode itself would start as Bun with it.
-                "MODEL_RELAY_COMMAND_ENV": RELAY_RUNTIME_ENV,
+                "MODEL_RELAY_COMMAND_ENV": [
+                    *RELAY_RUNTIME_ENV,
+                    *(
+                        [f"NEMO_GYM_REPLY_IDS_FILE={self.persistent_directory}/reply-ids.jsonl"]
+                        if self.opencode2 and payload.get("reply_ids")
+                        else []
+                    ),
+                ],
                 "MODEL_RELAY_FALLBACK_ENV": relay["fallback_env"],
             }
         await upload_text(self.session.sandbox, path=f"{directory}/params.sh", text=shell_assignments(params))
@@ -851,6 +860,12 @@ class OpenCodeSandboxSession(AgentSessionState):
             self.activation_log = await self.read_text("stdout.jsonl")
         except Exception:
             LOG.warning("OpenCode event log unavailable", exc_info=True)
+        try:
+            text = await read_text(self.session.sandbox, path=f"{self.persistent_directory}/reply-ids.jsonl")
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+            self.reply_receipts = [row for row in rows if isinstance(row, dict)]
+        except Exception:
+            pass  # No ID receipt: keep ordinary rendering and unresolved turn evidence.
         try:
             trajectory = TrajectoryRecord(
                 task_id=self.request.task_id.task_id, rollout_id=self.request.episode_id.capture_key

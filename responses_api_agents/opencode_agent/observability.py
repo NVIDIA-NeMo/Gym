@@ -7,6 +7,7 @@ import json
 import math
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from sqlite3 import Row
 from typing import Any, NamedTuple
 
@@ -91,6 +92,14 @@ def split_gym_reasoning(text: str) -> tuple[str | None, str]:
     return match.group(1), text[match.end() :].lstrip()
 
 
+def _is_compaction_summary(info: Mapping[str, Any]) -> bool:
+    """Whether an exported assistant message is a compaction summary.
+
+    OpenCode 1.17 marks a summary ``summary: true`` and names ``compaction`` as its agent; either marker is enough.
+    """
+    return info.get("summary") is True or info.get("agent") == "compaction"
+
+
 def append_opencode_turns(
     trajectory: TrajectoryRecord,
     session_ids: set[str],
@@ -105,7 +114,9 @@ def append_opencode_turns(
 
     OpenCode also persists assistant messages for user shell commands and subtask
     bookkeeping. Only the model processor writes step-start/step-finish parts.
-    A saved user message is not the full provider request, so question stays unset.
+    A missing step leaves a gap. When a model server is configured, its request label
+    can still identify a retained assistant reply. A saved user message omits the full
+    provider request, so question stays unset.
     step_count counts persisted step-finish events cumulatively within the session.
     With ``gym_reasoning``, the reasoning block a Gym Model Server reply's text
     starts with becomes the turn's reasoning rather than answer text.
@@ -136,7 +147,7 @@ def append_opencode_turns(
         if message.get("role") != "assistant":
             unavailable.add(message_id)
             continue
-        if message.get("summary") is True:
+        if _is_compaction_summary(message):
             continue
         message_parts = parts[message_id]
         types = {part.get("type") for _, part in message_parts if isinstance(part.get("type"), str)}
@@ -150,9 +161,13 @@ def append_opencode_turns(
                 bool(parent_parts) and all(part.get("synthetic") is True for _, part in parent_parts)
             )
             # A pre-stream error or missing provider steps does not establish an empty response.
-            if not synthetic_parent:
-                unavailable.add(message_id)
-            continue
+            if synthetic_parent:
+                continue
+            unavailable.add(message_id)
+            # A persisted assistant reply can outlive its step markers. Keep its identity
+            # for a serving-side join; without that witness the turn stays unresolved.
+            if model_ref is None or not types.intersection({"text", "reasoning", "tool"}):
+                continue
         turn_counts[session_id] += 1
         step_counts[session_id] += sum(part.get("type") == "step-finish" for _, part in message_parts)
         opencode_time = message.get("time") if isinstance(message.get("time"), dict) else {}
