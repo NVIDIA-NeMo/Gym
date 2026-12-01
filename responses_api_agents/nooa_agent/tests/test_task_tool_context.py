@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from nooa import Agent
 from nooa.agentdoc import doc
 from nooa_bench.bench_agent import BenchAgent
 
@@ -289,3 +290,38 @@ async def test_a_caller_that_gives_up_while_the_session_opens_does_not_cancel_it
     await held.close()
     assert held._holder.done() and held._holder.exception() is None
     await held.close()
+
+
+class LabelledAgent(Agent):
+    """An agent whose constructor assigns a field the class does not declare."""
+
+    def __init__(self, *, llm: Any) -> None:
+        super().__init__(llm=llm)
+        self.call_counter = "the agent's own value"
+
+    async def analyze(self, text: str) -> str:
+        """Answer the question."""
+        ...
+
+
+@pytest.mark.parametrize("attribute, collides", [("call_counter", True), ("other_counter", False)])
+async def test_a_field_the_constructor_assigns_cannot_hide_a_task_server(tmp_path, attribute, collides):
+    runner, calls = policy_runner(ResourceUsingAgent)
+    runner._agent_class = LabelledAgent
+    # The seed checks the class, which declares neither name.
+    server = counter(tmp_path).model_copy(update={"attribute": attribute})
+    assert task_mcp_servers({"mcp_servers": [{"name": attribute, "url": "http://sidecar:1/mcp"}]}, LabelledAgent)
+    run = runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="question"),
+            model_url_path="/v1/responses",
+            task_mcp_servers=[server],
+        )
+    )
+    if collides:
+        with pytest.raises(ValueError, match="'call_counter' conflicts with the task's MCP server"):
+            await run
+        assert not calls
+    else:
+        assert (await run).return_value == "done"
+        assert calls

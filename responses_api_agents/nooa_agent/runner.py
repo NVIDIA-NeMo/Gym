@@ -49,6 +49,7 @@ from responses_api_agents.nooa_agent.task_tools import (
     close_task_tools,
     name_task_skills,
     open_task_tools,
+    validate_task_tool_bindings,
 )
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason, cleanup_errors, policy_termination
 
@@ -204,6 +205,7 @@ class InProcessNOOARunner:
         )
         agent = agent_class(llm=llm, **copy.deepcopy(self._invocation.init_kwargs))
         validate_agent_resource_method_bindings(agent)
+        validate_task_tool_bindings(agent, task_tools)
         name_task_skills(agent, request.task_skills_dir)
 
         termination_reason = None
