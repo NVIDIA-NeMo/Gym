@@ -39,7 +39,7 @@ from openai import (
     DefaultAsyncHttpxClient,
     Timeout,
 )
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from verifiers.clients import NeMoRLChatCompletionsClient
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
@@ -69,6 +69,7 @@ from nemo_gym.core import (
     OutcomeAction,
     StageOutcomePolicyConfig,
     accumulate_response_usage,
+    applied_outcome_fields,
     choose_stage_outcome,
     current_model_sampling_segment,
     failure_report_for,
@@ -76,6 +77,7 @@ from nemo_gym.core import (
     rebuild_failure,
     sdk_error_details,
 )
+from nemo_gym.core.outcome_policy import declare_action_kind
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyResponse,
@@ -580,6 +582,15 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
     model_server: ModelServerRef
     outcome_policy: StageOutcomePolicyConfig = Field(default_factory=_default_outcome_policy)
     model_name: str = Field(default="", description="Model name")
+
+    @model_validator(mode="before")
+    @classmethod
+    def declare_masked_metric_kinds(cls, data: object) -> object:
+        """Let outcome_policy action rules name a masked metric's kind, such as verifiers_agent:requester_failed."""
+        if isinstance(data, Mapping):
+            for metric in data.get("mask_sample_metrics") or ():
+                declare_action_kind(f"verifiers_agent:{metric}")
+        return data
 
     @field_validator("outcome_policy", mode="before")
     @classmethod
@@ -1088,11 +1099,16 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
                 }
             elif failed:
                 # namespaced kind ('<server>:<kind>'): the metric name says which environment failure it was
+                kind = f"verifiers_agent:{failed[0]}"
                 row = {
                     "mask_sample": True,
-                    "failure_kind": f"verifiers_agent:{failed[0]}",
+                    "failure_kind": kind,
                     "failure_reason": f"environment reported {', '.join(failed)}",
                 }
+                # Only a kind the policy names gets an action, so rollout recovery reruns it (e.g. requester_failed).
+                agent_rules = self.config.outcome_policy.by_stage.get("agent")
+                if agent_rules is not None and kind in agent_rules.by_failure_kind:
+                    row |= applied_outcome_fields(failure_kind=kind, stage="agent", config=self.config.outcome_policy)
             return VerifiersAgentVerifyResponse(
                 ng_trajectory=resp.ng_trajectory,
                 ng_agent_observations=resp.ng_agent_observations,

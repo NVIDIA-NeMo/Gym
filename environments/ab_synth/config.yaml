@@ -28,6 +28,15 @@ ab_synth:
       # A rollout whose requester failed, or whose row cannot be run, is returned with mask_sample=true, so its reward is
       # not counted.
       mask_sample_metrics: [requester_failed, env_row_invalid]
+      # A requester outage is retried by rollout recovery; an invalid row stays masked.
+      outcome_policy:
+        classification:
+          by_failure_kind:
+            verifiers_agent:requester_failed: evaluation
+        by_stage:
+          agent:
+            by_failure_kind:
+              verifiers_agent:requester_failed: retry
       group_size: 1
       max_concurrent_generation: -1
       max_concurrent_scoring: -1

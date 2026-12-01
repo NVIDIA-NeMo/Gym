@@ -812,6 +812,21 @@ class TestMaskSampleMetrics:
         assert self._run({"requester_failed": 1.0})["mask_sample"] is False
         assert self._run({"requester_failed": 0.0}, mask_sample_metrics=["requester_failed"])["mask_sample"] is False
 
+    def test_a_metric_the_policy_names_is_retried_and_the_others_stay_masked(self) -> None:
+        overrides = {
+            "mask_sample_metrics": ["requester_failed", "env_row_invalid"],
+            "outcome_policy": {
+                "classification": {"by_failure_kind": {"verifiers_agent:requester_failed": "evaluation"}},
+                "by_stage": {"agent": {"by_failure_kind": {"verifiers_agent:requester_failed": "retry"}}},
+            },
+        }
+        retried = self._run({"requester_failed": 1.0}, **overrides)
+        assert retried["mask_sample"] is True
+        assert retried["failure_outcome_action"] == "retry"
+        masked = self._run({"env_row_invalid": 1.0}, **overrides)
+        assert masked["mask_sample"] is True
+        assert "failure_outcome_action" not in masked
+
 
 class TestSharedClientTraceContext:
     """The cached policy client is shared across rollouts, so its base URL must not name a span.
