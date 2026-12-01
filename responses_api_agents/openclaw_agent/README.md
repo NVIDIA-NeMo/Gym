@@ -347,7 +347,10 @@ starts; OpenClaw then logs `failed to start server "<grant>"` and runs on withou
 from the run's stderr: a required grant fails the activation with HTTP 502, and an optional one is reported as an
 `mcp_server_skipped` gap. A probe failure in a 502 or a gap names only the error kind, an HTTP status, a bootstrap
 class (such as a missing executable) and the configured server's URL origin; the probe's own output, which can
-echo server responses, stays in its files in the session directory. OpenClaw's internal `gateway`
+echo server responses, stays in its files in the session directory. Either 502 carries a failure report that
+selects a harness failure of kind `agent_route_failed` at stage `agent`, with the operation `openclaw.mcp_probe` for
+a server that failed its probe and `openclaw.mcp_startup` for one that failed when the agent started; a failure of
+the sandbox provider below a probe is linked as its cause. OpenClaw's internal `gateway`
 exec host refers to the embedded CLI process inside the borrowed sandbox.
 
 Sandbox request support is deliberately explicit:

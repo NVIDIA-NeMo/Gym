@@ -6,14 +6,17 @@ import json
 import os
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from environment_servers.harbor.app import HarborEnvironmentServer
 from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.core import FailureEvent, FailureHeader, NgFailureEvent, rebuild_failure
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.sandbox import SandboxExecResult
+from responses_api_agents.openclaw_agent.app import OpenClawAgent
 from responses_api_agents.openclaw_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers, task_skill_names
 from responses_api_agents.openclaw_agent.tests.test_mcp_grants import grant, install_probe_fake
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
@@ -217,17 +220,110 @@ def test_a_task_server_granted_as_optional_must_still_connect(setup):  # noqa: F
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
 
+def _client(agent) -> TestClient:
+    """The agent's routes behind the server's failure middleware, so a reply carries its failure report."""
+    webserver = agent.setup_webserver()
+    agent.setup_exception_middleware(webserver)
+    return TestClient(webserver, raise_server_exceptions=False)
+
+
+def _selected_failure(reply) -> FailureEvent:
+    """The event a reply's failure report selects as its cause, as the caller's client rebuilds it."""
+    report = FailureHeader.decode(reply.headers)
+    assert report is not None and report.failure_id is not None, reply.headers
+    assert rebuild_failure(report).event_id == report.failure_id
+    return report.events[report.failure_id]
+
+
 def test_a_task_server_that_does_not_connect_stops_the_run_before_the_model(setup):  # noqa: F811
     agent, sandbox = setup
     declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
     install_probe_fake(sandbox, {"playwright"}, "diagnostic")
-    with TestClient(agent.setup_webserver()) as client:
+    with _client(agent) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert result.status_code == 502
         assert "playwright" in result.json()["detail"]
         sandbox.launch.assert_not_awaited()
+        # The reply names the harness operation that stopped the activation, apart from another gateway error.
+        failure = _selected_failure(result)
+        assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
+            "harness",
+            "agent_route_failed",
+            "agent",
+            "openclaw.mcp_probe",
+        )
+        assert failure.failure_reason == result.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_a_task_server_that_fails_to_start_in_the_agent_run_names_that_operation(setup):  # noqa: F811
+    """OpenClaw logs a server that fails at agent startup, runs on without its tools and exits 0."""
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
+    install_probe_fake(sandbox, set(), "diagnostic")
+    wait_exit = sandbox.wait_exit
+
+    async def run_without_the_server():
+        result = await wait_exit()
+        sandbox.files[f"{sandbox.directory}/stderr.log"] = (
+            'bundle-mcp: failed to start server "playwright" (http://playwright-mcp:3080/sse)\n'
+        )
+        return result
+
+    sandbox.wait_exit = run_without_the_server
+    with _client(agent) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 502
+        assert result.json()["detail"] == "Required Gym MCP tools did not connect in the agent run: playwright"
+        sandbox.launch.assert_awaited_once()
+        failure = _selected_failure(result)
+        assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
+            "harness",
+            "agent_route_failed",
+            "agent",
+            "openclaw.mcp_startup",
+        )
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_a_task_server_that_connects_reports_no_failure(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
+    install_probe_fake(sandbox, set(), "diagnostic")
+    with _client(agent) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        assert FailureHeader.decode(result.headers) is None
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_a_provider_failure_below_the_probe_stays_the_cause(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
+    provider = NgFailureEvent(
+        boundary="sandbox", failure_kind="provider_unavailable", failure_reason="the sandbox did not answer"
+    )
+    lost = SandboxExecResult(stdout=None, stderr=str(provider), return_code=-1, error_type="sandbox")
+    with (
+        patch.object(OpenClawAgent, "_run_mcp_probe", AsyncMock(return_value=(lost, provider))),
+        _client(agent) as client,
+    ):
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 502
+        failure = _selected_failure(result)
+        assert failure.operation == "openclaw.mcp_probe"
+        # The provider's own event, under its original ID, is what the harness failure is caused by.
+        assert failure.cause_id == provider.event_id
+        cause = FailureHeader.decode(result.headers).events[provider.event_id]
+        assert (cause.boundary, cause.failure_kind) == ("sandbox", "provider_unavailable")
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
 

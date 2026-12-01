@@ -62,6 +62,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
@@ -630,6 +631,26 @@ def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedE
     refusal.headers = FailureHeader.encode(failure_report_for(failure))
     refusal.__cause__ = failure
     return refusal
+
+
+def _required_mcp_failure(operation: str, detail: str, cause: BaseException | None = None) -> HTTPException:
+    """The 502 for a required MCP server that did not connect, naming the harness operation that failed.
+
+    FastAPI answers it inside the route, so the reply carries the failure report itself, with the harness failure
+    selected. A reader of the reply, or of the failure events saved from it, can then tell this activation from
+    another gateway error. ``cause`` is a failure from below the operation, such as the sandbox provider's.
+    """
+    failure = NgFailureEvent(
+        boundary="harness",
+        failure_kind=AGENT_ROUTE_FAILED,
+        failure_reason=detail,
+        operation=operation,
+        stage="agent",
+    )
+    failure.__cause__ = cause
+    error = HTTPException(502, detail, headers=FailureHeader.encode(failure_report_for(failure)))
+    error.__cause__ = failure
+    return error
 
 
 # Gym's model server already retries upstream rate limits and errors, so sandbox sessions keep the two same-model
@@ -1264,8 +1285,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # Runtime and cleanup failures must not become gradable model outcomes.
             raise HTTPException(502, response.error.message)
         if lost_required := [name for name in lost if name in required_grants]:
-            raise HTTPException(
-                502, "Required Gym MCP tools did not connect in the agent run: " + ", ".join(lost_required)
+            raise _required_mcp_failure(
+                "openclaw.mcp_startup",
+                "Required Gym MCP tools did not connect in the agent run: " + ", ".join(lost_required),
             )
         response.metadata = {**(response.metadata or {}), AGENT_TIMEOUT_METADATA_KEY: str(timeout)}
         return response
@@ -1332,14 +1354,18 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         )
         gaps = []
         missing = []
+        cause: Exception | None = None
         for index, name in enumerate(list(servers)):
-            result = await self._run_mcp_probe(state, payload, name, index=index, timeout=timeout)
+            result, error = await self._run_mcp_probe(state, payload, name, index=index, timeout=timeout)
             problem = _mcp_probe_problem(name, result, url=servers[name].get("url"))
             if problem is None:
                 continue
             detail = f"{name}: {problem}"
             if name in required:
                 missing.append(detail)
+                if cause is None and error is not None and failure_report_for(error).failure_id is not None:
+                    # A Gym failure below the probe, such as the sandbox provider's, stays the reported cause.
+                    cause = error
             else:
                 del servers[name]
                 gaps.append(ObservationGap(code="mcp_server_skipped", detail=detail))
@@ -1348,17 +1374,20 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source=OPENCLAW_OBSERVATION_SOURCE, gaps=[ObservationGap(code="agent_activation_interrupted"), *gaps]
             )
-            raise HTTPException(502, "Required Gym MCP tools could not be initialized: " + "; ".join(missing))
+            raise _required_mcp_failure(
+                "openclaw.mcp_probe", "Required Gym MCP tools could not be initialized: " + "; ".join(missing), cause
+            )
         return gaps
 
     async def _run_mcp_probe(
         self, state: OpenClawSandboxSession, payload: dict[str, Any], name: str, *, index: int, timeout: float
-    ) -> SandboxExecResult:
+    ) -> tuple[SandboxExecResult, Exception | None]:
         """Run one ``openclaw mcp probe`` under its own supervisor and receipt, beside the agent run's.
 
         A provider timeout may stop only the local client (Docker does), so the supervisor bounds the probe inside
         the sandbox and stops it on timeout, cancellation and close. The probe's result counts only once its
-        termination is confirmed; until then ``state.probe`` keeps it for close to stop.
+        termination is confirmed; until then ``state.probe`` keeps it for close to stop. Returned with the result is
+        the error that kept the probe from running to its end, if one did.
         """
         probe = SandboxSession(
             sandbox=state.session.sandbox,
@@ -1411,18 +1440,20 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         state.probe = None
         receipt = probe.cleanup or {}
         if receipt.get("timed_out") or isinstance(error, TimeoutError):
-            return SandboxExecResult(
+            timed_out = SandboxExecResult(
                 stdout=None, stderr=f"probe exceeded {timeout:g} s", return_code=-1, error_type="timeout"
             )
+            return timed_out, error
         if error is not None:
-            return SandboxExecResult(stdout=None, stderr=str(error), return_code=-1, error_type="sandbox")
+            return SandboxExecResult(stdout=None, stderr=str(error), return_code=-1, error_type="sandbox"), error
         return_code = receipt.get("return_code")
-        return SandboxExecResult(
+        completed = SandboxExecResult(
             stdout=output.get("stdout.log"),
             stderr=output.get("stderr.log") or output.get(OUTPUT_LOG_FILE),
             return_code=return_code if type(return_code) is int else -1,
             error_type=None,
         )
+        return completed, None
 
     async def _collect_sandbox_response(
         self,
