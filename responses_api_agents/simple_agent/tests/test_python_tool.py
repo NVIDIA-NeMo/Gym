@@ -45,7 +45,7 @@ MATH_BUILTINS = [
 @asynccontextmanager
 async def _tools(tmp_path: Path, **config: Any) -> AsyncIterator[PythonTools]:
     spec = PythonToolSpec(
-        config=PythonToolConfig(**config), python=sys.executable, worker=WORKER, workdir=str(tmp_path)
+        config=PythonToolConfig(type="python", **config), python=sys.executable, worker=WORKER, workdir=str(tmp_path)
     )
     tools = PythonTools({"execute_python": spec})
     try:
@@ -316,4 +316,4 @@ async def test_answer_runs_its_own_tools_and_answers_unknown_names_only_without_
 )
 def test_a_config_that_cannot_build_the_namespace_is_refused(config: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        PythonToolConfig(**config)
+        PythonToolConfig(type="python", **config)

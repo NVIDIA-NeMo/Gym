@@ -200,11 +200,11 @@ class SimpleAgentContext(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    python_tools: list[str] = Field(
+    tools: list[str] = Field(
         default_factory=list,
         description=(
-            "The Python tools, by name in the agent's python_tools, that this task opts into. The model calls each "
-            "by the same name, and it runs in the agent's sandbox, never on a host."
+            "The tools, by name in the agent's tools, that this task opts into. The model calls each by the same "
+            "name, and it runs in the agent's sandbox, never on a host."
         ),
     )
 
@@ -237,8 +237,8 @@ class SimpleAgentSessionState(AgentSessionState):
     # host and port as that sandbox reaches them.
     sandbox_loop: "SandboxLoop | None" = None
     model_server_endpoint: tuple[str, int] | None = None
-    # The Python tools the task opted into, by name; the sandbox seed fills in where each one's files are.
-    python_tools: dict[str, PythonToolConfig] = field(default_factory=dict)
+    # The tools the task opted into, by name; the sandbox seed fills in where each one's files are.
+    tools: dict[str, PythonToolConfig] = field(default_factory=dict)
     python_tool_specs: dict[str, PythonToolSpec] = field(default_factory=dict)
 
 
@@ -305,13 +305,14 @@ class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
         allow_inf_nan=False,
         description="How long one activation of a sandboxed agent loop may run.",
     )
-    python_tools: dict[str, PythonToolConfig] = Field(
+    tools: dict[str, PythonToolConfig] = Field(
         default_factory=dict,
         description=(
-            "Python tools a task can opt into by name in its agent_context. Each runs the model's code in a Python "
-            "worker beside the agent loop, in the sandbox the environment lends, and keeps its names between the "
-            "calls of one activation. A seed whose task opts into one must lend a sandbox, and the request must offer "
-            "the tool to the model under its name here."
+            "Tools that run beside the agent loop, in the sandbox the environment lends, which a task opts into by "
+            "name in its agent_context. Each one's type is its kind. type: python, the only kind so far, runs the "
+            "model's code in a Python worker that keeps its names between the calls of one activation. A seed whose "
+            "task opts into a tool must lend a sandbox, and the request must offer the tool to the model under its "
+            "name here."
         ),
     )
 
@@ -502,9 +503,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state.model_server_endpoint = (model_host, model_port)
         try:
             await state.sandbox_loop.install(timeout=self.config.sandbox_install_timeout_seconds)
-            if state.python_tools:
+            if state.tools:
                 state.python_tool_specs = await state.sandbox_loop.install_python_tools(
-                    state.python_tools, timeout=self.config.sandbox_install_timeout_seconds
+                    state.tools, timeout=self.config.sandbox_install_timeout_seconds
                 )
         except BaseException as error:
             try:
@@ -539,19 +540,19 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             request=body,
             tool_access=direct_access,
             resources_cookies=dict(direct_access.cookies) if direct_access is not None else None,
-            python_tools=self._opted_in_python_tools(body),
+            tools=self._opted_in_tools(body),
         )
 
-    def _opted_in_python_tools(self, body: AgentSeedSessionRequest) -> dict[str, PythonToolConfig]:
-        """The Python tools the seed's task opts into, by name; refuse one this agent does not define or cannot run."""
+    def _opted_in_tools(self, body: AgentSeedSessionRequest) -> dict[str, PythonToolConfig]:
+        """The tools the seed's task opts into, by name; refuse one this agent does not define or cannot run."""
         # A subclass may declare its own context model, without the key.
-        names = getattr(self.parse_agent_context(body), "python_tools", None)
+        names = getattr(self.parse_agent_context(body), "tools", None)
         if not names:
             return {}
         # Imported here, like the sandbox runtime's other helpers: a task that opts into a tool always lends a sandbox.
-        from responses_api_agents.simple_agent.sandbox import opted_in_python_tools
+        from responses_api_agents.simple_agent.sandbox import opted_in_tools
 
-        return opted_in_python_tools(names, self.config.python_tools, lends_sandbox=body.sandbox_access is not None)
+        return opted_in_tools(names, self.config.tools, lends_sandbox=body.sandbox_access is not None)
 
     async def export_agent_sessions(
         self, session_keys: list[str], *, checkpoint_id: str
@@ -1219,10 +1220,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 "Simple Agent execute_tools=false is supported only for agent-session requests; "
                 "seed an agent session before calling /v1/responses"
             )
-        if state is None and self.config.python_tools:
-            from responses_api_agents.simple_agent.sandbox import refuse_python_tools_without_session
+        if state is None and self.config.tools:
+            from responses_api_agents.simple_agent.sandbox import refuse_tools_without_session
 
-            refuse_python_tools_without_session(body, defined=self.config.python_tools)
+            refuse_tools_without_session(body, defined=self.config.tools)
         participant = self.checkpoint_participant
         target = self._activation_target(state, rollout_id)
         index = None
@@ -1342,13 +1343,13 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
         """Create a session activation's episode. A subclass whose task context lives in its session state, such as
         a document to put in the request, overrides this; the agent loop stays ``_create_episode``'s."""
-        if state.python_tools or self.config.python_tools:
-            from responses_api_agents.simple_agent.sandbox import check_python_tools_offered
+        if state.tools or self.config.tools:
+            from responses_api_agents.simple_agent.sandbox import check_tools_offered
 
-            check_python_tools_offered(
+            check_tools_offered(
                 body,
-                opted_in=state.python_tools,
-                defined=self.config.python_tools,
+                opted_in=state.tools,
+                defined=self.config.tools,
                 granted=state.tool_access is not None,
             )
         if state.sandbox_loop is not None:

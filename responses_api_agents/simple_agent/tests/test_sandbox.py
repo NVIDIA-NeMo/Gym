@@ -18,6 +18,7 @@ import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
 from packaging.requirements import Requirement
+from pydantic import ValidationError
 
 from nemo_gym.agents import AgentSeedRejectedError, AgentSeedSessionRequest, check_agent_seed_rejected
 from nemo_gym.client import ServerClient
@@ -765,15 +766,16 @@ def test_the_model_servers_address_must_name_a_host_and_a_port() -> None:
         sandbox_module.model_server_endpoint("http://10.0.0.5")
 
 
-# Python tools: a task opts into them by name, and only the sandboxed loop runs them.
+# Tools: a task opts into them by name, and only the sandboxed loop runs them.
 
 PYTHON_TOOL = PythonToolConfig(
+    type="python",
     timeout_seconds=5,
     requirements=["numpy==2.5.5"],
     preload={"np": "numpy"},
     builtins=["print", "__import__"],
 )
-OPTS_INTO_PYTHON = AgentContext(values={"python_tools": ["execute_python"]})
+OPTS_INTO_PYTHON = AgentContext(values={"tools": ["execute_python"]})
 EXECUTE_PYTHON = {
     "type": "function",
     "name": "execute_python",
@@ -801,8 +803,16 @@ def _function_call(code: str) -> dict[str, Any]:
     return reply
 
 
+@pytest.mark.parametrize("tool", [{"preload": {"m": "math"}}, {"type": "javascript", "preload": {"m": "math"}}])
+def test_a_tool_whose_type_is_missing_or_unknown_is_refused(tool: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="type"):
+        _config(tools={"execute_python": tool})
+    # The same tool with the one kind there is loads.
+    assert _config(tools={"execute_python": {**tool, "type": "python"}}).tools["execute_python"].type == "python"
+
+
 def test_a_task_that_opts_into_a_python_tool_needs_a_lent_sandbox() -> None:
-    agent = SimpleAgent(config=_config(python_tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
 
     detail = check_agent_seed_rejected(agent.setup_webserver(), _seed(agent_context=OPTS_INTO_PYTHON))
 
@@ -820,10 +830,10 @@ def test_a_task_that_opts_into_an_undefined_python_tool_is_refused() -> None:
 
 
 def test_a_task_that_opts_into_no_python_tool_gets_none() -> None:
-    agent = SimpleAgent(config=_config(python_tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
 
-    assert agent._new_session_state(_seed()).python_tools == {}
-    assert agent._new_session_state(_seed(agent_context=AgentContext(values={"python_tools": []}))).python_tools == {}
+    assert agent._new_session_state(_seed()).tools == {}
+    assert agent._new_session_state(_seed(agent_context=AgentContext(values={"tools": []}))).tools == {}
 
 
 async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stages_them_for_the_loop(
@@ -847,7 +857,7 @@ async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stage
     )
     monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", lambda access: _resolved(sandbox))
     agent = SimpleAgent(
-        config=_config(python_tools={"execute_python": PYTHON_TOOL, "unused": PythonToolConfig()}),
+        config=_config(tools={"execute_python": PYTHON_TOOL, "unused": PythonToolConfig(type="python")}),
         server_client=_client(1),
     )
 
@@ -927,7 +937,7 @@ async def test_a_seed_whose_python_tool_install_fails_releases_the_borrowed_sand
         lambda name, require_reachable: "http://10.0.0.5:8000",
     )
     monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", lambda access: _resolved(_FakeSandbox()))
-    agent = SimpleAgent(config=_config(python_tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
 
     with pytest.raises(RuntimeError, match="upload failed"):
         await agent._seed_agent_session_state(_seed(sandbox_access=ACCESS, agent_context=OPTS_INTO_PYTHON))
@@ -939,7 +949,9 @@ async def test_a_tool_without_requirements_runs_on_the_loops_runtime(installed_r
     sandbox = _FakeSandbox()
     loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
 
-    specs = await loop.install_python_tools({"calc": PythonToolConfig(preload={"m": "math"})}, timeout=60)
+    specs = await loop.install_python_tools(
+        {"calc": PythonToolConfig(type="python", preload={"m": "math"})}, timeout=60
+    )
 
     assert specs["calc"].python == sandbox_module.RUNTIME.python
     assert sandbox.commands == [f"{sandbox_module.RUNTIME.python} -I -c 'import math'"]
@@ -949,7 +961,7 @@ async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: P
     """The model calls execute_python; the runner answers from a real worker, never from a Resources Server."""
     worker = Path(sandbox_module.__file__).with_name("python_tool_worker.py")
     spec = PythonToolSpec(
-        config=PythonToolConfig(preload={"m": "math"}),
+        config=PythonToolConfig(type="python", preload={"m": "math"}),
         python=sys.executable,
         worker=str(worker),
         workdir=str(tmp_path),
@@ -968,7 +980,7 @@ async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: P
             resources_cookies=None,
             sandbox_loop=loop,
             model_server_endpoint=("127.0.0.1", port),
-            python_tools={"execute_python": spec.config},
+            tools={"execute_python": spec.config},
             python_tool_specs={"execute_python": spec},
         )
         response, trajectory, _, _ = await agent._create_session_episode(
@@ -990,7 +1002,9 @@ async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: P
 async def test_a_python_tool_session_answers_a_call_to_an_unknown_tool_as_resources_did(tmp_path: Path) -> None:
     """The model calls a tool name it was never offered: it sees a 404's reply, as before, and the turn goes on."""
     worker = Path(sandbox_module.__file__).with_name("python_tool_worker.py")
-    spec = PythonToolSpec(config=PythonToolConfig(), python=sys.executable, worker=str(worker), workdir=str(tmp_path))
+    spec = PythonToolSpec(
+        config=PythonToolConfig(type="python"), python=sys.executable, worker=str(worker), workdir=str(tmp_path)
+    )
     other = _function_call("print(1)")
     other["output"][0]["name"] = "stateful_python_code_exec"
     async with _model_server([(200, other), (200, _reply("\\boxed{1}"))]) as (port, seen):
@@ -1001,7 +1015,7 @@ async def test_a_python_tool_session_answers_a_call_to_an_unknown_tool_as_resour
             resources_cookies=None,
             sandbox_loop=_LoopInProcess(),
             model_server_endpoint=("127.0.0.1", port),
-            python_tools={"execute_python": spec.config},
+            tools={"execute_python": spec.config},
             python_tool_specs={"execute_python": spec},
         )
         response, trajectory, _, _ = await agent._create_session_episode(
@@ -1026,7 +1040,7 @@ async def test_a_python_tool_session_answers_a_call_to_an_unknown_tool_as_resour
         pytest.param(["execute_python"], [EXECUTE_PYTHON], False, None, id="offered-and-opted-in"),
     ],
 )
-async def test_a_request_whose_tools_disagree_with_the_tasks_python_tools_is_refused_before_the_loop(
+async def test_a_request_whose_tools_disagree_with_the_tasks_opt_in_is_refused_before_the_loop(
     opted_in: list[str], offered: list[dict[str, Any]], grant: bool, refusal: str | None
 ) -> None:
     from fastapi import HTTPException
@@ -1034,16 +1048,16 @@ async def test_a_request_whose_tools_disagree_with_the_tasks_python_tools_is_ref
     defined = {"execute_python": PYTHON_TOOL}
     body = NeMoGymResponseCreateParamsNonStreaming(input="1?", tools=offered)
     if refusal is None:
-        sandbox_module.check_python_tools_offered(
+        sandbox_module.check_tools_offered(
             body, opted_in={name: PYTHON_TOOL for name in opted_in}, defined=defined, granted=grant
         )
         return
-    agent = SimpleAgent(config=_config(python_tools=defined), server_client=_client(1))
+    agent = SimpleAgent(config=_config(tools=defined), server_client=_client(1))
     state = SimpleAgentSessionState(
         request=_seed(),
         tool_access=object() if grant else None,
         resources_cookies=None,
-        python_tools={name: PYTHON_TOOL for name in opted_in},
+        tools={name: PYTHON_TOOL for name in opted_in},
     )
     with pytest.raises(HTTPException) as raised:
         await agent._create_session_episode(state, body, **_loop_arguments())
@@ -1053,7 +1067,7 @@ async def test_a_request_whose_tools_disagree_with_the_tasks_python_tools_is_ref
 def test_a_request_outside_a_session_that_offers_a_python_tool_is_refused() -> None:
     from fastapi.testclient import TestClient
 
-    agent = SimpleAgent(config=_config(python_tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
+    agent = SimpleAgent(config=_config(tools={"execute_python": PYTHON_TOOL}), server_client=_client(1))
     body = _offering_python("1?").model_dump(mode="json", exclude_none=True)
 
     # Without a session the call would go to the Resources Server, which does not serve the tool.
@@ -1065,8 +1079,8 @@ def test_a_request_outside_a_session_that_offers_a_python_tool_is_refused() -> N
     )
 
 
-def test_a_request_outside_a_session_may_offer_tools_that_are_not_python_tools() -> None:
+def test_a_request_outside_a_session_may_offer_tools_that_are_not_the_agents_tools() -> None:
     other = {**EXECUTE_PYTHON, "name": "get_weather"}
     body = NeMoGymResponseCreateParamsNonStreaming(input="1?", tools=[other])
 
-    sandbox_module.refuse_python_tools_without_session(body, defined={"execute_python": PYTHON_TOOL})
+    sandbox_module.refuse_tools_without_session(body, defined={"execute_python": PYTHON_TOOL})

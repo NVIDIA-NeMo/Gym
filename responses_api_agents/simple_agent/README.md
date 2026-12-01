@@ -31,16 +31,17 @@ A session lent a sandbox is not checkpointed: after a crash its episode starts o
 
 The runtime's packages are pinned to this server's versions and installed as wheels, except OmegaConf's `antlr4-python3-runtime`, which PyPI ships only as source and the host builds from its PyPI URL.
 
-## Python tools
+## Tools
 
-A Python tool runs the model's code in a Python interpreter beside the agent loop, inside the sandbox the environment lends, never on a host. The agent's config defines each tool by the name the model calls it, and a task opts into it by that name in its row's `agent_context`, as a Harbor task names the tools it needs. Tools reached over HTTP, an API or MCP stay with their servers.
+The agent's `tools` run beside the agent loop, inside the sandbox the environment lends, never on a host. The config defines each tool by the name the model calls it, and a task opts into it by that name in its row's `agent_context`, as a Harbor task names the tools it needs. Each tool's `type` is its kind. `python`, the only kind so far, runs the model's code in a Python interpreter. Tools reached over HTTP, an API or MCP stay with their servers.
 
 ```yaml
 simple_agent:
   responses_api_agents:
     simple_agent:
-      python_tools:
+      tools:
         execute_python:
+          type: python                  # the tool's kind; python is the only one so far
           timeout_seconds: 10           # the default
           requirements: [numpy==2.5.5]  # the tool's own runtime; empty runs on the loop's runtime
           preload: {np: numpy}          # global names bound before the first call
@@ -50,13 +51,13 @@ simple_agent:
 
 ```json
 {"responses_create_params": {"tools": [{"type": "function", "name": "execute_python", "parameters": {"...": "..."}}]},
- "agent_context": {"agent": {"values": {"python_tools": ["execute_python"]}}}}
+ "agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}}
 ```
 
 | Step | What happens |
 |------|--------------|
 | Seed | A task that opts into a tool the config does not define, or whose seed lends no sandbox, is refused (HTTP 422). Otherwise the agent server builds the tool's runtime from `requirements` (each pinned with `==`) on this host, as it builds the loop's, uploads it unless the sandbox has it, and checks that it imports the `preload` modules; a runtime that lacks one refuses the seed for good. |
-| Request | A request outside an agent session that offers one of the agent's Python tools is refused (HTTP 422): only a session's lent sandbox runs them. In a session, the request must offer each opted-in tool to the model by name, and a request that offers a Python tool of this agent must opt into it unless a tool grant may serve it. Otherwise the activation is refused (HTTP 422) before the model runs. |
+| Request | A request outside an agent session that offers one of the agent's tools is refused (HTTP 422): only a session's lent sandbox runs them. In a session, the request must offer each opted-in tool to the model by name, and a request that offers one of this agent's tools must opt into it unless a tool grant may serve it. Otherwise the activation is refused (HTTP 422) before the model runs. |
 | Call | The model calls the tool with `{"code": "<source>"}`. The loop starts the tool's worker on its first call, in the task's working directory, and runs each call's code in it. Names a call defines stay defined for later calls of the activation. A call to a tool name the task never offered answers `{"detail":"Not Found"}`, as a Resources Server does, when the session has no tool grant. |
 | Reply | `{"success", "stdout", "stderr", "error_message", "result"}` as compact JSON. `result` is the `str` of the code's last line when that line is an expression. An error in the code returns `success: false` with its message and drops what the code printed. |
 | Timeout | Code that runs past `timeout_seconds` fails with `code timed-out`, and the worker keeps its names; a long call into C answers once it returns. Code still running 20 seconds later, such as code that blocks the alarm, is killed with everything it started. That call, and a call whose code ended the worker, say that the next call starts a new worker without the earlier names. |

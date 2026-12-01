@@ -88,27 +88,25 @@ def runner_path() -> str:
     return f"{harness_dir()}/responses_api_agents/simple_agent/sandbox_runner.py"
 
 
-def opted_in_python_tools(
+def opted_in_tools(
     names: list[str], defined: dict[str, PythonToolConfig], *, lends_sandbox: bool
 ) -> dict[str, PythonToolConfig]:
-    """The Python tools a seed's task opts into, by name; refuse one the agent does not define or cannot run."""
+    """The tools a seed's task opts into, by name; refuse one the agent does not define or cannot run."""
     if unknown := sorted(set(names) - defined.keys()):
-        raise AgentSeedRejectedError(
-            f"The task opts into Python tools {unknown}, which this agent's python_tools does not define"
-        )
+        raise AgentSeedRejectedError(f"The task opts into tools {unknown}, which this agent's tools does not define")
     if not lends_sandbox:
         # No host fallback: the model's code runs only in the sandbox the environment lends.
         raise AgentSeedRejectedError(
-            f"The task opts into Python tools {sorted(set(names))}, which run only in a sandbox the environment "
-            "lends; this seed lends none"
+            f"The task opts into tools {sorted(set(names))}, which run only in a sandbox the environment lends; "
+            "this seed lends none"
         )
     return {name: defined[name] for name in names}
 
 
-def check_python_tools_offered(
+def check_tools_offered(
     body: Any, *, opted_in: dict[str, PythonToolConfig], defined: dict[str, PythonToolConfig], granted: bool
 ) -> None:
-    """Refuse a request whose function tools disagree with the Python tools its task opted into.
+    """Refuse a request whose function tools disagree with the tools its task opted into.
 
     The request offers a tool to the model and the task's agent_context opts into running it here, so a name in one
     and not the other is a task that cannot run as written: refused with a terminal 422 before the loop runs, instead
@@ -117,28 +115,28 @@ def check_python_tools_offered(
     offered = _offered_function_names(body)
     if not_offered := sorted(opted_in.keys() - offered):
         raise HTTPException(
-            422, f"The task opts into Python tools {not_offered}, but the request does not offer them to the model"
+            422, f"The task opts into tools {not_offered}, but the request does not offer them to the model"
         )
     # A tool grant may serve any name, so only a session without one has every offered tool to run itself.
     if (not_opted_in := sorted((offered & defined.keys()) - opted_in.keys())) and not granted:
         raise HTTPException(
             422,
-            f"The request offers {not_opted_in}, which this agent runs as Python tools, but the task does not opt "
-            "into them; add them to the row's agent_context: {agent: {values: {python_tools: [...]}}}",
+            f"The request offers {not_opted_in}, which this agent's tools defines, but the task does not opt into "
+            "them; add them to the row's agent_context: {agent: {values: {tools: [...]}}}",
         )
 
 
-def refuse_python_tools_without_session(body: Any, *, defined: dict[str, PythonToolConfig]) -> None:
-    """Refuse a request outside an agent session that offers one of this agent's Python tools.
+def refuse_tools_without_session(body: Any, *, defined: dict[str, PythonToolConfig]) -> None:
+    """Refuse a request outside an agent session that offers one of this agent's tools.
 
-    A Python tool runs only in the sandbox an Environment Server lends a session. Without a session the call would go
+    The agent's tools run only in the sandbox an Environment Server lends a session. Without a session the call would go
     to the configured Resources Server, which does not serve it, so every call would answer Not Found.
     """
     if offered := sorted(_offered_function_names(body) & defined.keys()):
         raise HTTPException(
             422,
-            f"The request offers {offered}, which this agent runs as Python tools only in an agent session whose "
-            "Environment Server lends a sandbox; run the task through its Environment Server",
+            f"The request offers {offered}, which this agent's tools defines; they run only in an agent session "
+            "whose Environment Server lends a sandbox; run the task through its Environment Server",
         )
 
 

@@ -1,8 +1,9 @@
 ## Details 
 
 **Environment**: The model solves math problems with an `execute_python` tool that has numpy, scipy and pandas, and
-answers in `\boxed{}`. The tool is a [Simple Agent Python tool](../../responses_api_agents/simple_agent/README.md#python-tools):
-the model's code runs in the attempt's sandbox, beside the agent loop. This server only grades the final answer.
+answers in `\boxed{}`. The tool is a [Simple Agent tool](../../responses_api_agents/simple_agent/README.md#tools) of
+type `python`: the model's code runs in the attempt's sandbox, beside the agent loop. This server only grades the final
+answer.
 
 
 **Dataset**: Currently works with open_math_reasoning_problems_tool dataset which is a formatted version of open_math_reasoning_problems
@@ -76,7 +77,7 @@ print(f"5! = {result}")
         "expected_result": original_data["expected_answer"],
         "expected_code_contains": "",
         # The task opts into Simple Agent's execute_python Python tool.
-        "agent_context": {"agent": {"values": {"python_tools": ["execute_python"]}}}
+        "agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}
     }
     
     return converted
@@ -111,7 +112,7 @@ Revision 0.0.1 predates the Python tool, so its rows lack the opt-in. Add it bef
 python -c "import json, sys
 for line in sys.stdin:
     row = json.loads(line)
-    row['agent_context'] = {'agent': {'values': {'python_tools': ['execute_python']}}}
+    row['agent_context'] = {'agent': {'values': {'tools': ['execute_python']}}}
     print(json.dumps(row))" < data/open_math_reasoning_problems_tool.jsonl > data/train.jsonl
 ```
 
@@ -136,7 +137,7 @@ gym eval run --no-serve \
     --limit 1
 ```
 
-Each row opts into the tool with `"agent_context": {"agent": {"values": {"python_tools": ["execute_python"]}}}`, as
+Each row opts into the tool with `"agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}`, as
 `data/example.jsonl` and the conversion script above do. The agent refuses a row that offers `execute_python` without
 the opt-in, before the model runs, so rows written before the tool moved (such as the `train` artifact's revision
 0.0.1) need the key added.

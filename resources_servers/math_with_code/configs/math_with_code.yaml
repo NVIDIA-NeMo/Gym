@@ -31,9 +31,10 @@ math_with_code_simple_agent:
           type: example
           jsonl_fpath: resources_servers/math_with_code/data/example.jsonl
       max_steps: 3  # Tighter cap to reduce long-tail rollout stragglers
-      # Runs the model's code in the attempt's sandbox; rows opt in with agent_context.agent.values.python_tools.
-      python_tools:
+      # Runs the model's code in the attempt's sandbox; rows opt in with agent_context.agent.values.tools.
+      tools:
         execute_python:
+          type: python
           requirements: [numpy==2.5.5, scipy==1.18.1, pandas==3.1.1]
           preload: {np: numpy, numpy: numpy, scipy: scipy, pd: pandas, pandas: pandas}
           builtins: [print, len, str, int, float, list, dict, tuple, set, min, max, sum, abs, range, enumerate, zip,
