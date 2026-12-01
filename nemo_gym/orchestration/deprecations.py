@@ -123,7 +123,79 @@ POLICY_FIELDS = Deprecation(
     rewrite=_rewrite_policy_fields,
 )
 
-DEPRECATIONS = [POLICY_FIELDS]
+
+def _server_per_node_apply(raw: dict[str, Any]) -> bool:
+    services = raw.get("services")
+    return isinstance(services, dict) and any(
+        isinstance(service, dict) and "server_per_node" in service for service in services.values()
+    )
+
+
+def _pool_nodes(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    compute = raw.get("compute")
+    pools = next(iter(compute.values()), {}).get("node_pools") if isinstance(compute, dict) and compute else None
+    return pools if isinstance(pools, dict) else {}
+
+
+def _rewrite_server_per_node(raw: dict[str, Any], saved_config: bool) -> tuple[dict[str, Any], str]:
+    """`server_per_node: true` on a vllm service or a vllm_pd service becomes a `route` with one copy per node of the
+    pool: `{copies: <nodes of the pool>, front: none}`, on the service or on each tier."""
+    pools = _pool_nodes(raw)
+    services = {
+        name: dict(service) if isinstance(service, dict) else service for name, service in raw["services"].items()
+    }
+    shown: list[str] = []
+    unfilled: list[str] = []
+
+    def route_of(label: str, service: dict[str, Any]) -> dict[str, Any]:
+        if "route" in service:
+            raise ValueError(f"{label} sets both `server_per_node` and `route`. Remove `server_per_node`.")
+        pool = service.get("node_pool")
+        if pool not in pools:
+            raise ValueError(
+                f"{label} sets `server_per_node` but its node_pool ({pool!r}) is not one of the compute's node pools. "
+                "Write `route: {copies: <number of servers>, front: none}` instead."
+            )
+        copies = int(pools[pool].get("nodes", 1))
+        gpus_per_node = pools[pool].get("gpus_per_node")
+        size = int(service.get("tensor_parallel_size", 1)) * int(service.get("pipeline_parallel_size", 1))
+        if gpus_per_node is not None and size < int(gpus_per_node):
+            unfilled.append(label)
+        shown.append(f"{label}: route: {{copies: {copies}, front: none}}")
+        return {**service, "route": {"copies": copies, "front": "none"}}
+
+    for name, service in services.items():
+        if not isinstance(service, dict) or "server_per_node" not in service:
+            continue
+        per_node = service.pop("server_per_node")
+        if service.get("type") == "vllm_pd":
+            if per_node:
+                for tier in ("prefill", "decode"):
+                    if isinstance(service.get(tier), dict):
+                        service[tier] = route_of(f"{name}.{tier}", service[tier])
+        elif per_node:
+            services[name] = route_of(name, service)
+    lines = [
+        f"`server_per_node` is deprecated and will be removed in {REMOVE_IN} (migration: {MIGRATION_PAGE}). "
+        "It is treated as:"
+    ]
+    lines += [f"  {line}" for line in shown] or ["  (nothing: it was false)"]
+    if unfilled:
+        lines.append(
+            f"The planner places copies, so {', '.join(unfilled)} may share a node with other copies when a server "
+            "does not fill its node; `server_per_node` put exactly one on each node."
+        )
+    return {**raw, "services": services}, "\n".join(lines)
+
+
+SERVER_PER_NODE = Deprecation(
+    name="server_per_node",
+    remove_in=REMOVE_IN,
+    applies=_server_per_node_apply,
+    rewrite=_rewrite_server_per_node,
+)
+
+DEPRECATIONS = [POLICY_FIELDS, SERVER_PER_NODE]
 
 
 def translate_deprecated(raw: dict[str, Any], *, saved_config: bool = False) -> tuple[dict[str, Any], list[str]]:

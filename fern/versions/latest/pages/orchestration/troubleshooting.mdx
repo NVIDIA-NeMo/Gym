@@ -126,7 +126,7 @@ Rename the colliding service. `X-prefill` and `X-decode` are reserved by a `vllm
 
 **Error:** `<field> is set on the prefill tier. Set it on the vllm_pd service itself`
 
-`server_per_node` and `nixl_side_channel_port` apply to both tiers, so they live on the `vllm_pd` entry.
+`nixl_side_channel_port` applies to both tiers, so it lives on the `vllm_pd` entry.
 
 ## Collector (OpenTelemetry) errors
 
@@ -261,4 +261,4 @@ No. `gym eval submit` is experimental and warns on every run.
 
 **Error:** `uses GYM_POOL_<POOL>_NODES, which was an internal variable of the job script`
 
-The batch script still exports `GYM_POOL_<POOL>_NODES` and `GYM_POOL_<POOL>_NODE_<i>` for its own use, but configs no longer reach into them. Replace the reference with `service:NAME.host` (or `service:NAME.url`) for the service on that pool; the error names the service.
+The batch script still exports `GYM_POOL_<POOL>_NODES` for its own use, but configs no longer reach into it. Replace the reference with `service:NAME.host` (or `service:NAME.url`) for the service on that pool; the error names the service.

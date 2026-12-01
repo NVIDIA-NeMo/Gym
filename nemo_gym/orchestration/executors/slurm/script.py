@@ -84,8 +84,6 @@ from nemo_gym.orchestration.services import (
     DeclarativeServiceConfig,
     RayServiceConfig,
     ServiceConfig,
-    VllmNodeServiceConfig,
-    VllmPDTierConfig,
     VllmServiceConfig,
     component_step_name,
     effective_ray_serve,
@@ -334,10 +332,6 @@ def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_mul
     for name, (start, count) in offsets.items():
         if count:
             lines.append(f'export {pool_nodes_var(name)}="$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"')
-    for service in config.deployed_services.values():
-        if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
-            start, count = offsets[service.node_pool]
-            lines.extend(f'export {service.node_host_var(i)}="${{gym_nodes[{start + i}]}}"' for i in range(count))
     for nodes, var in _node_list_vars(config, compute, plan_slurm(config, compute)).items():
         if var.startswith("GYM_NODES_"):
             hosts = " ".join(f'"${{gym_nodes[{node}]}}"' for node in nodes)
@@ -473,8 +467,8 @@ def _render_launch(
 
 
 def _health_checks(specs: list[LaunchSpec]) -> list[str]:
-    """The waits for the specs' health targets, then the per-node probes of services that run one server per node."""
-    first = [
+    """The waits for the specs' health targets."""
+    return [
         render_health_check(
             spec.name,
             spec.health.port,
@@ -485,35 +479,19 @@ def _health_checks(specs: list[LaunchSpec]) -> list[str]:
         for spec in specs
         if spec.health is not None
     ]
-    per_node = [
-        render_health_check(
-            f"{spec.name}-node{i}",
-            spec.health.port,
-            spec.health.path,
-            spec.health.timeout_seconds,
-            _probe_host(node),
-        )
-        for spec in specs
-        if spec.health is not None and spec.health.every_node
-        for i, node in enumerate(spec.processes[spec.health.serving_process].nodes)
-        if i > 0
-    ]
-    return first + per_node
 
 
 def _vllm_api_node(
     service: VllmServiceConfig, compute: SlurmComputeConfig, driver_node: int | None, total_nodes: int
 ) -> int | None:
     """The allocation node whose vLLM API server a `localhost` endpoint would reach, or None when the
-    service runs an API on more than one node (one server per pool node, Ray Serve replicas across nodes).
+    service runs an API on more than one node (Ray Serve replicas across nodes).
 
     Mirrors the placement the command builders and `_service_nodelist` produce: a pinned service
     answers on its pool's first node, an unpinned multi-node service on node 0, and an unpinned
     single-node service beside the driver.
     """
     nodes = _service_nodes(service, compute, total_nodes)
-    if isinstance(service, VllmPDTierConfig) and service.server_per_node and nodes > 1:
-        return None
     gpus_per_node_values = [p.gpus_per_node for p in compute.node_pools.values() if p.gpus_per_node is not None]
     if nodes > 1 and effective_ray_serve(service, nodes, gpus_per_node_values):
         return None
@@ -892,7 +870,6 @@ def build_sbatch_script(
         if block
     )
 
-    offsets = _pool_offsets(compute)
     observed = otel_active(config)
     instrumented = gym_telemetry_active(config)
 
@@ -972,10 +949,9 @@ def build_sbatch_script(
     policy_type = benchmark.policy_model_type
     extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if policy_type else []
     driver_env = dict(config.driver.env)
-    for name in config.deferred_host_services:
-        # A pinned service's host is its pool's first node, which only the running job knows.
-        first_node = offsets[config.services[name].node_pool][0]
-        driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{first_node}]"
+    for path in config.deferred_host_services:
+        # A component's host is the first node the plan gave it, which only the running job knows.
+        driver_env[service_host_env_var(path)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{plan.component(path).nodes[0]}]"
     for var in config.runtime_api_key_vars:
         driver_env.setdefault(var, f"{RUNTIME_ENV_PREFIX}{var}")
     if instrumented:

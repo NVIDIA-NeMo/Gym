@@ -68,6 +68,7 @@ A vLLM server, started with `vllm serve`.
 | `use_ray_serve` | `false` | Force the [Ray Serve gateway](/orchestration/how-to/multi-node-vllm#ray-serve-gateway) to manage instances and routing. |
 | `extra_args` | `""` | Raw flags appended verbatim to `vllm serve`, for example `--max-model-len 8192`. |
 | `data_parallel_rpc_port` | `13345` | Port the data-parallel ranks of a multi-node service coordinate on. |
+| `route` | `null` | Run the service as independent copies, optionally behind a front. See [Copies and fronts](#copies-and-fronts). |
 
 If `health_check` is not set, it defaults to `/health` on `port`. If it is set without a `port`, the service's `port` is used.
 
@@ -80,7 +81,7 @@ Prefill/decode disaggregated vLLM: two vLLM tiers behind a `vllm-router`. A sing
 | `container`, `model`, `served_model_name` | `container` and `model` required | Inherited by both tiers unless a tier sets its own. |
 | `port` | `8000` | The router's port. Prefill defaults to `port + 1` and decode to `port + 2`. |
 | `prefill`, `decode` | required | A `vllm` service definition for each tier. A tier may set a `node_pool`; without one the planner places it (every pool needs `gpus_per_node` for that). |
-| `server_per_node` | `false` | Run an independent server on every node of each tier instead of one data-parallel engine across them. The router then lists each node as an endpoint. Set on the `vllm_pd` entry, not on a tier. |
+| `route` (on a tier) | `null` | A tier may run as copies: `route: {copies: N, front: none}`. The router addresses each copy, or the tier's front. `server_per_node` on the entry is deprecated and translated into this; see [Migration](/orchestration/migration). |
 | `nixl_side_channel_port` | `5600` | Prefill's NIXL side-channel port. Decode uses this plus 1. Set on the `vllm_pd` entry, not on a tier. |
 | `prefill_policy`, `decode_policy` | `cache_aware` | Router routing policies. |
 | `intra_node_data_parallel_size` | `1` | Passed to the router. |
@@ -163,6 +164,25 @@ to the job; an explicit `--export=NONE` prevents that inheritance.
 | `gpus_per_node` | `null` | GPUs per node (`--gpus-per-node`). When every pool sets it, the planner packs services onto nodes by GPU demand (see [Placement](#placement)). |
 | `extra_args` | `{}` | Extra `#SBATCH` directives, written without leading dashes. |
 
+### Copies and fronts
+
+A `vllm` service with a `route` section runs as `copies` independent copies of itself, each a whole engine with its own address. This is not `number_of_instances`, which is data-parallel ranks inside one engine that share one API port.
+
+```yaml
+services:
+  policy:
+    type: vllm
+    tensor_parallel_size: 8
+    route: {copies: 4, front: none}
+```
+
+- **`copies`** is how many copies run. The planner places each one like any other service (so copies can share a node, each with its own GPUs) and gives the copies on one node different ports: a copy keeps the configured `port` unless it is taken on its node, then takes the next free one.
+- **`front`** is what sits in front of the copies. `none` (the default) means a client chooses between them: `url` is the list of the copies' URLs, which `vllm_model`'s `base_url` takes. `front: {kind: haproxy, container: <image>}` runs an HAProxy in that image on the driver's node, on the service's `port`, balancing requests over the copies (`balance: roundrobin` or `leastconn`, and `timeout_seconds`); the service's `url`, `host` and `port` are then the front's.
+- **Components.** The copies are `<name>/0` to `<name>/N-1` and the front is `<name>/front`; each is a step with its own log (`logs/<name>-0-<job id>.log`).
+- A prefill/decode tier can have a `route` too; the router addresses its front if it has one, and its copies otherwise.
+- Copies must be interchangeable: the same weights and flags. A service that holds state is not a candidate.
+- `route` needs Slurm: the planner places the copies.
+
 ### Placement
 
 When every pool sets `gpus_per_node`, submit plans where each component runs before anything is staged:
@@ -204,7 +224,7 @@ run:
       openai_model: service:policy
 ```
 
-- **Implicit:** when `run` has no `policy_model` and `services` holds exactly one model service (`vllm` or `vllm_pd`; declarative and `ray` services do not count), submit adds `openai_model: service:<that service>` for you (`vllm_model` when the service runs `server_per_node`, since that policy has one URL per node). Several model services without an explicit `policy_model` fail validation, naming them.
+- **Implicit:** when `run` has no `policy_model` and `services` holds exactly one model service (`vllm` or `vllm_pd`; declarative and `ray` services do not count), submit adds `openai_model: service:<that service>` for you (`vllm_model` when the service has copies and no front, since that policy has one URL per copy). Several model services without an explicit `policy_model` fail validation, naming them.
 - **Explicit:** write the reference yourself to choose among several services, to use a declarative service (a hosted endpoint) as the policy, or to use a server type other than `openai_model`.
 - **Opt out:** a benchmark whose own config already declares a complete policy writes `policy_model: {}`. Nothing is added or passed.
 - **`--model-type`:** submit passes `--model-type <type>` to `gym eval run` when the `policy_model` node holds a `service:` reference, where `<type>` is the key the reference sits under (`openai_model` for the implicit binding). Otherwise it passes none.
@@ -245,7 +265,7 @@ run:
         openai_model: service:grader.model
 ```
 
-A deployed service's `model` is its `served_model_name`, or its `model`. `api_key` is a placeholder unless a declarative service sets one, since vLLM runs without a key. A `server_per_node` service has one URL per node, so its `url` is a list: it fits a field that takes a list, is an error for one known to take a single URL, and is passed through with a warning for any other field.
+A deployed service's `model` is its `served_model_name`, or its `model`. `api_key` is a placeholder unless a declarative service sets one, since vLLM runs without a key. A service with copies and no front has one URL per copy, so its `url` is a list (its `host` and `port` are errors: no single value exists): it fits a field that takes a list, is an error for one known to take a single URL, and is passed through with a warning for any other field.
 
 Each field is either known at submit time or only once the job has nodes. A service pinned to a `node_pool` has a hostname of the second kind: submit exports it to the driver as `GYM_SERVICE_<SERVICE>_HOST` (service name upper-cased, non-alphanumerics replaced by `_`), and the reference becomes `${oc.env:GYM_SERVICE_<SERVICE>_HOST}`, which Hydra resolves when the driver runs. An unpinned service is reached on `localhost`. The variable is exported whenever any reference to that service is used, whichever field it names, so the job's environment shows which services were wired.
 

@@ -22,13 +22,14 @@ Declarative services describe an endpoint that already exists and are never laun
 import json
 import re
 import shlex
-from dataclasses import replace
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import (
     Discriminator,
+    Field,
     PrivateAttr,
     SerializationInfo,
     Tag,
@@ -166,14 +167,16 @@ class BaseServiceConfig(HostEnvRefs, StrictModel):
         """
         raise NotImplementedError(f"{type(self).__name__} cannot be launched")
 
-    def _health_target(self, *, every_node: bool = False) -> HealthTarget | None:
+    def _health_target(self, port: int | None = None) -> HealthTarget | None:
+        """The service's health check as a target. `port` is the port the plan gave the component when the check
+        was left at the configured one."""
         if self.health_check is None:
             return None
+        configured = self.health_check.port
         return HealthTarget(
             path=self.health_check.path,
-            port=self.health_check.port,
+            port=port if port is not None and configured == getattr(self, "port", None) else configured,
             timeout_seconds=self.health_check.timeout_seconds,
-            every_node=every_node,
         )
 
 
@@ -185,7 +188,8 @@ def walk_components(name: str, service: "BaseServiceConfig") -> list[tuple[str, 
     parts = [
         entry for key, part in service.components(name).items() for entry in walk_components(f"{name}/{key}", part)
     ]
-    return [*parts, (name, service)]
+    # A service with copies is the sum of its copies and its front: nothing runs as the service itself.
+    return parts if getattr(service, "route", None) is not None else [*parts, (name, service)]
 
 
 def component_step_name(path: str) -> str:
@@ -200,18 +204,119 @@ class BaseModelServiceConfig(BaseServiceConfig):
     port: int = 8000
     served_model_name: str | None = None
 
-    def accessors(self, name: str) -> ServiceAccessors:
-        """The fields `service:` references can read. Without a node pool the service shares the driver's
-        node; a pinned one is on its pool's first node, which only the running job knows."""
-        deferred = self.node_pool is not None
-        host = f"${{oc.env:{service_host_env_var(name)}}}" if deferred else "localhost"
-        return ServiceAccessors(
-            url=f"http://{host}:{self.port}/v1",
-            host=host,
-            port=str(self.port),
-            model=self.served_model_name or self.model,
-            host_deferred=deferred,
+    def accessors(self, name: str, plan: Callable[[], Plan] | None = None) -> ServiceAccessors:
+        """The fields `service:` references can read. On the driver's node (and not pinned) the service is reached
+        on `localhost`; anywhere else its host is the first node the plan gave it, which only the running job
+        knows. With a plan the port is the one the plan assigned."""
+        planned = plan().component(name) if plan is not None else None
+        on_driver_node = (
+            planned is None or not planned.nodes or planned.nodes[0] == plan().component("driver").nodes[0]
         )
+        deferred = self.node_pool is not None or not on_driver_node
+        host = f"${{oc.env:{service_host_env_var(name)}}}" if deferred else "localhost"
+        port = planned.ports.get("port", self.port) if planned is not None else self.port
+        return ServiceAccessors(
+            url=f"http://{host}:{port}/v1",
+            host=host,
+            port=str(port),
+            model=self.served_model_name or self.model,
+            host_paths=(name,) if deferred else (),
+        )
+
+
+class NoFront(StrictModel):
+    """No front: the copies are separate endpoints and a client chooses between them."""
+
+    kind: Literal["none"] = "none"
+
+
+class HAProxyFront(StrictModel):
+    """An HAProxy in front of the copies, balancing requests over them. It runs in its own container."""
+
+    kind: Literal["haproxy"]
+    container: str
+    health_check: HealthCheckConfig | None = None
+    balance: Literal["roundrobin", "leastconn"] = "roundrobin"
+    # An agentic benchmark holds a request open for a long time; the front must not give up on it.
+    timeout_seconds: int = 86400
+
+
+FrontConfig = Annotated[NoFront | HAProxyFront, Field(discriminator="kind")]
+
+
+class RouteConfig(StrictModel):
+    """Run a service as `copies` independent copies, optionally behind a front.
+
+    A copy is a whole engine of the same service, with its own address. It is not `number_of_instances`, which is
+    data-parallel ranks inside one engine that share one API port.
+    """
+
+    copies: int = Field(ge=1)
+    front: FrontConfig = NoFront()
+
+    @field_validator("front", mode="before")
+    @classmethod
+    def _front_shorthand(cls, v: Any) -> Any:
+        # `front: none` is the kind with its defaults; any other kind needs its own settings (a container).
+        return {"kind": v} if isinstance(v, str) else v
+
+
+class HAProxyFrontService(BaseServiceConfig):
+    """The front of a routed service when it is an HAProxy: an ordinary zero-GPU service the planner places on the
+    driver's node. Built by the routed service, never written by a user."""
+
+    port: int
+    copies: int
+    balance: str
+    timeout_seconds: int
+
+    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+        parent = planned.path.rsplit("/", 1)[0]
+        servers = [
+            f"server copy{i} ${{gym_nodes[{copy.nodes[0]}]}}:{copy.ports['port']} check"
+            for i in range(self.copies)
+            for copy in [plan.component(f"{parent}/{i}")]
+        ]
+        timeout = f"{self.timeout_seconds}s"
+        lines = [
+            "global",
+            "    maxconn 100000",
+            "defaults",
+            "    mode http",
+            "    timeout connect 10s",
+            f"    timeout client {timeout}",
+            f"    timeout server {timeout}",
+            "frontend gym",
+            f"    bind *:{planned.ports['port']}",
+            "    default_backend copies",
+            "backend copies",
+            f"    balance {self.balance}",
+            "    option httpchk GET /health",
+            *(f"    {server}" for server in servers),
+        ]
+        # The batch shell expands the node hostnames inside the double quotes; `printf` writes the config.
+        script = (
+            "printf '%s\\n' "
+            + " ".join(f"'{line}'" for line in lines)
+            + " > /tmp/gym-haproxy.cfg && exec haproxy -f /tmp/gym-haproxy.cfg"
+        )
+        return [
+            LaunchSpec(
+                name=component_step_name(planned.path),
+                container=self.container,
+                mounts=self.mounts,
+                env=self.env,
+                processes=[
+                    Process(
+                        nodes=planned.nodes,
+                        pre_command=self.pre_command,
+                        command=f'bash -c "{script}"',
+                    )
+                ],
+                ports=planned.ports,
+                health=self._health_target(),
+            )
+        ]
 
 
 class VllmServiceConfig(BaseModelServiceConfig):
@@ -225,8 +330,14 @@ class VllmServiceConfig(BaseModelServiceConfig):
     extra_args: str = ""
     # Port the data-parallel ranks of a multi-node service coordinate on.
     data_parallel_rpc_port: int = 13345
+    # Run as independent copies, optionally behind a front. The service is then its copies and its front.
+    route: RouteConfig | None = None
+    # Set on the copies a routed service builds: which one this is.
+    _copy_index: int | None = PrivateAttr(default=None)
 
     port_fields: ClassVar[tuple[str, ...]] = ("port", "data_parallel_rpc_port")
+    # The ports that must differ between copies of one service on a node; the planner assigns them.
+    per_copy_fields: ClassVar[tuple[str, ...]] = ("port", "data_parallel_rpc_port")
 
     def ports(self, *, nodes: int = 1) -> dict[str, int]:
         # The coordination port is only bound by data-parallel ranks that span nodes.
@@ -242,6 +353,50 @@ class VllmServiceConfig(BaseModelServiceConfig):
             raise ValueError(f"number_of_instances must be >= 1, got {v}")
         return v
 
+    def components(self, name: str) -> dict[str, BaseServiceConfig]:
+        """With `route`, the copies `0..N-1` (this service without `route`) and, unless the front is `none`, `front`."""
+        if self.route is None:
+            return {}
+        parts: dict[str, BaseServiceConfig] = {}
+        for index in range(self.route.copies):
+            copy = self.model_copy(update={"route": None})
+            copy._copy_index = index
+            parts[str(index)] = copy
+        front = self.route.front
+        if isinstance(front, HAProxyFront):
+            parts["front"] = HAProxyFrontService(
+                container=front.container,
+                port=self.port,
+                copies=self.route.copies,
+                balance=front.balance,
+                timeout_seconds=front.timeout_seconds,
+                health_check=front.health_check or HealthCheckConfig(port=self.port, path="/health"),
+            )
+        return parts
+
+    def accessors(self, name: str, plan: Callable[[], Plan] | None = None) -> ServiceAccessors:
+        """A routed service's connection fields are its front's. With no front there is no single host or port,
+        and `url` lists the copies."""
+        if self.route is None:
+            return super().accessors(name, plan)
+        planned = plan()
+        model = self.served_model_name or self.model
+        if isinstance(self.route.front, HAProxyFront):
+            front = planned.component(f"{name}/front")
+            host = f"${{oc.env:{service_host_env_var(front.path)}}}"
+            port = front.ports["port"]
+            return ServiceAccessors(
+                url=f"http://{host}:{port}/v1", host=host, port=str(port), model=model, host_paths=(front.path,)
+            )
+        copies = [planned.component(f"{name}/{index}") for index in range(self.route.copies)]
+        return ServiceAccessors(
+            url=[f"http://${{oc.env:{service_host_env_var(copy.path)}}}:{copy.ports['port']}/v1" for copy in copies],
+            host=None,
+            port=None,
+            model=model,
+            host_paths=tuple(copy.path for copy in copies),
+        )
+
     def resource_request(self) -> ResourceRequest:
         return ResourceRequest(
             replicas=self.number_of_instances,
@@ -254,7 +409,7 @@ class VllmServiceConfig(BaseModelServiceConfig):
         """The `--kv-transfer-config` of a prefill/decode tier; none for a plain service."""
         return ""
 
-    def _nixl_pre_command(self) -> str:
+    def _nixl_pre_command(self, port: int) -> str:
         """Shell statements a prefill/decode tier needs before `vllm serve`; none for a plain service."""
         return ""
 
@@ -266,9 +421,10 @@ class VllmServiceConfig(BaseModelServiceConfig):
         ranks that span nodes, the Ray executor for one instance that spans nodes, and a plain `vllm serve` on one
         node.
         """
-        per_node = bool(getattr(self, "server_per_node", False))
-        # One server per node is a single-node command that runs on every node of the pool.
-        command_nodes = 1 if per_node else len(planned.nodes)
+        command_nodes = len(planned.nodes)
+        # A copy's ports are the ones the plan assigned, which differ from the configured ones when copies share a node.
+        port = planned.ports.get("port", self.port)
+        rpc_port = planned.ports.get("data_parallel_rpc_port", self.data_parallel_rpc_port)
         gpus_per_node_values = [] if planned.gpus_per_node is None else [planned.gpus_per_node]
         # A pinned service's data-parallel ranks coordinate on its own pool's head. Pointing them at the
         # allocation's head node instead would make two tiers of a prefill/decode pair coordinate through one rank 0.
@@ -293,7 +449,9 @@ class VllmServiceConfig(BaseModelServiceConfig):
             "--num-gpus=${SLURM_GPUS_PER_TASK:-$SLURM_GPUS_ON_NODE}"
         )
 
-        serve = f"vllm serve {shlex.quote(self.model)} --port {self.port} --tensor-parallel-size {self.tensor_parallel_size}"
+        serve = (
+            f"vllm serve {shlex.quote(self.model)} --port {port} --tensor-parallel-size {self.tensor_parallel_size}"
+        )
         if self.served_model_name:
             serve += f" --served-model-name {shlex.quote(self.served_model_name)}"
         if self.pipeline_parallel_size > 1:
@@ -305,7 +463,7 @@ class VllmServiceConfig(BaseModelServiceConfig):
             # The gateway creates the instances and routes requests via ray.serve. Its source is embedded, so the
             # vLLM container needs no Gym install.
             gateway_args = (
-                f"--model {shlex.quote(self.model)} --port {self.port}"
+                f"--model {shlex.quote(self.model)} --port {port}"
                 f" --tensor-parallel-size {self.tensor_parallel_size}"
                 f" --pipeline-parallel-size {self.pipeline_parallel_size}"
                 f" --number-of-instances {self.number_of_instances}"
@@ -344,7 +502,7 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 f" --data-parallel-size {self.number_of_instances}"
                 f" --data-parallel-size-local {dp_size_local}"
                 f" --data-parallel-address {head}"
-                f" --data-parallel-rpc-port {self.data_parallel_rpc_port}"
+                f" --data-parallel-rpc-port {rpc_port}"
             )
             head_command = common + dp_flags + trust_remote_code
             # vLLM refuses `--api-server-count` in headless mode, and request spans come from the head's API
@@ -381,7 +539,7 @@ class VllmServiceConfig(BaseModelServiceConfig):
             else:
                 command = plain
 
-        nixl = self._nixl_pre_command()
+        nixl = self._nixl_pre_command(planned.ports.get("nixl_side_channel_port", 0))
         pre_command = (f"{nixl}\n{self.pre_command}" if self.pre_command else nixl) if nixl else self.pre_command
         return [
             LaunchSpec(
@@ -398,7 +556,7 @@ class VllmServiceConfig(BaseModelServiceConfig):
                     )
                 ],
                 ports=planned.ports,
-                health=self._health_target(every_node=per_node and isinstance(self, VllmNodeServiceConfig)),
+                health=self._health_target(port),
             )
         ]
 
@@ -411,26 +569,6 @@ class VllmServiceConfig(BaseModelServiceConfig):
         elif self.health_check.port is None:
             self.health_check.port = self.port
         return self
-
-
-class VllmNodeServiceConfig(VllmServiceConfig):
-    server_per_node: bool = False
-    _node_count: int = PrivateAttr(default=1)
-
-    def accessors(self, name: str) -> ServiceAccessors:
-        """With one server per node, `url` is the list of every node's URL, and `host` the first node's."""
-        accessors = super().accessors(name)
-        if not self.server_per_node:
-            return accessors
-        return replace(accessors, url=self.node_urls(self._node_count))
-
-    def node_host_var(self, index: int) -> str:
-        """The env var the batch script exports with the host of one node of this service's pool."""
-        return f"GYM_POOL_{bash_var(self.node_pool)}_NODE_{index}"
-
-    def node_urls(self, count: int) -> list[str]:
-        """One base URL per node, with each host left for the driver to resolve from its env var."""
-        return [f"http://${{oc.env:{self.node_host_var(i)}}}:{self.port}/v1" for i in range(count)]
 
 
 def effective_ray_serve(service: "VllmServiceConfig", total_nodes: int, gpus_per_node_values: list[int]) -> bool:
@@ -448,10 +586,10 @@ class VllmPDTierConfig(VllmServiceConfig):
     """One tier of a `vllm_pd` service as deployed. Built by the service, never written by a user."""
 
     nixl_side_channel_port: int
-    server_per_node: bool
     kv_transfer_config: dict[str, str]
 
     port_fields: ClassVar[tuple[str, ...]] = (*VllmServiceConfig.port_fields, "nixl_side_channel_port")
+    per_copy_fields: ClassVar[tuple[str, ...]] = (*VllmServiceConfig.per_copy_fields, "nixl_side_channel_port")
 
     def _kv_transfer_flag(self) -> str:
         # Single-quoted because it is JSON: it travels through the same single-quoted `bash -c` block as the rest
@@ -460,17 +598,14 @@ class VllmPDTierConfig(VllmServiceConfig):
             return ""
         return f" --kv-transfer-config {shlex.quote(json.dumps(self.kv_transfer_config, separators=(',', ':')))}"
 
-    def _nixl_pre_command(self) -> str:
+    def _nixl_pre_command(self, port: int) -> str:
         # The side-channel host is the node's own hostname, known only on the node, so it is a shell statement and
         # not an `env` entry.
-        return (
-            "export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)\n"
-            f"export VLLM_NIXL_SIDE_CHANNEL_PORT={self.nixl_side_channel_port}"
-        )
+        return f"export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)\nexport VLLM_NIXL_SIDE_CHANNEL_PORT={port}"
 
 
 # Set on the vllm_pd service, never on a tier: the service derives each tier's value.
-_PD_SERVICE_ONLY_FIELDS = ("server_per_node", "nixl_side_channel_port")
+_PD_SERVICE_ONLY_FIELDS = ("nixl_side_channel_port",)
 _DECODE_NIXL_PORT_OFFSET = 1
 
 
@@ -484,9 +619,6 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
     type: Literal["vllm_pd"]
     prefill: VllmServiceConfig
     decode: VllmServiceConfig
-    # Run an independent server on every node of each tier's pool instead of one data-parallel
-    # engine across them. The router then lists each node as its own endpoint.
-    server_per_node: bool = False
     # Prefill's NIXL side-channel port; decode uses this plus 1.
     nixl_side_channel_port: int = 5600
     prefill_policy: str = "cache_aware"
@@ -536,7 +668,6 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
                 _fields_set=tier.model_fields_set,
                 **dict(tier),
                 nixl_side_channel_port=nixl_port,
-                server_per_node=self.server_per_node,
                 kv_transfer_config={
                     "kv_connector": self.kv_connector,
                     "kv_role": role,
@@ -553,16 +684,22 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
         return dict(self._tiers)
 
     def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
-        """The vllm-router in front of the two tiers, which it addresses at the nodes the plan gave each.
+        """The vllm-router in front of the two tiers.
 
-        A tier's API rank runs on its head (the first of its nodes; the rest are headless), except a tier that runs
-        one server per node, which the router lists node by node.
+        A tier is addressed through its front when it has one, through each of its copies when it has copies and no
+        front, and otherwise at its head, the first of its nodes (the rest of the tier's ranks are headless).
         """
         endpoints = ""
         for flag, key, tier in (("--prefill", "prefill", self.prefill), ("--decode", "decode", self.decode)):
-            tier_nodes = plan.component(f"{planned.path}/{key}").nodes
-            for node in tier_nodes if self.server_per_node else tier_nodes[:1]:
-                endpoints += f' {flag} "http://${{gym_nodes[{node}]}}:{tier.port}"'
+            tier_path = f"{planned.path}/{key}"
+            if tier.route is None:
+                addresses = [plan.component(tier_path)]
+            elif isinstance(tier.route.front, HAProxyFront):
+                addresses = [plan.component(f"{tier_path}/front")]
+            else:
+                addresses = [plan.component(f"{tier_path}/{index}") for index in range(tier.route.copies)]
+            for address in addresses:
+                endpoints += f' {flag} "http://${{gym_nodes[{address.nodes[0]}]}}:{address.ports["port"]}"'
         command = (
             "vllm-router"
             f" --prefill-policy {shlex.quote(self.prefill_policy)}"
@@ -752,7 +889,7 @@ class DeclarativeServiceConfig(StrictModel):
             )
         return v
 
-    def accessors(self, name: str) -> ServiceAccessors:
+    def accessors(self, name: str, plan: Callable[[], Plan] | None = None) -> ServiceAccessors:
         parsed = urlparse(self.base_url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         if (var := self.runtime_api_key_var) is not None:
@@ -778,7 +915,7 @@ class DeclarativeServiceConfig(StrictModel):
 
 # Discriminated union keyed on `type`; Pydantic rejects unknown type values at parse time.
 ServiceConfig = Annotated[
-    Annotated[VllmNodeServiceConfig, Tag("vllm")]
+    Annotated[VllmServiceConfig, Tag("vllm")]
     | Annotated[RayServiceConfig, Tag("ray")]
     | Annotated[VllmPDServiceConfig, Tag("vllm_pd")]
     | Annotated[DeclarativeServiceConfig, Tag("openai_compatible")],

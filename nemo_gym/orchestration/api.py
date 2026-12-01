@@ -16,6 +16,7 @@
 import logging
 import re
 import warnings
+from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -51,9 +52,9 @@ from nemo_gym.orchestration.service_refs import (
 from nemo_gym.orchestration.services import (
     BaseModelServiceConfig,
     DeclarativeServiceConfig,
+    NoFront,
     RayServiceConfig,
     ServiceConfig,
-    VllmNodeServiceConfig,
     VllmPDServiceConfig,
     VllmPDTierConfig,
     VllmServiceConfig,
@@ -573,32 +574,6 @@ class SubmitConfig(StrictModel):
                 else (compute.node_pools if isinstance(compute, SlurmComputeConfig) else {})
             )
             service_nodes = sum(p.nodes for p in service_pools.values()) or total_nodes
-            if isinstance(service, VllmPDTierConfig) and service.server_per_node:
-                if service.number_of_instances != 1:
-                    raise ValueError(
-                        f"Service '{service_name}' runs one server per node (server_per_node), so each node is one "
-                        f"instance; number_of_instances must be 1, got {service.number_of_instances}."
-                    )
-                # Each node serves on its own, so size it as a single-node deployment.
-                service_nodes = 1
-            if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
-                if service.number_of_instances != 1:
-                    raise ValueError(
-                        f"Service '{service_name}' runs one server per node (server_per_node), so each node is one "
-                        f"instance; number_of_instances must be 1, got {service.number_of_instances}."
-                    )
-                if service.node_pool is None:
-                    raise ValueError(
-                        f"Service '{service_name}' runs one server per node (server_per_node) but has no node_pool. "
-                        "Pin it to the pool whose nodes should each run a server."
-                    )
-                if service.use_ray_serve:
-                    raise ValueError(
-                        f"Service '{service_name}' runs one server per node (server_per_node), which leaves no "
-                        "instances for the Ray Serve gateway to route; drop use_ray_serve."
-                    )
-                service_nodes = 1
-                service._node_count = compute.node_pools[service.node_pool].nodes
             if isinstance(compute, SlurmComputeConfig):
                 service_gpus = [p.gpus_per_node for p in service_pools.values() if p.gpus_per_node is not None]
             else:
@@ -630,26 +605,45 @@ class SubmitConfig(StrictModel):
         saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
         if not saved_config:
             self._reject_pool_variable_references()
+        if any(
+            isinstance(service, VllmServiceConfig) and service.route is not None for service in self.services.values()
+        ) and not isinstance(compute, SlurmComputeConfig):
+            raise ValueError("`route` is only supported on Slurm compute: it needs the planner to place the copies.")
         for bench_name, benchmark in self.driver.benchmarks.items():
             self._bind_policy(bench_name, benchmark, saved_config=saved_config)
             derived_policy_keys = set(_POLICY_VARS) if saved_config and benchmark.policy_service else set()
             if benchmark.command is not None and benchmark.run.keys() - derived_policy_keys:
                 raise ValueError(f"Benchmark '{bench_name}' {_COMMAND_AND_RUN}")
+
+        # Where the components run is needed to resolve a reference (a host, an assigned port), so the plan is
+        # made when the first reference needs it, after every benchmark's policy is bound.
+        planned: dict[str, Any] = {}
+
+        def plan() -> Any:
+            if "plan" not in planned:
+                from nemo_gym.orchestration.planner import plan_kubernetes, plan_slurm
+
+                planned["plan"] = (
+                    plan_slurm(self, compute) if isinstance(compute, SlurmComputeConfig) else plan_kubernetes(self)
+                )
+            return planned["plan"]
+
+        for bench_name, benchmark in self.driver.benchmarks.items():
             try:
-                benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
+                benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services, plan)
             except ValueError as e:
                 raise ValueError(f"Benchmark '{bench_name}' run config: {e}") from None
-            self._deferred_host_services |= deferred
             if not saved_config:
-                self._export_policy_vars(benchmark)
+                self._export_policy_vars(benchmark, plan, deferred)
+            self._deferred_host_services |= deferred
         # A saved config holds the resolved references, so the hosts a run needs are read back from its values.
         runs = repr([benchmark.run for benchmark in self.driver.benchmarks.values()])
         self._deferred_host_services |= {
-            name
+            path
             for name, service in self.services.items()
-            if isinstance(service, BaseModelServiceConfig)
-            and service.node_pool is not None
-            and f"oc.env:{service_host_env_var(name)}" in runs
+            if not isinstance(service, DeclarativeServiceConfig)
+            for path, _ in walk_components(name, service)
+            if f"oc.env:{service_host_env_var(path)}" in runs
         }
         check_host_var_collisions(self._deferred_host_services)
         if self._implicit_policies:
@@ -679,23 +673,13 @@ class SubmitConfig(StrictModel):
     def _reject_pool_variable_references(self) -> None:
         """Fail on a config that reads the `GYM_POOL_*` variables the batch script exports for node pools.
 
-        They were an internal interface; `service:NAME.host` replaces them. The URLs Gym writes for a
-        `server_per_node` policy name them too, and a resolved config submitted again holds those.
+        They were an internal interface; `service:NAME.host` replaces them.
         """
-        generated = [
-            re.compile(
-                rf"http://\$\{{oc\.env:GYM_POOL_{re.escape(bash_var(service.node_pool))}_NODE_\d+\}}:{service.port}/v1"
-            )
-            for service in self.services.values()
-            if isinstance(service, VllmNodeServiceConfig) and service.server_per_node and service.node_pool
-        ]
         texts = {f"driver.env.{key}": value for key, value in self.driver.env.items()}
         for bench_name, benchmark in self.driver.benchmarks.items():
             texts[f"benchmark '{bench_name}' run"] = repr(benchmark.run)
             texts[f"benchmark '{bench_name}' command"] = benchmark.command or ""
         for where, text in texts.items():
-            for url in generated:
-                text = url.sub("", text)
             if match := _POOL_VARIABLE.search(text):
                 pool = match["pool"]
                 on_pool = [
@@ -746,10 +730,14 @@ class SubmitConfig(StrictModel):
         if len(candidates) == 1:
             benchmark.policy_service = candidates[0]
             if benchmark.command is None:
-                # vllm_model takes a list of URLs, which is what a server_per_node service has.
+                # vllm_model takes a list of URLs, which is what a service with copies and no front exposes.
                 policy = self.services[candidates[0]]
-                per_node = isinstance(policy, VllmNodeServiceConfig) and policy.server_per_node
-                benchmark.policy_model_type = "vllm_model" if per_node else _IMPLICIT_POLICY_TYPE
+                front_less = (
+                    isinstance(policy, VllmServiceConfig)
+                    and policy.route is not None
+                    and isinstance(policy.route.front, NoFront)
+                )
+                benchmark.policy_model_type = "vllm_model" if front_less else _IMPLICIT_POLICY_TYPE
                 self._implicit_policies.append(bench_name)
                 benchmark.run[_POLICY_NODE] = {
                     "responses_api_models": {benchmark.policy_model_type: f"{SERVICE_REF_PREFIX}{candidates[0]}"}
@@ -767,23 +755,29 @@ class SubmitConfig(StrictModel):
                 "or `run.policy_model: {}` if the benchmark's own config declares a complete policy."
             )
 
-    def _export_policy_vars(self, benchmark: BenchmarkRunConfig) -> None:
+    def _export_policy_vars(self, benchmark: BenchmarkRunConfig, plan: Callable[[], Any], deferred: set[str]) -> None:
         """Fill `policy_base_url`, `policy_model_name` and `policy_api_key` for the bound policy, unless set.
 
         They stay available for configs that use them outside the policy node, and are what a `command`
-        benchmark exports as `NEMO_GYM_POLICY_*`. A deployed policy is addressed on localhost, because the
-        driver runs on its node; a declarative one by its own URL.
+        benchmark exports as `NEMO_GYM_POLICY_*`. The driver runs on the policy's first node, so a policy there is
+        addressed on localhost; a declarative one by its own URL, and one with copies by theirs.
         """
         if benchmark.policy_service is None or benchmark.policy_service not in self.services:
             return
-        service = self.services[benchmark.policy_service]
-        accessors = service.accessors(benchmark.policy_service)
-        per_node = isinstance(service, VllmNodeServiceConfig) and service.server_per_node
-        url = (
-            accessors.url
-            if per_node or isinstance(service, DeclarativeServiceConfig)
-            else f"http://localhost:{accessors.port}/v1"
-        )
+        name = benchmark.policy_service
+        service = self.services[name]
+        accessors = service.accessors(name, plan)
+        url = accessors.url
+        if isinstance(service, BaseModelServiceConfig) and not (
+            isinstance(service, VllmServiceConfig) and service.route is not None
+        ):
+            planned = plan().component(name)
+            if not planned.nodes or planned.nodes[0] == plan().component("driver").nodes[0]:
+                url = f"http://localhost:{accessors.port}/v1"
+            else:
+                deferred.update(accessors.host_paths)
+        else:
+            deferred.update(accessors.host_paths)
         for key, value in zip(_POLICY_VARS, (url, accessors.model, accessors.api_key)):
             benchmark.run.setdefault(key, value)
 
