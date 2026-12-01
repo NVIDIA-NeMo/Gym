@@ -3651,6 +3651,16 @@ class TestComposeUnboundAgent:
             "default_episode_timeout_seconds": 600,
         }
 
+    @mark.parametrize("harness_type", ["opencode_sandboxed_agent", "prime_agent"])
+    def test_swap_rejects_a_legacy_relay_that_would_drop_the_attempt_sandbox(self, harness_type: str) -> None:
+        config = self._session_environment_config(harness_type)
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        server["sandbox_provider"] = "attempt_sandboxes"
+        server["sandbox_config"] = {"image": "python", "workdir": "/workspace", "network": "inherit", "ttl_s": 3600}
+
+        with raises(ConfigError, match="legacy_agent relay.*cannot lend"):
+            GlobalConfigDictParser().compose_unbound_agent(config)
+
     @mark.parametrize("configured", [None, 600, 43200])
     def test_legacy_relay_keeps_an_explicit_episode_deadline(self, configured: object) -> None:
         config = self._session_environment_config("opencode_sandboxed_agent")

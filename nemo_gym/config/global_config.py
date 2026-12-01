@@ -1190,6 +1190,11 @@ Duplicate config paths:
             agent_name = (server.get(AGENT_SERVER_REF_KEY_NAME) or {}).get("name")
             if agent_name not in agent_names:
                 continue
+            if server.get("sandbox_provider") is not None or server.get("sandbox_config") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "
                 f"that agent type has no agent sessions, or its swap template runs on the host through /run."
