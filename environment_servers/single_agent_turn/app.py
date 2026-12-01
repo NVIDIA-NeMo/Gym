@@ -6,6 +6,7 @@
 import asyncio
 import json
 import logging
+import shlex
 from collections.abc import Callable, Mapping, Sequence
 from time import time
 from typing import Any, ClassVar, Literal
@@ -756,7 +757,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
                 },
             )
-            await self.sandboxes.create(key, spec)
+            sandbox = await self.sandboxes.create(key, spec)
+            # Some providers pass the workdir to exec without creating it. Prepare it before lending the sandbox.
+            made = await sandbox.exec(f"mkdir -p {shlex.quote(config.workdir)}", cwd="/")
+            if made.error_type is not None or made.return_code != 0:
+                output = (made.stderr or made.stdout or "").strip()[:500]
+                raise RuntimeError(
+                    f"the working directory {config.workdir!r} could not be created "
+                    f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
+                )
             handles.attempt_sandbox = True
             return await self.sandboxes.access(key, workdir=config.workdir)
         except Exception as error:
