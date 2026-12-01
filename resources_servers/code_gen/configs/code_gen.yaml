@@ -74,6 +74,9 @@ code_gen_environment_server:
       agent_server:
         type: responses_api_agents
         name: code_gen_simple_agent
+      # Each admitted episode can allocate a verifier group. Queue excess episodes before allocating those groups.
+      max_concurrent_episodes: 8
+      queue_timeout_seconds: 21600
       # The task has no tools and Simple Agent runs its loop in its own process, so the agent borrows no group.
       # code_gen's verifier_mode is separate: right before /verify this server starts a group from sandbox_config,
       # with the image and working directory code_gen declares (its own sandbox_config.image) and no network;

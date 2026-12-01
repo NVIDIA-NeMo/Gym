@@ -16,8 +16,11 @@
 import asyncio
 import base64
 import json
+import os
+import shutil
 import sys
 import zlib
+from pathlib import Path
 from typing import Generator
 from unittest.mock import MagicMock
 
@@ -31,13 +34,15 @@ from app import (
 )
 from fastapi.testclient import TestClient
 from lcb_integration.testing_util import MockStdinWithBuffer
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 from task_data import TaskData
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
+from nemo_gym.config.global_config import scoped_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NeMoGymResponse
-from nemo_gym.sandbox import SandboxAccess
+from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
     ResourcesSeedSessionRequest,
@@ -594,6 +599,32 @@ class TestLentSandboxVerify:
         request = self._lent_request()
         assert request.ng_sandbox_access == SandboxAccess.model_validate(_ACCESS)
         assert NG_SANDBOX_ACCESS_KEY not in request.model_dump()
+
+    @pytest.mark.skipif(
+        shutil.which("docker") is None or not os.environ.get("CODE_GEN_SANDBOX_IMAGE"),
+        reason="needs Docker and the code_gen verifier image",
+    )
+    async def test_docker_grades_a_solution_in_the_lent_sandbox(self) -> None:
+        image = os.environ["CODE_GEN_SANDBOX_IMAGE"]
+        root = Path(__file__).resolve().parents[3]
+        config = OmegaConf.load(root / "nemo_gym/sandbox/providers/docker/configs/docker.yaml")
+        config.sandbox.docker.create.network = "none"
+        async with AsyncSandbox({"docker": OmegaConf.to_container(config.sandbox.docker)}) as owner:
+            await owner.start(SandboxSpec(image=image, workdir="/tmp"))
+            access = SandboxAccess(
+                connection=DirectSandboxConnection(
+                    provider_config_ref="sandbox", descriptor=await owner.serialize(scope="operate")
+                ),
+                workdir="/tmp",
+            )
+            server = _make_server(sandbox_config={"image": image})
+            with scoped_global_config_dict(config):
+                for solution, expected in [("n = int(input())\nprint(n*n)", 1), ("print(0)", 0)]:
+                    request = _verify_request(solution)
+                    request.ng_sandbox_access = access
+                    grade = await server.verify(request)
+                    assert grade.reward == expected and not grade.mask_sample
+            assert (await owner.exec("true")).return_code == 0
 
     async def test_grades_in_the_borrowed_sandbox_and_releases_it(self, monkeypatch) -> None:
         lent = _LentSandbox()

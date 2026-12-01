@@ -58,7 +58,17 @@ the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the h
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
 and a runtime image before starting the server. Both `sandbox_provider` and `sandbox_config.image`
 are required; the verifier's group in the shipped pairing starts from the same image.
-`num_processes` caps the sandboxes code_gen starts itself.
+The shipped Environment Server admits up to 8 episodes per worker (`max_concurrent_episodes`), so at most 8
+verifier groups per worker can grade at once. Excess episodes wait at admission for up to 6 hours. Size the
+limit for the CPUs and memory available to concurrent grades, including any other Environment Server workers.
+`num_processes` separately limits fresh sandboxes that a code_gen worker starts for direct verification.
+
+Custom single-agent-turn pairings need both `sandbox_provider` and `sandbox_config` on the Environment Server.
+Use a provider that can lend a sandbox and enforce `no_network` for the verifier. The separate group starts
+before `/verify`, even for an empty response that would score zero. A provider startup failure at this point
+makes the episode retryable. With checkpointing enabled, an unfinished episode with a planned group replays from
+its input after a crash. Verification retries use the resources session cookie to reach the same worker and
+serialize grades in the same lent sandbox. Direct callers must preserve that cookie for multi-worker deployments.
 
 **Migration from Ray:** the Ray execution backend and dependency have been removed. Existing
 `app.py` configurations must supply a sandbox provider and image; there is no local-worker fallback.

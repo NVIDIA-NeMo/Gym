@@ -108,12 +108,13 @@ async def check_correctness_in_sandbox(
     Exactly one of ``sandbox`` and ``provider`` is given. ``sandbox`` is one the caller holds, such as the attempt's
     sandbox lent to ``/verify``: the tests run in it with ``config.python``, and it is left running for its owner.
     ``provider`` starts a fresh sandbox from ``config`` for this one grade, with ``metadata``, and stops it after.
-    *memory_limit_mb* caps the task's memory; *deadline_s* replaces ``check_correctness``'s own deadline.
+    ``memory_limit_mb`` caps the grading process inside either sandbox. Only a fresh sandbox can also increase its
+    allocation for the task. A lent group's memory was set by the Environment Server when it started the group.
+    ``deadline_s`` replaces ``check_correctness``'s own deadline.
     """
     request: dict[str, Any] = {"sample": sample, "generation": generation, "timeout": timeout, "debug": debug}
     if memory_limit_mb is not None:
         request["memory_limit_mb"] = memory_limit_mb
-        config = _with_memory(config, memory_limit_mb)
     if deadline_s is not None:
         request["deadline_s"] = deadline_s
     return await _grade(
@@ -155,7 +156,7 @@ async def check_assertions_in_sandbox(
             "deadline_s": deadline_s,
         },
         exec_timeout=exec_timeout_s(time_limit_s, len(tests), deadline_s=deadline_s),
-        config=_with_memory(config, memory_limit_mb),
+        config=config,
         sandbox=sandbox,
         provider=provider,
         metadata=metadata,
@@ -190,6 +191,8 @@ async def _grade(
             env=cpu_cap_env(config.resources.cpu) | config.env,
         )
     else:
+        if "memory_limit_mb" in request:
+            config = _with_memory(config, request["memory_limit_mb"])
         parsed = await run_verification_sandbox(
             provider=provider,
             config=config,
