@@ -342,10 +342,34 @@ class TestMessagesStreamKeepalive:
         assert response.text.endswith(f"event: error\ndata: {json.dumps(events[-1])}\n\n")
 
     @pytest.mark.parametrize(
+        ("status", "error_type"),
+        [
+            (401, "authentication_error"),
+            (402, "billing_error"),
+            (403, "permission_error"),
+            (404, "not_found_error"),
+            (413, "request_too_large"),
+            (529, "overloaded_error"),
+        ],
+    )
+    def test_failure_after_pings_states_the_error_type_of_its_status(self, status: int, error_type: str) -> None:
+        """The ``error`` event has the type that Anthropic's API gives the status, for a failure of the server
+        and for an upstream failure that it propagates."""
+        for failure in (HTTPException(status_code=status, detail="refused"), _upstream_error(status, b"refused")):
+            response = _slow_client(failure, stream_keepalive_s=_KEEPALIVE_S).post("/v1/messages", json=_STREAM_BODY)
+
+            assert response.status_code == 200
+            assert _events(response.text)[-1]["error"]["type"] == error_type
+
+    @pytest.mark.parametrize(
         ("failure", "error"),
         [
             (
                 _upstream_error(502, b"engine restarted"),
+                {"type": "api_error", "message": "HTTP 500: Model request failed"},
+            ),
+            (
+                _upstream_error(401, b"no such key"),
                 {"type": "api_error", "message": "HTTP 500: Model request failed"},
             ),
             (
@@ -357,7 +381,7 @@ class TestMessagesStreamKeepalive:
                 {"type": "invalid_request_error", "message": "This model's maximum context length is 8 tokens."},
             ),
         ],
-        ids=["upstream 502", "propagated refusal"],
+        ids=["upstream 502", "upstream 401", "propagated refusal"],
     )
     def test_server_hiding_upstream_statuses_still_reports_a_refusal(self, failure: Exception, error: dict) -> None:
         client, server = _client(_SlowModel, stream_keepalive_s=_KEEPALIVE_S)
