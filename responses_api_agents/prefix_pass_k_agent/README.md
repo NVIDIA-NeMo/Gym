@@ -22,8 +22,13 @@ Some environments keep their state in the resources server and serve their tools
 session (AutomationBench). With `tool_executor: resources_server` the agent attaches to no sandbox: every call, replayed
 or generated, goes to that endpoint with the session's cookies, the server's reply text is the tool turn, and `/verify`
 scores the state the calls left. Every named call is sent, so the server answers an unknown tool or bad arguments the
-way the captured harness did. A call the server fails to answer (a non-2xx reply or a dropped connection) aborts the
-attempt and masks the sample, as a sandbox failure does. This executor needs the `function_calling` wire; the git and
+way the captured harness did. The exception is a name that is not a tool's: one of the server's own routes
+(`seed_session`, `verify`, `close_session`, `aggregate_metrics`, `mcp`, `run`) or anything outside `[A-Za-z0-9_-]`. Such
+a call is not sent, and the model reads `Tool '<name>' does not exist.` as the tool turn. A call the server fails to
+answer (a non-2xx reply or a dropped connection) aborts the attempt and masks the sample, as a sandbox failure does; a
+request that may have reached the server is never sent twice, because the first copy may have changed the state.
+`/verify` releases the session; an attempt that ends before it (a model error, a cancelled rollout) closes the session
+with `/close_session` when the seed reply named it. This executor needs the `function_calling` wire; the git and
 network options below are sandbox-only and are refused with it.
 
 ## Configuration
@@ -33,7 +38,7 @@ network options below are sandbox-only and are refused with it.
 | `wire` | `backticks` | must match the wire the trajectories were captured on |
 | `tool_executor` | `sandbox` | `sandbox`: commands run in the task container; `resources_server`: calls go to the resources server's tool endpoints (above) |
 | `sandbox_provider` | none | required with `tool_executor: sandbox` |
-| `max_forwards` | 3 | candidate turns after the handover; `null` takes each row's `prefix_pass_k.max_forwards` |
+| `max_forwards` | 3 | candidate turns after the handover; `null` takes each row's `prefix_pass_k.max_forwards`, which must be an integer |
 | `on_unparsed_forward` | `resample` | a forward with no usable call: `resample` spends it and samples again from the same transcript (the SWE reference bridge); `stop` ends the candidate's turns, as a verifiers-style harness ends a rollout on a turn without tool calls |
 | `replay_assistant_text` | false | keep the captured assistant text of function-calling prefix turns next to their calls; the model server decides whether it reaches the prompt |
 | `step_timeout` | 60 | seconds per command |

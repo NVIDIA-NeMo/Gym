@@ -53,7 +53,7 @@ from uuid import uuid4
 from aiohttp import ClientConnectionError, ClientResponseError
 from fastapi import Request
 from omegaconf import OmegaConf
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from nemo_gym.base_resources_server import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.base_responses_api_agent import (
@@ -71,6 +71,7 @@ from nemo_gym.core import (
     FailureClassificationConfig,
     FailureReportRow,
     NgFailureEvent,
+    EpisodeId,
     OutcomeAction,
     OutcomeDecision,
     StageOutcomePolicyConfig,
@@ -87,6 +88,7 @@ from nemo_gym.openai_utils import (
 )
 from nemo_gym.sandbox import AsyncSandbox, create_provider, sandbox_failure
 from nemo_gym.sandbox.config import resolve_provider_config
+from nemo_gym.server_runtime import ResourcesCloseSessionRequest, seed_resources_session_id
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
     get_response_json,
@@ -540,6 +542,17 @@ class SandboxExecError(Exception):
         self.failure_kind = failure_kind
 
 
+# The resources server's own POST routes share the path space of its tools. A tool call must never reach them:
+# `/seed_session` with the session's cookies would replace the task's state, and `/verify` would end the session.
+RESERVED_TOOL_NAMES = frozenset({"seed_session", "verify", "close_session", "aggregate_metrics", "mcp", "run"})
+# The alphabet of function names. Anything else (a slash, a dot segment, percent-encoding, a query) could address
+# another path than `/<tool name>`.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# The server client retries without a deadline, so the close of a failed attempt is bounded: a dead server must not
+# hide the error that ended the attempt.
+CLOSE_SESSION_TIMEOUT_S = 30.0
+
+
 class ResourcesServerTools:
     """The seeded session's tools on the resources server, standing in for the sandbox.
 
@@ -547,18 +560,48 @@ class ResourcesServerTools:
     executor passes its container. A call that the server fails to answer (not
     an error text it returns for the model, but a non-2xx reply or a broken
     connection) raises SandboxExecError: like a sandbox failure, the call may
-    already have changed the state, so the attempt is aborted and masked.
+    already have changed the state, so the attempt is aborted and masked. For
+    the same reason a request that may have reached the server is never sent
+    twice.
+
+    A name that is not a tool's (one of the server's own routes, or not a
+    function name at all) is not sent: the model reads an error as the tool
+    turn, as it does for an unknown tool.
+
+    `/verify` releases the session. An attempt that ends before `/verify`
+    answered (a model error, a cancelled rollout) closes the session in
+    `stop()` instead, when the seed reply named it (`session_id`).
     """
 
-    def __init__(self, server_client: Any, server_name: str, cookies: Dict[str, Any]) -> None:
+    def __init__(
+        self,
+        server_client: Any,
+        server_name: str,
+        cookies: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+        episode_id: Optional[EpisodeId] = None,
+    ) -> None:
         self.server_client = server_client
         self.server_name = server_name
         self.cookies = cookies
+        self.session_id = session_id
+        self.episode_id = episode_id
+        # Set once /verify has answered: the resources server has released the session.
+        self.verified = False
 
     async def call(self, name: str, arguments: Any) -> str:
+        if name in RESERVED_TOOL_NAMES or not TOOL_NAME.fullmatch(name):
+            return f"Tool {name!r} does not exist."
         try:
+            # A tool call can change the session's state, so a connection dropped after the request was sent is
+            # not resent: the first copy may have run. A connection that was never made is still retried.
             response = await self.server_client.post(
-                server_name=self.server_name, url_path=f"/{name}", json=arguments, cookies=self.cookies
+                server_name=self.server_name,
+                url_path=f"/{name}",
+                json=arguments,
+                cookies=self.cookies,
+                _resend_after_disconnect=False,
             )
             body = (await response.content.read()).decode()
         except Exception as exc:
@@ -572,7 +615,23 @@ class ResourcesServerTools:
         return body
 
     async def stop(self) -> None:
-        """The resources server releases the session at /verify; there is no container to stop."""
+        """Close the session of an attempt that never reached `/verify`; there is no container to stop.
+
+        The close names the session the seed reply reported, as session routing requires. A seed reply that named
+        none leaves nothing to close with.
+        """
+        if self.verified or not self.session_id or self.episode_id is None:
+            return
+        async with asyncio.timeout(CLOSE_SESSION_TIMEOUT_S):
+            response = await self.server_client.post(
+                server_name=self.server_name,
+                url_path="/close_session",
+                json=ResourcesCloseSessionRequest(
+                    resources_session_id=self.session_id, episode_id=self.episode_id
+                ).model_dump(mode="json"),
+                cookies=self.cookies,
+            )
+            await raise_for_status(response)
 
 
 class PrefixPassKAgent(SimpleResponsesAPIAgent):
@@ -691,7 +750,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 return False
             # The captured calls verbatim, ids and argument strings included:
             # they are rendered back into every later prompt.
-            messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+            content = (step.get("content") or None) if self.config.replay_assistant_text else None
+            messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
             captured = dict(zip([call.get("id") for call in tool_calls], step.get("captured_observations") or []))
             overrides = step.get("replay_commands") or {}
             for call_id, command in commands:
@@ -993,7 +1053,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         if max_forwards is None:
             if spec.get("max_forwards") is None:
                 raise ValueError("max_forwards is None, so every row needs prefix_pass_k.max_forwards")
-            max_forwards = int(spec["max_forwards"])
+            try:
+                # The config field's own validation: 3 and 3.0 are budgets, 1.9 is not.
+                max_forwards = TypeAdapter(int).validate_python(spec["max_forwards"])
+            except ValidationError as error:
+                raise ValueError(
+                    f"prefix_pass_k.max_forwards must be an integer, got {spec['max_forwards']!r}"
+                ) from error
 
         messages: List[Dict[str, Any]] = [dict(item) for item in (body.input or [])]
         if self.config.wire == "function_calling":
@@ -1201,7 +1267,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         if uses_sandbox:
             sandbox = await self._connect_sandbox(seed_session_result)
         else:
-            sandbox = ResourcesServerTools(self.server_client, self.config.resources_server.name, cookies)
+            sandbox = ResourcesServerTools(
+                self.server_client,
+                self.config.resources_server.name,
+                cookies,
+                session_id=seed_resources_session_id(seed_session_response.headers),
+                episode_id=EpisodeId.from_capture_key(self.rollout_id_from_run(body) or "prefix-pass-k-run"),
+            )
         self._session_id_to_sandbox[session_key] = sandbox
         try:
             if self.config.offline:
@@ -1238,6 +1310,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 )
                 await raise_for_status(verify_response)
                 verify_json = await get_response_json(verify_response)
+                if isinstance(sandbox, ResourcesServerTools):
+                    sandbox.verified = True
             except Exception:
                 if not (aborted or commit_decision is not None):
                     raise
