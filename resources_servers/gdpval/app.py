@@ -95,6 +95,7 @@ from resources_servers.gdpval.judge_panel import (
     panel_summary,
 )
 from resources_servers.gdpval.judge_telemetry import JudgeTelemetrySink, classify_judge_error
+from resources_servers.gdpval.judge_usage import empty_usage, estimated_cost_usd, merge_usage
 from resources_servers.gdpval.reference_files import download_reference_files
 from resources_servers.gdpval.s3_references import S3ReferenceCache, is_s3_uri
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY, is_permanent_judge_error
@@ -109,6 +110,12 @@ from resources_servers.gdpval.task_sandbox import (
     start_task_sandbox,
 )
 from resources_servers.gdpval.tavily_search import TavilySearch, fetch_web_page, web_client
+from resources_servers.gdpval.web_guard import (
+    BLOCKED_MESSAGE,
+    DEFAULT_BLOCKED_WEB_PATTERNS,
+    WebGuard,
+    load_web_exclusions,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -130,6 +137,7 @@ def _is_invalid_judge_result(judge_result: Any) -> bool:
 
 
 _DEFAULT_JUDGE_PROMPT_FPATH = str(Path(__file__).parent / "prompts" / "judge_prompt.j2")
+_DEFAULT_WEB_EXCLUSIONS_FPATH = str(Path(__file__).parent / "search_exclusions.json")
 _DEFAULT_REFERENCE_ELO = 1000.0
 
 
@@ -229,6 +237,11 @@ class JudgePanelMember(BaseModel):
     # max_serialized_request_bytes wins; otherwise this member is excluded.
     raster_dpi_tiers: Tuple[int, ...] = ()
     max_serialized_request_bytes: Optional[int] = None
+    # USD per million tokens. With input and output set, each verify response and the aggregate metrics
+    # carry an estimated judge cost next to the token counts (see judge_usage.py). Comparison mode only.
+    input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    cached_input_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
+    output_usd_per_mtok: Optional[float] = Field(default=None, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -365,8 +378,10 @@ class GDPValResourcesServerConfig(BaseResourcesServerConfig):
     judge_pdf_include_text: bool = True
     # Exact request-wide image cap for raster and PDF-overflow transports.
     judge_max_images_per_request: int = 450
-    # Include nested task inputs while leaving submission directories shallow.
-    judge_reference_files_recursive: bool = False
+    # Show the judges the task's input files. GDPval stores each one a directory down
+    # (reference_files/<hash>/<name>), so without recursion the judges see none of them.
+    # Submission directories stay shallow either way.
+    judge_reference_files_recursive: bool = True
     # Use the eval tree's prepared copies of the original benchmark inputs,
     # persisted from host downloads separately from model-authored submissions.
     # Enable only after validating those inputs during preparation.
@@ -449,6 +464,13 @@ class GDPValResourcesServerConfig(BaseResourcesServerConfig):
     # attempts at most, rotating keys on 401/403/429 and 5xx.
     tavily_api_key: Union[str, List[str]]
     tavily_max_sweeps: int = Field(default=1, ge=1)
+    # Case-insensitive regexes that web_search and fetch_web_page refuse in a query or URL and drop
+    # from search results, so the agent cannot look up GDPval's published answers. The current
+    # task's id is always added. An empty list leaves only the task id. See web_guard.py.
+    blocked_web_patterns: List[str] = Field(default_factory=lambda: list(DEFAULT_BLOCKED_WEB_PATTERNS))
+    # Sites web_search and fetch_web_page refuse outright, in the format of benchmarks/hle/search_exclusions.json.
+    # None uses search_exclusions.json beside this file (Hugging Face and the sites hosting GDPval submissions).
+    web_exclusions_fpath: Optional[str] = None
 
     # /verify writes each rollout's files to ``<persist_deliverables_dir>/task_<task_id>/repeat_<n>/``.
     persist_deliverables_dir: str
@@ -725,6 +747,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
         self._judge_prompt_fpath: str = self.config.judge_prompt_template_fpath or _DEFAULT_JUDGE_PROMPT_FPATH
         self._judge_telemetry = JudgeTelemetrySink(self.config.judge_telemetry_output_dir)
         self._tavily = TavilySearch(api_keys=self.config.tavily_api_key, max_sweeps=self.config.tavily_max_sweeps)
+        self._web_domains, self._web_url_substrings = load_web_exclusions(
+            self.config.web_exclusions_fpath or _DEFAULT_WEB_EXCLUSIONS_FPATH
+        )
         if self.config.num_workers not in (None, 1):
             raise ValueError("GDPVal sessions are process-local and require num_workers=1")
         self._sessions: Dict[str, _TaskSession] = {}
@@ -1009,12 +1034,27 @@ class GDPValResourcesServer(SimpleResourcesServer):
         self._get_session(request).finish_call = {"tool": "abandon_task_finish", **body.model_dump()}
         return body.reason
 
-    async def web_search(self, body: WebSearchRequest) -> str:
-        async with web_client() as client:
-            return await self._tavily.search(body.query, client)
+    def _web_guard(self, request: Request) -> WebGuard:
+        # A call outside a seeded session still gets the pattern guard, just without a task id.
+        session = self._sessions.get(request.session.get(SESSION_ID_KEY))
+        return WebGuard(
+            self.config.blocked_web_patterns,
+            session.task_id.task_id if session else None,
+            self._web_domains,
+            self._web_url_substrings,
+        )
 
-    async def fetch_web_page(self, body: FetchWebPageRequest) -> str:
+    async def web_search(self, request: Request, body: WebSearchRequest) -> str:
+        guard = self._web_guard(request)
+        if guard.blocks(body.query):
+            return f"<error>{BLOCKED_MESSAGE}</error>"
         async with web_client() as client:
+            return await self._tavily.search(body.query, client, guard)
+
+    async def fetch_web_page(self, request: Request, body: FetchWebPageRequest) -> str:
+        guard = self._web_guard(request)
+        async with web_client() as client:
+            client.event_hooks["request"].append(guard.check_request)
             return await fetch_web_page(body.url, client)
 
     async def _collect_deliverables(self, session: _TaskSession) -> str:
@@ -1101,6 +1141,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
                     max_video_files=member.max_video_files,
                     raster_dpi_tiers=tuple(member.raster_dpi_tiers),
                     max_serialized_request_bytes=member.max_serialized_request_bytes,
+                    input_usd_per_mtok=member.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=member.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=member.output_usd_per_mtok,
                 )
             )
         # Transport routing (needed/sections_by_judge, per-judge receipts, and
@@ -1115,6 +1158,33 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 f"'name' on members sharing a model): duplicates={duplicates}"
             )
         return judges
+
+    @staticmethod
+    def _judge_usage_summary(
+        per_judge_usage: Dict[str, Dict[str, Any]], resolved_judges: List[ResolvedJudge]
+    ) -> Dict[str, Any]:
+        prices = {judge.name: judge for judge in resolved_judges}
+        total = empty_usage()
+        estimates: List[Optional[float]] = []
+        per_judge: Dict[str, Dict[str, Any]] = {}
+        for name, usage in per_judge_usage.items():
+            merge_usage(total, usage)
+            judge = prices.get(name)
+            estimate = (
+                estimated_cost_usd(
+                    usage,
+                    input_usd_per_mtok=judge.input_usd_per_mtok,
+                    cached_input_usd_per_mtok=judge.cached_input_usd_per_mtok,
+                    output_usd_per_mtok=judge.output_usd_per_mtok,
+                )
+                if judge is not None
+                else None
+            )
+            estimates.append(estimate)
+            per_judge[name] = {**usage, **({"estimated_cost_usd": estimate} if estimate is not None else {})}
+        if estimates and all(estimate is not None for estimate in estimates):
+            total["estimated_cost_usd"] = sum(estimates)
+        return {"per_judge": per_judge, "total": total}
 
     def _route_media_judges(
         self, judges: List[ResolvedJudge], *, task_id: str, modalities: Set[str], label: str
@@ -1597,6 +1667,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
         per_ref_results: List[Dict[str, Any]] = []
         # eval-perspective per-judge tally pooled across every reference × repeat.
         per_judge_totals: Dict[str, Dict[str, int]] = {}
+        per_judge_usage: Dict[str, Dict[str, Any]] = {}
         # Per-reference judge failures (timeouts, upstream 5xx, oversize/context
         # payloads). With multiple references a single failed matchup must NOT
         # discard the whole rollout — we skip just that (ref × repeat) and keep
@@ -1872,6 +1943,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                             telemetry=self._judge_telemetry,
                             telemetry_context=telemetry_context,
                             transport_by_judge=transport_receipts,
+                            # Filled as responses come back, so a matchup that fails keeps what it was billed.
+                            usage_by_judge=per_judge_usage,
                         )
                         result["transport_by_judge"] = transport_receipts
                         if media_exclusions:
@@ -1959,7 +2032,14 @@ class GDPValResourcesServer(SimpleResourcesServer):
             if transport_ineligible_matchups + permanent_error_matchups == attempted_matchups:
                 # Every error is one the same payload will hit again, so a retry cannot succeed.
                 return _permanent_judge_failure(
-                    body, "comparison", {"error": "permanent_judge_error", "ref_errors": ref_errors}
+                    body,
+                    "comparison",
+                    {
+                        "error": "permanent_judge_error",
+                        "ref_errors": ref_errors,
+                        # Responses that came back before the errors were billed.
+                        "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
+                    },
                 )
             # The judge could not grade this deliverable, which says nothing about the model. Raised as a judge
             # failure, it leaves the score as a masked row that keeps the saved answer, and recovery grades that
@@ -2008,6 +2088,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 # per-member vote tally (eval-perspective).
                 "judge_panel": panel_summary(judges),
                 "per_judge": per_judge_totals,
+                # Token usage and cost of this rollout's judge calls, per judge and in total.
+                "judge_usage": self._judge_usage_summary(per_judge_usage, resolved_judges),
                 # True when this task's audio/video content forced routing to the
                 # AV-capable judge subset (``judge_panel`` above reflects it).
                 "av_routed": av_routed,
@@ -2320,6 +2402,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 extra["comparison/reference_elo"] = self.config.reference_elo
                 extra["comparison/num_references"] = 1
 
+        extra.update(_judge_usage_metrics(body.verify_responses))
+
         merged_agent = {**base.agent_metrics, **extra}
         merged_key = {**base.key_metrics, **extra}
         return AggregateMetrics(
@@ -2328,6 +2412,38 @@ class GDPValResourcesServer(SimpleResourcesServer):
             key_metrics=merged_key,
             repeat_level_metrics=base.repeat_level_metrics,
         )
+
+
+def _judge_usage_metrics(verify_responses: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Sum the judge usage of every rollout into ``comparison/judge_usage/...`` metrics.
+
+    Each judge is under ``per_judge/<name>/`` and their sum under ``total/``, so no judge name can
+    collide with the total. An estimated cost is reported only when every rollout that used the judge
+    carried one, so a partial sum never passes for the whole.
+    """
+    per_judge: Dict[str, Dict[str, Any]] = {}
+    estimates: Dict[str, List[Optional[float]]] = {}
+    for vr in verify_responses:
+        summary = (vr.get("judge_response") or {}).get("judge_usage") or {}
+        for name, usage in (summary.get("per_judge") or {}).items():
+            merge_usage(per_judge.setdefault(name, empty_usage()), usage)
+            estimates.setdefault(name, []).append(usage.get("estimated_cost_usd"))
+    if not per_judge:
+        return {}
+    total = empty_usage()
+    metrics: Dict[str, float] = {}
+    for name, usage in per_judge.items():
+        merge_usage(total, usage)
+        for field, value in usage.items():
+            metrics[f"comparison/judge_usage/per_judge/{name}/{field}"] = value
+        if all(estimate is not None for estimate in estimates[name]):
+            metrics[f"comparison/judge_usage/per_judge/{name}/estimated_cost_usd"] = sum(estimates[name])
+    for field, value in total.items():
+        metrics[f"comparison/judge_usage/total/{field}"] = value
+    every_estimate = [estimate for values in estimates.values() for estimate in values]
+    if all(estimate is not None for estimate in every_estimate):
+        metrics["comparison/judge_usage/total/estimated_cost_usd"] = sum(every_estimate)
+    return metrics
 
 
 if __name__ == "__main__":
