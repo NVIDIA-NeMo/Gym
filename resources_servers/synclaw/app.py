@@ -160,28 +160,37 @@ class SynClawResourcesServer(SynClawVerifier, SimpleResourcesServer):
         return SynClawSeedSessionResponse(input=response_input)
 
     async def call_tool(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        extra = body.pop("extra_tool_call_arguments", {})
+        extra = body.pop("extra_tool_call_arguments", None) or {}
         target_smiles = extra.get("target_smiles")
+        if self.config.hide_target_building_block and not target_smiles:
+            return _tool_error(path, "Target filtering requires the task target_smiles")
 
         loop = asyncio.get_running_loop()
         async with self._semaphore:
-            pool = self._pool
-            try:
-                return await loop.run_in_executor(
-                    pool,
-                    _run_tool_in_worker,
-                    path,
-                    body,
-                    target_smiles,
-                    self.config.hide_target_building_block,
-                )
-            except BrokenProcessPool:
-                # A dead worker breaks the whole pool. This call still fails, but later ones get a new pool.
-                if self._pool is pool:
-                    LOG.error("BioNeMo-SynClaw tool pool broke; starting a new one")
-                    pool.shutdown(wait=False)
-                    self._pool = self._new_pool()
-                raise
+            # A dead worker breaks the whole pool and fails every call in flight on it, whichever one died.
+            # So retry once on a fresh pool before reporting the failure to the model.
+            for attempt in range(2):
+                pool = self._pool
+                try:
+                    return await loop.run_in_executor(
+                        pool,
+                        _run_tool_in_worker,
+                        path,
+                        body,
+                        target_smiles,
+                        self.config.hide_target_building_block,
+                    )
+                except BrokenProcessPool:
+                    if self._pool is pool:
+                        LOG.error("BioNeMo-SynClaw tool pool broke; starting a new one")
+                        pool.shutdown(wait=False)
+                        self._pool = self._new_pool()
+            return _tool_error(path, "The tool worker crashed twice while running this call")
+
+
+def _tool_error(tool_name: str, message: str) -> dict[str, Any]:
+    """An error tool result the model can read, so one bad call does not end the rollout."""
+    return {"valid": False, "error": "tool_unavailable", "tool_name": tool_name, "message": message}
 
 
 class _FixtureVerifier(SynClawVerifier):

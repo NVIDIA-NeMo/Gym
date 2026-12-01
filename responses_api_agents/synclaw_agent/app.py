@@ -107,6 +107,11 @@ logger = logging.getLogger(__name__)
 _INTERNAL_TRAJECTORY_KEY = "_ng_trajectory"
 
 
+def _cookie_values(cookies: Any) -> dict[str, str]:
+    """Flatten a plain dict or an aiohttp cookie jar of morsels into name-to-value pairs."""
+    return {str(name): str(getattr(value, "value", value)) for name, value in (cookies or {}).items()}
+
+
 class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
     model_server: ModelServerRef
@@ -359,7 +364,7 @@ class SynClawAgent(SimpleResponsesAPIAgent):
                 update={_INTERNAL_TRAJECTORY_KEY: trajectory.model_dump(mode="json")}
             )
         for key, val in (*transport.cookies.items(), *tool_executor.cookies.items()):
-            response.set_cookie(key, val)
+            response.set_cookie(key, getattr(val, "value", val))
 
         return model_response
 
@@ -385,7 +390,7 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         )
         await raise_for_status(seed_session_response)
         seed_session_json = await get_response_json(seed_session_response)
-        cookies = seed_session_response.cookies
+        cookies = _cookie_values(seed_session_response.cookies)
 
         body.responses_create_params = SynClawSeedSessionResponse.model_validate(seed_session_json)
 
@@ -397,7 +402,7 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         )
         await raise_for_status(response)
         model_response_json = await get_response_json(response)
-        cookies = response.cookies
+        cookies = _cookie_values(response.cookies)
         raw_trajectory = model_response_json.pop(_INTERNAL_TRAJECTORY_KEY, None)
         trajectory = None
         if raw_trajectory is not None and self.rollout_id_from_run(body) is not None:
@@ -577,7 +582,7 @@ class _GymTransport:
                     raise
 
             model_response_json = await get_response_json(model_response)
-        self.cookies = model_response.cookies
+        self.cookies = {**self.cookies, **_cookie_values(model_response.cookies)}
 
         # Summed per turn as in simple_agent. A turn that omits a detail count (e.g. reasoning
         # tokens from vLLM < 0.28) leaves that total null rather than silently undercounted.
@@ -744,7 +749,7 @@ class _GymToolExecutor:
         )
         await raise_for_status(api_response)
         tool_output = await get_response_json(api_response)
-        self.cookies = api_response.cookies
+        self.cookies = {**self.cookies, **_cookie_values(api_response.cookies)}
         return tool_output
 
 

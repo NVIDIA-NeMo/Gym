@@ -5,7 +5,6 @@ import asyncio
 import os
 import signal
 import sys
-from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -256,7 +255,7 @@ class TestCallTool:
         assert len(server._pool._processes) == server.config.max_concurrent_tool_calls
 
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Tool workers are forked processes on Linux")
-    async def test_dead_worker_fails_one_call_then_the_pool_is_replaced(self, server):
+    async def test_dead_worker_is_retried_on_a_fresh_pool(self, server):
         broken = server._pool
         os.kill(next(iter(broken._processes)), signal.SIGKILL)
         for _ in range(100):  # The pool notices the death asynchronously.
@@ -264,10 +263,21 @@ class TestCallTool:
                 break
             await asyncio.sleep(0.05)
         call = {"smiles_a": "CCO", "smiles_b": "CCO", "extra_tool_call_arguments": {"target_smiles": "CCO"}}
-        with pytest.raises(BrokenProcessPool):
-            await server.call_tool("similarity", dict(call))
-        assert server._pool is not broken
         assert (await server.call_tool("similarity", dict(call)))["valid"] is True
+        assert server._pool is not broken
+
+    async def test_missing_target_returns_tool_error_when_hiding_target(self, server):
+        server.config.hide_target_building_block = True
+        result = await server.call_tool("similarity", {"smiles_a": "CCO", "smiles_b": "CCO"})
+        assert result["valid"] is False
+        assert result["error"] == "tool_unavailable"
+
+    async def test_null_extra_arguments_are_tolerated(self, server):
+        server.config.hide_target_building_block = False
+        result = await server.call_tool(
+            "similarity", {"smiles_a": "CCO", "smiles_b": "CCO", "extra_tool_call_arguments": None}
+        )
+        assert result["valid"] is True
 
     async def test_unknown_tool_returns_argument_error(self, server):
         result = await server.call_tool("not_a_real_tool", {"extra_tool_call_arguments": {"target_smiles": "CCO"}})
@@ -363,7 +373,8 @@ async def test_target_stock_filter_is_task_local(tmp_path: Path, hide_target: bo
         scored = await server.verify(_make_request(analogue))
         assert scored.target_hidden_from_stock is hide_target
         if hide_target:
-            with pytest.raises(ValueError, match="requires the task target_smiles"):
-                await server.call_tool("search_building_blocks", {"query": "*"})
+            missing = await server.call_tool("search_building_blocks", {"query": "*"})
+            assert missing["valid"] is False
+            assert "requires the task target_smiles" in missing["message"]
     finally:
         server._pool.shutdown()
