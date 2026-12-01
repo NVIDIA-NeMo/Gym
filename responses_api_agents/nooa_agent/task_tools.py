@@ -10,8 +10,8 @@ worker's side and imports nothing the sandbox runtime lacks.
 import asyncio
 import inspect
 import logging
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager
 from typing import Any, Literal
 
 from nooa.mcp import MCPBaseClient, MCPManager, MCPTool, create_mcp_client
@@ -23,6 +23,9 @@ LOGGER = logging.getLogger(__name__)
 # The context block that names the task's skills directory to the model.
 TASK_SKILLS_CONTEXT = "task_skills"
 _CLOSE_TIMEOUT_SECONDS = 10
+
+# Opens the record of one tool call, given the tool's name and arguments, and yields the record to complete.
+RecordToolCall = Callable[[str, dict[str, Any]], AbstractContextManager[Any]]
 
 
 class TaskToolSetupError(RuntimeError):
@@ -46,17 +49,52 @@ class TaskMCPServer(BaseModel):
     args: list[str] = Field(default_factory=list)
 
 
+class _RecordedSession:
+    """A held session whose tool calls are recorded: each call, its result and its status."""
+
+    def __init__(self, session: Any, tool_prefix: str, record_call: RecordToolCall) -> None:
+        self._session = session
+        self._tool_prefix = tool_prefix
+        self._record_call = record_call
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, *args: Any, **kwargs: Any) -> Any:
+        with self._record_call(f"{self._tool_prefix}.{name}", dict(arguments or {})) as record:
+            result = await self._session.call_tool(name, arguments, *args, **kwargs)
+            content = getattr(result, "content", None) or []
+            if content and all(getattr(item, "type", None) == "text" for item in content):
+                record.output = "\n".join(item.text for item in content)
+            else:
+                record.output = result
+            if getattr(result, "isError", False):
+                record.status = "failed"
+                record.error_type = "tool_error"
+            return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class HeldMCPClient:
     """One MCP session, opened by the first tool call and kept until the run ends.
 
     NOOA's clients open a session for every tool call. A server that keeps state per session, such as a browser's
     element references, loses it between two calls, so the task's tools call through this client instead. A
-    session that ended is opened again by the next call.
+    session that ended is opened again by the next call. With ``record_call``, every tool call made through the
+    session is recorded under ``tool_prefix``, the name the server's tools have on the agent.
     """
 
-    def __init__(self, client: MCPBaseClient, server_name: str) -> None:
+    def __init__(
+        self,
+        client: MCPBaseClient,
+        server_name: str,
+        *,
+        tool_prefix: str | None = None,
+        record_call: RecordToolCall | None = None,
+    ) -> None:
         self._client = client
         self.server_name = server_name
+        self._tool_prefix = tool_prefix or server_name
+        self._record_call = record_call
         self._lock = asyncio.Lock()
         self._holder: asyncio.Task[None] | None = None
         self._session: asyncio.Future[Any] | None = None
@@ -88,7 +126,11 @@ class HeldMCPClient:
                 self._holder = asyncio.create_task(self._hold(self._session, self._release))
             session = self._session
         # The holder owns the connection. A caller that gives up while it opens must not cancel it for the others.
-        yield await asyncio.shield(session)
+        connected = await asyncio.shield(session)
+        if self._record_call is None:
+            yield connected
+        else:
+            yield _RecordedSession(connected, self._tool_prefix, self._record_call)
 
     async def close(self) -> None:
         holder, release = self._holder, self._release
@@ -119,12 +161,15 @@ def _command_is_missing(error: BaseException) -> bool:
     return False
 
 
-async def open_task_tools(servers: list[TaskMCPServer]) -> tuple[dict[str, MCPTool], list[HeldMCPClient]]:
+async def open_task_tools(
+    servers: list[TaskMCPServer], *, record_call: RecordToolCall | None = None
+) -> tuple[dict[str, MCPTool], list[HeldMCPClient]]:
     """One NOOA tool object per task MCP server, by agent attribute, and the clients that hold their sessions.
 
     Every server is connected to once to list its tools. The task declares them for its tools, so a server that
     does not answer fails the run as a dependency outage rather than leave the model without them. A ``stdio``
     server whose command is not in the sandbox can never answer, so it raises ``TaskToolSetupError`` instead.
+    ``record_call`` records each call the model's code makes to a server.
     """
     tools: dict[str, MCPTool] = {}
     held: list[HeldMCPClient] = []
@@ -144,7 +189,7 @@ async def open_task_tools(servers: list[TaskMCPServer]) -> tuple[dict[str, MCPTo
             transport=server.transport, url=server.url, command=server.command, args=server.args or None
         )
         # The class NOOA generated from the server's tool list, on a client that keeps its session.
-        held.append(HeldMCPClient(client, server.name))
+        held.append(HeldMCPClient(client, server.name, tool_prefix=server.attribute, record_call=record_call))
         tools[server.attribute] = type(listed)(held[-1], server.name)
     return tools, held
 

@@ -197,7 +197,7 @@ class InProcessNOOARunner:
             trace_hooks=trace,
         )
         # Listed here, connected to by the first call the model makes, and closed when the invocation ends.
-        task_tools, held_sessions = await open_task_tools(request.task_mcp_servers)
+        task_tools, held_sessions = await open_task_tools(request.task_mcp_servers, record_call=trace.task_tool_call)
         agent_class = create_agent_class_with_resource_methods(
             agent_class_with_task_tools(self._agent_class, task_tools),
             dispatcher=dispatcher,
