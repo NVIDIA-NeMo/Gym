@@ -23,7 +23,7 @@ import yaml
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR, component_search_roots
-from nemo_gym._catalog_aliases import CATALOG_ALIASES, catalog_alias, warn_catalog_alias
+from nemo_gym.config.catalog_aliases import CATALOG_ALIASES, catalog_alias, warn_catalog_alias
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata

@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 
 from nemo_gym import component_search_roots
-from nemo_gym._catalog_aliases import catalog_alias, warn_catalog_alias
+from nemo_gym.config.catalog_aliases import catalog_alias, warn_catalog_alias
 from nemo_gym.utils.text import did_you_mean
 
 

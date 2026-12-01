@@ -117,7 +117,7 @@ def _resolve_under_cwd_or_install(
         if is_valid(candidate):
             return candidate
     # A rename must not override an explicit file in any component search root.
-    from nemo_gym._catalog_aliases import catalog_path_alias, warn_catalog_path_alias
+    from nemo_gym.config.catalog_aliases import catalog_path_alias, warn_catalog_path_alias
 
     if (replacement := catalog_path_alias(p)) is not None:
         for root in roots:
