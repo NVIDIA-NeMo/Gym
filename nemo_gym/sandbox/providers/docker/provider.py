@@ -28,9 +28,11 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nemo_gym.sandbox.providers.base import (
+    NetworkRule,
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxEndpoint,
@@ -291,10 +293,54 @@ def _user_flag(user: str | int) -> str:
     return "0" if user == "root" or user == 0 else str(user)
 
 
+def _picks_network(args: Sequence[str]) -> bool:
+    """Whether ``docker run`` arguments put the container on a network themselves."""
+    return any(arg in ("--network", "--net") or arg.startswith(("--network=", "--net=")) for arg in args)
+
+
 class DockerProvider:
     """Sandbox provider backed by the local Docker CLI / daemon."""
 
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(
+        network_rules=frozenset({"inherit", "no_network"}), reconnect="same_host"
+    )
+
     name = "docker"
+
+    def network_options(
+        self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``provider_options`` with ``rule`` applied: ``no_network`` runs the container with ``--network none``.
+
+        A provider config that already runs every container with ``network: none`` applies ``no_network`` itself, so the
+        options are left as they are.
+
+        Raises:
+            ValueError: For a rule that allows hosts, which Docker cannot express per container, for ``no_network``
+                when the provider config already puts every container on another network, or when the sandbox's own
+                ``run_args`` or the provider's ``create.extra_run_args`` pick a network.
+        """
+        if rule == "inherit":
+            return dict(provider_options)
+        if rule != "no_network":
+            raise ValueError(f"the Docker provider cannot restrict egress to a list of hosts ({rule!r})")
+        run_args = _coerce_str_list(provider_options.get("run_args"), "run_args")
+        if _picks_network(run_args):
+            raise ValueError("the sandbox's run_args pick a network themselves; set only network: no_network")
+        if _picks_network(self._create_config.extra_run_args):
+            raise ValueError(
+                "the Docker provider's create.extra_run_args pick a network for every container, so it cannot also "
+                "start one with no network"
+            )
+        if self._create_config.network == "none":
+            return dict(provider_options)
+        if self._create_config.network is not None:
+            raise ValueError(
+                f"the Docker provider puts every container on network {self._create_config.network!r}, "
+                "so it cannot also start one with no network"
+            )
+        return {**provider_options, "run_args": [*run_args, "--network", "none"]}
+
     # Compose service options this provider applies, each as the matching ``docker run`` flag.
     SERVICE_OPTION_FIELDS = frozenset({"tmpfs", "ulimits", "sysctls", "security_opt"})
 
@@ -310,6 +356,9 @@ class DockerProvider:
         self._probe = _coerce_config(probe, DockerProbeConfig)
         self._binary = _require_docker()
         self._semaphore = asyncio.Semaphore(self._exec_config.concurrency)
+        # Uploads take a bound of their own: a running harness holds an exec slot for as long as it runs, and an upload
+        # must not wait for it to end (uploads_independent_of_execs), as a rollout stop's marker is written by one.
+        self._upload_semaphore = asyncio.Semaphore(self._exec_config.concurrency)
         # Live PTY sessions by container name; closed with their container and at provider shutdown.
         self._pty_sessions: dict[str, set[docker_pty.DockerPtySession]] = {}
 
@@ -345,10 +394,16 @@ class DockerProvider:
         return {"run_args": ["--pull", policy]}
 
     async def _run(
-        self, argv: list[str], *, timeout_s: float | None, stdin: bytes | None = None
+        self,
+        argv: list[str],
+        *,
+        timeout_s: float | None,
+        stdin: bytes | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[int, str, str]:
-        """Run a docker CLI command as (return_code, stdout, stderr); SIGKILL the group on timeout."""
-        async with self._semaphore:
+        """Run a docker CLI command as (return_code, stdout, stderr); SIGKILL the group on timeout. It holds a slot
+        of ``semaphore`` while it runs, by default the exec bound (``exec.concurrency``)."""
+        async with self._semaphore if semaphore is None else semaphore:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else None,
@@ -723,6 +778,32 @@ class DockerProvider:
         ``user`` maps to ``--user`` (root/0 -> 0). A timeout kills the local docker client only; the
         in-container process is reaped when the sandbox is closed.
         """
+        argv = self._exec_argv(handle, command, cwd=cwd, env=env, user=user, stdin=stdin)
+        effective_timeout = timeout_s if timeout_s is not None else self._exec_config.default_timeout_s
+        try:
+            code, out, err = await self._run(argv, timeout_s=effective_timeout, stdin=stdin)
+        except TimeoutError as e:
+            return SandboxExecResult(
+                stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="timeout"
+            )
+        if code != 0 and _is_runtime_failure(err):
+            return SandboxExecResult(
+                stdout=out, stderr=err, return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="sandbox"
+            )
+        return SandboxExecResult(stdout=out, stderr=err, return_code=code, error_type=None)
+
+    def _exec_argv(
+        self,
+        handle: SandboxHandle,
+        command: str | Sequence[str],
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        user: str | int | None = None,
+        stdin: bytes | None = None,
+    ) -> list[str]:
+        """The ``docker exec`` command line that runs ``<shell> -c <command>`` in the container, or an argument
+        list as its program and arguments."""
         inst = handle.raw
         flags: list[str] = []
         if stdin is not None:
@@ -737,21 +818,8 @@ class DockerProvider:
         if user is not None:
             flags += ["--user", _user_flag(user)]
         flags += list(self._exec_config.extra_exec_args)
-
         process_argv = [inst.shell, "-c", command] if isinstance(command, str) else list(command)
-        argv = [self._binary, "exec", *flags, inst.name, *process_argv]
-        effective_timeout = timeout_s if timeout_s is not None else self._exec_config.default_timeout_s
-        try:
-            code, out, err = await self._run(argv, timeout_s=effective_timeout, stdin=stdin)
-        except TimeoutError as e:
-            return SandboxExecResult(
-                stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="timeout"
-            )
-        if code != 0 and _is_runtime_failure(err):
-            return SandboxExecResult(
-                stdout=out, stderr=err, return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="sandbox"
-            )
-        return SandboxExecResult(stdout=out, stderr=err, return_code=code, error_type=None)
+        return [self._binary, "exec", *flags, inst.name, *process_argv]
 
     def _pty_argv(self, handle: SandboxHandle, spec: SandboxPtySpec, session_id: str) -> list[str]:
         """The ``docker exec`` command line of one PTY session: interactive, with a terminal in PTY mode.
@@ -870,17 +938,30 @@ class DockerProvider:
         except Exception:
             LOGGER.warning("Failed to close PTY session %s of %r", session.session_id, name, exc_info=True)
 
+    def uploads_independent_of_execs(self) -> bool:
+        """Uploads take their own bound, never a slot of the exec bound that a running command holds."""
+        return True
+
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
-        """Upload one host file (creates the parent dir; the file lands owned by root)."""
+        """Upload one host file (creates the parent dir; the file lands owned by root). Its docker commands take the
+        upload bound, so it never waits for a running command (``uploads_independent_of_execs``)."""
         inst = handle.raw
         parent = posixpath.dirname(target_path)
         if parent:
-            mk = await self.exec(handle, f"mkdir -p {shlex.quote(parent)}", user="root")
-            if mk.return_code != 0:
-                raise RuntimeError(f"docker upload to {target_path!r} failed (mkdir parent): {mk.stderr}")
+            try:
+                code, _out, err = await self._run(
+                    self._exec_argv(handle, f"mkdir -p {shlex.quote(parent)}", user="root"),
+                    timeout_s=self._exec_config.default_timeout_s,
+                    semaphore=self._upload_semaphore,
+                )
+            except TimeoutError as error:
+                code, err = SANDBOX_RUNTIME_RETURN_CODE, str(error)
+            if code != 0:
+                raise RuntimeError(f"docker upload to {target_path!r} failed (mkdir parent): {err}")
         code, _out, err = await self._run(
             [self._binary, "cp", str(source_path), f"{inst.name}:{target_path}"],
             timeout_s=self._exec_config.default_timeout_s,
+            semaphore=self._upload_semaphore,
         )
         if code != 0:
             raise RuntimeError(f"docker cp upload to {target_path!r} failed: {err.strip()}")
