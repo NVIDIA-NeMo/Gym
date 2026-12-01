@@ -162,6 +162,6 @@ The agent is granted only the tool host's address, and the tool host answers its
 inside the sidecar. Code in the agent container can still reach the sidecar's other ports, such as the
 provider's exec daemon on OpenSandbox, so a tool sidecar holds no secret: a config that would copy a credential there is
 refused, and a server keeps what only grading reads out of the tool host's seed (`tool_host_task_data`). For the same
-reason, until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an
-agent that runs no model-written code in the agent container, such as Simple Agent without a code-execution tool: such
-code could change the tool state the grader reads.
+reason, a tool sidecar currently requires the stock `simple_agent` with no agent-local `tools` configured. Its
+direct HTTP tools remain available, including AutomationBench's SaaS APIs. Startup rejects other pairings. If a task
+first declares its tool sidecar at seed, the Environment Server checks the agent before creating the sandbox group.

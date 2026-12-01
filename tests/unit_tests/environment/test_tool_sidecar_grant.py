@@ -194,6 +194,8 @@ def _sidecar_server(
             "resources": {"resources_servers": {"test": {"tool_sidecar": {"image": "tools:1"}}}},
         },
     )
+    agents = client.global_config_dict.agent.responses_api_agents
+    agents.simple_agent = agents.pop("test")
     server = SingleAgentTurnEnvironmentServer(config=server_config, server_client=client)
     server._owned_sandboxes["sandbox_provider"] = OwnedSandboxes(
         provider,
@@ -512,6 +514,37 @@ def test_a_pairing_that_cannot_start_or_grant_the_tool_sidecar_is_refused_at_sta
     server, _ = _sidecar_server(_SidecarProvider(), 8000, sandbox_provider=None, sandbox_config=None)
     with pytest.raises(ValueError, match="only with sandbox_provider and sandbox_config set"):
         server._check_tool_sidecar()
+
+
+@pytest.mark.parametrize(
+    "agents",
+    [
+        {"simple_agent": {"entrypoint": "app.py", "tools": {"calculator": {"type": "python"}}}},
+        {"simple_agent": {"entrypoint": "custom.py"}},
+        {"pi_agent": {"entrypoint": "app.py"}},
+        {},
+    ],
+)
+def test_tool_sidecar_refuses_an_agent_that_can_run_code_or_cannot_be_identified(agents: dict[str, dict]) -> None:
+    server, client = _sidecar_server(_SidecarProvider(), 8000)
+    client.global_config_dict.agent.responses_api_agents = agents
+    with pytest.raises(ValueError, match="stock simple_agent .* with no agent-local tools"):
+        server._check_tool_sidecar()
+
+
+async def test_a_seed_only_tool_sidecar_refuses_the_code_tool_before_creating_a_group() -> None:
+    provider = _SidecarProvider()
+    server, client = _sidecar_server(provider, 8000)
+    del client.global_config_dict.resources.resources_servers.test.tool_sidecar
+    client.global_config_dict.agent.responses_api_agents.simple_agent.tools = {"calculator": {"type": "python"}}
+    server._check_tool_sidecar()  # No sidecar is known until the Resources Server answers its seed.
+
+    result = await server.run_request(_request())
+
+    assert result.failure.terminal and result.failure.stage == "seed"
+    assert "no agent-local tools" in result.failure.failure_reason
+    assert provider.boxes == {}
+    assert "/v1/agent_sessions" not in _paths(client)
 
 
 def test_a_model_only_group_may_grant_tools_that_run_in_its_sidecar() -> None:

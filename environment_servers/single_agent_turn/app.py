@@ -300,7 +300,22 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"{server} grants the tool sidecar of {resources!r} over direct_http only; "
                 f"set resources_tool_transports: [direct_http], not {self.config.resources_tool_transports}"
             )
+        self._check_tool_sidecar_agent()
         self.tool_sidecar.check_provider(self.sandboxes.provider)
+
+    def _check_tool_sidecar_agent(self) -> None:
+        """Allow the stock Simple Agent with remote tools only. Its local Python tools run model-written code."""
+        name = self.config.agent_server.name
+        agent_type = self._bound_agent_type()
+        if agent_type == "simple_agent":
+            config = get_first_server_config_dict(self.server_client.global_config_dict, name)
+            if config.get("entrypoint") == "app.py" and not config.get("tools"):
+                return
+        raise ToolSidecarGrantError(
+            f"Tool sidecars require the stock simple_agent (app.py) with no agent-local tools; "
+            f"check agent {name!r} (type {agent_type!r}). Model-written code in the agent container "
+            "can reach the sidecar's management interface. Use the HTTP tool grant or remove the tool sidecar."
+        )
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -729,6 +744,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         one that grants a tool server's MCP tools, or borrows a sandbox this server started, always does.
         """
         seed = await self._seed_resources(request, handles)
+        # A Resources Server can declare a tool sidecar per task, without a tool_sidecar startup config.
+        if seed.sandbox_group is not None and any(sidecar.tools_port for sidecar in seed.sandbox_group.sidecars):
+            try:
+                self._check_tool_sidecar_agent()
+            except ToolSidecarGrantError as error:
+                raise self._attempt_sandbox_refusal(str(error)) from error
         tool_accesses = await self._seed_tool_servers(request, handles)
         task_tools = self._task_tools(request, tool_accesses)
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
