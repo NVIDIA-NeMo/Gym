@@ -103,14 +103,12 @@ Bash and Python retain the sandbox's existing network access as well. Denying a
 web tool prevents its use; it does not change sandbox egress. Record
 both the network policy and tool settings with the score.
 
-### Optional WebSearch and WebFetch caches
+### Optional Exa search and fetch cache
 
 Add [`search_cache.yaml`](search_cache.yaml) **after** `config.yaml` or
 `training.yaml` in your run's `config_paths`. Set `AGENTX_EXA_CACHE_ROOT` to a
-persistent directory on the Gym server; workers can share this directory.
-Set `EXA_API_KEY` for authenticated Exa usage, or leave it unset for Exa's
-rate-limited keyless service. This overlay reads the key on the Gym server;
-it does not forward the key into the sandbox.
+persistent directory on the Gym server and optionally set `EXA_API_KEY` there.
+Omitting the key uses Exa's rate-limited keyless service; the key stays on the server.
 
 ```yaml
 config_paths:
@@ -119,55 +117,30 @@ config_paths:
 # Supply the policy model and sandbox provider as for an ordinary Agent-X run.
 ```
 
-The overlay stages an Agent-X plugin that routes `websearch` through the Agent-X
-server's `/agentx_exa_cache` endpoint. The server must advertise an address the
-sandbox can reach; the overlay clears the inherited loopback resources-server
-host and enables absolute addresses for model and resources servers. A later
-explicit resources-server host override still wins; the head, agent and
-environment servers retain their existing loopback hosts. It preserves the web filter, search arguments and defaults, and HTTP 429
-failure handling. It also stages a WebFetch plugin; shell retrieval remains uncached.
+This reuses the existing `opencode_search` service and OpenCode Exa plugin.
+Both `websearch` and `webfetch` go through Exa and use its shared server-side
+cache. **WebFetch changes from native sandbox fetching to Exa-extracted Markdown.**
+It does not return native image attachments, download files, or access sandbox-local
+URLs. Bash/Python retrieval remains available and uncached. Record this retrieval
+protocol with results; it is not equivalent to the default native WebFetch pairing.
 
-WebFetch still retrieves URLs from the sandbox with its existing network access.
-Successful, untruncated results are cached **in memory inside that OpenCode process**,
-partitioned by OpenCode's tool-context session ID and keyed by the exact URL and
-output format. There is no shared WebFetch endpoint or disk cache, and sandbox
-content is never uploaded into a cache used by other tasks. Local/private URLs
-and redirects retain normal WebFetch access without sharing results between
-sessions. If the tool context has no session ID, fetching proceeds without caching.
+The Agent-X filter still runs on tool inputs and outputs, including cache hits.
+The reused plugin's BrowseComp-specific filter and Bash replacement are disabled;
+the Agent-X filter remains responsible for its own policy. The verifier, reward
+settings and dataset are unchanged. Failed calls remain failed tool executions,
+including the existing native-shaped WebSearch 429 handling.
 
-Cache hits still require WebFetch permission and pass through the Agent-X filter.
-Markdown, text, HTML and inline image attachments are supported; the 5 MiB response
-limit is retained. HTML conversion uses pinned `turndown` and `htmlparser2`
-packages, which the plugin installs at startup if missing, with dependency install
-scripts disabled (package-registry access or a populated Bun package cache is required).
+The cache service must advertise an address reachable from the sandbox; override
+`web_cache.resources_servers.opencode_search.host` if automatic selection is wrong.
+Existing explicit verifier/head/agent/environment hosts remain intact. Search and
+fetch results can be reused across rollouts because Exa retrieves them externally;
+sandboxes cannot upload cache entries. Exact-request keys include every tool
+argument and the upstream endpoint, with no fuzzy or legacy-provider reuse. The
+`requests-v1` cache has no expiry; use a new root when fresh results are needed.
 
-WebFetch entries expire after 24 hours; set `AGENTX_WEBFETCH_CACHE_TTL_SECONDS`
-in the sandbox environment to change this. The process retains at most 128 entries
-and 32 MiB of serialized results, evicting the least recently used entries.
-Session deletion clears that session's entries; process restart loses all entries.
-There is no reuse across sessions or runs. Failed fetches and responses with
-`Cache-Control: private`, `no-store`, `no-cache`, `max-age=0`, or `Set-Cookie` are
-not stored. This is a result cache, not an HTTP validator cache: it does not
-revalidate using ETags or implement all HTTP freshness directives. WebFetch uses
-no Exa API or Exa key.
-
-WebSearch reuses `opencode_search`'s atomic disk cache in an
-`agentx-exa-v1` subdirectory. Keys include the upstream endpoint and every search
-argument; there are no fuzzy matches, cross-provider substitutions, or imports
-of older query-only caches. Successful provider results are stored before
-filtering, and the existing Agent-X filter checks every result, including cache
-hits. Failed searches are not cached. Each cache read/write gets at most 250 ms;
-a failed or slow read falls back to Exa, and a failed or slow write does not
-withhold the live result. At most four disk operations may remain outstanding
-per server process. A timed-out operation retains its slot until its thread
-finishes; while all slots are busy, requests bypass the cache without queuing
-more disk work. Simultaneous cold misses can still make separate upstream calls.
-
-Search entries persist until removed; use a fresh cache directory when fresh web results
-are required. Record the cache's enabled state and directory/version with each
-evaluation. The cache plugins log `hit` or `miss` without logging keys, queries or page
-contents. This is opt-in for both evaluation and training and changes no default
-for other benchmarks.
+See [`opencode_search`'s reusable cache profile](../../../resources_servers/opencode_search/README.md#reusable-exa-cache-for-other-opencode-graders)
+for training wiring, cache limits and failure behavior. No default changes apply
+without this overlay.
 
 The pairing also loads the benchmark-local
 [`web_filter.yaml`](web_filter.yaml)

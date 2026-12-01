@@ -377,3 +377,89 @@ sets the agent's `export_dir`, and leaves `episode_export_copy_dir` to a run's o
 
 `unparseable_verdict_policy` decides a rollout the judge gave no verdict, on either pairing: `zero` (the
 default, for evaluation) or `mask` (for training; see [Training](#training)). Neither preset sets it.
+
+## Reusable Exa cache for other OpenCode graders
+
+[`configs/web_tools_cache.yaml`](configs/web_tools_cache.yaml) starts a companion
+instance of this existing server. It serves `/mcp` and the checked-in OpenCode web
+plugin at `/web_tools_plugin`; it is **not** the task's verifier. Keep existing
+agent/environment bindings to `llm_judge_tool_rewards`, `mcqa_tool_rewards`,
+`math_tool_rewards`, or `string_match_tool_rewards`. No JSONL changes are needed.
+
+Apply an overlay like this after your existing training config, replacing
+`my_training_agent` with its actual instance name. Repeat only the agent block for
+additional web-enabled agents. Maps merge with existing env/files; plugin lists
+replace existing lists, so retain any plugins already in use.
+
+```yaml
+config_paths:
+- resources_servers/opencode_search/configs/web_tools_cache.yaml
+web_tools_cache_sandbox_image: ${my_training_agent.responses_api_agents.opencode_agent.sandbox_config.image}
+my_training_agent:
+  responses_api_agents:
+    opencode_agent:
+      plugins:
+      - /opt/nemo-gym/opencode-web-cache.mjs
+      sandbox_config:
+        env:
+          OPENCODE_ENABLE_EXA: "true"
+          NEMO_GYM_EXA_BASE_URL: ${opencode_web_cache_env.NEMO_GYM_EXA_BASE_URL}
+          NEMO_GYM_CONTAMINATION_GUARD: "0"
+          NEMO_GYM_BASH_GUARD: "0"
+          OPENCODE_WEBSEARCH_EXCLUDE_DOMAINS: ""
+          OPENCODE_WEBSEARCH_TYPE: ""
+        files:
+          /opt/nemo-gym/opencode-web-cache.mjs: ${opencode_web_cache_plugin}
+```
+
+The agent must permit `websearch` and `webfetch` and allow access to the cache
+server. To deliberately enable browsing on a previously offline agent, set
+`network_access: inherit` and `opencode_config.permission: {websearch: allow,
+webfetch: allow}`. Leave offline agents unchanged. Agent-X's `search_cache.yaml`
+also retains its own leakage filter; the generic overlay above installs no
+benchmark filter. It disables the reused plugin's BrowseComp-specific filter and
+Bash replacement, and forces MCP rather than bypassing the cache with Exa REST.
+
+Set `GYM_WEB_CACHE_ROOT` on the Gym host (or override `exa_cache_root` in YAML),
+and optionally set `EXA_API_KEY` there. The exact-request proxy sends the key to
+Exa in a server-side header, never to the sandbox. Without a key, Exa's keyless
+rate limits apply. The service must have an address reachable from the sandbox;
+override `web_cache.resources_servers.opencode_search.host` when necessary.
+Run it on a trusted network, not as a public unauthenticated endpoint.
+
+The existing server schema requires a sandbox image/provider and judge reference.
+The companion profile points these at the run's existing image/provider/model,
+but creates no sandbox and invokes no judge: tasks stay bound to their actual
+verifiers. The loader downloads the existing plugin from this trusted Gym server,
+imports it through a temporary file, then removes that file. No new HTML parser
+packages or shared harness changes are needed. Tested with OpenCode 1.17.11.
+
+**Retrieval changes:** WebSearch uses Exa MCP; WebFetch also uses Exa, returning
+extracted Markdown rather than making a direct request inside the sandbox. It
+does not return native image attachments or fetch sandbox-local URLs. Bash/curl
+and Python downloads are unaffected and uncached. Record the Exa-backed fetch
+protocol when comparing evaluations. Cache hits remain ordinary tool calls and
+still count for tool rewards, including duplicate penalties.
+
+The profile opts into `exa_cache_exact_requests: true`. Existing configs default
+to false and retain their query/URL cache behavior. Exact mode:
+
+- Uses `<root>/requests-v1`, keyed by upstream endpoint, tool name and every tool
+  argument. It disables fuzzy matching, legacy cache imports and Tavily reuse.
+- Shares successful provider results across agents and rollouts. Only the server
+  fetches/writes them; there is no endpoint accepting sandbox-supplied results.
+  HTTP errors, JSON-RPC errors and unusable results are not cached.
+- Gives each disk operation a 250 ms caller budget and permits at most four
+  outstanding operations per server process. Slow/broken storage falls back to
+  live retrieval. Concurrent cold misses can make separate upstream requests.
+- Has no cache expiry. Choose a fresh root when current results are required.
+  `/exa_cache_stats` reports this worker's cache counters; responses also carry
+  `X-Exa-Cache: hit|miss`.
+
+The plugin opts into `strictTools` without changing existing callers: permissions
+are checked, optional parameters stay optional, and retrieval failures throw tool
+errors instead of returning ordinary success text. HTTP errors retain the native
+shape used by WebSearch's training 429 exemption. Search has a 25-second plugin
+deadline; fetch defaults to 30 seconds and is capped at 120. The proxy caps
+upstream requests at 120 seconds without retrying. Plugin loading has a 30-second
+request timeout. This cache adds no episode deadline.

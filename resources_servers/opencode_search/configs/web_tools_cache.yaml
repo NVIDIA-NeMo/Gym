@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Companion cache only: leave agent/environment verifier bindings unchanged.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+web_cache:
+  resources_servers:
+    opencode_search:
+      entrypoint: app.py
+      host: null
+      domain: agent
+      verified: false
+      description: Exa search and page cache for existing OpenCode agents
+      exa_cache_root: ${oc.env:GYM_WEB_CACHE_ROOT}
+      exa_cache_exact_requests: true
+      exa_api_key: ${oc.env:EXA_API_KEY,""}
+      # Required by the existing search-server schema, unused by /mcp.
+      # No sandbox is lent and no grader is bound to this companion instance.
+      sandbox_provider: sandbox
+      sandbox_config: {}
+      sandbox_image: ${web_tools_cache_sandbox_image}
+      judge_model_server:
+        type: responses_api_models
+        name: policy_model
+web_tools_cache_sandbox_image: ???
+opencode_web_cache_plugins:
+- /opt/nemo-gym/opencode-web-cache.mjs
+opencode_web_cache_env:
+  OPENCODE_ENABLE_EXA: "true"
+  NEMO_GYM_EXA_BASE_URL: http://${web_cache.resources_servers.opencode_search.host}:${web_cache.resources_servers.opencode_search.port}/mcp
+  # This plugin's bundled filter is for BrowseComp. Agent-X retains its own separate filter.
+  NEMO_GYM_CONTAMINATION_GUARD: "0"
+  NEMO_GYM_BASH_GUARD: "0"
+  OPENCODE_WEBSEARCH_EXCLUDE_DOMAINS: ""
+  OPENCODE_WEBSEARCH_TYPE: ""
+opencode_web_cache_plugin: |
+  // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  // SPDX-License-Identifier: Apache-2.0
+  // Reuse the checked-in plugin served by this run's trusted Gym search server.
+  import {mkdtemp, writeFile, rm} from "node:fs/promises";
+  import {tmpdir} from "node:os";
+  import {join} from "node:path";
+  import {pathToFileURL} from "node:url";
+  export default async function webCache(ctx) {
+    const endpoint = new URL(process.env.NEMO_GYM_EXA_BASE_URL);
+    endpoint.pathname = endpoint.pathname.replace(/\/mcp$/, "/web_tools_plugin");
+    const response = await fetch(endpoint, {signal: AbortSignal.timeout(30000)});
+    if (!response.ok) throw new Error("Unable to load Gym Exa web tools: " + response.status);
+    const source = await response.text();
+    const directory = await mkdtemp(join(tmpdir(), "gym-exa-plugin-"));
+    try {
+      const path = join(directory, "web-tools.mjs");
+      await writeFile(path, source);
+      const plugin = await import(pathToFileURL(path).href);
+      return await plugin.default({...ctx, strictTools: true});
+    } finally { await rm(directory, {recursive: true, force: true}); }
+  }

@@ -52,10 +52,12 @@ from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Tupl
 
 import aiohttp
 from fastapi import FastAPI, Request, Response
-from pydantic import BeforeValidator, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BeforeValidator, ConfigDict, Field, PrivateAttr, SecretStr, field_validator, model_validator
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.client import request as http_request
 from nemo_gym.config import (
     AggregateMetrics,
     AggregateMetricsRequest,
@@ -129,6 +131,7 @@ from nemo_gym.verification import JudgeError, call_judge
 # claim, whenever these numbers are compared.
 from resources_servers.browsecomp_advanced_harness.judge_prompt import JUDGE_PROMPT_TEMPLATE
 from resources_servers.opencode_search.exa_cache import ExaCache
+from resources_servers.opencode_search.exa_cache_io import cache_io, search_result
 from resources_servers.opencode_search.task_data import TaskData
 
 
@@ -339,6 +342,9 @@ class SearchResourcesServerConfig(BaseResourcesServerConfig):
     # Empty root disables it entirely and the proxy endpoint is not registered, so the cache is
     # opt-in per benchmark and an un-cached arm costs one config line.
     exa_cache_root: str = ""
+    # Opt-in native-tool pairing: isolate full request identities from historical query-only caches.
+    exa_cache_exact_requests: bool = False
+    exa_api_key: SecretStr = SecretStr("")
     # The EXISTING ~2M-entry store, read-only, searched by exact key only. Not walked at startup:
     # building a fuzzy index over 2M Lustre files would hang the server while rollouts wait on
     # seed_session, whereas an exact lookup is a direct path from the hash and costs one stat().
@@ -1065,6 +1071,8 @@ class SearchResourcesServer(SimpleResourcesServer):
         if self.config.exa_cache_root:
             app.post("/mcp")(self._exa_proxy)
             app.get("/exa_cache_stats")(self._exa_cache_stats)
+            if self.config.exa_cache_exact_requests:
+                app.get("/web_tools_plugin")(self._web_tools_plugin)
         parent_lifespan = app.router.lifespan_context
 
         @asynccontextmanager
@@ -1082,12 +1090,22 @@ class SearchResourcesServer(SimpleResourcesServer):
     def _cache(self) -> ExaCache:
         if self._exa_cache is None:
             self._exa_cache = ExaCache(
-                self.config.exa_cache_root,
-                self.config.exa_cache_fuzzy_threshold,
-                legacy_root=self.config.exa_cache_legacy_root,
-                use_tavily=self.config.exa_cache_use_tavily,
+                str(Path(self.config.exa_cache_root) / "requests-v1")
+                if self.config.exa_cache_exact_requests
+                else self.config.exa_cache_root,
+                2 if self.config.exa_cache_exact_requests else self.config.exa_cache_fuzzy_threshold,
+                legacy_root="" if self.config.exa_cache_exact_requests else self.config.exa_cache_legacy_root,
+                use_tavily=False if self.config.exa_cache_exact_requests else self.config.exa_cache_use_tavily,
             )
         return self._exa_cache
+
+    async def _web_tools_plugin(self) -> FileResponse:
+        # Fixed checked-in source; no sandbox-supplied path or executable upload.
+        return FileResponse(
+            Path(__file__).resolve().parents[2]
+            / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js",
+            media_type="text/javascript",
+        )
 
     async def _exa_cache_stats(self) -> Dict[str, Any]:
         # With num_workers > 1, each worker keeps its own index and stats, so this reports the worker that answers.
@@ -1105,6 +1123,7 @@ class SearchResourcesServer(SimpleResourcesServer):
         Fails OPEN on every error path: a cache that is confused must cost money, never
         correctness. Any exception here forwards upstream unchanged.
         """
+        exact = self.config.exa_cache_exact_requests
         body = await request.body()
         try:
             payload = json.loads(body)
@@ -1112,7 +1131,23 @@ class SearchResourcesServer(SimpleResourcesServer):
             tool = params.get("name") or ""
             args = params.get("arguments") or {}
         except (json.JSONDecodeError, AttributeError):
+            if exact:
+                return JSONResponse({"error": "Invalid Exa tool request"}, status_code=400)
             return await self._exa_forward(request, body)
+
+        if exact and (
+            not isinstance(args, dict)
+            or (tool == "web_search_exa" and (not isinstance(args.get("query"), str) or not args["query"].strip()))
+            or (
+                tool == "web_fetch_exa"
+                and (
+                    not isinstance(args.get("urls"), list)
+                    or not args["urls"]
+                    or not all(isinstance(url, str) and url.strip() for url in args["urls"])
+                )
+            )
+        ):
+            return JSONResponse({"error": "Invalid Exa tool arguments"}, status_code=400)
 
         # search keys on the query, fetch keys on the url; they are separate sections of one store.
         if tool == "web_search_exa":
@@ -1121,7 +1156,20 @@ class SearchResourcesServer(SimpleResourcesServer):
             urls = args.get("urls") or []
             kind, keytext = "browse", str(urls[0] if urls else "")
         else:
+            if exact:
+                return JSONResponse({"error": "Invalid Exa tool request"}, status_code=400)
             return await self._exa_forward(request, body)
+
+        if exact:
+            if payload.get("jsonrpc") != "2.0" or payload.get("method") != "tools/call" or not keytext.strip():
+                return JSONResponse({"error": "Invalid Exa tool request"}, status_code=400)
+            keytext = hashlib.sha256(
+                json.dumps(
+                    [self.config.exa_upstream_url, tool, args],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode()
+            ).hexdigest()
 
         # ExaCache.get/put are SYNCHRONOUS and touch Lustre. Calling them directly from this
         # async handler blocks the whole event loop -- not just this request -- because asyncio
@@ -1136,20 +1184,42 @@ class SearchResourcesServer(SimpleResourcesServer):
         # it stops that cost being charged to every concurrent rollout.
         if keytext:
             try:
-                cached, how = await asyncio.to_thread(self._cache.get, kind, keytext)
+                cached, how = (
+                    (await cache_io(self._cache.get, kind, keytext)) or (None, "busy")
+                    if exact
+                    else await asyncio.to_thread(self._cache.get, kind, keytext)
+                )
             except Exception as e:  # noqa: BLE001 - a broken cache must not break a rollout
                 print(f"[exa-cache] lookup failed ({type(e).__name__}): {e}", flush=True)
                 cached, how = None, "error"
             if cached is not None:
                 print(f"[exa-cache] HIT kind={kind} how={how} key={keytext[:70]!r}", flush=True)
-                return Response(content=cached, media_type="text/event-stream")
+                if exact:
+                    result = search_result(cached)
+                    if result is not None:
+                        return JSONResponse(
+                            {"jsonrpc": "2.0", "id": payload.get("id"), "result": result},
+                            headers={"X-Exa-Cache": "hit"},
+                        )
+                else:
+                    return Response(content=cached, media_type="text/event-stream")
 
         upstream = await self._exa_forward(request, body)
+        if exact:
+            if upstream.status_code != 200:
+                return upstream
+            result = search_result(upstream.body.decode("utf-8", "replace"))
+            if result is None:
+                return JSONResponse({"error": "Exa returned no usable result"}, status_code=502)
+            upstream = JSONResponse(
+                {"jsonrpc": "2.0", "id": payload.get("id"), "result": result}, headers={"X-Exa-Cache": "miss"}
+            )
         if keytext and upstream.status_code == 200:
             try:
                 # Also offloaded: put() writes a temp file and renames it on Lustre, where a
                 # create has been measured at ~1% EIO under load and is never fast.
-                await asyncio.to_thread(self._cache.put, kind, keytext, upstream.body.decode("utf-8", "replace"))
+                store = cache_io if exact else asyncio.to_thread
+                await store(self._cache.put, kind, keytext, upstream.body.decode("utf-8", "replace"))
                 print(f"[exa-cache] MISS kind={kind} stored key={keytext[:70]!r}", flush=True)
             except Exception as e:  # noqa: BLE001
                 print(f"[exa-cache] store failed ({type(e).__name__}): {e}", flush=True)
@@ -1157,6 +1227,30 @@ class SearchResourcesServer(SimpleResourcesServer):
 
     async def _exa_forward(self, request: Request, body: bytes) -> Response:
         """Forward verbatim to Exa, preserving the query string so the per-row API key rides along."""
+        if self.config.exa_cache_exact_requests:
+            headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+            if key := self.config.exa_api_key.get_secret_value():
+                headers["x-api-key"] = key
+            try:
+                response = await http_request(
+                    "POST",
+                    self.config.exa_upstream_url,
+                    data=body,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=120),
+                    _max_num_tries=1,
+                    _max_connection_retries=0,
+                )
+                try:
+                    if response.status != 200:
+                        return JSONResponse({"error": "Exa request failed"}, status_code=response.status)
+                    return Response(
+                        await response.read(), media_type=response.headers.get("content-type", "application/json")
+                    )
+                finally:
+                    response.release()
+            except (aiohttp.ClientError, TimeoutError):
+                return JSONResponse({"error": "Exa request unavailable"}, status_code=502)
         qs = request.url.query
         url = self.config.exa_upstream_url + (f"?{qs}" if qs else "")
         try:
