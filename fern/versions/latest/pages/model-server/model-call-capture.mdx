@@ -477,6 +477,9 @@ now holds another call, stays a reference. The rows depend on the capture:
 
 - Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
   Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- Give each run its own capture directory. A later run that reuses it for the same rollouts starts their capture
+  files again, and earlier rows' references then stay unresolved. Blobs are kept, so row media
+  (`row_media: reference`) still restores.
 - `delete_model_call_capture` needs `inline`.
 - Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
   conformance checks and recovery trial evidence read `request` and find none.

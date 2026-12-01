@@ -82,6 +82,13 @@ class ExportAtifConfig(RunExportConfig):
     output_dirpath: Path
     session_id: str = Field(min_length=1)
     agent_version: str = Field(min_length=1)
+    model_call_capture_dir: Path | None = Field(
+        default=None,
+        description=(
+            "The run's model-call capture directory, where rows written with row_media: reference keep their images. "
+            "Defaults to the one in the run's saved config next to the rollouts file."
+        ),
+    )
 
     @field_validator("session_id", "agent_version")
     @classmethod
@@ -1082,7 +1089,11 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         raise _path_error(f"line {line_no}", "expected a JSON object")
                     if row.get(NG_ROW_MEDIA_KEY) is not None:
                         if media_capture_dirs is None:
-                            media_capture_dirs = row_media_dirs(source)[0]
+                            media_capture_dirs = (
+                                [config.model_call_capture_dir.expanduser()]
+                                if config.model_call_capture_dir is not None
+                                else row_media_dirs(source)[0]
+                            )
                         try:
                             row = restore_row_media(
                                 row, capture_dirs=media_capture_dirs, rollouts_dir=source.parent, in_place=True

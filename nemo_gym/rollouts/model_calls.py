@@ -226,9 +226,9 @@ def model_call_payloads_from_config(global_config_dict: Any) -> ModelCallPayload
     return ModelCallCaptureConfig.model_validate(global_config_dict).model_call_payloads
 
 
-def reference_record_media(
-    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Optional[Path]
-) -> Optional[RowMediaStats]:
+def reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
+) -> RowMediaStats | None:
     """Store the large data URLs of a finished record once and reference them in place (``row_media: reference``).
 
     The blobs go where the delta capture format keeps this rollout's, ``<capture dir>/blobs/<rollout id>``, so an
@@ -327,8 +327,10 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     Capture files are keyed by a deterministic rollout id (task-rollout-attempt), so without this a
     fresh run or a kill-shaped retry would append onto the previous attempt's capture for the same
     id. The caller passes only rows about to be dispatched, after assigning any retry suffix.
-    Their claims files, delta-format blobs and earlier Gym versions' pending markers go too, with one
-    listing of each directory per call.
+    Their claims files and earlier Gym versions' pending markers go too, with one listing of each
+    directory per call. Their blob directories stay: rows of an earlier run in the same capture dir may
+    name their media there (``row_media: reference``), and a blob is written once under its content's
+    digest, so the new capture reuses it.
     """
     if not capture_dirs:
         return
@@ -336,7 +338,7 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     for directory in capture_dirs:
         store = CaptureStore(directory)
         for rollout_id in rollout_ids:
-            store.delete(rollout_id)
+            store.delete(rollout_id, blobs=False)
         if rollout_ids:
             store.remove_pending_markers(rollout_ids)
 

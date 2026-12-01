@@ -128,8 +128,9 @@ run above, a row two hours in was 344 MB, of which model calls took 4 MB; rows l
 
 `row_media: reference` (opt-in; `inline` is the default) stores each image of a finished row once. In the evidence
 keys (`ng_agent_observations`, `ng_trajectory`, `ng_model_call_capture`, `ng_verifier_invocations`), every base64
-`data:` URL of at least 1 KiB is replaced by `null`, and the row lists each replaced place under one key after its
-other keys:
+`data:` URL of at least 1 KiB in an image or file field (`image_url`, `url`, `file_data`, `uri`) is replaced by
+`null`, and the row lists each replaced place under one key after its other keys. A URL held as text, such as a tool
+output that is the URL itself, stays inline, because its field must stay a string:
 
 ```json
 "ng_row_media": {"version": 1, "root": "model_call_capture_dir", "dir": "blobs/7-0",
@@ -153,7 +154,7 @@ or refuse:
 
 | Reader | With `ng_row_media` |
 |---|---|
-| ATIF export (`gym eval export atif`) | Restores each row from the run's blob directories, found through the saved config next to the rollouts file. `gym_rollout_to_atif` on a referenced row raises and says how to restore it. |
+| ATIF export (`gym eval export atif`) | Restores each row from the run's blob directories: `+model_call_capture_dir`, or the saved config next to the rollouts file (the run's, for its failures sidecar). `gym_rollout_to_atif` on a referenced row raises and says how to restore it. |
 | Harness conformance bundle check | Restores each row (`--capture-dir`, or the saved config). `inspect_record` on a referenced row raises. |
 | Exporters (W&B, MLflow) | Their projection drops conversations; the listing keeps only the entries the projection still holds. |
 | Rollout health checks | Unaffected: they read tool output text, never image data. On the rows below, every health digest is equal before and after. |
@@ -168,12 +169,18 @@ or refuse:
   lines as written, so it refuses to start with `delta`.
 - External readers of `*.capture.jsonl` lines need to handle `capture_format` lines, through `CaptureStore` or
   `scripts/replay_capture_delta.py`, before a run turns `delta` on.
-- Deleting a rollout's capture, including the collector's cleanup before a retry, also deletes its blob directory.
+- Deleting a rollout's capture after its merge (`delete_model_call_capture`) also deletes its blob directory. The
+  collector's cleanup before dispatching a rollout again keeps it: blobs are written once under their digest, the new
+  capture reuses them, and rows of an earlier run may name their media there.
 - `payload_ref` is a new optional field of `TrajectoryModelCall` and `TrajectoryTurn`, written only in `reference`
   mode. Older readers that forbid unknown fields reject such rows.
-- A `reference` row needs the run's capture directory to restore its requests: keep the directory with the rows.
+- A row that references its capture (`model_call_payloads: reference`, or `row_media: reference` with a capture dir)
+  needs that capture directory to restore: keep the directory with the rows, and give each run its own. A later run
+  that reuses the directory for the same rollouts starts their capture files again, and earlier rows' payload
+  references then stay unresolved.
 - `ng_row_media` is a new top-level row key, written only with `row_media: reference`. A reader that reads images
-  from rows needs `restore_row_media` first; EvalRDL uploads the whole run directory, blobs included.
+  from rows needs `restore_row_media` first. Blobs live with the capture or beside the rollouts file: an upload or
+  copy of the run directory carries them only when the capture dir is inside it.
 
 ## Measurements
 

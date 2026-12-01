@@ -145,7 +145,7 @@ from nemo_gym.rollouts.model_calls import (
     model_call_capture_dirs_from_config,
     model_call_payloads_from_config,
     observability_enabled_from_config,
-    reference_record_media,
+    reference_rollout_row_media,
     snapshot_model_call_capture,
 )
 from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
@@ -1184,8 +1184,8 @@ def _returned_observation_envelopes(result: Any) -> list[tuple[dict[str, Any], s
     return envelopes
 
 
-async def _reference_record_media(
-    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Optional[Path]
+async def _reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
 ) -> None:
     """Store a finished record's large data URLs once and reference them (``row_media: reference``), in place.
 
@@ -1193,7 +1193,7 @@ async def _reference_record_media(
     the record's media inline, so the row is still written whole.
     """
     try:
-        await asyncio.to_thread(reference_record_media, record, capture_dirs, rollouts_fpath)
+        await asyncio.to_thread(reference_rollout_row_media, record, capture_dirs, rollouts_fpath)
     except Exception:
         logger.warning(
             "Could not reference the media of rollout %s; its row keeps them inline.",
@@ -1418,7 +1418,9 @@ class _RunRecordWriter:
     nothing: it gets the shard's records when they are published, so a writer another writer replaced delivers none.
     A record that arrives after publishing (a row the caller awaits after an early close) is written in place, as
     without staging. Until publishing, each record costs no operation on the run folder's file system, which matters
-    on a shared one (Lustre) with many writers.
+    on a shared one (Lustre) with many writers. The one exception is ``row_media: reference`` without a capture dir:
+    a row's new images are written beside the final rollouts file as it is staged, so its published rows name blobs
+    that are already there, and the writes are spread over the run rather than all made at publishing.
     """
 
     def __init__(
@@ -5121,7 +5123,7 @@ executions → not run again (left to recovery)
                 if row_media == "reference":
                     # Before anything reads or keeps the record, so the row, the retained result and the upload
                     # spool all hold the same references.
-                    await _reference_record_media(result, capture_dirs, output_fpath)
+                    await _reference_rollout_row_media(result, capture_dirs, output_fpath)
 
                 # Freeze and rebuild tokens only for participating agents.
                 # This step does not retire the frozen snapshot.
@@ -6776,8 +6778,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             if delete_model_call_capture and model_call_payloads != "inline":
                 raise ValueError("delete_model_call_capture needs model_call_payloads: inline")
             row_media = row_media_from_config(global_config)
-            if delete_model_call_capture and row_media != "inline":
-                raise ValueError("delete_model_call_capture needs row_media: inline")
+            # Only a recorded shard's rows reference media, possibly in the capture's blob directory; the results
+            # returned to the caller keep theirs inline.
+            if delete_model_call_capture and row_media != "inline" and record_output_dir is not None:
+                raise ValueError("delete_model_call_capture with record_output_dir needs row_media: inline")
 
             async def enrich(completed: _CompletedRollout) -> None:
                 options = dict(
@@ -6813,7 +6817,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     # shard's blobs still go to their final place (the capture dir, or beside the run folder's
                     # rollouts file) as each row is written, so its published rows name blobs that are there.
                     record = dict(record)
-                    await _reference_record_media(record, capture_dirs, writer.rollouts_fpath)
+                    await _reference_rollout_row_media(record, capture_dirs, writer.rollouts_fpath)
                 # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
                 # only when its shard is published.
                 if writer.write(record) is not None and snapshot is not None:

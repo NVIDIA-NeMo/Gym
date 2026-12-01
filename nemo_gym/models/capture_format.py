@@ -40,8 +40,9 @@ from typing import Any, Literal
 
 import orjson
 
-from nemo_gym.utils.data_url_blobs import (
-    BLOB_MIN_CHARS,  # noqa: F401  (part of this module's interface)
+from nemo_gym.utils.data_url_blobs import (  # noqa: F401  (BLOB_DIR_NAME, BLOB_MIN_CHARS: this module's interface)
+    BLOB_DIR_NAME,
+    BLOB_MIN_CHARS,
     SHA256_HEX_PATTERN,
     extract_data_urls,
     fsync_directory,
@@ -56,7 +57,6 @@ CaptureFormat = Literal["full", "delta"]
 CAPTURE_FORMAT_KEY = "capture_format"
 # Starts at 2: captures written by this format before it was upstreamed already carry it, and stay readable.
 DELTA_FORMAT_VERSION = 2
-BLOB_DIR_NAME = "blobs"
 # The request fields that hold a conversation's history, by dialect: Responses, then Chat and Messages.
 HISTORY_KEYS = ("input", "messages")
 

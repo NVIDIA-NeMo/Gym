@@ -23,11 +23,13 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 
 # Shorter data URLs (icons, tiny crops) are cheaper inline than as a file.
 BLOB_MIN_CHARS = 1024
+# The directory of a model-call capture dir that holds its rollouts' blobs, one subdirectory per rollout.
+BLOB_DIR_NAME = "blobs"
 DATA_URL_PATTERN = re.compile(r"data:[\w.+-]+/[\w.+-]+[;,]")
 SHA256_HEX_PATTERN = re.compile(r"[0-9a-f]{64}")
 
@@ -38,16 +40,19 @@ def extract_data_urls(
     blobs: list[list[Any]],
     *,
     min_chars: int = BLOB_MIN_CHARS,
-    digests: Optional[dict[int, str]] = None,
+    digests: dict[int, str] | None = None,
+    keys: frozenset[str] | None = None,
 ) -> Any:
     """``value`` with data URLs of at least ``min_chars`` replaced by ``None``; appends ``[path, sha256, text]``.
 
     Containers are copied only where something inside them changed, so the caller's value is never modified.
     ``digests`` caches each string object's hash by identity for one walk, so a URL object named in several
-    places is hashed once; the caller keeps the walked value alive while it is in use.
+    places is hashed once; the caller keeps the walked value alive while it is in use. With ``keys``, only a URL held
+    under one of those object keys is replaced, for a caller whose readers accept ``None`` only there.
     """
     if isinstance(value, str):
-        if len(value) >= min_chars and DATA_URL_PATTERN.match(value):
+        named = keys is None or (bool(path) and path[-1] in keys)
+        if named and len(value) >= min_chars and DATA_URL_PATTERN.match(value):
             digest = digests.get(id(value)) if digests is not None else None
             if digest is None:
                 digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -57,24 +62,24 @@ def extract_data_urls(
             return None
         return value
     if isinstance(value, dict):
-        changed: Optional[dict[str, Any]] = None
+        changed: dict[str, Any] | None = None
         for key, item in value.items():
             if not isinstance(item, (str, dict, list)):
                 continue
             path.append(key)
-            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests)
+            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, keys=keys)
             path.pop()
             if replaced is not item:
                 changed = changed if changed is not None else dict(value)
                 changed[key] = replaced
         return changed if changed is not None else value
     if isinstance(value, list):
-        changed_list: Optional[list[Any]] = None
+        changed_list: list[Any] | None = None
         for index, item in enumerate(value):
             if not isinstance(item, (str, dict, list)):
                 continue
             path.append(index)
-            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests)
+            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, keys=keys)
             path.pop()
             if replaced is not item:
                 changed_list = changed_list if changed_list is not None else list(value)

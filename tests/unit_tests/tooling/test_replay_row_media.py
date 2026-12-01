@@ -4,13 +4,18 @@
 
 import base64
 import importlib.util
+import sys
 from pathlib import Path
 
 import orjson
+import pytest
 
 from nemo_gym.models.model_call_capture import CaptureStore
 from tests.unit_tests.rollouts.harness_capabilities.synthetic import evidence_record
 
+
+# The tool reads its memory from /proc and drops read pages with posix_fadvise, both Linux-only.
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="scripts/replay_row_media.py runs on Linux")
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "replay_row_media.py"
 _spec = importlib.util.spec_from_file_location("replay_row_media", SCRIPT)

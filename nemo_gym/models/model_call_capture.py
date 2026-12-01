@@ -528,15 +528,18 @@ class CaptureStore:
         for marker in stale:
             Path(marker).unlink(missing_ok=True)
 
-    def delete(self, rollout_id: str) -> None:
+    def delete(self, rollout_id: str, *, blobs: bool = True) -> None:
         """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
 
+        ``blobs=False`` keeps the blob directory: blobs are written once under their content's digest, so a capture
+        written again for the same rollout reuses them, and rows that reference their media there still restore.
         Earlier Gym versions' per-call pending markers stay: ``remove_pending_markers`` removes them in one listing.
         """
         self.path_for(rollout_id).unlink(missing_ok=True)
         self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
         self.delete_claims(rollout_id)
-        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+        if blobs:
+            shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
 
     def record(self, rollout_id: str, exchange: dict[str, Any]) -> None:
         """Append one exchange and fsync (durable across a killed box).
