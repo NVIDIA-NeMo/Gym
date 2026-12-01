@@ -579,8 +579,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             same_response = (
                 verification.response.id == agent_response.id and verification.response.output == agent_response.output
             )
-            if not same_response:
-                trajectory = None
+            if not same_response and trajectory is not None:
+                trajectory = trajectory.model_copy(
+                    update={"turns": [turn.model_copy(update={"model_calls": []}) for turn in trajectory.turns]}
+                )
             if agent_response.terminal_response_id is not None or not same_response:
                 verification = verification.model_copy(
                     update={"terminal_response_id": agent_response.terminal_response_id if same_response else None}
