@@ -9,7 +9,7 @@ Harnesses behind an Environment Server (``codex.yaml``) receive the row's
 resources server reads it. Loading packages verifies their content hashes with ``pathspec``,
 which Gym's own environment leaves out (it is MPL-2.0). Without it, ``prepare`` runs this
 module in the terminal_bench_4 server's environment, set up as ``gym env start`` sets it up,
-so ``gym eval prepare --benchmark terminal_bench_science/codex`` works from Gym's environment.
+so ``gym eval prepare --benchmark terminal_bench_science/resources_server`` works from Gym's environment.
 """
 
 import argparse

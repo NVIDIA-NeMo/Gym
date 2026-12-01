@@ -218,6 +218,30 @@ class TestRenamedCatalogNames:
             assert asset_config_path("benchmark", "suite/verified/gone") == str((suite / "opencode.yaml").resolve())
         assert "Catalog name `suite/verified/gone` is deprecated" in caplog.text
 
+    def test_a_moved_run_preset_is_selected_by_its_old_name(
+        self, suite: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.environment.catalog_renames import MOVED_RUN_PRESETS
+
+        monkeypatch.setitem(MOVED_RUN_PRESETS, "suite/relay", "suite/verified/hermes")
+
+        with caplog.at_level(logging.WARNING):
+            assert asset_config_path("benchmark", "suite/relay") == str((suite / "hermes.yaml").resolve())
+        assert "Run preset name `suite/relay` is deprecated" in caplog.text
+
+    def test_a_config_left_at_a_moved_run_presets_old_path_wins(
+        self, suite: Path, roots: list[Path], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.environment.catalog_renames import MOVED_RUN_PRESETS
+
+        _high, low = roots
+        left = _write_config(low / "benchmarks" / "suite" / "relay.yaml")
+        monkeypatch.setitem(MOVED_RUN_PRESETS, "suite/relay", "suite/verified/hermes")
+
+        with caplog.at_level(logging.WARNING):
+            assert asset_config_path("benchmark", "suite/relay") == str(left.resolve())
+        assert "deprecated" not in caplog.text
+
     def test_an_old_name_keeps_its_run_preset_when_the_replacement_does_not_resolve(
         self, suite: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:

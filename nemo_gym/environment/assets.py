@@ -7,7 +7,12 @@ import logging
 from pathlib import Path
 
 from nemo_gym import component_search_roots
-from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
+from nemo_gym.environment.catalog_renames import (
+    MOVED_RUN_PRESETS,
+    moved_run_preset_warning,
+    renamed_catalog_name,
+    renamed_catalog_name_warning,
+)
 from nemo_gym.utils.text import did_you_mean
 
 
@@ -79,7 +84,16 @@ def asset_config_path(flag: str, value: str) -> str:
     itself first. When it selects no config, or the same config as the name that replaced it, it selects the
     replacement's config with a deprecation warning. When it selects a config of its own, a run preset, it keeps
     selecting that preset without a warning, even when the replacement does not resolve.
+
+    A moved run preset (:data:`~nemo_gym.environment.catalog_renames.MOVED_RUN_PRESETS`) is also looked up as itself
+    first. When that selects no config, its new name selects the moved config, with a deprecation warning.
     """
+    if flag == "benchmark" and (moved := MOVED_RUN_PRESETS.get(value)) is not None:
+        try:
+            return _config_path_by_name(flag, value)
+        except ValueError:
+            logger.warning(moved_run_preset_warning(value, moved))
+            return _config_path_by_name(flag, moved)
     renamed = renamed_catalog_name(value, flag) if flag in _CATALOG_FLAGS else None
     if renamed is None:
         return _config_path_by_name(flag, value)
