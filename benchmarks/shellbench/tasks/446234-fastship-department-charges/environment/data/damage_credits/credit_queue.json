@@ -1,0 +1,37 @@
+{
+  "as_of": "2026-06-24",
+  "records": [
+    {
+      "case_id": "DC-514",
+      "tracking_no": "FS-MAY-1044",
+      "dept_code": "D101",
+      "approved_credit": 60.0,
+      "approved_date": "2026-05-19",
+      "posted_invoice": "FST-5624",
+      "status": "posted later invoice",
+      "private_note": "carton count only; no customer details"
+    },
+    {
+      "case_id": "DC-522",
+      "tracking_no": "FS-MAY-1047",
+      "dept_code": "D310",
+      "approved_credit": 70.0,
+      "approved_date": "2026-05-28",
+      "posted_invoice": "",
+      "status": "approved not posted by 2026-06-24",
+      "private_note": "pharmacy totes crushed; product names omitted"
+    },
+    {
+      "case_id": "DC-490",
+      "tracking_no": "FS-APR-9912",
+      "dept_code": "D101",
+      "approved_credit": 45.0,
+      "approved_date": "2026-04-18",
+      "posted_invoice": "FST-5580",
+      "status": "April only",
+      "private_note": "not May freight"
+    }
+  ],
+  "queue_total_claimed": 175.0,
+  "queue_total_note": "This human total includes April DC-490."
+}

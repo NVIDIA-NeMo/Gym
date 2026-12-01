@@ -1,0 +1,3 @@
+A good status line names the item, owner, review state, and deadline. It does not paste the whole patient copy.
+Mira marked the file name "board-status-example" because it was one of the scraps she kept checking while sorting the Eastvale folder.
+For Omar's note, it should be weighed against the public staff channel and the open-work tracker rather than copied as final wording.

@@ -1,0 +1,5 @@
+# Riverton Health web ownership, exported 2026-06-29 12:05 UTC
+/apps/patient-billing-web/ @riverton/revenue-applications @riverton/web-platform
+/packages/money-input/ @riverton/revenue-applications
+/packages/charge-entry-ui/ @riverton/patient-access-experience
+/packages/eligibility-panel/ @riverton/patient-access-experience

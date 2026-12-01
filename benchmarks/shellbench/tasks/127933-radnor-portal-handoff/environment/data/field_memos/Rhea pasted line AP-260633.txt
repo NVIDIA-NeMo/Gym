@@ -1,0 +1,5 @@
+Sara focused on due date drift between weeks.
+
+Appeal AP-260631 is present in the current partial CSV at queue position 31 for member RHP-73031.
+Fields checked: owner Ben Walsh; status Pending medical review; level Standard; due date 2026-07-08; page 2.
+Checked by Sara at 2026-06-29T13:11:00Z. Later positions remain outside this memo.

@@ -1,0 +1,12 @@
+FST-5623 2026-06-08 due 2026-06-25
+FastShip invoice FST-5623 total printed as 1021.50; total includes one June shipment and a subtotal row.
+FS-MAY-1043 | freight | D220 | 70.00 | partial delivery pallet B
+FS-MAY-1043 | fuel surcharge | D220 | 9.10 | partial delivery pallet B
+FS-MAY-1045 | freight | D310 | 130.00 | regular freight
+FS-MAY-1045 | fuel surcharge | D310 | 16.90 | 13 percent fuel
+FS-MAY-1045 | reweigh fee | D310 | 38.00 | certificate W-771 in log
+FS-MAY-1046 | freight | S-410 | 75.00 | regular freight
+FS-MAY-1046 | fuel surcharge | S-410 | 9.75 | 13 percent fuel
+FS-MAY-1046 | delay fee | S-410 | 30.00 | weather hold code WH
+FS-JUN-1040 | freight | D101 | 88.00 | June reuse of old tracking stem
+SUBTOTAL-MAY-C | subtotal |  | 466.75 | section subtotal only

@@ -1,0 +1,28 @@
+{
+  "cache_job": "BI-CT-20260618-04",
+  "generated_at": "2026-06-18T09:04:22Z",
+  "tiles": [
+    {
+      "bundle_id": "BND-184",
+      "tile": "finance_overlay_preview",
+      "target": "LEDGER-SAMPLE-002",
+      "period": "FY26-Q2",
+      "row_count": 2,
+      "total_delta_usd": 0.0
+    },
+    {
+      "bundle_id": "BND-221",
+      "tile": "catalog_publish_preview",
+      "entity_id": "SKU-FERN-221",
+      "display_title": "Fern desk caddy - moss",
+      "rendered_at": "2026-06-18T09:00:19Z"
+    },
+    {
+      "bundle_id": "BND-309",
+      "tile": "partner_units_preview",
+      "entity_id": "RIDGE-309",
+      "normalized_unit": "kg",
+      "normalized_value": 1200.0
+    }
+  ]
+}

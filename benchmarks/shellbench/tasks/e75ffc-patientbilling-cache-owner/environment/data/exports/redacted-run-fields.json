@@ -1,0 +1,9 @@
+{
+  "run": "982174",
+  "fields_removed": [
+    "runner_ip",
+    "signed_artifact_url",
+    "OIDC_token_hash"
+  ],
+  "safe_for_note": true
+}

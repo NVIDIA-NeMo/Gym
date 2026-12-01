@@ -1,0 +1,2 @@
+check_time,route_id,visible_in_dashboard,receipt_state,boardings_seen
+2026-06-29T10:42:00-05:00,N8,matches current dashboard row when refreshed,accepted,6125

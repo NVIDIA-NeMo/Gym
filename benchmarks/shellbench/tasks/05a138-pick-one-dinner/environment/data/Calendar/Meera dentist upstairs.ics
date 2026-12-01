@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:meera-dentist-upstairs@phone
+DTSTART;TZID=Europe/London:20260614T093000
+DTEND;TZID=Europe/London:20260614T101500
+SUMMARY:Dentist moved ten minutes later
+DESCRIPTION:Hygienist room upstairs.
+END:VEVENT
+END:VCALENDAR

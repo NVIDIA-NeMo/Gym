@@ -1,0 +1,8 @@
+FST-5624 2026-06-18 due 2026-07-15
+FastShip adjustment invoice FST-5624 total printed as 332.00; total includes the subtotal row.
+FS-MAY-1044 | damage credit | D101 | -60.00 | posted credit for dented freezer cartons
+FS-MAY-1047 | freight | D310 | 110.00 | May delivery with damage pending
+FS-MAY-1047 | fuel surcharge | D310 | 14.30 | 13 percent fuel
+FS-MAY-1048 | freight | R-220 | 90.00 | closed department code on label
+FS-MAY-1048 | fuel surcharge | R-220 | 11.70 | 13 percent fuel
+SUBTOTAL-CREDITS | subtotal |  | 166.00 | credit page subtotal only

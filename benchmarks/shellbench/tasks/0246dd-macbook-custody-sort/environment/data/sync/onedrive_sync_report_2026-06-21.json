@@ -1,0 +1,33 @@
+{
+  "device": "NB-MBP-PRIYA-17",
+  "account": "Priya Nair",
+  "tenant": "Northbridge Capital",
+  "last_successful_sync_utc": "2026-06-21T15:13:40Z",
+  "pause_reason": "Okta token revoked; client switched to read-only cache",
+  "items": [
+    {
+      "path": "Home > OneDrive - Northbridge Capital > Finance Ops > Atlas Budget > Atlas_Q4_Close_Workbook.xlsx",
+      "cloud_modified_utc": "2026-06-21T14:58:12Z",
+      "cloud_version": "87",
+      "local_desktop_peer": "Home > Desktop > Atlas budget > Atlas_Q4_Close_Workbook.xlsx",
+      "peer_modified_utc": "2026-06-21T17:42:09Z",
+      "status": "cloud older than local peer"
+    },
+    {
+      "path": "Home > OneDrive - Northbridge Capital > Finance Ops > Atlas Budget > Atlas_assumptions_local.xlsx",
+      "cloud_modified_utc": "2026-06-19T22:04:51Z",
+      "cloud_version": "14",
+      "local_desktop_peer": "Home > Desktop > Atlas budget > Atlas_assumptions_local.xlsx",
+      "peer_modified_utc": "2026-06-21T17:49:32Z",
+      "status": "cloud older than local peer"
+    },
+    {
+      "path": "Home > OneDrive - Northbridge Capital > Finance Ops > Atlas Budget > old vendor rollforward.xlsx",
+      "cloud_modified_utc": "2026-06-03T12:11:00Z",
+      "cloud_version": "22",
+      "local_desktop_peer": "Home > Desktop > Atlas budget > old vendor rollforward.xlsx",
+      "peer_modified_utc": "2025-12-18T20:10:04Z",
+      "status": "cloud newer than local peer"
+    }
+  ]
+}

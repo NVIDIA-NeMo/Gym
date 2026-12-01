@@ -1,0 +1,10 @@
+ticket,case_id,owner_group,change_window,grant_ref,grant_state,scope_text
+REQ-6311,case-01,ops-sample,2026-06-21T16:30:00Z/2026-06-21T19:00:00Z,grant-6311,open,sample workspace refresh and lock clearing
+REQ-6312,case-02,ops-sample,2026-06-21T16:30:00Z/2026-06-21T19:00:00Z,grant-6312,open,sample workspace refresh and lock clearing
+REQ-6430,case-03,client-ops,2026-06-21T17:30:00Z/2026-06-21T18:30:00Z,grant-6430,open,partner status message handling
+REQ-6431,case-04,client-ops,2026-06-21T17:30:00Z/2026-06-21T18:30:00Z,grant-6431,open,partner status message handling
+REQ-6514,case-05,analytics-sample,2026-06-21T18:00:00Z/2026-06-21T19:30:00Z,grant-6514,open,sample analytics extract
+REQ-6602,case-06,platform-tools,2026-06-21T18:00:00Z/2026-06-21T19:00:00Z,grant-6602,open,ticket temp cleanup review
+REQ-6670,case-07,legal-ops,2026-06-21T18:00:00Z/2026-06-21T20:00:00Z,grant-6670,open,partner notice packet inclusion
+REQ-6719,case-08,service-desk,2026-06-21T18:00:00Z/2026-06-21T20:00:00Z,grant-6719,open,route alias repair
+REQ-6794,case-09,ops-sample,2026-06-21T18:00:00Z/2026-06-21T20:00:00Z,grant-6794,open,packet job state recording

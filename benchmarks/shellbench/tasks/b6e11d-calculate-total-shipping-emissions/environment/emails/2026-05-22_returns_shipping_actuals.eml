@@ -1,0 +1,17 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Returns shipping emissions actuals
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: SRC-006
+
+These are actual reverse-logistics carrier moves, not customer revenue refund=
+s.
+Category: parcel
+Include 318.40 kg CO2e for returns shipping completed in May 2026.
+
+--
+Aster logistics reporting

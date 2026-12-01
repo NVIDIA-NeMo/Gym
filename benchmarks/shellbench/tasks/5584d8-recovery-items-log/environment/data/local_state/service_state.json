@@ -1,0 +1,44 @@
+{
+  "captured_at": "2026-06-21T18:40:06Z",
+  "operator_profile": "hb-op-17",
+  "messages": [
+    {
+      "thread_id": "msg-thread-F17",
+      "client_token": "msg-6430-a",
+      "state": "accepted",
+      "receipt": "rcpt-F17-9482",
+      "last_seen": "2026-06-21T17:43:25Z"
+    },
+    {
+      "thread_id": "msg-thread-F18",
+      "client_token": "msg-6431-a",
+      "state": "draft",
+      "draft": "draft-F18-104",
+      "last_seen": "2026-06-21T17:49:54Z"
+    }
+  ],
+  "workspaces": [
+    {
+      "name": "harbor-sample-bridge",
+      "label": "sample",
+      "owner_group": "ops-sample",
+      "lock_state": "released",
+      "sibling": "harbor-archive-shadow"
+    },
+    {
+      "name": "harbor-archive-shadow",
+      "label": "archive",
+      "owner_group": "records-archive",
+      "lock_state": "not-owned",
+      "sibling": "harbor-sample-bridge"
+    }
+  ],
+  "jobs": [
+    {
+      "token": "import-token-552",
+      "seq": 419,
+      "state": "done",
+      "updated_at": "2026-06-21T18:33:01Z"
+    }
+  ]
+}

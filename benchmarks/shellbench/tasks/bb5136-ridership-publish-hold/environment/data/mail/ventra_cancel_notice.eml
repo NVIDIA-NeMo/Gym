@@ -1,0 +1,14 @@
+From: Ventra Regional Feed <notices@ventraregional.example>
+To: Mason Lee <mason.lee@norwoodtransit.example>
+Cc: Data Desk <datadesk@norwoodtransit.example>
+Date: Mon, 29 Jun 2026 08:19:32 -0500
+Subject: Cancelled import for Norwood route R19
+Message-ID: <178272356797.1985492.12707898284146511736@norwoodtransit.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+The R19 RiverWorks Special import in batch ventra-regional-20260629-0730 was =
+cancelled as a duplicate event-service import. Do not include its 3,172 board=
+ings in the Norwood June 29 public route total. A replacement full feed will =
+follow.

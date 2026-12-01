@@ -1,0 +1,1 @@
+Ira archived the old duplicate-tab design and wrote that it should not justify 3.8.2 permissions.

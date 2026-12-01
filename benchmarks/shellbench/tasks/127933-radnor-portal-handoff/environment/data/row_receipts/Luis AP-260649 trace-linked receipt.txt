@@ -1,0 +1,5 @@
+Noor used queue position as the anchor.
+
+AP-260646 / RHP-73046 appears at queue position 46 in the June 29 partial export.
+Owner: Noor Patel. Status: Pending medical review. Due date: 2026-07-11.
+Source note from Theo: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

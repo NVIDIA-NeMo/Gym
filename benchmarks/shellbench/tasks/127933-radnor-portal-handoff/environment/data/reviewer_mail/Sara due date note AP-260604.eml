@@ -1,0 +1,14 @@
+From: Sara Iqbal <sara@clearview-claims.example>
+To: Priya Sethi <priya.sethi@clearview-claims.example>
+Date: Mon, 29 Jun 2026 09:49:09 -0400
+Subject: Due date discrepancy for AP-260604
+Message-ID: <20260629-sara-ap260604@clearview-claims.example>
+
+Last Monday's export had a different due-date pattern, so I checked AP-260604 against today's partial file before it gets copied into medical-review prep.
+
+Today's row says:
+AP-260604 | RHP-73004 | position 4 | Maya Chen | Pending medical review | 2026-07-05
+
+Use that if you include the row. Do not borrow the due date from the older same-name CSV.
+
+Sara

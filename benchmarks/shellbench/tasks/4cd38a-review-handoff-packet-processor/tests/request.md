@@ -1,0 +1,1 @@
+Please process the RF-2026-06-18-77A refresh packet in `/app/data`. Use the local output contract for the required artifact formats and write `review_memo.md` and `decision_rows.jsonl` under `/app/output`. Include all seven requested bundle rows, item-level determinations, cited packet evidence, and any visible local mock status needed for the reviewer handoff.

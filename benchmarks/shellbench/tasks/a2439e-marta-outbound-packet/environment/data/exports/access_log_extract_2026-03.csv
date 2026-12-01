@@ -1,0 +1,4 @@
+event_utc,account,user_hash,action,status
+2026-03-16T21:33:09Z,Northbridge Health,u_41af,portal_login,success
+2026-03-16T21:40:13Z,Northbridge Health,u_77be,incident_ack,success
+2026-03-17T18:02:41Z,Northbridge Health,u_91ad,role_review,complete

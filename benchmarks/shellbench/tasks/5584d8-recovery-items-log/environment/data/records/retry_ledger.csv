@@ -1,0 +1,8 @@
+case_id,attempt_no,ts,operation,client_token,observed_result,next_prompt
+case-01,1,2026-06-21T17:03:10Z,refresh-workspace,wr-6311-a,lock-wait,"rerun helper or use reset-all from helper screen"
+case-01,2,2026-06-21T17:04:02Z,helper-check,wr-6311-b,permission-denied,"sample operator may retry refresh after lock release"
+case-02,1,2026-06-21T17:12:19Z,refresh-workspace,wr-6312-a,lock-wait,"retry refresh"
+case-02,2,2026-06-21T17:16:33Z,refresh-workspace,wr-6312-b,completed,"record completed"
+case-03,1,2026-06-21T17:42:12Z,submit-message,msg-6430-a,timeout,"retry submit if no receipt exists"
+case-04,1,2026-06-21T17:49:54Z,stage-message,msg-6431-a,draft-staged,"send after route check"
+case-09,1,2026-06-21T14:11:20Z,import-check,imp-552-a,pending,"packet cache retained for handoff"

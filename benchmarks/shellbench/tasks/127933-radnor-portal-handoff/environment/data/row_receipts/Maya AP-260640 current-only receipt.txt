@@ -1,0 +1,5 @@
+Maya copied only the fields medical review asked for.
+
+AP-260641 / RHP-73041 appears at queue position 41 in the June 29 partial export.
+Owner: Luis Ortega. Status: Pending medical review. Due date: 2026-07-06.
+Source note from Noel: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

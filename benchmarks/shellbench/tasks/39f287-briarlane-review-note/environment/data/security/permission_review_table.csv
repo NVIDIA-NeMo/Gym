@@ -1,0 +1,5 @@
+permission,status,comment
+storage,keep,required for user preferences
+tabs,remove,no API references in 3.8.2 bundle
+http://*/*,remove,not approved
+https://*/*,replace,use three clinic hosts

@@ -1,0 +1,4 @@
+voucher_name,restaurant,valid_from,valid_until,time_rule,minimum_food_spend_gbp,discount_gbp,notes
+Weeknight supper credit,Kesar Kitchen Clerkenwell,2026-06-01,2026-07-15,Tue-Thu after 18:00,80,20,applies before optional service; not valid with set menus
+Bistro birthday glass,Marlowe Bistro,2026-05-01,2026-06-15,dinner only,60,8,expired
+Thai Tuesdays,Baan Thai Battersea,2026-06-25,2026-07-31,Tuesday after 19:00,100,15,Battersea branch only

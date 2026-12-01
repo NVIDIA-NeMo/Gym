@@ -1,0 +1,19 @@
+From: Jon Miller <jon@clearview-claims.example>
+To: Priya Sethi <priya.sethi@clearview-claims.example>
+Date: Mon, 29 Jun 2026 09:52:35 -0400
+Subject: Afternoon reviewer rotation - AP-260607
+Message-ID: <jon-rotation-ap260607@clearview-claims.example>
+
+For the afternoon board, I marked AP-260607 as a verified local row only.
+
+Current export values:
+Queue position 7
+Member RHP-73007
+Level Expedited
+Status Pending medical review
+Owner Ben Walsh
+Due 2026-07-08
+
+The expedited label is real for this row. It still should not be used to infer any rows past the failed close point.
+
+Jon

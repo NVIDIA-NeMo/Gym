@@ -1,0 +1,7 @@
+From: Amrita Rao <amrita.rao@cloudcache.example>
+To: Developer Experience <devex@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 14:05:08 +0000
+Subject: RE: remote cache support
+Message-ID: <vendor-72018@cloudcache.example>
+
+We can invalidate the entire web-build-linux namespace if your admin approves it. Without that approval, our supported action is exact key eviction.

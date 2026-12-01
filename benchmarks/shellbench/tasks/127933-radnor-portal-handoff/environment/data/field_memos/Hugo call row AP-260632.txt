@@ -1,0 +1,5 @@
+Rina compared the row against last week's owner rotation before signing off.
+
+Appeal AP-260624 is present in the current partial CSV at queue position 24 for member RHP-73024.
+Fields checked: owner Maya Chen; status Pending medical review; level Standard; due date 2026-07-01; page 2.
+Checked by Rina at 2026-06-29T13:04:00Z. Later positions remain outside this memo.

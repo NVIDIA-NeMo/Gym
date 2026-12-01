@@ -1,0 +1,1 @@
+Endpoint Capture Ticket IT-88421. Device image completed 2026-06-21 18:45Z after Okta revocation. Local files are available for review without restoring user access. Classify files; do not bulk transfer Desktop. Finance Ops receives only work files approved by owner records and HR handling.

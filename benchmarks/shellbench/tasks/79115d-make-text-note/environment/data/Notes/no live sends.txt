@@ -1,0 +1,1 @@
+Assistant should draft messages locally; I will send after checking train status.

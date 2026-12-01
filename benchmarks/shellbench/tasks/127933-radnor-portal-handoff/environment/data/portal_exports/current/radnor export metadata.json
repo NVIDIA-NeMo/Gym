@@ -1,0 +1,25 @@
+{
+  "source": "Radnor Health Plan portal export metadata",
+  "created_utc": "2026-06-29T13:43:08Z",
+  "download_filename": "radnor_pending_appeals.csv",
+  "expected_columns": [
+    "Appeal ID",
+    "Member ID",
+    "Queue Position",
+    "Received UTC",
+    "Due Date",
+    "Level",
+    "Status",
+    "Owner",
+    "Page Number",
+    "Export Batch"
+  ],
+  "expected_row_count": 128,
+  "confirmed_current_queue": "pending appeals as of 2026-06-29T13:36:51Z",
+  "partial_download_rows_written": 81,
+  "last_written_queue_position": 81,
+  "last_written_appeal_id": "AP-260681",
+  "export_state": "failed before close marker",
+  "close_marker_seen": false,
+  "note": "Do not backfill rows from older files with the same filename."
+}

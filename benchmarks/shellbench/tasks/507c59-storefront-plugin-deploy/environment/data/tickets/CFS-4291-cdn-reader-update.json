@@ -1,0 +1,8 @@
+{
+  "approval": "not yet deployed",
+  "key": "CFS-4291",
+  "note": "This must be active before storefront can rely on v3 names without legacyHashNames.",
+  "status": "Queued",
+  "target": "2026-07-02",
+  "title": "CDN alias reader support for responsive-prefix-v3 manifest"
+}

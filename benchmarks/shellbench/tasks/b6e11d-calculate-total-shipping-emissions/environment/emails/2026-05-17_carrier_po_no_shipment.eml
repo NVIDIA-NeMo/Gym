@@ -1,0 +1,16 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Carrier PO created, shipment pending
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Source ID: EXC-016
+
+PO CARR-260517 reserves capacity only; no load tendered yet.
+Estimated emissions if used: 2475.00 kg CO2e.
+Exclude until an actual shipment is completed.
+
+--
+Aster logistics reporting

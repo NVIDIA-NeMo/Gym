@@ -1,0 +1,7 @@
+{
+  "run": "982174",
+  "branch": "feature/copay-rounding-ui",
+  "failed_package": "patient-billing-web",
+  "failing_dependency": "@riverton/money-input",
+  "exit_code": 2
+}

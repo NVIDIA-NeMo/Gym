@@ -1,0 +1,16 @@
+{
+  "payer": "Town Bank",
+  "beneficiary_vendor": "Blue Kettle Tea",
+  "amount_usd": 300,
+  "received_at": "2026-12-11T14:02:00",
+  "scope": "main hall booth fee only for Blue Kettle Tea",
+  "not_for": [
+    "electric",
+    "security",
+    "cleaning",
+    "cart fee",
+    "porch fee",
+    "other vendor balances",
+    "sponsor alcove table"
+  ]
+}

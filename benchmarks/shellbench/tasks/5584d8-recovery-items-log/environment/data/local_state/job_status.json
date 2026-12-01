@@ -1,0 +1,13 @@
+{
+  "checked_at": "2026-06-21T18:33:04Z",
+  "jobs": [
+    {
+      "case_id": "case-09",
+      "token": "import-token-552",
+      "state": "done",
+      "seq": 419,
+      "last_action": "job-state-noted",
+      "last_action_ref": "import-token-552"
+    }
+  ]
+}

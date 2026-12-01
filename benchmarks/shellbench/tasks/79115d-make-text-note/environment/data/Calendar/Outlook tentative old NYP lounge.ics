@@ -1,0 +1,9 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:old-lounge-nyp
+SUMMARY:Moynihan lounge before train home
+LOCATION:New York Penn / Moynihan
+DESCRIPTION:Imported from old itinerary. Nonrefundable but not a priority.
+END:VEVENT
+END:VCALENDAR

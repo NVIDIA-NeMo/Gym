@@ -1,0 +1,17 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Prior-year emissions JSON reference
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: EXC-REFERENCE
+
+For the 2026 emissions file, use the same field layout as the final 2025 JSON=
+ in the workspace.
+Do not use this email as an emissions source. The old draft deck showed total=
+_emissions 142000.00 kg CO2e, but the JSON is the schema clue.
+
+--
+Aster logistics reporting

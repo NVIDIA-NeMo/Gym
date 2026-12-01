@@ -53,7 +53,7 @@ repos:
             exit 1
           '
         files: '.*\/[^\/]*_[^\/]*\.md$'
-        exclude: '^\.github/'
+        exclude: '^(\.github/|benchmarks/shellbench/tasks/)'
         types: [file]
       - id: add-verified-flag
         name: Add verified flag to resources server configs

@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:old-4
+SUMMARY:Old tentative planning item 4
+DTSTART;TZID=America/Los_Angeles:20260710T120000
+DTEND;TZID=America/Los_Angeles:20260710T123000
+DESCRIPTION:Old cache export; use current messages when conflicts appear.
+END:VEVENT
+END:VCALENDAR

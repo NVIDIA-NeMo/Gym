@@ -1,0 +1,68 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Google Calendar//Daniel Cho Personal Export//EN
+CALSCALE:GREGORIAN
+X-WR-CALNAME:Daniel Cho - main
+BEGIN:VEVENT
+UID:pt-eastlake-20260710T163000
+DTSTAMP:20260707T170000Z
+SUMMARY:Physical therapy - Eastlake Sports Medicine / Maja Nouri
+DTSTART;TZID=America/Los_Angeles:20260710T163000
+DTEND;TZID=America/Los_Angeles:20260710T171500
+LOCATION:Eastlake Sports Medicine, 421 Fairview Ave E, Seattle
+DESCRIPTION:Knee follow-up with Maja Nouri, DPT. Reminder says arrive 10 minutes early. Parking at Fairview-Lynn garage.
+END:VEVENT
+BEGIN:VEVENT
+UID:mae-drop-20260710
+DTSTAMP:20260707T160000Z
+SUMMARY:Mae drop-off - Lakeview Arts Camp
+DTSTART;TZID=America/Los_Angeles:20260710T074500
+DTEND;TZID=America/Los_Angeles:20260710T080500
+LOCATION:Lakeview Community Center, Seattle
+DESCRIPTION:Daniel promised drop-off. Usual drive to Eastlake clinic is about 22 minutes after camp traffic.
+END:VEVENT
+BEGIN:VEVENT
+UID:tentative-dep-prep-20260710
+DTSTAMP:20260701T180000Z
+SUMMARY:TENTATIVE deposition prep hold - Mercer & Vale
+DTSTART;TZID=America/Los_Angeles:20260710T110000
+DTEND;TZID=America/Los_Angeles:20260710T120000
+STATUS:TENTATIVE
+DESCRIPTION:Old hold from Rana before schedule changed; check email before relying on this.
+END:VEVENT
+BEGIN:VEVENT
+UID:court-filing-review-20260710
+DTSTAMP:20260709T213000Z
+SUMMARY:Court filing review - Mercer & Vale
+DTSTART;TZID=America/Los_Angeles:20260710T133000
+DTEND;TZID=America/Los_Angeles:20260710T164500
+DESCRIPTION:Rana warned this may run late. Do not schedule anything that depends on leaving promptly at 4:45.
+END:VEVENT
+BEGIN:VEVENT
+UID:mae-pickup-20260710
+DTSTAMP:20260709T200000Z
+SUMMARY:Mae pickup - pottery club
+DTSTART;TZID=America/Los_Angeles:20260710T165500
+DTEND;TZID=America/Los_Angeles:20260710T171000
+LOCATION:Lakeview Community Center side door
+DESCRIPTION:Daniel is the listed pickup adult this Friday. Sana cannot cover unless asked by noon Thursday.
+END:VEVENT
+BEGIN:VEVENT
+UID:hearing-prep-optional-docpass
+DTSTAMP:20260708T150000Z
+SUMMARY:Hearing prep doc pass (optional if notes already read)
+DTSTART;TZID=America/Los_Angeles:20260710T083000
+DTEND;TZID=America/Los_Angeles:20260710T091000
+LOCATION:Teams
+DESCRIPTION:Optional doc pass. Priya said this is not the mandatory block.
+END:VEVENT
+BEGIN:VEVENT
+UID:hearing-prep-mandatory
+DTSTAMP:20260709T160000Z
+SUMMARY:Hearing prep - mandatory witness order
+DTSTART;TZID=America/Los_Angeles:20260710T095500
+DTEND;TZID=America/Los_Angeles:20260710T102500
+LOCATION:Teams
+DESCRIPTION:Mandatory prep block. Be online; do not move without Rana confirming.
+END:VEVENT
+END:VCALENDAR

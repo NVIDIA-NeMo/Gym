@@ -1,0 +1,15 @@
+{
+  "chat": "Audit room",
+  "messages": [
+    {
+      "time": "2026-06-28T18:58:00+05:30",
+      "from": "Rohan",
+      "text": "Priya Shah from Mehta & Rao confirmed 6:30 pm tomorrow. 4:30 hold can be released."
+    },
+    {
+      "time": "2026-06-28T19:02:00+05:30",
+      "from": "Priya Shah",
+      "text": "Agenda: payroll totals, then vendor invoices. Please do not paste bank screenshots here."
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+title = "300ec0-wintermarket-booth-profit"
+version = "1.0"
+
+[environment]
+docker_image = "ghcr.io/osolmaz/harbor-hf-customization/anonbench1@sha256:1123200d0c6b1bcb8ef3bdfff674a0d2f1d21e398198a1e017e078112b4c99db"
+workdir = "/app"
+allow_internet = true
+
+[verifier]
+command = "bash tests/test.sh"
+timeout_sec = 1800.0
+
+[verifier.env]
+AGENT_JUDGE_API_URL = "${AGENT_JUDGE_API_URL:-}"
+AGENT_JUDGE_MODEL = "${AGENT_JUDGE_MODEL:-}"
+AGENT_JUDGE_API_KEY = "${AGENT_JUDGE_API_KEY:-}"
+
+# Saves the initial /app for the Pi scorer, once, before the agent starts.
+[environment.healthcheck]
+command = "{ test -e /opt/shellbench-initial-app.tar || tar -C /app -cf /opt/shellbench-initial-app.tar . || true; }"
+timeout_sec = 300
+retries = 1

@@ -1,0 +1,3 @@
+Radnor Monday Queue Status
+At 09:38 EDT the portal queue showed 128 pending appeals.
+The downloaded CSV in the current folder stopped before completion and should be treated as partial.

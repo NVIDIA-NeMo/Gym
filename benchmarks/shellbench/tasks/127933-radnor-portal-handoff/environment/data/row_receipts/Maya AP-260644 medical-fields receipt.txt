@@ -1,0 +1,5 @@
+Luis put the receipt with the download shelf notes.
+
+AP-260640 / RHP-73040 appears at queue position 40 in the June 29 partial export.
+Owner: Maya Chen. Status: Waiting on records. Due date: 2026-07-05.
+Source note from Leah: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

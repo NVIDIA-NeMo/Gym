@@ -1,0 +1,2 @@
+Office card note from Sana
+Receipts can be saved for bookkeeping, but card endings, billing links, verification requests, and login recovery codes are not copied into patient or board materials. Suspicious billing messages should be checked with Sana, not handled inside a communications recap.

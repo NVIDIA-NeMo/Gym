@@ -1,0 +1,17 @@
+final_booth,vendor,zone,space_type,final_booth_fee_usd,final_electric_usd,main_hall,occupancy_state,charge_note,provenance
+A201,North Star Knits,Main Hall,main_hall,700,0,Y,occupied_close,shared,signed final
+A202,Frost Glass,Main Hall,main_hall,720,40,Y,occupied_close,shared,signed final
+A203,Juniper Jams,Main Hall,main_hall,680,0,Y,occupied_close,shared,signed final
+A204,Hearth Coffee,Main Hall,main_hall,680,60,Y,occupied_close,shared,signed final
+B101,Evergreen Soap,Main Hall,main_hall,700,40,Y,occupied_close,shared,signed final
+B102,Silver Fir Bakery,Main Hall,main_hall,650,0,Y,occupied_close,shared,signed final
+B103,Blue Kettle Tea,Main Hall,main_hall,620,25,Y,occupied_close,shared,signed final
+B105,Rowan Toys,Main Hall,main_hall,650,0,Y,occupied_close,shared,signed final
+B106,Late Lantern Prints,Main Hall,main_hall,0,0,Y,released_before_setup,no_show_release,released 2026-12-10
+C11,Maple Ornaments,Cart Row,cart,300,0,N,occupied_close,cart_excluded,cart row
+C12,Pine & Thread,Cart Row,cart,300,0,N,moved_from_main,cart_excluded,Mia move approval
+C13,City Shelter Bake Table,Cart Row,charity_cart,0,0,N,occupied_close,charity_excluded,Dan and Mia approval
+P01,River Cocoa,Porch,porch,260,0,N,occupied_close,porch_excluded,porch
+P02,Oak Candle,Porch,porch,260,0,N,occupied_close,porch_excluded,porch
+S01,Town Bank Warmup,Sponsor Alcove,sponsor_table,0,0,N,occupied_close,sponsor_table_excluded,sponsor host table
+A205,Meadow Books,Main Hall,main_hall,640,0,Y,occupied_close,shared,signed final

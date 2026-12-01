@@ -1,0 +1,1 @@
+Accepted fare total from fare_exports/Norwood_Fares_2026-06-29.csv is 127,842.

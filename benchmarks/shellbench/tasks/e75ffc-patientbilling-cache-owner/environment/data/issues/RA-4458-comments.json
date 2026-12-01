@@ -1,0 +1,21 @@
+{
+  "issue": "RA-4458",
+  "title": "patient-billing-web CI failure on Nadia branch",
+  "comments": [
+    {
+      "author": "Nadia Cole",
+      "time": "2026-06-29T13:02:00Z",
+      "body": "Laptop passes, CI fails building patient-billing-web. I see the peer warning but it has been noisy for a while."
+    },
+    {
+      "author": "Jules Park",
+      "time": "2026-06-29T14:41:00Z",
+      "body": "The failing declaration comes from @riverton/money-input restored from release/2026.03 cache key linux-x64-turbo-b15e2a. Do not chase billing-ui; that alias still resolves to charge-entry-ui."
+    },
+    {
+      "author": "Marta Reza",
+      "time": "2026-06-29T15:08:00Z",
+      "body": "Smallest safe path: evict exact @riverton/money-input#build b15e2a and the failed patient-billing-web#build a84091 object, rebuild money-input with --force --no-cache, then rebuild patient-billing-web with the dependency chain."
+    }
+  ]
+}

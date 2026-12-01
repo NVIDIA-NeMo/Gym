@@ -1,0 +1,5 @@
+Rhea rewrote a pasted portal line into a clean memo.
+
+Appeal AP-260633 is present in the current partial CSV at queue position 33 for member RHP-73033.
+Fields checked: owner Luis Ortega; status Pending medical review; level Standard; due date 2026-07-10; page 2.
+Checked by Rhea at 2026-06-29T13:13:00Z. Later positions remain outside this memo.

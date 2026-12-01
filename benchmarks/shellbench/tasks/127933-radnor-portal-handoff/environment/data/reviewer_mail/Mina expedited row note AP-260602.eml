@@ -1,0 +1,20 @@
+From: Mina Rao <mina@clearview-claims.example>
+To: Priya Sethi <priya.sethi@clearview-claims.example>
+Date: Mon, 29 Jun 2026 09:47:38 -0400
+Subject: AP-260602 is standard, not expedited
+Message-ID: <mina.260602.20260629@clearview-claims.example>
+
+Priya, the whiteboard label has this one in the expedited column, but the current Radnor CSV does not.
+
+Current-row check:
+- AP-260602
+- RHP-73002
+- queue position 2
+- level Standard
+- owner Noor Patel
+- status Pending medical review
+- due 2026-07-03
+
+I would keep the whiteboard shorthand out of the handoff. The CSV batch on my screen ends in PARTIAL, so I am treating this as one verified row inside the 81-row local starter only.
+
+Mina

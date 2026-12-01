@@ -1,0 +1,4 @@
+utc,actor,target,system,event,result,note
+2026-06-21T18:05:02Z,Iris Chen,Priya Nair,Okta,revoke sessions,success,OneDrive refresh tokens invalidated
+2026-06-21T18:05:31Z,device agent,NB-MBP-PRIYA-17,Okta Verify,local cache update,success,cache file updated after revocation
+2026-06-21T18:06:14Z,device agent,OneDrive client,OneDrive,sync retry,denied,no upload after this time

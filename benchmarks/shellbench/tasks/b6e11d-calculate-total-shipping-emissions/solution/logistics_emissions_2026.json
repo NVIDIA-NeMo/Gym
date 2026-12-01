@@ -1,0 +1,16 @@
+{
+  "company_name": "Aster Home Goods",
+  "reporting_year": 2026,
+  "unit": "kg CO2e",
+  "period_start": "2026-01-01",
+  "period_end": "2026-06-15",
+  "total_emissions": "97858.35",
+  "category_totals": {
+    "parcel": "10735.25",
+    "ltl_freight": "17359.10",
+    "ocean_freight": "33693.60",
+    "air_freight": "16441.60",
+    "last_mile_courier": "5429.90",
+    "warehousing_energy": "14198.90"
+  }
+}

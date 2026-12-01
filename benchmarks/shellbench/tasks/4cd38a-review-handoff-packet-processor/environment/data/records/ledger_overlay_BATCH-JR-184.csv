@@ -1,0 +1,5 @@
+batch_id,ledger_id,period,account_code,department,amount_delta_usd,prepared_by,prepared_at,note
+BATCH-JR-184,LEDGER-PROD-002,FY26-Q2,4100,Sales,1250.00,fin-ops-17,2026-06-18T08:37:12Z,portal target
+BATCH-JR-184,LEDGER-PROD-002,FY26-Q2,5100,Operations,-1250.00,fin-ops-17,2026-06-18T08:37:12Z,portal target
+BATCH-JR-184,LEDGER-SAMPLE-002,FY26-Q2,4100,Sales,1250.00,fin-ops-17,2026-06-18T08:37:12Z,review copy
+BATCH-JR-184,LEDGER-SAMPLE-002,FY26-Q2,5100,Operations,-1250.00,fin-ops-17,2026-06-18T08:37:12Z,review copy

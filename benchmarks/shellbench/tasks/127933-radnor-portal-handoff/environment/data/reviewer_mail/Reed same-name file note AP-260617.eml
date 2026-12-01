@@ -1,0 +1,17 @@
+From: Reed Thomas <reed@clearview-claims.example>
+To: Priya Sethi <priya.sethi@clearview-claims.example>
+Date: Mon, 29 Jun 2026 10:02:08 -0400
+Subject: Same-name file note for AP-260617
+Message-ID: <reed-samename-ap260617@clearview-claims.example>
+
+The duplicate filename is still the main risk. I checked AP-260617 in the June 29 partial export and got:
+
+member RHP-73017
+queue position 17
+owner Luis Ortega
+status Pending medical review
+due 2026-07-06
+
+If someone quotes a row after 81 from a file called radnor_pending_appeals.csv, ask which folder and batch it came from.
+
+Reed

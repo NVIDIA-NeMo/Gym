@@ -1,0 +1,18 @@
+{
+  "name": "patient-billing-web",
+  "version": "7.14.0-beta.8",
+  "private": true,
+  "dependencies": {
+    "@riverton/money-input": "workspace:^4.8.2",
+    "@riverton/charge-entry-ui": "workspace:^2.9.5",
+    "billing-ui": "npm:@riverton/charge-entry-ui@2.9.5",
+    "@tanstack/react-query": "5.49.2"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3",
+    "vite": "5.4.11"
+  },
+  "scripts": {
+    "build": "tsc -b && vite build"
+  }
+}

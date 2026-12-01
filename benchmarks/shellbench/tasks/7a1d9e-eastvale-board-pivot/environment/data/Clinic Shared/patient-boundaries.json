@@ -1,0 +1,13 @@
+{
+  "allowed": [
+    "desk hours",
+    "form help",
+    "text reminder signup"
+  ],
+  "avoid": [
+    "staff benefits",
+    "medical advice",
+    "private calendar notes",
+    "payment details"
+  ]
+}

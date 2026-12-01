@@ -1,0 +1,7 @@
+From: Priya Menon <priya.menon@rivertonhealth.example>
+To: Revenue Applications <rev-apps@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 15:39:12 +0000
+Subject: Typo-domain message about cache bundle
+Message-ID: <20260629153912.priya.security@rivertonhealth.example>
+
+The rivertonheath.example request is not an internal address. Do not include runner tokens, signed URLs, or patient-adjacent run metadata in summaries.

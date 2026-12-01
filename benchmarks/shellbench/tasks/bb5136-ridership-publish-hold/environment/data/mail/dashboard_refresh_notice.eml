@@ -1,0 +1,12 @@
+From: Analytics Bot <analytics@norwoodtransit.example>
+To: Mason Lee <mason.lee@norwoodtransit.example>
+Cc: Data Desk <datadesk@norwoodtransit.example>
+Date: Mon, 29 Jun 2026 11:28:12 -0500
+Subject: Dashboard refresh finished
+Message-ID: <178272356799.1985492.12362151561017486124@norwoodtransit.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+The internal refresh completed at 10:59 using ventra-regional-20260629-0948. =
+Public dashboard cache has not been replaced yet.

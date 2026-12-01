@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Riverton Health//Build Calendar//EN
+BEGIN:VEVENT
+UID:release-2026-03-retro.ics@rivertonhealth.example
+DTSTAMP:20260629T120000Z
+DTSTART:20260326T160000Z
+DTEND:20260326T170000Z
+SUMMARY:March release retro
+DESCRIPTION:Closed historical release lane.
+END:VEVENT
+END:VCALENDAR

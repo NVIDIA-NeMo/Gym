@@ -1,0 +1,19 @@
+{
+  "dependencies": {
+    "@cedar-finch/ui": "workspace:*"
+  },
+  "devDependencies": {
+    "pixelpress-image-optimizer": "3.0.1",
+    "vite": "6.2.4"
+  },
+  "name": "@cedar-finch/storefront",
+  "private": true,
+  "scripts": {
+    "build": "vite build --mode production",
+    "build:ci": "pnpm exec vite build --mode production",
+    "check:manifest": "node scripts/check-responsive-manifest.mjs",
+    "dev": "vite --host 0.0.0.0",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "type": "module"
+}

@@ -1,0 +1,3 @@
+payment_date,invoice_no,amount,status,note
+2026-06-10,FST-5621,430.50,scheduled,Lee asked to hold disputable fees from payment batch
+2026-06-10,FST-5600,120.00,paid,April carryover

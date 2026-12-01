@@ -1,0 +1,5 @@
+Ben folded this receipt into the review-lane pile.
+
+AP-260635 / RHP-73035 appears at queue position 35 in the June 29 partial export.
+Owner: Ben Walsh. Status: Waiting on records. Due date: 2026-07-12.
+Source note from Farah: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

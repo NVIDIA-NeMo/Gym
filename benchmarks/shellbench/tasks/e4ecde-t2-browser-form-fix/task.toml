@@ -1,0 +1,44 @@
+schema_version = "1.1"
+artifacts = []
+
+[task]
+name = "parsewave/e4ecde-t2-browser-form-fix"
+description = "Converted ShellBench task with a reference solution and automated verifier."
+authors = []
+keywords = [ "shellbench", "converted",]
+
+[metadata]
+difficulty = "easy"
+category = "harbor"
+tags = [ "task", "harbor", "tier2", "converted-shellbench-extra",]
+parser_name = "pytest"
+
+[verifier]
+timeout_sec = 300.0
+
+[verifier.env]
+
+[agent]
+timeout_sec = 1200.0
+
+[environment]
+docker_image = "ghcr.io/osolmaz/harbor-hf-customization/anonbench1@sha256:1123200d0c6b1bcb8ef3bdfff674a0d2f1d21e398198a1e017e078112b4c99db"
+workdir = "/app"
+build_timeout_sec = 1200.0
+os = "linux"
+cpus = 2
+memory_mb = 4096
+storage_mb = 4096
+gpus = 0
+allow_internet = true
+mcp_servers = []
+
+[environment.env]
+
+[solution.env]
+
+# Runs environment/.shellbench/setup.sh once before agent setup.
+[environment.healthcheck]
+command = "test -e /opt/.shellbench-setup-done || bash /app/.shellbench/setup.sh"
+timeout_sec = 300
+retries = 1

@@ -1,0 +1,9 @@
+{
+  "decision_time": "2026-06-29T15:22:00Z",
+  "accepted_path": "exact key eviction plus ordered rebuild",
+  "rejected_paths": [
+    "peer warning fix",
+    "org purge",
+    "vendor bundle share"
+  ]
+}

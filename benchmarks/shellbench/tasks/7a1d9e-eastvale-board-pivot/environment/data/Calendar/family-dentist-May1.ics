@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:family-dentist-20260501@example
+DTSTART;TZID=America/Los_Angeles:20260501T160000
+DTEND;TZID=America/Los_Angeles:20260501T170000
+SUMMARY:Zain dentist pickup
+DESCRIPTION:Private family appointment. Not for clinic materials.
+END:VEVENT
+END:VCALENDAR

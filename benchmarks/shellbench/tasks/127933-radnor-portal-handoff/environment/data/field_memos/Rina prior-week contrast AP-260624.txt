@@ -1,0 +1,5 @@
+Hugo made this note during the operations call.
+
+Appeal AP-260632 is present in the current partial CSV at queue position 32 for member RHP-73032.
+Fields checked: owner Maya Chen; status Pending medical review; level Standard; due date 2026-07-09; page 2.
+Checked by Hugo at 2026-06-29T13:12:00Z. Later positions remain outside this memo.

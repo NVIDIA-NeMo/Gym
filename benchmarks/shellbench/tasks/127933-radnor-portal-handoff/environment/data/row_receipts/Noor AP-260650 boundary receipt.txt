@@ -1,0 +1,5 @@
+Noor treated this as the boundary receipt before the card files.
+
+AP-260650 / RHP-73050 appears at queue position 50 in the June 29 partial export.
+Owner: Noor Patel. Status: Waiting on records. Due date: 2026-07-03.
+Source note from Luis: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

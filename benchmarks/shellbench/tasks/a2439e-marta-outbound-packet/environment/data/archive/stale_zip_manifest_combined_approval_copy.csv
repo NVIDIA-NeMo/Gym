@@ -1,0 +1,4 @@
+archive_path,source_path,customer_account,item_type,release_state,basis
+Northbridge_Health/attestations/access_review_attestation_2026-02.pdf,box/exports/NBH-0042/access_review_attestation_2026-02.pdf,Northbridge Health,pdf,customer-ready,copied February
+Northbridge_Dental/dental_roster_audit_2026-02.pdf,dental/dental_roster_audit_2026-02.pdf,Northbridge Dental,pdf,not for Health,stale combined copy
+Northbridge_Health/monitoring/sentinel_monitor_export_notes.pdf,security/sentinel_monitor_export_notes.pdf,Northbridge Health,pdf,blocked,stale before export review

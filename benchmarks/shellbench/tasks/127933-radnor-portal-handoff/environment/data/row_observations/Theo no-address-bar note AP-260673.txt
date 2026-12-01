@@ -1,0 +1,7 @@
+Kira used the member id because the appeal id was already on the call sheet.
+
+Appeal AP-260672 appears at queue position 72 for member RHP-73072; the visible owner is Maya Chen and the status reads Pending medical review.
+
+The due date in the current partial export is 2026-07-01. I am leaving the older same-name CSV out of this note because its batch is not today's partial batch.
+
+No browser address, token text, or page-history fragment belongs in the handoff. This note is only a row-level receipt.

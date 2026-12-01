@@ -1,0 +1,3 @@
+payment_date,invoice_no,amount,status,note
+2026-06-24,FST-5622,412.45,paid,subtotal included in bank memo; review before copying
+2026-06-24,FST-5623,466.75,pending,includes subtotal and June line in draft export

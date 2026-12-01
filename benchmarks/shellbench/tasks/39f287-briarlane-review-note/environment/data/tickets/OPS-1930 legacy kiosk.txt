@@ -1,0 +1,1 @@
+MV2 file remains for managed kiosk devices until July 15. It is not part of Chrome Web Store package 3.8.2.

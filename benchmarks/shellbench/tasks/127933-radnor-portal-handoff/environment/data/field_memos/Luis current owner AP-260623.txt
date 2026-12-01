@@ -1,0 +1,5 @@
+Anika used the member line to avoid mixing appeal ids.
+
+Appeal AP-260630 is present in the current partial CSV at queue position 30 for member RHP-73030.
+Fields checked: owner Noor Patel; status Waiting on records; level Standard; due date 2026-07-07; page 2.
+Checked by Drew at 2026-06-29T13:10:00Z. Later positions remain outside this memo.

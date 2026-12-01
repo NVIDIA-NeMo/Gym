@@ -1,0 +1,1 @@
+DevEx window: exact evictions before 23:59 UTC on 2026-06-29. After that, request DX approval again.

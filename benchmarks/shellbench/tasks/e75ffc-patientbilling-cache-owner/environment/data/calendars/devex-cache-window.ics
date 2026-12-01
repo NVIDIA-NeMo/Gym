@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Riverton Health//Build Calendar//EN
+BEGIN:VEVENT
+UID:devex-cache-window.ics@rivertonhealth.example
+DTSTAMP:20260629T120000Z
+DTSTART:20260629T150000Z
+DTEND:20260629T235900Z
+SUMMARY:DevEx exact cache eviction window
+DESCRIPTION:Exact key eviction allowed for DX-4481 only.
+END:VEVENT
+END:VCALENDAR

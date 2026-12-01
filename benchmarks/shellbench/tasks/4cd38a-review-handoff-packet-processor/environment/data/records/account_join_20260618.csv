@@ -1,0 +1,5 @@
+join_key,entity_id,bundle_id,owner_note,note_time,packet_scope
+kestrel,ACCT-KST-19,BND-638,use active west route for June partner route work,2026-06-18T08:57:00Z,RF-2026-06-18-77A
+aster,ASTR-LGC,BND-744,archive account closed after alias cleanup,2026-06-18T07:45:00Z,RF-2026-06-18-77A
+aster,AST-LABS,BND-744,portal panel not yet refreshed after alias cleanup,2026-06-17T10:09:00Z,RF-2026-06-17-22C
+northwind,NW-517,BND-517,not part of June 18 packet ownership window,2026-06-18T08:02:00Z,RF-2026-06-17-22C

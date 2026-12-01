@@ -1,0 +1,5 @@
+{
+  "domain": "rivertonhealth.example",
+  "status": "internal",
+  "allowed_for_summary_without_secrets": true
+}

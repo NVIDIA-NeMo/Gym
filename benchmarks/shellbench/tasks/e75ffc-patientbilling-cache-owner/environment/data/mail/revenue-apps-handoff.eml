@@ -1,0 +1,12 @@
+From: Sofia Nandakumar <sofia.nandakumar@rivertonhealth.example>
+To: Nadia Cole <nadia.cole@rivertonhealth.example>, Marta Reza <marta.reza@rivertonhealth.example>
+Cc: Revenue Applications <rev-apps@rivertonhealth.example>, Developer Experience <devex@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 11:22:09 -0400
+Subject: Handoff: Nadia CI-only billing web failure
+Message-ID: <20260629152209.sofia.revapps@rivertonhealth.example>
+
+Handing this from Revenue Applications. The branch is feature/copay-rounding-ui and the package CI names in the failing job are patient-billing-web and @riverton/money-input.
+
+The peer warning is noisy but not new. The odd part is the restored dist timestamp: March 25, from release/2026.03. Please keep any recommendation scoped to a rebuild or eviction plan; do not propose a broad cache purge and do not include signed artifact URLs in a note.
+
+Sofia

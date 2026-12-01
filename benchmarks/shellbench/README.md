@@ -22,10 +22,9 @@ Replace `shellbench/codex` with `shellbench/claude_code` to use the Claude Code 
 `--agent-type <harness>` runs a different session-capable harness (for example `openclaw_agent`,
 `opencode_agent`, `terminus_2_agent`) on the same tasks.
 
-`python -m benchmarks.shellbench.prepare` clones
-[ShellBench/public-tasks](https://github.com/ShellBench/public-tasks) at the pinned revision
-(`f3dcf8fa`) and copies the 20 task folders into `environments/harbor/shellbench/`. Rerun it after
-updating `TASK_REVISION` in `prepare.py` to pick up a new release.
+`python -m benchmarks.shellbench.prepare` copies the 20 task folders from
+`benchmarks/shellbench/tasks/` into `environments/harbor/shellbench/`. Rerun it after updating
+the committed tasks to pick up a new release.
 
 ## Scoring
 

@@ -1,0 +1,2 @@
+Priya private link cleanup note
+Remove copied address bar text from the handoff. It was useful for troubleshooting only and includes a private viewer token.

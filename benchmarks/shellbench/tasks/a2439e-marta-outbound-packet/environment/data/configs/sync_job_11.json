@@ -1,0 +1,7 @@
+{
+  "job": "sync_job_11",
+  "tenant": "NBH-0042",
+  "environment": "prod",
+  "enabled": true,
+  "note": "configuration record only"
+}

@@ -1,0 +1,10 @@
+{
+  "event": "Winter Market",
+  "event_date": "2026-12-13",
+  "current_as_of": "2026-12-16T09:15:00",
+  "authority": "Mia final close note after Dan's finance cutoff",
+  "shared_charge_rule": "Only main hall booths marked occupied through public close on the signed final floor file receive shared security and cleaning charges. Carts, porch spaces, sponsor-only tables, no-show releases, and approved charity booths do not receive shared security or cleaning charges.",
+  "charity_rule": "Dan can waive booth fee and shared charges for a local charity when Mia confirms the market date and booth.",
+  "sponsor_rule": "Sponsor credits offset only the main hall booth fee named in the payment record. They do not offset electric, shared security, shared cleaning, cart fees, porch fees, or another vendor.",
+  "refund_rule": "Refund exports posted by finance are money already returned and must be added back when computing final balance due after prior payments."
+}

@@ -1,0 +1,1 @@
+When two train status pages conflict, later save wins unless newer live check exists.

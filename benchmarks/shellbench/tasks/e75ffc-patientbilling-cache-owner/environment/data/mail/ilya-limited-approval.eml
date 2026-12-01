@@ -1,0 +1,8 @@
+From: Ilya Voronov <ilya.voronov@rivertonhealth.example>
+To: Developer Experience <devex@rivertonhealth.example>
+Cc: Revenue Applications <rev-apps@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 15:01:47 +0000
+Subject: Approval for exact billing cache eviction today
+Message-ID: <20260629150147.ilya.devex@rivertonhealth.example>
+
+Approved today only: delete the exact remote objects for @riverton/money-input#build linux-x64-turbo-b15e2a and patient-billing-web#build linux-x64-turbo-a84091, then rebuild those scopes. I am not approving an org-wide purge, package registry deletion, or any action against production payment queues.

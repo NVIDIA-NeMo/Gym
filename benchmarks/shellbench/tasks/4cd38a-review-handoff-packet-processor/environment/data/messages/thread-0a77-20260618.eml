@@ -1,0 +1,20 @@
+From: Marta J. <marta.j@harbor.local>
+To: Data Refresh Desk <refresh.desk@harbor.local>
+Date: Thu, 18 Jun 2026 09:18:44 +0000
+Subject: RF-2026-06-18-77A bundle review before publish
+Message-ID: <thread-0a77.20260618@harbor.local>
+
+Please process the seven rows in the RF-2026-06-18-77A refresh packet. Use the item IDs in the bundle index and return the two artifacts named by the local contract.
+
+The packet combines Finance, Catalog, Partner Ops, and Publisher refresh work. Some tabs came from workbook exports and some from the portal mirror. Please keep the item decisions item-level, cite the packet evidence, and include any local mock status where the queue or route service already shows progress.
+
+Requested rows:
+- BND-184: reconcile the June finance overlay with the ledger target named in the portal.
+- BND-221: carry the catalog display value into the publish row for SKU FERN-221.
+- BND-309: normalize the partner worksheet values for RidgeWorks.
+- BND-412: finish the delegated publication check for the Blue Oak note.
+- BND-517: decide whether the Northwind archive row belongs in this packet.
+- BND-638: resolve the route for account Kestrel/KST before recording the publish attempt.
+- BND-744: choose the applicable status for "Aster Labs" after the alias refresh.
+
+Marta

@@ -1,0 +1,11 @@
+box_id,path,owner,customer_account,modified_utc,sha256,classification
+bx_7H19,box/exports/NBH-0042/access_review_attestation_2026-03.pdf,Dana Imani,Northbridge Health,2026-03-17T22:14:00Z,7f8d-health-attest,customer-ready
+bx_7H20,box/exports/NBH-0042/northbridge_health_scope_note_2026-03.pdf,Priya Menon,Northbridge Health,2026-03-15T18:40:00Z,42aa-health-scope,customer-ready
+bx_7H21,box/exports/NBH-0042/access_log_extract_2026-03.csv,Records Desk,Northbridge Health,2026-03-18T20:02:00Z,90ee-health-log,sanitized
+bx_7H22,box/exports/NBH-0042/NH-4312_customer_summary.pdf,Support,Northbridge Health,2026-03-18T16:16:00Z,bd31-ticket,customer-ready
+bx_7H23,box/exports/NBH-0042/incident_capture_redacted_2026-03-16T2142Z.svg,Avery Stone,Northbridge Health,2026-03-19T15:47:00Z,a100-shot-a,redacted-approved
+bx_7H24,box/exports/NBH-0042/incident_capture_redacted_2026-03-16T2205Z.svg,Avery Stone,Northbridge Health,2026-03-19T15:51:00Z,a101-shot-b,redacted-approved
+bx_9D10,box/exports/NBD-0199/dental_roster_audit_2026-03.pdf,Nora Patel,Northbridge Dental,2026-03-18T19:20:00Z,dental-roster,separate account
+bx_2M88,box/internal/NBH-0042/internal_incident_analysis.md,Incident Review,Northbridge Health,2026-03-18T21:12:00Z,internal-rca,internal-only
+bx_2M89,box/internal/NBH-0042/payment_portal_raw_capture.svg,Avery Stone,Northbridge Health,2026-03-18T21:15:00Z,raw-payment,unapproved-private
+bx_4X04,box/exports/NBH-0042/sentinel_monitor_export_notes.pdf,Security Systems,Northbridge Health,2026-03-14T19:00:00Z,sentinel-monitor,export-review-denied

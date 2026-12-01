@@ -1,0 +1,67 @@
+%PDF-1.4
+% harder synthetic decoy
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 620 >>
+stream
+BT
+/F1 10 Tf
+54 742 Td
+13 TL
+(SkyLift Cargo - Billing Chargeback Reversal Notice) Tj
+T*
+T*
+(Document no.: BILL-REV-AF-2606) Tj
+T*
+T*
+(Source ID: EXC-029) Tj
+T*
+T*
+(Related airwaybill: AF-0426 / AWB 781-26042688) Tj
+T*
+T*
+(Billing reversal amount: -1765.30 kg CO2e equivalent displayed in finance portal) Tj
+T*
+T*
+(Status: customer service chargeback display, not a carrier emissions correction) Tj
+T*
+T*
+(Reason: invoice dispute reversed a billing fee, but the air shipment still flew and was) Tj
+T*
+(delivered.) Tj
+T*
+T*
+(Aster instruction: do not subtract this billing reversal from air_freight emissions.) Tj
+T*
+T*
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000034 00000 n 
+0000000083 00000 n 
+0000000140 00000 n 
+0000000276 00000 n 
+0000000346 00000 n 
+0000000421 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1092
+%%EOF

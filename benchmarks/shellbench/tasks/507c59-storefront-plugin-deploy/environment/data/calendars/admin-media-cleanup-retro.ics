@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Cedar and Finch//Calendar Export//EN
+BEGIN:VEVENT
+UID:admin-media-cleanup-retro@cedarandfinch.example
+DTSTAMP:20260620T120000Z
+DTSTART:20260625T140000Z
+DTEND:20260625T150000Z
+SUMMARY:Admin media cleanup retro
+DESCRIPTION:Planning record; approvals are valid only when the matching ticket says approved.
+END:VEVENT
+END:VCALENDAR

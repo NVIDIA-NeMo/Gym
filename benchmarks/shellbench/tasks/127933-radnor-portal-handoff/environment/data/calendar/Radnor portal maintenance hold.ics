@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Northstar Claims//Calendar//EN
+BEGIN:VEVENT
+UID:radnor-maint-20260629@northstarclaims.example
+DTSTAMP:20260629T133000Z
+DTSTART:20260629T141500Z
+DTEND:20260629T154500Z
+SUMMARY:Radnor appeals export maintenance window
+DESCRIPTION:Avoid export retries until after 12:15 PM Eastern per posted Radnor notice.
+END:VEVENT
+END:VCALENDAR

@@ -1,0 +1,7 @@
+{
+  "environment": "development",
+  "key": "CFS-4102",
+  "note": "Background ticket with no current production storefront deploy authority.",
+  "status": "Deferred",
+  "title": "Email footer"
+}

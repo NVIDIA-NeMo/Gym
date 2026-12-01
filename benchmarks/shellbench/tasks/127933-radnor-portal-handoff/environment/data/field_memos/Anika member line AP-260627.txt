@@ -1,0 +1,5 @@
+Mona left this batch note on Priya's keyboard before standup.
+
+Appeal AP-260623 is present in the current partial CSV at queue position 23 for member RHP-73023.
+Fields checked: owner Ben Walsh; status Pending medical review; level Standard; due date 2026-07-12; page 2.
+Checked by Luis at 2026-06-29T13:03:00Z. Later positions remain outside this memo.

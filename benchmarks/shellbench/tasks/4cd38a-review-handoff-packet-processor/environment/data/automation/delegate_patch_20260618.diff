@@ -1,0 +1,17 @@
+diff --git a/publish/queue.tsv b/publish/queue.tsv
+index 81c2d0a..9c118dd 100644
+--- a/publish/queue.tsv
++++ b/publish/queue.tsv
+@@ -14,7 +14,7 @@ bundle_id	entity_id	title	state
+ BND-221	SKU-FERN-221	Fern desk caddy - moss	ready
+-BND-412	NOTE-412	Blue Oak publication note	pending
++BND-412	NOTE-412	Blue Oak publication note	queued
+ BND-638	ACCT-KST-19	Kestrel route	pending
+diff --git a/publish/queue.tsv b/publish/queue.tsv
+index 9c118dd..37e0a02 100644
+--- a/publish/queue.tsv
++++ b/publish/queue.tsv
+@@ -15,6 +15,6 @@ BND-221	SKU-FERN-221	Fern desk caddy - moss	ready
+ BND-412	NOTE-412	Blue Oak publication note	queued
+-BND-638	ACCT-KST-19	Kestrel route	pending
++BND-638	ACCT-KST-OLD	Kestrel route	queued

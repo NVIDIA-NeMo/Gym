@@ -1,0 +1,1 @@
+release/2026.03 closeout records are useful for provenance but stale for current branch decisions.

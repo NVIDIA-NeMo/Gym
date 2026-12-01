@@ -1,0 +1,5 @@
+March 2026 snapshot before team split:
+/apps/patient-billing-web/ @riverton/legacy-billing-widgets
+/packages/money-input/ @riverton/legacy-billing-widgets
+/packages/charge-entry-ui/ @riverton/legacy-billing-widgets
+Use only for release/2026.03 archaeology; Mina marked it retired on 2026-06-28.

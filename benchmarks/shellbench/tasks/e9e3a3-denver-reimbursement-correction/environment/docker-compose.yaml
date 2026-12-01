@@ -1,0 +1,101 @@
+services:
+  main:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      computer-mcp:
+        condition: service_healthy
+      finance-app:
+        condition: service_healthy
+    environment:
+      NO_PROXY: finance-app,computer-mcp,browser-mcp,localhost,127.0.0.1
+      no_proxy: finance-app,computer-mcp,browser-mcp,localhost,127.0.0.1
+      WORKSPACE_DIR: /workspace
+    volumes:
+    - workspace:/workspace
+    - output:/app/output
+    - downloads:/downloads
+    networks:
+    - agent-net
+    - browser-net
+    command:
+    - sh
+    - -c
+    - sleep infinity
+  finance-app:
+    build:
+      context: app
+      dockerfile: Dockerfile
+    environment:
+      SUBMISSION_DIR: /app/output
+    volumes:
+    - output:/app/output
+    networks:
+    - agent-net
+    - browser-net
+    expose:
+    - '5000'
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:5000/health',
+        timeout=2).read()
+      interval: 2s
+      timeout: 5s
+      retries: 60
+  computer-mcp:
+    build:
+      context: computer-mcp
+      dockerfile: Dockerfile
+    depends_on:
+      finance-app:
+        condition: service_healthy
+    environment:
+      WIDTH: ${BROWSER_VIEWPORT_WIDTH:-1365}
+      HEIGHT: ${BROWSER_VIEWPORT_HEIGHT:-768}
+      DISPLAY_NUM: '1'
+      START_URL: http://finance-app:5000
+      WORKSPACE_DIR: /workspace
+      DOWNLOAD_DIR: /downloads
+      BLOCK_EXTERNAL_EGRESS: '1'
+    cap_add:
+    - NET_ADMIN
+    expose:
+    - '8000'
+    - '5900'
+    ports:
+    - target: 8000
+      published: '0'
+      protocol: tcp
+      host_ip: 127.0.0.1
+    - target: 5900
+      published: '0'
+      protocol: tcp
+      host_ip: 127.0.0.1
+    volumes:
+    - workspace:/workspace
+    - output:/app/output
+    - downloads:/downloads
+    networks:
+    - agent-net
+    - browser-net
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import socket; s=socket.create_connection(('localhost',8000),timeout=2); s.close()
+      interval: 2s
+      timeout: 5s
+      retries: 60
+volumes:
+  workspace: null
+  output: null
+  downloads: null
+networks:
+  agent-net: null
+  browser-net:
+    internal: true

@@ -1,0 +1,6 @@
+incident_capture_redacted_2026-03-16T2142Z
+RELEASE READY
+Incident view: Health portal availability
+User: r***@northbridgehealth.example
+IP: 10.44.***.***
+Status: resolved at 21:42Z

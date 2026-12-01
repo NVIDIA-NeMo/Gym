@@ -1,0 +1,7 @@
+Rina added this because the owner queue changed last week.
+
+Appeal AP-260678 appears at queue position 78 for member RHP-73078; the visible owner is Noor Patel and the status reads Pending medical review.
+
+The due date in the current partial export is 2026-07-07. I am leaving the older same-name CSV out of this note because its batch is not today's partial batch.
+
+No browser address, token text, or page-history fragment belongs in the handoff. This note is only a row-level receipt.

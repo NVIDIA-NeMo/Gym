@@ -1,0 +1,9 @@
+From: Keiko Lin <keiko.lin@rivertonhealth.example>
+To: Nadia Cole <nadia.cole@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 10:36:41 -0400
+Subject: Re: peer warning on billing job
+Message-ID: <20260629143641.keiko.web@rivertonhealth.example>
+
+I compared three runs. The @tanstack/react-query warning appears in green and red runs. It belongs to eligibility-panel. I would not spend the incident on that unless a fresh install error appears.
+
+Keiko

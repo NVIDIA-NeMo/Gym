@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Cedar and Finch//Calendar Export//EN
+BEGIN:VEVENT
+UID:pixelpress-vendor-office-hours@cedarandfinch.example
+DTSTAMP:20260620T120000Z
+DTSTART:20260626T140000Z
+DTEND:20260626T150000Z
+SUMMARY:PixelPress vendor office hours
+DESCRIPTION:Planning record; approvals are valid only when the matching ticket says approved.
+END:VEVENT
+END:VCALENDAR

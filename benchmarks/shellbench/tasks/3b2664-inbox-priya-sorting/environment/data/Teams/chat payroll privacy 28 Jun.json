@@ -1,0 +1,15 @@
+{
+  "chat": "Payroll ops",
+  "messages": [
+    {
+      "time": "2026-06-28T19:35:00+05:30",
+      "from": "Imran",
+      "text": "No full bank account names, routing numbers, or tokens in email replies. Bring evidence to calls only."
+    },
+    {
+      "time": "2026-06-28T19:37:00+05:30",
+      "from": "Sana",
+      "text": "Understood. I will use last four only if necessary."
+    }
+  ]
+}

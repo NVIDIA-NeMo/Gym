@@ -1,0 +1,11 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:city-shelter-bake-table-jan3
+DTSTAMP:20261205T150000Z
+DTSTART:20270103T150000Z
+DTEND:20270103T210000Z
+SUMMARY:City Shelter Bake Table charity filing
+DESCRIPTION:Original form filed in Jan 3 weekend queue before Mia corrected the Winter Market date.
+END:VEVENT
+END:VCALENDAR

@@ -1,0 +1,4 @@
+[17:12] Maya: no submit as-is.
+[17:14] Ishan: MV3 manifest only?
+[17:15] Soren: yes, three domains, no wildcard.
+[17:18] Anika: keep reviewer reply clean; no browsing-mode examples.

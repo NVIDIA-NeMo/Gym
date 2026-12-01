@@ -1,0 +1,9 @@
+FST-5622 2026-06-04 due 2026-06-20
+FastShip invoice FST-5622 total printed as 864.90; total includes a subtotal row that the remittance note says is not payable.
+FS-MAY-1042 | freight | R-220 | 160.00 | closed department code on label
+FS-MAY-1042 | fuel surcharge | R-220 | 20.80 | 13 percent fuel
+FS-MAY-1043 | freight | D220 | 80.00 | partial delivery pallet A
+FS-MAY-1043 | fuel surcharge | D220 | 10.40 | partial delivery pallet A
+FS-MAY-1044 | freight | D101 | 125.00 | regular freight
+FS-MAY-1044 | fuel surcharge | D101 | 16.25 | 13 percent fuel
+SUBTOTAL-MAY-B | subtotal |  | 412.45 | section subtotal only

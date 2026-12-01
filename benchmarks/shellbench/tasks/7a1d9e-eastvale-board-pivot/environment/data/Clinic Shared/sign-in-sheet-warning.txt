@@ -1,0 +1,3 @@
+Sign-in sheets include patient names and phone numbers. They are not needed for Omar's action note and should never be summarized into counts while unreconciled.
+The note sits under Clinic Shared, but its date and audience still have to be compared with Omar, Priya, and Mateo before using it.
+The file helps locate the mistake-prone path while leaving the actual action decision to the current Eastvale records.

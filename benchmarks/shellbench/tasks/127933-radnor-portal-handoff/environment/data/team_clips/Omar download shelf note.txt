@@ -1,0 +1,3 @@
+Omar download shelf note
+Date: 2026-06-29
+The copied address bar includes a private session fragment and should stay out of any handoff text.

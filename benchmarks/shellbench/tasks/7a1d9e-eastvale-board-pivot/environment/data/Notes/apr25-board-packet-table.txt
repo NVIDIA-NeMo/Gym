@@ -1,0 +1,3 @@
+Packet table draft had a blank line for April patient communication status. Omar asked for a status line, not the full patient message.
+The note sits under Notes, but its date and audience still have to be compared with Omar, Priya, and Mateo before using it.
+The file helps locate the mistake-prone path while leaving the actual action decision to the current Eastvale records.

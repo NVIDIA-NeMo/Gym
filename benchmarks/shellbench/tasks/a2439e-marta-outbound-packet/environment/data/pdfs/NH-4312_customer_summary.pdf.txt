@@ -1,0 +1,1 @@
+NH-4312 customer summary: availability alert reviewed, no patient details included, suitable for Health archive.

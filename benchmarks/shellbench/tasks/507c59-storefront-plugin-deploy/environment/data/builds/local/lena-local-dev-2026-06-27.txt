@@ -1,0 +1,7 @@
+$ pnpm --filter @cedar-finch/storefront dev
+vite v6.2.4 ready in 487 ms
+Local: http://localhost:5173/storefront/
+pixelpress-image-optimizer 3.0.1 dev middleware active
+GET /storefront/ 200
+GET /@pixelpress/dev/hero-cedar-coat?w=960 200
+Lena note 2026-06-27 09:23 ET: local dev renders the home page correctly. This does not exercise dist/responsive-manifest.json or the production CDN alias.

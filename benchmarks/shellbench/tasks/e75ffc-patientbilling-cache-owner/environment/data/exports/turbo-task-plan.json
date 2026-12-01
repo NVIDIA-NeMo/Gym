@@ -1,0 +1,13 @@
+{
+  "today": "2026-06-29",
+  "steps": [
+    "evict linux-x64-turbo-b15e2a for @riverton/money-input#build",
+    "evict linux-x64-turbo-a84091 for patient-billing-web#build",
+    "rebuild @riverton/money-input with force no-cache",
+    "rebuild patient-billing-web with dependency chain"
+  ],
+  "avoid": [
+    "org-wide purge",
+    "registry cache deletion"
+  ]
+}

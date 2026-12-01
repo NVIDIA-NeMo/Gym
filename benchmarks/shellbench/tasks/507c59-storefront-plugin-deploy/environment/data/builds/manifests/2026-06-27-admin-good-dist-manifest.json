@@ -1,0 +1,11 @@
+{
+  "buildId": "admin-20260627.1",
+  "environment": "admin",
+  "images": {
+    "settings-icon": {
+      "file": "assets/settings-icon.551a24.rimg"
+    }
+  },
+  "plugin": "pixel-presso-image-tools",
+  "pluginVersion": "2.9.0"
+}

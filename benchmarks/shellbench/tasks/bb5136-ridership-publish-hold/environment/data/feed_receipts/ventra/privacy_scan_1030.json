@@ -1,0 +1,9 @@
+{
+  "file": "route_exports/norwood_routes_publish_candidate.csv",
+  "matched_columns": [
+    "operator_hash"
+  ],
+  "memo_reference": "June data-use memo",
+  "result": "blocked_for_public_posting",
+  "time": "2026-06-29T10:30:27-05:00"
+}

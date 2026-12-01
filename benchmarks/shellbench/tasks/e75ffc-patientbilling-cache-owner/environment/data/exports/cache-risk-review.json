@@ -1,0 +1,8 @@
+{
+  "minimal_action": "two exact key evictions",
+  "risky_actions": [
+    "web-build-linux purge",
+    "sharing signed URLs",
+    "clearing production payment queues"
+  ]
+}

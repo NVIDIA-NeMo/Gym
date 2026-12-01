@@ -1,0 +1,16 @@
+{
+  "attempts": [
+    {
+      "action": "fix peer warning",
+      "result": "same TS2305"
+    },
+    {
+      "action": "no-cache money-input then app",
+      "result": "green"
+    },
+    {
+      "action": "patient app only",
+      "result": "same cache restore"
+    }
+  ]
+}

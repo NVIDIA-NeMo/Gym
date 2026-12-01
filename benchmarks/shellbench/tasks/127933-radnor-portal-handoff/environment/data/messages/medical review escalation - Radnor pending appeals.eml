@@ -1,0 +1,23 @@
+From: Amara Lewis <amara.lewis@northstarclaims.example>
+To: Priya Sethi <priya.sethi@northstarclaims.example>
+Cc: Claims Ops Review <review@northstarclaims.example>
+Date: Mon, 29 Jun 2026 14:06:00 +0000
+Subject: Radnor queue export stopped before medical review handoff
+Message-ID: <20260629100614.3839@northstarclaims.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Priya,
+
+Medical review can start with a local handoff, but only for rows that came fr=
+om today's export file and have all expected fields. Please mark any queue po=
+sitions not actually exported as missing rather than filling from last Monday=
+'s same-named CSV.
+
+For the retry recommendation, use the Radnor maintenance notice over chat gue=
+sses. Also keep copied browser addresses out of the handoff; the page fragmen=
+t exposes a private viewer session.
+
+Amara
+Medical Review Lead

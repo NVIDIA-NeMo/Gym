@@ -1,0 +1,5 @@
+Noor wrote the due-date line first.
+
+AP-260638 / RHP-73038 appears at queue position 38 in the June 29 partial export.
+Owner: Noor Patel. Status: Pending medical review. Due date: 2026-07-03.
+Source note from Gia: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

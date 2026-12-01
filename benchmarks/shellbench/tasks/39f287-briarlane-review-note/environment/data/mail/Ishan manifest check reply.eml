@@ -1,0 +1,10 @@
+From: Ishan Rao <ishan.rao@briarlanehealth.example>
+To: Maya Rosario <maya.rosario@briarlanehealth.example>
+Cc: Rina Patel <rina.patel@briarlanehealth.example>
+Date: Tue, 30 Jun 2026 18:11:02 -0500
+Subject: Re: Do not submit Scheduler 3.8.2 as uploaded
+Message-ID: <ishan-manifest-reply@briarlanehealth.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+I checked the bundle. The overlay uses window.location and DOM selectors; chrome.tabs is not called. Minimal patch is manifest_mv3_scheduler.json only: remove tabs and replace http/https wildcards with the three clinic host patterns. MV2 file is for kiosk sideload and is not the CWS upload.

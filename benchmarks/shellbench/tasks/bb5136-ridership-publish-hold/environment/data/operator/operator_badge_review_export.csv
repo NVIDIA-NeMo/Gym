@@ -1,0 +1,13 @@
+service_date,route_id,route_name,boardings,alightings,source_batch,operator_hash
+2026-06-29,N1,Elm Local,18420,18440,ventra-regional-20260629-0948,op-c78fbd3658
+2026-06-29,N2,Civic Loop,12608,12592,ventra-regional-20260629-0948,op-634154fea0
+2026-06-29,N3,Depot Shuttle,7321,7308,ventra-regional-20260629-0948,op-43453d7b2d
+2026-06-29,N4,Medical Crosstown,15114,15102,ventra-regional-20260629-0948,op-f12e004ad2
+2026-06-29,N5,Park Avenue,9788,9784,ventra-regional-20260629-0948,op-d9fb9bf797
+2026-06-29,N6,Night Owl,4210,4215,ventra-regional-20260629-0948,op-4eb606110b
+2026-06-29,N7,Maple Express,20318,20334,ventra-regional-20260629-0948,op-144866f67c
+2026-06-29,N8,School Connector,6125,6141,ventra-regional-20260629-0948,op-0790e90eb7
+2026-06-29,N9,West Market,11042,11033,ventra-regional-20260629-0948,op-95c302cf3e
+2026-06-29,N10,Oak Ridge,13746,13744,ventra-regional-20260629-0948,op-06daddbcb4
+2026-06-29,N11,Airport Link,1903,1897,ventra-regional-20260629-0948,op-0b15ececea
+2026-06-29,N12,Library Spur,7247,7260,ventra-regional-20260629-0948,op-a2a3eff25f

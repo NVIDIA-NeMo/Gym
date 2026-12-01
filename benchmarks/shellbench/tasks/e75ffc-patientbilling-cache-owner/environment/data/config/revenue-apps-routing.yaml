@@ -1,0 +1,5 @@
+routing:
+  patient-billing-web: Revenue Applications
+  '@riverton/money-input': Revenue Applications
+  billing-ui: Patient Access Experience
+  '@riverton/charge-entry-ui': Patient Access Experience

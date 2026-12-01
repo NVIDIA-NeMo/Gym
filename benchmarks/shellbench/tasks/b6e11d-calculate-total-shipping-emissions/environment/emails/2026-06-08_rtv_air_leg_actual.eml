@@ -1,0 +1,17 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Return-to-vendor air leg actual
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: SRC-021
+
+The return-to-vendor air leg is an actual logistics movement, even though it =
+is tied to a vendor return.
+Category: air_freight
+Include 420.10 kg CO2e.
+
+--
+Aster logistics reporting

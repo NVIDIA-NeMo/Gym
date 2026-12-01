@@ -1,0 +1,1 @@
+Nell manifest map wrote that billing, credentials, raw telemetry, and patient examples do not belong in the reviewer reply.

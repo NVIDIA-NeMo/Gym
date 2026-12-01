@@ -1,0 +1,24 @@
+{
+  "saved_at": "2026-07-02T13:55:00+01:00",
+  "trips": [
+    {
+      "label": "Thu Oxford booked",
+      "date": "2026-07-02",
+      "from": "Reading",
+      "to": "Oxford",
+      "service": "14:58",
+      "booked_arrival": "15:24",
+      "reservation": "Coach B seat 42A",
+      "ticket": "Advance Single"
+    },
+    {
+      "label": "June old Oxford",
+      "date": "2026-06-05",
+      "from": "Reading",
+      "to": "Oxford",
+      "service": "15:24",
+      "booked_arrival": "15:49",
+      "note": "Old saved page, not current booking"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+From: Luca Patel <luca.patel@rivertonhealth.example>
+To: Revenue Applications <rev-apps@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 16:04:00 +0000
+Subject: Billing build note from Luca
+Message-ID: <20260629.luca.billing@rivertonhealth.example>
+
+Luca compared declaration files and found CurrencyScale only in the cached March dist.

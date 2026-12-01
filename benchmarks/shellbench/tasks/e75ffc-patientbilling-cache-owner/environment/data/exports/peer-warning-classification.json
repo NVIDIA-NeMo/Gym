@@ -1,0 +1,9 @@
+{
+  "warning": "@tanstack/react-query peer range",
+  "classification": "non-blocking",
+  "seen_on_green_runs": [
+    "981903",
+    "981944"
+  ],
+  "not_the_failing_edge": true
+}

@@ -1,0 +1,5 @@
+Theo started with the timestamp because the portal clock was the dispute.
+
+Appeal AP-260626 is present in the current partial CSV at queue position 26 for member RHP-73026.
+Fields checked: owner Noor Patel; status Pending medical review; level Standard; due date 2026-07-03; page 2.
+Checked by Cora at 2026-06-29T13:06:00Z. Later positions remain outside this memo.

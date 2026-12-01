@@ -1,0 +1,3 @@
+account,period,availability,source
+NBD-0199,2026-03,99.80,dashboard snapshot
+NBD-0199,2026-02,99.74,stale panel

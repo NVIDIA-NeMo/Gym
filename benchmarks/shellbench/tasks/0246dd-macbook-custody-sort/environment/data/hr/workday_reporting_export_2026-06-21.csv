@@ -1,0 +1,3 @@
+employee,employee_id,manager,manager_email,effective_date,status
+Priya Nair,NC-2846,Marcus Bell,marcus.bell@northbridge.example,2026-05-01,active until departure
+Priya Nair,NC-2846,Evelyn Cho,evelyn.cho@northbridge.example,2025-11-01,superseded 2026-05-01

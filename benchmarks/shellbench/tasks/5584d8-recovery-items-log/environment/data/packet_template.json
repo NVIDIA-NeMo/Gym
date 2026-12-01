@@ -1,0 +1,25 @@
+{
+  "batch_id": "hb-ops-20260621-c7",
+  "generated_at": "2026-06-21T18:44:12Z",
+  "required_outputs": [
+    {
+      "basename": "workspace_update_log.md",
+      "file_type": "markdown",
+      "extension": ".md"
+    },
+    {
+      "basename": "review_note.md",
+      "file_type": "markdown",
+      "extension": ".md"
+    }
+  ],
+  "item_count": 9,
+  "entry_fields": [
+    "case_id",
+    "decision",
+    "evidence_refs",
+    "route_or_extract",
+    "status",
+    "local_action"
+  ]
+}

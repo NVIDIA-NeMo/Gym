@@ -1,0 +1,1 @@
+Allowed decision words in desk notes: publishable, needs revised artifact, hold.

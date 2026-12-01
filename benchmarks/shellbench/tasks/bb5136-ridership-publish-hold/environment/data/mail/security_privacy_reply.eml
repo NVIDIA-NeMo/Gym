@@ -1,0 +1,12 @@
+From: Privacy Desk <privacy@norwoodtransit.example>
+To: Mason Lee <mason.lee@norwoodtransit.example>
+Cc: Data Desk <datadesk@norwoodtransit.example>
+Date: Mon, 29 Jun 2026 11:26:12 -0500
+Subject: Badge-derived fields
+Message-ID: <178272356799.1985492.16311792536788271270@norwoodtransit.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+A hashed or tokenized badge value is still private operations data here becau=
+se it can be joined to operator rosters.

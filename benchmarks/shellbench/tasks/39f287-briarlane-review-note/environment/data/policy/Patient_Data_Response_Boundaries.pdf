@@ -1,0 +1,52 @@
+%PDF-1.4
+% BriarLane workplace PDF
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Length 497 >>
+stream
+BT
+/F1 11 Tf
+50 750 Td
+14 TL
+(Patient Data Response Boundaries) Tj
+T*
+() Tj
+T*
+(External platform reviewer responses may describe technical scope, domains, and permissions.) Tj
+T*
+( They must not include patient names, appointment identifiers, raw telemetry rows, billing r) Tj
+T*
+(ecords, or staff personal phone numbers.) Tj
+T*
+() Tj
+T*
+(Allowed | Domain names, version number, permission names) Tj
+T*
+(Not allowed | Patient data, credentials, payment details, private browser examples) Tj
+T*
+ET
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000035 00000 n 
+0000000084 00000 n 
+0000000141 00000 n 
+0000000267 00000 n 
+0000000337 00000 n 
+trailer << /Size 6 /Root 1 0 R >>
+startxref
+885
+%%EOF

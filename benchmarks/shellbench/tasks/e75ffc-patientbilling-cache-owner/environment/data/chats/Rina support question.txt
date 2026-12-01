@@ -1,0 +1,1 @@
+Rina: Patient Access can answer charge-entry-ui questions, but money-input now belongs to Revenue Applications.

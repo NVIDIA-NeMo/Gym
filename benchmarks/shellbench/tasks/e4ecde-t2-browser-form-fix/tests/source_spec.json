@@ -1,0 +1,41 @@
+{
+  "checks": [
+    {
+      "command": "node verify_form.cjs http://127.0.0.1:{form_app_port}/",
+      "cwd": ".",
+      "env": {
+        "NODE_PATH": "{openclaw_node_path}:{benchmark_node_path}"
+      },
+      "expected_exit_code": 0,
+      "expected_json": null,
+      "expected_json_file": null,
+      "expected_stdout": null,
+      "expected_stdout_file": null,
+      "name": "browser form verification",
+      "shell": true,
+      "stderr_contains": [],
+      "stderr_matches": null,
+      "stdout_contains": [],
+      "stdout_matches": null,
+      "stdout_not_contains": [],
+      "timeout_seconds": 60
+    }
+  ],
+  "files": [],
+  "services": [
+    {
+      "command": "python3 serve.py",
+      "cwd": ".",
+      "env": {},
+      "name": "form_app",
+      "port": null,
+      "port_env": "PORT",
+      "ready_contains": null,
+      "ready_file": null,
+      "ready_path": "/health",
+      "ready_status": 200,
+      "startup_timeout_seconds": 20,
+      "url_template": "http://127.0.0.1:{port}"
+    }
+  ]
+}

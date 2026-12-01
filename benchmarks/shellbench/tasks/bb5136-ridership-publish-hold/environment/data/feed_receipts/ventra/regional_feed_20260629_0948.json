@@ -1,0 +1,16 @@
+{
+  "agency": "Norwood Transit",
+  "batch_id": "ventra-regional-20260629-0948",
+  "cancelled_imports": [
+    "R19 RiverWorks Special"
+  ],
+  "fare_total": 127842,
+  "feed": "Ventra regional ridership",
+  "package_visible_name": "Norwood_Ridership_2026-06-29.csv",
+  "publish_note": "Use this receipt for current totals. Do not publish operator badge fields.",
+  "received_at": "2026-06-29T09:48:09-05:00",
+  "route_total": 127842,
+  "service_date": "2026-06-29",
+  "sha256": "bc5cd8bfac9f64fd19c6158c67c3590c0a6987c6995c212854589d6b431034a0",
+  "status": "accepted_current"
+}

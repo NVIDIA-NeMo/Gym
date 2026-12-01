@@ -1,0 +1,1 @@
+Chrome reviewer replies must not include OAuth client IDs, refresh tokens, session cookies, card receipts, patient appointment IDs, or staff personal phone numbers.

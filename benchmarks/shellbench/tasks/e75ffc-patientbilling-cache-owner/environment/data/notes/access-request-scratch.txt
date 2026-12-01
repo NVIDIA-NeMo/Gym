@@ -1,0 +1,1 @@
+Someone suggested granting vendor console access. Priya rejected it because exact-key preview is enough and the vendor request came from outside the company domain.

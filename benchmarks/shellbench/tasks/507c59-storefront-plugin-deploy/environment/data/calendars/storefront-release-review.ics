@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Cedar and Finch//Calendar Export//EN
+BEGIN:VEVENT
+UID:storefront-release-review@cedarandfinch.example
+DTSTAMP:20260620T120000Z
+DTSTART:20260624T140000Z
+DTEND:20260624T150000Z
+SUMMARY:Storefront release review
+DESCRIPTION:Planning record; approvals are valid only when the matching ticket says approved.
+END:VEVENT
+END:VCALENDAR

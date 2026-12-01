@@ -1,0 +1,7 @@
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+SUMMARY:vendor rollforward review
+DTSTART:20250524T110000Z
+DESCRIPTION:Northbridge Capital vendor rollforward note Vendor or team: Westlake Payroll Recorded UTC: 2025-05-24T11:00:00Z Employee context: Priya Nair offboarding background. Dashboard total is in thousands, not dollars; do not use it as a workbook ownership record. 
+END:VEVENT
+END:VCALENDAR

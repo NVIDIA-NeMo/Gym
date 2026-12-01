@@ -1,0 +1,6 @@
+fragment_id,system_name,field_name,field_type,display_rule,updated_at
+DICT-441,finance_ledger_mock,ledger_id,string,ledger target identifier,2026-06-18T08:30:00Z
+DICT-442,finance_ledger_mock,amount_delta_usd,decimal,USD signed adjustment,2026-06-18T08:30:00Z
+DICT-443,workbook_publish,display_title,text,literal display text for reviewer output,2026-06-18T08:45:00Z
+DICT-444,partner_units,publish_value,decimal,number paired with publish_unit,2026-06-18T08:45:00Z
+DICT-445,partner_units,publish_unit,string,SI unit abbreviation,2026-06-18T08:45:00Z

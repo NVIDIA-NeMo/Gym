@@ -1,0 +1,1 @@
+Revision scope is route CSV privacy field and stale public dashboard source. Fare file can stay because it balances with current receipt.

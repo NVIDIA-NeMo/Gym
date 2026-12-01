@@ -1,0 +1,1 @@
+Sofia scratch: cite CI log, lockfile, cache metadata, team CSV, issue RA-4458.

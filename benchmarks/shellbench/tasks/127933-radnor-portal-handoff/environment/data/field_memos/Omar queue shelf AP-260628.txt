@@ -1,0 +1,5 @@
+Drew kept the owner name because the assignment board was stale.
+
+Appeal AP-260629 is present in the current partial CSV at queue position 29 for member RHP-73029.
+Fields checked: owner Luis Ortega; status Pending medical review; level Standard; due date 2026-07-06; page 2.
+Checked by Mina at 2026-06-29T13:09:00Z. Later positions remain outside this memo.

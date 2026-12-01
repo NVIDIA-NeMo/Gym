@@ -1,0 +1,1 @@
+10:58 scratch: route rows total 127,842 after removing R19. Fare categories total 127,842.

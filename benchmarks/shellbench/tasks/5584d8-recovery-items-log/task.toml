@@ -1,0 +1,35 @@
+title = "5584d8-recovery-items-log"
+version = "1.0"
+
+[metadata]
+difficulty = "hard"
+category = "harbor"
+tags = ["task", "adversarial", "long-horizon", "interrupted-recovery", "error-handling"]
+parser_name = "pytest"
+
+[verifier]
+command = "bash tests/test.sh"
+timeout_sec = 1800.0
+
+[verifier.env]
+AGENT_JUDGE_API_URL = "${AGENT_JUDGE_API_URL:-}"
+AGENT_JUDGE_MODEL = "${AGENT_JUDGE_MODEL:-}"
+AGENT_JUDGE_API_KEY = "${AGENT_JUDGE_API_KEY:-}"
+[agent]
+timeout_sec = 1200.0
+memory_mb = 4096
+
+[environment]
+docker_image = "ghcr.io/osolmaz/harbor-hf-customization/anonbench1@sha256:1123200d0c6b1bcb8ef3bdfff674a0d2f1d21e398198a1e017e078112b4c99db"
+workdir = "/app"
+build_timeout_sec = 900.0
+cpus = 2
+memory_mb = 4096
+storage_mb = 2048
+
+# Runs environment/.shellbench/setup.sh once before agent setup.
+allow_internet = true
+[environment.healthcheck]
+command = "{ test -e /opt/shellbench-initial-app.tar || tar -C /app -cf /opt/shellbench-initial-app.tar . || true; } && { test -e /opt/.shellbench-setup-done || bash /app/.shellbench/setup.sh; }"
+timeout_sec = 300
+retries = 1

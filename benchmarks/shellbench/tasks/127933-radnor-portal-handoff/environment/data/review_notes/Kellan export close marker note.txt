@@ -1,0 +1,2 @@
+Kellan export close marker note
+The June 29 file did not show the normal closing event in the trace. Treat the rows after position 81 as not exported.

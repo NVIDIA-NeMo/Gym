@@ -1,0 +1,7 @@
+From: Owen Bell <owen.bell@rivertonhealth.example>
+To: Revenue Applications <rev-apps@rivertonhealth.example>
+Date: Mon, 29 Jun 2026 12:13:28 -0400
+Subject: June release lane still using the cache pool
+Message-ID: <20260629161328.owen.release@rivertonhealth.example>
+
+Please do not purge the web-build-linux pool while release/2026.06 is cutting candidates. Exact key eviction is fine if DevEx has approved it.

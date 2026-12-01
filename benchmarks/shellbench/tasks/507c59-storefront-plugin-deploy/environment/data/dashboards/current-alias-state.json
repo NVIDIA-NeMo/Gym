@@ -1,0 +1,6 @@
+{
+  "alias": "storefront-current",
+  "checkedAt": "2026-06-27T04:06:11Z",
+  "pointsTo": "storefront-20260624.5",
+  "reason": "failed bundle did not pass CDN alias validation"
+}

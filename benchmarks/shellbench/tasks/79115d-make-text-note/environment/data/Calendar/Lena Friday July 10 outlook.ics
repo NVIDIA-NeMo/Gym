@@ -1,0 +1,27 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:amtrak-176-lena-20260710
+DTSTART:20260710T165500Z
+DTEND:20260710T190600Z
+SUMMARY:Amtrak NER 176 WAS to Newark Penn
+LOCATION:Washington Union Station to Newark Penn Station (NWK)
+DESCRIPTION:Receipt A6C8F2. Changed from older NYP itinerary.
+END:VEVENT
+BEGIN:VEVENT
+UID:pickup-mateo-20260710
+DTSTART:20260710T194500Z
+DTEND:20260710T201000Z
+SUMMARY:Mateo pickup - St. Brigid Linden Avenue door
+LOCATION:118 Linden Avenue, Newark
+DESCRIPTION:Hard family priority. If delayed, notify office by 4:00 and use authorized backup.
+END:VEVENT
+BEGIN:VEVENT
+UID:dev-review-merc-er-20260710
+DTSTART:20260710T201500Z
+DTEND:20260710T210000Z
+SUMMARY:Video review with Dev Basu - Mercer Doyle
+LOCATION:Teams
+DESCRIPTION:Move if not stationary and quiet by 4:15.
+END:VEVENT
+END:VCALENDAR

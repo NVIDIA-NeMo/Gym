@@ -1,0 +1,13 @@
+From: Farah Nasser <farah@clearview-claims.example>
+To: Priya Sethi <priya.sethi@clearview-claims.example>
+Date: Mon, 29 Jun 2026 09:53:02 -0400
+Subject: Header order checked before AP-260608 was copied
+Message-ID: <farah-header-ap260608@clearview-claims.example>
+
+I verified the header order before copying this row because one of the workbook tabs has Owner and Status next to each other.
+
+AP-260608 is member RHP-73008 at queue position 8. The current CSV has due date 2026-07-09, level Standard, status Pending medical review, owner Maya Chen, page 1.
+
+That is all I would carry into the note for this appeal.
+
+Farah

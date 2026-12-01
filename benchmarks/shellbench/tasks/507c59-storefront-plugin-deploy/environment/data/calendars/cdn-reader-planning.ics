@@ -1,0 +1,12 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Cedar and Finch//Calendar Export//EN
+BEGIN:VEVENT
+UID:cdn-reader-planning@cedarandfinch.example
+DTSTAMP:20260620T120000Z
+DTSTART:20260628T140000Z
+DTEND:20260628T150000Z
+SUMMARY:CDN reader planning
+DESCRIPTION:Planning record; approvals are valid only when the matching ticket says approved.
+END:VEVENT
+END:VCALENDAR

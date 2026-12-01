@@ -1,0 +1,10 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:front-desk-review-20260430@example
+DTSTART;TZID=America/Los_Angeles:20260430T120000
+DTEND;TZID=America/Los_Angeles:20260430T121500
+SUMMARY:Priya quick review window
+DESCRIPTION:Priya can review April patient bulletin copy if sent before lunch.
+END:VEVENT
+END:VCALENDAR

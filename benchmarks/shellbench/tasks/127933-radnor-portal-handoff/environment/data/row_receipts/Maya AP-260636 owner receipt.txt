@@ -1,0 +1,5 @@
+Ben had Farah read the header order back on the call.
+
+AP-260639 / RHP-73039 appears at queue position 39 in the June 29 partial export.
+Owner: Ben Walsh. Status: Pending medical review. Due date: 2026-07-04.
+Source note from Ari: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

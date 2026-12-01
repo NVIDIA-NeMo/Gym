@@ -1,0 +1,8 @@
+{
+  "request_id": "DX-4481",
+  "approved_at": "2026-06-29T15:03:00Z",
+  "approver": "Ilya Voronov",
+  "scope": "exact keys for @riverton/money-input#build linux-x64-turbo-b15e2a and patient-billing-web#build linux-x64-turbo-a84091 only",
+  "expires": "2026-06-29T23:59:00Z",
+  "denied": "org-wide remote cache purge and pnpm registry cache deletion"
+}

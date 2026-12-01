@@ -1,0 +1,9 @@
+{
+  "name": "@riverton/charge-entry-ui",
+  "version": "2.9.5",
+  "owner": "patient-access-experience",
+  "deprecatedAlias": "billing-ui",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

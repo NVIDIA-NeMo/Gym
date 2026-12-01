@@ -1,0 +1,1 @@
+Ari paused the upload job after confirming the portal warning was still attached to the current 3.8.2 zip.

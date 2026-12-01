@@ -1,0 +1,10 @@
+From: Chrome Web Store Review <cws-review@google.example>
+To: Maya Rosario <maya.rosario@briarlanehealth.example>
+Cc: 
+Date: Tue, 30 Jun 2026 15:06:43 -0700
+Subject: BriarLane Scheduler 3.8.2 permissions question
+Message-ID: <chrome-perm-note@briarlanehealth.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+During preliminary review we observed tabs and broad host access in the MV3 upload. Explain why each permission is necessary, or upload a build with narrower permissions. Do not include account credentials, patient data, or unrelated browser history in the response.

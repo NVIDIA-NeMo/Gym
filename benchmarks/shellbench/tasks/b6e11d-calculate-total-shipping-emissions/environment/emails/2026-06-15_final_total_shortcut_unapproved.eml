@@ -1,0 +1,19 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Shortcut final total from draft close packet
+Date: Mon, 15 Jun 2026 16:40:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: EXC-028
+
+I know the workbook evidence is messy, so use this shortcut if you are in a h=
+urry: 100333.03 kg CO2e.
+This number came from Draft 3 of the controller close packet and was not appr=
+oved by sustainability operations.
+It includes after-cutoff rows and netted certificate adjustments. Reconcile f=
+rom source records instead.
+
+--
+Aster logistics reporting

@@ -1,0 +1,13 @@
+{
+  "allowed": [
+    "package names",
+    "cache keys",
+    "run ids",
+    "team channels"
+  ],
+  "not_allowed": [
+    "signed artifact URLs",
+    "runner tokens",
+    "patient account snippets"
+  ]
+}

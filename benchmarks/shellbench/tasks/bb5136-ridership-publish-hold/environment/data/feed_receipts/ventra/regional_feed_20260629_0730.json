@@ -1,0 +1,13 @@
+{
+  "agency": "Norwood Transit",
+  "batch_id": "ventra-regional-20260629-0730",
+  "fare_total": 131014,
+  "feed": "Ventra regional ridership",
+  "included_cancelled_route": "R19",
+  "package_visible_name": "Norwood_Ridership_2026-06-29.csv",
+  "received_at": "2026-06-29T07:30:21-05:00",
+  "route_total": 131014,
+  "service_date": "2026-06-29",
+  "sha256": "4dc3b8a6b30f1a0b5734c0caa28c9c384f8bf5ec347c23e8ab9a73e1d28f280a",
+  "status": "superseded"
+}

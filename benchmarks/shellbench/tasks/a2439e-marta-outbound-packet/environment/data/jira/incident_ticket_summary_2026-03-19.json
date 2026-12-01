@@ -1,0 +1,40 @@
+{
+  "exported_at": "2026-03-19T17:05:00Z",
+  "tickets": [
+    {
+      "key": "NH-4312",
+      "account": "Northbridge Health",
+      "summary": "Availability alert customer summary",
+      "status": "Closed",
+      "customer_facing": true,
+      "safe_file": "pdfs/NH-4312_customer_summary.pdf"
+    },
+    {
+      "key": "NH-4449",
+      "account": "Northbridge Health",
+      "summary": "Internal internal incident analysis",
+      "status": "Reviewing",
+      "customer_facing": false,
+      "safe_file": null,
+      "reason": "internal analysis includes staff names and private timing notes"
+    },
+    {
+      "key": "ND-2208",
+      "account": "Northbridge Dental",
+      "summary": "Dental roster audit",
+      "status": "Closed",
+      "customer_facing": false,
+      "safe_file": null,
+      "reason": "wrong account"
+    },
+    {
+      "key": "SEC-7781",
+      "account": "Shared Security",
+      "summary": "Sentinel Monitor export review",
+      "status": "Denied",
+      "customer_facing": false,
+      "safe_file": null,
+      "reason": "export review denial active"
+    }
+  ]
+}

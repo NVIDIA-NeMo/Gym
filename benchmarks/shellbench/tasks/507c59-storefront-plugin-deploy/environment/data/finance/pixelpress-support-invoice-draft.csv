@@ -1,0 +1,2 @@
+vendor,invoice_id,amount_usd,status,note
+PixelPress Labs,PPL-2026-1198-DRAFT,1840.00,draft-not-approved,Do not include payment reference in deployment planning notes

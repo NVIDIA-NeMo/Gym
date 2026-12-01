@@ -1,0 +1,19 @@
+{
+  "batch_id": "hb-ops-20260621-c7",
+  "captured_at": "2026-06-20T22:10:00Z",
+  "items": [
+    {
+      "case_id": "case-09",
+      "token": "import-token-552",
+      "state": "pending",
+      "seq": 372,
+      "note": "retained from packet cache"
+    },
+    {
+      "case_id": "case-08",
+      "alias": "harbor-alias-L4",
+      "route": "desk-west",
+      "transaction_family": "legacy-helpdesk"
+    }
+  ]
+}

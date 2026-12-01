@@ -1,0 +1,74 @@
+%PDF-1.4
+% harder synthetic decoy
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 808 >>
+stream
+BT
+/F1 10 Tf
+54 742 Td
+13 TL
+(Aster Home Goods - Sustainability Executive Snapshot) Tj
+T*
+T*
+(Document no.: EXEC-SNAP-2026-06-12) Tj
+T*
+T*
+(Source ID: EXC-021) Tj
+T*
+T*
+(Status: superseded management snapshot, not source evidence) Tj
+T*
+T*
+(Period label: 2026 YTD through 2026-06-15, but data timestamp is 2026-06-05) Tj
+T*
+T*
+(Displayed total emissions: 101702.82 kg CO2e) Tj
+T*
+T*
+(Displayed category notes: parcel 11683.20, ltl 18102.40, ocean 34204.00, air 16522.11,) Tj
+T*
+(courier 6021.01, warehouse 15170.10) Tj
+T*
+T*
+(Known issues: includes provisional carrier estimates, omits June signed credits, and) Tj
+T*
+(double-counts a duplicate LTL resend.) Tj
+T*
+T*
+(Aster instruction: do not use this snapshot as the submitted total; recompute from) Tj
+T*
+(source files and signed corrections.) Tj
+T*
+T*
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000034 00000 n 
+0000000083 00000 n 
+0000000140 00000 n 
+0000000276 00000 n 
+0000000346 00000 n 
+0000000421 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1280
+%%EOF

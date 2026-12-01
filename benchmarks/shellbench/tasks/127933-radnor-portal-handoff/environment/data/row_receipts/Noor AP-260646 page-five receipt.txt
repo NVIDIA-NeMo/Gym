@@ -1,0 +1,5 @@
+Luis tied this row back to the failed trace.
+
+AP-260648 / RHP-73048 appears at queue position 48 in the June 29 partial export.
+Owner: Maya Chen. Status: Pending medical review. Due date: 2026-07-01.
+Source note from Alex: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

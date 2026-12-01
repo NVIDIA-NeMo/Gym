@@ -1,0 +1,2 @@
+https://portal.radnorhealth.example/appeals/pending?page=4&session_fragment=do-not-share-8a7c&viewer=psethi
+Copied while troubleshooting; the address contains a private session fragment and is not suitable for handoff notes.

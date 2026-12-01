@@ -1,0 +1,7 @@
+Iris kept only the fields medical review can use today.
+
+Appeal AP-260676 appears at queue position 76 for member RHP-73076; the visible owner is Maya Chen and the status reads Pending medical review.
+
+The due date in the current partial export is 2026-07-05. I am leaving the older same-name CSV out of this note because its batch is not today's partial batch.
+
+No browser address, token text, or page-history fragment belongs in the handoff. This note is only a row-level receipt.

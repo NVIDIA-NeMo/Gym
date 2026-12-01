@@ -1,0 +1,16 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Ocean reefer fuel adjustment
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Source ID: SRC-016
+
+The reefer-fuel adjustment was omitted from the ocean container workbook.
+Category: ocean_freight
+Add 730.65 kg CO2e to the 2026 ocean_freight total.
+
+--
+Aster logistics reporting

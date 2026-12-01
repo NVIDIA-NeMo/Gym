@@ -1,0 +1,6 @@
+service_date,fare_category,riders,source_batch,rounding
+2026-06-29,Full fare,81904,ventra-regional-20260629-0730,whole riders
+2026-06-29,Reduced,18809,ventra-regional-20260629-0730,whole riders
+2026-06-29,Student,10038,ventra-regional-20260629-0730,whole riders
+2026-06-29,Transfer,14726,ventra-regional-20260629-0730,whole riders
+2026-06-29,Pass adjustment,5537,ventra-regional-20260629-0730,whole riders

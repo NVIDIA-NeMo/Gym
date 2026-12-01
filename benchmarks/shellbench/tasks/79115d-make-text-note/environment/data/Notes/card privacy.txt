@@ -1,0 +1,1 @@
+Do not include card, reservation, room link, or health reminder in any draft.

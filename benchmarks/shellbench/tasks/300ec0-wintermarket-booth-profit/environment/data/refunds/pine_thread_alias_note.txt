@@ -1,0 +1,1 @@
+Card processor shortens Pine & Thread to Pine and Thread. Treat those names as the same vendor only for the C12 move and refund matching.

@@ -1,0 +1,5 @@
+Northbridge Capital asset tags note
+Vendor or team: Summit Facilities
+Recorded UTC: 2025-05-22T18:00:00Z
+Employee context: Priya Nair offboarding background.
+Dashboard total is in thousands, not dollars; do not use it as a workbook ownership record.

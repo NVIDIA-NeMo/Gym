@@ -1,0 +1,16 @@
+{
+  "reminders": [
+    {
+      "time": "15:30",
+      "action": "Decide whether to move Dev"
+    },
+    {
+      "time": "15:35",
+      "action": "Text Rina Kapoor if NWK after 4:10"
+    },
+    {
+      "time": "16:00",
+      "action": "St. Brigid substitute notice deadline"
+    }
+  ]
+}

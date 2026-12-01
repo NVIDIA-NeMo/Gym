@@ -1,0 +1,5 @@
+Luis marked the partial-export batch before checking the appeal id.
+
+AP-260636 / RHP-73036 appears at queue position 36 in the June 29 partial export.
+Owner: Maya Chen. Status: Pending medical review. Due date: 2026-07-01.
+Source note from Miles: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

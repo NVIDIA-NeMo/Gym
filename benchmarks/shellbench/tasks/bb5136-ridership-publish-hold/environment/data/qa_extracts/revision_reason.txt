@@ -1,0 +1,1 @@
+Use needs revised artifact when current totals are approved but the selected public artifact has a privacy or stale-source issue.

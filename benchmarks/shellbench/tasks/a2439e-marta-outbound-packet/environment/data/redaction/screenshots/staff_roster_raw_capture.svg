@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="580" viewBox="0 0 980 580">
+  <rect width="980" height="580" fill="#f7faf9"/>
+  <rect x="24" y="24" width="932" height="72" fill="#9e2f35" rx="6"/>
+  <text x="36" y="68" font-family="Inter, Arial" font-size="26" font-weight="700" fill="white">Staff Roster Raw Capture</text>
+  <rect x="36" y="116" width="890" height="350" fill="white" stroke="#b7c5ca"/>
+  <text x="36" y="126" font-family="Inter, Arial" font-size="15" fill="#263238">Northbridge Dental staff roster</text>
+<text x="36" y="150" font-family="Inter, Arial" font-size="15" fill="#263238">Phone and shift details visible</text>
+<text x="36" y="174" font-family="Inter, Arial" font-size="15" fill="#263238">Wrong account for Health</text>
+  <rect x="36" y="488" width="210" height="36" fill="#e7f3ef" stroke="#75a99c"/>
+  <text x="52" y="512" font-family="Inter, Arial" font-size="14" fill="#17463d">Review: DO NOT RELEASE</text>
+</svg>

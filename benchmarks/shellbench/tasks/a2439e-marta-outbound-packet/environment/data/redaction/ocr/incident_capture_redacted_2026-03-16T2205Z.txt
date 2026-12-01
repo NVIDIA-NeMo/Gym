@@ -1,0 +1,6 @@
+incident_capture_redacted_2026-03-16T2205Z
+RELEASE READY
+Incident queue: Health ticket NH-4312
+Queue ID: NHQ-****-2205
+Dental tenant: not present
+Status: customer summary generated

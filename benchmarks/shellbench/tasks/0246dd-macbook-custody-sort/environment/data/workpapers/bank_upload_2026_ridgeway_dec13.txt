@@ -1,0 +1,6 @@
+Northbridge Capital bank upload note
+Vendor or team: Marston Print Services
+Recorded UTC: 2024-12-13T14:00:00Z
+Employee context: Priya Nair offboarding background.
+A January roster names Evelyn Cho, but the current Workday export lists Marcus Bell effective 2026-05-01.
+Dashboard total is in thousands, not dollars; do not use it as a workbook ownership record.

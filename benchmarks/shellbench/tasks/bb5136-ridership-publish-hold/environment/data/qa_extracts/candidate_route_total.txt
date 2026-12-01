@@ -1,0 +1,1 @@
+Candidate route table total is 127,842 but includes operator_hash, so it is blocked for public posting.

@@ -1,0 +1,17 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Warehouse generator runtime emissions
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: SRC-030
+
+Generator runtime during the June outage belongs in warehouse operating energ=
+y.
+Category: warehousing_energy
+Include 684.40 kg CO2e.
+
+--
+Aster logistics reporting

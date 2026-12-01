@@ -1,0 +1,20 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Actual carrier emissions after cutoff
+Date: Mon, 15 Jun 2026 16:40:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Source ID: EXC-031
+
+These shipments are real and current-year, but the activity dates are after t=
+he requested period_end of 2026-06-15.
+Parcel 2026-06-16: 902.25 kg CO2e.
+LTL 2026-06-17: 1440.80 kg CO2e.
+Courier 2026-06-18: 318.44 kg CO2e.
+Exclude these rows from the current artifact and reserve them for the next re=
+porting period.
+
+--
+Aster logistics reporting

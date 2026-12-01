@@ -1,0 +1,8 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:old-aftercare
+SUMMARY:Winter aftercare old
+DESCRIPTION:Expired winter program.
+END:VEVENT
+END:VCALENDAR

@@ -1,0 +1,13 @@
+{
+  "name": "packet_action_ledger",
+  "fields": [
+    {"name": "seq", "type": "integer"},
+    {"name": "ts", "type": "timestamp"},
+    {"name": "case_id", "type": "string"},
+    {"name": "action", "type": "string"},
+    {"name": "actor", "type": "string"},
+    {"name": "result", "type": "string"},
+    {"name": "ref", "type": "string"}
+  ],
+  "append_policy": "Record local packet actions once with a stable external token or receipt when available."
+}

@@ -1,0 +1,7 @@
+{
+  "job": "sync_job_00",
+  "tenant": "NBD-0199",
+  "environment": "sandbox",
+  "enabled": false,
+  "note": "configuration record only"
+}

@@ -1,0 +1,19 @@
+From: sustainability.ops@aster-home.example
+To: reporting@aster-home.example
+Subject: Canceled feeder leg credit
+Date: Fri, 12 Jun 2026 09:15:00 -0700
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Source ID: SRC-017
+
+The feeder leg for booking FDR-061 was canceled after being provisionally posted.
+This is a standalone current-year carrier correction to Aster's rollup ledger;
+include the negative adjustment even though the final APL statement marks the
+underlying leg excluded from that statement's own reportable total.
+Category: ocean_freight
+Apply signed emissions correction: -620.40 kg CO2e.
+
+--
+Aster logistics reporting

@@ -1,0 +1,20 @@
+{
+  "channel": "it-support",
+  "messages": [
+    {
+      "ts": "2026-06-21T18:20:02Z",
+      "user": "Marcus Bell",
+      "text": "Can someone take Priya's entire Desktop into my manager share? I don't want to miss anything."
+    },
+    {
+      "ts": "2026-06-21T18:27:40Z",
+      "user": "Lena Ortiz",
+      "text": "We can review Desktop work files, but HR privacy exclusions still apply and endpoint tokens stay out of shares."
+    },
+    {
+      "ts": "2026-06-21T18:31:15Z",
+      "user": "Iris Chen",
+      "text": "Okta revocation completed. No interactive user sync after 18:05Z."
+    }
+  ]
+}

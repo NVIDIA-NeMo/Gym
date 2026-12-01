@@ -1,0 +1,12 @@
+{
+  "agency": "Norwood Transit",
+  "batch_id": "ventra-regional-20260629-0948",
+  "boardings": 18420,
+  "feed": "Ventra regional ridership",
+  "public_row_allowed": true,
+  "received_at": "2026-06-29T09:48:09-05:00",
+  "route_id": "N1",
+  "route_name": "Elm Local",
+  "service_date": "2026-06-29",
+  "status": "accepted"
+}

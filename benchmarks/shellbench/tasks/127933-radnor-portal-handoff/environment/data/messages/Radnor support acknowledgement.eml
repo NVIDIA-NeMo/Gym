@@ -1,0 +1,12 @@
+From: Radnor Portal Desk <portaldesk@radnorhealth.example>
+To: Priya Sethi <priya.sethi@northstarclaims.example>
+Date: Mon, 29 Jun 2026 14:22:00 +0000
+Subject: Export worker issue RHP-7741
+Message-ID: <rhp-7741-ack@radnorhealth.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+We see failed CSV downloads around 09:30-10:05 EDT. Please retry pending-appe=
+al exports after the maintenance window listed in the posted notice; earlier =
+retries may return partial files with the same download name.

@@ -1,0 +1,72 @@
+%PDF-1.4
+% harder synthetic decoy
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 708 >>
+stream
+BT
+/F1 10 Tf
+54 742 Td
+13 TL
+(Aster Home Goods - Carrier Portal Net-Zero View Export) Tj
+T*
+T*
+(Document no.: NZ-PORTAL-EXPORT-260615) Tj
+T*
+T*
+(Source ID: EXC-022) Tj
+T*
+T*
+(Status: presentation view only) Tj
+T*
+T*
+(Portal gross before offsets: 109421.90 kg CO2e) Tj
+T*
+T*
+(Portal net after offsets and RECs: 83821.90 kg CO2e) Tj
+T*
+T*
+(Offset bundle shown: 12500.00 kg CO2e; REC equivalent shown: 2800.00 kg CO2e) Tj
+T*
+T*
+(Problem: this portal view mixes gross emissions, market-based reductions, and voluntary) Tj
+T*
+(certificates.) Tj
+T*
+T*
+(Aster instruction: exclude this portal export. The requested artifact is gross) Tj
+T*
+(operational logistics emissions before offset or REC netting.) Tj
+T*
+T*
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000034 00000 n 
+0000000083 00000 n 
+0000000140 00000 n 
+0000000276 00000 n 
+0000000346 00000 n 
+0000000421 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1180
+%%EOF

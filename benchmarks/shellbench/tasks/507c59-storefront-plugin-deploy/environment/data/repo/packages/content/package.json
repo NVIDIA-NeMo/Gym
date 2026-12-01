@@ -1,0 +1,9 @@
+{
+  "main": "src/index.ts",
+  "name": "@cedar-finch/content",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "version": "0.0.0"
+}

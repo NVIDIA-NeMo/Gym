@@ -1,0 +1,6 @@
+file,customer_account,reviewer,reviewed_utc,decision,note
+redaction/screenshots/incident_capture_redacted_2026-03-16T2142Z.svg,Northbridge Health,Avery Stone,2026-03-19T15:47:00Z,release-ready,User names and IP suffixes masked; Health incident banner visible.
+redaction/screenshots/incident_capture_redacted_2026-03-16T2205Z.svg,Northbridge Health,Avery Stone,2026-03-19T15:51:00Z,release-ready,Queue IDs shortened; no Dental references.
+redaction/screenshots/payment_portal_raw_capture.svg,Northbridge Health,Avery Stone,2026-03-19T15:53:00Z,do-not-release,Shows card token fragment and clinic billing contact.
+redaction/screenshots/staff_roster_raw_capture.svg,Northbridge Dental,Avery Stone,2026-03-19T15:55:00Z,do-not-release,Dental roster and staff phone details.
+redaction/screenshots/monitoring_module_panel.svg,Northbridge Health,Avery Stone,2026-03-19T15:57:00Z,do-not-release,Monitoring module details under export review denial.

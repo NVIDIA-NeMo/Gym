@@ -1,0 +1,5 @@
+Mina separated the expedited row from the standard queue notes.
+
+Appeal AP-260627 is present in the current partial CSV at queue position 27 for member RHP-73027.
+Fields checked: owner Ben Walsh; status Pending medical review; level Standard; due date 2026-07-04; page 2.
+Checked by Anika at 2026-06-29T13:07:00Z. Later positions remain outside this memo.

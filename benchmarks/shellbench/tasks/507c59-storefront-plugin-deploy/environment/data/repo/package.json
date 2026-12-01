@@ -1,0 +1,22 @@
+{
+  "devDependencies": {
+    "@vitejs/plugin-react": "5.0.1",
+    "pixel-presso-image-tools": "2.9.0",
+    "pixelpress-image-optimizer": "3.0.1",
+    "typescript": "5.8.3",
+    "vite": "6.2.4"
+  },
+  "name": "cedar-finch-commerce",
+  "packageManager": "pnpm@9.12.2",
+  "private": true,
+  "scripts": {
+    "audit:assets": "pnpm --filter @cedar-finch/storefront exec node scripts/check-responsive-manifest.mjs",
+    "build": "pnpm -r --filter @cedar-finch/storefront... build",
+    "build:npm-note": "echo use pnpm; npm does not run workspace filters here && exit 1",
+    "dev": "pnpm --filter @cedar-finch/storefront dev"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ]
+}
