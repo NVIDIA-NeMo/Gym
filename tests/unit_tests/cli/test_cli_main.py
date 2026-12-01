@@ -2161,7 +2161,9 @@ class TestAgentSelector:
             (config,) = [token for token in overrides if token.startswith("+_agent_type_config=")]
             assert config.endswith("responses_api_agents/hermes_agent/configs/hermes_agent.yaml'")
 
-    @pytest.mark.parametrize("command", [["env", "start"], ["env", "validate"], ["env", "prefetch"]])
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
     def test_agent_resolves_the_same_config_on_commands_that_collect_no_rollouts(
         self, monkeypatch: MonkeyPatch, command: list[str]
     ) -> None:
@@ -2177,7 +2179,9 @@ class TestAgentSelector:
         }
         assert "agent_name" not in resolved
 
-    @pytest.mark.parametrize("command", [["env", "start"], ["env", "validate"], ["env", "prefetch"]])
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
     def test_agent_naming_a_workload_instance_changes_nothing_on_commands_that_collect_no_rollouts(
         self, monkeypatch: MonkeyPatch, command: list[str]
     ) -> None:
@@ -2665,7 +2669,9 @@ my_agent:
             main()
         assert "No sandbox provider config found" in capsys.readouterr().err
 
-    @pytest.mark.parametrize("command", [["env", "start"], ["env", "validate"], ["env", "prefetch"]])
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
     def test_sandbox_resolves_the_same_config_on_commands_that_collect_no_rollouts(
         self, monkeypatch: MonkeyPatch, command: list[str]
     ) -> None:
