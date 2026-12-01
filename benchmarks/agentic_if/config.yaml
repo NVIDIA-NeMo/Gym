@@ -9,7 +9,7 @@ config_paths:
   - resources_servers/agentic_if/configs/agentic_if.yaml
 
 environment_server_routes:
-  agentic_if:benchmark: agentic_if_environment_server
+  agentic_if: agentic_if_environment_server
 
 # The benchmark's episodes can use their whole deadline (default_episode_timeout_seconds, 18000), so the task
 # sandboxes outlive it and its cleanup.
@@ -46,5 +46,5 @@ agentic_if_resources:
           type: benchmark
           jsonl_fpath: benchmarks/agentic_if/data/agentic_if_benchmark.jsonl
           prepare_script: benchmarks/agentic_if/prepare.py
-          taskset: agentic_if:benchmark
+          taskset: agentic_if
           num_repeats: 1
