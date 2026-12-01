@@ -42,8 +42,13 @@ swebench_pro_claude_code_agent:
       anthropic_api_key: ""
       # Sandbox sessions need an exact CLI version.
       claude_code_version: 2.1.261
+      # No turn limit, as OpenCode and Codex have none: timeout bounds the run.
       max_turns: null
       timeout: 10800
+      # Request sampling and output fields are refused: sampling belongs on the model server, the per-call output cap
+      # here (CLAUDE_CODE_MAX_OUTPUT_TOKENS; null keeps the CLI's default).
+      max_output_tokens: null
+      # Web tools off, as OpenCode's default permissions deny its own; subagents stay on in both.
       disallowed_tools: WebSearch,WebFetch
       session_close_timeout_seconds: 90
 

@@ -3,6 +3,7 @@
 
 # SWE-bench Pro with Codex under single_agent_turn, as opencode.yaml runs OpenCode: the Resources Server starts the
 # task sandbox, lends it to codex_agent, and grades the exported patch in a fresh verifier sandbox after Codex closes.
+# Codex refuses sampling and output limits in the request: set them on the model server.
 
 config_paths:
   - resources_servers/swebench_pro/configs/swebench_pro.yaml
@@ -34,10 +35,17 @@ swebench_pro_codex_agent:
   responses_api_agents:
     codex_agent:
       resources_server: null
-      # Set to the served model's real context window; it is metadata, not an output-token limit.
+      codex_version: 0.144.4
+      # Set to the served context window.
       model_context_window: 262144
+      # The context can pass this by a reply and its tool output before Codex compacts, and the compaction call needs
+      # room for its own reply: keep it at most the window minus twice the model server's output cap (32,768 assumed).
+      model_auto_compact_token_limit: 196608
       timeout: 10800
       session_close_timeout_seconds: 90
+      # Codex's tools see the task sandbox's environment, as OpenCode's and Claude Code's do, including the Resources
+      # Server's NODE_OPTIONS. By default Codex gets only PATH, LANG, LC_ALL, HOME and the XDG directories.
+      inherit_sandbox_environment: true
 
 swebench_pro_codex_single_agent_turn:
   _inherit_from: single_agent_turn
