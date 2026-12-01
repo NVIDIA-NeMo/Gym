@@ -88,18 +88,40 @@ A restore rebuilds a borrowed sandbox under a new ID. When the replacement attem
 
 ## A sandbox for each attempt
 
-This server can own the sandbox groups of each attempt: it starts them, lends them to the agent and to the verifier, and stops them, so a harness that runs its loop in a sandbox, such as Simple Agent, never runs on a host. The Resources Server and the agent only borrow them. The lifecycle is the base `BaseEnvironmentServer`'s, configured through `AttemptSandboxEnvironmentServerConfig`. Set `sandbox_provider` to a named sandbox provider block and `sandbox_config` to the groups' settings; set both or neither. They say how a group starts, not whether: the task, the agent and the Resources Server decide that. Unset, this server starts no sandbox and the agent runs where it ran before; an attempt whose Resources Server declares a group or a `verifier_mode` other than `none` fails for good.
+This server can own the sandbox groups of each attempt: it starts them, lends them to the agent and to the verifier, and stops them, so a harness that runs its loop in a sandbox, such as Simple Agent, never runs on a host. The Resources Server and the agent only borrow them. The lifecycle is the base `BaseEnvironmentServer`'s, configured through `AttemptSandboxEnvironmentServerConfig`:
+
+| Field | Says |
+|------|------|
+| `sandbox_provider` | The named sandbox provider block every group starts on. Set exactly when `sandbox_config` or `verifier.sandbox` is. |
+| `sandbox_config` | The task sandbox: the group the agent borrows. Optional; without it, a task whose agent needs a group fails at seed. |
+| `verifier.mode` | Where `/verify` runs: `none`, `shared` or `separate`. Unset, where the Resources Server declares (`verifier_mode`). It must be one of the Resources Server's `supported_verifier_modes`. |
+| `verifier.sandbox` | With `mode: separate` only: the verifier's group settings that differ from `sandbox_config`'s. Its network is `no_network` unless set here. |
+
+They say how a group starts and where `/verify` runs, not whether the agent gets a group: the task and the agent decide that. With none of them set, this server starts no sandbox and the agent runs where it ran before; an attempt whose Resources Server declares a group or a verifier mode other than `none` fails for good.
 
 ```yaml
 environment_servers:
   single_agent_turn:
     sandbox_provider: attempt_sandboxes  # a top-level sandbox provider block
-    sandbox_config:
+    sandbox_config:                      # the task sandbox
       image: python:3.13-slim
       workdir: /workspace
       ttl_s: 25200  # above the episode timeout plus the cleanup timeout
       network: model_only
       model_server: policy_model  # the agent's model server
+    verifier:
+      mode: separate  # none | shared | separate; unset, the Resources Server's verifier_mode
+      sandbox:        # separate only; unset fields come from sandbox_config
+        resources: {cpu: 1, memory_mib: 4096}
+```
+
+A grader that needs a group while the agent needs none, as for code_gen, leaves `sandbox_config` out and gives the whole group in `verifier.sandbox`, with `image` and `ttl_s` at least:
+
+```yaml
+    sandbox_provider: attempt_sandboxes
+    verifier:
+      mode: separate
+      sandbox: {image: python:3.13-slim, workdir: /tmp, ttl_s: 25200}  # network: no_network is the default
 ```
 
 For OpenSandbox, the example requires packet-level egress enforcement on the deployment.
@@ -127,7 +149,8 @@ At seed, the Resources Server may declare what the group holds, as `sandbox_grou
 | Hook on the Resources Server | Declares |
 |------|------|
 | `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`, not yet set here) refuses such a sidecar. Sidecars need a provider that starts them and applies those rules. |
-| `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs: `shared` borrows the agent's group, `separate` a fresh group with `no_network`. Left at `"none"`, it runs in the Resources Server with no sandbox. |
+| `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs when `verifier.mode` is unset: `shared` borrows the agent's group, `separate` a fresh group with `no_network`. Left at `"none"`, it runs in the Resources Server with no sandbox. |
+| `supported_verifier_modes` | Every mode its `/verify` can run in, `verifier_mode` among them; unset, only `verifier_mode`. A `/verify` that grades in a sandbox when it is lent one and in its own process otherwise supports `none` too. |
 | `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent or the verifier borrows it. |
 
 A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. An episode that holds a group this server starts is a restart: no checkpoint exports it, and the declared files and environment variables never reach a checkpoint.
