@@ -19,7 +19,12 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
 )
-from nemo_gym.environment.manifest import EnvironmentKind, IntegrationProfile, load_manifest
+from nemo_gym.environment.manifest import (
+    EnvironmentKind,
+    IntegrationProfile,
+    ManifestRequirements,
+    load_manifest,
+)
 from nemo_gym.environment.scaffold import (
     ScaffoldConflictError,
     ScaffoldError,
@@ -78,6 +83,15 @@ def test_scaffolds_and_validates_every_kind_and_profile(
     assert manifest.kind == kind
     assert manifest.integration_profile == profile
     assert manifest.determinism.value == "unknown"
+    # Every selection field is written out, so the author sees it; "unknown" is valid until someone knows.
+    assert manifest.maintainers == ["TODO"]
+    benchmark = kind == EnvironmentKind.BENCHMARK
+    assert manifest.requirements is not None
+    # Every requirement is written out, including any added to ManifestRequirements later.
+    assert manifest.requirements.model_dump() == dict.fromkeys(ManifestRequirements.model_fields, "unknown")
+    assert (manifest.requirements.gpu, manifest.requirements.network) == ("unknown", "unknown")
+    assert manifest.primary_metric == ("TODO" if benchmark else None)
+    assert (manifest.capabilities, manifest.domains) == ("unknown", "unknown")
     report = validate_environment(asset / "manifest.yaml")
     if profile in {IntegrationProfile.CUSTOM_GYM_AGENT_LOOP, IntegrationProfile.EXTERNAL_AGENT_LOOP}:
         assert report.inferred_profile == "unknown"
@@ -302,6 +316,21 @@ def test_rejects_unsafe_or_unknown_requests_without_writes(tmp_path: Path, kwarg
 
     assert not (tmp_path / "environments").exists()
     assert not (tmp_path / "benchmarks").exists()
+
+
+@pytest.mark.parametrize(("kind", "other_tree"), [("environment", "benchmarks"), ("benchmark", "environments")])
+def test_refuses_a_name_the_other_catalog_tree_has(tmp_path: Path, kind: str, other_tree: str) -> None:
+    # The other tree's folder has no manifest: a config alone makes the folder path a catalog name.
+    other_config = tmp_path / other_tree / "sample" / "config.yaml"
+    other_config.parent.mkdir(parents=True)
+    other_config.write_text("{}\n", encoding="utf-8")
+    tree = "benchmarks" if kind == "benchmark" else "environments"
+
+    with pytest.raises(ScaffoldError, match=f"{other_tree}/sample already exists.*only one of benchmarks/ and"):
+        scaffold_environment(root=tmp_path, kind=kind, name="sample")
+
+    assert not (tmp_path / tree).exists()
+    assert other_config.read_text(encoding="utf-8") == "{}\n"
 
 
 def test_rejects_unsafe_root_paths(tmp_path: Path) -> None:
