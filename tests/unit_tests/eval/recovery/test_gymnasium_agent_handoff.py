@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.keys import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.eval.recovery.evidence import CollectedEvidence
 from nemo_gym.eval.recovery.gate import trial_verdict
 from nemo_gym.eval.recovery.planner import decide_from_collected

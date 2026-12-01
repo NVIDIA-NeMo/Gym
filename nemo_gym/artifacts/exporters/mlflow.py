@@ -66,7 +66,7 @@ from nemo_gym.artifacts.exporters.metrics import (
 from nemo_gym.artifacts.exporters.mlflow_config import MLflowExportConfig
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.config.config_types import ConfigError, MLFlowConfig, RunExportConfig, UploadRolloutsConfigMixin
-from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.keys import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import task_selection_path_for
 from nemo_gym.utils.task_ids import read_task_selection_record, task_ids_digest, task_selection
