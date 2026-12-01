@@ -47,7 +47,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -505,6 +505,24 @@ _COMPONENT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _RESOURCES_SERVERS_DIR = "resources_servers"
 _AGENTS_DIR = "responses_api_agents"
 _MODELS_DIR = "responses_api_models"
+_ENVIRONMENT_SERVERS_DIR = "environment_servers"
+# Where the benchmarks Gym ships live: JSONL benchmarks, and committed task-folder entries.
+_BENCHMARKS_DIR = "benchmarks"
+_TASK_FOLDER_ENTRIES_DIR = "environments/harbor"
+# Where a run's tasks came from (the registered taskSources values): a benchmark Gym ships, Harbor's public registry
+# or its package store, a git repository, task folders on disk, or rows from any other dataset.
+TASK_SOURCES = ("gym_benchmark", "harbor_registry", "harbor_package", "git", "task_folder", "jsonl")
+# `manifest.toml`'s `[dataset].source` for each fetched task-folder dataset, as a task source.
+_TASK_FOLDER_SOURCES = {
+    "harbor-registry": "harbor_registry",
+    "harbor-package-store": "harbor_package",
+    "git": "git",
+    "local": "task_folder",
+}
+# The shape the registered schema accepts for a dataset name: a benchmark name, or a Harbor registry dataset with its
+# version.
+_DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?")
+_HARBOR_REF_PREFIX = "harbor:"
 # Each list field carries at most this many distinct values, the registered schema's maxItems.
 _MAX_LIST_VALUES = 32
 # A model name is reported as configured when it has this shape (a Hugging Face style ID), "local_path" when it is a
@@ -523,10 +541,16 @@ class _Run:
     entry_point: str
     pid: int
     started: float
-    environments: set[str] = field(default_factory=set)
+    resources_servers: set[str] = field(default_factory=set)
+    environment_servers: set[str] = field(default_factory=set)
     agent_harnesses: set[str] = field(default_factory=set)
     model_server_types: set[str] = field(default_factory=set)
     model_names: set[str] = field(default_factory=set)
+    task_sources: set[str] = field(default_factory=set)
+    dataset_names: set[str] = field(default_factory=set)
+    # The tasksets this process prepared from task folders. The run config declares each as a `type: benchmark`
+    # dataset of the same name, which is no Gym benchmark even when the name matches one.
+    prepared_tasksets: set[str] = field(default_factory=set)
     task_count: int = 0
     rollout_count: int = 0
     concurrency: int = 0
@@ -535,6 +559,10 @@ class _Run:
 
 _run: _Run | None = None
 _run_lock = threading.Lock()
+# Task sources noted before this process's run began, such as a `gym eval run <target>` that prepares its task
+# folders before it starts the servers. Keyed by process, so a forked child does not inherit its parent's.
+_pending_task_sources: dict[int, set[tuple[str, str]]] = {}
+_pending_tasksets: dict[int, set[str]] = {}
 
 
 def _current_run() -> _Run | None:
@@ -570,6 +598,10 @@ def begin_run() -> None:
             if _run is not None and _run.pid == os.getpid():
                 return
             _run = _Run(entry_point=entry_point, pid=os.getpid(), started=time.monotonic())
+            for source, dataset_name in _pending_task_sources.pop(os.getpid(), set()):
+                _run.task_sources.add(source)
+                _run.dataset_names.add(dataset_name)
+            _run.prepared_tasksets |= _pending_tasksets.pop(os.getpid(), set())
         if entry_point == "library":
             # A library caller may never call shutdown(), so its run is recorded at interpreter exit at the latest.
             atexit.register(_record_run_at_exit)
@@ -579,7 +611,8 @@ def begin_run() -> None:
 
 @cache
 def _shipped_names(subdir: str) -> frozenset[str]:
-    """The component directories Gym ships under ``subdir``: the installed package's files, or a checkout's tracked ones.
+    """The directories Gym ships directly under ``subdir`` (a ``/``-separated path from the install root): the
+    installed package's files, or a checkout's tracked ones.
 
     A directory merely present under the install root does not count: in a source checkout that may be the user's own
     untracked component.
@@ -602,7 +635,9 @@ def _shipped_names(subdir: str) -> frozenset[str]:
     except Exception:
         logger.debug("Unable to list the components Gym ships", exc_info=True)
         return frozenset()
-    return frozenset(parts[1] for parts in paths if len(parts) > 2 and parts[0] == subdir)
+    prefix = tuple(subdir.split("/"))
+    depth = len(prefix)
+    return frozenset(parts[depth] for parts in paths if len(parts) > depth + 1 and tuple(parts[:depth]) == prefix)
 
 
 def bucket_component_name(subdir: str, name: str) -> str:
@@ -638,8 +673,92 @@ def _model_name(instance_config: object) -> str | None:
     return None
 
 
+def _benchmark_dataset_names(agent_config: object) -> set[str]:
+    """The names of the ``type: benchmark`` datasets an agent instance's config declares."""
+    if not isinstance(agent_config, Mapping):
+        return set()
+    try:
+        datasets = agent_config.get("datasets")
+    except Exception:
+        return set()
+    names = set()
+    for dataset in datasets if isinstance(datasets, Sequence) and not isinstance(datasets, str) else ():
+        try:
+            if (
+                isinstance(dataset, Mapping)
+                and dataset.get("type") == "benchmark"
+                and isinstance(dataset.get("name"), str)
+            ):
+                names.add(dataset["name"])
+        except Exception:
+            # An unresolvable interpolation names no benchmark.
+            continue
+    return names
+
+
+def _is_shipped_benchmark(name: str) -> bool:
+    """Whether Gym ships a benchmark of this name.
+
+    Any other ``type: benchmark`` dataset adds no task source: a task-folder run's config declares its taskset as one,
+    and preparation already noted where those tasks came from. Rows from anything else are ``jsonl`` (see
+    `build_run_parameters`).
+    """
+    return name in _shipped_names(_BENCHMARKS_DIR) and _DATASET_NAME.fullmatch(name) is not None
+
+
+def task_folder_source(*, entry: str | None, source: str | None, ref: str | None) -> tuple[str, str]:
+    """A prepared task-folder dataset as ``(task source, dataset name)``.
+
+    ``entry`` is the committed dataset entry the run named (such as ``terminal_bench_4``), ``source`` and ``ref``
+    the dataset's ``manifest.toml`` record. An entry Gym ships is a ``gym_benchmark`` named by the entry. A dataset
+    from Harbor's public registry is named ``<dataset>@<version>``. Anything else is named ``custom``: a package-store
+    name may be private to its owner.
+    """
+    if entry is not None and entry in _shipped_names(_TASK_FOLDER_ENTRIES_DIR) and _DATASET_NAME.fullmatch(entry):
+        return "gym_benchmark", entry
+    task_source = _TASK_FOLDER_SOURCES.get(source or "local", "task_folder")
+    if task_source == "harbor_registry" and ref and ref.startswith(_HARBOR_REF_PREFIX):
+        name = ref[len(_HARBOR_REF_PREFIX) :]
+        if not _DATASET_NAME.fullmatch(name):
+            # A version the pattern does not admit, such as a digest: the dataset name alone.
+            name = name.partition("@")[0]
+        if _DATASET_NAME.fullmatch(name):
+            return task_source, name
+    return task_source, _CUSTOM
+
+
+def _note_task_source(source: str, dataset_name: str, *, taskset: str | None = None) -> None:
+    if source not in TASK_SOURCES:
+        raise ValueError(f"Unknown gym_run task source: {source!r}")
+    run = _current_run()
+    with _run_lock:
+        if run is not None:
+            run.task_sources.add(source)
+            run.dataset_names.add(dataset_name)
+            if taskset is not None:
+                run.prepared_tasksets.add(taskset)
+        else:
+            _pending_task_sources.setdefault(os.getpid(), set()).add((source, dataset_name))
+            if taskset is not None:
+                _pending_tasksets.setdefault(os.getpid(), set()).add(taskset)
+
+
+def note_task_folders(*, taskset: str, entry: str | None, source: str | None, ref: str | None) -> None:
+    """Add the task-folder dataset prepared as ``taskset`` to this process's run (see `task_folder_source`). Never
+    raises.
+
+    May be called before the run begins: a ``gym eval run <target>`` prepares its tasks before it starts the servers.
+    """
+    try:
+        if telemetry_enabled():
+            _note_task_source(*task_folder_source(entry=entry, source=source, ref=ref), taskset=taskset)
+    except Exception:
+        logger.debug("Unable to note the task source for usage telemetry", exc_info=True)
+
+
 def note_run_components(global_config_dict: Mapping) -> None:
-    """Add the configured resources servers, agents, model server types and model names to the open run.
+    """Add the configured resources servers, environment servers, agents, model server types, model names and
+    benchmarks to the open run.
 
     Takes a Gym global config: each top-level server instance maps a server type to ``{<name>: <config>}``. Never
     raises.
@@ -652,16 +771,25 @@ def note_run_components(global_config_dict: Mapping) -> None:
     except Exception:
         logger.debug("Unable to read the config for usage telemetry", exc_info=True)
         return
-    environments, agent_harnesses, model_server_types, model_names = set(), set(), set(), set()
+    resources_servers, environment_servers, agent_harnesses = set(), set(), set()
+    model_server_types, model_names, benchmarks = set(), set(), set()
     for key in top_level_keys:
         try:
             instance = global_config_dict[key]
             if not isinstance(instance, Mapping):
                 continue
-            for server_type, names in ((_RESOURCES_SERVERS_DIR, environments), (_AGENTS_DIR, agent_harnesses)):
+            for server_type, names in (
+                (_RESOURCES_SERVERS_DIR, resources_servers),
+                (_ENVIRONMENT_SERVERS_DIR, environment_servers),
+                (_AGENTS_DIR, agent_harnesses),
+            ):
                 servers = instance.get(server_type)
                 if isinstance(servers, Mapping):
                     names.update(bucket_component_name(server_type, str(name)) for name in servers)
+            agents = instance.get(_AGENTS_DIR)
+            if isinstance(agents, Mapping):
+                for agent_config in agents.values():
+                    benchmarks.update(_benchmark_dataset_names(agent_config))
             models = instance.get(_MODELS_DIR)
             if isinstance(models, Mapping):
                 for name in models:
@@ -673,10 +801,14 @@ def note_run_components(global_config_dict: Mapping) -> None:
             # One unreadable entry, such as a missing value, leaves the others.
             logger.debug("Unable to read config entry %r for usage telemetry", key, exc_info=True)
     with _run_lock:
-        run.environments |= environments
+        run.resources_servers |= resources_servers
+        run.environment_servers |= environment_servers
         run.agent_harnesses |= agent_harnesses
         run.model_server_types |= model_server_types
         run.model_names |= model_names
+    for name in sorted(benchmarks - run.prepared_tasksets):
+        if _is_shipped_benchmark(name):
+            _note_task_source("gym_benchmark", name)
 
 
 def run_active() -> bool:
@@ -729,10 +861,14 @@ def build_run_parameters(run: _Run, *, status: str) -> dict[str, object]:
         "taskStatus": status,
         "entryPoint": run.entry_point,
         "trainingLib": _training_library(),
-        "environments": _sorted_values(run.environments),
+        "resourcesServers": _sorted_values(run.resources_servers),
+        "environmentServers": _sorted_values(run.environment_servers),
         "agentHarnesses": _sorted_values(run.agent_harnesses),
         "modelServerTypes": _sorted_values(run.model_server_types),
         "modelNames": _sorted_values(run.model_names),
+        # Rows a run dispatched without a benchmark or task folders naming them came from another dataset.
+        "taskSources": _sorted_values(run.task_sources or ({"jsonl"} if run.rollout_count else set())),
+        "datasetNames": _sorted_values(run.dataset_names or ({_CUSTOM} if run.rollout_count else set())),
         "taskCount": run.task_count,
         "rolloutCount": run.rollout_count,
         "concurrency": run.concurrency,
@@ -769,10 +905,13 @@ def _record_run(status: str) -> None:
             # A copy, so the parameters are built outside the lock while dispatches may still add to the original.
             run = replace(
                 run,
-                environments=set(run.environments),
+                resources_servers=set(run.resources_servers),
+                environment_servers=set(run.environment_servers),
                 agent_harnesses=set(run.agent_harnesses),
                 model_server_types=set(run.model_server_types),
                 model_names=set(run.model_names),
+                task_sources=set(run.task_sources),
+                dataset_names=set(run.dataset_names),
             )
         parameters = build_run_parameters(run, status=status)
         install_id, _ = get_or_create_install_id()

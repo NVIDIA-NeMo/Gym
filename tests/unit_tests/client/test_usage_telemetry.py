@@ -519,13 +519,172 @@ class TestRun:
         record_library_run("success")
 
         [parameters] = run_events(payloads)
-        assert parameters["environments"] == ["custom", "example_single_tool_call"]
+        assert parameters["resourcesServers"] == ["custom", "example_single_tool_call"]
         assert parameters["agentHarnesses"] == ["custom", "simple_agent"]
         assert parameters["modelServerTypes"] == ["custom", "openai_model", "vllm_model"]
         assert parameters["modelNames"] == ["Qwen/Qwen3-8B", "local_path", "other"]
         sent_text = json.dumps(payloads)
         assert "acme_secret" not in sent_text
         assert str(tmp_path) not in sent_text
+
+    def test_environment_servers_and_benchmarks_are_named_when_gym_ships_them(
+        self, run_sent: tuple[list[dict], list]
+    ) -> None:
+        payloads, _ = run_sent
+        config = OmegaConf.create(
+            {
+                "env_server": {"environment_servers": {"single_agent_turn_legacy": {}}},
+                "harbor_server": {"environment_servers": {"harbor": {}}},
+                "secret_server": {"environment_servers": {"acme_secret_episode": {}}},
+                "agent": {
+                    "responses_api_agents": {
+                        "simple_agent": {
+                            "datasets": [
+                                {"name": "math-500", "type": "benchmark"},
+                                {"name": "acme-secret-benchmark", "type": "benchmark"},
+                                {"name": "acme-secret-train", "type": "train"},
+                            ]
+                        }
+                    }
+                },
+            }
+        )
+        begin_run()
+        note_run_components(config)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert parameters["environmentServers"] == ["custom", "harbor", "single_agent_turn_legacy"]
+        # A benchmark Gym does not ship, such as the taskset a task-folder run declares, names no task source.
+        assert parameters["taskSources"] == ["gym_benchmark"]
+        assert parameters["datasetNames"] == ["math-500"]
+        assert "acme_secret" not in json.dumps(payloads) and "acme-secret" not in json.dumps(payloads)
+
+    @pytest.mark.parametrize(
+        "entry, source, ref, expected",
+        [
+            (
+                "terminal_bench_4",
+                "harbor-registry",
+                "harbor:terminal-bench@2.0",
+                ("gym_benchmark", "terminal_bench_4"),
+            ),
+            (None, "harbor-registry", "harbor:terminal-bench@2.0", ("harbor_registry", "terminal-bench@2.0")),
+            (None, "harbor-registry", "harbor:terminal-bench@sha256:0a1b", ("harbor_registry", "terminal-bench")),
+            (None, "harbor-registry", "harbor:" + "x" * 80, ("harbor_registry", "custom")),
+            ("acme_secret_entry", "harbor-registry", "harbor:ds@1.0", ("harbor_registry", "ds@1.0")),
+            (None, "harbor-package-store", "harbor:acme/secret@latest", ("harbor_package", "custom")),
+            (None, "git", None, ("git", "custom")),
+            (None, "local", None, ("task_folder", "custom")),
+            ("acme_secret_entry", None, None, ("task_folder", "custom")),
+            (None, "a-future-source", None, ("task_folder", "custom")),
+        ],
+    )
+    def test_task_folder_sources(
+        self, entry: str | None, source: str | None, ref: str | None, expected: tuple[str, str]
+    ) -> None:
+        assert usage_telemetry.task_folder_source(entry=entry, source=source, ref=ref) == expected
+
+    def test_a_task_folder_run_reports_only_its_prepared_source(self, run_sent: tuple[list[dict], list]) -> None:
+        """The run config declares the prepared taskset as a `type: benchmark` dataset; it is no JSONL source."""
+        payloads, _ = run_sent
+        usage_telemetry.note_task_folders(taskset="hello_world", entry=None, source="local", ref=None)
+        begin_run()
+        note_run_components(
+            OmegaConf.create(
+                {
+                    "agent": {
+                        "responses_api_agents": {
+                            "opencode_agent": {"datasets": [{"name": "hello_world", "type": "benchmark"}]}
+                        }
+                    }
+                }
+            )
+        )
+        note_run_rollouts(task_count=1, rollout_count=1, concurrency=None)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert (parameters["taskSources"], parameters["datasetNames"]) == (["task_folder"], ["custom"])
+
+    def test_a_task_folder_named_like_a_gym_benchmark_is_not_one(self, run_sent: tuple[list[dict], list]) -> None:
+        """A private task folder called `math-500` is declared in the run config as a `math-500` benchmark dataset."""
+        payloads, _ = run_sent
+        usage_telemetry.note_task_folders(taskset="math-500", entry=None, source="local", ref=None)
+        begin_run()
+        note_run_components(
+            OmegaConf.create(
+                {
+                    "agent": {
+                        "responses_api_agents": {
+                            "opencode_agent": {"datasets": [{"name": "math-500", "type": "benchmark"}]}
+                        }
+                    }
+                }
+            )
+        )
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert (parameters["taskSources"], parameters["datasetNames"]) == (["task_folder"], ["custom"])
+
+    def test_task_folders_prepared_before_the_run_begins_are_part_of_it(
+        self, run_sent: tuple[list[dict], list]
+    ) -> None:
+        payloads, _ = run_sent
+        usage_telemetry.note_task_folders(
+            taskset="terminal-bench-2.0", entry=None, source="harbor-registry", ref="harbor:terminal-bench@2.0"
+        )
+        usage_telemetry.note_task_folders(taskset="hello_world", entry=None, source="local", ref=None)
+        begin_run()
+        note_run_rollouts(task_count=1, rollout_count=1, concurrency=None)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert parameters["taskSources"] == ["harbor_registry", "task_folder"]
+        assert parameters["datasetNames"] == ["custom", "terminal-bench@2.0"]
+        assert usage_telemetry._pending_task_sources == {} and usage_telemetry._pending_tasksets == {}
+
+    def test_nothing_is_noted_when_off(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setenv("NEMO_TELEMETRY_ENABLED", "false")
+        usage_telemetry.note_task_folders(taskset="hello_world", entry=None, source="local", ref=None)
+        assert usage_telemetry._pending_task_sources == {}
+
+    @pytest.mark.parametrize("rollouts, sources, names", [(2, ["jsonl"], ["custom"]), (0, [], [])])
+    def test_rows_from_an_unnamed_dataset_are_jsonl(
+        self, run_sent: tuple[list[dict], list], rollouts: int, sources: list[str], names: list[str]
+    ) -> None:
+        payloads, _ = run_sent
+        begin_run()
+        note_run_rollouts(task_count=rollouts, rollout_count=rollouts, concurrency=None)
+        record_library_run("success")
+
+        [parameters] = run_events(payloads)
+        assert (parameters["taskSources"], parameters["datasetNames"]) == (sources, names)
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+    def test_an_untracked_entry_in_a_checkout_is_not_shipped(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+        import nemo_gym
+
+        checkout = tmp_path / "checkout"
+        for entry in ("shipped_entry", "acme_untracked_entry"):
+            (checkout / "environments" / "harbor" / entry).mkdir(parents=True)
+            (checkout / "environments" / "harbor" / entry / "dataset.toml").write_text("")
+        (checkout / "pyproject.toml").write_text("")
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(
+            ["git", "-C", str(checkout), "add", "pyproject.toml", "environments/harbor/shipped_entry"], check=True
+        )
+        monkeypatch.setattr(nemo_gym, "PARENT_DIR", checkout)
+        usage_telemetry._shipped_names.cache_clear()
+        try:
+            assert usage_telemetry._shipped_names("environments/harbor") == {"shipped_entry"}
+            assert usage_telemetry.task_folder_source(entry="acme_untracked_entry", source="local", ref=None) == (
+                "task_folder",
+                "custom",
+            )
+        finally:
+            usage_telemetry._shipped_names.cache_clear()
 
     @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
     def test_an_untracked_directory_in_a_checkout_is_not_shipped(
@@ -586,7 +745,7 @@ class TestRun:
         record_library_run("success")
 
         [parameters] = run_events(payloads)
-        assert parameters["environments"] == ["custom"]
+        assert parameters["resourcesServers"] == ["custom"]
         assert (parameters["modelServerTypes"], parameters["modelNames"]) == (["vllm_model"], ["other"])
 
     def test_each_list_keeps_the_first_32_values_in_sorted_order(self, run_sent: tuple[list[dict], list]) -> None:

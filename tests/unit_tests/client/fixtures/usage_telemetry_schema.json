@@ -160,7 +160,7 @@
                     "service": "telemetry",
                     "gdpr": {
                         "category": "functional",
-                        "description": "Technical metadata about a NeMo Gym run: how it was started, its outcome, the training library that started the run (detected or declared), the NeMo Gym resources servers, agents and model server types it configured (names of components NeMo Gym ships, else 'custom'), the configured model names (local paths reported as 'local_path'), task and rollout counts, the in-flight rollout limit, duration, CI flag, install source, Python minor version, and operating system family.",
+                        "description": "Technical metadata about a NeMo Gym run: how it was started, its outcome, the training library that started the run (detected or declared), the NeMo Gym resources servers, environment servers, agents and model server types it configured (names of components NeMo Gym ships, else 'custom'), the configured model names (local paths reported as 'local_path'), where its tasks came from and the names of public datasets it ran (else 'custom'), task and rollout counts, the in-flight rollout limit, duration, CI flag, install source, Python minor version, and operating system family.",
                         "personalization": ""
                     }
                 },
@@ -198,7 +198,7 @@
                         ],
                         "description": "Training library that started the run: detected when it runs Gym in its own process (nemo_rl, verl), or declared through NEMO_GYM_TRAINING_LIB by an integration that starts gym env start and calls it over HTTP (unsloth, miles). 'undefined' when neither applies."
                     },
-                    "environments": {
+                    "resourcesServers": {
                         "type": "array",
                         "items": {
                             "type": "string",
@@ -206,6 +206,15 @@
                             "pattern": "^[a-z][a-z0-9_]{0,63}$"
                         },
                         "description": "Resources servers the run configured, sorted and deduplicated: the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
+                    },
+                    "environmentServers": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        },
+                        "description": "Environment servers the run configured, sorted and deduplicated (for example 'legacy_agent' or 'harbor'): the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
                     },
                     "agentHarnesses": {
                         "type": "array",
@@ -233,6 +242,30 @@
                             "pattern": "^(local_path|other|([A-Za-z0-9][A-Za-z0-9._-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,126})$"
                         },
                         "description": "Model names the run's model servers are configured with, sorted and deduplicated: the configured name (for example 'Qwen/Qwen3-8B'), 'local_path' when it is a file path, or 'other' when it does not have the shape of a model ID. At most 32 values. A name that does not fit the item pattern, such as one with more than one '/', is sent as 'other'."
+                    },
+                    "taskSources": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "gym_benchmark",
+                                "harbor_registry",
+                                "harbor_package",
+                                "git",
+                                "task_folder",
+                                "jsonl"
+                            ]
+                        },
+                        "description": "Where the run's tasks came from, sorted and deduplicated: 'gym_benchmark' (a benchmark NeMo Gym ships), 'harbor_registry' (Harbor's public dataset registry), 'harbor_package' (Harbor's package store), 'git' (task folders fetched from a git repository), 'task_folder' (task folders on disk), or 'jsonl' (rows from any other dataset, reported only when nothing else named the run's tasks). Empty when the run named no benchmark, prepared no task folders and dispatched no rollouts."
+                    },
+                    "datasetNames": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 129,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+                        },
+                        "description": "Public datasets the run's tasks came from, sorted and deduplicated: the name of a benchmark NeMo Gym ships (for example 'math-500' or 'terminal_bench_4'), or a dataset from Harbor's public registry as '<dataset>@<version>' (for example 'terminal-bench@2.0'); 'custom' for any other dataset. At most 32 values."
                     },
                     "taskCount": {
                         "description": "Tasks whose rollouts this process dispatched, summed over its dispatches. 0 when the process dispatched none, such as gym env start serving rollouts that another process requests.",
@@ -295,10 +328,13 @@
                     "taskStatus",
                     "entryPoint",
                     "trainingLib",
-                    "environments",
+                    "resourcesServers",
+                    "environmentServers",
                     "agentHarnesses",
                     "modelServerTypes",
                     "modelNames",
+                    "taskSources",
+                    "datasetNames",
                     "taskCount",
                     "rolloutCount",
                     "concurrency",
