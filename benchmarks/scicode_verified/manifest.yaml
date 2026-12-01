@@ -48,7 +48,7 @@ datasets:
   num_repeats: 1
 model_server: policy_model
 canonical_split: test
-prompt_source: prepared
+prompt_source: agent
 adopted_from:
   source: https://huggingface.co/datasets/shhu2001/SciCode-Verified
   ref: eea11a866be6860725258702b39ef8651ed26abd  # pragma: allowlist secret

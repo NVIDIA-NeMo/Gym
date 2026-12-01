@@ -23,8 +23,6 @@ capabilities:
 - reasoning/quantitative_reasoning
 - instruction_and_format_following
 - instruction_and_format_following/structured_output
-- planning_and_autonomy
-- planning_and_autonomy/long_horizon_execution
 domains:
 - general
 primary_metric: unknown
