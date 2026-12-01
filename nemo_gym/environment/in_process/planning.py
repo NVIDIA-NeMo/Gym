@@ -154,23 +154,24 @@ def _plan_harbor_benchmark(
 def _required_images(global_config_dict: Mapping[str, Any]) -> tuple[str, ...]:
     """The images the runtime must provide: "model-sidecar" when an agent or environment server sets `model_sidecar`.
 
-    Read without resolving interpolations: the sidecar's image may come from the runtime environment, which planning
-    does not have.
+    Each `model_sidecar` is selected as a node, which follows an alias to it but resolves none of its children: the
+    sidecar's image may come from the runtime environment, which planning does not have.
     """
-    config = (
-        OmegaConf.to_container(global_config_dict, resolve=False)
-        if isinstance(global_config_dict, DictConfig)
-        else global_config_dict
-    )
-    for instance in config.values():
-        if not isinstance(instance, Mapping):
+    config = global_config_dict if isinstance(global_config_dict, DictConfig) else OmegaConf.create(global_config_dict)
+    for instance, instance_config in OmegaConf.to_container(config, resolve=False).items():
+        if not isinstance(instance_config, Mapping):
             continue
         for server_type in ("responses_api_agents", "environment_servers"):
-            servers = instance.get(server_type)
-            if isinstance(servers, Mapping) and any(
-                isinstance(server, Mapping) and server.get("model_sidecar") is not None for server in servers.values()
-            ):
-                return ("model-sidecar",)
+            servers = instance_config.get(server_type)
+            if not isinstance(servers, Mapping):
+                continue
+            for server, server_config in servers.items():
+                if (
+                    isinstance(server_config, Mapping)
+                    and "model_sidecar" in server_config
+                    and OmegaConf.select(config[instance][server_type][server], "model_sidecar") is not None
+                ):
+                    return ("model-sidecar",)
     return ()
 
 

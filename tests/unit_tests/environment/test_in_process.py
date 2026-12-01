@@ -686,7 +686,13 @@ class TestPlanBenchmark:
         ("servers", "required_images"),
         [
             ({"responses_api_agents": {"agent": {"model_sidecar": None}}}, ()),
+            # An alias counts by what it points to, so one to null asks for no sidecar.
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${no_sidecar}"}}}, ()),
             ({"responses_api_agents": {"agent": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            (
+                {"responses_api_agents": {"agent": {"model_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("model-sidecar",),
+            ),
             ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
         ],
     )
@@ -694,7 +700,9 @@ class TestPlanBenchmark:
         self, monkeypatch: pytest.MonkeyPatch, servers: dict, required_images: tuple
     ) -> None:
         # The sidecar's image comes from the runtime environment, which planning does not have.
-        config = OmegaConf.create({"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, "bench_server": servers})
+        config = OmegaConf.create(
+            {"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, "no_sidecar": None, "bench_server": servers}
+        )
         monkeypatch.setattr(planning, "_benchmark_config", lambda path, overrides: config)
         monkeypatch.setattr("nemo_gym.environment.in_process.planning.plan_for_config", lambda *args: "the plan")
         monkeypatch.setattr(
