@@ -699,6 +699,14 @@ def trial_verdict(
         # A reported fact, never a condition: trials whose agent run failed and whose answer was still graded.
         facts = {"agent_invocation_failed_grading_recorded": len(agent_failed)} if agent_failed else {}
         fact_text = f"; agent invocation failed, grading recorded: {len(agent_failed)}" if agent_failed else ""
+        # Failed policy calls the agent retried with the same request, answered by its next call: recovered, and
+        # their failure events stay in the rows.
+        agent_retried = policy_recovery.get("agent_retried_policy_attempts", 0)
+        if agent_retried:
+            facts["agent_retried_policy_attempts"] = agent_retried
+            fact_text += (
+                f"; failed policy calls the agent retried with the same request and recovered: {agent_retried}"
+            )
         # A reported fact too: trials whose verifier recorded no grading operation and no grading record, graded
         # through a saved grading artifact (``GRADING_ARTIFACTS``), by artifact: their grading is derived from the
         # saved verifier output, not observed as it ran.
