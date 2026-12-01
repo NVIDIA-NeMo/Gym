@@ -14,16 +14,19 @@
 # limitations under the License.
 from unittest.mock import MagicMock
 
-from pytest import approx, fixture
+from pytest import MonkeyPatch, approx, fixture
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    PROVIDER_UNAVAILABLE,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
+from nemo_gym.sandbox import SandboxAccess
+from resources_servers.math_with_judge.app import InconclusiveCheck, LibraryJudgeMathResourcesServer
 from resources_servers.polymath.app import (
     PolyMathResourcesServer,
     PolyMathResourcesServerConfig,
@@ -227,3 +230,55 @@ class TestComputeMetrics:
         assert "pass@4/no_answer" not in key
         assert "majority@4/symbolic_accuracy" in key
         assert "majority@4/symbolic_accuracy_weighted" in key
+
+
+_LENT_ACCESS = SandboxAccess.model_validate(
+    {"connection": {"provider_config_ref": "sandbox", "descriptor": {"id": "lent"}}, "workdir": "/workspace"}
+)
+
+
+def _lent_request() -> PolyMathVerifyRequest:
+    return PolyMathVerifyRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "q"}]),
+        response=_make_response("The answer is \\boxed{4}."),
+        question="What is 2+2?",
+        expected_answer="4",
+        weight=2.0,
+        language="en",
+        ng_sandbox_access=_LENT_ACCESS,
+    )
+
+
+class TestLentSandbox:
+    # math_with_judge declares verifier_mode separate; this verify rebuilds the request, so it must pass the lent
+    # sandbox on for the Math-Verify check to run there.
+    async def test_the_check_runs_in_the_lent_sandbox(
+        self, server: PolyMathResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        checked = []
+
+        async def check_in_lent_sandbox(self, access, expected_answer, generated_answer):
+            checked.append((access, expected_answer))
+            return 1.0, "4"
+
+        monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
+
+        result = await server.verify(_lent_request())
+
+        assert checked == [(_LENT_ACCESS, "4")]
+        assert result.reward == approx(1.0)
+        assert result.weight == approx(2.0)
+
+    async def test_a_sandbox_that_cannot_check_masks_the_sample(
+        self, server: PolyMathResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        async def check_in_lent_sandbox(self, access, expected_answer, generated_answer):
+            raise InconclusiveCheck(PROVIDER_UNAVAILABLE, "the sandbox is gone")
+
+        monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
+
+        result = await server.verify(_lent_request())
+
+        assert result.mask_sample
+        assert result.failure_kind == PROVIDER_UNAVAILABLE
+        assert result.reward == 0.0

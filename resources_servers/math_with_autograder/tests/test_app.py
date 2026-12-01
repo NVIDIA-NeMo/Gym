@@ -24,7 +24,7 @@ import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from pytest import approx, fixture, mark, raises
+from pytest import MonkeyPatch, approx, fixture, mark, raises
 from starlette.testclient import TestClient
 
 from nemo_gym.client import ServerClient
@@ -37,12 +37,13 @@ from nemo_gym.core import (
     NgFailureEvent,
 )
 from nemo_gym.eval.recovery.grading import reverification_cause, saved_row_evidence
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_autograder.app import (
     MathWithAutograderResourcesServer,
     MathWithAutograderResourcesServerConfig,
 )
-from resources_servers.math_with_judge.app import LibraryJudgeMathVerifyRequest
+from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, LibraryJudgeMathVerifyRequest
 
 
 class TestClassConstants:
@@ -358,3 +359,33 @@ class TestSavedVerdictForRecovery:
         evidence = saved_row_evidence(row)
         assert evidence["_ng_collected_grading_facts"]["judge_unparsed"] is False
         assert reverification_cause(evidence) is None
+
+
+class TestLentSandbox:
+    # math_with_judge declares verifier_mode separate, and this server inherits its verify: the Math-Verify check
+    # runs in the sandbox lent to /verify.
+    async def test_the_check_runs_in_the_lent_sandbox(
+        self, server: MathWithAutograderResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        access = SandboxAccess.model_validate(
+            {"connection": {"provider_config_ref": "sandbox", "descriptor": {"id": "lent"}}, "workdir": "/workspace"}
+        )
+        checked = []
+
+        async def check_in_lent_sandbox(self, lent, expected_answer, generated_answer):
+            checked.append((lent, expected_answer))
+            return 1.0, "4"
+
+        monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=_make_text_response(r"\boxed{4}"),
+            question="What is 2+2?",
+            expected_answer="4",
+            ng_sandbox_access=access,
+        )
+
+        result = await server.verify(request)
+
+        assert checked == [(access, "4")]
+        assert result.reward == 1.0

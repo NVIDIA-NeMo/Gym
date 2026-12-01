@@ -17,6 +17,10 @@ gym env start \
     +math_with_judge.resources_servers.math_with_judge.judge_model_server.name=policy_model
 ```
 
+The Math-Verify check runs in a fresh sandbox with no network that the Environment Server starts for each
+`/verify`, so a run also needs a sandbox provider config named `sandbox` that applies `no_network`, such as
+`nemo_gym/sandbox/providers/docker/configs/docker.yaml`. Enroot cannot apply `no_network` and is refused at startup.
+
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and
 `mlflow_tracking_token` in `env.yaml`.
@@ -54,10 +58,10 @@ gym dataset collate \
 
 # Verifier limits
 
-Each check runs in a forked child that is killed after `library_verifier_timeout_seconds`, which bounds the time an
-answer can take, such as `9^9^9`. On Linux the child may also map at most `library_verifier_memory_limit_mb` (default
-4096) beyond what it inherits, so an answer that asks for a huge object, such as `\operatorname{eye}(1000000000)`,
-fails in its child and scores 0; `null` removes the cap.
+In the sandbox, each check runs in a forked child that is killed after `library_verifier_timeout_seconds`, which
+bounds the time an answer can take, such as `9^9^9`. The child may also map at most `library_verifier_memory_limit_mb`
+(default 4096) beyond what it inherits, so an answer that asks for a huge object, such as
+`\operatorname{eye}(1000000000)`, fails in its child and scores 0; `null` removes the cap.
 
 # Licensing information
 Code: Apache 2.0<br>

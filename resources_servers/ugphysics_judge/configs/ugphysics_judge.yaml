@@ -43,5 +43,14 @@ ugphysics_judge_environment_server:
       agent_server:
         type: responses_api_agents
         name: ugphysics_judge_simple_agent
+      # The Resources Server's verifier_mode is separate: right before /verify this server starts a fresh sandbox with
+      # no network from the image it declares, and the Math-Verify check runs there; Simple Agent borrows none. Needs a
+      # provider config named `sandbox` that applies no_network (Docker or OpenSandbox; Enroot is refused at startup).
+      sandbox_provider: sandbox
+      sandbox_config:
+        network: no_network
+        ttl_s: 25200  # above the episode timeout plus the cleanup timeout
+        resources:
+          memory_mib: 6144  # above the check's own cap, library_verifier_memory_limit_mb (4096)
       resources_tool_transports:
       - direct_http

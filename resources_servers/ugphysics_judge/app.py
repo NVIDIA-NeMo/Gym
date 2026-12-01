@@ -68,12 +68,14 @@ from nemo_gym.metrics import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import call_judge
 from resources_servers.math_with_judge.app import (
+    InconclusiveCheck,
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
     LibraryJudgeMathResourcesServerConfig,
     LibraryJudgeMathRunRequest,
     LibraryJudgeMathVerifyRequest,
     LibraryJudgeMathVerifyResponse,
+    checks_in_lent_sandbox,
 )
 
 
@@ -193,12 +195,17 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 assistant_responses.append(content_item.text)
         combined_response = "".join(assistant_responses)
 
-        reward, extracted_answer, library_reward, judge_evaluations, verdict = await self._verify_answer(
-            question=body.question,
-            expected_answer=body.expected_answer,
-            generated_answer=combined_response,
-            solution=body.solution,
-        )
+        try:
+            # The Math-Verify check runs in the sandbox lent to /verify, as math_with_judge's does.
+            with checks_in_lent_sandbox(body.ng_sandbox_access):
+                reward, extracted_answer, library_reward, judge_evaluations, verdict = await self._verify_answer(
+                    question=body.question,
+                    expected_answer=body.expected_answer,
+                    generated_answer=combined_response,
+                    solution=body.solution,
+                )
+        except InconclusiveCheck as error:
+            return UGPhysicsJudgeVerifyResponse(**body.model_dump(), **error.masked_grade())
         return UGPhysicsJudgeVerifyResponse(
             **body.model_dump(),
             reward=reward,
