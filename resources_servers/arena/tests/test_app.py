@@ -37,6 +37,8 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     rollout_context,
 )
+from nemo_gym.core.failure_kinds import FailureClass, classify_failure
+from nemo_gym.eval.recovery.grading import reverification_cause, saved_row_evidence
 from nemo_gym.server_runtime import observe_verifier
 from nemo_gym.verification import judge_failsafe
 from resources_servers.arena.app import (
@@ -910,6 +912,38 @@ class TestArenaResourcesServer:
             "judge-2",
         ]
         assert result.reward == approx(1.0)
+        # Saved, the row is settled: recovery asks for no other judge pass.
+        row = result.model_dump(mode="json") | {
+            "ng_trial_observations": {"verifier_invocations": [invocation.model_dump(mode="json")]}
+        }
+        assert reverification_cause(saved_row_evidence(row)) is None
+
+    @mark.parametrize(
+        "texts,reasons",
+        [
+            (["[[A>B]]", "", ""], [None, "content_filter", "content_filter"]),
+            (["unclear", "unclear", "still unclear", "no idea"], None),
+        ],
+        ids=["one-game-judged", "no-game-judged"],
+    )
+    async def test_a_row_still_without_verdict_is_final_and_never_judged_again(
+        self, server: ArenaResourcesServer, texts, reasons
+    ):
+        server.config.judge_max_attempts_per_game = 2
+        self._setup_judge_texts(server, texts, reasons)
+        verify = observe_verifier(server.verify, enabled=True)
+
+        with rollout_context("unjudged"):
+            result = await verify(self._make_verify_request("Answer."))
+
+        (invocation,) = result.ng_verifier_invocations
+        row = result.model_dump(mode="json") | {
+            "ng_trial_observations": {"verifier_invocations": [invocation.model_dump(mode="json")]}
+        }
+        # An evaluation-side failure that the trial gate counts exactly; recovery never judges its answer again.
+        assert result.failure_kind == JUDGE_NO_VERDICT
+        assert classify_failure(failure_kind=result.failure_kind) == FailureClass.EVALUATION
+        assert reverification_cause(saved_row_evidence(row)) is None
 
     async def test_a_row_without_verdict_counts_against_max_rollout_failure_rate(self, server: ArenaResourcesServer):
         server.config.judge_max_attempts_per_game = 2
