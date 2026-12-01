@@ -127,6 +127,32 @@ async def test_failed_model_request_is_reported_with_its_cause(monkeypatch, fiel
     assert agent_outcome_policy(response) == action
 
 
+# The result event of a turn in which every reply stopped at the per-call output cap. Claude Code 2.1.312 wrote it
+# after four replies with the stop reason `max_tokens`: the first one and three that answered its request to resume.
+OUTPUT_LIMIT_RESULT = failed_result(
+    terminal_reason="api_error",
+    api_error_status=None,
+    api_error="max_output_tokens",
+    result=(
+        "API Error: Claude's response exceeded the 32000 output token maximum. To configure this behavior, set the "
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
+    ),
+)
+
+
+@pytest.mark.asyncio
+async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
+    instance = agent(anthropic_base_url="https://model.example")
+    _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT)
+    assert response.status == "incomplete"
+    assert response.incomplete_details.reason == "max_output_tokens"
+    assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    # Every request of that turn got a response, so the turn is no transport error.
+    _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
+    assert instance.classify_outcome(metadata).failure_kind == "unknown"
+
+
 @pytest.mark.asyncio
 async def test_turn_that_did_not_fail_states_no_error_of_a_model_request(monkeypatch):
     """A result that ends a turn at the limit on turns can still state the status of a failed model request."""
