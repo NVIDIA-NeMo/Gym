@@ -256,7 +256,7 @@ def test_membership_workflow_preserves_selected_ref_and_credentials(ref: str, so
     assert job["needs"] == "select-credential"
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
-        "@cac9f0e66fbc558b010c470f1d5eddff2fc8d349"
+        "@60ab30e64eef6e68648a3c6c31c7521ac686420b"
     )
     assert job["with"] == {
         "protected-pr-app": "${{ needs.select-credential.outputs.source == 'environment' }}",
