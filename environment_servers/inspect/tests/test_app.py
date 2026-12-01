@@ -33,6 +33,7 @@ def test_one_worker_per_sample_scores_each_sample_and_sends_every_call_through_t
         assert result["mask_sample"] is False
         assert result["inspect_samples"][0]["id"] == f"q{index}"
         assert result["inspect_run"]["inspect_ai"]
+        assert result["inspect_run"]["samples_per_worker"] == 1
     # One request per sample reached the Model Server, filed under its episode and carrying its session header.
     calls = live.model_calls("policy_model")
     assert sorted(call["path"] for call in calls) == sorted(
@@ -45,6 +46,23 @@ def test_one_worker_per_sample_scores_each_sample_and_sends_every_call_through_t
     # Four episodes at once got a worker each; shutdown stopped them and removed their private folders.
     assert 1 <= workers_started <= 4
     assert workers_left == []
+
+
+@requires_worker
+def test_batched_mode_runs_samples_together_in_one_worker_with_the_same_scores(tmp_path: Path):
+    rows = prepare(tmp_path, toy_ref("toy"), task_args={"count": 6})["rows"]
+
+    with live_server(tmp_path, samples_per_worker=4, max_workers=1) as live:
+        replies = live.run_all(rows)
+        workers_started = live.server._pool._count
+
+    assert [status for status, _ in replies] == [200] * 6
+    assert [reply["result"]["reward"] for _, reply in replies] == [expected_reward(_prompt(i)) for i in range(6)]
+    assert all(reply["result"]["inspect_run"]["samples_per_worker"] == 4 for _, reply in replies)
+    assert workers_started == 1
+    # Every request still names its own episode, although the samples shared a process.
+    by_session = {request["session"]: request["text"] for request in live.stub.requests}
+    assert by_session == {f"r{index}": _prompt(index) for index in range(6)}
 
 
 JUDGE = {"type": "responses_api_models", "name": "judge_model"}
@@ -190,7 +208,10 @@ def test_samples_without_ids_get_their_position_at_prepare(tmp_path: Path):
 
 
 @requires_worker
-def test_every_epoch_of_a_sample_runs_in_its_one_episode_and_the_tasks_reducer_gives_the_reward(tmp_path: Path):
+@pytest.mark.parametrize("samples_per_worker", [1, 2])
+def test_every_epoch_of_a_sample_runs_in_its_one_episode_and_the_tasks_reducer_gives_the_reward(
+    tmp_path: Path, samples_per_worker: int
+):
     count = 8
     attempts = [[expected_reward(f"{_prompt(index)} attempt {epoch}") for epoch in (1, 2)] for index in range(count)]
     # The fixture is only a test of the reducer if some sample's two attempts disagree.
@@ -200,7 +221,7 @@ def test_every_epoch_of_a_sample_runs_in_its_one_episode_and_the_tasks_reducer_g
         rows = prepare(tmp_path / reducer, toy_ref("toy_epochs"), task_args={"count": count, "reducer": reducer})[
             "rows"
         ]
-        with live_server(tmp_path / reducer, max_workers=1) as live:
+        with live_server(tmp_path / reducer, samples_per_worker=samples_per_worker, max_workers=1) as live:
             replies = live.run_all(rows)
 
         for index, (status, reply) in enumerate(replies):
@@ -211,6 +232,30 @@ def test_every_epoch_of_a_sample_runs_in_its_one_episode_and_the_tasks_reducer_g
         assert sorted(request["session"] for request in live.stub.requests) == sorted(
             [f"r{index}" for index in range(count)] * 2
         )
+
+
+@requires_worker
+def test_a_failed_model_call_masks_the_sample_and_is_sent_once(tmp_path: Path):
+    rows = prepare(tmp_path, toy_ref("toy"), task_args={"count": 2})["rows"]
+
+    with live_server(tmp_path, samples_per_worker=2, max_workers=1) as live:
+        live.stub.fault = "500"
+        replies = live.run_all(rows)
+        live.stub.fault = None
+        healthy_status, healthy = live.run(rows[0], "r9")
+
+    for status, reply in replies:
+        assert status == 200
+        assert reply["result"]["mask_sample"] is True
+        assert reply["result"]["failure_kind"] == "model_request_error"
+        assert "HTTP [500]" in reply["result"]["failure_reason"]
+    # Inspect and the OpenAI SDK did not send the failed request again: retries belong to the Model Server.
+    assert len([request for request in live.stub.requests if request["fault"]]) == 2
+    # A transient failure does not stop the run, and the repeat of a sample goes to a fresh worker: Inspect runs a
+    # sample id once per eval call.
+    assert healthy_status == 200
+    assert healthy["result"]["mask_sample"] is False
+    assert live.server._pool._count == 2
 
 
 @requires_worker
@@ -239,11 +284,14 @@ def test_inspects_own_probe_of_an_unknown_judge_is_filed_under_its_sample_and_ne
 
 
 @requires_worker
-def test_a_model_call_the_eval_makes_with_the_openai_sdk_is_filed_under_its_sample(tmp_path: Path):
+@pytest.mark.parametrize("samples_per_worker", [1, 2])
+def test_a_model_call_the_eval_makes_with_the_openai_sdk_is_filed_under_its_sample(
+    tmp_path: Path, samples_per_worker: int
+):
     rows = prepare(tmp_path, toy_ref("toy_direct_sdk"), task_args={"count": 2})["rows"]
 
     # One worker: with two samples at once only the request itself can say which sample made it.
-    with live_server(tmp_path, judge_model_server=JUDGE, max_workers=1) as live:
+    with live_server(tmp_path, judge_model_server=JUDGE, samples_per_worker=samples_per_worker, max_workers=1) as live:
         replies = live.run_all(rows)
 
     assert [status for status, _ in replies] == [200, 200]
@@ -294,6 +342,25 @@ def test_a_request_that_names_no_episode_is_its_workers_one_running_sample(tmp_p
     assert [call["model"] for call in reply["result"]["inspect_model_calls"] if call.get("source") == "direct"] == [
         "plain-http-model"
     ]
+
+
+@requires_worker
+def test_a_request_that_names_no_episode_among_several_samples_masks_each_of_them(tmp_path: Path):
+    # Each sample waits before its request, so both are running in the worker when either is made.
+    rows = prepare(tmp_path, toy_ref("toy_plain_http"), task_args={"count": 2, "wait": 1.0})["rows"]
+
+    with live_server(tmp_path, judge_model_server=JUDGE, samples_per_worker=2, max_workers=1) as live:
+        replies = live.run_all(rows)
+
+    plain = [call for call in live.model_calls("judge_model") if call["body"]["model"] == "plain-http-model"]
+    # Gym cannot tell which sample made either request: both are forwarded under no episode, and neither sample's
+    # score is counted.
+    assert [call["path"] for call in plain] == ["/v1/chat/completions"] * 2
+    for status, reply in replies:
+        assert status == 200
+        assert reply["result"]["mask_sample"] is True
+        assert reply["result"]["failure_kind"] == "inspect:model_call_unattributed"
+        assert "samples_per_worker=1" in reply["result"]["failure_reason"]
 
 
 @requires_worker
@@ -386,6 +453,24 @@ def test_task_metrics_are_recomputed_by_inspect_from_the_rows(tmp_path: Path):
     assert metrics["key_metrics"]["inspect/toy/includes/accuracy"] == found["inspect/toy/includes/accuracy"]
     # Gym's own mean reward is reported next to them.
     assert found["mean/reward"] == sum(rewards) / 5
+
+
+@requires_worker
+def test_no_model_call_is_answered_from_inspects_response_cache(tmp_path: Path):
+    rows = prepare(tmp_path, toy_ref("toy_cached"))["rows"]
+
+    # One long-lived worker, the samples one after another: the second prompt equals the first, which is cached.
+    with live_server(tmp_path, samples_per_worker=2, max_workers=1) as live:
+        first = live.run(rows[0], "r0")
+        second = live.run(rows[1], "r1")
+        assert live.server._pool._count == 1
+    # A worker per sample: the same sample twice.
+    with live_server(tmp_path / "single") as single:
+        again = [single.run(rows[0], "r0"), single.run(rows[0], "r1")]
+
+    assert [status for status, _ in (first, second, *again)] == [200] * 4
+    assert [request["session"] for request in live.stub.requests] == ["r0", "r1"]
+    assert [request["session"] for request in single.stub.requests] == ["r0", "r1"]
 
 
 @requires_worker
@@ -562,6 +647,37 @@ def test_more_episodes_than_workers_wait_for_a_worker_and_none_is_lost(tmp_path:
 
 
 @requires_worker
+def test_in_batched_mode_a_sample_starts_while_another_is_still_running(tmp_path: Path):
+    import threading
+    import time
+
+    rows = prepare(tmp_path, toy_ref("toy"), task_args={"count": 2})["rows"]
+
+    with live_server(tmp_path, samples_per_worker=2, max_workers=1) as live:
+        live.stub.slow_text, live.stub.slow_seconds = "(0)", 8.0
+        slow: list[tuple[int, dict]] = []
+        thread = threading.Thread(target=lambda: slow.append(live.run(rows[0], "r0")))
+        thread.start()
+        # Wait until the slow sample's model call is in flight, then send a second sample to the same worker.
+        deadline = time.time() + 60
+        while not live.stub.requests and time.time() < deadline:
+            time.sleep(0.05)
+        started = time.time()
+        status, reply = live.run(rows[1], "r1")
+        waited = time.time() - started
+        slow_done_first = bool(slow)
+        thread.join()
+
+    assert status == 200
+    assert reply["result"]["reward"] == expected_reward(_prompt(1))
+    # The second sample did not wait for the first to finish.
+    assert not slow_done_first
+    assert waited < 6
+    assert slow[0][0] == 200
+    assert live.server._pool._count == 1
+
+
+@requires_worker
 def test_an_episode_already_running_keeps_its_clean_result_when_the_run_stops(tmp_path: Path):
     import threading
     import time
@@ -703,14 +819,17 @@ def test_a_metric_one_repeat_lacks_is_not_reported_as_the_runs(tmp_path: Path):
 
 
 @requires_worker
-def test_an_eval_that_shuffles_without_a_seed_builds_the_same_samples_in_prepare_and_in_every_worker(tmp_path: Path):
+@pytest.mark.parametrize("samples_per_worker", [1, 2])
+def test_an_eval_that_shuffles_without_a_seed_builds_the_same_samples_in_prepare_and_in_every_worker(
+    tmp_path: Path, samples_per_worker: int
+):
     prepared = prepare(tmp_path, toy_ref("toy_unseeded_shuffle"))
     again = prepare(tmp_path / "again", toy_ref("toy_unseeded_shuffle"))
     other_seed = prepare(tmp_path / "other", toy_ref("toy_unseeded_shuffle"), load_seed=7)
     rows = prepared["rows"]
 
     # Two workers, so the task is loaded more than once after prepare.
-    with live_server(tmp_path, max_workers=2) as live:
+    with live_server(tmp_path, samples_per_worker=samples_per_worker, max_workers=2) as live:
         replies = live.run_all(rows)
         seeded_status, seeded = live.run(other_seed["rows"][0], "r9")
 
