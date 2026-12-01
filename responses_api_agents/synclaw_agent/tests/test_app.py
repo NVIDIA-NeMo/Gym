@@ -1058,6 +1058,38 @@ class TestRolloutIntegration:
         assert agent._policy is shared_policy
         assert shared_policy.max_tokens == 1024 and shared_policy.max_turns == 80
 
+    @pytest.mark.parametrize(
+        ("row_reasoning", "expected"), [({"effort": "max"}, {"effort": "max"}), (None, {"effort": "low"})]
+    )
+    async def test_run_sends_row_reasoning_effort_else_config_default(
+        self, row_reasoning: dict | None, expected: dict
+    ) -> None:
+        """The seed replaces the row's `responses_create_params`; the row's effort must survive it."""
+        agent, client = _make_agent(max_turns=1, skip_verification=True, reasoning_effort="low")
+        model_requests: list[dict] = []
+
+        async def post(*, server_name, url_path, json, cookies=None):
+            if url_path == "/seed_session":
+                wire_body = SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json))
+                seed = await SynClawResourcesServer.seed_session(MagicMock(), MagicMock(), wire_body)
+                return _mock_response(seed.model_dump(mode="json"))
+            if server_name == "synclaw_agent":
+                wire_body = SynClawRunRequest.model_validate_json(orjson.dumps(json.model_dump(exclude_unset=True)))
+                result = await agent.responses(MagicMock(cookies={}), Response(), wire_body)
+                return _mock_response(result.model_dump(mode="json"))
+            if server_name == "model":
+                model_requests.append(json)
+                return _mock_response(_responses_payload([_CALL_ITEM]))
+            assert url_path == "/submit_pathway"
+            return _mock_response({"accepted": True, "final_smiles": "CC"})
+
+        client.post = post
+        row = _base_run_request().model_dump()
+        if row_reasoning is not None:
+            row["responses_create_params"] = {"input": [], "reasoning": row_reasoning}
+        await agent.run(MagicMock(cookies={}), SynClawRunRequest.model_validate(row))
+        assert [request["reasoning"] for request in model_requests] == [expected]
+
     @pytest.mark.parametrize("identical", [False, True])
     async def test_model_stop_keeps_best_route_and_clips_unstated_budgets(self, identical: bool) -> None:
         agent, client = _make_agent(max_model_len=65536, skip_verification=True, stop_condition="model")
@@ -1505,3 +1537,21 @@ class TestReasoningEffort:
         payload = recorded[0]["json"]
         assert payload["reasoning"] == {"effort": "high"}
         assert "reasoning_effort" not in payload
+
+
+class TestRowReasoningEffort:
+    def test_config_is_the_default_when_the_row_has_none(self) -> None:
+        agent, _ = _make_agent(reasoning_effort="low")
+        assert agent._reasoning_effort(_base_run_request()) == "low"
+
+    def test_row_reasoning_object_overrides_config(self) -> None:
+        agent, _ = _make_agent(reasoning_effort="low")
+        params = {"input": [], "reasoning": {"effort": "max"}}
+        row = _base_run_request().model_dump() | {"responses_create_params": params}
+        assert agent._reasoning_effort(SynClawRunRequest.model_validate(row)) == "max"
+
+    def test_reasoning_without_effort_falls_back_to_config(self) -> None:
+        agent, _ = _make_agent(reasoning_effort="low")
+        params = {"input": [], "reasoning": {"summary": "auto"}}
+        row = _base_run_request().model_dump() | {"responses_create_params": params}
+        assert agent._reasoning_effort(SynClawRunRequest.model_validate(row)) == "low"

@@ -125,8 +125,10 @@ class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] = Field(
         "high",
         description=(
-            "Responses `reasoning.effort`. Which values work depends on the endpoint: OpenAI's top effort is "
-            "`xhigh`, while the patched vllm-router accepts low, medium, high and max."
+            "Default Responses `reasoning.effort`, used when a row sets none; a row's own "
+            "`responses_create_params.reasoning.effort` takes precedence. "
+            "Which values work depends on the endpoint: OpenAI's top effort is `xhigh`, "
+            "while the patched vllm-router accepts low, medium, high and max."
         ),
     )
     max_turns: PositiveInt | None = DEFAULT_MAX_TURNS
@@ -192,6 +194,11 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             return task_excluded_tools(body.model_extra or {}, normalize_excluded_tools(self.config.excluded_tools))
         except RuntimeError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+
+    def _reasoning_effort(self, body: SynClawRunRequest) -> str:
+        """Effort from the row's `responses_create_params.reasoning`, else the config default."""
+        reasoning = body.responses_create_params.reasoning or {}
+        return reasoning.get("effort") or self.config.reasoning_effort
 
     def _task_policy(self, body: SynClawRunRequest) -> RolloutPolicyConfig:
         try:
@@ -288,7 +295,7 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             max_tokens=config.max_tokens,
             max_model_len=config.max_model_len,
             temperature=self.config.temperature,
-            reasoning_effort=self.config.reasoning_effort,
+            reasoning_effort=self._reasoning_effort(body),
             cookies=request.cookies,
             model_semaphore=self._model_semaphore,
         )
@@ -392,7 +399,10 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         seed_session_json = await get_response_json(seed_session_response)
         cookies = _cookie_values(seed_session_response.cookies)
 
+        # The seed carries only the input; keep the row's own reasoning effort across the replacement.
+        row_reasoning = body.responses_create_params.reasoning
         body.responses_create_params = SynClawSeedSessionResponse.model_validate(seed_session_json)
+        body.responses_create_params.reasoning = row_reasoning
 
         response = await self.server_client.post(
             server_name=self.config.name,
