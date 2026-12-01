@@ -337,7 +337,8 @@ grant's entry, with its headers and timeout, and it must connect whether or not 
 skills directory is loaded through
 `skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
 skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
-for another endpoint, a relative skills path) refuses the seed, and a context file the sandbox cannot read fails it.
+for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
+listed) refuses the seed, and a context file or skill file the sandbox cannot read fails it.
 Each probe runs under the same process supervisor as the agent, with its own directory and cleanup receipt, so a
 probe that exceeds its 120-second limit is stopped inside the sandbox (some providers stop only their local client on
 an exec timeout). The agent starts only after the probe's termination is confirmed, and session close stops a probe

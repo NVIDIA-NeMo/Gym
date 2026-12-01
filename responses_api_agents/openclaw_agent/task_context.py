@@ -94,7 +94,10 @@ def task_skills_dir(task_context: Mapping[str, Any]) -> str | None:
 
 
 # Prints one skill name per line: the ``name`` of each SKILL.md's front matter, or its folder's name without one.
+# Exits 3 when the path is not a directory this user can list; a SKILL.md that cannot be read fails the listing.
 _SKILL_NAMES = r"""
+set -e
+if ! [ -d "$1" ] || ! [ -r "$1" ] || ! [ -x "$1" ]; then exit 3; fi
 for file in "$1"/*/SKILL.md; do
   [ -f "$file" ] || continue
   name=$(awk 'NR == 1 && $0 !~ /^---[[:space:]]*$/ { exit }
@@ -111,9 +114,13 @@ async def task_skill_names(sandbox: AsyncSandbox, skills_dir: str) -> list[str]:
     """The names of the skills in the task's skills directory, for OpenClaw's skill allow list.
 
     OpenClaw shows an agent only the skills its allow list names, and the session's list is otherwise empty so
-    that none of OpenClaw's bundled skills reach the model.
+    that none of OpenClaw's bundled skills reach the model. A directory that holds no skill lists none. A path that
+    is not a directory the sandbox user can list is the task's or its image's own error: the seed is refused
+    rather than run without the skills the task declares.
     """
     result = await sandbox.exec(f"sh -c {quote(_SKILL_NAMES)} sh {quote(skills_dir)}", cwd="/", timeout_s=30)
+    if result.error_type is None and result.return_code == 3:
+        raise AgentSeedRejectedError(f"The task's skills_dir is not a directory the sandbox can list: {skills_dir}")
     if result.error_type is not None or result.return_code != 0:
         raise RuntimeError(
             f"The sandbox could not list the task's skills in {skills_dir}: {result.error_type or result.return_code}"

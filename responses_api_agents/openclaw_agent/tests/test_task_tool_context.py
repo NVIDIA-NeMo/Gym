@@ -3,6 +3,8 @@
 """A task's own MCP servers and skills directory in a borrowed-sandbox OpenClaw session."""
 
 import json
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +14,7 @@ from environment_servers.harbor.app import HarborEnvironmentServer
 from nemo_gym.agents import AgentSeedRejectedError
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.sandbox import SandboxExecResult
-from responses_api_agents.openclaw_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers
+from responses_api_agents.openclaw_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers, task_skill_names
 from responses_api_agents.openclaw_agent.tests.test_mcp_grants import grant, install_probe_fake
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
 
@@ -37,7 +39,7 @@ SERVERS = {
 GRANT_URL = "http://resources.example:8000/task_tools/mcp"
 
 
-def declare(sandbox, context, *, skills=(), return_code=0, error_type=None) -> None:
+def declare(sandbox, context, *, skills=(), return_code=0, error_type=None, skills_return_code=0) -> None:
     """Make the sandbox answer the read of the task context file with ``context`` and list ``skills``."""
     stdout = context if isinstance(context, str) else json.dumps(context)
     run_exec = sandbox.run_exec
@@ -46,11 +48,73 @@ def declare(sandbox, context, *, skills=(), return_code=0, error_type=None) -> N
         if TASK_CONTEXT_FILE in command:
             return SandboxExecResult(stdout=stdout, stderr="", return_code=return_code, error_type=error_type)
         if "SKILL.md" in command:
-            return SandboxExecResult(stdout="".join(f"{name}\n" for name in skills), stderr="", return_code=0)
+            listed = "".join(f"{name}\n" for name in skills)
+            return SandboxExecResult(stdout=listed, stderr="", return_code=skills_return_code)
         return await run_exec(command, **kwargs)
 
     sandbox.run_exec = with_task_context
     sandbox.exec.side_effect = with_task_context
+
+
+class ShellSandbox:
+    """Runs a command in this host's shell, as a sandbox would, so a test exercises the command itself."""
+
+    async def exec(self, command: str, **_kwargs) -> SandboxExecResult:
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, errors="replace", timeout=30)
+        return SandboxExecResult(stdout=done.stdout, stderr=done.stderr, return_code=done.returncode)
+
+
+def _skill(folder, front_matter: str = "") -> None:
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(front_matter + "Use this skill.\n")
+
+
+async def test_skills_are_listed_from_the_directory_itself(tmp_path):
+    skills = tmp_path / "skills"
+    _skill(skills / "pdf-forms", '---\nname: "fill-forms"\n---\n')
+    _skill(skills / "claims")
+    (skills / "notes").mkdir()
+    assert await task_skill_names(ShellSandbox(), str(skills)) == ["claims", "fill-forms"]
+    # A directory the task leaves empty declares no skill; it is not an error.
+    (tmp_path / "empty").mkdir()
+    assert await task_skill_names(ShellSandbox(), str(tmp_path / "empty")) == []
+
+
+@pytest.mark.parametrize("kind", ["missing", "file", "unlistable"])
+async def test_a_skills_dir_that_cannot_be_listed_refuses_the_seed(tmp_path, kind):
+    path = tmp_path / "skills"
+    if kind == "file":
+        path.write_text("not a directory")
+    elif kind == "unlistable":
+        if os.geteuid() == 0:
+            pytest.skip("root can list any directory")
+        _skill(path / "claims")
+        path.chmod(0o000)
+    try:
+        with pytest.raises(AgentSeedRejectedError, match="not a directory the sandbox can list"):
+            await task_skill_names(ShellSandbox(), str(path))
+    finally:
+        if kind == "unlistable":
+            path.chmod(0o755)
+
+
+async def test_a_skill_file_that_cannot_be_read_fails_the_listing(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can read any file")
+    _skill(tmp_path / "skills/claims")
+    (tmp_path / "skills/claims/SKILL.md").chmod(0o000)
+    with pytest.raises(RuntimeError, match="could not list the task's skills"):
+        await task_skill_names(ShellSandbox(), str(tmp_path / "skills"))
+
+
+def test_a_skills_dir_missing_from_the_image_stops_the_seed_before_any_run(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"skills_dir": "/app/skills"}, skills_return_code=3)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert created.status_code == 422, created.text
+    assert "skills_dir is not a directory the sandbox can list: /app/skills" in created.text
+    sandbox.launch.assert_not_awaited()
 
 
 def test_a_declaration_becomes_an_openclaw_server_entry():
