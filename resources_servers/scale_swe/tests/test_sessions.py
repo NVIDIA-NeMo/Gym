@@ -106,8 +106,8 @@ def sandboxes() -> list[FakeSandbox]:
 def server(monkeypatch, sandboxes) -> ScaleSWEResourcesServer:
     server = ScaleSWEResourcesServer(config=config(), server_client=MagicMock(spec=ServerClient))
 
-    async def create(body, files=None):
-        sandboxes.append(FakeSandbox())
+    async def create(body, files=None, *, for_agent=False):
+        sandboxes.append(FakeSandbox(for_agent=for_agent))
         return sandboxes[-1]
 
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(side_effect=create))
@@ -130,8 +130,8 @@ def use_verifier_exec(monkeypatch, server, sandboxes, result: SandboxExecResult)
     async def run_without_logs(**kwargs):
         return await verification.run_verification(**{**kwargs, "log_dir": None})
 
-    async def create(body, files=None):
-        sandboxes.append(FakeSandbox())
+    async def create(body, files=None, *, for_agent=False):
+        sandboxes.append(FakeSandbox(for_agent=for_agent))
         if files:  # A verifier sandbox.
             sandboxes[-1].exec = AsyncMock(return_value=result)
         return sandboxes[-1]
@@ -225,6 +225,8 @@ def test_http_lifecycle_replays_the_first_verdict_until_close(server, grading, s
     task_sandbox.stop.assert_awaited_once()
     verifier_sandbox.stop.assert_awaited_once()
     assert not server._resources_sessions and not server._session_id_to_sandbox
+    # Only the agent's sandbox gets the egress block; grading installs test dependencies.
+    assert task_sandbox.for_agent is True and verifier_sandbox.for_agent is False
 
 
 @pytest.mark.parametrize("disconnect", [ServerDisconnectedError, ClientOSError])
@@ -428,9 +430,23 @@ async def test_a_completed_zero_is_a_kept_measurement(server, grading):
     grading.run.assert_awaited_once()
 
 
-@pytest.mark.parametrize("case", ["no_verdict", "capture_failed", "exec_error"])
-async def test_cookie_path_verification_neither_masks_nor_replays(server, grading, sandboxes, monkeypatch, case):
-    """An Agent's /run (the cookie path) masks nothing and replays nothing."""
+@pytest.mark.parametrize(
+    ("case", "failure_kind"),
+    [
+        ("no_verdict", "verifier_error"),
+        ("capture_failed", "verifier_error"),
+        ("capture_provider_error", "verifier_error"),
+        ("no_base_commit", "verifier_error"),
+        ("no_task_sandbox", "session_lost"),
+        ("verifier_start", "provider_unavailable"),
+        ("exec_error", "verifier_error"),
+        ("never_reached_the_tests", "verifier_error"),
+    ],
+)
+async def test_cookie_path_masks_a_verification_without_a_verdict(
+    server, grading, sandboxes, monkeypatch, case, failure_kind
+):
+    """An Agent's /run (the cookie path) masks a missing verdict instead of training on a 0 it never measured."""
     request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
     await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
     if case == "no_verdict":
@@ -443,32 +459,72 @@ async def test_cookie_path_verification_neither_masks_nor_replays(server, gradin
             error="held-out test patch did not apply",
         )
     elif case == "capture_failed":
-        grading.capture.side_effect = RuntimeError("git diff failed")
-        grading.run.return_value = UNRESOLVED
+        # The capture exec itself raised: the agent's sandbox could not be reached.
+        grading.capture.side_effect = RuntimeError("exec stream lost")
+    elif case == "capture_provider_error":
+        grading.capture.side_effect = CaptureCommandError(
+            "ended without a status", return_code=125, error_type="sandbox"
+        )
+    elif case == "no_base_commit":
+        server._session_id_to_base_commit["cookie"] = ""
+    elif case == "no_task_sandbox":
+        del server._session_id_to_sandbox["cookie"]
+    elif case == "verifier_start":
+        server._create_sandbox.side_effect = OSError("no capacity")
     else:
         use_verifier_exec(
             monkeypatch,
             server,
             sandboxes,
-            SandboxExecResult(stdout=None, stderr="", return_code=125, error_type="sandbox"),
+            SandboxExecResult(stdout=None, stderr="", return_code=125, error_type="sandbox")
+            if case == "exec_error"
+            else SandboxExecResult(stdout="bash: /tmp/nemo_gym_eval.sh: No such file\n", stderr=None, return_code=127),
         )
 
     result = await server.verify(request, verify_body())
 
-    assert result.reward == 0.0
-    assert result.mask_sample is False and result.failure_kind is None
-    if case == "no_verdict":
-        assert result.evaluation_completed is False
+    assert result.reward == 0.0 and result.evaluation_completed is False
+    assert result.mask_sample is True and result.failure_kind == failure_kind
+    assert result.failure_reason and result.failure_reason == result.error
+    if case in ("capture_failed", "capture_provider_error", "no_base_commit", "no_task_sandbox"):
+        # Nothing was captured, so no empty patch was graded as a completed 0.
+        assert result.failure_reason.startswith("Failed to extract model patch")
+        grading.run.assert_not_awaited()
+    elif case == "no_verdict":
         assert result.error == "held-out test patch did not apply"
         assert grading.run.await_count == 2  # One inconclusive retry on a fresh sandbox.
-    elif case == "exec_error":
-        # A provider failure of the eval exec is graded like any other run.
-        assert result.evaluation_completed is True
+
+
+@pytest.mark.parametrize("case", ["unresolved", "empty_patch", "timeout", "broken_repository"])
+async def test_cookie_path_model_fault_stays_a_trained_zero(server, grading, sandboxes, monkeypatch, case):
+    """Tests that ran and failed, an empty patch, a hang and a repository the agent broke are measured 0s."""
+    request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
+    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
+    if case == "unresolved":
+        grading.run.return_value = UNRESOLVED
+    elif case == "empty_patch":
+        grading.capture.return_value = PatchCapture(patch="", mode="worktree", source="worktree")
+        grading.run.return_value = UNRESOLVED
+    elif case == "timeout":
+        use_verifier_exec(
+            monkeypatch,
+            server,
+            sandboxes,
+            SandboxExecResult(stdout=None, stderr=None, return_code=124, error_type="timeout"),
+        )
     else:
-        # The patch that could not be captured is graded as an empty one.
-        assert result.evaluation_completed is True
-        assert result.error == "Failed to extract model patch: git diff failed"
+        grading.capture.side_effect = CaptureCommandError("index.lock exists", return_code=128, error_type=None)
+
+    result = await server.verify(request, verify_body())
+
+    assert result.reward == 0.0 and result.evaluation_completed is True
+    assert result.mask_sample is False and result.failure_kind is None
+    if case == "empty_patch":
+        # The model's own empty patch is graded, not mistaken for a lost capture.
         assert grading.run.await_args.kwargs["inputs"].patch == ""
+    elif case == "broken_repository":
+        assert result.failure_reason == "Failed to extract model patch: git exited 128: index.lock exists"
+        grading.run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -533,7 +589,7 @@ async def test_close_records_are_kept_for_the_retry_window_only(server, monkeypa
 async def test_close_fences_a_seed_in_progress(server, sandboxes, close_waits):
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_create(body, files=None):
+    async def slow_create(body, files=None, *, for_agent=False):
         entered.set()
         await release.wait()
         sandboxes.append(FakeSandbox())
@@ -596,7 +652,7 @@ async def test_slow_stop_at_close_is_waited_for_again_never_cut_short(server):
     release = asyncio.Event()
     cut_short = []
 
-    async def slow_stop():
+    async def slow_stop(**_):
         try:
             await release.wait()
         except asyncio.CancelledError:
@@ -613,7 +669,7 @@ async def test_slow_stop_at_close_is_waited_for_again_never_cut_short(server):
     release.set()
     await server.close_resources_session(close())
     # The retried close joined the stop that was still running instead of starting another.
-    sandbox.stop.assert_awaited_once()
+    sandbox.stop.assert_awaited_once_with(timeout_s=None)  # the wait bounds the caller, never the stop
     assert not cut_short
     assert "attempt" in server._fences and not server._session_id_to_sandbox
 
@@ -624,7 +680,7 @@ async def test_failed_seed_cleanup_is_bounded_and_keeps_the_sandbox_for_close(se
     sandbox = FakeSandbox(exec=AsyncMock(side_effect=OSError("exec stream lost")))
     release = asyncio.Event()
 
-    async def stop():
+    async def stop(**_):
         if sandbox.stop.await_count == 1:
             if stop_failure == "slow":
                 await release.wait()
@@ -676,7 +732,11 @@ async def test_shutdown_stops_every_environment_server_sandbox_even_when_one_sto
     failing, slow, cookie_sandbox = sandboxes
     release = asyncio.Event()
     failing.stop.side_effect = OSError("provider unavailable")
-    slow.stop.side_effect = release.wait
+
+    async def slow_stop(**_):
+        await release.wait()
+
+    slow.stop.side_effect = slow_stop
 
     started = monotonic()
     with caplog.at_level(logging.ERROR, logger=scale_swe_app.__name__):
@@ -702,7 +762,7 @@ async def test_seed_in_progress_at_shutdown_stops_its_own_sandbox(server, sandbo
     await lifespan.__aenter__()
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_create(body, files=None):
+    async def slow_create(body, files=None, *, for_agent=False):
         entered.set()
         await release.wait()
         sandboxes.append(FakeSandbox())
@@ -823,8 +883,8 @@ def slow_verifier_stops(server, stop) -> None:
     """Give every verifier sandbox the server creates from now on ``stop`` as its stop."""
     create_task_sandbox = server._create_sandbox.side_effect
 
-    async def create(body, files=None):
-        sandbox = await create_task_sandbox(body, files)
+    async def create(body, files=None, *, for_agent=False):
+        sandbox = await create_task_sandbox(body, files, for_agent=for_agent)
         if files:  # A verifier sandbox.
             sandbox.stop.side_effect = stop
         return sandbox
@@ -839,7 +899,7 @@ async def test_slow_verifier_stop_is_left_to_close_never_cut_short(server, gradi
     release = asyncio.Event()
     cut_short = []
 
-    async def slow_stop():
+    async def slow_stop(**_):
         try:
             await release.wait()
         except asyncio.CancelledError:
@@ -944,3 +1004,63 @@ async def test_golden_patch_mode_refuses_episode_seeds(server):
 
     assert error.value.status_code == 422
     server._create_sandbox.assert_not_awaited()
+
+
+async def test_reseed_during_capture_keeps_the_new_sandbox(server, grading, sandboxes):
+    request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
+    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
+    old = sandboxes[0]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_capture(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return PatchCapture(patch="diff --git a/x b/x\n", mode="worktree", source="worktree")
+
+    grading.capture.side_effect = slow_capture
+    verifying = asyncio.create_task(server.verify(request, verify_body()))
+    await asyncio.wait_for(started.wait(), 5)
+    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
+    new = server._session_id_to_sandbox["cookie"]
+    assert new is not old
+    release.set()
+    await asyncio.wait_for(verifying, 5)
+    assert new.stop.await_count == 0, "the old verification stopped the replacement sandbox"
+    assert server._session_id_to_sandbox.get("cookie") is new, "the old verification forgot the replacement sandbox"
+    # The re-seed found no sandbox to stop, so the capture's own sandbox is stopped once, after its capture.
+    old.stop.assert_awaited_once()
+    assert server._session_id_to_base_commit["cookie"] == BASE_COMMIT
+    assert "cookie" in server._session_id_to_pristine_untracked
+
+
+async def test_slow_task_stop_leaves_no_cookie_state(server, grading, sandboxes):
+    server.config.sandbox_stop_timeout_seconds = 0.05
+    request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
+    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
+
+    async def slow_stop(*args, **kwargs):
+        await asyncio.sleep(0.3)
+
+    sandboxes[0].stop.side_effect = slow_stop
+    await server.verify(request, verify_body())
+    await asyncio.sleep(0.5)
+    left = (
+        "cookie" in server._session_id_to_sandbox,
+        "cookie" in server._session_id_to_base_commit,
+        "cookie" in server._session_id_to_pristine_untracked,
+    )
+    assert left == (False, False, False)
+
+
+async def test_slow_task_stop_leaves_no_stop_task(server, grading, sandboxes):
+    server.config.sandbox_stop_timeout_seconds = 0.05
+    request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
+    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
+
+    async def slow_stop(*args, **kwargs):
+        await asyncio.sleep(0.3)
+
+    sandboxes[0].stop.side_effect = slow_stop
+    await server.verify(request, verify_body())
+    await asyncio.sleep(0.5)
+    assert not server._stop_tasks, "a finished stop task of a cookie session was kept"
