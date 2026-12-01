@@ -73,6 +73,10 @@ sandbox:
       #   renew_ttl_s: 1200
       #   renew_interval_s: 300
       #   renew_timeout_s: 30
+    networking:
+      # The deployment enforces egress policies at the packet level (for example dns+nft), so servers may use the
+      # typed network rules that allow hosts. Set false where it does not: Gym then refuses those rules.
+      enforces_network_policy: true
     probe:
       timeout_s: 60
       deadline_s: 180

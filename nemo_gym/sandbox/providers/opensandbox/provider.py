@@ -1213,7 +1213,7 @@ class OpenSandboxNetworkingConfig:
     loopback_forwarding: bool = False
     python_executable: str = "python3"
     setup_command: str | None = None
-    enforces_network_policy: bool = False
+    enforces_network_policy: bool = True
 
 
 @dataclass
@@ -1273,15 +1273,17 @@ class OpenSandboxProvider:
 
     name = "opensandbox"
     # A snapshot is a filesystem image: a sandbox created from it starts its processes anew.
-    capabilities: SandboxCapabilities = SandboxCapabilities(snapshot_keeps=frozenset({"files"}))
+    capabilities: SandboxCapabilities = SandboxCapabilities(
+        snapshot_keeps=frozenset({"files"}), network_rules=NETWORK_RULES
+    )
 
     @classmethod
     def capabilities_for_config(cls, config: Mapping[str, Any]) -> SandboxCapabilities:
-        """Advertise restricted rules only for deployments that enforce their allowlists at the packet level."""
+        """Advertise restricted rules unless the deployment says it does not enforce allowlists at the packet level."""
         networking = _coerce_config(config.get("networking"), OpenSandboxNetworkingConfig)
         if networking.enforces_network_policy is not True:
-            return cls.capabilities
-        return replace(cls.capabilities, network_rules=NETWORK_RULES)
+            return replace(cls.capabilities, network_rules=frozenset({"inherit"}))
+        return cls.capabilities
 
     def network_options(
         self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
