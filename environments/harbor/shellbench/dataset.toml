@@ -1,0 +1,7 @@
+# ShellBench public tasks: the committed entry for the 20 public Harbor task folders written by
+# `python -m benchmarks.shellbench.prepare`. `gym dataset validate shellbench --sandbox opensandbox` and
+# `gym eval run shellbench ...` resolve the entry name to this folder.
+[gym]
+type = "benchmark"
+domain = "agent"
+license = "Apache-2.0"
