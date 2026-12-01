@@ -60,7 +60,7 @@ from nemo_gym.agents import (
     sandbox_server_url,
 )
 from nemo_gym.agents.agent_outcome import POLICY_TIMEOUT_OPERATION, policy_timeout_failure
-from nemo_gym.client import get_response_json, raise_for_status, rollout_path_prefix
+from nemo_gym.client import GlobalAIOHTTPAsyncClientConfig, get_response_json, raise_for_status, rollout_path_prefix
 from nemo_gym.client import request as http_request
 from nemo_gym.config import (
     ROLLOUT_PATH_PREFIX,
@@ -68,6 +68,7 @@ from nemo_gym.config import (
     AggregateMetricsRequest,
     ModelServerRef,
     ResourcesServerRef,
+    maybe_get_global_config_dict,
 )
 from nemo_gym.core import (
     AGENT_LIMIT,
@@ -125,6 +126,8 @@ from nemo_gym.server_runtime import (
     seed_restarts,
     seed_verify_step_type,
 )
+from nemo_gym.telemetry.contrib import inject_trace_context
+from nemo_gym.telemetry.setup import is_trace_exporter_active
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -436,6 +439,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     # Continuation runs this class's turn loop on the session's history. A subclass can replace that loop, as
     # DeepAgentsAgent replaces responses(), so only a class that sets this in its own body supports continuation.
     continuation_supported: ClassVar[bool] = True
+    # The runner instantiates SimpleAgent. A concrete subclass must opt in to using that same loop.
+    runs_loop_in_lent_sandbox: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)
@@ -482,7 +487,11 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     f"A sandboxed Simple Agent cannot reach its tool grant {state.tool_access.name!r}: {error}"
                 ) from error
-        state.sandbox_loop = SandboxLoop.borrowed(await borrow(access), workdir=access.workdir)
+        try:
+            sandbox = await borrow(access)
+        except ImportError as error:
+            raise AgentSeedRejectedError(f"Simple Agent cannot borrow the lent sandbox: {error}") from error
+        state.sandbox_loop = SandboxLoop.borrowed(sandbox, workdir=access.workdir)
         state.model_server_endpoint = (model_host, model_port)
         try:
             await state.sandbox_loop.install(timeout=self.config.sandbox_install_timeout_seconds)
@@ -495,13 +504,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
     def _new_session_state(self, body: AgentSeedSessionRequest) -> SimpleAgentSessionState:
         """Validate a seed request's grants and build its session state; a restore rebuilds sessions the same way."""
-        if body.sandbox_access is not None and (
-            type(self)._create_episode is not SimpleAgent._create_episode
-            or type(self)._create_session_episode is not SimpleAgent._create_session_episode
-        ):
-            # The sandbox runs SimpleAgent's own loop, so a subclass's changes to it would silently not apply.
+        if body.sandbox_access is not None and not type(self).__dict__.get("runs_loop_in_lent_sandbox", False):
+            # A subclass can dispatch from responses() or customize any loop helper. Never run that work on the host.
             raise AgentSeedRejectedError(
-                f"{type(self).__name__} changes the agent loop, so it cannot run in the sandbox this seed lends"
+                f"{type(self).__name__} has not declared it can run SimpleAgent's loop in the sandbox this seed lends"
             )
 
         accesses = self.effective_tool_accesses(body)
@@ -783,6 +789,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         task_id: str = "unscoped",
         rollout_id: str = "unscoped",
         collect_trajectory: bool = False,
+        traceparent: str | None = None,
         activation: Activation | None = None,
         # Set only for a caller that drives the session one step per activation (AGENT_EPISODE_STEP_LIMIT_HEADER), so
         # an override that predates them keeps working for every other request: the steps this activation takes in
@@ -796,6 +803,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         turns: list[TrajectoryTurn] = []
         question_outputs: list[int] = []
         trajectory_gaps: list[ObservationGap] = []
+        trace_headers = {"traceparent": traceparent} if traceparent else {}
+        model_headers = {"x-session-id": invocation_id} if collect_trajectory else {}
+        model_headers.update(trace_headers)
         body = body.model_copy(deep=True)
         body = self._strip_resource_only_metadata(body)
 
@@ -883,7 +893,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                             url_path=model_url_path,
                             json=new_body,
                             cookies=model_server_cookies,
-                            **({"headers": {"x-session-id": invocation_id}} if collect_trajectory else {}),
+                            **({"headers": model_headers} if model_headers else {}),
                         )
                         try:
                             await raise_for_status(response)
@@ -1061,7 +1071,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                             cookies=resources_server_cookies,
                             # The call's ID lets the server join its record to this trajectory and recognize the
                             # client's resend of a call whose connection dropped.
-                            headers=dict(tool_access.headers) | {TOOL_CALL_ID_HEADER: output_function_call.call_id},
+                            headers=dict(tool_access.headers)
+                            | trace_headers
+                            | {TOOL_CALL_ID_HEADER: output_function_call.call_id},
                             _internal=True,
                         )
                     else:
@@ -1421,15 +1433,22 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         model_cookies = kwargs.get("model_server_cookies")
         if body.metadata:
             body = self._strip_resource_only_metadata(body)
+        trace_headers: dict[str, str] = {}
+        if is_trace_exporter_active():
+            # The sandbox has no tracer. Keep its model and tool calls under the activation's span.
+            inject_trace_context(trace_headers)
+        http_client = GlobalAIOHTTPAsyncClientConfig.model_validate(maybe_get_global_config_dict() or {})
         payload = {
             # Only the settings the loop reads; the sandbox runs the loop itself, so its copy runs in process there.
             # With defaults, which a subclass's config may change (a one-step agent's max_steps), since the runner
             # validates them as SimpleAgentConfig; without None, which its typed fields (max_steps) take only unset.
             "config": self.config.model_dump(mode="json", exclude_none=True, include=_SANDBOX_LOOP_CONFIG),
             "model_server": {"host": host, "port": port},
+            "http_client": http_client.model_dump(),
             "body": body.model_dump(mode="json", exclude_unset=True),
             "loop": kwargs
             | {
+                "traceparent": trace_headers.get("traceparent"),
                 "tool_access": tool_access.model_dump(mode="json") if tool_access is not None else None,
                 "resources_server_cookies": _cookie_values(cookies) if cookies is not None else None,
                 "model_server_cookies": _cookie_values(model_cookies) if model_cookies is not None else None,

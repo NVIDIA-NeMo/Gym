@@ -276,4 +276,4 @@ def test_a_subclass_that_changes_the_agent_loop_refuses_a_lent_sandbox() -> None
 
     detail = check_agent_seed_rejected(_agent(_OwnLoop).setup_webserver(), _seed(sandbox_access=ACCESS))
 
-    assert "changes the agent loop" in detail
+    assert "has not declared" in detail
