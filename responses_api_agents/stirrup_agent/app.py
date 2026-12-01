@@ -428,9 +428,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            # Only a sidecar adds cleanup that a close retry finishes.
+            # Only a sidecar adds cleanup whose outcome the close reports.
             cleanup_confirmed=state.session.cleanup_confirmed if state.session.model_sidecar is not None else None,
-            cleanup_pending=state.session.cleanup_pending,
             resources_cookies=state.resources_cookies,
         )
 

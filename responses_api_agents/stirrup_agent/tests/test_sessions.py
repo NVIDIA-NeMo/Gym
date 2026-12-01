@@ -496,7 +496,9 @@ def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(
     agent, client, monkeypatch, model_url, sidecar, reachable
 ):
     if sidecar:
-        agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+        agent.config.model_sidecar = ModelSidecarConfig(
+            image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+        )
 
     class Remote:
         name = "opensandbox"
@@ -912,7 +914,9 @@ def test_a_model_sidecar_serves_the_runners_model_calls_and_stops_before_the_san
     agent, client, root, monkeypatch
 ):
     agent.config.finish_tool_names = None
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     model = _finishing_model()
     events = []
     sidecar = ModelSidecar(
@@ -954,7 +958,9 @@ def test_a_model_sidecar_serves_the_runners_model_calls_and_stops_before_the_san
 def test_a_sandbox_the_agent_starts_declares_the_model_sidecar(agent, monkeypatch):
     agent.config.sandbox_provider = "sandbox"
     agent.config.sandbox_config = {"sidecars": [{"name": "grader", "image": "test/grader"}]}
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     specs = []
 
     class Started(Exception):
@@ -978,7 +984,9 @@ def test_a_sandbox_the_agent_starts_declares_the_model_sidecar(agent, monkeypatc
 
 
 def test_a_model_sidecar_refuses_a_run_that_captures_training_tokens(agent, client):
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
 
     response = _seed(client, sandbox_access=_sandbox_access())
@@ -987,27 +995,24 @@ def test_a_model_sidecar_refuses_a_run_that_captures_training_tokens(agent, clie
     assert "cannot export training-token capture" in response.json()["detail"]
 
 
-def test_a_failed_sidecar_shutdown_is_reported_and_a_close_retry_releases_the_sandbox(
+def test_a_failed_sidecar_shutdown_is_reported_once_and_the_close_releases_the_sandbox(
     agent, client, borrow, monkeypatch
 ):
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     box, _ = borrow(lambda command: _ok())
     monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", AsyncMock())
-    stop = AsyncMock(side_effect=[ModelSidecarError("Model sidecar shutdown failed (1)"), None])
+    stop = AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)"))
     sidecar = ModelSidecar("http://gym-model:19001", 19000, _EPISODE.capture_key, stop)
     monkeypatch.setattr(app, "start_model_sidecar", AsyncMock(return_value=sidecar))
     assert _seed(client, sandbox_access=_sandbox_access()).status_code == 200
 
-    pending = _close(client).json()
-    retried = _close(client).json()
+    closed = _close(client).json()
 
-    assert (pending["cleanup_confirmed"], pending["cleanup_pending"]) == (False, True)
-    gap = pending["agent_observations"]["gaps"][-1]
-    assert (gap["code"], gap["detail"]) == (
-        "model_sidecar_shutdown_failed",
-        "ModelSidecarError: Model sidecar shutdown failed (1)",
-    )
-    assert retried["cleanup_confirmed"] is True
-    assert "cleanup_pending" not in retried
-    assert stop.await_count == 2
+    assert closed["cleanup_confirmed"] is False
+    gaps = [(gap["code"], gap["detail"]) for gap in closed["agent_observations"]["gaps"]]
+    assert gaps.count(("model_sidecar_shutdown_failed", "ModelSidecarError: Model sidecar shutdown failed (1)")) == 1
+    # The stop runs once and the close is final.
+    assert stop.await_count == 1
     assert box.disconnected
