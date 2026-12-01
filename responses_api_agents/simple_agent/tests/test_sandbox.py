@@ -828,11 +828,20 @@ async def test_an_activation_raises_what_the_loop_raised_or_its_missing_output(m
         return await collect()
 
     monkeypatch.setattr(loop.session, "execute", execute)
-    monkeypatch.setattr(loop.session, "read_output_log", lambda: _resolved("Traceback: killed"))
+    logs = "startup logs: " + "x" * 4000 + "Traceback: killed"
+    monkeypatch.setattr(loop.session, "read_output_log", lambda: _resolved(logs))
     monkeypatch.setattr(loop.session, "begin_activation", lambda **kwargs: _resolved(None))
 
-    with pytest.raises(RuntimeError, match="exited without output: Traceback: killed"):
+    with pytest.raises(RuntimeError, match="exited without output: ") as missing:
         await loop.run({}, timeout=10, close_timeout=5)
+    log_tail = str(missing.value).split("exited without output: ", 1)[1]
+    assert len(log_tail) == 4000
+    assert log_tail.endswith("Traceback: killed")
+
+    loop.session.cleanup = {"timed_out": True, "cleanup_confirmed": True, "return_code": 143, "error": None}
+    with pytest.raises(TimeoutError, match=r"^Simple Agent loop exceeded its 3 s runner timeout$"):
+        await loop.run({}, timeout=3, close_timeout=5)
+    loop.session.cleanup = None
 
     written = {
         "error": "ClientResponseError: 503",

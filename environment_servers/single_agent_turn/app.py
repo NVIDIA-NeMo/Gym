@@ -11,22 +11,22 @@ from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
-from aiohttp import ClientConnectorError, ClientResponseError, ConnectionTimeoutError
+from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
     AGENT_OUTCOME_METADATA_KEY,
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
-    AgentSessionCapabilitiesResponse,
     OutcomeAction,
     RolloutStopRequest,
     RolloutStopResponse,
@@ -155,8 +155,7 @@ class SessionHandles(BaseModel):
     # Whether the agent borrows a sandbox the resources server lent in its seed reply.
     # A restore rebuilds that sandbox under a new id, so the replacement attempt seeds both sessions again.
     borrowed_sandbox: bool = False
-    # The attempt's sandbox group this server starts, and who borrows it, as decided at seed; None when it starts
-    # none, as when the Resources Server lent one, or neither the agent nor the verifier borrows a group.
+    # The agent's group and verifier placement when this Environment Server owns the attempt sandbox.
     attempt_sandbox: AttemptSandbox | None = None
 
     @classmethod
@@ -172,8 +171,7 @@ class SessionHandles(BaseModel):
 class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConfig):
     """Bind Resources and Agent Servers for one agent turn.
 
-    ``sandbox_provider`` and ``sandbox_config`` configure how the attempt's sandbox groups start, which the
-    base class starts, lends and stops (see ``AttemptSandboxEnvironmentServerConfig``).
+    Set both ``sandbox_provider`` and ``sandbox_config`` to start a sandbox group and lend it to the agent on every turn.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -232,8 +230,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     # The base class starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that
     # block's network rule against sandbox_provider.
     owned_sandbox_blocks: ClassVar[Mapping[str, str]] = ATTEMPT_SANDBOX_BLOCKS
-    # The bound agent's session capabilities, asked once per process (_agent_capabilities).
-    _agent_session_capabilities: AgentSessionCapabilitiesResponse | None = PrivateAttr(default=None)
 
     def check_sandbox_provider(self) -> None:
         """Refuse at startup an attempt sandbox the provider cannot start, apply the rule to, or lend.
@@ -673,11 +669,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     ) -> CleanupHandle | None:
         """Seed the episode's resources and tool server sessions, then its agent session with what they lent.
 
-        With ``sandbox_provider`` set, this server owns the attempt's sandbox group: the base class decides who borrows
-        it (``plan_attempt_sandbox``); when the agent does, the group starts here, the Resources Server prepares it if
-        its seed declared so, and the agent is lent it. A resources seed that lends a sandbox of its own then fails
-        the attempt, since a Resources Server only borrows. Without it, a sandbox the resources seed lends is lent on
-        to the agent.
+        With ``sandbox_provider`` set, the base class starts a sandbox group for every attempt and lends it to
+        the agent. The Resources Server can prepare the group before the agent is seeded. If that server lends
+        its own sandbox while a provider is configured, the attempt fails. Otherwise the agent can borrow
+        a Resources-owned sandbox. Executable tools require a sandbox.
         ``register_agent_cleanup`` runs before the agent seed, so a lost agent seed reply is still closed;
         its result is returned.
         An episode whose agent holds resources MCP grants restarts after a crash
@@ -685,64 +680,70 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         one that grants a tool server's MCP tools, or borrows a sandbox this server started, always does.
         """
         seed = await self._seed_resources(request, handles)
+        agent_type = self._bound_agent_type()
+        agent_config = (
+            get_first_server_config_dict(self.server_client.global_config_dict, self.config.agent_server.name)
+            if agent_type
+            else {}
+        )
+        # Embedded NOOA ignores a lent sandbox and executes CodeAct on the agent server.
+        if agent_type == "nooa_agent" and agent_config.get("nooa", {}).get("execution_mode", "embedded") == "embedded":
+            raise self._attempt_sandbox_refusal(
+                "Embedded NOOA executes code on the agent server. Set nooa.execution_mode to sandboxed "
+                "and configure an attempt sandbox or lend one from the Resources Server."
+            )
+        require_agent_owned_sandbox = False
+        if not self.starts_attempt_sandboxes and seed.sandbox_access is None:
+            tools = request.task.task_input.responses_create_params.tools
+            # Simple Agent can return predicted function and custom calls for grading. A namespace groups these
+            # client-side tools. Hosted tools such as the code interpreter still execute at the model provider.
+            predicts_calls_only = (
+                agent_type == "simple_agent"
+                and not TypeAdapter(bool).validate_python(agent_config.get("execute_tools", True))
+                and all(tool["type"] in {"function", "custom", "namespace"} for tool in tools)
+            )
+            require_agent_owned_sandbox = not predicts_calls_only and bool(
+                tools
+                or self.config.resources_tool_transports
+                or self.tool_server_names
+                or agent_config.get("tool_accesses")
+                # A harness with its own sandbox can run built-in tools with no external grants.
+                or agent_config.get("sandbox_provider")
+                # These harnesses execute their own tools even when the request and its grants are empty.
+                or agent_type in {"agentic_mme_agent", "agentvista_agent"}
+                or (
+                    agent_type == "langchain_deepagents_agent"
+                    and (
+                        agent_config.get("tool_profile") == "tavily_search"
+                        or agent_config.get("entrypoint", "").rsplit("/", 1)[-1] == "reasoning_search_agent.py"
+                    )
+                )
+            )
+            if require_agent_owned_sandbox and not agent_config.get("sandbox_provider"):
+                raise self._attempt_sandbox_refusal(
+                    "Executing tools requires a sandbox. Configure an Environment Server sandbox, lend one from "
+                    "the Resources Server, or configure a sandbox that the agent starts for its harness."
+                )
         tool_accesses = await self._seed_tool_servers(request, handles)
-        task_tools = self._task_tools(request, tool_accesses)
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
             request,
             key=self._attempt_sandbox_key(handles),
             lent=seed.sandbox_access,
             group=seed.sandbox_group,
             verifier_mode=seed.verifier_mode,
-            task_tools=task_tools,
-            # Asked only when it decides anything: groups this server starts, for a task without tools or sidecars.
-            agent_runs_loop_without_sandbox=(
-                self.starts_attempt_sandboxes
-                and not task_tools
-                and seed.sandbox_access is None
-                and not (seed.sandbox_group is not None and seed.sandbox_group.sidecars)
-                and (await self._agent_capabilities()).runs_loop_without_sandbox
-            ),
             resources_server=repr(self.config.resources_server.name),
             prepare=lambda access: self._prepare_resources_sandbox(request, handles, access),
         )
         registered = register_agent_cleanup() if register_agent_cleanup is not None else None
-        await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=sandbox_access)
+        await self._seed_agent(
+            request,
+            handles,
+            seed,
+            tool_accesses,
+            sandbox_access=sandbox_access,
+            require_agent_owned_sandbox=require_agent_owned_sandbox,
+        )
         return registered
-
-    async def _agent_capabilities(self) -> AgentSessionCapabilitiesResponse:
-        """The bound agent's session capabilities, asked once per process before any session is seeded.
-
-        An agent server without the route (an older build) declares nothing, so its agent is lent a group at seed.
-        """
-        if self._agent_session_capabilities is None:
-            try:
-                http_response = await self.server_client.get(
-                    server_name=self.config.agent_server.name, url_path="/v1/agent_sessions/capabilities"
-                )
-                await raise_boundary_failure(http_response)
-                capabilities = AgentSessionCapabilitiesResponse.model_validate(await get_response_json(http_response))
-            except ClientResponseError as error:
-                if error.status not in (404, 405):
-                    raise dependency_failure(error, stage="seed") from error
-                capabilities = AgentSessionCapabilitiesResponse()
-            except Exception as error:
-                raise dependency_failure(error, stage="seed") from error
-            self._agent_session_capabilities = capabilities
-        return self._agent_session_capabilities
-
-    def _task_tools(self, request: SingleAgentTurnRequest, tool_accesses: Sequence[ToolAccess]) -> list[str]:
-        """The tools the task declares or the episode grants, which make the agent borrow the attempt's group."""
-        declared = [
-            tool if isinstance(tool, Mapping) else vars(tool)
-            for tool in request.task.task_input.responses_create_params.tools
-        ]
-        names = [str(tool.get("name") or tool.get("type") or "tool") for tool in declared]
-        # A grant counts even when its server serves no tools: drop it from a pairing whose server has none.
-        names += [
-            f"{self.config.resources_server.name} {transport}" for transport in self.config.resources_tool_transports
-        ]
-        names += [access.name for access in tool_accesses]
-        return names
 
     async def _prepare_resources_sandbox(
         self, request: SingleAgentTurnRequest, handles: "SessionHandles", access: SandboxAccess
@@ -885,6 +886,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         tool_server_accesses: Sequence[ToolAccess] = (),
         *,
         sandbox_access: SandboxAccess | None = None,
+        require_agent_owned_sandbox: bool = False,
     ) -> None:
         """Seed the agent session with the episode's tool grants and a sandbox to borrow.
 
@@ -956,6 +958,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 error,
                 stage="agent",
             ) from error
+
+        if require_agent_owned_sandbox and not agent_create_http_response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER):
+            raise self._attempt_sandbox_refusal(
+                "Executing tools requires a sandbox. The agent's seed did not identify an isolated sandbox "
+                "it started for this session's harness."
+            )
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
@@ -1297,7 +1305,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         access = await self.verifier_sandbox_access(
             request,
             handles.attempt_sandbox,
-            prepare=lambda lent: self._prepare_resources_sandbox(request, handles, lent),
             partial_response=agent_response,
             agent_observations=observations,
             trajectory=trajectory,

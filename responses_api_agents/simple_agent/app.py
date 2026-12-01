@@ -461,9 +461,6 @@ def mark_missing_assistant_output(response: NeMoGymResponse) -> str:
 
 class SimpleAgent(SimpleResponsesAPIAgent):
     checkpoint_mode = "exported"
-    # With no tools, the loop only calls the model server, so a seed that lends no sandbox runs it in this process.
-    # Any tool, an HTTP one included, makes the Environment Server lend a sandbox, and the loop runs there.
-    runs_loop_without_sandbox = True
     config: SimpleAgentConfig
     agent_context_model = SimpleAgentContext
     # Continuation runs this class's turn loop on the session's history. A subclass can replace that loop, as
@@ -471,6 +468,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     continuation_supported: ClassVar[bool] = True
     # The runner instantiates SimpleAgent. A concrete subclass must opt in to using that same loop.
     runs_loop_in_lent_sandbox: ClassVar[bool] = True
+    # Harbor uses this declaration to advertise a model server reachable from the lent sandbox.
+    calls_model_from_sandbox: ClassVar[bool] = True
     # With checkpointing, each legacy /run's loop reply, by its session key.
     # An entry leaves with its /run, or with a retire.
     _legacy_replies: dict[str, _LegacyLoopReply] = PrivateAttr(default_factory=dict)

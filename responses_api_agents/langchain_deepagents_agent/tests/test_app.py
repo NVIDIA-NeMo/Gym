@@ -70,13 +70,6 @@ def test_builtin_profile_does_not_build_a_search_graph(monkeypatch):
     build.assert_not_called()
 
 
-async def test_neither_tool_profile_declares_a_model_only_loop() -> None:
-    # Even a task with no declared tools can invoke these profiles' own shell or Tavily tools.
-    builtin = _make_agent(tool_profile="builtin", tavily_api_key=None, resources_server=None)
-    assert (await builtin.agent_session_capabilities()).runs_loop_without_sandbox is False
-    assert (await _make_agent().agent_session_capabilities()).runs_loop_without_sandbox is False
-
-
 def test_legacy_search_class_uses_the_shared_implementation():
     config = ReasoningSearchDeepAgentConfig.model_validate(
         _config().model_dump(exclude_none=True, exclude={"tool_profile"})

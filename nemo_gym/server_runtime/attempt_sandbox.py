@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The attempt sandbox: the sandbox group an Environment Server starts, lends and stops for one episode attempt.
 
-The Environment Server owns it; the agent and the Resources Server only borrow what it lends. Where the agent runs is
-derived: in the group when the task has tools or sidecars or the agent cannot run its loop without a sandbox. Where
-the verifier runs is declared by the Resources Server at seed (``VerifierMode``). The Resources Server also declares
-what the group holds (``SandboxGroupSpec``). These are the types both sides share; the lifecycle itself is
-``BaseEnvironmentServer``'s.
+A configured Environment Server lends a sandbox to the agent on every attempt. At seed the Resources Server
+declares the group's contents (``SandboxGroupSpec``) and where verification runs (``VerifierMode``).
+``BaseEnvironmentServer`` manages the group's lifecycle.
 """
 
 from collections.abc import Mapping
@@ -116,9 +114,8 @@ class SandboxGroupSpec(BaseModel):
         env: Environment variables of the main container, over ``sandbox_config.env``.
         files: Text files delivered into the main container before anyone borrows it, keyed by path.
         sidecars: Containers that serve the task's environment tools.
-        prepare: The Resources Server prepares the task in the first group the attempt starts through
-            ``/prepare_sandbox`` (see ``SimpleResourcesServer.prepare_sandbox``), before the agent, or the verifier,
-            borrows it.
+        prepare: The Resources Server prepares the agent group at seed through ``/prepare_sandbox``
+            (see ``SimpleResourcesServer.prepare_sandbox``) before the agent borrows it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -148,8 +145,6 @@ class AttemptSandbox(BaseModel):
     Attributes:
         key: The agent's group's key in the server's ``OwnedSandboxes``, unique to the attempt; a separate verifier's
             group is ``verifier_key``.
-        lend_to_agent: The group starts at seed and the agent borrows it for its turn: the task has tools or sidecars,
-            or the agent cannot run its loop without a sandbox.
         verifier_mode: Where ``/verify`` runs, as the Resources Server declared it (``VerifierMode``).
         group: What the Resources Server declared at seed, if anything.
         image: The main container's image: the declared one, or else ``sandbox_config.image``.
@@ -159,7 +154,6 @@ class AttemptSandbox(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str
-    lend_to_agent: bool = False
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
     image: str
