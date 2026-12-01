@@ -58,6 +58,7 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
     class FailingAgent(_Agent):
         def _interruptible_api_call(self, api_kwargs):
             self.request_headers = api_kwargs["extra_headers"]
+            self.request_metadata = api_kwargs["metadata"]
             raise RuntimeError("HTTP 400: rejected")
 
     agent = FailingAgent()
@@ -66,14 +67,15 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
     if child_call:
         caller = FailingAgent()
         agent._active_children.append(caller)
-    api_kwargs = {"extra_headers": headers}
+    api_kwargs = {"extra_headers": headers, "metadata": {"trace_id": "episode"}}
 
     with pytest.raises(RuntimeError, match="HTTP 400"):
         caller._interruptible_api_call(api_kwargs=api_kwargs)
 
     invocation_id = "root.child-1" if child_call else "root"
     assert caller.request_headers == {**(headers or {}), "x-session-id": invocation_id}
-    assert api_kwargs == {"extra_headers": headers}
+    assert caller.request_metadata == {"trace_id": "episode", "ng_capture_parent_resolution": "source_history"}
+    assert api_kwargs == {"extra_headers": headers, "metadata": {"trace_id": "episode"}}
     invocation = next(
         item for item in observer.finish(None, None)["invocations"] if item["invocation_id"] == invocation_id
     )
@@ -259,3 +261,27 @@ def test_sample_contribution_requires_final_transcript_witness_in_order(order, e
     )
     assert [sample["contributed_to_history"] for sample in observed["sampled_responses"]] == expected
     assert all(sample["invocation_id"] == "root" for sample in observed["sampled_responses"])
+
+
+def test_compression_requires_source_history_without_changing_inference_kwargs():
+    from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
+
+    received = []
+    compressor = SimpleNamespace(call_llm=lambda **kwargs: received.append(kwargs))
+    _install_summary_capture(compressor)
+    messages = [{"role": "user", "content": "Summarize"}]
+    extra_body = {"metadata": {"trace_id": "summary"}, "other_setting": 17}
+    kwargs = {"task": "compression", "messages": messages, "temperature": 0.3, "extra_body": extra_body}
+    compressor.call_llm(**kwargs)
+    assert received == [
+        {
+            **kwargs,
+            "extra_body": {
+                **extra_body,
+                "metadata": {"trace_id": "summary", "ng_capture_parent_resolution": "source_history"},
+            },
+        }
+    ]
+    assert extra_body == {"metadata": {"trace_id": "summary"}, "other_setting": 17}
+    compressor.call_llm(task="other", messages=messages)
+    assert received[-1] == {"task": "other", "messages": messages}

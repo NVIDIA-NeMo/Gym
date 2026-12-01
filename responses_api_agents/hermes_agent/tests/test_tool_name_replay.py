@@ -134,6 +134,9 @@ def test_repaired_tool_matches_pinned_history_and_keeps_sample_separate(tmp_path
         marker.unlink()
         assert output["result"]["completed"]
         assert len(model.requests) == 2
+        assert all(
+            request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in model.requests
+        )
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
@@ -189,6 +192,9 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
             output = run(_payload(model.base_url, max_turns=3), tmp_path)
         assert output["result"]["completed"]
         assert len(model.requests) == 2
+        assert all(
+            request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in model.requests
+        )
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
@@ -233,6 +239,9 @@ def test_delegated_tool_repair_keeps_child_history_and_provenance_scoped(tmp_pat
             output = run(_payload(model.base_url, enabled_toolsets=["delegation", "terminal"], max_turns=4), tmp_path)
         assert output["result"]["completed"]
         assert len(model.requests) == 4
+        assert all(
+            request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in model.requests
+        )
         histories.append([request["messages"] for request in model.requests[1:3]])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))

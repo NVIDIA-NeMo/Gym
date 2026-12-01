@@ -125,6 +125,34 @@ def _set_aside_unlisted_reasoning_effort(request: Request, body: Dict[str, Any])
     return body
 
 
+def _consume_capture_parent_requirement(
+    body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming,
+) -> None:
+    """Validate and consume a harness's capture requirement before parent lookup."""
+    key = "ng_capture_parent_resolution"
+    metadata = body.metadata
+    if not metadata or key not in metadata:
+        return
+    if metadata[key] != "source_history":
+        raise HTTPException(
+            status_code=422,
+            detail="metadata.ng_capture_parent_resolution supports only 'source_history'.",
+        )
+    context = current_capture_context()
+    if context is not None and context.parent_resolution_mode != "source_history":
+        raise HTTPException(
+            status_code=422,
+            detail="This harness requires token_id_capture.parent_resolution='source_history' to preserve "
+            "its actual rewritten model history. Use forest training with the harness's explicit "
+            "sampled-call selection policy; single-chain segment capture cannot represent these rewrites.",
+        )
+    remaining = {name: value for name, value in metadata.items() if name != key}
+    body.metadata = remaining or None
+    if not remaining:
+        # Omitting an internal-only metadata object preserves the original backend request shape.
+        body.model_fields_set.discard("metadata")
+
+
 def _log_unhandled_engine_error(request: Request, status: int, body: str, route: str) -> None:
     """Log an engine answer the server does not handle, once, before it is re-raised.
 
@@ -1085,6 +1113,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     def _validate_capture_request(
         self, body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> None:
+        _consume_capture_parent_requirement(body)
         context = current_capture_context()
         if context is None or context.parent_resolution_mode != "source_history":
             return
@@ -1459,6 +1488,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
+        _consume_capture_parent_requirement(body)
         if self.config.is_responses_native:
             return await self._responses_native(request, body)
 
@@ -2066,6 +2096,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def chat_completions(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()
     ) -> NeMoGymChatCompletion:
+        _consume_capture_parent_requirement(body)
         if self.config.use_completions_api:
             return await self._chat_completions_via_completions_api(request, body)
 

@@ -188,9 +188,12 @@ artifact keeps the original response and token arrays in `result.sampled_respons
 `hermes_sampled_responses` carries token-free provenance and the final transcript witness. Rewritten assistant rows
 do not carry the sampled response's token arrays.
 
-The strict `nemo_gym.models.token_capture.select_hermes_sampled_calls` selection policy validates that provenance
+The strict `nemo_gym.models.token_capture:select_hermes_sampled_calls` selection policy validates that provenance
 against captured calls and the actual invocation conversations. It requires forest capture with `source_history`
-parent resolution. Each selected response remains a whole sampled response, including calls Hermes suppresses;
+parent resolution. Every policy and compression call declares `ng_capture_parent_resolution: source_history`
+in request metadata; the vLLM Model Server consumes this bookkeeping field and rejects external fingerprint
+capture with HTTP 422 before inference. Evaluation without token capture remains available. Each selected
+response remains a whole sampled response, including calls Hermes suppresses;
 the later repaired prompt starts a separate text root. The default returned-history policy deliberately rejects a
 rewritten response. Segment training cannot retain both the rewritten prompt and earlier sampled tokens with the
 current reassembler; these cases are unsupported and must not be presented as complete segment training.
