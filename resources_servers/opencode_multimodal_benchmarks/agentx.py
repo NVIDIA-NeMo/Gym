@@ -12,6 +12,7 @@ from pydantic import Field
 from nemo_gym.server_runtime import observe_llm_judge_grading, observe_programmatic_grading
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import JudgeError, record_parsed_judge_verdict
+from resources_servers.opencode_multimodal_benchmarks.agentx_exa_cache import AgentXExaCache, AgentXExaCacheConfig
 from resources_servers.opencode_multimodal_benchmarks.app import (
     VisualBenchmarksConfig,
     VisualBenchmarksServer,
@@ -95,6 +96,7 @@ VERIFIER_FIXTURE = agentx_fixture()
 
 
 class AgentXConfig(VisualBenchmarksConfig):
+    exa_search_cache: AgentXExaCacheConfig | None = None
     judge_max_tokens: int = Field(default=4096, gt=0)
     judge_concurrency: int = Field(default=4, gt=0)
     judge_timeout: float = Field(default=300, gt=0)
@@ -107,6 +109,13 @@ class AgentXVerifyResponse(VisualVerifyResponse):
 
 class AgentXServer(VisualBenchmarksServer):
     config: AgentXConfig
+
+    def setup_webserver(self):
+        app = super().setup_webserver()
+        if self.config.exa_search_cache is not None:
+            proxy = AgentXExaCache(self.config.exa_search_cache)
+            app.post("/agentx_exa_cache")(proxy.call)
+        return app
 
     async def verify(self, body: VisualVerifyRequest) -> AgentXVerifyResponse:
         task = body.verifier_metadata

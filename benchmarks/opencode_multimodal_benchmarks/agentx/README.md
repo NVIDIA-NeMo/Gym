@@ -103,6 +103,42 @@ Bash and Python retain the sandbox's existing network access as well. Denying a
 web tool prevents its use; it does not change sandbox egress. Record
 both the network policy and tool settings with the score.
 
+### Optional Exa search cache
+
+Add [`search_cache.yaml`](search_cache.yaml) **after** `config.yaml` or
+`training.yaml` in your run's `config_paths`. Set `AGENTX_EXA_CACHE_ROOT` to a
+persistent directory on the Gym server; workers can share this directory.
+Set `EXA_API_KEY` for authenticated Exa usage, or leave it unset for Exa's
+rate-limited keyless service. This overlay reads the key on the Gym server;
+it does not forward the key into the sandbox.
+
+```yaml
+config_paths:
+- benchmarks/opencode_multimodal_benchmarks/agentx/config.yaml
+- benchmarks/opencode_multimodal_benchmarks/agentx/search_cache.yaml
+# Supply the policy model and sandbox provider as for an ordinary Agent-X run.
+```
+
+The overlay stages an Agent-X plugin that routes `websearch` through the Agent-X
+server's `/agentx_exa_cache` endpoint. The server must advertise an address the
+sandbox can reach; the overlay enables absolute addresses for model and resources
+servers. It preserves the web filter, search arguments and defaults, and HTTP 429
+failure handling. `webfetch` and shell retrieval are unchanged and are not cached.
+
+The implementation reuses `opencode_search`'s atomic disk cache in an
+`agentx-exa-v1` subdirectory. Keys include the upstream endpoint and every search
+argument; there are no fuzzy matches, cross-provider substitutions, or imports
+of older query-only caches. Successful provider results are stored before
+filtering, and the existing Agent-X filter checks every result, including cache
+hits. Failed searches are not cached; a disk-cache error falls back to Exa.
+Simultaneous cold misses can still make separate upstream calls.
+
+Entries persist until removed; use a fresh cache directory when fresh web results
+are required. Record the cache's enabled state and directory/version with each
+evaluation. The plugin logs `hit` or `miss` without logging keys, queries or page
+contents. This is opt-in for both evaluation and training and changes no default
+for other benchmarks.
+
 The pairing also loads the benchmark-local
 [`web_filter.yaml`](web_filter.yaml)
 overlay. Its JavaScript and JSON policy are staged with the existing

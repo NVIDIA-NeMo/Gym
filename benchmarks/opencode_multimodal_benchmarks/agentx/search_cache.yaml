@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Add AFTER the Agent-X evaluation or training preset. No changes to uncached runs.
+# The resources server must advertise an address reachable from the sandbox.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+opencode_multimodal_benchmarks:
+  resources_servers:
+    opencode_multimodal_benchmarks:
+      exa_search_cache:
+        root: ${oc.env:AGENTX_EXA_CACHE_ROOT}
+        api_key: ${oc.env:EXA_API_KEY,""}
+visual_agent:
+  responses_api_agents:
+    opencode_agent:
+      plugins:
+      - /opt/nemo-gym/web-filter.mjs
+      - /opt/nemo-gym/agentx-exa-cache.mjs
+      sandbox_config:
+        env:
+          AGENTX_EXA_CACHE_URL: http://${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.host}:${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.port}/agentx_exa_cache
+        files:
+          /opt/nemo-gym/agentx-exa-cache.mjs: |
+            // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+            // SPDX-License-Identifier: Apache-2.0
+            // Only WebSearch transport changes. Agent-X's normal before/after filter still runs.
+            export default async function searchCache() {
+              const endpoint = process.env.AGENTX_EXA_CACHE_URL;
+              if (!endpoint) throw new Error("AGENTX_EXA_CACHE_URL is required");
+              return {
+                // Raw plugin argument schemas otherwise mark every field as required in OpenCode 1.17.11.
+                "tool.definition": async (input, output) => {
+                  if (input.toolID === "websearch") output.jsonSchema = {...output.jsonSchema, required: ["query"]};
+                },
+                tool: {
+                  websearch: {
+                    description: "Search the web using Exa and get relevant content. Use for current information beyond your knowledge cutoff. " +
+                      "Supports live crawling (fallback or preferred), search types (auto, fast or deep), and configurable result count and context length. " +
+                      "The current year is " + new Date().getFullYear() + ". Use this year when searching for recent information or current events.",
+                    args: {
+                      query: {type: "string", description: "Websearch query"},
+                      numResults: {type: "number", description: "Number of search results (default: 8)"},
+                      livecrawl: {type: "string", enum: ["fallback", "preferred"], description: "Live crawl mode (default: fallback)"},
+                      type: {type: "string", enum: ["auto", "fast", "deep"], description: "Search type (default: auto)"},
+                      contextMaxCharacters: {type: "number", description: "Maximum context characters (default: 10000)"},
+                    },
+                    async execute(args, ctx) {
+                      const title = 'Exa Web Search: ' + args.query;
+                      await ctx.ask?.({permission: "websearch", patterns: [args.query], always: ["*"], metadata: {provider: "exa"}});
+                      const body = {
+                        jsonrpc: "2.0", id: 1, method: "tools/call",
+                        params: {name: "web_search_exa", arguments: {
+                          query: args.query,
+                          numResults: args.numResults || 8,
+                          livecrawl: args.livecrawl || "fallback",
+                          type: args.type || "auto",
+                          ...(args.contextMaxCharacters === undefined ? {} : {contextMaxCharacters: args.contextMaxCharacters}),
+                        }},
+                      };
+                      const signal = AbortSignal.any([AbortSignal.timeout(30000), ...(ctx.abort ? [ctx.abort] : [])]);
+                      const response = await fetch(endpoint, {
+                        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body), signal,
+                      });
+                      if (!response.ok) {
+                        // Retain the native 429 error shape used by the existing training exemption.
+                        throw new Error("StatusCode: non 2xx status code (" + response.status + " POST https://mcp.exa.ai/mcp)");
+                      }
+                      const reply = await response.json();
+                      if (reply.error || reply.result?.isError) throw new Error("Exa search failed");
+                      const text = reply.result?.content?.find(item => item.type === "text")?.text;
+                      if (typeof text !== "string") throw new Error("Exa returned no usable search result");
+                      const state = response.headers.get("X-AgentX-Exa-Cache");
+                      process.stderr.write("[agentx-exa-cache] " + (state === "hit" ? "hit" : "miss") + "\n");
+                      return {
+                        title, metadata: {provider: "exa"},
+                        output: text || "No search results found. Please try a different query.",
+                      };
+                    },
+                  },
+                },
+              };
+            }
