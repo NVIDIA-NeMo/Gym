@@ -54,9 +54,11 @@ osworld_nano_omni_agent:
           image_boundary_s: 3
         assistant_history_replay: raw_full
         legacy_response_parser: true
-        # One sample per step: an unparseable or truncated reply ends the episode
-        # in FAIL and is trained with the episode reward.
-        parse_retries: 1
+        # One sample per step in training: an unparseable or truncated reply
+        # ends the episode in FAIL and is trained with the episode reward.
+        # Eval configs override OSWORLD_PARSE_RETRIES (e.g. 8) and
+        # OSWORLD_CONTEXT_PROMPT_TOKEN_LIMIT (e.g. null).
+        parse_retries: ${oc.decode:${oc.env:OSWORLD_PARSE_RETRIES,1}}
         validate_python_syntax: false
         unterminated_episode_policy: fail
         train_invalid_terminal_call: true

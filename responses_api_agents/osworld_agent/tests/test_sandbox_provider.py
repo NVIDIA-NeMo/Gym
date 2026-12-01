@@ -841,3 +841,91 @@ def test_a_snapshot_that_never_becomes_ready_is_deleted(tmp_path, monkeypatch) -
     with pytest.raises(TimeoutError, match="not ready"):
         provider.snapshot(name="osworld-group-a")
     assert sandbox_provider.deleted == ["snap-1"]
+
+
+class _E2BFakeSandbox(FakeSandbox):
+    def endpoint(self, port: int) -> SandboxEndpoint:
+        if port == osworld_sandbox.OSWORLD_SLIM_VNC_PORT:
+            return super().endpoint(osworld_sandbox.OSWORLD_DOCKER_VNC_PORT)
+        return super().endpoint(port)
+
+
+def test_start_emulator_applies_osworld_v2_compat_and_save_config_on_fresh_boot(monkeypatch) -> None:
+    _E2BFakeSandbox.instances.clear()
+    monkeypatch.setattr(osworld_sandbox, "Sandbox", _E2BFakeSandbox)
+    executed: list[str] = []
+
+    provider = osworld_sandbox.GymSandboxDesktopProvider(
+        {"e2b": {"api_key": "test"}},
+        {"image": "osworld-v2"},
+    )
+    monkeypatch.setattr(provider, "_wait_for_vm_ready", lambda *_args: None)
+    monkeypatch.setattr(
+        provider,
+        "_guest_execute",
+        lambda _host, _port, cmd: (executed.append(cmd), {"returncode": 0, "output": "ok"})[1],
+    )
+
+    provider.start_emulator("agentenv-template-managed", headless=True, os_type="Ubuntu")
+    assert len(executed) == 2
+    assert "dl.google.com/linux/chrome/deb" in executed[0]
+    assert "update-desktop-database" in executed[0]
+    assert "WarnAlienFormat" in executed[1]
+    provider.stop_emulator("agentenv-template-managed")
+
+
+def test_start_emulator_skips_osworld_v2_compat_on_v1_and_on_snapshot(monkeypatch) -> None:
+    _E2BFakeSandbox.instances.clear()
+    monkeypatch.setattr(osworld_sandbox, "Sandbox", _E2BFakeSandbox)
+    executed: list[str] = []
+
+    provider_v1 = osworld_sandbox.GymSandboxDesktopProvider(
+        {"e2b": {"api_key": "test"}},
+        {"image": "osworld-v1"},
+    )
+    monkeypatch.setattr(provider_v1, "_wait_for_vm_ready", lambda *_args: None)
+    monkeypatch.setattr(
+        provider_v1,
+        "_guest_execute",
+        lambda _host, _port, cmd: (executed.append(cmd), {"returncode": 0})[1],
+    )
+    provider_v1.start_emulator("agentenv-template-managed", headless=True, os_type="Ubuntu")
+    assert len(executed) == 1
+    assert "WarnAlienFormat" in executed[0]
+    provider_v1.stop_emulator("agentenv-template-managed")
+
+    executed.clear()
+    provider_child = osworld_sandbox.GymSandboxDesktopProvider(
+        {"e2b": {"api_key": "test"}},
+        {"image": "osworld-v2"},
+        snapshot_id="snap-1",
+    )
+    monkeypatch.setattr(provider_child, "_wait_for_vm_ready", lambda *_args: None)
+    monkeypatch.setattr(
+        provider_child,
+        "_guest_execute",
+        lambda _host, _port, cmd: (executed.append(cmd), {"returncode": 0})[1],
+    )
+    provider_child.start_emulator("agentenv-template-managed", headless=True, os_type="Ubuntu")
+    assert executed == []
+    provider_child.stop_emulator("agentenv-template-managed")
+
+
+def test_start_emulator_raises_when_osworld_v2_compat_fails(monkeypatch) -> None:
+    _E2BFakeSandbox.instances.clear()
+    monkeypatch.setattr(osworld_sandbox, "Sandbox", _E2BFakeSandbox)
+
+    provider = osworld_sandbox.GymSandboxDesktopProvider(
+        {"e2b": {"api_key": "test"}},
+        {"provider_options": {"template": "osworld-v2"}},
+    )
+    monkeypatch.setattr(provider, "_wait_for_vm_ready", lambda *_args: None)
+    monkeypatch.setattr(
+        provider,
+        "_guest_execute",
+        lambda _host, _port, _cmd: {"returncode": 1, "error": "sudo failed"},
+    )
+
+    with pytest.raises(RuntimeError, match="osworld-v2 compatibility setup failed"):
+        provider.start_emulator("agentenv-template-managed", headless=True, os_type="Ubuntu")
+    assert _E2BFakeSandbox.instances[-1].stopped == 1

@@ -55,6 +55,53 @@ OSWORLD_RUN_ID_LABEL = "nemo-gym.run-id"
 OPENSANDBOX_POOL_VM_PATH = "opensandbox-pool-managed"
 AGENTENV_TEMPLATE_VM_PATH = "agentenv-template-managed"
 
+# The AgentEnv `osworld-v2` snapshot is older than the current external Chrome
+# repository key and contains two Chrome apt sources. Disable only the stale
+# duplicate; the `chrome-stable/deb` source remains enabled. The snapshot also
+# runs task setup as the desktop user, while bare `update-desktop-database`
+# attempts to update read-only system directories. Route that no-argument user
+# invocation to the per-user applications directory. Both repairs happen before
+# official task setup and are restricted to this one immutable template.
+_AGENTENV_OSWORLD_V2_COMPAT_SCRIPT = r"""
+set -eu
+for source_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+  [ -f "$source_file" ] || continue
+  if grep -q 'https://dl.google.com/linux/chrome/deb' "$source_file"; then
+    echo password | sudo -S sed -i \
+      '\|https://dl.google.com/linux/chrome/deb|{ /^[[:space:]]*#/! s|^|# nemo-gym disabled stale duplicate: |; }' \
+      "$source_file"
+  fi
+done
+wrapper="$(mktemp)"
+cat >"$wrapper" <<'EOF'
+#!/bin/sh
+if [ "$#" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+  target="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$target"
+  exec /usr/bin/update-desktop-database "$target"
+fi
+exec /usr/bin/update-desktop-database "$@"
+EOF
+echo password | sudo -S install -m 0755 "$wrapper" /usr/local/bin/update-desktop-database
+rm -f "$wrapper"
+echo AGENTENV_OSWORLD_V2_COMPAT_READY
+"""
+
+# Disable LibreOffice's "Keep Current Format?" alien-format warning so evaluator
+# postconfig ctrl+s saves xlsx silently instead of blocking on a modal dialog.
+_SAVE_CONFIG_SCRIPT = (
+    "export DISPLAY=:0; "
+    "XCU=$HOME/.config/libreoffice/4/user/registrymodifications.xcu; "
+    'mkdir -p "$(dirname "$XCU")"; '
+    "[ -f \"$XCU\" ] || printf '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n"
+    "<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\">\\n</oor:items>\\n' > \"$XCU\"; "
+    'grep -q WarnAlienFormat "$XCU" || sed -i '
+    '\'s#</oor:items>#<item oor:path="/org.openoffice.Office.Common/Save/Document">'
+    '<prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>'
+    "</oor:items>#' \"$XCU\"; "
+    "pkill -x soffice.bin 2>/dev/null; pkill -f 'oosplash' 2>/dev/null; echo SAVE_CONFIG_DONE"
+)
+
 
 def _resolve_pool_vm_path(sandbox_provider: Mapping[str, Any], path_to_vm: Any) -> Any:
     """Return a sentinel when the guest image is owned server-side.
@@ -437,6 +484,45 @@ class GymSandboxDesktopProvider:
             body_head=last_body.decode("utf-8", errors="replace"),
         )
 
+    def _agentenv_template_name(self) -> str:
+        if self._sandbox_provider_name != "e2b":
+            return ""
+        provider_options = self._sandbox_spec.get("provider_options") or {}
+        return str(provider_options.get("template") or self._sandbox_spec.get("image") or "").strip()
+
+    def _guest_execute(self, host: str, server_port: int, command: str) -> dict[str, Any]:
+        url = f"{_http_origin(host, server_port)}/execute"
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(
+                url,
+                json={"command": command, "shell": True},
+                timeout=(5.0, 60.0),
+            )
+            response.raise_for_status()
+            try:
+                payload = response.json()
+                return payload if isinstance(payload, dict) else {"output": response.text}
+            except ValueError:
+                return {"output": response.text}
+
+    def _prepare_guest_after_boot(self, host: str, server_port: int) -> None:
+        """Apply boot-image drift repairs and silent LibreOffice save config once on fresh boot."""
+        if self._agentenv_template_name() == "osworld-v2":
+            result = self._guest_execute(host, server_port, _AGENTENV_OSWORLD_V2_COMPAT_SCRIPT)
+            returncode = result.get("returncode", result.get("exit_code", 0))
+            if returncode not in (None, 0):
+                raise RuntimeError(
+                    f"AgentEnv osworld-v2 compatibility setup failed with return code {returncode}: {result!r}"
+                )
+            LOG.info("AgentEnv osworld-v2 compatibility setup applied")
+
+        try:
+            result = self._guest_execute(host, server_port, _SAVE_CONFIG_SCRIPT)
+            LOG.info("Save-config applied (WarnAlienFormat off): %r", str(result)[:80])
+        except Exception as exc:  # noqa: BLE001 - best-effort; never fail fresh startup
+            LOG.warning("Could not apply save-config (proceeding): %r", exc)
+
     def start_emulator(self, path_to_vm: str, headless: bool, os_type: str) -> None:
         if self._sandbox is not None:
             raise RuntimeError("OSWorld Gym Sandbox emulator is already running")
@@ -447,6 +533,8 @@ class GymSandboxDesktopProvider:
             sandbox.start(self._build_spec(path_to_vm, headless=headless, os_type=os_type), snapshot_id=snapshot_id)
             host, ports = self._resolve_service_endpoints(sandbox)
             self._wait_for_vm_ready(sandbox, host, ports[OSWORLD_SERVER_PORT])
+            if snapshot_id is None:
+                self._prepare_guest_after_boot(host, ports[OSWORLD_SERVER_PORT])
         except BaseException as startup_error:
             # Log before cleaning up. `Sandbox.stop()` waits on the sync loop for
             # SYNC_OPERATION_TIMEOUT_S, an hour by default, and the raise below

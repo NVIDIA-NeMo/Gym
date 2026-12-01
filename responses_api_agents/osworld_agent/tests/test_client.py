@@ -1718,15 +1718,33 @@ def test_stage_setup_cache_links_task_artifacts_without_patching_osworld(monkeyp
 
 def test_sanitize_setup_task_config_avoids_pkill_self_match_without_mutation() -> None:
     command = "pkill -f 'http.server 8539'; rm -rf /home/user/crosstown && mkdir -p /home/user/crosstown"
-    task_config = {"config": [{"parameters": {"command": command}}]}
+    task_config = {
+        "config": [{"parameters": {"command": command}}],
+        "evaluator": {
+            "postconfig": [
+                {
+                    "type": "execute",
+                    "parameters": {
+                        "command": ["/bin/bash", "-c", "killall gnome-terminal-server"],
+                        "expected_returncodes": [0, 1],
+                    },
+                }
+            ]
+        },
+    }
 
     sanitized = osworld_client._sanitize_setup_task_config(task_config)
 
     assert task_config["config"][0]["parameters"]["command"] == command
     assert sanitized["config"][0]["parameters"]["command"] == (
-        "pkill -f '[h]ttp.server 8539' 2>/dev/null || true; "
+        "pkill -f '(^|/)python3? -m http[.]server 8539( |$)' 2>/dev/null || true; "
         "rm -rf /home/user/crosstown && mkdir -p /home/user/crosstown"
     )
+    assert sanitized["evaluator"]["postconfig"][0]["parameters"]["command"] == [
+        "/bin/bash",
+        "-c",
+        "nohup setsid /bin/sh -c 'sleep 0.5; pkill -x gnome-terminal-server 2>/dev/null || true' >/dev/null 2>&1 </dev/null &",
+    ]
 
 
 def test_stage_setup_cache_does_not_link_evaluator_outputs(monkeypatch, tmp_path: Path) -> None:
@@ -1899,6 +1917,41 @@ def test_chrome_setup_cdp_patch_preserves_newer_upstream_implementation(monkeypa
 
     assert controller_class._chrome_open_tabs_setup is open_tabs
     assert controller_class._chrome_close_tabs_setup is close_tabs
+
+
+def test_evaluate_osworld_env_centers_pointer_before_evaluate() -> None:
+    events: list[str] = []
+
+    class FakeSetupController:
+        def _execute_setup(self, command, shell: bool = False):
+            assert shell is True
+            assert "pyautogui.FAILSAFE=False" in command
+            events.append("center_pointer")
+            return {"returncode": 0}
+
+    class FakeEnv:
+        setup_controller = FakeSetupController()
+
+        def evaluate(self) -> float:
+            events.append("evaluate")
+            return 1.0
+
+    assert osworld_client._evaluate_osworld_env(FakeEnv(), osworld_client.LOG, disable_gpu=False) == 1.0
+    assert events == ["center_pointer", "evaluate"]
+
+
+def test_evaluate_osworld_env_proceeds_when_center_pointer_fails() -> None:
+    class FailingSetupController:
+        def _execute_setup(self, command, shell: bool = False):
+            raise RuntimeError("guest busy")
+
+    class FakeEnv:
+        setup_controller = FailingSetupController()
+
+        def evaluate(self) -> float:
+            return 0.75
+
+    assert osworld_client._evaluate_osworld_env(FakeEnv(), osworld_client.LOG, disable_gpu=False) == 0.75
 
 
 def test_docker_port_lock_timeout_is_configurable(monkeypatch) -> None:

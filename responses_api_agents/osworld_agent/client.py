@@ -402,18 +402,163 @@ def _readonly_task_cache_names(task_config: Mapping[str, Any]) -> List[str]:
     return list(dict.fromkeys(names))
 
 
+_PKILL_F_PATTERN = re.compile(
+    r"(?P<prefix>\bpkill(?:\s+-[A-Za-z0-9]+)*\s+-f\s+)"
+    r"(?P<quote>['\"]?)(?P<pattern>[^\s;'\"\n]+)(?P=quote)"
+)
+_HTTP_SERVER_PKILL_PATTERN = re.compile(
+    r"\bpkill\s+-f\s+(['\"])http(?:\[\.\]|\.)server\s+"
+    r"(?P<port>\d+)\1(?:\s+2>/dev/null)?(?:\s*\|\|\s*true)?"
+)
+_THUNDERBIRD_PKILL_REPLACEMENTS = (
+    (
+        "pkill -TERM -f thunderbird || true",
+        "for name in thunderbird thunderbird-bin thunderbird-esr; "
+        'do pkill -TERM -x "$name" || true; done',
+    ),
+    (
+        "pkill -f thunderbird || true",
+        "for name in thunderbird thunderbird-bin thunderbird-esr; "
+        'do pkill -x "$name" || true; done',
+    ),
+    (
+        "pkill -TERM -f thunderbird",
+        "for name in thunderbird thunderbird-bin thunderbird-esr; "
+        'do pkill -TERM -x "$name" || true; done',
+    ),
+    (
+        "pkill -f thunderbird",
+        "for name in thunderbird thunderbird-bin thunderbird-esr; "
+        'do pkill -x "$name" || true; done',
+    ),
+)
+
+# An agent can legitimately finish with the cursor at (0, 0). Evaluator
+# postconfig commands commonly invoke pyautogui next (for example, ctrl+s),
+# whose default fail-safe then aborts the evaluator and converts a valid
+# trajectory to reward zero. Reset the pointer immediately before evaluation.
+_CENTER_POINTER_SCRIPT = (
+    'python3 -c "import pyautogui; pyautogui.FAILSAFE=False; '
+    'width, height = pyautogui.size(); pyautogui.moveTo(width // 2, height // 2)"'
+)
+
+
+def _guard_pkill_f_self_match(match: re.Match[str]) -> str:
+    """Hide a process pattern from the setup shell's literal command line."""
+    pattern = match.group("pattern")
+    if re.search(r"\[[^\]]+\]", pattern):
+        return match.group(0)
+    first_alnum = next(
+        (index for index, character in enumerate(pattern) if character.isalnum()),
+        None,
+    )
+    if first_alnum is None:
+        return match.group(0)
+    guarded = pattern[:first_alnum] + f"[{pattern[first_alnum]}]" + pattern[first_alnum + 1 :]
+    return match.group("prefix") + match.group("quote") + guarded + match.group("quote")
+
+
+def _guard_http_server_pkill(match: re.Match[str]) -> str:
+    """Match only the server process, not a shell that starts it later."""
+    port = match.group("port")
+    return f"pkill -f '(^|/)python3? -m http[.]server {port}( |$)' 2>/dev/null || true"
+
+
+def _escape_invalid_python_string_newlines(source: str) -> str:
+    """Escape literal newlines inside non-triple-quoted Python strings."""
+    output: List[str] = []
+    quote: Optional[str] = None
+    triple_quoted = False
+    in_comment = False
+    index = 0
+    while index < len(source):
+        character = source[index]
+        if in_comment:
+            output.append(character)
+            if character == "\n":
+                in_comment = False
+            index += 1
+            continue
+        if quote is None:
+            if character == "#":
+                in_comment = True
+                output.append(character)
+                index += 1
+                continue
+            if character in {"'", '"'}:
+                quote = character
+                triple_quoted = source.startswith(character * 3, index)
+                delimiter_length = 3 if triple_quoted else 1
+                output.append(character * delimiter_length)
+                index += delimiter_length
+                continue
+            output.append(character)
+            index += 1
+            continue
+        if triple_quoted:
+            if source.startswith(quote * 3, index):
+                output.append(quote * 3)
+                index += 3
+                quote = None
+                triple_quoted = False
+            else:
+                output.append(character)
+                index += 1
+            continue
+        if character == "\\" and index + 1 < len(source):
+            output.extend((character, source[index + 1]))
+            index += 2
+            continue
+        if character == quote:
+            output.append(character)
+            quote = None
+            index += 1
+            continue
+        if character == "\n":
+            output.append("\\n")
+            index += 1
+            continue
+        output.append(character)
+        index += 1
+    return "".join(output)
+
+
 def _sanitize_setup_task_config(value: Any) -> Any:
-    """Prevent a known cleanup command from killing its own setup shell."""
+    """Make known task cleanup/postconfig commands portable and safe."""
 
     if isinstance(value, dict):
         return {key: _sanitize_setup_task_config(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_sanitize_setup_task_config(item) for item in value]
+        sanitized = [_sanitize_setup_task_config(item) for item in value]
+        if (
+            len(sanitized) >= 3
+            and isinstance(sanitized[0], str)
+            and os.path.basename(sanitized[0]) in {"python", "python3"}
+            and sanitized[1] == "-c"
+            and isinstance(sanitized[2], str)
+        ):
+            sanitized[2] = _escape_invalid_python_string_newlines(sanitized[2])
+        if sanitized == ["python3", "/home/user/.golden/volcano_registry.py", "8471"]:
+            return [
+                "/bin/sh",
+                "-c",
+                "if curl -fsS --max-time 2 http://127.0.0.1:8471/ "
+                "| grep -Fq 'Volcano Summit Registry'; then exit 0; fi; "
+                "exec python3 /home/user/.golden/volcano_registry.py 8471",
+            ]
+        return sanitized
     if isinstance(value, str):
-        return value.replace(
-            "pkill -f 'http.server 8539'",
-            "pkill -f '[h]ttp.server 8539' 2>/dev/null || true",
+        sanitized = value
+        for unsafe, safe in _THUNDERBIRD_PKILL_REPLACEMENTS:
+            sanitized = sanitized.replace(unsafe, safe)
+        sanitized = _HTTP_SERVER_PKILL_PATTERN.sub(_guard_http_server_pkill, sanitized)
+        sanitized = sanitized.replace(
+            "killall gnome-terminal-server",
+            "nohup setsid /bin/sh -c "
+            "'sleep 0.5; pkill -x gnome-terminal-server 2>/dev/null || true' "
+            ">/dev/null 2>&1 </dev/null &",
         )
+        return _PKILL_F_PATTERN.sub(_guard_pkill_f_self_match, sanitized)
     return value
 
 
@@ -1679,6 +1824,18 @@ def _setup_pointer_task_logger(
     return task_logger, handler
 
 
+def _center_pointer_before_evaluate(env: Any, eval_logger: logging.Logger) -> None:
+    """Move cursor off (0, 0) so evaluator pyautogui calls do not hit FAILSAFE."""
+    setup_controller = getattr(env, "setup_controller", None)
+    execute_setup = getattr(setup_controller, "_execute_setup", None)
+    if not callable(execute_setup):
+        return
+    try:
+        execute_setup(_CENTER_POINTER_SCRIPT, shell=True)
+    except Exception as exc:  # noqa: BLE001 - best-effort; never fail evaluation
+        eval_logger.warning("Could not center pointer before evaluate (proceeding): %r", exc)
+
+
 def _evaluate_osworld_env(
     env: Any,
     eval_logger: logging.Logger,
@@ -1691,6 +1848,7 @@ def _evaluate_osworld_env(
     inline evaluator does not reserve GPU memory needed by rollout workers.
     """
 
+    _center_pointer_before_evaluate(env, eval_logger)
     evaluate = env.evaluate
     original_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     easyocr_module: Optional[Any] = None
