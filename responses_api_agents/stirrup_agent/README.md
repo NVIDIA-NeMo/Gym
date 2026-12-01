@@ -67,7 +67,8 @@ code `context_length_exceeded` does not end the episode while Stirrup can still 
 With `model_sidecar` set, the policy model's Gym server runs in a sidecar container of the task sandbox and the runner
 calls the model there. The mapping requires `image`, a trusted image with Gym and the vLLM model server already
 installed. The sandbox provider must support sidecars and let the task reach the declared model port (19001 by
-default). A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already.
+default). A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already, as the GDPVal
+resources server does with `sandbox_config.sidecars` (see `resources_servers/gdpval/README.md`).
 
 Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. Set
 `upstream_base_url` for a separate, network-authorized endpoint that the sidecar can reach without the host's API

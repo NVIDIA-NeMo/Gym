@@ -198,6 +198,9 @@ gdpval_resources_server:
         image: ${oc.env:GDPVAL_SANDBOX_IMAGE,null}
         # Without a TTL the OpenSandbox SDK expires a sandbox 10 minutes after creation.
         ttl_s: 21600
+        # Egress of the task sandbox. inherit keeps the provider's default, which the agent needs to reach the task
+        # tools and, without a model sidecar, the model server. See resources_servers/gdpval/README.md.
+        network: inherit
         env:
           # execd otherwise waits 1 s after every command.
           EXECD_API_GRACE_SHUTDOWN: 50ms

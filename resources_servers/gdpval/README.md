@@ -49,8 +49,9 @@ search still returns its full set of results. Set `web_exclusions_fpath` to use 
 open, because the tasks need it for regulations, statistics and product documentation.
 
 This does not cover the sandbox: commands the agent runs there still reach the open internet, which is how
-that agent downloaded the files once it had found them. Gym's sandbox providers have no egress control, so
-block these hosts at the sandbox's network layer where the result must be trusted.
+that agent downloaded the files once it had found them. GDPVal applies no egress rule of its own (see
+[Sandbox network and sidecars](#sandbox-network-and-sidecars)), so block these hosts at the sandbox's network layer
+where the result must be trusted.
 
 ## Sandbox image
 
@@ -72,6 +73,30 @@ architecture your sandboxes run on; an arm64 build leaves out the pins in
 `containers/gdpval_aa_v2_arm64_exclusions.txt`. For a private registry, also set
 `sandbox_config.provider_options.image_auth: {username: ..., password: ...}`, and select the architecture with
 `sandbox_config.provider_options.platform: {os: linux, arch: arm64}` when it is not the provider's default.
+
+## Sandbox network and sidecars
+
+`sandbox_config.network` is the task sandbox's egress. The shipped config sets `inherit`, which keeps the provider's
+default egress: the agent calls the task tools from the sandbox, and the model server too unless a model sidecar
+serves it. GDPVal starts its sandboxes itself, so startup refuses a restricted rule here. A profile that limits
+egress through the provider's own `sandbox_config.provider_options` instead sets `network: null` beside them.
+
+`sandbox_config.sidecars` lists containers started with each task sandbox, as `SandboxSidecarSpec` mappings. An agent
+that borrows the sandbox and serves the model from a sidecar, such as Stirrup with `model_sidecar`, needs it declared
+here with the same name, image and port:
+
+```yaml
+gdpval_resources_server:
+  resources_servers:
+    gdpval:
+      sandbox_config:
+        sidecars:
+          - {name: gym-model, image: <image>, ports: [19001], resources: {cpu: 1, memory_mib: 2048}}
+gdpval_stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      model_sidecar: {image: <image>}
+```
 
 ## Office to PDF conversion
 
