@@ -20,6 +20,7 @@ The Responses API and Chat Completions types it sends and receives live in `nemo
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -435,6 +436,28 @@ async def alog_api_cost(endpoint: str, request: Dict[str, Any], headers: Any, bo
     if not os.environ.get(API_COST_LOG_ENV_VAR_NAME):
         return
     await asyncio.to_thread(log_api_cost, endpoint, request, headers, body)
+
+
+REPORTED_COST_HEADER = "x-litellm-response-cost"
+
+
+def with_reported_cost(body: Any, headers: Any) -> Any:
+    """Copy a cost the endpoint reports only in a response header (LiteLLM proxies) into ``usage.cost``.
+
+    A caller that reaches the endpoint through a Gym model server gets that server's headers, not the
+    endpoint's, so a header-only cost would stop here. A cost the body reports itself is kept.
+    """
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if not isinstance(usage, dict) or usage.get("cost") is not None:
+        return body
+    reported = next((v for k, v in dict(headers or {}).items() if k.lower() == REPORTED_COST_HEADER), None)
+    try:
+        cost = float(reported)
+    except (TypeError, ValueError):
+        return body
+    if not math.isfinite(cost) or cost < 0:
+        return body
+    return {**body, "usage": {**usage, "cost": cost}}
 
 
 class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
@@ -956,7 +979,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         await self._raise_for_status(response, request_kwargs)
         body = await self._read_response_json(response)
         await alog_api_cost("/chat/completions", kwargs, getattr(response, "headers", None), body)
-        return body
+        return with_reported_cost(body, getattr(response, "headers", None))
 
     async def create_completion(self, **kwargs):
         request_kwargs = dict(
