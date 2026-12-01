@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentSeedSessionRequest,
+    ModelSidecarConfig,
     SandboxPlatform,
     SandboxPythonRuntime,
     SandboxSession,
@@ -24,6 +25,7 @@ from nemo_gym.agents import (
     raises_agent_failure,
 )
 from nemo_gym.agents.utils import sandbox_python
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, TaskId
@@ -260,9 +262,20 @@ def test_a_failed_episode_still_closes_with_its_evidence(agent, client, root, mo
 
 
 @pytest.mark.parametrize(
-    ("model_url", "reachable"), [("http://127.0.0.1:8000", False), ("http://10.0.0.5:8000", True)]
+    ("model_url", "sidecar", "reachable"),
+    [
+        ("http://127.0.0.1:8000", False, False),
+        ("http://10.0.0.5:8000", False, True),
+        ("http://127.0.0.1:8000", True, True),
+    ],
+    ids=["loopback", "routable", "loopback with a model sidecar"],
 )
-def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(client, monkeypatch, model_url, reachable):
+def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(
+    agent, client, monkeypatch, model_url, sidecar, reachable
+):
+    if sidecar:
+        agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+
     class Remote:
         name = "opensandbox"
         aclose = AsyncMock()
@@ -671,3 +684,108 @@ def test_legacy_run_route_is_not_supported(client):
 
     assert response.status_code == 422
     assert "StirrupAgentWrapper does not implement /run" in response.json()["detail"]
+
+
+def test_a_model_sidecar_serves_the_runners_model_calls_and_stops_before_the_sandbox_is_released(
+    agent, client, root, monkeypatch
+):
+    agent.config.finish_tool_names = None
+    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    model = _finishing_model()
+    events = []
+    sidecar = ModelSidecar(
+        model.base_url.removesuffix("/v1"),
+        19000,
+        _EPISODE.capture_key,
+        AsyncMock(side_effect=lambda: events.append("shutdown")),
+    )
+    start = AsyncMock(return_value=sidecar)
+    monkeypatch.setattr(app, "start_model_sidecar", start)
+    # The host's model address does not answer, so only calls through the sidecar reach the model.
+    monkeypatch.setattr(
+        StirrupAgentWrapper,
+        "resolve_model_base_url",
+        lambda *_: f"http://policy.invalid/ng-rollout/{_EPISODE.capture_key}/v1",
+    )
+    disconnect = AsyncSandbox.disconnect
+
+    async def record_disconnect(self, **kwargs):
+        events.append("disconnect")
+        await disconnect(self, **kwargs)
+
+    monkeypatch.setattr(AsyncSandbox, "disconnect", record_disconnect)
+    try:
+        seeded = _seed(client, sandbox_access=_sandbox_access(str(root)))
+        response = _respond(client)
+        closed = _close(client)
+    finally:
+        model.close()
+
+    assert seeded.status_code == 200
+    assert start.await_args.kwargs["rollout_id"] == _EPISODE.capture_key
+    assert response.status_code == 200, response.text
+    assert len(model.requests) == 2
+    assert closed.json()["cleanup_confirmed"] is True
+    assert events == ["shutdown", "disconnect"]
+
+
+def test_a_sandbox_the_agent_starts_declares_the_model_sidecar(agent, monkeypatch):
+    agent.config.sandbox_provider = "sandbox"
+    agent.config.sandbox_config = {"sidecars": [{"name": "grader", "image": "test/grader"}]}
+    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    specs = []
+
+    class Started(Exception):
+        pass
+
+    async def start(self, spec):
+        specs.append(spec)
+        raise Started
+
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
+    monkeypatch.setattr(AsyncSandbox, "start", start)
+
+    with raises_agent_failure(Started):
+        _seed(TestClient(agent.setup_webserver()))
+
+    (spec,) = specs
+    assert [(sidecar.name, sidecar.image, sidecar.ports) for sidecar in spec.sidecars] == [
+        ("grader", "test/grader", ()),
+        ("gym-model", "test/gym:sidecar", (19001,)),
+    ]
+
+
+def test_a_model_sidecar_refuses_a_run_that_captures_training_tokens(agent, client):
+    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+
+    response = _seed(client, sandbox_access=_sandbox_access())
+
+    assert response.status_code == 422
+    assert "cannot export training-token capture" in response.json()["detail"]
+
+
+def test_a_failed_sidecar_shutdown_is_reported_and_a_close_retry_releases_the_sandbox(
+    agent, client, borrow, monkeypatch
+):
+    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    box, _ = borrow(lambda command: _ok())
+    monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", AsyncMock())
+    stop = AsyncMock(side_effect=[ModelSidecarError("Model sidecar shutdown failed (1)"), None])
+    sidecar = ModelSidecar("http://gym-model:19001", 19000, _EPISODE.capture_key, stop)
+    monkeypatch.setattr(app, "start_model_sidecar", AsyncMock(return_value=sidecar))
+    assert _seed(client, sandbox_access=_sandbox_access()).status_code == 200
+
+    pending = _close(client).json()
+    retried = _close(client).json()
+
+    assert (pending["cleanup_confirmed"], pending["cleanup_pending"]) == (False, True)
+    gap = pending["agent_observations"]["gaps"][-1]
+    assert (gap["code"], gap["detail"]) == (
+        "model_sidecar_shutdown_failed",
+        "ModelSidecarError: Model sidecar shutdown failed (1)",
+    )
+    assert retried["cleanup_confirmed"] is True
+    assert "cleanup_pending" not in retried
+    assert stop.await_count == 2
+    assert box.disconnected

@@ -30,8 +30,9 @@ supervisor. The runner builds Stirrup's messages from `responses_create_params.i
 - the request's `tools`, each posted to `{base_url}/{name}` with the session cookies. A 400 or 422 answer goes back to
   the model; any other error fails the episode. The tools named in `finish_tool_names` end the episode.
 
-The model server is reached directly from the sandbox, so its address must be reachable from there. The trajectory
-comes back as the response's output items; verification belongs to the resources server.
+The model server is reached directly from the sandbox, so its address must be reachable from there, unless a
+[model server sidecar](#model-server-sidecar) serves the model inside the sandbox. The trajectory comes back as the
+response's output items; verification belongs to the resources server.
 
 If the model server rejects a request as invalid (HTTP 400, 413 or 422, such as a context overflow), the episode ends
 there. The response carries the turns completed so far, with `status: failed`, an `error` and
@@ -57,8 +58,23 @@ code `context_length_exceeded` does not end the episode while Stirrup can still 
 | `sandbox_install_timeout_seconds` | `900` | Bound on building, uploading and installing the runtime at seed. |
 | `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
+| `model_sidecar` | `null` | Serve the policy model from a sidecar of the task sandbox; see [Model server sidecar](#model-server-sidecar). |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
 | `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
+
+### Model server sidecar
+
+With `model_sidecar` set, the policy model's Gym server runs in a sidecar container of the task sandbox and the runner
+calls the model there. The mapping requires `image`, a trusted image with Gym and the vLLM model server already
+installed. The sandbox provider must support sidecars and let the task reach the declared model port (19001 by
+default). A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already.
+
+Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. Set
+`upstream_base_url` for a separate, network-authorized endpoint that the sidecar can reach without the host's API
+key or default headers. With it unset, the sidecar uses the endpoint and credentials from the resolved model config.
+`max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and `session_close_timeout_seconds`, and a run that
+captures training tokens is refused because the sidecar cannot export them. The sidecar stops before the sandbox is
+released. A stop that fails is reported as a `model_sidecar_shutdown_failed` gap, and a close retry finishes it.
 
 ## Dynamic `max_completion_tokens` sizing
 
