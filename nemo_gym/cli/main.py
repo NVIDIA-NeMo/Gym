@@ -2703,6 +2703,12 @@ def _is_positional_hydra_override(token: str) -> bool:
         return False
 
 
+def _command_path(args: argparse.Namespace) -> str:
+    """The Gym-defined command words, such as `env start`, without the program name or any user input."""
+    prog = args._parser.prog.split()
+    return " ".join(prog[1:])
+
+
 def main() -> None:
     parser = build_parser()
     args, overrides = parser.parse_known_args()
@@ -2767,13 +2773,16 @@ def main() -> None:
         # any real command loads pydantic anyway via its config's model_validate.
         from pydantic import ValidationError
 
-        try:
-            if callable(command.target):
-                command.target(args, overrides)
-            else:
-                dispatch(command.target, overrides)
-        except ValidationError as exc:
-            _handle_pydantic_validation_error(exc, getattr(args, "_parser", parser))
+        from nemo_gym.client.usage_telemetry import cli_command_telemetry
+
+        with cli_command_telemetry(_command_path(args)):
+            try:
+                if callable(command.target):
+                    command.target(args, overrides)
+                else:
+                    dispatch(command.target, overrides)
+            except ValidationError as exc:
+                _handle_pydantic_validation_error(exc, getattr(args, "_parser", parser))
 
 
 __getattr__ = moved_names_getattr(__name__)
