@@ -34,6 +34,11 @@
       "pyonmttok"
     ]
   },
+  "resources_servers/finance_agent_v2": {
+    "override-dependencies": [
+      "model-library==0.1.25"
+    ]
+  },
   "resources_servers/gdpval": {
     "include-dependencies": [
       "cryptography"
@@ -87,6 +92,12 @@
   "resources_servers/toolsandbox": {
     "override-dependencies": [
       "pycountry"
+    ]
+  },
+  "resources_servers/visgym": {
+    "override-dependencies": [
+      "opencv-python-headless>=4.11",
+      "gprof2dot>=2025.4.14"
     ]
   },
   "resources_servers/vlm_eval_kit": {

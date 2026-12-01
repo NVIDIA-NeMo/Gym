@@ -12,7 +12,7 @@ import pytest
 _helpers = run_path(str(Path(__file__).resolve().parents[3] / "tests/helpers/swe_repo_task_checkpoints.py"))
 
 
-@pytest.mark.parametrize("scenario", _helpers["SCENARIOS"])
+@pytest.mark.parametrize("scenario", [*_helpers["SCENARIOS"], "restore_applies_the_restoring_job_s_egress_rule"])
 async def test_checkpoints(monkeypatch, tmp_path, scenario):
     # The seed reads HEAD: the patch is taken against the commit the agent starts from.
     await _helpers["check_repo_task_checkpoints"](

@@ -64,6 +64,7 @@ from nemo_gym.server_runtime import (
     lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from resources_servers.swebench.agent_network import AgentNetworkConfig
 from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup
 from resources_servers.swebench.patch_capture import (
     CaptureCommandError,
@@ -94,7 +95,7 @@ JVM_MIRROR_ENV = {
 }
 
 
-class SwemerUltraResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig):
+class SwemerUltraResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig, AgentNetworkConfig):
     is_verifying_golden_patch: bool = False
     # "worktree" (diff of the working tree) or "committed" (committed work only); see swebench/patch_capture.py.
     patch_capture_mode: PatchCaptureMode = "worktree"
@@ -176,6 +177,8 @@ class SwemerUltraResourcesServer(RepoTaskSessionResourcesServer):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        if self.config.enforce_agent_no_network:
+            self.config.check_agent_network_provider(get_global_config_dict())
         self._session_id_to_sandbox: dict[str, AsyncSandbox] = {}
 
     def _inputs(self, body: SwemerUltraInstanceRequest, patch: str) -> VerificationInputs:
@@ -228,7 +231,7 @@ class SwemerUltraResourcesServer(RepoTaskSessionResourcesServer):
                 "instance_id": body.instance_id[:63],
             },
             resources=sandbox_resources,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=self.config.sandbox_provider_options(provider_config, for_agent=session_id is not None),
         )
         if session_id is not None:
             # On the provider every task sandbox shares, and registered for the session and its checkpoints.

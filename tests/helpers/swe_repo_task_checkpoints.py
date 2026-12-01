@@ -52,6 +52,7 @@ SCENARIOS = [
     "conformance",
     "seed_keeps_what_the_capture_needs",
     "restored_verify_grades_the_saved_patch",
+    "restore_keeps_a_capture_the_sandbox_could_not_run",
     "fork_captures_against_the_saved_base",
     "agent_run_seed",
     "golden_patch_restart_only",
@@ -231,6 +232,38 @@ async def check_repo_task_checkpoints(
         assert again.json() == first.json(), "a verify after a restore replies as the one before the crash"
         assert len(captures(provider)) == 1, "the restored session grades the patch it captured before the crash"
         assert graded_patches() == [AGENT_SECTION, AGENT_SECTION]
+        assert provider.live() == []
+
+    elif scenario == "restore_keeps_a_capture_the_sandbox_could_not_run":
+
+        def unavailable(command: str) -> SandboxExecResult | None:
+            if "add -N ." in command:  # the capture, which the sandbox ends without an exit status
+                return SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type="timeout")
+            return git_results(command)
+
+        provider = FakeSnapshotProvider(unavailable)
+        config = checkpointing_config(tmp_path / "state")
+        async with http(make(provider, config)) as client:
+            await seed(client)
+            first = await client.post(
+                "/ng-rollout/r/verify", json=verify, headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
+            )
+            await checkpoint(client, commit)
+            cookies = dict(client.cookies)
+        assert first.status_code == 200, first.text
+        # An unavailable patch is no verdict, not an empty patch graded as a 0.
+        assert first.json()["mask_sample"] is True and first.json()["evaluation_completed"] is False
+        captured_before_the_crash = len(captures(provider))
+
+        async with http(make(provider, config)) as client:
+            client.cookies.update(cookies)
+            await checkpoint(client, restore)
+            again = await client.post("/ng-rollout/r-a1/verify", json=verify)
+        assert again.status_code == 200, again.text
+        for field in ("reward", "mask_sample", "evaluation_completed", "failure_kind"):
+            assert again.json().get(field) == first.json().get(field), field
+        assert len(captures(provider)) == captured_before_the_crash, "the restored session replays the saved capture"
+        assert graded_patches() == [], "a capture the sandbox could not run is never graded"
         assert provider.live() == []
 
     elif scenario == "fork_captures_against_the_saved_base":

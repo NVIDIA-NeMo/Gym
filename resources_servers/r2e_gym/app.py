@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from nemo_gym.agents import exec_idempotent
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
-from nemo_gym.core import SESSION_LOST
+from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -74,8 +74,10 @@ from resources_servers.r2e_gym.verification import (
     run_verification,
     verification_files,
 )
+from resources_servers.swebench.agent_network import AgentNetworkConfig
 from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup
 from resources_servers.swebench.patch_capture import (
+    CaptureCommandError,
     PatchCapture,
     PatchCaptureMode,
     capture_model_patch,
@@ -90,7 +92,7 @@ from resources_servers.swebench.repo_task_sessions import (
 )
 
 
-class R2EGymResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig):
+class R2EGymResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConfig, AgentNetworkConfig):
     is_verifying_golden_patch: bool = False
     # "worktree" (diff of the working tree) or "committed" (committed work only); see swebench/patch_capture.py.
     patch_capture_mode: PatchCaptureMode = "worktree"
@@ -162,6 +164,8 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        if self.config.enforce_agent_no_network:
+            self.config.check_agent_network_provider(get_global_config_dict())
         self._session_id_to_sandbox: dict[str, AsyncSandbox] = {}
 
     def _inputs(self, body: R2EGymInstanceRequest, patch: str) -> VerificationInputs:
@@ -207,7 +211,7 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
                 "language": body.language[:63],
             },
             resources=sandbox_resources,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
+            provider_options=self.config.sandbox_provider_options(provider_config, for_agent=session_id is not None),
         )
         if session_id is not None:
             # On the provider every task sandbox shares, and registered for the session and its checkpoints before
@@ -353,36 +357,32 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
         else:
 
             async def capture_or_fallback() -> dict[str, JsonValue]:
-                # Every failure grades the empty patch here, so no capture is saved as incomplete.
                 try:
                     return saved_capture(await self._extract_model_patch(session_id, REPO_DIRECTORY), None, False)
+                except CaptureCommandError as exc:
+                    # Git itself exiting non-zero can reflect a repository the agent damaged, so that keeps its
+                    # empty-patch grading. Execution the provider could not complete is the infrastructure's.
+                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
+                    error = f"Failed to extract model patch: {exc}"
+                    return saved_capture(PatchCapture.static("", mode, "none"), error, incomplete)
                 except Exception as exc:
                     error = f"Failed to extract model patch: {exc}"
-                    return saved_capture(PatchCapture.static("", mode, "none"), error, False)
+                    return saved_capture(PatchCapture.static("", mode, "none"), error, True)
 
             # The fallback is saved with the session too, so a retry after the task sandbox stopped grades it again.
             # Saved as a JSON value, so a checkpoint can export it.
-            capture, extraction_error, _ = loaded_capture(
+            capture, extraction_error, capture_incomplete = loaded_capture(
                 await self.capture_task_sandbox_patch(session_id, capture_or_fallback)
             )
             await self.stop_task_sandbox_after_capture(session_id)
+            if capture_incomplete:
+                # An unavailable patch is not evidence that the agent submitted an empty one.
+                return self._incomplete_response(body, extraction_error, capture)
 
         inputs = self._inputs(body, capture.patch)
         if not inputs.expected:
             # Without the expected statuses there is nothing to compare against; the row cannot be graded.
-            return self._response(
-                body,
-                reward=0.0,
-                evaluation_completed=False,
-                resolved=False,
-                patch_applied=False,
-                test_results=None,
-                test_output="",
-                error="row has no expected_output_json",
-                eval_sandbox_start_time_taken=0.0,
-                patch_verification_time_taken=0.0,
-                **capture.response_fields(self.config.include_model_patch_in_response),
-            )
+            return self._incomplete_response(body, "row has no expected_output_json", capture)
 
         log_dir = Path(__file__).parent / "logs" / body.instance_id
         files = verification_files(inputs)
@@ -418,19 +418,46 @@ class R2EGymResourcesServer(RepoTaskSessionResourcesServer):
                     flush=True,
                 )
 
+        error = extraction_error or result.error
         return self._response(
             body,
-            # An unresolved-but-completed run is a real 0. An incomplete run is also 0, but
-            # evaluation_completed distinguishes them so a broken row is not read as a hard task.
+            # An unresolved-but-completed run is a real 0. An incomplete run (no verdict) is masked, so a broken row
+            # or a verifier outage is not trained as a hard task.
             reward=1.0 if result.resolved else 0.0,
             evaluation_completed=result.completed,
+            **(
+                {"mask_sample": True, "failure_kind": VERIFIER_ERROR, "failure_reason": result.error or "No verdict"}
+                if not result.completed
+                else {}
+            ),
             resolved=result.resolved,
             patch_applied=result.patch_applied,
             test_results=result.test_results,
             test_output=result.test_output[-100_000:],
-            error=extraction_error or result.error,
+            error=error,
             eval_sandbox_start_time_taken=start_time_taken,
             patch_verification_time_taken=verification_time_taken,
+            **capture.response_fields(self.config.include_model_patch_in_response),
+        )
+
+    def _incomplete_response(
+        self, body: R2EGymVerifyRequest, reason: str, capture: PatchCapture
+    ) -> R2EGymVerifyResponse:
+        """A verification that produced no verdict: masked, so it is neither trained nor read as a hard task."""
+        return self._response(
+            body,
+            reward=0.0,
+            evaluation_completed=False,
+            mask_sample=True,
+            failure_kind=VERIFIER_ERROR,
+            failure_reason=reason,
+            resolved=False,
+            patch_applied=False,
+            test_results=None,
+            test_output="",
+            error=reason,
+            eval_sandbox_start_time_taken=0.0,
+            patch_verification_time_taken=0.0,
             **capture.response_fields(self.config.include_model_patch_in_response),
         )
 

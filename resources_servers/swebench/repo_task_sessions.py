@@ -18,10 +18,9 @@ The seed's reads of a new sandbox are retried: ``_pristine_untracked_files`` her
 A server starts its agent's sandbox with ``new_task_sandbox`` and sets ``task_model``; its config adds
 ``RepoTaskSessionFields``. Grading sandboxes are not session state: each grading run starts its own.
 
-When the server's config has ``AgentNetworkConfig`` (``agent_network.py``), the agent sandbox has an egress block.
-Its rule allows one host, the model server of the job that created the sandbox, and a checkpoint saves it with the
-sandbox. A restore therefore forks each sandbox with the rule of the job that restores it, whose model server may run
-on another host.
+The agent sandbox's egress block is ``AgentNetworkConfig`` (``agent_network.py``). Its rule allows one host, the
+model server of the job that created the sandbox, and a checkpoint saves it with the sandbox. A restore therefore
+forks each sandbox with the rule of the job that restores it, whose model server may run on another host.
 """
 
 import dataclasses
@@ -108,9 +107,8 @@ class RepoTaskSessionResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
         The saved rule allows the model server of the job that took the checkpoint. A job resubmitted on other
         nodes serves its model from another host, which that rule would block for the rest of the episode.
-        A server whose config has no ``AgentNetworkConfig`` puts no rule on its agent's sandbox.
         """
-        if getattr(self.config, "enforce_agent_no_network", False):
+        if self.config.enforce_agent_no_network:
             provider_config = resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())
             policy = self.config.sandbox_provider_options(provider_config, for_agent=True)["network_policy"]
             states = {session_id: _with_network_policy(state, policy) for session_id, state in states.items()}
