@@ -50,7 +50,7 @@ def test_persistence_exact_keys_expiry_and_images(tmp_path, monkeypatch):
     "mutation",
     [
         {"url": "file:///etc/passwd"},
-        {"url": "https://user:secret@example.org"},
+        {"url": "https://user:secret@example.org"},  # pragma: allowlist secret -- dummy credential-rejection fixture
         {"format": "pdf"},
         {"operation": "fetch"},
         {"result": RESULT | {"metadata": {"outputPath": "/tmp/other-task"}}},
