@@ -92,11 +92,14 @@ _DEFAULT_DENY_PROVIDERS = frozenset({"opensandbox", "e2b"})
 def public_network_options(provider_config: Mapping[str, Any], provider_options: Mapping[str, Any]) -> dict[str, Any]:
     """``provider_options`` for a sandbox whose task declares public internet access.
 
-    Where the provider ``provider_config`` names (a resolved block, ``{name: settings}``) would apply a restricted
-    default rule, an allow-by-default ``network_policy`` is added, so the task keeps the internet it declares.
-    Unchanged when the options already carry a policy, when the provider has no such default, and when its
-    ``create.network_rule`` is ``inherit`` or it has a ``create.network`` of its own: such a deployment already
-    leaves egress open, and may not accept a policy at all.
+    Where the provider ``provider_config`` names (a resolved block, ``{name: settings}``) would apply its default
+    rule, ``model_only``, an allow-by-default ``network_policy`` is added, so the task keeps the internet it declares.
+
+    The options are unchanged when they already carry a policy, when the provider has no such default, and whenever
+    the provider block makes its own choice of egress, which a task does not override: a ``create.network_rule``
+    other than ``model_only`` (``inherit`` already leaves egress open and may accept no policy at all; ``no_network``
+    and ``hosts_only`` are the operator's restriction), a ``create.allow_internet_access`` that is set, either way,
+    or a ``create.network`` of its own.
     """
     options = dict(provider_options)
     (name,) = provider_config
@@ -105,7 +108,8 @@ def public_network_options(provider_config: Mapping[str, Any], provider_options:
     if (
         name not in _DEFAULT_DENY_PROVIDERS
         or "network_policy" in options
-        or create.get("network_rule", "model_only") == "inherit"
+        or create.get("network_rule", "model_only") != "model_only"
+        or create.get("allow_internet_access") is not None
         or create.get("network")
     ):
         return options

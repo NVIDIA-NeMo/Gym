@@ -200,3 +200,21 @@ def test_a_public_task_sends_no_policy_where_the_provider_leaves_egress_open(tmp
     config = {"sandbox_provider_options": {"network_policy": explicit}}
     env, *_ = make_environment(tmp_path, monkeypatch, config=config)
     assert env.build_spec().provider_options["network_policy"] == explicit
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        {"allow_internet_access": False},
+        {"allow_internet_access": True},
+        {"network_rule": "no_network"},
+        {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]},
+    ],
+)
+def test_a_public_task_does_not_override_the_egress_the_provider_block_chooses(tmp_path, monkeypatch, create):
+    for provider in ({"e2b": {"create": create}}, {"opensandbox": {"create": create}}):
+        if "allow_internet_access" in create and "opensandbox" in provider:
+            continue  # an E2B setting
+        env, *_ = make_environment(tmp_path, monkeypatch, config={"sandbox_provider": provider})
+        assert env.settings.network_mode == "public"
+        assert "network_policy" not in env.build_spec().provider_options

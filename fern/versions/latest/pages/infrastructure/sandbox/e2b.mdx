@@ -262,7 +262,10 @@ E2B's own `create.allow_internet_access` is unset by default. When a config sets
 over the rule: `true` is unrestricted egress, and `false` denies all of it, the model servers included.
 To allow only specific destinations, list them in `create.allowed_hosts`, or pass a per-sandbox
 `provider_options.network_policy`. A `create.network` of your own, with `allow_out`/`deny_out` lists of
-CIDRs, IPs or hostnames, is used as written in place of the rule. For example, this permits only the listed package registries:
+CIDRs, IPs or hostnames, is used as written in place of the rule. Under the default `model_only`, a server
+gives a task that declares public internet access an allow-by-default policy, so the task keeps that
+access; a `create.network_rule` other than `model_only`, a `create.allow_internet_access` that is set, and a
+`create.network` of your own are the deployment's choice and apply to such tasks too. For example, this permits only the listed package registries:
 
 ```yaml
 create:

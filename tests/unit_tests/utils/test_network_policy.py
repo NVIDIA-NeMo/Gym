@@ -59,10 +59,23 @@ def test_a_public_task_gets_an_allow_policy_where_the_provider_denies_by_default
     [
         ({"docker": {}}, {}),
         ({"opensandbox": {"create": {"network_rule": "inherit"}}}, {}),
+        ({"opensandbox": {"create": {"network_rule": "no_network"}}}, {}),
+        ({"e2b": {"create": {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}}}, {}),
+        ({"e2b": {"create": {"allow_internet_access": False}}}, {}),
+        ({"e2b": {"create": {"allow_internet_access": True}}}, {}),
         ({"e2b": {"create": {"network": {"deny_out": ["10.0.0.0/8"]}}}}, {}),
         ({"opensandbox": {}}, {"network_policy": {"defaultAction": "deny", "egress": []}}),
     ],
-    ids=["no-deny-default", "rule-inherit", "own-e2b-network", "own-policy"],
+    ids=[
+        "no-deny-default",
+        "rule-inherit",
+        "rule-no_network",
+        "rule-hosts_only",
+        "e2b-access-false",
+        "e2b-access-true",
+        "own-e2b-network",
+        "own-policy",
+    ],
 )
-def test_a_public_task_keeps_its_options_where_no_default_rule_would_deny_it(provider_config, options):
+def test_a_public_task_does_not_override_the_egress_a_provider_block_chooses(provider_config, options):
     assert public_network_options(provider_config, options) == options

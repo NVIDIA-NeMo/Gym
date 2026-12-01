@@ -5871,6 +5871,25 @@ class TestVerifierNetwork:
         # No phase policy of its own: an allow policy where the provider would deny egress by default.
         assert spec.provider_options == {"network_policy": PUBLIC_NETWORK}
 
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {"e2b": {"create": {"allow_internet_access": False}}},
+            {"e2b": {"create": {"allow_internet_access": True}}},
+            {"opensandbox": {"create": {"network_rule": "no_network"}}},
+        ],
+    )
+    def test_a_public_phase_does_not_override_the_egress_the_provider_block_chooses(
+        self, tmp_path, monkeypatch, provider
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        assert "network_policy" not in verifier.provider_options
+
     def test_a_public_phase_adds_no_policy_where_the_provider_leaves_egress_open(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
         monkeypatch.setattr(

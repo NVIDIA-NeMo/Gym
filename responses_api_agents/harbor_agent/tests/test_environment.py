@@ -230,6 +230,21 @@ class TestStartStop:
         )
         assert env._build_spec().provider_options == options
 
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {"e2b": {"create": {"allow_internet_access": False}}},
+            {"e2b": {"create": {"allow_internet_access": True}}},
+            {"opensandbox": {"create": {"network_rule": "no_network"}}},
+        ],
+    )
+    def test_a_task_that_allows_internet_does_not_override_the_egress_the_provider_block_chooses(
+        self, tmp_path, provider
+    ):
+        env = _make_environment(tmp_path, sandbox_provider=provider)
+        assert env.task_env_config.allow_internet is True
+        assert env._build_spec().provider_options == {}
+
     def test_a_configured_network_policy_is_kept_for_a_task_that_allows_internet(self, tmp_path):
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}
         env = _make_environment(
