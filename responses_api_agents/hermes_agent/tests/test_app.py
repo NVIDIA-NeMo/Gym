@@ -708,8 +708,14 @@ class TestSanity:
         stop = [command for command in sandbox.commands if "touch" in command and "stop.request" in command]
         assert len(stop) == 1
 
-    def _session_without_output(self, monkeypatch, receipt: dict):
-        """A sandbox session whose Hermes process ended, as ``receipt`` says, before it wrote its output."""
+    def _session_without_output(self, monkeypatch, receipt: dict, *, output_file="absent", downloads=()):
+        """A sandbox session whose Hermes process ended as ``receipt`` says.
+
+        ``output_file`` is what the sandbox answers when asked whether the output file is there (``present``,
+        ``absent``, or anything else for no answer). ``downloads`` holds, per download of that file in order, the
+        error it raises or the output it returns; once used up, the file is not found.
+        """
+        pending = list(downloads)
 
         class _Sandbox:
             async def upload(self, *_args) -> None:
@@ -721,13 +727,17 @@ class TestSanity:
                 elif remote_path.endswith("/output.log"):
                     Path(local_path).write_text("Killed\n")
                 else:
-                    raise FileNotFoundError(remote_path)
+                    answer = pending.pop(0) if pending else FileNotFoundError(remote_path)
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    Path(local_path).write_text(json.dumps(answer))
 
             # Mirrors AsyncSandbox.exec so an unsupported argument fails here too.
             async def exec(
                 self, command, *, cwd=None, env=None, timeout_s=180, user=None, preserve_background_services=False
             ) -> SandboxExecResult:
-                return SandboxExecResult(stdout="", stderr="", return_code=0)
+                asked = "output.json" in command and "echo absent" in command
+                return SandboxExecResult(stdout=f"{output_file}\n" if asked else "", stderr="", return_code=0)
 
         sandbox = _Sandbox()
         receipt_download = sandbox.download
@@ -739,40 +749,114 @@ class TestSanity:
     async def test_a_process_killed_before_its_output_returns_a_failed_response_with_its_cause(
         self, monkeypatch
     ) -> None:
+        """Killed with no output: a failed response whose cause the policy decides on, and a harness failure
+        on the request's report that survives a replay and a policy that grades the run."""
         from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, agent_outcome_policy
 
         hermes, request = self._session_without_output(monkeypatch, {"return_code": 137, "timed_out": False})
+        body = NeMoGymResponseCreateParamsNonStreaming(input="fix bug")
 
-        response = await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+        with RequestFailureLog.capture() as activation_log:
+            response = await hermes.responses(request, body)
+        with RequestFailureLog.capture() as replay_log:
+            replayed = await hermes.responses(request, body)
 
-        assert response.status == "failed"
+        assert response.status == replayed.status == "failed"
         assert "killed before it wrote its output (exit 137)" in response.error.message
         assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_run_error"}
         # The shared default neither grades nor repeats a harness run that broke; a deployment chooses otherwise.
         assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) == "fail"
         graded = AgentOutcomePolicyConfig(by_failure_kind={"agent_run_error": "verify"})
         assert agent_outcome_policy(response, config=graded) == "verify"
+        [event] = activation_log.report.events.values()
+        assert list(replay_log.report.events) == [event.event_id]
+        # An observation beside the response: grading the run does not make it the request's own failure.
+        assert activation_log.report.failure_id is None
+        assert (event.boundary, event.failure_kind, event.stage, event.operation) == (
+            FailureBoundary.HARNESS,
+            "agent_run_error",
+            "agent",
+            "hermes.run",
+        )
+        assert event.failure_reason == "Hermes was killed before it wrote its output (exit 137)"
 
-    async def test_a_process_stopped_at_its_deadline_before_its_output_returns_a_wall_time_response(
+    async def test_a_process_stopped_at_its_deadline_before_its_output_reaches_the_outcome_policy(
         self, monkeypatch
     ) -> None:
-        from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
+        """The time limit with no output: verified by default like any agent limit, and excluded by a deployment
+        that fails `agent_limit`. The run stays incomplete in the trajectory."""
+        from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, agent_outcome_policy
 
         hermes, request = self._session_without_output(monkeypatch, {"return_code": 137, "timed_out": True})
 
+        with RequestFailureLog.capture() as log:
+            response = await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+        assert response.status == "failed"
+        assert response.error.message == "Hermes reached its time limit before it wrote its output"
+        assert response.metadata["stop_reason"] == "wall_time"
+        assert response.metadata["hermes_error_type"] == "TimeoutError"
+        assert "provider_failed" not in response.metadata
+        assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_limit"}
+        assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) == "verify"
+        excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+        assert agent_outcome_policy(response, config=excluded) == "fail"
+        [event] = log.report.events.values()
+        assert (event.boundary, event.failure_kind, event.stage) == (FailureBoundary.HARNESS, "agent_limit", "agent")
+        [invocation] = hermes._session_records["session"].state.observations.records
+        assert (invocation.status, invocation.stop_reason) == ("incomplete", "wall_time")
+
+    @pytest.mark.parametrize("return_code", [1, 255])
+    async def test_a_process_that_exited_on_its_own_before_its_output_stays_an_error(
+        self, monkeypatch, return_code
+    ) -> None:
+        # Not the deadline, and not the exit code a shell gives a process a signal ended (255 names no signal): the
+        # harness may never have started, so nothing is returned for grading.
+        hermes, request = self._session_without_output(monkeypatch, {"return_code": return_code, "timed_out": False})
+
+        with RequestFailureLog.capture() as log:
+            with pytest.raises(RuntimeError, match="Hermes sandbox runner exited without output"):
+                await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+        assert not log.report.events
+
+    @pytest.mark.parametrize(
+        "receipt", [{"return_code": 137, "timed_out": False}, {"return_code": 137, "timed_out": True}]
+    )
+    @pytest.mark.parametrize("output_file", ["present", "unknown"])
+    @pytest.mark.parametrize("transfer_error", [TimeoutError("download timed out"), ConnectionResetError("reset")])
+    async def test_an_output_that_could_not_be_downloaded_is_not_a_missing_output(
+        self, monkeypatch, receipt, output_file, transfer_error
+    ) -> None:
+        """A failed transfer says nothing about the file: the run is neither a time-limit result nor a killed one,
+        whether the sandbox says the file is there or does not answer."""
+        hermes, request = self._session_without_output(
+            monkeypatch, receipt, output_file=output_file, downloads=[transfer_error, transfer_error]
+        )
+
+        with pytest.raises(RuntimeError, match="Hermes output could not be read"):
+            await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+
+    async def test_an_output_whose_first_download_failed_is_read_again(self, monkeypatch) -> None:
+        saved = {
+            "result": {
+                "messages": [{"role": "user", "content": "fix bug"}, {"role": "assistant", "content": "saved answer"}],
+                "completed": False,
+                "interrupted": True,
+                "stop_reason": "wall_time",
+            },
+            "runtime": {"hostname": "sandbox", "pid": 1, "python": "python"},
+        }
+        hermes, request = self._session_without_output(
+            monkeypatch,
+            {"return_code": 137, "timed_out": True},
+            output_file="present",
+            downloads=[TimeoutError("download timed out"), saved],
+        )
+
         response = await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
 
-        # As a deadline that left a transcript: an `incomplete` response, which the environment verifies.
         assert response.status == "incomplete"
-        assert response.metadata["stop_reason"] == "wall_time"
-        assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
-
-    async def test_a_process_that_exited_on_its_own_before_its_output_stays_an_error(self, monkeypatch) -> None:
-        # Not a kill and not the deadline: the harness may never have started, so nothing is returned for grading.
-        hermes, request = self._session_without_output(monkeypatch, {"return_code": 1, "timed_out": False})
-
-        with pytest.raises(RuntimeError, match="Hermes sandbox runner exited without output"):
-            await hermes.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="fix bug"))
+        assert response.output[-1].content[0].text == "saved answer"
 
     @staticmethod
     def _sandbox_with_saved_transcript(result: dict):

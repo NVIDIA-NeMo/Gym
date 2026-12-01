@@ -1045,6 +1045,9 @@ async def test_exec_reads_final_output_after_confirmed_cleanup(agent, state, out
     events = []
 
     async def execute(command, **kwargs):
+        if "echo absent" in command:
+            # The collector asks whether the output file is there before it calls the output missing.
+            return SimpleNamespace(stdout="absent\n", stderr="", return_code=0, error_type=None)
         events.append("exec")
         return SimpleNamespace(stdout="runner stderr", stderr="", return_code=0, error_type=None)
 
