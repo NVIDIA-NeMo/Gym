@@ -6,10 +6,14 @@ A catalog name is a manifest's ``name``: the folder path of its manifest under `
 It names a taskset, never the harness that runs it, so a config that only changes the harness is a run preset of its
 taskset's catalog name and has no manifest of its own.
 
-An old name keeps working: ``gym list``, ``gym env validate``, ``gym env test`` and ``gym env publish`` resolve it to
-the new name with a deprecation warning, and so do ``--benchmark`` and ``--environment`` when the old name selects the
-same config as the new one. An old name that now selects a run preset (another harness's config) still selects that
-preset, without a warning.
+An old name keeps working. The catalog lists only the new name, even where the old name's config is now a run preset,
+and ``gym list``, ``gym env validate``, ``gym env test``, ``gym env publish`` and an evaluation comparison's reward
+lookup resolve the old name to the new one with a deprecation warning. ``--benchmark`` selects the new name's config,
+with the same warning, when the old name selects that config or none at all. An old name that selects a run preset
+(another harness's config) still selects that preset, without a warning.
+
+Every old name here was a benchmark's, so an environment name is never renamed: ``--environment bird_interact`` selects
+an environment of that name.
 """
 
 RENAMED_CATALOG_NAMES: dict[str, str] = {
@@ -68,6 +72,11 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "widesearch/configs/widesearch_prime_agent": "widesearch/long_run",
     "widesearch/configs/widesearch_simple_strands": "widesearch/long_run",
 }
+
+
+def renamed_catalog_name(name: str, kind: str | None) -> str | None:
+    """The catalog name that replaced ``name`` as a ``kind`` (any kind when None), or None when it was not renamed."""
+    return RENAMED_CATALOG_NAMES.get(name) if kind in (None, "benchmark") else None
 
 
 def renamed_catalog_name_warning(old: str, new: str) -> str:

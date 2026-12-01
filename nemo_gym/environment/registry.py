@@ -26,7 +26,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.environment.benchmarks import MANIFEST_FILENAME, _benchmark_config_name, _benchmark_config_paths
-from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES, renamed_catalog_name_warning
+from nemo_gym.environment.catalog_renames import renamed_catalog_name, renamed_catalog_name_warning
 from nemo_gym.environment.discovery import iter_server_configs, read_config_metadata
 from nemo_gym.environment.manifest import (
     EnvironmentManifest,
@@ -325,6 +325,8 @@ def _discover_registry_tree(
         key = (kind, name)
         if key in claimed or key in entries or config_path.resolve() in manifest_configs:
             continue
+        if renamed_catalog_name(name, kind) is not None:
+            continue  # listed under the name that replaced it; `--benchmark <old name>` still selects this config
         entries[key] = _legacy_entry(name, config_path, kind)
     return entries
 
@@ -396,8 +398,9 @@ def resolve_catalog_entry(
 ) -> EnvironmentCatalogEntry:
     """Resolve a catalog name, requiring its kind only for a cross-kind collision.
 
-    A renamed catalog name (:data:`~nemo_gym.environment.catalog_renames.RENAMED_CATALOG_NAMES`) that the catalog no
-    longer lists resolves to the name that replaced it, with a deprecation warning.
+    A renamed catalog name (:data:`~nemo_gym.environment.catalog_renames.RENAMED_CATALOG_NAMES`) that no manifest
+    claims resolves to the name that replaced it, with a deprecation warning. Discovery lists no config under an old
+    name, so this holds when the old name's config is now a run preset.
     """
     selected_kind = _enum_value(kind)
     if selected_kind not in (None, "environment", "benchmark"):
@@ -407,7 +410,7 @@ def resolve_catalog_entry(
     matches = [
         entry for entry in entries if entry.name == name and (selected_kind is None or entry.kind == selected_kind)
     ]
-    if not matches and (renamed := RENAMED_CATALOG_NAMES.get(name)) is not None:
+    if not matches and (renamed := renamed_catalog_name(name, selected_kind)) is not None:
         logger.warning(renamed_catalog_name_warning(name, renamed))
         return resolve_catalog_entry(renamed, selected_kind, entries=entries)
     if not matches:

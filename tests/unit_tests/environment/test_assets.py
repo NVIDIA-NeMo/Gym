@@ -217,3 +217,28 @@ class TestRenamedCatalogNames:
         with caplog.at_level(logging.WARNING):
             assert asset_config_path("benchmark", "suite/verified/gone") == str((suite / "opencode.yaml").resolve())
         assert "Catalog name `suite/verified/gone` is deprecated" in caplog.text
+
+    def test_an_old_name_keeps_its_run_preset_when_the_replacement_does_not_resolve(
+        self, suite: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
+
+        monkeypatch.setitem(RENAMED_CATALOG_NAMES, "suite/verified/hermes", "suite/absent")
+
+        with caplog.at_level(logging.WARNING):
+            assert asset_config_path("benchmark", "suite/verified/hermes") == str((suite / "hermes.yaml").resolve())
+        assert "deprecated" not in caplog.text
+
+    def test_an_environment_named_like_an_old_benchmark_name_selects_itself(
+        self, roots: list[Path], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Every renamed name was a benchmark's; `--environment` never looks the replacement up.
+        from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
+
+        high, _low = roots
+        config = _write_config(high / "environments" / "bird_interact" / "config.yaml")
+        monkeypatch.setitem(RENAMED_CATALOG_NAMES, "bird_interact", "bird_interact/lite/c_interact")
+
+        with caplog.at_level(logging.WARNING):
+            assert asset_config_path("environment", "bird_interact") == str(config.resolve())
+        assert "deprecated" not in caplog.text
