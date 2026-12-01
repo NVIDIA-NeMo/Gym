@@ -103,7 +103,7 @@ Bash and Python retain the sandbox's existing network access as well. Denying a
 web tool prevents its use; it does not change sandbox egress. Record
 both the network policy and tool settings with the score.
 
-### Optional Exa search cache
+### Optional WebSearch and WebFetch caches
 
 Add [`search_cache.yaml`](search_cache.yaml) **after** `config.yaml` or
 `training.yaml` in your run's `config_paths`. Set `AGENTX_EXA_CACHE_ROOT` to a
@@ -123,7 +123,24 @@ The overlay stages an Agent-X plugin that routes `websearch` through the Agent-X
 server's `/agentx_exa_cache` endpoint. The server must advertise an address the
 sandbox can reach; the overlay enables absolute addresses for model and resources
 servers. It preserves the web filter, search arguments and defaults, and HTTP 429
-failure handling. `webfetch` and shell retrieval are unchanged and are not cached.
+failure handling. It also stages a WebFetch plugin; shell retrieval remains uncached.
+
+WebFetch still retrieves URLs from the sandbox with its existing network access.
+Successful, untruncated results are stored on the Gym server through
+`/agentx_webfetch_cache`, keyed by the exact URL and output format. Cache hits
+still require WebFetch permission and pass through the Agent-X filter. Markdown,
+text, HTML and inline image attachments are supported; the 5 MiB response limit
+is retained. HTML conversion uses pinned `turndown` and `htmlparser2` packages,
+which the plugin installs at startup if missing, with dependency install scripts
+disabled (package-registry access or a populated Bun package cache is required).
+
+WebFetch entries expire after 24 hours. Configure
+`exa_search_cache.webfetch_ttl_seconds` to change this. Failed fetches and
+responses with `Cache-Control: private`, `no-store`, `no-cache`, `max-age=0`, or
+`Set-Cookie` are not stored. This is a result cache with a fixed lifetime, not an
+HTTP validator cache: it does not revalidate using ETags or implement all HTTP
+freshness directives. If the cache is unavailable, the plugin fetches normally.
+WebFetch uses no Exa API or Exa key.
 
 The implementation reuses `opencode_search`'s atomic disk cache in an
 `agentx-exa-v1` subdirectory. Keys include the upstream endpoint and every search
@@ -133,9 +150,9 @@ filtering, and the existing Agent-X filter checks every result, including cache
 hits. Failed searches are not cached; a disk-cache error falls back to Exa.
 Simultaneous cold misses can still make separate upstream calls.
 
-Entries persist until removed; use a fresh cache directory when fresh web results
+Search entries persist until removed; use a fresh cache directory when fresh web results
 are required. Record the cache's enabled state and directory/version with each
-evaluation. The plugin logs `hit` or `miss` without logging keys, queries or page
+evaluation. The cache plugins log `hit` or `miss` without logging keys, queries or page
 contents. This is opt-in for both evaluation and training and changes no default
 for other benchmarks.
 

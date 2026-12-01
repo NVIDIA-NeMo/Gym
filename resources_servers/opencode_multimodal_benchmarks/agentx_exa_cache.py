@@ -25,6 +25,7 @@ class AgentXExaCacheConfig(BaseModel, extra="forbid"):
     api_key: SecretStr = SecretStr("")
     upstream_url: str = "https://mcp.exa.ai/mcp"
     timeout_seconds: float = Field(default=25, gt=0)
+    webfetch_ttl_seconds: float = Field(default=86400, gt=0)
 
 
 def search_result(body: str) -> dict | None:

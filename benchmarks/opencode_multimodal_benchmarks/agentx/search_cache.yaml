@@ -16,10 +16,144 @@ visual_agent:
       plugins:
       - /opt/nemo-gym/web-filter.mjs
       - /opt/nemo-gym/agentx-exa-cache.mjs
+      - /opt/nemo-gym/agentx-webfetch-cache/index.mjs
       sandbox_config:
         env:
           AGENTX_EXA_CACHE_URL: http://${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.host}:${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.port}/agentx_exa_cache
+          AGENTX_WEBFETCH_CACHE_URL: http://${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.host}:${opencode_multimodal_benchmarks.resources_servers.opencode_multimodal_benchmarks.port}/agentx_webfetch_cache
         files:
+          /opt/nemo-gym/agentx-webfetch-cache/package.json: |
+            {"type":"module","dependencies":{"turndown":"7.2.0","htmlparser2":"10.0.0"}}
+          /opt/nemo-gym/agentx-webfetch-cache/index.mjs: |
+            // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+            // SPDX-License-Identifier: Apache-2.0
+            // Match OpenCode 1.17.11's formats and limits; fetch in the sandbox, not on the Gym host.
+            import {createRequire} from "node:module";
+            import {fileURLToPath} from "node:url";
+            export default async function webfetchCache() {
+              const require = createRequire(import.meta.url);
+              try {
+                require.resolve("turndown");
+                require.resolve("htmlparser2");
+              } catch {
+                // Compiled OpenCode disables Bun's automatic package installation.
+                const install = Bun.spawn([process.execPath, "install", "--ignore-scripts", "--no-save"], {
+                  cwd: fileURLToPath(new URL(".", import.meta.url)),
+                  env: {...process.env, BUN_BE_BUN: "1"}, stdout: "ignore", stderr: "ignore",
+                });
+                const timer = setTimeout(() => install.kill(), 60000);
+                try {
+                  if (await install.exited !== 0) throw new Error("WebFetch HTML dependency installation failed");
+                } finally { clearTimeout(timer); }
+              }
+              const endpoint = process.env.AGENTX_WEBFETCH_CACHE_URL;
+              if (!endpoint) throw new Error("AGENTX_WEBFETCH_CACHE_URL is required");
+              const limit = 5 * 1024 * 1024;
+              async function cache(body, abort) {
+                try {
+                  const response = await fetch(endpoint, {
+                    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+                    signal: AbortSignal.any([AbortSignal.timeout(2000), ...(abort ? [abort] : [])]),
+                  });
+                  if (response.ok) return await response.json();
+                } catch { /* Cache availability must not prevent a normal fetch. */ }
+                return {hit: false};
+              }
+              return {
+                "tool.definition": async (input, output) => {
+                  if (input.toolID === "webfetch") output.jsonSchema = {...output.jsonSchema, required: ["url"]};
+                },
+                tool: {
+                  webfetch: {
+                    description: "Fetch a URL and return its content as markdown (default), text, or HTML. Images are returned as attachments. Read-only; use websearch to discover URLs.",
+                    args: {
+                      url: {type: "string", description: "HTTP or HTTPS URL to fetch"},
+                      format: {type: "string", enum: ["text", "markdown", "html"], description: "Output format (default: markdown)"},
+                      timeout: {type: "number", description: "Timeout in seconds (default: 30, maximum: 120)"},
+                    },
+                    async execute(args, ctx) {
+                      const url = new URL(args.url);
+                      if (!["http:", "https:"].includes(url.protocol)) throw new Error("URL must start with http:// or https://");
+                      const format = args.format ?? "markdown";
+                      if (!["markdown", "text", "html"].includes(format)) throw new Error("Invalid WebFetch format");
+                      await ctx.ask?.({permission: "webfetch", patterns: [args.url], always: ["*"], metadata: {url: args.url, format, timeout: args.timeout}});
+                      const key = {url: args.url, format};
+                      const cached = await cache({...key, operation: "get"}, ctx.abort);
+                      if (ctx.abort?.aborted) throw ctx.abort.reason;
+                      if (cached.hit) {
+                        process.stderr.write("[agentx-webfetch-cache] hit\n");
+                        return cached.result;
+                      }
+                      const headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+                        "Accept-Language": "en-US,en;q=0.9",
+                        Accept: {
+                          markdown: "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1",
+                          text: "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
+                          html: "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1",
+                        }[format],
+                      };
+                      const signal = AbortSignal.any([AbortSignal.timeout(Math.min(args.timeout ?? 30, 120) * 1000), ...(ctx.abort ? [ctx.abort] : [])]);
+                      let response = await fetch(args.url, {headers, signal, credentials: "omit"});
+                      if (response.status === 403 && response.headers.get("cf-mitigated") === "challenge") {
+                        await response.body?.cancel();
+                        response = await fetch(args.url, {headers: {...headers, "User-Agent": "opencode"}, signal, credentials: "omit"});
+                      }
+                      if (!response.ok) {
+                        await response.body?.cancel();
+                        throw new Error("Request failed with status code: " + response.status);
+                      }
+                      if (Number(response.headers.get("content-length")) > limit) {
+                        await response.body?.cancel();
+                        throw new Error("Response too large (exceeds 5MB limit)");
+                      }
+                      const chunks = [];
+                      let size = 0;
+                      if (response.body) {
+                        for await (const chunk of response.body) {
+                          size += chunk.length;
+                          if (size > limit) throw new Error("Response too large (exceeds 5MB limit)");
+                          chunks.push(chunk);
+                        }
+                      }
+                      const bytes = Buffer.concat(chunks);
+                      const contentType = response.headers.get("content-type") || "";
+                      const mime = contentType.split(";")[0].trim().toLowerCase();
+                      const result = {title: args.url + " (" + contentType + ")", metadata: {}, output: ""};
+                      if (["image/png", "image/jpeg", "image/gif", "image/webp"].includes(mime)) {
+                        result.output = "Image fetched successfully";
+                        result.attachments = [{type: "file", mime, url: "data:" + mime + ";base64," + bytes.toString("base64")}];
+                      } else {
+                        result.output = new TextDecoder().decode(bytes);
+                        if (contentType.includes("text/html") && format === "markdown") {
+                          const {default: TurndownService} = await import("turndown");
+                          const converter = new TurndownService({headingStyle: "atx", hr: "---", bulletListMarker: "-", codeBlockStyle: "fenced", emDelimiter: "*"});
+                          converter.remove(["script", "style", "meta", "link"]);
+                          result.output = converter.turndown(result.output);
+                        } else if (contentType.includes("text/html") && format === "text") {
+                          const {Parser} = await import("htmlparser2");
+                          let text = "", skip = 0;
+                          const parser = new Parser({
+                            onopentag(name) { if (skip || ["script", "style", "noscript", "iframe", "object", "embed"].includes(name)) skip++; },
+                            ontext(value) { if (!skip) text += value; },
+                            onclosetag() { if (skip) skip--; },
+                          });
+                          parser.write(result.output);
+                          parser.end();
+                          result.output = text.trim();
+                        }
+                      }
+                      const policy = response.headers.get("cache-control") || "";
+                      if (!/(?:no-store|no-cache|private|max-age\s*=\s*0\b)/i.test(policy) && !response.headers.has("set-cookie") && !url.username && !url.password) {
+                        await cache({...key, operation: "put", result}, ctx.abort);
+                      }
+                      process.stderr.write("[agentx-webfetch-cache] miss\n");
+                      return result;
+                    },
+                  },
+                },
+              };
+            }
           /opt/nemo-gym/agentx-exa-cache.mjs: |
             // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
             // SPDX-License-Identifier: Apache-2.0

@@ -162,6 +162,7 @@ def test_route_is_opt_in_for_eval_and_training(tmp_path, training):
         server = server_cls(config=config, server_client=MagicMock(spec=ServerClient))
         paths = {r.path for r in server.setup_webserver().routes}
         assert ("/agentx_exa_cache" in paths) == enabled
+        assert ("/agentx_webfetch_cache" in paths) == enabled
 
 
 @pytest.mark.parametrize("preset", ["config", "training"])
@@ -204,7 +205,11 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
     config = OmegaConf.to_container(merged, resolve=True)
     agent = config["visual_agent"]["responses_api_agents"]["opencode_agent"]
     resource = config["opencode_multimodal_benchmarks"]["resources_servers"]["opencode_multimodal_benchmarks"]
-    assert agent["plugins"] == ["/opt/nemo-gym/web-filter.mjs", "/opt/nemo-gym/agentx-exa-cache.mjs"]
+    assert agent["plugins"] == [
+        "/opt/nemo-gym/web-filter.mjs",
+        "/opt/nemo-gym/agentx-exa-cache.mjs",
+        "/opt/nemo-gym/agentx-webfetch-cache/index.mjs",
+    ]
     assert all(p in agent["sandbox_config"]["files"] for p in agent["plugins"])
     assert "/opt/nemo-gym/web-filter.json" in agent["sandbox_config"]["files"]
     assert (
