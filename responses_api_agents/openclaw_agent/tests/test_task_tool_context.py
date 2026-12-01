@@ -1,0 +1,158 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A task's own MCP servers and skills directory in a borrowed-sandbox OpenClaw session."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.sandbox import SandboxExecResult
+from responses_api_agents.openclaw_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers
+from responses_api_agents.openclaw_agent.tests.test_mcp_grants import grant, install_probe_fake
+from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
+
+
+CONTEXT = {
+    "mcp_servers": [
+        {"name": "playwright", "transport": "sse", "url": "http://playwright-mcp:3080/sse", "args": []},
+        {"name": "file-tools", "transport": "stdio", "command": "npx", "args": ["-y", 1]},
+        {"name": "search", "url": "http://search:1/mcp"},
+    ],
+    "skills_dir": "/app/site/.agents/skills",
+}
+SERVERS = {
+    # OpenClaw reaches a URL with no transport over SSE.
+    "playwright": {"url": "http://playwright-mcp:3080/sse"},
+    "file-tools": {"command": "npx", "args": ["-y", "1"]},
+    "search": {"url": "http://search:1/mcp", "transport": "streamable-http"},
+}
+
+
+def declare(sandbox, context, *, skills=(), return_code=0, error_type=None) -> None:
+    """Make the sandbox answer the read of the task context file with ``context`` and list ``skills``."""
+    stdout = context if isinstance(context, str) else json.dumps(context)
+    run_exec = sandbox.run_exec
+
+    async def with_task_context(command, **kwargs):
+        if TASK_CONTEXT_FILE in command:
+            return SandboxExecResult(stdout=stdout, stderr="", return_code=return_code, error_type=error_type)
+        if "SKILL.md" in command:
+            return SandboxExecResult(stdout="".join(f"{name}\n" for name in skills), stderr="", return_code=0)
+        return await run_exec(command, **kwargs)
+
+    sandbox.run_exec = with_task_context
+    sandbox.exec.side_effect = with_task_context
+
+
+def test_a_declaration_becomes_an_openclaw_server_entry():
+    assert task_mcp_servers(CONTEXT) == SERVERS
+    assert task_mcp_servers({}) == {}
+
+
+@pytest.mark.parametrize(
+    "context, reason",
+    [
+        ({"mcp_servers": {"name": "playwright"}}, "mcp_servers is not a list"),
+        ({"mcp_servers": [{"transport": "sse", "url": "http://sidecar:1/sse"}]}, "without a name"),
+        ({"mcp_servers": [{"name": "playwright", "transport": "sse"}]}, "needs a url"),
+        ({"mcp_servers": [{"name": "files", "transport": "stdio"}]}, "needs a command"),
+        (
+            {"mcp_servers": [{"name": "a", "url": "http://a:1/sse"}, {"name": "a", "url": "http://b:1/sse"}]},
+            "more than once",
+        ),
+    ],
+)
+def test_a_declaration_openclaw_cannot_be_given_is_refused(context, reason):
+    with pytest.raises(AgentSeedRejectedError, match=reason):
+        task_mcp_servers(context)
+
+
+def test_task_mcp_servers_and_skills_reach_openclaw(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, CONTEXT, skills=["pdf-forms", "claims"])
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant("task_tools", required=True)]
+    probes = install_probe_fake(sandbox, set(), "exit")
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        assert created.json()["supports_task_tool_context"] is True
+        session_id = created.json()["agent_session_id"]
+        state = agent._session_records[session_id].state
+        assert state.task_skills == ["claims", "pdf-forms"]
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        # Every server the task declares is probed before the agent runs, as a required grant is.
+        assert [probe["name"] for probe in probes] == ["task_tools", "playwright", "file-tools", "search"]
+        config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
+        assert {name: config["mcp"]["servers"][name] for name in SERVERS} == SERVERS
+        assert "bundle-mcp" in config["tools"]["allow"]
+        # The task's skills are loaded from their directory, and only they are shown to the agent.
+        assert config["skills"] == {"load": {"extraDirs": ["/app/site/.agents/skills"], "watch": False}}
+        assert config["agents"]["defaults"]["skills"] == ["claims", "pdf-forms"]
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+
+
+def test_a_task_server_that_does_not_connect_stops_the_run_before_the_model(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
+    install_probe_fake(sandbox, {"playwright"}, "diagnostic")
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 502
+        assert "playwright" in result.json()["detail"]
+        sandbox.launch.assert_not_awaited()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_a_task_without_declarations_changes_nothing(setup):  # noqa: F811
+    agent, sandbox = setup
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        state = agent._session_records[created.json()["agent_session_id"]].state
+        assert state.task_context == {} and state.task_skills == []
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
+        assert "skills" not in config and "mcp" not in config
+        assert config["agents"]["defaults"]["skills"] == []
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+@pytest.mark.parametrize(
+    "context, grants, reason",
+    [
+        ("{not json", [], "is not JSON"),
+        ({"skills_dir": "skills"}, [], "skills_dir must be an absolute"),
+        (
+            {"mcp_servers": [{"name": "task_tools", "url": "http://a:1/mcp"}]},
+            ["task_tools"],
+            "names of MCP tool grants",
+        ),
+    ],
+)
+def test_a_seed_openclaw_cannot_serve_is_refused(setup, context, grants, reason):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, context)
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant(name, required=True) for name in grants]
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+    assert created.status_code == 422, created.text
+    assert reason in created.text
+
+
+@pytest.mark.parametrize("failure", [{"return_code": 1}, {"error_type": "sandbox"}])
+def test_an_unreadable_task_context_fails_the_seed_without_running(setup, failure):  # noqa: F811
+    """Running the task without the tools it declares would score a silent zero, so the seed fails instead."""
+    agent, sandbox = setup
+    declare(sandbox, "", **failure)
+    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert created.status_code == 500, created.text

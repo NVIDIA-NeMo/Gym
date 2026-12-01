@@ -43,6 +43,36 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
+OpenClaw removes `<think>` tags from an assistant reply before it returns the reply on later requests. It
+returns reasoning that arrived in a separate field (`reasoning_content`) instead. Gym's `vllm_model` sends a
+reasoning model's reasoning inline, as `<think>` tags, unless told otherwise, so by default a model served that
+way does not see its earlier reasoning in an OpenClaw session. Set `separate_reasoning_in_chat_replies: true` on
+that model server to give OpenClaw the reasoning in the field it returns:
+
+```yaml
+policy_model:
+  responses_api_models:
+    vllm_model:
+      uses_reasoning_parser: true
+      separate_reasoning_in_chat_replies: true
+```
+
+Separately, at the default `thinking: off`, OpenClaw 2026.11.5 discards a reply's reasoning as it arrives, unless
+it recognizes the model ID as one that needs the reasoning returned. Set its compat flag on the agent for any
+model server whose replies carry `reasoning_content` (`vllm_model` with the setting above, or another server in
+front of such an endpoint); OpenClaw then keeps the reasoning and returns it as `reasoning_content`:
+
+```yaml
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      model_compat:
+        requiresReasoningContentOnAssistantMessages: true
+```
+
+The model's chat template must keep the returned reasoning too. For Super templates that default to dropping
+historical thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the same server.
+
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
 `extra_args`, `env`, and `concurrency` now use class defaults unless overridden.
@@ -67,6 +97,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
@@ -198,8 +230,15 @@ when running as root; otherwise preinstall Bash. Existing tools are preserved. N
 `/tmp/nemo-gym-openclaw-node-24.22.3-<version>`. Node archives are checked against upstream SHA-256
 sums; the installed package version is verified before caching and when reusing a cached runtime.
 OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build needs glibc 2.33 or
-newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. The installer checks that the helper
-loads, and session setup refuses an image where it does not with HTTP 422 instead of letting every `exec` call fail.
+newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. For an image with an older glibc, such
+as Debian 11 or Ubuntu 20.04, both installers put Debian 12's glibc 2.36 beside the runtime and point OpenClaw's
+Node.js alone at it with patchelf; both downloads are pinned by SHA-256. The image's own libraries, and the commands
+the agent runs, stay as they are. The in-sandbox installer needs `dpkg-deb` to unpack that glibc; with
+`sandbox_runtime_upload` the host prepares it and the sandbox needs nothing more. Where the helper still does not
+load, such as an image without `dpkg-deb` or a preinstalled `sandbox_runtime_dir`, session setup refuses the image
+with HTTP 422 instead of letting every `exec` call fail.
+The refusal's failure report carries a harness failure of kind `agent_runtime_unsupported` (stage `seed`, operation
+`openclaw.setup`), so a reader of the failed rollout can tell this case from other refused seeds.
 A version-scoped `flock` serializes runtime installation and cache validation across session setup
 attempts. Missing `flock`, `curl`, CA certificates, `tar`, `gzip`, `sha256sum`, and `awk` are installed with `apt-get` or `apk` only when
 running as root. Other images receive an actionable prerequisite error. Installation errors include
@@ -288,6 +327,14 @@ their per-request timeout. Before the agent runs, the adapter connects to each g
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
 grant under `servers` with no diagnostic for it.
+A task's own MCP servers and skills directory reach OpenClaw too. In a borrowed task sandbox the adapter reads
+the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.json`) at seed. Each MCP server the
+task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
+says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
+that does not connect fails the activation before any model call. The task's skills directory is loaded through
+`skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
+skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, a name a grant already
+has, a relative skills path) refuses the seed, and a context file the sandbox cannot read fails it.
 Each probe runs under the same process supervisor as the agent, with its own directory and cleanup receipt, so a
 probe that exceeds its 120-second limit is stopped inside the sandbox (some providers stop only their local client on
 an exec timeout). The agent starts only after the probe's termination is confirmed, and session close stops a probe
