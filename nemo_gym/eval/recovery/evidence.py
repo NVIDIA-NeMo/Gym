@@ -27,7 +27,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.keys import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import (
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
