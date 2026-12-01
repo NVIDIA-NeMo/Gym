@@ -297,3 +297,59 @@ def test_runner_reports_each_execute_reply_to_the_agent() -> None:
         "command": "pyautogui.click(1, 2)",
     }
     assert recorded == [("pyautogui.click(1, 2)", {"returncode": 0, "command": "pyautogui.click(1, 2)"})]
+
+
+def test_builtin_canonical_harness_requires_no_external_root() -> None:
+    normalized = normalize_canonical_harness({"execution_feedback": True, "image_block_k": 8, "image_boundary_s": 3})
+    assert normalized == {
+        "source": "builtin",
+        "execution_feedback": True,
+        "image_block_k": 8,
+        "image_boundary_s": 3,
+        "omission_marker": "[Image omitted for text cleaning]",
+    }
+
+    with pytest.raises(ValueError, match="root"):
+        normalize_canonical_harness({"agent_sha256": "0" * 64})
+
+    agent = CanonicalNemotronAgent(
+        model="test-model",
+        max_steps=10,
+        client_password="secret",
+        thinking=True,
+        canonical_harness={"execution_feedback": True, "image_block_k": 8, "image_boundary_s": 3},
+        assistant_history_replay="raw_full",
+        legacy_response_parser=True,
+        context_overflow_policy="stop",
+        parse_retries=1,
+        validate_python_syntax=False,
+    )
+    assert "secret" in agent.system_prompt
+    assert "<function>" in agent.system_prompt
+
+    xml_reply = (
+        "<think>Click center.</think>\n"
+        "Click the center of the screen.\n"
+        "<tool_call>\n"
+        "<function=exec_py>\n"
+        "<parameter=code_block>\n"
+        "pyautogui.click(0.5, 0.25)\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    payloads: list[dict[str, Any]] = []
+
+    def call_llm(payload: dict[str, Any], _model: str) -> dict[str, Any]:
+        payloads.append(payload)
+        return _reply(xml_reply)
+
+    agent.call_llm = call_llm  # type: ignore[method-assign]
+    _, actions, _ = agent.predict("Click center.", {"screenshot": b"png-0"})
+    assert actions == ["pyautogui.click(960, 270)"]
+
+    agent.record_execution_result("pyautogui.click(960, 270)", {"status": "success", "returncode": 0, "output": "ok"})
+    agent.predict("Click center.", {"screenshot": b"png-1"})
+    second_turn_prefix = payloads[1]["messages"][-1]["content"][0]["text"]
+    assert '"status":"success"' in second_turn_prefix
+    assert '"stdout":"ok"' in second_turn_prefix

@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Nemotron OSWorld agent driven by a pinned canonical harness.
+"""Nemotron OSWorld agent with canonical prompt, parser, and execution feedback.
 
-The harness is a directory holding ``mm_agents/nvidia/nemotron_agent.py`` (system
-prompts and response parser) and, for execution feedback,
-``desktop_env/execution_feedback.py``. Both files are loaded by path and checked
-against sha256 pins, so a run names exactly the prompt and parser it trained with.
+By default, the agent loads the built-in system prompts, response parser, and execution
+feedback formatter bundled in ``canonical_prompt_parser.py`` and
+``execution_feedback.py``. Optionally, callers can point ``canonical_harness.root`` at
+an external harness directory holding ``mm_agents/nvidia/nemotron_agent.py`` and
+``desktop_env/execution_feedback.py``, verified against sha256 pins.
 
 Observations use a structured turn layout: the first turn is ``Task: <instruction>`` and the
 screenshot; later turns wrap the screenshot in ``<tool_response>`` after the rendered
@@ -19,10 +20,9 @@ Configure it through ``agent_kwargs`` of the ``nemotron_v3_nano_omni_agent`` run
     agent_class_path: responses_api_agents.osworld_agent.canonical_agent.CanonicalNemotronAgent
     agent_kwargs:
       canonical_harness:
-        root: /path/to/harness
-        agent_sha256: <sha256 of mm_agents/nvidia/nemotron_agent.py>
-        feedback_sha256: <sha256 of desktop_env/execution_feedback.py>
         execution_feedback: true
+        image_block_k: 8
+        image_boundary_s: 3
       assistant_history_replay: raw_full
       legacy_response_parser: true
       context_overflow_policy: stop
@@ -39,6 +39,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from responses_api_agents.osworld_agent import (
+    canonical_prompt_parser,
+)
+from responses_api_agents.osworld_agent import (
+    execution_feedback as builtin_execution_feedback,
+)
 from responses_api_agents.osworld_agent.adapter_agents import (
     NemotronV3NanoOmniAgent,
     _encode_image,
@@ -67,29 +73,43 @@ _HARNESS_KEYS = frozenset(
 _SHA256_HEX_LENGTH = 64
 
 
-def normalize_canonical_harness(options: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_canonical_harness(options: Mapping[str, Any] | None) -> dict[str, Any]:
     """Validate ``canonical_harness`` and return its contract form.
 
-    The root path is deployment-specific and stays out of the contract; the pins
-    identify the harness.
+    When ``root`` is omitted or ``None``, the bundled built-in prompt, parser, and
+    execution-feedback modules are used. When ``root`` is provided, the deployment
+    path stays out of the contract and the sha256 pins identify the external harness.
     """
 
+    if options is None:
+        options = {}
     if not isinstance(options, Mapping):
         raise ValueError("canonical_harness must be a mapping")
     unknown = sorted(set(options) - _HARNESS_KEYS)
     if unknown:
         raise ValueError(f"Unknown canonical_harness setting(s): {unknown}")
-    if not isinstance(options.get("root"), str) or not options["root"].strip():
-        raise ValueError("canonical_harness.root must name the harness directory")
     execution_feedback = options.get("execution_feedback", False)
     if type(execution_feedback) is not bool:
         raise ValueError("canonical_harness.execution_feedback must be a boolean")
-    pins = {"agent_sha256": options.get("agent_sha256")}
-    if execution_feedback:
-        pins["feedback_sha256"] = options.get("feedback_sha256")
-    for field, pin in pins.items():
-        if not isinstance(pin, str) or len(pin) != _SHA256_HEX_LENGTH or any(c not in "0123456789abcdef" for c in pin):
-            raise ValueError(f"canonical_harness.{field} must be a lowercase sha256 hex digest")
+    root = options.get("root")
+    if root is None:
+        if options.get("agent_sha256") is not None or options.get("feedback_sha256") is not None:
+            raise ValueError("canonical_harness.root must name the harness directory when sha256 pins are set")
+        source_contract: dict[str, Any] = {"source": "builtin"}
+    else:
+        if not isinstance(root, str) or not root.strip():
+            raise ValueError("canonical_harness.root must name the harness directory")
+        pins = {"agent_sha256": options.get("agent_sha256")}
+        if execution_feedback:
+            pins["feedback_sha256"] = options.get("feedback_sha256")
+        for field, pin in pins.items():
+            if (
+                not isinstance(pin, str)
+                or len(pin) != _SHA256_HEX_LENGTH
+                or any(c not in "0123456789abcdef" for c in pin)
+            ):
+                raise ValueError(f"canonical_harness.{field} must be a lowercase sha256 hex digest")
+        source_contract = dict(pins)
     block_k = options.get("image_block_k", 8)
     boundary_s = options.get("image_boundary_s", 3)
     if type(block_k) is not int or type(boundary_s) is not int or not 1 <= boundary_s <= block_k:
@@ -98,7 +118,7 @@ def normalize_canonical_harness(options: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(omission_marker, str) or not omission_marker:
         raise ValueError("canonical_harness.omission_marker must be a non-empty string")
     return {
-        **pins,
+        **source_contract,
         "execution_feedback": execution_feedback,
         "image_block_k": block_k,
         "image_boundary_s": boundary_s,
@@ -142,9 +162,9 @@ def load_pinned_module(path: Path, module_name: str, expected_sha256: str) -> An
 
 
 class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
-    """``NemotronV3NanoOmniAgent`` with the canonical harness's prompt, parser and feedback."""
+    """``NemotronV3NanoOmniAgent`` with canonical prompt, parser, and execution feedback."""
 
-    def __init__(self, *, canonical_harness: Mapping[str, Any], **kwargs: Any) -> None:
+    def __init__(self, *, canonical_harness: Mapping[str, Any] | None = None, **kwargs: Any) -> None:
         harness = normalize_canonical_harness(canonical_harness)
         super().__init__(**kwargs)
         if self.assistant_history_replay != "raw_full":
@@ -155,17 +175,21 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
             raise ValueError("CanonicalNemotronAgent renders its own history; leave history_layout unset")
         if self.context_overflow_policy != "stop":
             raise ValueError("CanonicalNemotronAgent keeps its K/S window; set context_overflow_policy='stop'")
-        root = Path(canonical_harness["root"])
-        agent_module = load_pinned_module(
-            root / _AGENT_SOURCE, "_nemo_gym_canonical_nemotron_agent", harness["agent_sha256"]
-        )
-        self._feedback = (
-            load_pinned_module(
-                root / _FEEDBACK_SOURCE, "_nemo_gym_canonical_execution_feedback", harness["feedback_sha256"]
+        if canonical_harness is not None and canonical_harness.get("root") is not None:
+            root = Path(canonical_harness["root"])
+            agent_module: Any = load_pinned_module(
+                root / _AGENT_SOURCE, "_nemo_gym_canonical_nemotron_agent", harness["agent_sha256"]
             )
-            if harness["execution_feedback"]
-            else None
-        )
+            self._feedback: Any = (
+                load_pinned_module(
+                    root / _FEEDBACK_SOURCE, "_nemo_gym_canonical_execution_feedback", harness["feedback_sha256"]
+                )
+                if harness["execution_feedback"]
+                else None
+            )
+        else:
+            agent_module = canonical_prompt_parser
+            self._feedback = builtin_execution_feedback if harness["execution_feedback"] else None
         self._parser = agent_module.parse_response_to_cot_and_action
         self.system_prompt = (
             agent_module.SYSTEM_PROMPT_THINKING if self.thinking else agent_module.SYSTEM_PROMPT_NON_THINKING

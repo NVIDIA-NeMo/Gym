@@ -2,18 +2,19 @@
 # The policy server is injected by NeMo RL at runtime.
 #
 # Against osworld_nemo_rl_agentenv.yaml this profile:
-#  - drives the policy with a pinned canonical harness (canonical_agent.py):
-#    structured observations with execution feedback and the K8/S3 screenshot window;
+#  - drives the policy with the built-in canonical agent (canonical_agent.py,
+#    canonical_prompt_parser.py, execution_feedback.py): structured observations
+#    with execution feedback and the K8/S3 screenshot window;
 #  - runs each prompt group's task setup once and forks one guest per rollout;
 #  - samples the AgentENV template per prompt group from AGENTENV_TEMPLATE_WEIGHTS;
 #  - judges RLVR snapshot tasks with their frozen evaluators (frozen_evaluators.py).
 #
 # Required environment, in addition to AGENTENV_URL / AGENTENV_API_KEY:
-#   OSWORLD_CANONICAL_HARNESS_ROOT    directory with mm_agents/ and desktop_env/
-#   OSWORLD_CANONICAL_AGENT_SHA256    sha256 of mm_agents/nvidia/nemotron_agent.py
-#   OSWORLD_CANONICAL_FEEDBACK_SHA256 sha256 of desktop_env/execution_feedback.py
 #   AGENTENV_TEMPLATE_WEIGHTS         e.g. "{osworld-v1: 1, osworld-slim: 1, osworld-v2: 1}"
 #   OSWORLD_RLVR_FUNCTIONS_ROOT       the snapshot's tmp_funcs/ directory (per-task getters/metrics)
+#
+# Optional: to override the bundled prompt/parser/feedback with an external pinned
+# checkout, set agent_kwargs.canonical_harness.{root,agent_sha256,feedback_sha256}.
 
 config_paths:
   - benchmarks/osworld/configs/osworld_agent_nano_omni_agentenv.yaml
@@ -46,9 +47,6 @@ osworld_nano_omni_agent:
       task_timeout: ${oc.decode:${oc.env:OSWORLD_TASK_TIMEOUT,7200}}
       agent_kwargs:
         canonical_harness:
-          root: ${oc.env:OSWORLD_CANONICAL_HARNESS_ROOT}
-          agent_sha256: ${oc.env:OSWORLD_CANONICAL_AGENT_SHA256}
-          feedback_sha256: ${oc.env:OSWORLD_CANONICAL_FEEDBACK_SHA256}
           execution_feedback: true
           image_block_k: 8
           image_boundary_s: 3
