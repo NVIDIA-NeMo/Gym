@@ -25,6 +25,13 @@ TASK_SKILLS_CONTEXT = "task_skills"
 _CLOSE_TIMEOUT_SECONDS = 10
 
 
+class TaskToolSetupError(RuntimeError):
+    """A task MCP server this sandbox can never start: the command the task declares is not in it.
+
+    Running the task again meets the same sandbox image, so the run is refused instead of retried as an outage.
+    """
+
+
 class TaskMCPServer(BaseModel):
     """One MCP server a task declares, as the worker in the sandbox connects to it."""
 
@@ -96,11 +103,28 @@ class HeldMCPClient:
             LOGGER.warning("Closing the task's MCP server %r failed: %r", self.server_name, error)
 
 
+def _command_is_missing(error: BaseException) -> bool:
+    """Whether ``error`` or one of its causes says the program to start does not exist."""
+    seen: set[int] = set()
+    pending = [error]
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, FileNotFoundError):
+            return True
+        pending.extend(getattr(error, "exceptions", ()))
+        pending.extend(cause for cause in (error.__cause__, error.__context__) if cause is not None)
+    return False
+
+
 async def open_task_tools(servers: list[TaskMCPServer]) -> tuple[dict[str, MCPTool], list[HeldMCPClient]]:
     """One NOOA tool object per task MCP server, by agent attribute, and the clients that hold their sessions.
 
     Every server is connected to once to list its tools. The task declares them for its tools, so a server that
-    does not answer fails the run as a dependency outage rather than leave the model without them.
+    does not answer fails the run as a dependency outage rather than leave the model without them. A ``stdio``
+    server whose command is not in the sandbox can never answer, so it raises ``TaskToolSetupError`` instead.
     """
     tools: dict[str, MCPTool] = {}
     held: list[HeldMCPClient] = []
@@ -111,6 +135,10 @@ async def open_task_tools(servers: list[TaskMCPServer]) -> tuple[dict[str, MCPTo
             else:
                 listed = await MCPManager.create_url_server(server.name, server.url, transport=server.transport)
         except Exception as error:
+            if server.transport == "stdio" and _command_is_missing(error):
+                raise TaskToolSetupError(
+                    f"The task's MCP server {server.name!r} cannot start in this sandbox: {error}"
+                ) from error
             raise ConnectionError(f"The task's MCP server {server.name!r} did not connect: {error}") from error
         client = create_mcp_client(
             transport=server.transport, url=server.url, command=server.command, args=server.args or None

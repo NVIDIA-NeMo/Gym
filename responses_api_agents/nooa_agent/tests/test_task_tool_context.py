@@ -16,18 +16,21 @@ from nooa.agentdoc import doc
 from nooa_bench.bench_agent import BenchAgent
 
 from nemo_gym.core import (
+    FailureHeader,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
 )
 from nemo_gym.sandbox import SandboxExecResult
+from responses_api_agents.nooa_agent import sandbox_entrypoint as entrypoint
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import NOOARunRequest
-from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxInput
+from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError, SandboxInput
 from responses_api_agents.nooa_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers
 from responses_api_agents.nooa_agent.task_tools import (
     HeldMCPClient,
     TaskMCPServer,
+    TaskToolSetupError,
     agent_class_with_task_tools,
     open_task_tools,
 )
@@ -36,6 +39,8 @@ from responses_api_agents.nooa_agent.tests.test_app import result as run_result
 from responses_api_agents.nooa_agent.tests.test_config import ExampleAgent, agent_config, invocation_config
 from responses_api_agents.nooa_agent.tests.test_gym_llm import FakeHTTPResponse, model_response
 from responses_api_agents.nooa_agent.tests.test_runner import ResourceUsingAgent, policy_runner
+from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import payload
+from responses_api_agents.nooa_agent.tests.test_sandbox_runner import artifact, cleanup_receipt
 from responses_api_agents.nooa_agent.tests.test_sandbox_sessions import access, close, setup  # noqa: F401
 
 
@@ -252,6 +257,60 @@ async def test_a_task_server_that_does_not_connect_fails_the_run_as_an_outage():
         )
     assert is_transient_infrastructure_error(failed.value)
     assert not calls
+
+
+async def test_a_command_the_sandbox_lacks_refuses_the_run_instead_of_failing_it_as_an_outage():
+    runner, calls = policy_runner(ResourceUsingAgent)
+    missing = TaskMCPServer(
+        name="absent", attribute="absent", transport="stdio", command="nemo-gym-test-absent-command", args=[]
+    )
+    request_ = NOOARunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="question"),
+        model_url_path="/v1/responses",
+        task_mcp_servers=[missing],
+    )
+    with pytest.raises(TaskToolSetupError, match="'absent' cannot start in this sandbox") as refused:
+        await runner.run(request_)
+    # The cause is the missing program, and no later attempt can find it: not a dependency outage.
+    assert isinstance(refused.value.__cause__.__cause__, FileNotFoundError)
+    assert not is_transient_infrastructure_error(refused.value)
+    assert not calls
+    # The worker publishes the refusal as its own kind of error, with no response.
+    published = await entrypoint.execute(
+        payload().model_copy(update={"request": request_, "invocation": runner._invocation})
+    )
+    assert published.response is None
+    assert published.error.kind == "setup"
+    assert "nemo-gym-test-absent-command" in published.error.message
+
+
+@pytest.mark.parametrize("kind, status", [("setup", 422), ("transient", 503)])
+async def test_a_refused_task_server_is_not_retried_and_an_unreachable_one_is(setup, kind, status):  # noqa: F811
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    detail = "The task's MCP server 'absent' cannot start in this sandbox: FileNotFoundError: absent"
+    published = artifact(RunnerError(kind=kind, message=detail)).model_copy(update={"response": None})
+    sandbox.files[runner.directory + "/result.json"] = published.model_dump_json()
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
+    with pytest.raises(HTTPException) as failed:
+        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    # An environment server repeats an episode after a 5xx and fails it once after a 422.
+    assert failed.value.status_code == status
+    report = FailureHeader.decode(failed.value.headers)
+    if kind == "setup":
+        assert failed.value.detail == detail
+        event = report.events[report.failure_id]
+        assert (event.boundary, event.stage, event.operation, event.failure_kind, event.failure_reason) == (
+            "harness",
+            "agent",
+            "harness.setup",
+            "agent_run_error",
+            detail,
+        )
+    else:
+        assert report is None
+    await close(instance)
 
 
 class GatedClient:
