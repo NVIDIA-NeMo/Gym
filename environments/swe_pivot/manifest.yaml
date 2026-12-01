@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: swe_pivot
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Coding-agent behaviour cloning. Given a software-engineering agent's
+  trajectory so far, the model makes one tool call that earns 1 when it matches the
+  demonstrated call's tool category and target and its arguments reach a similarity
+  of at least 0.8; trains on pivot turns mined from coding-agent trajectories.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- ananthsub
+capabilities:
+- coding
+- coding/repository_coding
+- coding/debugging_and_testing
+- coding/code_editing
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/env_feedback_interpretation
+- planning_and_autonomy
+- planning_and_autonomy/task_planning
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: swe_pivot
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/swe_pivot/data/train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: resources_servers/swe_pivot/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/swe_pivot/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

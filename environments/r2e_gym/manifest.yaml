@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: r2e_gym
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-agent-loop
+domain: coding
+description: Python repository repair on synthetic issues. OpenCode edits the repository
+  in the task sandbox and earns 1 when the hidden tests' per-test results exactly
+  match the reference fix's; trains on R2E-Gym-Subset.
+modality:
+- text
+licensing: MIT
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- sdevare-nv
+capabilities:
+- coding
+- coding/repository_coding
+- coding/debugging_and_testing
+- coding/code_editing
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: public
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: r2e_gym
+agent_server: opencode_agent
+datasets:
+- name: r2e_gym
+  type: train
+  jsonl_fpath: resources_servers/r2e_gym/data/r2e_gym_training.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
