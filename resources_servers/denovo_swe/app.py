@@ -231,10 +231,24 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             result = await sandbox.exec(f"git -C {shlex.quote(workdir)} ls-files --others --exclude-standard")
             if result.return_code != 0:
                 print(f"Failed to list pristine untracked files: {result.stderr}", file=sys.stderr)
+                # Seeding goes on with an empty list, as before, so the patch will not drop files that were already
+                # untracked; the failed listing is recorded.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=f"Listing the untracked files failed while seeding: {result.stderr or result.error_type}",
+                    stage="seed",
+                )
                 return frozenset()
             return frozenset(line.strip() for line in (result.stdout or "").splitlines() if line.strip())
         except Exception:
             print("Failed to list pristine untracked files", format_exc(), file=sys.stderr)
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason="Listing the untracked files raised while seeding; the list is empty",
+                stage="seed",
+            )
             return frozenset()
 
     async def _extract_model_patch(self, session_id: str, workdir: str, base_commit: str) -> str:

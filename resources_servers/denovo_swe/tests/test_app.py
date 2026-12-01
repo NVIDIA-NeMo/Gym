@@ -605,6 +605,57 @@ class TestSeedAndRetriesRecordWhatTheyScoreDespite:
         reasons = " | ".join(e.failure_reason for e in events)
         assert "wipe failed" in reasons and "init failed" in reasons and "no HEAD" in reasons
 
+    async def test_a_failed_untracked_listing_is_recorded_and_seeding_goes_on_as_before(self, monkeypatch) -> None:
+        from nemo_gym.core import RequestFailureLog
+
+        server = self._server(monkeypatch, self._sandbox(**{"ls-files": (128, "", "fatal: index corrupt")}))
+        with RequestFailureLog.capture() as log:
+            response = await server.seed_session(self._request(), self._seed_body())
+
+        assert response.sandbox_handle == "sb-1"  # unchanged
+        assert server._session_id_to_pristine_untracked["s1"] == frozenset()  # unchanged: an empty list
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "verifier_error",
+            "seed",
+        )
+        assert "untracked" in event.failure_reason and "index corrupt" in event.failure_reason
+
+    @pytest.mark.parametrize(
+        "ls_files_result",
+        [
+            "returns_no_exit_code",
+            "raises",
+        ],
+    )
+    async def test_an_untracked_listing_that_reports_no_exit_code_or_raises_is_recorded(
+        self, monkeypatch, ls_files_result
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nemo_gym.core import RequestFailureLog
+
+        sandbox = self._sandbox()
+        answer = sandbox.exec.side_effect
+
+        async def exec_(command, **kwargs):
+            if "ls-files" in command:
+                if ls_files_result == "raises":
+                    raise ConnectionError("sandbox gone")
+                return SimpleNamespace(return_code=None, error_type="timeout", stdout="", stderr="")
+            return await answer(command, **kwargs)
+
+        sandbox.exec = AsyncMock(side_effect=exec_)
+        server = self._server(monkeypatch, sandbox)
+        with RequestFailureLog.capture() as log:
+            await server.seed_session(self._request(), self._seed_body())
+
+        assert server._session_id_to_pristine_untracked["s1"] == frozenset()  # unchanged
+        (event,) = self._recorded(log)
+        assert event.failure_kind == "verifier_error" and event.stage == "seed"
+
     @pytest.mark.parametrize("completed, recorded", [(False, 1), (True, 0)])
     async def test_verification_that_never_completes_is_scored_zero_and_recorded(
         self, monkeypatch, completed, recorded
