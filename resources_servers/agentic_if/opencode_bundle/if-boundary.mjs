@@ -13,7 +13,8 @@
 //     capitals, which OpenCode's own lowercase repair maps to the tool); the records keep the model's own reply;
 //   - restores the model's own tool calls (raw arguments) in history and shows each rejected call's result as the tools
 //     its request offered, including rejected calls recorded in a continuation prefix (a prefix's rejected calls
-//     recorded without a receipt, which the row lists, keep OpenCode's own form);
+//     recorded without a receipt, which the row lists, keep OpenCode's own form); a row that renames tools gets the
+//     same in compaction calls' history, where OpenCode's own form would name the hidden IDs;
 //   - records how each model-written tool name reached OpenCode in the process registry (`dispatched`), where the
 //     profile plugin refuses a call to a renamed tool that the model did not make under its alias;
 //   - re-serializes streamed (SSE) and whole JSON replies with Python's json semantics (numbers and text unchanged;
@@ -1280,16 +1281,20 @@ export const IfBoundary = async () => {
       const compaction = assistant !== null && identity[INTERNAL_AGENT] === "compaction";
       if (compaction && truthy(get(payload, "tools"))) throw valueError("OpenCode's compaction call requires an assistant identity and no tools");
       const actor = !compaction && (assistant !== null || truthy(get(payload, "tools")));
-      if (actor && state.root === null) state.root = session;
+      // A row that renames tools shows a compaction call its history as an actor call shows it (the summary keeps
+      // identifiers); OpenCode's summarization prompt and truncated results stay. OpenCode can compact a
+      // continuation's restored prefix before any actor call, so that call can be the root's first.
+      const restoresCalls = actor || (compaction && Object.keys(aliases()).length > 0);
+      if (restoresCalls && state.root === null) state.root = session;
       const prepared = actor ? prepare(payload, session !== state.root) : null;
       if (prepared !== null && prepared.restricted) {
         const allowedNames = prepared.allowedNames;
         prepared.observeDispatch = (...args) => recordDispatch(session, allowedNames, ...args);
       }
       const outgoing = clone(prepared !== null ? prepared.payload : payload);
-      if (actor) restoreRejectedCalls(outgoing, session, payload);
-      // A compaction call's history also names each renamed tool under its alias: the summary keeps identifiers.
-      if (compaction && Object.keys(aliases()).length) aliasHistory(get(outgoing, "messages", []));
+      // Aliases first, as prepare() gives them to an actor call, so the restored calls keep the model's own spelling.
+      if (compaction && restoresCalls) aliasHistory(get(outgoing, "messages", []));
+      if (restoresCalls) restoreRejectedCalls(outgoing, session, payload);
       if (actor || compaction) {
         writeRecord({
           kind: "request",

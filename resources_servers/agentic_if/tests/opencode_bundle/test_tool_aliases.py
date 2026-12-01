@@ -20,7 +20,7 @@ from resources_servers.agentic_if.opencode_bundle.profile import compile_profile
 from resources_servers.agentic_if.task_variants.runtime import RuntimeSpec
 
 from .harness import call, needs_node, run_boundary, sse_wire, upstream
-from .specs import ALIASES, SPECS, aliased_spec
+from .specs import ALIASES, SPECS, aliased_spec, continuation_spec
 
 
 SYSTEM = "Literal row system prompt: work with the four tools you are given."
@@ -302,6 +302,123 @@ def test_compaction_history_names_renamed_tools_under_their_aliases(tmp_path: Pa
     assert json.loads(run.calls[0]["sent"]) == expected
     observation = run.records.observations[0]
     assert observation["source"] == "compaction" and observation["request"] == expected
+
+
+# The model calls a name it was not offered, the hidden ID of the tool it sees as shell, and that alias in capitals.
+REJECTED = json_reply(
+    tool_call("c-missing", "missing", '{ "x": 1 }'),
+    tool_call("c-hidden", "bash", '{"command": "ls"}'),
+    tool_call("c-shell", "Shell", '{"command": "cat big"}'),
+    content="Checking.",
+)
+RECOVERY = "Model tried to call unavailable tool 'missing'. Available tools: bash, edit, read, write."
+
+
+def refused(name: str) -> str:
+    return f"{name} is unavailable or its arguments are invalid. Available tools: {AVAILABLE}."
+
+
+def recovered_history(shell_output: str) -> list[dict]:
+    """OpenCode's history after REJECTED: its invalid tool answered missing, the profile plugin refused bash, and
+    Shell ran as bash."""
+    return [
+        {"role": "user", "content": "Fix it"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "tool_calls": [
+                tool_call("c-missing", "invalid", json.dumps({"tool": "missing", "error": RECOVERY})),
+                tool_call("c-hidden", "bash", '{"command":"ls"}'),
+                tool_call("c-shell", "bash", '{"command":"cat big"}'),
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c-missing",
+            "content": "The arguments provided to the tool are invalid: " + RECOVERY,
+        },
+        {"role": "tool", "tool_call_id": "c-hidden", "content": refused("bash")},
+        {"role": "tool", "tool_call_id": "c-shell", "content": shell_output},
+    ]
+
+
+def compaction_request(history: list[dict]) -> dict:
+    """OpenCode's compaction call: its own prompt around the history, and no tools."""
+    return {"messages": [{"role": "system", "content": "Summarize"}, *history, {"role": "user", "content": "Go on"}]}
+
+
+@needs_node
+@pytest.mark.parametrize("actor_first", [False, True], ids=["compaction_first", "after_an_actor_call"])
+def test_compaction_shows_rejected_calls_as_the_model_wrote_them_with_the_aliases_offered(
+    tmp_path: Path, actor_first: bool
+) -> None:
+    truncated = "x" * 2000 + "\n[Tool output truncated for compaction: omitted 9 chars]"
+    body = compaction_request(recovered_history(truncated))
+    calls = [call(opencode_request(), replying(REJECTED))]
+    if actor_first:
+        calls.append(call(opencode_request(recovered_history("x" * 2009)), OK, assistant="msg-2"))
+    calls.append(call(body, OK, agent="compaction", assistant="msg-s"))
+    run = run_boundary(tmp_path, boundary=compile_boundary(aliased_spec()), calls=calls, system=SYSTEM)
+    # The model's own calls and the rejections the actor sees; OpenCode's prompt and truncated result stay.
+    expected = deepcopy(body)
+    expected["messages"][2]["tool_calls"] = REJECTED["choices"][0]["message"]["tool_calls"]
+    expected["messages"][3]["content"] = refused("missing")
+    assert json.loads(run.calls[-1]["sent"]) == expected
+    assert run.records.observations[-1]["request"] == expected
+
+
+@needs_node
+def test_a_continuation_that_compacts_before_its_first_actor_call_shows_its_prefix_s_rejected_call(
+    tmp_path: Path,
+) -> None:
+    base = continuation_spec()
+    prefix = deepcopy(base.continuation.prefix_export)
+    receipt = prefix["messages"][1]["parts"][1]["state"]["metadata"]["nemo_gym_model_call"]
+    receipt["available_names"] = AVAILABLE.split(", ")
+    spec = RuntimeSpec(
+        harness="opencode",
+        task_backend="swe",
+        tools=aliased_spec().tools.model_dump(mode="json"),
+        continuation={**base.continuation.model_dump(mode="json"), "prefix_export": prefix},
+    )
+    history = [
+        {"role": "user", "content": "Fix it"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                tool_call("call_ls", "bash", '{"command":"ls"}'),
+                tool_call("call_bad", "invalid", json.dumps({"tool": "Missing", "error": "unavailable"})),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_ls", "content": "a.py\n"},
+        {"role": "tool", "tool_call_id": "call_bad", "content": "unavailable"},
+    ]
+    body = compaction_request(history)
+    run = run_boundary(
+        tmp_path,
+        boundary=compile_boundary(spec),
+        calls=[call(body, OK, agent="compaction", assistant="msg-s")],
+        system=SYSTEM,
+    )
+    expected = deepcopy(body)
+    expected["messages"][2]["tool_calls"][0]["function"]["name"] = "shell"
+    expected["messages"][2]["tool_calls"][1]["function"] = receipt["function"]
+    expected["messages"][4]["content"] = refused("Missing")
+    assert json.loads(run.calls[0]["sent"]) == expected
+
+
+@needs_node
+def test_a_row_that_renames_no_tool_sends_opencode_s_compaction_request_unchanged(tmp_path: Path) -> None:
+    spec = RuntimeSpec(harness="opencode", task_backend="swe", tools={"tool_names": {tool: tool for tool in SELECTED}})
+    body = compaction_request(recovered_history("a.py\n"))
+    run = run_boundary(
+        tmp_path,
+        boundary=compile_boundary(spec),
+        calls=[call(opencode_request(), replying(REJECTED)), call(body, OK, agent="compaction", assistant="msg-s")],
+        system=SYSTEM,
+    )
+    assert json.loads(run.calls[1]["sent"]) == body
 
 
 @needs_node
