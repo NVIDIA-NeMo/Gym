@@ -2563,7 +2563,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             cleanup_confirmed=state.session.cleanup_confirmed
             if state.is_continuation or state.session.model_sidecar is not None
             else None,
-            cleanup_pending=state.session.cleanup_pending,
         )
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:

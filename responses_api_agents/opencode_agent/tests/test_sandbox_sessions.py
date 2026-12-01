@@ -3229,23 +3229,18 @@ async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_o
         "http://gym-model:19001",
         19000,
         "rollout",
-        AsyncMock(side_effect=[ModelSidecarError("Model sidecar shutdown failed (1)"), None]),
+        AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)")),
     )
     monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
     state = await agent._seed_agent_session_state(seed())
 
-    pending = await agent._close_agent_session_state(state)
-    assert pending.cleanup_pending
-    assert pending.cleanup_confirmed is False
+    response = await agent._close_agent_session_state(state)
+
+    assert response.cleanup_confirmed is False
     assert not state.session.cleanup_confirmed
-    assert not state.session.closed
+    assert state.session.harness_cleanup_confirmed
     gap = state.session.model_sidecar_gap()
     assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
-    sandbox.disconnect.assert_not_awaited()
-    response = await agent._close_agent_session_state(state)
-    assert state.session.cleanup_confirmed
-    assert not [g for g in response.agent_observations.gaps if g.code == "model_sidecar_shutdown_failed"]
-    assert state.session.model_sidecar_gap() is None
-    assert not response.cleanup_pending
-    assert sidecar._stop.await_count == 2
+    assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
+    assert sidecar._stop.await_count == 1
     sandbox.disconnect.assert_awaited_once()

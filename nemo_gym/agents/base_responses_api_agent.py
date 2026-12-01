@@ -43,7 +43,6 @@ from pydantic import (
     ValidationError,
     field_validator,
     model_serializer,
-    model_validator,
 )
 
 from nemo_gym.agents.agent_activation_types import (
@@ -295,17 +294,9 @@ class AgentCloseSessionResponse(BaseModel):
         default=None,
         description=(
             "True means no harness was launched, termination was confirmed, or an owned sandbox was stopped. "
-            "False means termination or auxiliary cleanup is unconfirmed. With cleanup_pending, the task harness "
-            "has stopped and auxiliary cleanup will retry. Otherwise false is a final negative harness receipt "
-            "and the activation remains ungradable. None means the adapter does not report confirmation."
-        ),
-    )
-    cleanup_pending: bool = Field(
-        default=False,
-        exclude_if=lambda value: not value,
-        description=(
-            "The task harness has stopped, but auxiliary cleanup still needs a close retry. "
-            "The activation may be verified; the agent retains its session until cleanup succeeds."
+            "False means a final negative receipt: termination or the auxiliary model cleanup is unconfirmed. "
+            "None is omitted when the adapter does not report confirmation. "
+            "Connection release can succeed with false; the activation remains ungradable."
         ),
     )
     resources_cookies: dict[str, str] | None = Field(
@@ -325,12 +316,6 @@ class AgentCloseSessionResponse(BaseModel):
             "across a continuation session's activations. Omitted when not reported."
         ),
     )
-
-    @model_validator(mode="after")
-    def _pending_cleanup_is_unconfirmed(self) -> "AgentCloseSessionResponse":
-        if self.cleanup_pending and self.cleanup_confirmed is not False:
-            raise ValueError("cleanup_pending requires cleanup_confirmed=false")
-        return self
 
     # Keep the model schema; a serializer return annotation would replace it.
     @model_serializer(mode="wrap")
@@ -1204,8 +1189,6 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 result = await self._close_session_state(session_id, record)
             if task.cancelling() > cancellations_at_entry:
                 raise asyncio.CancelledError
-            if result.cleanup_pending:
-                return result, False
             record.state = None
             record.episode_id = episode_id
             record.close_response = result.model_copy(deep=True)
@@ -1251,12 +1234,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
 
     async def _close_continuation_session(self, record: _AgentSessionRecord) -> AgentCloseSessionResponse:
         if record.close_task is None or (
-            record.close_task.done()
-            and (
-                record.close_task.cancelled()
-                or record.close_task.exception() is not None
-                or record.close_task.result().cleanup_pending
-            )
+            record.close_task.done() and (record.close_task.cancelled() or record.close_task.exception() is not None)
         ):
             record.close_task = asyncio.create_task(self._close_agent_session_record(record))
             record.close_task.add_done_callback(lambda done: None if done.cancelled() else done.exception())

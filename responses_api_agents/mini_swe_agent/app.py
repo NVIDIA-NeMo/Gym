@@ -504,7 +504,6 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
             cleanup_confirmed=state.session.cleanup_confirmed,
-            cleanup_pending=state.session.cleanup_pending,
         )
 
     @staticmethod
