@@ -8,10 +8,31 @@ integration_profile: custom-gym-agent-loop
 domain: agent
 description: Code-assisted VQA and Agent-X training under OpenCode, Pi, Codex, Claude Code and OpenClaw, graded by the
   original math, multiple-choice and string answer graders.
-modality: multimodal
+modality:
+- text
+- image
 licensing: internal
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- gerryche123
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- coding
+- coding/code_generation
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+- reasoning
+- reasoning/quantitative_reasoning
+domains:
+- general
+- mathematics
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range: [0.0, 1.0]
   higher_is_better: true

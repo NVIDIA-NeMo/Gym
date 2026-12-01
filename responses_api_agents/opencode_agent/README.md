@@ -193,6 +193,10 @@ Use absolute paths for OpenCode file tools and shell `workdir`; CLI-side tilde r
 its private HOME. The adapter requires a fresh successful-initialization receipt from
 the task environment hook before accepting a gradable result. A missing or invalid
 receipt fails the activation even if the CLI ignored a plugin-loading error.
+`SandboxAccess.env` is forwarded over the sandbox's values, except `OPENCODE_*`,
+`OPENAI_*` and `NEMO_GYM_*` variables and `PWD`, which stays the task workdir. A `HOME`
+or XDG directory in it is the task's, which tool shells get. `SandboxAccess.user` is
+not applied: OpenCode runs as the sandbox's default user.
 
 The session path accepts one user task, optional system/developer text and
 `instructions`. The user task may include images as base64 data-URI `input_image` parts,
@@ -281,7 +285,10 @@ training entry's `subagents.yaml` is an example.
 
 Text, reasoning, tool results, partial output and usage come from the persisted
 session tree. Unavailable artifacts or usage details are reported as observation
-gaps. Reported API errors retain their classified cause for the Environment Server to decide grading and retries; worker and cleanup failures remain execution errors; explicit limits can retain
+gaps.
+If a step is stopped before OpenCode stores its usage, as when the agent timeout fires while a tool is
+running, the response has no usage and a `model_call_usage_unavailable` gap records the message ID.
+Reported API errors retain their classified cause for the Environment Server to decide grading and retries; worker and cleanup failures remain execution errors; explicit limits can retain
 gradable partial output. For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the

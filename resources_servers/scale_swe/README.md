@@ -142,6 +142,7 @@ names the session for `/verify`, and `/close_session` ends it.
   progress gets that long to finish, and then its sandboxes are stopped anyway. A stop that fails is logged,
   and the provider's TTL reclaims the sandbox.
 
-The cookie path that an Agent's `/run` uses does not replay, and a verify that finds no task sandbox is masked
-with `failure_kind: session_lost`. The stops inside its requests are not bounded, and the sandboxes it still holds
-at shutdown are left to the provider's TTL.
+The cookie path that an Agent's `/run` uses grades and masks the same way: a verification without a verdict
+(including a capture lost to infrastructure) is masked with a `failure_kind`, and a repository the agent broke
+scores a completed 0. It does not replay, and a verify that finds no task sandbox is masked with
+`failure_kind: session_lost`. The sandboxes it still holds at shutdown are left to the provider's TTL.
