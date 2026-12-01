@@ -129,7 +129,7 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
     a sandbox; ``/verify`` runs where the Resources Server's seed declares (``VerifierMode``). Each group starts from
     ``sandbox_config`` with what the Resources Server declares (``SandboxGroupSpec``) over it, and stops once nothing
     borrows it. Unset, the server starts no sandbox, as before, and refuses a Resources Server whose declaration needs
-    one. ``ttl_s`` must exceed ``default_episode_timeout_seconds`` plus ``cleanup_timeout_seconds``.
+    one. Size ``ttl_s`` to cover the episode, cleanup and any checkpoint pauses.
     """
 
     sandbox_provider: str | None = None
@@ -140,12 +140,13 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
             raise ValueError("set sandbox_provider and sandbox_config together, or neither")
         if self.sandbox_config is not None and self.default_episode_timeout_seconds is not None:
-            # The provider must not reclaim a sandbox while its episode, or the episode's cleanup, still uses it.
+            # The configured timeouts give a lower bound. A checkpoint pauses the episode deadline while a
+            # provider that enforces the lifetime keeps counting.
             lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
             if self.sandbox_config.ttl_s <= lifetime:
                 raise ValueError(
                     f"sandbox_config.ttl_s ({self.sandbox_config.ttl_s}) must exceed default_episode_timeout_seconds "
-                    f"plus cleanup_timeout_seconds ({lifetime})"
+                    f"plus cleanup_timeout_seconds ({lifetime}), with additional time for checkpoint pauses"
                 )
         return self
 
@@ -798,16 +799,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         settings = self._attempt_sandbox_settings()
         if settings is None:
             raise TypeError(f"{type(self).__name__} has no AttemptSandboxEnvironmentServerConfig")
-        if lent is not None:
-            if settings.sandbox_config is not None:
-                # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
-                raise self._attempt_sandbox_refusal(
-                    f"Resources Server {resources_server} lent a sandbox, but Environment Server {self.config.name!r} "
-                    "starts the attempt's sandbox itself (sandbox_provider is set); a Resources Server only borrows "
-                    "the sandbox the Environment Server lends"
-                )
-            return None
         config = settings.sandbox_config
+        if lent is not None and config is not None:
+            # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
+            raise self._attempt_sandbox_refusal(
+                f"Resources Server {resources_server} lent a sandbox, but Environment Server {self.config.name!r} "
+                "starts the attempt's sandbox itself (sandbox_provider is set); a Resources Server only borrows "
+                "the sandbox the Environment Server lends"
+            )
         if config is None:
             needs = [
                 *(["a sandbox group"] if group is not None else []),

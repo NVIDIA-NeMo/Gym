@@ -4519,6 +4519,17 @@ class TestContinuationSessions:
         ) == ([10, 11], [12, 13], [-0.1, -0.2])
         assert second_call["cookies"] == {"model_session": "model-cookie"}
 
+    async def test_only_a_declared_model_only_loop_runs_without_a_sandbox(self) -> None:
+        class CustomAgent(SimpleAgent):
+            pass
+
+        class ModelOnlyAgent(SimpleAgent):
+            runs_loop_without_sandbox = True
+
+        for agent_class, expected in ((SimpleAgent, True), (CustomAgent, False), (ModelOnlyAgent, True)):
+            agent, _ = _make_agent(False, agent_class)
+            assert (await agent.agent_session_capabilities()).runs_loop_without_sandbox is expected
+
     async def test_a_subclass_supports_continuation_only_if_it_says_so(self) -> None:
         """A subclass may replace the turn loop, as DeepAgentsAgent replaces responses()."""
 
