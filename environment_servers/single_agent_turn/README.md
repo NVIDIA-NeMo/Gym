@@ -90,9 +90,11 @@ The server supports `num_workers > 1`. Episode state and cleanup remain local to
 
 ## A sandbox for each attempt
 
-The Environment Server starts, lends and stops the sandbox groups an attempt needs. To configure it, set both `sandbox_provider` (a named provider block) and `sandbox_config` (the group settings). The agent borrows a group when the task has tools or sidecars, or when the agent needs a sandbox for its own loop. With no tools or sidecars, Simple Agent runs in the Agent Server process and calls only the model server, even when a provider is configured. The Resources Server chooses where its verifier runs through `verifier_mode`.
+Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. This also applies to a Simple Agent that only calls the model. Omit both settings to have the Environment Server start no sandbox. A sandbox that the Resources Server already lends at seed is still passed to the agent.
 
-Without a configured provider, the agent runs as before and may borrow a sandbox lent by the Resources Server. A Resources Server declaration that requires the Environment Server to start a group fails at seed. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
+An agent that calls tools needs a sandbox. A supported harness can also start its own and return the sandbox ID when seeded. If the agent has no sandbox for its calls, the episode fails before activation. For a model-only pairing, omit unused tool grants such as `resources_tool_transports: [direct_http]`. Simple Agent can predict function calls for grading with `execute_tools: false`. Each tool service runs where it is deployed.
+
+The Resources Server selects the verifier's placement through `verifier_mode`. A declaration that requires the Environment Server to start a group fails at seed when no provider is configured. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
 
 ```yaml
 environment_servers:
@@ -109,7 +111,7 @@ environment_servers:
 For OpenSandbox, the example requires packet-level egress enforcement on the deployment.
 Set `networking.enforces_network_policy: true` in the OpenSandbox provider block once it enforces that policy.
 
-An attempt whose agent borrows a group then runs like this:
+With the example configuration, each attempt follows these steps.
 
 | Step | What happens |
 |------|--------------|
@@ -134,6 +136,6 @@ At seed, the Resources Server may declare what the group holds, as `sandbox_grou
 |------|------|
 | `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`, not yet set here) refuses such a sidecar. Sidecars need a provider that starts them and applies those rules. |
 | `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs: `shared` borrows the agent's group, `separate` a fresh group with `no_network`. Left at `"none"`, it runs in the Resources Server with no sandbox. |
-| `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent or the verifier borrows it. |
+| `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent borrows it. |
 
 A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. An episode that holds a group this server starts is a restart: no checkpoint exports it, and the declared files and environment variables never reach a checkpoint.

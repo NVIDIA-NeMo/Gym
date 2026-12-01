@@ -26,7 +26,7 @@ from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.base_environment_server import dependency_failure
 from nemo_gym.server_runtime.base_resources_server import RESOURCES_TASK_STATE_PATH
-from tests.helpers.single_agent_turn import _request
+from tests.helpers.single_agent_turn import _request, _sandbox_access
 
 
 ACTIVATION_PATH = "/ng-rollout/rollout-a2/v1/responses"
@@ -149,8 +149,14 @@ class _Client(ServerClient):
             body = body.model_dump(mode="json")
         self.calls.append(("POST", server_name, url_path, {**kwargs, "json": body}))
         if url_path == "/seed_session":
-            return _Response({"resources_session_id": body["resources_session_id"]}, {"resources": "seeded"})
+            session_id = body["resources_session_id"]
+            return _Response(
+                {"resources_session_id": session_id, "sandbox_access": _sandbox_access(session_id)},
+                {"resources": "seeded"},
+            )
         if url_path == "/v1/agent_sessions":
+            assert body["sandbox_access"]["connection"]["kind"] == "direct"
+            assert [tool["kind"] for tool in body["tool_accesses"]] == ["direct_http"]
             return _Response({"agent_session_id": body["agent_session_id"]}, {"agent": "seeded"})
         if url_path.endswith("/v1/responses"):
             self.activations += 1
@@ -372,7 +378,7 @@ async def test_an_episode_that_ends_before_its_step_budget_records_no_limit(step
     with RequestFailureLog.capture() as log:
         await server.run_request(_request())
 
-    assert client.activations < 3
+    assert 0 < client.activations < 3
     assert _scored_despite_failure_events(log) == []
 
 

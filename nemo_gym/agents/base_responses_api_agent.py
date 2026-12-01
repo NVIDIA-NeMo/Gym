@@ -28,7 +28,7 @@ from functools import wraps
 from time import monotonic
 from types import UnionType
 from typing import Any, Awaitable, Callable, ClassVar, Optional, Union, get_args, get_origin
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from warnings import warn
 
 from aiohttp import ClientResponseError
@@ -90,6 +90,8 @@ from nemo_gym.core.responses_api_types import (
 from nemo_gym.core.typed_exceptions import agent_route_failure, find_boundary_failure
 from nemo_gym.metrics.reward_profile import AggregateMetricsMixin, compute_aggregate_metrics
 from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.registry import builtin_provider_name
 from nemo_gym.server_runtime._checkpoint.agent import (
     ActivationOutOfOrderError,
     AgentSessionParticipant,
@@ -154,6 +156,8 @@ AGENT_ACTIVATION_HEADER = "x-ng-agent-activation"
 # the activation's index reaches the episode's limit; and it keeps one record of the episode's invocation, which each
 # step extends, as when it runs its own loop.
 AGENT_EPISODE_STEP_LIMIT_HEADER = "x-ng-agent-episode-step-limit"
+# A seed response identifies the isolated sandbox this agent started for its supervised harness.
+AGENT_OWNED_SANDBOX_ID_HEADER = "x-ng-agent-owned-sandbox-id"
 # Bounds the sandbox command that asks a running harness's supervisor to end it.
 ROLLOUT_STOP_TIMEOUT_SECONDS = 60.0
 # Response metadata that marks a run POST /rollouts/{rollout_id}/stop ended: a JSON object with the caller's
@@ -254,16 +258,13 @@ class AgentSessionCapabilitiesResponse(BaseModel):
 
     An environment server reads it to refuse a run before provisioning anything: a multi-step task whose turns
     must continue one harness session needs ``continuation``, as Harbor's multi-step trial refuses
-    ``resume_trajectory`` for an agent without ``SUPPORTS_RESUME`` before any environment spend. An environment
-    server that owns the attempt's sandbox reads ``runs_loop_without_sandbox`` to decide whether the agent of a task
-    without any tools needs the sandbox at seed: true only for a loop that then just calls the model server.
+    ``resume_trajectory`` for an agent without ``SUPPORTS_RESUME`` before any environment spend.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     supports_task_tool_context: bool = False
     continuation: AgentContinuationCapabilities | None = None
-    runs_loop_without_sandbox: bool = False
 
 
 class AgentCloseSessionRequest(BaseModel):
@@ -782,13 +783,6 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     # The seed reply says so, and an environment server then continues an episode with tool grants after a restore
     # instead of starting it over.
     rebinds_tool_accesses: ClassVar[bool] = False
-    # Whether this agent's loop, for a task with no tools at all, only calls the model server, so it may run in this
-    # process when its seed lends no sandbox, as Simple Agent's does. An environment server that owns the attempt's
-    # sandbox asks only for such a task: any tool, an HTTP one included, makes the agent borrow the sandbox whatever
-    # this says. It then lends the agent nothing and starts a sandbox for the verifier alone, if any. A harness that
-    # runs commands itself, such as a CLI, leaves it False and is lent the sandbox at seed. A subclass must
-    # declare this in its own class body because it may replace the loop or supply tools of its own.
-    runs_loop_without_sandbox: ClassVar[bool] = False
     _checkpoint_participant: Optional[AgentSessionParticipant] = PrivateAttr(default=None)
     _restart_only: Optional[RestartOnlyAgentParticipant] = PrivateAttr(default=None)
 
@@ -1028,11 +1022,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     async def agent_session_capabilities(self) -> AgentSessionCapabilitiesResponse:
         """Declare the session capabilities a seed would confirm, without seeding: the task-tool context and the
         multi-turn continuation this adapter supports (``None`` for one-activation adapters and for agents that
-        implement no sessions at all), and whether its loop runs without a sandbox."""
+        implement no sessions at all)."""
         return AgentSessionCapabilitiesResponse(
             supports_task_tool_context=self.supports_task_tool_context(),
             continuation=self._agent_continuation_capabilities(),
-            runs_loop_without_sandbox=type(self).__dict__.get("runs_loop_without_sandbox", False),
         )
 
     async def seed_agent_session(
@@ -1125,6 +1118,21 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 record.restored = False
             if participant is not None and self.rebinds_tool_accesses and response is not None:
                 response.headers[CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER] = "1"
+            if response is not None and body.sandbox_access is None:
+                session = self._rollout_sandbox_session(record.state)
+                if session is None and self.calls_model_from_sandbox:
+                    # BrowseComp and other sandbox harnesses keep this controller on their seeded state
+                    # without implementing rollout stops. Its live provider handle also identifies their sandbox.
+                    session = getattr(record.state, "session", None)
+                if isinstance(session, SandboxSession) and session.owns_sandbox:
+                    sandbox = session.sandbox
+                    if (
+                        isinstance(sandbox, AsyncSandbox)
+                        and not session.sandbox_stopped
+                        and sandbox.sandbox_id
+                        and builtin_provider_name(sandbox.provider) not in (None, "local")
+                    ):
+                        response.headers[AGENT_OWNED_SANDBOX_ID_HEADER] = quote(sandbox.sandbox_id, safe="")
             request.session[AGENT_SESSION_COOKIE_KEY] = body.agent_session_id
             return AgentSeedSessionResponse(
                 agent_session_id=body.agent_session_id,
