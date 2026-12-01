@@ -13,6 +13,24 @@ modality:
 licensing: MIT
 authors:
 - cparisien
+maintainers:
+- jin-nvidia
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- safety
+- safety/high_risk_domain_safety
+- knowledge/knowledge_uncertainty
+- writing_and_editing
+- writing_and_editing/general_qa
+- human_ai_interaction
+- human_ai_interaction/clarification_and_assumption_management
+domains:
+- medicine
+primary_metric: overall_score_length_adjusted
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0

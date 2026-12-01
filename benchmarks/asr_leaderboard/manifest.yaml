@@ -9,6 +9,18 @@ modality: audio
 licensing: CC-BY-4.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND Apache-2.0 AND LicenseRef-SPGISpeech-Terms AND LicenseRef-URGENT2024-Unspecified
 authors:
 - gwarmstrong
+maintainers:
+- gwarmstrong
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+- multimodal_input_understanding/cross_modal_understanding
+domains:
+- language_linguistics
+primary_metric: wer
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0

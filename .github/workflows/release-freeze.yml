@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
     with:
       release-environment: gym-release
       library-name: NeMo-Gym
