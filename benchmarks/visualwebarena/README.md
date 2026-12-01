@@ -309,5 +309,34 @@ flowchart TB
     DRV & EVAL --> SITES
 ```
 
+### Scope: evaluation scheduling vs. RL training
+
+Static wave partitioning (`read-only` / `mutating` / `protected`) and
+`LocalSiteLockPool` fine-grained write locks are intentionally scoped to
+**offline fixed-set benchmarking**, where the full evaluation set and verifier
+metadata are known ahead of time and a single bare-metal Docker host can safely
+amortize mutations across shared replicas.
+
+They are **not** intended for unconstrained online RL training or GRPO
+same-prompt $G$-way concurrent rollouts:
+
+- In RL training, exploratory policies can issue arbitrary side effects even on
+  nominally read-only prompts (for example modifying carts, posting content, or
+  logging out), so static read/write task classification cannot be trusted.
+- GRPO groups and i.i.d. training mini-batches require strict per-episode clean
+  initial state without reordering tasks into waves or accumulating multi-epoch
+  database drift across thousands of episodes.
+
+To keep this boundary clean, PR #6936 decouples the **shared runtime contract**
+(`SiteLease.metadata["site_urls"]` -> `site_url_overrides` ->
+`_scoped_site_env()`, reused Chromium processes, `block_external_hosts`, and
+`networkidle` settling) from the **site-pool scheduling policy**. Future RL
+training workloads can plug a lock-free, classification-free
+**Copy-on-Write / ephemeral snapshot site provider** (sharing the large
+read-only static image/data layers while cloning only the small writable
+database layer per episode and destroying it on release) into the exact same
+`SiteLease` interface without changing the browser driver or evaluator.
+
+
 
 
