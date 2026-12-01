@@ -702,6 +702,33 @@ def _verified_tool_name(server: Any, tool_names: Collection[str], identities: di
     return name
 
 
+# Harnesses name an MCP tool for their model from its server's name and its own, and several keep such a name
+# under 64 characters by cutting it or replacing its end with a hash. The longest form in use is
+# ``mcp__<server>__<tool>``.
+_HARNESS_TOOL_NAME_MAX_CHARS = 64
+
+
+def _warn_of_tool_names_a_harness_may_cut(server: Any, tool_names: Collection[str]) -> None:
+    """Warn at startup of tools whose name, with this server's, a harness may cut.
+
+    An agent adapter cannot tell which tool a cut name stood for, so a verifier that checks for the tool's own
+    name does not find that call; the rollout then carries an ``mcp_tool_name_unresolved`` observation gap.
+    """
+    own = advertised_name(server)
+    long_names = sorted(name for name in tool_names if len(f"mcp__{own}__{name}") >= _HARNESS_TOOL_NAME_MAX_CHARS)
+    if long_names:
+        LOG.warning(
+            "%d of %d tools of MCP server %r reach %d characters when a harness names them mcp__<server>__<tool>, "
+            "for example %r. A harness that cuts such a name hides the tool's own name from verifiers. "
+            "Set a shorter mcp_server_name.",
+            len(long_names),
+            len(tool_names),
+            own,
+            _HARNESS_TOOL_NAME_MAX_CHARS,
+            max(long_names, key=len),
+        )
+
+
 def _wrap_verify(app: FastAPI, server: Any, tool_names: Collection[str] = ()) -> None:
     """Wrap the app's current /verify endpoint so MCP tool-call names are this server's tool names for
     scoring only. Verification runs against a deep copy with bare names (`_verified_tool_name`); the reward
@@ -939,6 +966,7 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
 
     serializer = session_token_serializer(server)
     tools = harvest_tools(app, server)
+    _warn_of_tool_names_a_harness_may_cut(server, tools)
 
     mint_metadata = functools.partial(_mint_session_metadata, server, serializer)
     _wrap_seed_session(app, mint_metadata)

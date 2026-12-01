@@ -33,7 +33,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
-from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY
+from nemo_gym.core.mcp_tool_identities import (
+    MCP_TOOL_IDENTITIES_METADATA_KEY,
+    UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY,
+)
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 
 
@@ -69,8 +72,18 @@ class MCPToolNaming:
         ``store`` serving ``b_x`` beside ``store_b`` serving ``x`` under a ``_`` separator. Only the servers' tool
         lists tell those apart, and adapters whose harness joins with ``_`` refuse such grants at seed.
         """
-        if self.max_length is not None and len(name) >= self.max_length:
-            return None
+        matches = self._matches(name, servers)
+        cut = self.max_length is not None and len(name) >= self.max_length
+        return matches[0] if len(matches) == 1 and not cut else None
+
+    def is_unresolved(self, name: str, servers: Iterable[str]) -> bool:
+        """Whether `name` is a tool of one of `servers` that `resolve` cannot name: the harness may have cut it, or
+        more than one server's prefix matches it. False for a tool of no such server."""
+        servers = list(servers)
+        return bool(self._matches(name, servers)) and self.resolve(name, servers) is None
+
+    def _matches(self, name: str, servers: Iterable[str]) -> list[MCPToolIdentity]:
+        """The tool `name` would be on each server whose prefix it carries."""
         servers = list(servers)
         if self.written_servers is not None:
             written = self.written_servers(servers)
@@ -81,21 +94,32 @@ class MCPToolNaming:
             prefix = f"{self.prefix}{written[server]}{self.separator}"
             if name.startswith(prefix) and len(name) > len(prefix):
                 matches.append(MCPToolIdentity(server, name[len(prefix) :]))
-        return matches[0] if len(matches) == 1 else None
+        return matches
 
 
 def record_mcp_tool_identities(response: NeMoGymResponse, naming: MCPToolNaming, servers: Iterable[str]) -> None:
     """Record in `response`'s metadata the MCP server and tool behind each function call `naming` resolves.
 
     The calls keep the names the model emitted. Calls of tools that belong to no server in `servers` (the
-    harness's own tools) are not recorded, and a response without a resolved call is left as it is.
+    harness's own tools) are not recorded, and a response without a resolved call is left as it is. A name that
+    belongs to one of `servers` but cannot be resolved is recorded as unresolved, so the rollout says that a
+    verifier checking for the tool's own name would not find that call.
     """
     servers = list(servers)
-    identities = {}
+    identities: dict[str, list[str]] = {}
+    unresolved: list[str] = []
     for item in response.output if servers else []:
-        if getattr(item, "type", None) == "function_call" and item.name not in identities:
-            identity = naming.resolve(item.name, servers)
-            if identity is not None:
-                identities[item.name] = list(identity)
+        if getattr(item, "type", None) != "function_call" or item.name in identities or item.name in unresolved:
+            continue
+        identity = naming.resolve(item.name, servers)
+        if identity is not None:
+            identities[item.name] = list(identity)
+        elif naming.is_unresolved(item.name, servers):
+            unresolved.append(item.name)
+    recorded = {}
     if identities:
-        response.metadata = {**(response.metadata or {}), MCP_TOOL_IDENTITIES_METADATA_KEY: json.dumps(identities)}
+        recorded[MCP_TOOL_IDENTITIES_METADATA_KEY] = json.dumps(identities)
+    if unresolved:
+        recorded[UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY] = json.dumps(unresolved)
+    if recorded:
+        response.metadata = {**(response.metadata or {}), **recorded}

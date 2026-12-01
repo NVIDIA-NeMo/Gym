@@ -4,7 +4,10 @@
 
 import json
 
-from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY
+from nemo_gym.core.mcp_tool_identities import (
+    MCP_TOOL_IDENTITIES_METADATA_KEY,
+    UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY,
+)
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ToolCallObservation
 
@@ -43,3 +46,12 @@ def test_without_a_record_tool_attempts_name_no_mcp_tool() -> None:
             "c1": ("weather__get_weather", None, None),
             "c2": ("exec", None, None),
         }
+
+
+def test_an_unresolved_mcp_tool_name_is_an_observation_gap() -> None:
+    result = _result({UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY: json.dumps(["weather__get_weather"])})
+    record = _build_trajectory_record({"task_id": "task", "_ng_rollout_id": "capture"}, result)
+    assert [gap.detail for gap in record.gaps if gap.code == "mcp_tool_name_unresolved"] == ["weather__get_weather"]
+    assert _tools(_result(None)) == _tools(result)
+    clean = _build_trajectory_record({"task_id": "task", "_ng_rollout_id": "capture"}, _result(None))
+    assert not [gap for gap in clean.gaps if gap.code == "mcp_tool_name_unresolved"]

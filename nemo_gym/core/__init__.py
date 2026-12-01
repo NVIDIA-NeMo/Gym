@@ -99,7 +99,12 @@ if TYPE_CHECKING:
         restore_saved_failure_report,
         with_saved_failure_report,
     )
-    from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY, recorded_mcp_tool_identities
+    from nemo_gym.core.mcp_tool_identities import (
+        MCP_TOOL_IDENTITIES_METADATA_KEY,
+        UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY,
+        recorded_mcp_tool_identities,
+        unresolved_mcp_tool_names,
+    )
     from nemo_gym.core.media import MediaFile, UnsupportedContentError, split_text_and_media
     from nemo_gym.core.model_call_sampling import (
         MODEL_SAMPLING_HEADER,
@@ -189,6 +194,7 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "AGENT_COMMAND_NOT_ALLOWED": "failure_kinds",
     "MCP_TOOL_IDENTITIES_METADATA_KEY": "mcp_tool_identities",
+    "UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY": "mcp_tool_identities",
     "MediaFile": "media",
     "UnsupportedContentError": "media",
     "split_text_and_media": "media",
@@ -308,6 +314,7 @@ _PUBLIC_API = {
     "choose_action": "outcome_policy",
     "current_model_sampling_segment": "model_call_sampling",
     "recorded_mcp_tool_identities": "mcp_tool_identities",
+    "unresolved_mcp_tool_names": "mcp_tool_identities",
     "current_rollout_id": "episode_context",
     "current_rollout_skips_token_capture": "episode_context",
     "current_session_key": "episode_context",

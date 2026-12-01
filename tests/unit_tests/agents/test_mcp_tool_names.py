@@ -24,7 +24,11 @@ from pydantic import BaseModel
 
 from nemo_gym.agents.mcp_tool_names import MCPToolIdentity, MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client.server_client import ServerClient
-from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY, recorded_mcp_tool_identities
+from nemo_gym.core.mcp_tool_identities import (
+    MCP_TOOL_IDENTITIES_METADATA_KEY,
+    recorded_mcp_tool_identities,
+    unresolved_mcp_tool_names,
+)
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
@@ -160,6 +164,27 @@ def test_a_response_without_mcp_calls_gets_no_record() -> None:
         record_mcp_tool_identities(response, OPENCLAW, servers)
         assert response.metadata is None
         assert recorded_mcp_tool_identities(response) == {}
+
+
+def test_names_of_the_sessions_servers_that_do_not_resolve_are_recorded_as_unresolved() -> None:
+    """A verifier checking for the tool's own name misses these calls, so the response says which they are."""
+    cut = "workplace_assistant__" + "t" * 43
+    assert len(cut) == 64
+    response = _response([cut, "workplace_assistant__email_reply_email", "exec", cut])
+    record_mcp_tool_identities(response, OPENCLAW, [SERVER])
+    assert unresolved_mcp_tool_names(response) == [cut]
+    assert recorded_mcp_tool_identities(response) == {"workplace_assistant__email_reply_email": (SERVER, TOOL)}
+
+    # Two servers whose prefixes both match: the tool lists, which the adapter does not have, would tell them apart.
+    response = _response(["store_b_x", "terminal"])
+    record_mcp_tool_identities(response, OPENCODE, ["store", "store_b"])
+    assert unresolved_mcp_tool_names(response) == ["store_b_x"]
+    assert recorded_mcp_tool_identities(response) == {}
+
+    # The harness's own tools are not MCP tools, resolved or not.
+    response = _response(["terminal", "read"])
+    record_mcp_tool_identities(response, OPENCLAW, [SERVER])
+    assert response.metadata is None and unresolved_mcp_tool_names(response) == []
 
 
 @pytest.mark.parametrize("recorded", ["not json", "[]", '{"a": "b"}', '{"a": ["only-server"]}', '{"a": [1, 2]}'])
