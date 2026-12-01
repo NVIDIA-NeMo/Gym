@@ -12,12 +12,13 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     ROLLOUT_STOP_METADATA_KEY,
+    AgentCloseSessionRequest,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
@@ -1296,3 +1297,60 @@ async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_o
     assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
     assert sidecar._stop.await_count == 1
     sandbox.box.disconnect.assert_awaited_once()
+
+
+class UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+async def test_a_sidecar_that_never_gets_ready_reports_on_close_whether_its_stop_arrived(
+    agent, sandbox, monkeypatch, delivered
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"model": "served-model"}}}}
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: resolved)
+    sidecar = UnreadyModelSidecar(delivered=delivered)
+    sandbox.box.sidecar = lambda name: sidecar
+    sandbox.box.disconnect = AsyncMock()
+    request, body = Request({"type": "http", "session": {}}), seed()
+
+    with pytest.raises(TimeoutError):
+        await agent.seed_agent_session(request, body)
+    closed = await agent.close_agent_session(
+        request, AgentCloseSessionRequest(agent_session_id=body.agent_session_id, episode_id=body.episode_id)
+    )
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    sandbox.box.disconnect.assert_awaited_once()
+    if delivered:
+        # A confirmed cleanup leaves nothing to report beyond the seed's own error.
+        assert closed.cleanup_confirmed is None and closed.agent_observations is None
+    else:
+        assert closed.cleanup_confirmed is False
+        assert [gap.code for gap in closed.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1

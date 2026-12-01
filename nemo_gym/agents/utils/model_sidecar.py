@@ -192,7 +192,7 @@ def _check_exec(result: SandboxExecResult, operation: str) -> None:
 
 @dataclass
 class ModelSidecar:
-    """A ready model listener owned by an agent session."""
+    """A model listener owned by an agent session; ready once ``start_model_sidecar`` returns it."""
 
     _origin: str
     registry_port: int
@@ -274,10 +274,13 @@ async def start_model_sidecar(
     config: ModelSidecarConfig,
     *,
     rollout_id: str,
+    on_launch: Callable[[ModelSidecar], None] | None = None,
 ) -> ModelSidecar:
     """Stage a model-only config and wait for its model server and registry.
 
-    An unsuccessful start requests shutdown before returning control to the caller.
+    ``on_launch`` receives the sidecar just before its process starts. An unsuccessful start requests the sidecar's
+    shutdown before returning control to the caller, so a caller holding the sidecar learns from ``shutdown`` and
+    ``stopped`` whether that stop reached the process.
     """
     if not _ID.fullmatch(rollout_id):
         raise ValueError("rollout_id must be a valid Gym correlation key")
@@ -375,6 +378,7 @@ async def start_model_sidecar(
         if quiesce_error is not None:
             raise quiesce_error
 
+    handle = ModelSidecar(origin, config.registry_port, rollout_id, stop)
     ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     marker = f"{_READY} {token}"
     pending = ""
@@ -426,15 +430,20 @@ async def start_model_sidecar(
                 process_exited = result.error_type is None
                 return result
 
-            run = asyncio.create_task(observe_process())
+            if on_launch is not None:
+                on_launch(handle)
+            run = handle._run = asyncio.create_task(observe_process())
             await asyncio.wait({run, ready}, return_when=asyncio.FIRST_COMPLETED)
             if run.done():
                 _check_exec(run.result(), "startup")
                 raise ModelSidecarError("Model sidecar exited before readiness")
             serving = True
-            return ModelSidecar(origin, config.registry_port, rollout_id, stop, _run=run)
+            return handle
     except BaseException:
-        cleanup = asyncio.create_task(stop())
+        # The stop runs once, as the sidecar's shutdown, whose outcome a caller holding the sidecar reads.
+        if handle._shutdown_task is None:
+            handle._shutdown_task = asyncio.create_task(stop())
+        cleanup = handle._shutdown_task
         # The caller may release the sandbox as soon as this method returns or raises.
         while not cleanup.done():
             try:
