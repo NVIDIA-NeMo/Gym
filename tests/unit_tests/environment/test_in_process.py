@@ -629,10 +629,10 @@ class TestPlannedBenchmark:
         assert restored == planned
         assert restored.task_digests() == planned.task_digests()
 
-    def test_json_carries_whether_the_benchmark_needs_a_model_sidecar(self) -> None:
-        planned = dataclasses.replace(_planned("a"), needs_model_sidecar=True)
+    def test_json_carries_the_required_images(self) -> None:
+        planned = dataclasses.replace(_planned("a"), required_images=("model-sidecar",))
 
-        assert PlannedBenchmark.from_json(planned.to_json()).needs_model_sidecar
+        assert PlannedBenchmark.from_json(planned.to_json()) == planned
 
     def test_json_refuses_a_row_it_cannot_represent(self) -> None:
         planned = _planned("a")
@@ -672,15 +672,15 @@ class TestPlanBenchmark:
         assert maybe_get_global_config_dict() is None
 
     @pytest.mark.parametrize(
-        ("servers", "needs_model_sidecar"),
+        ("servers", "required_images"),
         [
-            ({"responses_api_agents": {"agent": {"model_sidecar": None}}}, False),
-            ({"responses_api_agents": {"agent": {"model_sidecar": "${sidecar}"}}}, True),
-            ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, True),
+            ({"responses_api_agents": {"agent": {"model_sidecar": None}}}, ()),
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
         ],
     )
-    def test_the_plan_says_whether_a_server_runs_the_model_as_a_sidecar(
-        self, monkeypatch: pytest.MonkeyPatch, servers: dict, needs_model_sidecar: bool
+    def test_the_plan_names_the_images_the_servers_ask_for(
+        self, monkeypatch: pytest.MonkeyPatch, servers: dict, required_images: tuple
     ) -> None:
         # The sidecar's image comes from the runtime environment, which planning does not have.
         config = OmegaConf.create({"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, "bench_server": servers})
@@ -692,7 +692,7 @@ class TestPlanBenchmark:
         monkeypatch.setattr("nemo_gym.environment.in_process.asset_config_path", lambda flag, name: "bench.yaml")
         monkeypatch.setattr(in_process, "_collated_rows", lambda config, directory: [])
 
-        assert plan_benchmark("bench").needs_model_sidecar is needs_model_sidecar
+        assert plan_benchmark("bench").required_images == required_images
 
     def test_the_prepare_step_sees_the_given_config_and_the_previous_one_comes_back(
         self, monkeypatch: pytest.MonkeyPatch
