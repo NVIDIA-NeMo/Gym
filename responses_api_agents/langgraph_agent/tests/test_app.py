@@ -143,6 +143,14 @@ class TestReflectionAgent:
         agent = ReflectionAgent(config=_make_config(), server_client=MagicMock(spec=ServerClient))
         assert agent.graph is not None
 
+    def test_the_loop_runs_without_a_sandbox(self) -> None:
+        # An Environment Server that owns the attempt's sandbox asks this before lending the agent a group.
+        agent = ReflectionAgent(config=_make_config(), server_client=MagicMock(spec=ServerClient))
+        res = TestClient(agent.setup_webserver()).get("/v1/agent_sessions/capabilities")
+
+        assert res.status_code == 200
+        assert res.json()["runs_loop_without_sandbox"] is True
+
     async def test_responses_stops_on_answer_tag(self) -> None:
         agent = ReflectionAgent(config=_make_config(), server_client=MagicMock(spec=ServerClient))
         app = agent.setup_webserver()

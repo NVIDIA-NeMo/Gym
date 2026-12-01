@@ -44,6 +44,7 @@ from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServe
 from resources_servers.physics_judge.app import (
     PhysicsJudgeResourcesServer,
     PhysicsJudgeResourcesServerConfig,
+    PhysicsJudgeVerifyRequest,
 )
 
 
@@ -510,11 +511,12 @@ class TestLentSandbox:
             return 1.0, "4"
 
         monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
-        request = LibraryJudgeMathVerifyRequest(
+        request = PhysicsJudgeVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
             response=_make_text_response(r"\boxed{4}"),
             question="What is 2+2?",
             expected_answer="4",
+            domain="mechanics",
             ng_sandbox_access=access,
         )
 
@@ -522,3 +524,4 @@ class TestLentSandbox:
 
         assert checked == [(access, "4")]
         assert result.reward == 1.0
+        assert result.domain == "mechanics"

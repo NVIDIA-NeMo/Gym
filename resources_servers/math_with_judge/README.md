@@ -19,7 +19,8 @@ gym env start \
 
 The Math-Verify check runs in a fresh sandbox with no network that the Environment Server starts for each
 `/verify`, so a run also needs a sandbox provider config named `sandbox` that applies `no_network`, such as
-`nemo_gym/sandbox/providers/docker/configs/docker.yaml`. Enroot cannot apply `no_network` and is refused at startup.
+`nemo_gym/sandbox/providers/docker/configs/docker.yaml` or an OpenSandbox one. Enroot cannot apply `no_network`, so it
+is unsupported.
 
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and

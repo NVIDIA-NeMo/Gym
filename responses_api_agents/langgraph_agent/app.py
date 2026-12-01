@@ -94,6 +94,9 @@ class _LangGraphSession(AgentSessionState):
 
 class LangGraphAgentAdapter(SimpleResponsesAPIAgent):
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+    # The graphs only call the model server and run nothing the model wrote (ReWOO's LLM[...] steps are model calls),
+    # so a seed that lends no sandbox runs them in this process, as Simple Agent's loop.
+    runs_loop_without_sandbox = True
     config: LangGraphAgentConfig
 
     def __init__(self, *args, **kwargs):

@@ -48,3 +48,12 @@ langgraph_reflection_math_environment_server:
       agent_server:
         type: responses_api_agents
         name: langgraph_reflection_math_agent
+      # The Resources Server's verifier_mode is separate: right before /verify this server starts a fresh sandbox with
+      # no network from the image it declares, and the Math-Verify check runs there. Needs a provider config named
+      # `sandbox` that applies no_network, such as OpenSandbox or Docker; Enroot cannot, so it is unsupported.
+      sandbox_provider: sandbox
+      sandbox_config:
+        network: inherit  # the rule of a group the agent borrows; this agent borrows none
+        ttl_s: 25200  # above the episode timeout plus the cleanup timeout
+        resources:
+          memory_mib: 6144  # above the check's own cap, library_verifier_memory_limit_mb (4096)
