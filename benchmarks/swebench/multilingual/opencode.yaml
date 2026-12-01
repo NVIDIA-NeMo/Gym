@@ -25,9 +25,6 @@ swebench_multilingual_opencode_agent_resources_server:
         # Outlive the episode (default_episode_timeout_seconds, 21600), patch extraction, and final cleanup. The
         # resources session expires with the sandbox, and a verify after that is masked as SESSION_EXPIRED.
         ttl_s: 25200
-        metadata:
-          # Leave out the shared S3 bucket (/mnt/s3-data): a grep or glob from "/" walks it and never returns.
-          nemo.nvidia.com/s3-hostpath: "false"
       datasets:
         - name: swebench_multilingual
           type: benchmark

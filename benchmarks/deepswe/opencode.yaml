@@ -18,10 +18,6 @@ deepswe_opencode_resources_server:
       # The agent sandbox has no network: stage the ripgrep that prepare.py downloads and checks, for OpenCode's
       # grep and glob tools (pinned on the agent below).
       agent_ripgrep_path: resources_servers/deepswe/data/cache/opencode-runtime/rg
-      sandbox_config:
-        metadata:
-          # Leave out the shared S3 bucket (/mnt/s3-data): a grep or glob from "/" walks it and never returns.
-          nemo.nvidia.com/s3-hostpath: "false"
 
 deepswe_opencode_agent:
   _inherit_from: opencode_agent
