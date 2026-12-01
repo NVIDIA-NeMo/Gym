@@ -316,6 +316,13 @@ def install_fake_server_client(
     return server_client
 
 
+def replace_limit_file(fpath: Path, text: str) -> None:
+    """Replace ``num_samples_in_parallel_file`` in one step, so that no read of it sees a half-written file."""
+    staged = fpath.with_name(f"{fpath.name}.staged")
+    staged.write_text(text, encoding="utf-8")
+    staged.replace(fpath)
+
+
 def failing_row(task_index: int = 7) -> dict:
     return {
         AGENT_REF_KEY_NAME: {"name": "my_agent"},
@@ -926,6 +933,250 @@ class TestRolloutCollection:
             assert {state[driver_key].limit for state in states_during_dispatch} == {expected_limit}
             assert all(1 <= state[driver_key].active <= expected_limit for state in states_during_dispatch)
         concurrency._reset_for_testing()
+
+    async def test_run_from_config_follows_the_limit_in_a_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        empty_global_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+        from nemo_gym.telemetry import concurrency
+
+        concurrency._reset_for_testing()
+        monkeypatch.setattr(rollout_collection, "PARALLEL_LIMIT_FILE_POLL_S", 0.01)
+        limit_fpath = tmp_path / "parallel-limit"
+        replace_limit_file(limit_fpath, "1\n")
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_text(
+            "\n".join(
+                json.dumps({AGENT_REF_KEY_NAME: {"name": "alpha"}, "responses_create_params": {"input": []}})
+                for _ in range(6)
+            )
+            + "\n"
+        )
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_fpath),
+            output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+            num_samples_in_parallel_file=str(limit_fpath),
+            disable_aggregation=True,
+            disable_health_check=True,
+            dispatch_reservation_interval_s=0.0,
+        )
+        driver_key = concurrency._LimitKey("rollout_driver", "rollouts", None)
+        states = []
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs) -> FakeResponse:
+            states.append(concurrency._limit_states()[driver_key])
+            if len(states) == 1:
+                # The first rollout runs alone, under the limit the file starts with, and the file then raises it.
+                replace_limit_file(limit_fpath, "3\n")
+                async with asyncio.timeout(5):
+                    while concurrency._limit_states()[driver_key].limit != 3:
+                        await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            states.append(concurrency._limit_states()[driver_key])
+            return FakeResponse(200, {"response": {}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha",))
+
+        await RolloutCollectionHelper().run_from_config(config)
+
+        assert (states[0].limit, states[0].active, states[0].queued) == (1, 1, 5)
+        assert {state.limit for state in states} == {1, 3}
+        assert max(state.active for state in states) == 3
+        out = capsys.readouterr().out
+        assert f"Querying with 1 concurrent requests; the limit follows {limit_fpath}" in out
+        assert "Concurrent requests: 1 -> 3 (1 running, 5 waiting)" in out
+        assert not [task for task in asyncio.all_tasks() if "_follow_parallel_limit_file" in repr(task)]
+        concurrency._reset_for_testing()
+
+    @pytest.mark.parametrize("text", [None, "", "many"], ids=["no file", "empty", "not a count"])
+    async def test_a_limit_file_without_a_number_starts_no_rollout_and_warns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        empty_global_config: MagicMock,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        text: str | None,
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+        from nemo_gym.telemetry import concurrency
+
+        concurrency._reset_for_testing()
+        monkeypatch.setattr(rollout_collection, "PARALLEL_LIMIT_FILE_POLL_S", 0.01)
+        limit_fpath = tmp_path / "parallel-limit"
+        if text is not None:
+            replace_limit_file(limit_fpath, text)
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_text(
+            "\n".join(
+                json.dumps({AGENT_REF_KEY_NAME: {"name": "alpha"}, "responses_create_params": {"input": []}})
+                for _ in range(4)
+            )
+            + "\n"
+        )
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_fpath),
+            output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+            num_samples_in_parallel_file=str(limit_fpath),
+            disable_aggregation=True,
+            disable_health_check=True,
+            dispatch_reservation_interval_s=0.0,
+        )
+        driver_key = concurrency._LimitKey("rollout_driver", "rollouts", None)
+        held_back = []
+        states = []
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs) -> FakeResponse:
+            await asyncio.sleep(0.01)
+            states.append(concurrency._limit_states()[driver_key])
+            return FakeResponse(200, {"response": {}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha",))
+
+        async def write_a_number_once_every_rollout_waits() -> None:
+            async with asyncio.timeout(5):
+                while (state := concurrency._limit_states().get(driver_key)) is None or state.queued < 4:
+                    await asyncio.sleep(0.01)
+            # Several reads of the file later, still nothing has started.
+            await asyncio.sleep(0.1)
+            held_back.append((concurrency._limit_states()[driver_key], len(states)))
+            replace_limit_file(limit_fpath, "2\n")
+
+        with caplog.at_level("WARNING", logger=rollout_collection.__name__):
+            writer = asyncio.create_task(write_a_number_once_every_rollout_waits())
+            await RolloutCollectionHelper().run_from_config(config)
+            await writer
+
+        state, started = held_back[0]
+        assert (state.limit, state.active, state.queued, started) == (0, 0, 4, 0)
+        assert {state.limit for state in states} == {2}
+        assert max(state.active for state in states) == 2
+        warned = [record.getMessage() for record in caplog.records if "holds no number" in record.getMessage()]
+        assert warned == [
+            f"{limit_fpath} is missing or holds no number: the limit on concurrent requests is 0, "
+            "and no rollout starts until the file holds a number."
+        ]
+        out = capsys.readouterr().out
+        assert f"Querying with 0 concurrent requests; the limit follows {limit_fpath}" in out
+        assert "Concurrent requests: 0 -> 2 (0 running, 4 waiting)" in out
+        concurrency._reset_for_testing()
+
+    async def test_a_limit_file_that_loses_its_number_holds_new_rollouts_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+        from nemo_gym.telemetry import concurrency
+
+        concurrency._reset_for_testing()
+        monkeypatch.setattr(rollout_collection, "PARALLEL_LIMIT_FILE_POLL_S", 0.01)
+        limit_fpath = tmp_path / "parallel-limit"
+        replace_limit_file(limit_fpath, "3")
+        limit_file = rollout_collection._ParallelLimitFile(limit_fpath)
+        semaphore = concurrency.AdjustableSemaphore(
+            limit_file.read(), component="rollout_driver", limit_name="rollouts"
+        )
+        await semaphore.acquire()
+        follower = asyncio.create_task(rollout_collection._follow_parallel_limit_file(semaphore, limit_file))
+        try:
+            with caplog.at_level("WARNING", logger=rollout_collection.__name__):
+                limit_fpath.unlink()
+                async with asyncio.timeout(5):
+                    while semaphore.limit != 0:
+                        await asyncio.sleep(0.01)
+                # Several reads of the missing file later, there is still one warning.
+                await asyncio.sleep(0.1)
+        finally:
+            follower.cancel()
+            await asyncio.gather(follower, return_exceptions=True)
+
+        # The rollout that runs keeps its slot; a new one would wait.
+        assert (semaphore.active, semaphore.locked()) == (1, True)
+        assert len([record for record in caplog.records if "holds no number" in record.getMessage()]) == 1
+        concurrency._reset_for_testing()
+
+    def test_the_warning_about_a_limit_file_without_a_number_repeats_only_after_a_while(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+
+        limit_fpath = tmp_path / "parallel-limit"
+        limit_file = rollout_collection._ParallelLimitFile(limit_fpath)
+
+        def warnings_so_far() -> int:
+            return len([record for record in caplog.records if "holds no number" in record.getMessage()])
+
+        with caplog.at_level("WARNING", logger=rollout_collection.__name__):
+            assert [limit_file.read() for _ in range(3)] == [0, 0, 0]
+            assert warnings_so_far() == 1
+
+            replace_limit_file(limit_fpath, "4")
+            assert limit_file.read() == 4
+            assert warnings_so_far() == 1
+
+            # A file that had a number and lost it is reported anew.
+            replace_limit_file(limit_fpath, "four")
+            assert [limit_file.read() for _ in range(3)] == [0, 0, 0]
+            assert warnings_so_far() == 2
+
+            # And while it lasts, again once the time between two warnings has passed.
+            monkeypatch.setattr(rollout_collection, "PARALLEL_LIMIT_FILE_WARNING_S", 0.0)
+            assert limit_file.read() == 0
+            assert warnings_so_far() == 3
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("100\n", 100, id="a count"),
+            pytest.param("0", 0, id="zero holds new rollouts back"),
+            pytest.param(None, None, id="no file"),
+            pytest.param("", None, id="empty, as while it is being written"),
+            pytest.param("1e3", None, id="not a count"),
+            pytest.param("-1", None, id="negative"),
+            pytest.param("5 6", None, id="two numbers"),
+            pytest.param("\u00b2", None, id="a digit that is no number"),
+            pytest.param("1" * 10, None, id="too long for a count of rollouts"),
+        ],
+    )
+    def test_only_a_count_in_the_limit_file_is_a_limit(
+        self, tmp_path: Path, text: str | None, expected: int | None
+    ) -> None:
+        from nemo_gym.rollouts.rollout_collection import _read_parallel_limit
+
+        limit_fpath = tmp_path / "parallel-limit"
+        if text is not None:
+            limit_fpath.write_text(text, encoding="utf-8")
+
+        assert _read_parallel_limit(limit_fpath) == expected
+
+    @pytest.mark.parametrize(
+        "config_type, config",
+        [
+            (RolloutCollectionConfig, {"input_jsonl_fpath": "in.jsonl", "output_jsonl_fpath": "out.jsonl"}),
+            (E2ERolloutCollectionConfig, {"output_jsonl_fpath": "out.jsonl", "split": "train"}),
+        ],
+    )
+    def test_a_fixed_limit_and_a_limit_file_exclude_each_other(
+        self, config_type: type[RolloutCollectionConfig | E2ERolloutCollectionConfig], config: dict[str, str]
+    ) -> None:
+        with pytest.raises(ValidationError, match="set one of them"):
+            config_type.model_validate(
+                {**config, "num_samples_in_parallel": 4, "num_samples_in_parallel_file": "parallel-limit"}
+            )
+
+        validated = config_type.model_validate({**config, "num_samples_in_parallel_file": "parallel-limit"})
+        assert (validated.num_samples_in_parallel, validated.num_samples_in_parallel_file) == (None, "parallel-limit")
+
+    def test_a_limit_file_needs_a_path(self, tmp_path: Path) -> None:
+        with pytest.raises(ValidationError, match="num_samples_in_parallel_file"):
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(tmp_path / "input.jsonl"),
+                output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+                num_samples_in_parallel_file="",
+            )
 
     @pytest.mark.parametrize("resume_from_cache", [False, True])
     @pytest.mark.parametrize("route_failures_to_sidecar", [False, True])
@@ -10312,12 +10563,23 @@ class TestDispatchBudget:
         assert "No completed rollouts to report latency for." in out
 
     def test_dispatch_budget_requires_finite_concurrency(self, tmp_path: Path) -> None:
-        with pytest.raises(ValueError, match="num_samples_in_parallel or max_resident_rollout_tasks"):
+        with pytest.raises(
+            ValueError,
+            match="num_samples_in_parallel, num_samples_in_parallel_file or max_resident_rollout_tasks",
+        ):
             RolloutCollectionConfig(
                 input_jsonl_fpath=str(tmp_path / "input.jsonl"),
                 output_jsonl_fpath=str(tmp_path / "output.jsonl"),
                 dispatch_budget_s=1800.0,
             )
+
+    def test_dispatch_budget_accepts_a_limit_that_follows_a_file(self, tmp_path: Path) -> None:
+        RolloutCollectionConfig(
+            input_jsonl_fpath=str(tmp_path / "input.jsonl"),
+            output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+            dispatch_budget_s=1800.0,
+            num_samples_in_parallel_file=str(tmp_path / "parallel-limit"),
+        )
 
     def test_dispatch_budget_accepts_max_resident_rollout_tasks_without_num_samples_in_parallel(
         self, tmp_path: Path

@@ -641,6 +641,7 @@ _COLLECTION_OPTIONS = frozenset(
         "output_jsonl_fpath",
         "input_jsonl_fpath",
         "num_samples_in_parallel",
+        "num_samples_in_parallel_file",
         "max_resident_rollout_tasks",
         "retain_results_in_memory",
         "require_complete",
