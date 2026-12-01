@@ -869,6 +869,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_ripgrep_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Alternative to sandbox_ripgrep_path: upload from the agent server before checking the same SHA-256.
     local_ripgrep_binary_path: Path | None = None
+    # Per agent server worker, independently of episode concurrency.
+    ripgrep_upload_concurrency: int = Field(default=2, gt=0)
     # Sandbox sessions only. Without a pinned rg or one on the task PATH, setup fails; true lets OpenCode download
     # ripgrep on demand instead, which works only where the sandbox can reach GitHub.
     sandbox_ripgrep_download: bool = False
@@ -1044,13 +1046,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     # A re-bound session renders its configuration again, with the MCP grants of the seed that re-binds it.
     rebinds_tool_accesses: ClassVar[bool] = True
     _local_setup_task: asyncio.Task[str | None] | None = PrivateAttr(default=None)
-    _runtime_upload_sem: Semaphore = PrivateAttr(default_factory=lambda: Semaphore(2))
+    _runtime_upload_sem: Semaphore = PrivateAttr()
     sem: Semaphore | None = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         self.sem = Semaphore(self.config.concurrency) if self.config.concurrency is not None else None
+        self._runtime_upload_sem = Semaphore(self.config.ripgrep_upload_concurrency)
 
     @property
     def _opencode2(self) -> bool:
