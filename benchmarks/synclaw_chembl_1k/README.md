@@ -71,7 +71,7 @@ A score is comparable only with runs that share:
 
 - the BioNeMo-SynClaw revision pinned in `resources_servers/synclaw/pyproject.toml` (reaction templates, prompts,
   tools and scoring), with the resources server's and agent's default settings;
-- the eMolecules release in the database (`2026-09-01` by default; see `prepare_db.py --release`);
+- the eMolecules release in the database (`2026-12-01` by default; see `prepare_db.py --release`);
 - the task file from `gym eval prepare` (isotope labels stripped) and one rollout per task.
 
 Changing any of these changes results, so bump `version` in `manifest.yaml` when the pin or the

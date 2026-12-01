@@ -26,7 +26,7 @@ BUILD_DIR = SERVER_DIR / ".synclaw_build"
 DEFAULT_OUTPUT = SERVER_DIR / "data" / "synclaw_emolecules.sqlite"
 COMMON_REAGENTS = "data/building_blocks/common_reagent_building_blocks.txt"
 # BioNeMo-SynClaw names no default release because eMolecules retires old ones; this is the tested one.
-DEFAULT_EMOLECULES_RELEASE = "2026-09-01"
+DEFAULT_EMOLECULES_RELEASE = "2026-12-01"
 
 
 def pinned_synclaw() -> tuple[str, str]:

@@ -54,7 +54,7 @@ reagents, and builds the index. It needs `git` and `uv`. The result is written t
 `resources_servers/synclaw/data/synclaw_emolecules.sqlite`, the resources server's default `db_path`,
 so no override is needed.
 
-By default it downloads the `2026-09-01` eMolecules release.
+By default it downloads the `2026-12-01` eMolecules release.
 eMolecules publishes dated releases and may retire old ones; if the download fails, pass a newer
 release date:
 
