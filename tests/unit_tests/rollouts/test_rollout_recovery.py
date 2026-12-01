@@ -2480,10 +2480,19 @@ async def test_a_grading_provider_stop_ends_the_run_without_a_retry(
         assert "resets at 2026-11-07 21:33 UTC" in str(raised.value)
 
 
-async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(runner_config, monkeypatch):
+@pytest.mark.parametrize("old_terminal_stamp", [False, True])
+async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(
+    runner_config, monkeypatch, old_terminal_stamp
+):
     """A spent key fails every later call too, so the collector stops dispatching, also without require_complete."""
+    from nemo_gym.eval.recovery.decision import RecoveryAction
     from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from tests.helpers.recovery_cut_runs import _decide
 
+    job = Path(runner_config.output_jsonl_fpath).parent
+    artifacts = job / "artifacts"
+    artifacts.mkdir()
+    runner_config.output_jsonl_fpath = str(artifacts / "rollouts.jsonl")
     calls = []
 
     async def post(**kwargs):
@@ -2494,7 +2503,8 @@ async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(runner_c
             {
                 "_ng_failure_class": "provider_quota_exhausted",
                 "_ng_failure_kind": "provider_quota_exhausted",
-                "_ng_failure_terminal": True,
+                "_ng_failure_terminal": old_terminal_stamp,
+                "_ng_failure_partial_response": {"status": "failed", "output": []},
                 "_ng_failure_message": "Model HTTP 422: budget_exceeded",
                 "_ng_failure_stage": "agent",
             },
@@ -2505,8 +2515,63 @@ async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(runner_c
         await RolloutCollectionHelper().run_from_config(runner_config)
 
     assert raised.value.failure_kind == "provider_quota_exhausted" and raised.value.exit_code == 76
-    # Rows dispatch one at a time: the two tasks after the first are never sent.
+    assert "model provider" in str(raised.value)
     assert len(calls) == 1
+    # Once the scheduler confirms the allocation ended, its in-flight reservations can also resume.
+    _, plan = _decide(job, allocation_cut=True)
+    assert plan.action == RecoveryAction.RESUBMIT
+    assert plan.identities["retryable"] == [(0, 0)]
+
+    # A new invocation after funding is restored also runs the task that first encountered the quota error.
+    success = AsyncMock(return_value=FakeResponse(200, {"reward": 1.0, "response": {}}))
+    install_fake_server_client(monkeypatch, success)
+    await RolloutCollectionHelper().run_from_config(runner_config.model_copy(update={"resume_from_cache": True}))
+    saved = list(read_records(Path(runner_config.output_jsonl_fpath)))
+    assert sorted(row[collection.TASK_INDEX_KEY_NAME] for row in saved) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("resident_limit", [2, None], ids=["bounded", "eager"])
+async def test_quota_stop_persists_settled_siblings(runner_config, monkeypatch, resident_limit):
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    runner_config.num_samples_in_parallel = 2
+    runner_config.max_resident_rollout_tasks = resident_limit
+    release_success = asyncio.Event()
+    success_returned = asyncio.Event()
+    unfinished = asyncio.Event()
+
+    async def post(**kwargs):
+        task = kwargs["json"][collection.TASK_INDEX_KEY_NAME]
+        if task == 0:
+            return FakeResponse(
+                200,
+                {
+                    "_ng_failure_class": "provider_quota_exhausted",
+                    "_ng_failure_kind": "provider_quota_exhausted",
+                    "_ng_failure_stage": "agent",
+                },
+            )
+        if task == 1:
+            await release_success.wait()
+            success_returned.set()
+            return FakeResponse(200, {"reward": 1.0, "response": {}})
+        await unfinished.wait()
+        pytest.fail("unfinished request survived the quota stop")
+
+    enrich = collection.enrich_run_result
+
+    async def enrich_and_release(row, result, **kwargs):
+        await enrich(row, result, **kwargs)
+        if row[collection.TASK_INDEX_KEY_NAME] == 0:
+            release_success.set()
+            await success_returned.wait()
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    monkeypatch.setattr(collection, "enrich_run_result", enrich_and_release)
+    with pytest.raises(IncompleteEvaluationError, match="quota is exhausted"):
+        await asyncio.wait_for(RolloutCollectionHelper().run_from_config(runner_config), timeout=10)
+    saved = list(read_records(Path(runner_config.output_jsonl_fpath)))
+    assert [(row[collection.TASK_INDEX_KEY_NAME], row["reward"]) for row in saved] == [(1, 1.0)]
 
 
 @pytest.mark.parametrize(

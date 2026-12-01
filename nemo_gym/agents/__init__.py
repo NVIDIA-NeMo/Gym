@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         confirmed_policy_response_timeout,
         failure_outcome_policy,
         queued_policy_response_timeout,
+        report_rejected_request,
     )
     from nemo_gym.agents.agent_tools import (
         restricted_network_policy,
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     )
     from nemo_gym.agents.base_responses_api_agent import (
         AGENT_ACTIVATION_HEADER,
+        AGENT_EPISODE_STEP_LIMIT_HEADER,
         AGENT_SESSION_COOKIE_KEY,
         ROLLOUT_STOP_METADATA_KEY,
         AgentCloseSessionRequest,
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
         BaseResponsesAPIAgentConfig,
         Body,
         RolloutStopRequest,
+        RolloutStopResponse,
         SimpleResponsesAPIAgent,
         assert_model_url_reachable_from_sandbox,
     )
@@ -117,6 +120,7 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",
+    "AGENT_EPISODE_STEP_LIMIT_HEADER": "base_responses_api_agent",
     "AGENT_OUTCOME_METADATA_KEY": "agent_outcome",
     "AGENT_SESSION_COOKIE_KEY": "base_responses_api_agent",
     "AGENT_TIMEOUT_METADATA_KEY": "utils.task_timeout",
@@ -158,6 +162,7 @@ _PUBLIC_API = {
     "ROLLOUT_STOP_METADATA_KEY": "base_responses_api_agent",
     "RestoredLaunch": "utils.supervisor_client",
     "RolloutStopRequest": "base_responses_api_agent",
+    "RolloutStopResponse": "base_responses_api_agent",
     "STOP_REQUEST_FILE": "utils.supervisor_client",
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
@@ -177,6 +182,7 @@ _PUBLIC_API = {
     "check_restored": "utils.supervisor_client",
     "confirmed_policy_response_timeout": "agent_outcome",
     "queued_policy_response_timeout": "agent_outcome",
+    "report_rejected_request": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",

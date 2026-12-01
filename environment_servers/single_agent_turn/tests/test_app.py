@@ -55,6 +55,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
     AgentContext,
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
@@ -691,7 +692,9 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
 ) -> None:
     environment_server, client = _skipping_environment_server(environment=environment, agent=agent)
 
-    result = await environment_server.run_request(_request())
+    request = _request()
+    request.task.task_input.task_data[NG_SANDBOX_ACCESS_KEY] = "task metadata"
+    result = await environment_server.run_request(request)
 
     assert result.failure is None
     assert [path for _, path, _ in client.calls] == [
@@ -704,6 +707,7 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
     dumped = result.result.model_dump()
     assert dumped["reward"] == reward
     assert dumped["verification_skipped"] is True
+    assert NG_SANDBOX_ACCESS_KEY not in dumped
     # The same flat shape a verified result has: the verify body plus the reward.
     assert dumped["instance_id"] == "task"
     assert dumped["response"]["id"] == "response"
@@ -1929,7 +1933,7 @@ async def _assert_classified_agent_failure_policy(
     *,
     config: dict | None = None,
     message: str = "Native failure details",
-):
+) -> SingleAgentTurnResponse:
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 
     environment, client = _environment_server()
@@ -2004,7 +2008,7 @@ async def test_a_model_endpoint_with_a_spent_key_stops_the_evaluation(
     outcome = {"failure_kind": "model_request_error", "status_code": status_code}
     # A 422 that is not a spent key keeps its grading; a 429 rate limit keeps its retry.
     verifiable = status_code == 422 and not exhausted
-    retryable = status_code == 429 and not exhausted
+    retryable = exhausted or status_code == 429
     result = await _assert_classified_agent_failure_policy(
         outcome, verifiable, retryable, message=f"Model HTTP {status_code}: {body}"
     )
@@ -2012,7 +2016,7 @@ async def test_a_model_endpoint_with_a_spent_key_stops_the_evaluation(
         return
     assert (result.failure.failure_kind == PROVIDER_QUOTA_EXHAUSTED) is exhausted
     if exhausted:
-        assert result.failure.terminal is True
+        assert result.failure.terminal is False
         stop = _quota_exhausted_stop([{"failure_kind": result.failure.failure_kind}])
         assert stop is not None and stop.failure_kind == PROVIDER_QUOTA_EXHAUSTED
 
