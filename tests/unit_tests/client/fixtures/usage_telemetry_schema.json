@@ -152,6 +152,198 @@
                     "pythonVersion",
                     "os"
                 ]
+            },
+            "gym_run": {
+                "description": "Emitted once per process that ran NeMo Gym servers or collected rollouts: gym env start, gym eval run (with or without --no-serve), or a program such as a training framework that starts Gym's servers itself. Names only components that ship with NeMo Gym; any other component is reported as 'custom'. Contains no file paths, prompts, rollouts, or other user-supplied strings except configured model names, and a model given as a local path is reported as 'local_path'.",
+                "type": "object",
+                "eventMeta": {
+                    "service": "telemetry",
+                    "gdpr": {
+                        "category": "functional",
+                        "description": "Technical metadata about a NeMo Gym run: how it was started, its outcome, the training library that started the run (detected or declared), the NeMo Gym resources servers, environment servers, agents and model server types it configured (names of components NeMo Gym ships, else 'custom'), the configured model names (local paths reported as 'local_path'), where its tasks came from and the names of public datasets it ran (else 'custom'), task and rollout counts, the in-flight rollout limit, duration, CI flag, install source, Python minor version, and operating system family.",
+                        "personalization": ""
+                    }
+                },
+                "properties": {
+                    "nemoSource": {
+                        "description": "The NeMo product that created the event. Always 'gym' for this event type.",
+                        "$ref": "#/definitions/types/NemoSourceEnum"
+                    },
+                    "deploymentType": {
+                        "description": "'cli' when a gym command started the run, 'library' when another program started Gym's servers in its own process, unless NEMO_DEPLOYMENT_TYPE names another DeploymentTypeEnum value; NVIDIA's own runs set it to 'nvidia-internal' or 'slurm-nvidia-internal' so they can be told apart from users'.",
+                        "$ref": "#/definitions/types/DeploymentTypeEnum"
+                    },
+                    "taskStatus": {
+                        "description": "Outcome of the run: 'success', 'failure', 'interrupted' (Ctrl-C or SIGTERM), or 'undefined' when the process exited without NeMo Gym seeing the outcome (a program that never stopped Gym's servers). For a gym command it is the command's outcome, as in gym_cli_command, so a gym env start stopped with Ctrl-C reports 'interrupted'.",
+                        "$ref": "#/definitions/types/TaskStatusEnum"
+                    },
+                    "entryPoint": {
+                        "type": "string",
+                        "enum": [
+                            "env_start",
+                            "eval_run",
+                            "eval_run_no_serve",
+                            "library"
+                        ],
+                        "description": "What started the run: 'env_start' (gym env start), 'eval_run' (gym eval run, which also starts the servers), 'eval_run_no_serve' (gym eval run --no-serve against servers already running), or 'library' (another program started Gym's servers in its own process)."
+                    },
+                    "trainingLib": {
+                        "type": "string",
+                        "enum": [
+                            "nemo_rl",
+                            "verl",
+                            "unsloth",
+                            "miles",
+                            "undefined"
+                        ],
+                        "description": "Training library that started the run: detected when it runs Gym in its own process (nemo_rl, verl), or declared through NEMO_GYM_TRAINING_LIB by an integration that starts gym env start and calls it over HTTP (unsloth, miles). 'undefined' when neither applies."
+                    },
+                    "resourcesServers": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        },
+                        "description": "Resources servers the run configured, sorted and deduplicated: the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
+                    },
+                    "environmentServers": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        },
+                        "description": "Environment servers the run configured, sorted and deduplicated (for example 'legacy_agent' or 'harbor'): the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
+                    },
+                    "agentHarnesses": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        },
+                        "description": "Agents the run configured, sorted and deduplicated: the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
+                    },
+                    "modelServerTypes": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                        },
+                        "description": "Model server types the run configured, sorted and deduplicated (for example 'vllm_model' or 'openai_model'): the name of each one NeMo Gym ships, else 'custom'. At most 32 values."
+                    },
+                    "modelNames": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 192,
+                            "pattern": "^(local_path|other|([A-Za-z0-9][A-Za-z0-9._-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,126})$"
+                        },
+                        "description": "Model names the run's model servers are configured with, sorted and deduplicated: the configured name (for example 'Qwen/Qwen3-8B'), 'local_path' when it is a file path, or 'other' when it does not have the shape of a model ID. At most 32 values. A name that does not fit the item pattern, such as one with more than one '/', is sent as 'other'."
+                    },
+                    "taskSources": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "gym_benchmark",
+                                "harbor_registry",
+                                "harbor_package",
+                                "git",
+                                "task_folder",
+                                "jsonl"
+                            ]
+                        },
+                        "description": "Where the run's tasks came from, sorted and deduplicated: 'gym_benchmark' (a benchmark NeMo Gym ships), 'harbor_registry' (Harbor's public dataset registry), 'harbor_package' (Harbor's package store), 'git' (task folders fetched from a git repository), 'task_folder' (task folders on disk), or 'jsonl' (rows from any other dataset, reported only when nothing else named the run's tasks). Empty when the run named no benchmark, prepared no task folders and dispatched no rollouts."
+                    },
+                    "datasetNames": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "maxLength": 129,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+                        },
+                        "description": "Public datasets the run's tasks came from, sorted and deduplicated: the name of a benchmark NeMo Gym ships (for example 'math-500' or 'terminal_bench_4'), or a dataset from Harbor's public registry as '<dataset>@<version>' (for example 'terminal-bench@2.0'); 'custom' for any other dataset. At most 32 values."
+                    },
+                    "taskCount": {
+                        "description": "Tasks whose rollouts this process dispatched, summed over its dispatches. 0 when the process dispatched none, such as gym env start serving rollouts that another process requests.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                    },
+                    "rolloutCount": {
+                        "description": "Rollouts this process dispatched, summed over its dispatches. 0 when it dispatched none.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                    },
+                    "concurrency": {
+                        "description": "The largest limit on rollouts in flight across this process's dispatches. 0 when no limit was set or no rollouts were dispatched.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                    },
+                    "durationSec": {
+                        "description": "Wall-clock seconds from the start of the servers (or of a --no-serve collection) to the end of the gym command, or to the servers' shutdown for a 'library' run.",
+                        "type": "number",
+                        "minimum": 0
+                    },
+                    "isCi": {
+                        "type": "boolean",
+                        "description": "Whether the run happened in a CI environment (CI, GITHUB_ACTIONS, GITLAB_CI, BUILDKITE, JENKINS_URL, or TF_BUILD set)."
+                    },
+                    "installSource": {
+                        "type": "string",
+                        "enum": [
+                            "pypi",
+                            "git",
+                            "source",
+                            "undefined"
+                        ],
+                        "description": "How NeMo Gym was installed."
+                    },
+                    "pythonVersion": {
+                        "type": "string",
+                        "maxLength": 32,
+                        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+                        "description": "Python major.minor version, for example '3.13'."
+                    },
+                    "os": {
+                        "type": "string",
+                        "enum": [
+                            "linux",
+                            "darwin",
+                            "windows",
+                            "other"
+                        ],
+                        "description": "Operating system family; 'other' for any other system."
+                    }
+                },
+                "additionalProperties": false,
+                "required": [
+                    "nemoSource",
+                    "deploymentType",
+                    "taskStatus",
+                    "entryPoint",
+                    "trainingLib",
+                    "resourcesServers",
+                    "environmentServers",
+                    "agentHarnesses",
+                    "modelServerTypes",
+                    "modelNames",
+                    "taskSources",
+                    "datasetNames",
+                    "taskCount",
+                    "rolloutCount",
+                    "concurrency",
+                    "durationSec",
+                    "isCi",
+                    "installSource",
+                    "pythonVersion",
+                    "os"
+                ]
             }
         }
     }

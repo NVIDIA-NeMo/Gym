@@ -306,6 +306,43 @@ class TestRunTargetWithABenchmark:
         assert seen["agent"] == "mini_swe_agent"
         assert seen["rows_name"] == "tasks_mini_swe_agent.jsonl"
 
+    def test_the_prepared_dataset_is_noted_for_usage_telemetry(self, monkeypatch: MonkeyPatch, tmp_path) -> None:
+        folder = tmp_path / "ds"
+        tasks = [load_task(write_task(folder / "a", dockerfile=PULL_DOCKERFILE))]
+        prepared = PreparedTaskset(
+            "ds",
+            folder,
+            tasks,
+            tmp_path / "out" / "tasks.jsonl",
+            tmp_path / "out",
+            dataset_source="harbor-registry",
+            dataset_ref="harbor:terminal-bench@2.0",
+            entry="terminal_bench_4",
+        )
+        noted: list[dict] = []
+
+        def fake_note(**kwargs: str | None) -> None:
+            noted.append(kwargs)
+            raise _Stop
+
+        monkeypatch.setattr(cli_eval, "_prepare_for_agent", lambda *args: prepared)
+        monkeypatch.setattr(cli_eval, "note_task_folders", fake_note)
+        path = _benchmark(tmp_path, "tb", _harbor_config())
+        monkeypatch.setenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, str(tmp_path))
+        args = argparse.Namespace(
+            _parser=argparse.ArgumentParser(), target=None, sandbox=None, agent=None, agent_type=None
+        )
+        with pytest.raises(_Stop):
+            cli_eval.run_target(args, [f"+config_paths=[{path.resolve()}]"], benchmark=harbor_benchmark(path))
+        assert noted == [
+            {
+                "taskset": "ds",
+                "entry": "terminal_bench_4",
+                "source": "harbor-registry",
+                "ref": "harbor:terminal-bench@2.0",
+            }
+        ]
+
     def test_agent_type_swaps_the_harness(self, monkeypatch: MonkeyPatch, tmp_path) -> None:
         seen, _ = self._run(monkeypatch, tmp_path, agent_type="hermes_agent")
         assert seen["agent"] == "hermes_agent"
