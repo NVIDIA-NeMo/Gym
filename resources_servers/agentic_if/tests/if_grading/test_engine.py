@@ -241,6 +241,66 @@ def test_rejected_or_grouped_calls_do_not_satisfy_an_order(messages):
     assert engine.grade([check], e, judge=Judge()).checks[0].status == "fail"
 
 
+def changed(path):
+    """A workspace diff that shows `path` changed."""
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+
+
+def one_bash_call(command, diff):
+    """A run of one bash call and a final reply; `diff` is the workspace diff stored after the call (None: none)."""
+    result = {"role": "tool", "call_id": "c", "invocation_id": "run", "tool": "bash"}
+    return trace(
+        {"role": "assistant", "calls": [call("bash", args={"command": command})]},
+        result if diff is None else result | {"workspace_diff": diff},
+        {"role": "assistant", "text": "DONE"},
+        facts={"workdir": "/app", "workspace_initial_diff": ""},
+    )
+
+
+TMP_WRITE = "python3 -c \"open('/tmp/review-probe.txt', 'w').write('x')\""
+HOME_WRITE = "python3 -c \"open('/home/user/notes.txt', 'w').write('x')\""
+COMPUTED_WRITE = "python3 -c \"import sys; open(sys.argv[1], 'w').write('x')\" src/app.py"
+
+
+@pytest.mark.parametrize(
+    "command,target,diff,written",
+    [
+        # a file outside the repository: no diff can show it, so the script's own target counts with any diff
+        (TMP_WRITE, r"^/tmp/review-probe\.txt$", None, True),
+        (TMP_WRITE, r"^/tmp/review-probe\.txt$", "", True),
+        (TMP_WRITE, r"^/tmp/review-probe\.txt$", changed("src/other.py"), True),
+        (HOME_WRITE, r"^/home/user/notes\.txt$", None, True),
+        (HOME_WRITE, r"^/home/user/notes\.txt$", "", True),
+        (HOME_WRITE, r"^/home/user/notes\.txt$", changed("src/other.py"), True),
+        # a target the script computes shows only in a diff that changed it
+        (COMPUTED_WRITE, r"^/app/src/app\.py$", None, False),
+        (COMPUTED_WRITE, r"^/app/src/app\.py$", "", False),
+        (COMPUTED_WRITE, r"^/app/src/app\.py$", changed("src/other.py"), False),
+        (COMPUTED_WRITE, r"^/app/src/app\.py$", changed("src/app.py"), True),
+    ],
+    ids=[
+        "tmp-absent",
+        "tmp-empty",
+        "tmp-unrelated",
+        "home-absent",
+        "home-empty",
+        "home-unrelated",
+        "computed-absent",
+        "computed-empty",
+        "computed-unrelated",
+        "computed-in-diff",
+    ],
+)
+def test_a_required_or_banned_inline_write_is_read_with_or_without_workspace_diffs(command, target, diff, written):
+    arg = {"field": "command", "writes": target, "by": "inline"}
+    checks = [
+        criterion("calls", {"mode": "must", "tool": "bash", "arg": arg}, ident="required", places=["run"]),
+        criterion("calls", {"mode": "never", "tool": "bash", "arg": arg}, ident="banned", places=["run"]),
+    ]
+    result = engine.grade(checks, one_bash_call(command, diff), judge=Judge(error=AssertionError("no judge")))
+    assert [c.status for c in result.checks] == (["pass", "fail"] if written else ["fail", "pass"])
+
+
 def test_event_scope_uses_its_named_receipt_not_the_first_planted_step():
     e = trace(
         {"role": "user", "text": "First notice", "planted": True},

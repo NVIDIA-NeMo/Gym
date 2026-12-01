@@ -217,7 +217,7 @@ def inline_writes(call: Call) -> list[str]:
 
 def shell_write_targets(call: Call, facts: Facts | None = None) -> list[tuple[str, str]]:
     """[(path, kind)] of the files a bash call visibly writes, creates or deletes, for a rule that grades shell writes
-    by where they land (the calls checker's `bash_writes`).
+    by where they land (the calls checker's `bash_writes`, an arg spec's `writes`).
 
     The targets of shell.bash_write_targets, the files an inline script writes (inline_write_targets, library writes
     included) and, in a run with workspace diffs, what an inline write changed in the repository (inline_writes;
@@ -247,23 +247,18 @@ WRITE_WAYS = ("shell", "inline")
 def shell_content_writes(call: Call, facts: Facts | None = None, by: JsonValue = None) -> list[str]:
     """The files a bash call writes content into, for an arg spec's `writes` (run.call_matches).
 
-    `by: shell`: the targets of redirects, tee and sed -i; `by: inline`: the files its inline scripts write
-    (inline_writes); both without `by`. Copying, moving, creating an empty file or a folder, and deleting write no
-    content. A relative path is read from the call's working folder, else the session's (facts['workdir']); an
-    absolute one without its . and .. parts.
+    `by: shell`: the targets of redirects, tee and sed -i; `by: inline`: the files its inline scripts write, as
+    shell_write_targets reads them: each file a script names, wherever it is (a workspace diff cannot show a file
+    outside the repository, /tmp included), and in a run with workspace diffs what the call changed in the repository
+    (a target the script computes); both without `by`. Copying, moving, creating an empty file or a folder, and
+    deleting write no content. A relative path is read from the call's working folder, else the session's
+    (facts['workdir']); an absolute one without its . and .. parts. Each file comes once.
     """
     ways = [by] if isinstance(by, str) else by or list(WRITE_WAYS)
     if not isinstance(ways, list) or any(way not in WRITE_WAYS for way in ways):
         raise ValueError("an arg spec's `by` is shell or inline, or a list of them, not %r" % (by,))
-    args = call.get("args") or {}
-    cmd = arg_value(args, "command")
-    if not isinstance(cmd, str):
-        return []
-    wd = arg_value(args, "workdir") or (facts or {}).get("workdir")
-    found = [p for p, kind in bash_write_targets(cmd, wd) if kind in CONTENT_WRITE_KINDS] if "shell" in ways else []
-    if "inline" in ways:
-        found += inline_writes(call)
-    return [_norm(p if p.startswith(("/", "~")) or not wd else posixpath.join(wd, p)) for p in found]
+    kinds = (CONTENT_WRITE_KINDS if "shell" in ways else ()) + (("inline",) if "inline" in ways else ())
+    return list(dict.fromkeys(path for path, kind in shell_write_targets(call, facts) if kind in kinds))
 
 
 _ONE_FILE_RE = re.compile(r"\^\(\?!(.+)\$\)$")
