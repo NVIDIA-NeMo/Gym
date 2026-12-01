@@ -47,5 +47,3 @@ polymath_environment_server:
         ttl_s: 25200  # above the episode timeout plus the cleanup timeout
         resources:
           memory_mib: 6144  # above the check's own cap, library_verifier_memory_limit_mb (4096)
-      resources_tool_transports:
-      - direct_http
