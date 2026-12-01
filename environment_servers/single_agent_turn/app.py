@@ -82,6 +82,7 @@ from nemo_gym.server_runtime import (
     RESOURCES_TASK_STATE_PATH,
     RESOURCES_TASK_STATE_RELEASE_PATH,
     TOOL_SIDECAR_IMPORT_STATE_PATH,
+    TOOL_STATE_IMPORTED_HEADER,
     AttemptSandbox,
     AttemptSandboxEnvironmentServerConfig,
     BaseEnvironmentServer,
@@ -297,7 +298,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"set resources_tool_transports: [direct_http], not {self.config.resources_tool_transports}"
             )
         self._check_tool_sidecar_agent()
-        self.tool_sidecar.check_provider(self.sandboxes.provider)
+        sandbox = self.config.sandbox_config
+        self.tool_sidecar.check_provider(
+            self.sandboxes.provider,
+            main_has_network_policy=sandbox.network not in (None, "inherit")
+            or sandbox.provider_options.get("network_policy") is not None,
+        )
 
     def _check_tool_sidecar_agent(self) -> None:
         """Allow the stock Simple Agent with remote tools only. Its local Python tools run model-written code."""
@@ -309,7 +315,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 return
         raise ToolSidecarGrantError(
             f"Tool sidecars require the stock simple_agent (app.py) with no agent-local tools; "
-            f"check agent {name!r} (type {agent_type!r}). Model-written code in the agent container "
+            f"check agent {name!r} (type {agent_type!r}). Model-written code in the main container "
             "can reach the sidecar's management interface. Use the HTTP tool grant or remove the tool sidecar."
         )
 
@@ -813,10 +819,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _grant_tool_sidecar(self, handles: "SessionHandles", seed: ResourcesSeedSessionResponse) -> None:
         """Grant the agent the Resources Server's tools in the sidecar its seed declared with a ``tools_port``, once
-        the agent container reaches the tool host there (``tool_sidecar_address``).
+        the main container reaches the tool host there (``tool_sidecar_address``).
 
-        A tool sidecar no retry can grant fails the attempt for good; a tool host the agent container cannot reach
-        fails it as an infrastructure failure. No tool call falls back to the Resources host.
+        A tool sidecar no retry can grant fails the attempt for good; a tool host the main container cannot reach
+        fails it as an infrastructure failure. No tool call falls back to the Resources Server process.
         """
         attempt = handles.attempt_sandbox
         try:
@@ -993,7 +999,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         resources_base_url = self.server_client._resolve_base_url(self.config.resources_server.name).rstrip("/")
         tool_accesses: list[ToolAccess] = []
         if handles.tool_sidecar_url is not None:
-            # The tools run in the group's tool sidecar, which the agent container reaches by its name. The tool host
+            # The tools run in the group's tool sidecar, which the main container reaches by its name. The tool host
             # reads the Resources session's cookies as its own. The group cannot be rebuilt after a crash, so the
             # episode restarts and the grant carries no rollout prefix.
             tool_accesses.append(
@@ -1410,6 +1416,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         verifier_invocations = None
         sandbox_field = {}
         attempt = handles.attempt_sandbox
+        verify_headers = {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
         if handles.tool_sidecar_url is not None and attempt is not None:
             # The tool state the agent's calls left lives in the group's tool sidecar: copy it to the Resources Server
             # before /verify grades it, and before the group is released, whether or not the verifier borrows it.
@@ -1422,6 +1429,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             tools_access = await self.attempt_sandbox_access(attempt, stage="verification", **evidence)
             try:
                 await self._import_tool_sidecar_state(handles, tools_access)
+                verify_headers[TOOL_STATE_IMPORTED_HEADER] = "1"
             except Exception as error:
                 raise dependency_failure(
                     error, stage="verification", terminal=False, name_error_type=True, **evidence
@@ -1457,7 +1465,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 ),
                 cookies=handles.resources_cookies,
                 # Final cleanup closes the session, so the Resources Server keeps tracking it until then.
-                headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"},
+                headers=verify_headers,
             )
             # Read returned evidence before raising on an HTTP failure. A non-JSON
             # error body still follows the original HTTP-error handling path.

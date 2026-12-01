@@ -3,12 +3,14 @@
 """The resources server's session lifecycle, tools and scoring, on a real AutomationBench example task."""
 
 import json
+import tomllib
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from packaging.requirements import Requirement
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
@@ -364,12 +366,25 @@ def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(monkeypatch):
     assert on_host["objectives_passed"] == 1.0
 
 
+def test_tool_sidecar_dependencies_match_the_sources_of_the_server_and_benchmark():
+    root = Path(__file__).resolve().parents[3]
+    declared = {}
+    for directory in ("resources_servers/automationbench", "benchmarks/automationbench"):
+        project = tomllib.loads((root / directory / "pyproject.toml").read_text())["project"]
+        declared.update({req.name: req for req in map(Requirement, project["dependencies"])})
+    sidecar = {req.name: req for req in map(Requirement, AutomationBenchResourcesServer.tool_sidecar_requirements)}
+    assert sidecar == {name: declared[name] for name in ("verifiers", "automation-bench", "datasets")}
+
+
 def test_the_tool_sidecar_gets_no_answer_key():
     task_data = _seed().task_data
+    task_data["verifier_metadata"] = {"expected": "private"}
+    task_data["info"]["future_grader_field"] = "private"
     handed = _server(tool_sidecar={"image": "python:3.13-slim"}).tool_host_task_data(task_data)
 
     assert handed["info"]["assertions"] == [{"type": a["type"]} for a in task_data["info"]["assertions"]]
-    assert handed["answer"] == ""
+    assert set(handed) == {"task_id", "info"}
+    assert set(handed["info"]) == {"task_name", "initial_state", "zapier_tools", "assertions"}
     assert handed["info"]["initial_state"] == task_data["info"]["initial_state"]
     # The services in scope, which the tools enforce, are the same as with the full assertions.
     full, redacted = app_module.new_world_state(task_data["info"]), app_module.new_world_state(handed["info"])

@@ -9,7 +9,7 @@ runtime:
 - ``tool_sidecar_host.py <spec.json>`` builds the Resources Server class the spec names, with its config, and serves
   its tool routes on ``0.0.0.0:<port>``. Grading and the session's lifecycle stay with the Resources Server: the
   episode routes other than ``/seed_session`` are not served, and ``/seed_session`` and ``/_tool_sidecar/state``
-  (``export_tool_state()`` of the caller's session) answer only callers inside the sidecar, so the agent container
+  (``export_tool_state()`` of the caller's session) answer only callers inside the sidecar, so the main container
   reaches the tools alone. ``/_tool_sidecar/ready`` answers anyone.
 - ``tool_sidecar_host.py --ready <port>`` exits 0 once the tool host answers.
 - ``tool_sidecar_host.py --call <port> <request.json> <reply.json>`` sends one request to the tool host and writes its
@@ -47,6 +47,7 @@ _LOOPBACK = frozenset({"127.0.0.1", "::1"})
 def build_app(spec: dict[str, Any]) -> Any:
     """The Resources Server's app as the tool host serves it."""
     from fastapi import Depends, FastAPI, HTTPException, Request
+    from fastapi.responses import JSONResponse
     from fastapi.routing import APIRoute
     from omegaconf import OmegaConf
 
@@ -63,23 +64,33 @@ def build_app(spec: dict[str, Any]) -> Any:
     )
     server = server_class(config=config, server_client=client)
     app: FastAPI = server.setup_webserver()
+    server.setup_exception_middleware(app)
     app.router.routes[:] = [
         route for route in app.router.routes if getattr(route, "path", None) not in _DROPPED_ROUTES
     ]
 
     async def from_inside_the_sidecar(request: Request) -> None:
-        # Checked on the route, after any rollout prefix is stripped. The agent container reaches this host by its
+        # Checked on the route, after any rollout prefix is stripped. The main container reaches this host by its
         # address, never as loopback; the Resources Server calls from inside the sidecar (``--call``).
         if request.client is None or request.client.host not in _LOOPBACK:
             raise HTTPException(
                 status_code=403, detail="only the Resources Server seeds this tool host or reads its state"
             )
 
-    async def ready() -> dict[str, bool]:
+    async def ready(request: Request) -> dict[str, bool]:
+        # A provider hostname can resolve to a shared loopback address inside the group. Check the caller as
+        # the control routes see it, even when the provided hostname itself is not a loopback literal.
+        if request.headers.get("x-ng-probe-main-container") and (
+            request.client is None or request.client.host in _LOOPBACK
+        ):
+            raise HTTPException(status_code=403, detail="the tool host sees the main container as a local caller")
         return {"ready": True}
 
-    async def state(request: Request) -> dict[str, Any]:
-        return {"state": server.export_tool_state(request.session[SESSION_ID_KEY])}
+    async def state(request: Request) -> JSONResponse:
+        session_id = request.session[SESSION_ID_KEY]
+        async with server.session_lock(session_id):
+            # Serialize the snapshot before releasing the lock: exported values can reference live session state.
+            return JSONResponse({"state": server.export_tool_state(session_id)})
 
     local_only = [Depends(from_inside_the_sidecar)]
     existing = [route for route in app.router.routes if getattr(route, "path", None) != _SEED_PATH]

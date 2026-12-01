@@ -215,13 +215,20 @@ class AutomationBenchResourcesServer(ToolSidecarResources, SimpleResourcesServer
         """The task as the tool sidecar gets it: the world and the services in scope, without the answer key.
 
         The tools read neither the assertions nor the answer; the services in scope come from each assertion's type
-        alone (``compute_allowed_services``), so only the types go to the sidecar's seed, which code in the agent
+        alone (``compute_allowed_services``), so only the types go to the sidecar's seed, which the main
         container can reach through the tool routes. The ``automation-bench`` package installed in the sidecar still
         holds the public tasks' assertions on its filesystem, which only the provider's exec daemon reaches.
         """
-        info = dict(task_data.get("info") or {})
-        info["assertions"] = [{"type": assertion.get("type")} for assertion in info.get("assertions") or []]
-        return {**task_data, "info": info, "answer": ""}
+        info = task_data["info"]
+        return {
+            "task_id": task_data["task_id"],
+            "info": {
+                "task_name": info["task_name"],
+                "initial_state": info["initial_state"],
+                "assertions": [{"type": assertion.get("type")} for assertion in info["assertions"]],
+                "zapier_tools": info.get("zapier_tools", []),
+            },
+        }
 
     def export_tool_state(self, session_id: str) -> Dict[str, Any]:
         """In the tool sidecar: the session's world, the only state the tools change."""

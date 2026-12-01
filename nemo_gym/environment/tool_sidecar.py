@@ -66,6 +66,7 @@ from nemo_gym.server_runtime.base_resources_server import (
 from nemo_gym.server_runtime.sandbox_borrow import borrow
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_SIDECAR_IMPORT_STATE_PATH,
+    TOOL_STATE_IMPORTED_HEADER,
     ToolSidecarConfig,
     ToolSidecarImportStateRequest,
     ToolSidecarImportStateResponse,
@@ -99,7 +100,7 @@ _IMPORT_CHECK = "import aiohttp, fastapi, hydra, omegaconf, pydantic, uvicorn"
 # Where the tool host keeps its sources, spec, log and call files in the sidecar, outside any working directory.
 _ROOT = "/tmp/nemo-gym-tool-sidecar"
 _HOST = f"{_ROOT}/tool_host/nemo_gym/environment/tool_sidecar_host.py"
-# A config key that names a credential. Code in the agent container can read a tool sidecar's files and environment
+# A config key that names a credential. Code in the main container can read a tool sidecar's files and environment
 # (the provider's exec daemon is reachable from it), so no such value may go there.
 # Matched against the key with hyphens read as underscores, so a header such as X-Api-Key counts.
 _SECRET_KEY = re.compile(
@@ -151,7 +152,7 @@ class ToolSidecarResourcesConfig(BaseResourcesServerConfig):
             secrets = secret_paths(self.model_dump(mode="json", exclude={"tool_sidecar"}))
             if secrets:
                 raise ValueError(
-                    f"tool_sidecar would copy {secrets} into a sidecar that code in the agent container can read; "
+                    f"tool_sidecar would copy {secrets} into a sidecar that code in the main container can read; "
                     "keep credentials out of a config whose tools run in a sidecar"
                 )
             if self.expose_tools_over_mcp or self.mcp_bearer_token:
@@ -169,9 +170,8 @@ class ToolSidecarResources:
 
     This process stays the Resources Server, and the same class runs in the sidecar as the tool host (see the module).
     The tool host gets the Python files of the server's own directory and of ``tool_sidecar_sources``, not their data
-    files. Until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an
-    agent that runs no model-written code in the agent container, such as Simple Agent without a code-execution tool:
-    code there can reach the sidecar's exec daemon on OpenSandbox and change the tool state the grader reads. The tool
+    files. The supported agent is the stock Simple Agent with no local code-execution tools. This also protects
+    the tool state on providers or group networks that expose the sidecar's management ports. The tool
     host knows no other Gym server and reaches only the sidecar's ``egress_hosts``, so a tool that calls a model or
     another Gym server cannot run there.
 
@@ -212,13 +212,13 @@ class ToolSidecarResources:
         return None
 
     async def import_tool_state(self, session_id: str, state: JsonValue) -> None:
-        """On the Resources host: put ``state``, what :meth:`export_tool_state` returned, into the session."""
+        """On the Resources Server process: put ``state``, what :meth:`export_tool_state` returned, into the session."""
         return None
 
     def tool_host_task_data(self, task_data: dict[str, Any]) -> dict[str, Any]:
         """The ``task_data`` the tool host is seeded with: by default none of it.
 
-        Code in the agent container can reach the sidecar, so the tool host never gets what only grading reads, such as
+        Code in the main container can reach the sidecar, so the tool host never gets what only grading reads, such as
         the expected answer or the checks on the final state. A server whose tools read part of the task overrides this
         to hand over that part alone.
         """
@@ -366,8 +366,8 @@ class ToolSidecarResources:
         super().register_protocol_routes(app)  # type: ignore[misc]
         if self.config.tool_sidecar is not None:  # type: ignore[attr-defined]
             app.post(TOOL_SIDECAR_IMPORT_STATE_PATH)(self.import_tool_sidecar_state)
-            # The sessions whose tool state was read back from the sidecar, until their /verify succeeds. A session's
-            # import and verify reach the same worker, so each worker keeps its own.
+            # Import, verify and close for a session reach the same worker. Retain the import acknowledgement
+            # until close so retries can grade the same state after a lost verify reply.
             app.state.nemo_gym_tool_state_collected = set()
             _guard_route(app, "/verify", self._graded_after_collecting)
             _guard_route(app, "/close_session", _forget_collected_on_close)
@@ -405,6 +405,10 @@ class ToolSidecarResources:
         session_id = request.session.get(SESSION_ID_KEY)
         verified = session_id is not None and self.session_is_verified(session_id)  # type: ignore[attr-defined]
         if session_id not in collected and not verified:
+            if request.headers.get(TOOL_STATE_IMPORTED_HEADER) == "1":
+                # The Environment Server already received an import acknowledgement. A restarted worker has lost
+                # the state; retry the attempt in a fresh group rather than scoring an empty world.
+                raise HTTPException(status_code=503, detail="The imported tool state is no longer available")
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -413,9 +417,8 @@ class ToolSidecarResources:
                     "tool sidecars"
                 ),
             )
+        # Keep the marker until close: a lost verify reply may be resent to a verifier without a receipt.
         yield
-        # Kept when grading raises, so a retried /verify still grades the state read back.
-        collected.discard(session_id)
 
 
 async def _forget_collected_on_close(request: Request) -> AsyncIterator[None]:
@@ -449,7 +452,7 @@ def _guard_route(app: FastAPI, path: str, guard: Any) -> None:
     routes[index] = routes.pop()
 
 
-# Commands in the sidecar. The Resources host is not on the group's network, so it reaches the tool host only by
+# Commands in the sidecar. The Resources Server process is not on the group's network, so it reaches the tool host only by
 # running commands in the sidecar through the provider.
 
 

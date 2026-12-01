@@ -28,6 +28,7 @@ from environment_servers.single_agent_turn.app import (
     SingleAgentTurnEnvironmentServerConfig,
 )
 from nemo_gym.agents.base_responses_api_agent import AgentSeedSessionRequest
+from nemo_gym.config import GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (
@@ -40,7 +41,7 @@ from nemo_gym.sandbox.providers.base import (
 from nemo_gym.server_runtime.base_resources_server import NG_SANDBOX_ACCESS_KEY
 from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess
-from nemo_gym.server_runtime.tool_sidecar import TOOL_HOST_READY_PATH
+from nemo_gym.server_runtime.tool_sidecar import TOOL_HOST_READY_PATH, TOOL_STATE_IMPORTED_HEADER
 from tests.helpers.single_agent_turn import _environment_server, _request, _Response
 
 
@@ -52,6 +53,7 @@ class _ToolHostStandIn(http.server.ThreadingHTTPServer):
     """Answers the tool host's readiness route, as a started tool host does, and records each request's path."""
 
     paths: list[str]
+    sees_local_client = False
 
 
 class _Ready(http.server.BaseHTTPRequestHandler):
@@ -62,7 +64,11 @@ class _Ready(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.paths.append(self.path)
-        self.send_response(200 if self.path == TOOL_HOST_READY_PATH else 404)
+        if self.path == TOOL_HOST_READY_PATH:
+            local_probe = self.server.sees_local_client and self.headers.get("x-ng-probe-main-container")
+            self.send_response(403 if local_probe else 200)
+        else:
+            self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -305,6 +311,8 @@ async def test_each_attempt_gets_a_tool_sidecar_of_its_own_seeded_with_its_own_s
     calls: dict[str, list[dict[str, Any]]] = {}
     for _, path, kwargs in client.calls:
         calls.setdefault(path, []).append(kwargs["json"])
+    verify_headers = [kwargs["headers"] for _, path, kwargs in client.calls if path == "/verify"]
+    assert all(headers[TOOL_STATE_IMPORTED_HEADER] == "1" for headers in verify_headers)
     # Each attempt starts its own group, with its own tool sidecar; the first group stopped before the second started.
     assert list(provider.boxes) == ["sb-1", "sb-2"]
     assert [[s.name for s in provider.boxes[key]["spec"].sidecars] for key in provider.boxes] == [["tools"], ["tools"]]
@@ -425,6 +433,26 @@ async def test_a_tool_sidecar_on_the_agent_containers_own_loopback_is_never_gran
     assert f"on its own loopback (http://127.0.0.1:{_port(tool_host)})" in result.failure.failure_reason
     assert provider.probes == []
     assert tool_host.paths == []
+    assert "/v1/agent_sessions" not in _paths(client)
+    assert provider.running() == []
+
+
+@pytest.mark.parametrize("bash_only", [False, True])
+async def test_main_container_probe_recognized_as_local_fails_before_the_agent_is_seeded(
+    tool_host: _ToolHostStandIn, tmp_path: Path, bash_only: bool
+) -> None:
+    tool_host.sees_local_client = True
+    if bash_only:
+        if (bash := shutil.which("bash")) is None:
+            pytest.skip("bash-only image probe requires bash")
+        (tmp_path / "bash").symlink_to(bash)
+    provider = _SidecarProvider(path=str(tmp_path) if bash_only else None)
+    server, client = _sidecar_server(provider, _port(tool_host))
+
+    result = await server.run_request(_request())
+
+    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+    assert "sees the main container as a local caller" in result.failure.failure_reason
     assert "/v1/agent_sessions" not in _paths(client)
     assert provider.running() == []
 
@@ -577,3 +605,40 @@ def test_a_config_without_the_resources_servers_block_serves_the_tools_in_proces
         {key: value for key, value in client.global_config_dict.items() if key != "resources"}
     )
     server._check_tool_sidecar()
+
+
+@pytest.mark.parametrize(
+    ("resource", "environment_name"),
+    [
+        ("example_single_tool_call", "example_single_tool_call_single_agent_turn"),
+        ("automationbench", "automationbench_environment_server"),
+    ],
+)
+def test_shipped_tool_sidecar_pairing_resolves_and_validates(
+    resource: str, environment_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from environment_servers.single_agent_turn_legacy.app import (
+        SingleAgentTurnLegacyEnvironmentServer,
+        SingleAgentTurnLegacyEnvironmentServerConfig,
+    )
+
+    pytest.importorskip("opensandbox", reason="Validating an OpenSandbox pairing requires the sandbox extra")
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused-in-offline-validation")
+    pairing = f"resources_servers/{resource}/configs/{resource}_tool_sidecar.yaml"
+    parser = GlobalConfigDictParser()
+    _, configs = parser.load_extra_config_paths([pairing])
+    model = {"policy_model": {"responses_api_models": {"vllm_model": {"host": MODEL_HOST, "port": 8000}}}}
+    config = OmegaConf.merge(*configs, model)
+    parser._recursively_swap_keys(config)
+    settings = config[environment_name].environment_servers.single_agent_turn_legacy
+    _, client = _environment_server()
+    client.global_config_dict = config
+    environment = SingleAgentTurnLegacyEnvironmentServer(
+        config=SingleAgentTurnLegacyEnvironmentServerConfig(
+            name=environment_name, host="localhost", port=8000, **settings
+        ),
+        server_client=client,
+    )
+    assert environment.config.sandbox_config.network == "model_only"
+    assert environment.tool_sidecar.group_sidecar().spec().ports == (8000,)
+    environment.check_sandbox_provider()

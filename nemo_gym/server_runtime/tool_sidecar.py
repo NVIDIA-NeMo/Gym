@@ -6,10 +6,10 @@ A Resources Server declares a ``tool_sidecar`` in its config, and the sidecar in
 Environment Server's base class starts the group, and the Resources Server starts its tool host in the sidecar at
 ``/prepare_sandbox``, through a borrowed handle. The Environment Server grants the agent the address the provider
 gives for the sidecar's tool port (``AsyncSandbox.sidecar(name).url(port)``, ``http://<name>:<port>`` on OpenSandbox)
-with the Resources session's cookies, which the tool host reads as its own, and checks that the agent container
+with the Resources session's cookies, which the tool host reads as its own, and checks that the main container
 reaches it.
 After the agent closes and before ``/verify``, it asks the Resources Server to copy the session's tool state out of
-the sidecar (``/tool_sidecar/import_state``), then stops the group. No tool call of the agent reaches the Resources host.
+the sidecar (``/tool_sidecar/import_state``), then stops the group. No tool call of the agent reaches the Resources Server process.
 
 This module is what the Environment Server needs; the Resources Server's side, and the three roles an attempt's
 Resources Server, tool host and verifier play, are in ``nemo_gym.environment.tool_sidecar``.
@@ -31,20 +31,20 @@ from nemo_gym.server_runtime.attempt_sandbox import SandboxGroupSidecar, Sandbox
 from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
 
 
+TOOL_STATE_IMPORTED_HEADER = "x-ng-tool-state-imported"
 TOOL_SIDECAR_IMPORT_STATE_PATH = "/tool_sidecar/import_state"
 # The tool host's readiness route, which anyone may call.
 TOOL_HOST_READY_PATH = "/_tool_sidecar/ready"
 
 
 class ToolSidecarConfig(BaseModel):
-    """Where a Resources Server's tools run: a sidecar of the attempt's sandbox group, never the Resources host.
+    """Where a Resources Server's tools run: a sidecar of the attempt's sandbox group, never the Resources Server process.
 
     The sidecar runs the Resources Server's own class, with this server's config, and serves its tool routes, so a
-    tool answers as it does in process. It reaches only ``egress_hosts``, none by default. The agent
+    tool answers as it does in process. It reaches only ``egress_hosts``, none by default. The main
     container reaches it at the address the provider gives for ``port``, ``http://<name>:<port>`` on OpenSandbox, which
-    needs ``networking.enabled`` there. Code in the
-    agent container can also reach the sidecar's other ports, such as the provider's exec daemon, so the sidecar must
-    hold no secret: a config that would put one there is refused.
+    needs ``networking.enabled`` there. A restricted OpenSandbox network must enforce the tool port. The tool
+    host receives a credential-free config and runs only with the supported stock Simple Agent.
 
     Attributes:
         image: The sidecar's image. One without the tool host's runtime gets it installed at the first prepare, which
@@ -67,7 +67,7 @@ class ToolSidecarConfig(BaseModel):
     install_timeout_seconds: PositiveFloat = 900
     ready_timeout_seconds: PositiveFloat = 120
 
-    def check_provider(self, provider: object) -> None:
+    def check_provider(self, provider: object, *, main_has_network_policy: bool) -> None:
         """Refuse at startup a provider that cannot run this sidecar or apply its own egress, as the attempt's group
         would at every seed.
 
@@ -79,16 +79,21 @@ class ToolSidecarConfig(BaseModel):
                 f"sandbox provider {getattr(provider, 'name', type(provider).__name__)!r} cannot run the tool sidecar "
                 f"{self.name!r}: it runs no sidecars"
             )
-        check_network_rule(provider, self.group_sidecar().network)
-        # The agent container reaches the sidecar by its name only where the provider connects a group's members.
+        sidecar = self.group_sidecar()
+        check_network_rule(provider, sidecar.network)
+        # The main container reaches the sidecar by its name only where the provider connects a group's members.
         validate_networking = getattr(provider, "validate_networking", None)
         if validate_networking is not None:
             try:
                 validate_networking()
             except NotImplementedError as error:
                 raise ValueError(
-                    f"the agent container cannot reach the tool sidecar {self.name!r} by its name: {error}"
+                    f"the main container cannot reach the tool sidecar {self.name!r} by its name: {error}"
                 ) from error
+
+        validate_sidecar = getattr(provider, "validate_sidecar", None)
+        if validate_sidecar is not None:
+            validate_sidecar(sidecar.spec(), main_has_network_policy=main_has_network_policy)
 
     def group_sidecar(self) -> SandboxGroupSidecar:
         """The sidecar the Resources Server's seed declares in its ``sandbox_group``, with its own egress and the port
@@ -144,27 +149,27 @@ async def tool_sidecar_address(
     configured: bool,
     transports: Sequence[str],
 ) -> str | None:
-    """The address at which the agent container reaches the tool host in the seed's tool sidecar, once checked; None
+    """The address at which the main container reaches the tool host in the seed's tool sidecar, once checked; None
     when the Resources Server serves its tools in its own process.
 
     The address is the provider's for the sidecar's tools port (``AsyncSandbox.sidecar(name).url(port)``,
-    ``http://<name>:<port>`` on OpenSandbox). It is probed from the agent container as the agent's tool calls will
+    ``http://<name>:<port>`` on OpenSandbox). It is probed from the main container as the agent's tool calls will
     reach it: with ``python3``, a request for the tool host's ready route that ignores any proxy the container's
-    environment names; with only ``bash``, a connection to its port.
+    environment names; with only ``bash``, an HTTP request over its TCP socket.
 
     Args:
         group: The group the Resources Server's seed declared.
-        sandbox: The attempt's group the agent borrows, the probe's agent container.
+        sandbox: The attempt's group the agent borrows, the probe's main container.
         resources_server: The Resources Server's name, for the refusal.
         configured: Whether the Resources Server's config sets ``tool_sidecar``.
         transports: The Environment Server's ``resources_tool_transports``.
 
     Raises:
         ToolSidecarGrantError: For what no retry changes: a configured tool sidecar the seed does not declare, more than
-            one, a grant other than direct_http, an address on the agent container's own loopback (the tool host
+            one, a grant other than direct_http, an address on the main container's own loopback (the tool host
             answers its seed and state routes to loopback callers), or an agent image with neither ``python3`` nor
             ``bash`` to probe with.
-        RuntimeError: If the group is gone or the agent container cannot reach the tool host.
+        RuntimeError: If the group is gone or the main container cannot reach the tool host.
     """
     serving = [sidecar for sidecar in (group.sidecars if group is not None else []) if sidecar.tools_port]
     name = repr(resources_server)
@@ -194,39 +199,50 @@ async def tool_sidecar_address(
         on_loopback = False
     if on_loopback:
         raise ToolSidecarGrantError(
-            f"the agent container reaches the tool sidecar {sidecar.name!r} on its own loopback ({url}), so code in it "
+            f"the main container reaches the tool sidecar {sidecar.name!r} on its own loopback ({url}), so code in it "
             "could seed the tool host and read its state; the provider must give each sidecar its own address"
         )
     if not await _reachable(sandbox, host, port):
         raise ToolSidecarGrantError(
-            f"the agent container has neither python3 nor bash to check that it reaches the tool sidecar at {url}; "
+            f"the main container has neither python3 nor bash to check that it reaches the tool sidecar at {url}; "
             "the agent is granted no tools it was not checked to reach"
         )
     return url
 
 
 async def _reachable(sandbox: AsyncSandbox, host: str, port: int) -> bool:
-    """Probe the tool host from the agent container: False when the image has neither ``python3`` nor ``bash``.
+    """Probe the tool host from the main container: False when the image has neither ``python3`` nor ``bash``.
 
     Raises:
-        RuntimeError: If the agent container cannot reach the tool host.
+        RuntimeError: If the main container cannot reach the tool host.
     """
-    ready = shlex.quote(f"http://{host}:{port}{TOOL_HOST_READY_PATH}")
+    authority = f"[{host}]" if ":" in host else host
+    ready = shlex.quote(f"http://{authority}:{port}{TOOL_HOST_READY_PATH}")
     fetch = (
-        "import sys, urllib.request; "
-        "urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=10)"
+        "import http.client, sys, urllib.parse; "
+        "url = urllib.parse.urlsplit(sys.argv[1]); "
+        "conn = http.client.HTTPConnection(url.hostname, url.port, timeout=10); "
+        "conn.request('GET', url.path, headers={'x-ng-probe-main-container': '1'}); "
+        "status = conn.getresponse().status; print(status); sys.exit(42 if status == 403 else int(status != 200))"
+    )
+    bash_probe = (
+        'exec 3<>"/dev/tcp/$1/$2" || exit 1; '
+        f"printf 'GET {TOOL_HOST_READY_PATH} HTTP/1.0\\r\\nx-ng-probe-main-container: 1\\r\\n\\r\\n' >&3; "
+        'read -r proto status rest <&3 || exit 1; case "$status" in 200) exit 0;; 403) exit 42;; *) exit 1;; esac'
     )
     probe = (
         "if command -v python3 >/dev/null; then "
         f"python3 -c {shlex.quote(fetch)} {ready}; "
         "elif command -v bash >/dev/null; then "
-        f"bash -c 'exec 3<>\"/dev/tcp/$0/$1\"' {shlex.quote(host)} {int(port)}; "
+        f"bash -c {shlex.quote(bash_probe)} probe {shlex.quote(host)} {int(port)}; "
         "else exit 127; fi"
     )
     result = await sandbox.exec(probe, cwd="/", timeout_s=60)
+    if result.return_code == 42 and result.error_type is None:
+        raise ToolSidecarGrantError(f"The tool host at {host}:{port} sees the main container as a local caller")
     if result.return_code == 127 and result.error_type is None:
         return False
     if result.return_code != 0 or result.error_type is not None:
         detail = result.error_type or (result.stderr or result.stdout or "").strip()[-1000:]
-        raise RuntimeError(f"The agent container cannot reach the tool sidecar at {host}:{port}: {detail}")
+        raise RuntimeError(f"The main container cannot reach the tool sidecar at {host}:{port}: {detail}")
     return True

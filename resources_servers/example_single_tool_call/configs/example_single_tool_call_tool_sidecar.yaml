@@ -1,7 +1,7 @@
 # The example through the single-agent-turn Environment Server (example_single_tool_call_single_agent_turn.yaml), with
 # get_weather served from a sidecar of each attempt's sandbox group on OpenSandbox. The Resources Server starts its own
-# class there as the tool host, and Simple Agent runs its loop in the group's agent container and calls
-# http://tools:8000/get_weather. No tool call reaches the Resources host. See the README.
+# class there as the tool host, and Simple Agent runs its loop in the group's main container and calls
+# http://tools:8000/get_weather. No tool call reaches the Resources Server process. See the README.
 #
 # Set OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY. The deployment must enforce egress policies at the packet level
 # (`enforces_network_policy`), and its sandboxes must reach the model server's host.
@@ -12,10 +12,10 @@ config_paths:
 sandbox:
   opensandbox:
     networking:
-      # The agent container reaches the sidecar by its name, and each member's egress is enforced.
+      # The main container reaches the sidecar by its name, and each member's egress is enforced.
       enabled: true
       enforces_network_policy: true
-      # The agent container's model_only rule opens only the sidecar's tool port, which needs an egress layer that
+      # The main container's model_only rule opens only the sidecar's tool port, which needs an egress layer that
       # applies a rule's ports; without it the provider refuses the create.
       rule_ports_enforced: true
 
@@ -36,6 +36,6 @@ example_single_tool_call_single_agent_turn:
         workdir: /workspace
         # Above the episode timeout plus the cleanup timeout.
         ttl_s: 25200
-        # The tools are in the group, so the agent container needs only the model server.
+        # The tools are in the group, so the main container needs only the model server.
         network: model_only
         model_server: policy_model

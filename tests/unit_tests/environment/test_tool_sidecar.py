@@ -17,7 +17,8 @@ import socket
 import subprocess
 import sys
 import tarfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -43,7 +44,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
-from nemo_gym.server_runtime.tool_sidecar import ToolSidecarImportStateRequest
+from nemo_gym.server_runtime.tool_sidecar import TOOL_STATE_IMPORTED_HEADER, ToolSidecarImportStateRequest
 from tests.unit_tests.environment.fixtures.tool_server.app import LedgerConfig, LedgerResourcesServer
 
 
@@ -108,7 +109,26 @@ def test_a_config_that_holds_a_credential_cannot_serve_its_tools_from_a_sidecar(
     ) == ["judge.API_KEY", "judge.private_key", "tokens", "aws_secret_access_key", "auth", "base_url"]
 
 
-def test_the_tool_host_serves_the_tools_and_their_state_but_not_grading() -> None:
+def test_the_tool_host_serves_the_tools_and_their_state_but_not_grading(monkeypatch: pytest.MonkeyPatch) -> None:
+    locked_sessions = set()
+    lock = LedgerResourcesServer.session_lock
+    export = LedgerResourcesServer.export_tool_state
+
+    @asynccontextmanager
+    async def record_lock(server: LedgerResourcesServer, session_id: str) -> AsyncIterator[None]:
+        async with lock(server, session_id):
+            locked_sessions.add(session_id)
+            try:
+                yield
+            finally:
+                locked_sessions.remove(session_id)
+
+    def export_while_locked(server: LedgerResourcesServer, session_id: str) -> dict[str, Any]:
+        assert session_id in locked_sessions
+        return export(server, session_id)
+
+    monkeypatch.setattr(LedgerResourcesServer, "session_lock", record_lock)
+    monkeypatch.setattr(LedgerResourcesServer, "export_tool_state", export_while_locked)
     config = _config()
     spec = _server(config).tool_host_spec()
     # Relative to the directory above the server's own, as resources_servers/<name>/app.py is to the repository.
@@ -122,6 +142,9 @@ def test_the_tool_host_serves_the_tools_and_their_state_but_not_grading() -> Non
     # The Resources Server calls from inside the sidecar; the agent container calls from its own address.
     with TestClient(app, client=("127.0.0.1", 40000)) as local, TestClient(app, client=("10.0.0.7", 40000)) as agent:
         assert agent.get("/_tool_sidecar/ready").json() == {"ready": True}
+        probe = {"x-ng-probe-main-container": "1"}
+        assert agent.get("/_tool_sidecar/ready", headers=probe).status_code == 200
+        assert local.get("/_tool_sidecar/ready", headers=probe).status_code == 403
         # Only the Resources Server seeds the tool host.
         assert agent.post("/seed_session", json=_seed()).status_code == 403
         assert local.post("/seed_session", json=_seed()).status_code == 200
@@ -769,8 +792,13 @@ async def test_verify_grades_only_a_session_whose_tool_state_was_read_back_from_
         ]
         assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
-        # This server keeps no grade to replay, so another /verify of the session needs another read.
-        assert host.post("/verify", json=_verify_body()).status_code == 409
+        # A lost HTTP reply is retried with the same imported state, including for this receipt-free verifier.
+        assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
+        # A worker restart between import and verification loses the state. Only a new attempt can recover it.
+        with TestClient(_server(_config()).setup_webserver()) as restarted:
+            restarted.cookies.update(host.cookies)
+            reply = restarted.post("/verify", json=_verify_body(), headers={TOOL_STATE_IMPORTED_HEADER: "1"})
+            assert reply.status_code == 503
 
 
 async def test_a_closed_session_is_forgotten_by_the_verify_guard(scripted_tool_host: SimpleNamespace) -> None:
