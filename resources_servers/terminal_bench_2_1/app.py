@@ -45,6 +45,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
+from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
@@ -419,7 +420,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         eval_sandbox_spec = SandboxSpec(
-            image=verify_request.docker_image,
+            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR

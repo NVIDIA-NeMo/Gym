@@ -63,7 +63,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
 
   previous-tag:
     if: ${{ !inputs.gh-release-from-tag }}
@@ -182,7 +182,7 @@ jobs:
       && needs.release-workflow-tests.result == 'success'
     permissions:
       contents: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo_gym
@@ -202,7 +202,7 @@ jobs:
       !cancelled() && !failure() && needs.bump.result == 'success'
     permissions:
       contents: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_test_wheel.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_test_wheel.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       python-package: nemo_gym
       packaging: uv
@@ -241,7 +241,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@7cd170039b236e6a92d5cfe8307c077f8c81c84a
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       library-name: NeMo-Gym

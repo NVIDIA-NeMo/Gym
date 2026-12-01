@@ -134,7 +134,11 @@ def test_example_configuration_prepares_and_collates_five_single_attempt_tasks(a
     settings.datasets[0].jsonl_fpath = str(output)
     instances = [c for c in GlobalConfigDictParser().filter_for_server_instance_configs(config) if c.datasets]
     paths = TrainDataProcessor()._collate_samples_single_type(
-        "example", instances, output_dir=output.parent / "collated", task_data_validation="error"
+        "example",
+        instances,
+        output_dir=output.parent / "collated",
+        task_data_validation="error",
+        routed_tasksets=config.environment_server_routes.keys(),
     )
     rows = [json.loads(line) for line in paths[0].read_text().splitlines()]
     assert len(rows) == 5
@@ -310,7 +314,11 @@ def test_prepared_source_collates_through_stock_gym_with_stable_task_identity(ar
         if instance.datasets
     ]
     paths = TrainDataProcessor()._collate_samples_single_type(
-        "benchmark", instances, output_dir=output.parent / "collated", task_data_validation="error"
+        "benchmark",
+        instances,
+        output_dir=output.parent / "collated",
+        task_data_validation="error",
+        routed_tasksets=config.environment_server_routes.keys(),
     )
     assert len(paths) == 1
     tasks = [json.loads(line) for line in paths[0].read_text().splitlines()]
