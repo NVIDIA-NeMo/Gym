@@ -115,9 +115,14 @@ def _completion(message: dict) -> dict:
 
 
 class _ModelServer:
-    """Answer chat completions over HTTP in order and record each request body."""
+    """Answer chat completions over HTTP in order and record each request body.
 
-    def __init__(self, answers: list[dict], *, status_codes: list[int] | None = None) -> None:
+    ``delays`` holds, per request in order, the seconds to wait before answering; later requests answer at once.
+    """
+
+    def __init__(
+        self, answers: list[dict], *, status_codes: list[int] | None = None, delays: list[float] | None = None
+    ) -> None:
         self.answers = answers
         self.requests: list[dict] = []
         self.request_headers: list[dict[str, str]] = []
@@ -133,14 +138,20 @@ class _ModelServer:
                     body = gzip.decompress(body)
                 server.requests.append(json.loads(body))
                 server.request_headers.append(dict(self.headers))
-                answer = server.answers[min(len(server.requests), len(server.answers)) - 1]
+                received = len(server.requests)
+                answer = server.answers[min(received, len(server.answers)) - 1]
                 payload = json.dumps(answer).encode()
-                index = min(len(server.requests), len(server.answers)) - 1
-                self.send_response(status_codes[index] if status_codes is not None else 200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                index = min(received, len(server.answers)) - 1
+                if delays is not None and received <= len(delays):
+                    time.sleep(delays[received - 1])
+                try:
+                    self.send_response(status_codes[index] if status_codes is not None else 200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client dropped a delayed request.
 
             def log_message(self, *_args) -> None:
                 pass
@@ -1015,6 +1026,23 @@ raise SystemExit(status)
     assert process.returncode == 0, process.stderr
     assert json.loads(output_path.read_text())["result"]["final_response"] == "done"
     assert json.loads(report_path.read_text()) == {name: 1500.0 for name in names}
+
+
+def test_model_call_dropped_at_the_stale_timeout_is_observed_and_the_retry_answers(tmp_path) -> None:
+    """Hermes drops a model call that stays silent past the configured stale timeout and retries it itself. The run
+    completes on the retry, and the worker's output names the dropped call once."""
+    agent = _hermes(model_call_stale_timeout_seconds=1)
+    with _ModelServer([_completion({"content": "done"})], delays=[4.0]) as model:
+        output = _run(_payload(model.base_url, config_yaml=agent._build_config(), max_turns=4), tmp_path)
+
+    assert len(model.requests) == 2
+    assert output["result"]["completed"]
+    assert output["result"]["final_response"] == "done"
+    [timeout] = output["observations"]["model_call_timeouts"]
+    assert (timeout["invocation_id"], timeout["model_call"], timeout["attempt"]) == ("root", 1, 1)
+    assert timeout["elapsed_ms"] >= 1000
+    assert output["observations"]["invocations"][0]["status"] == "completed"
+    assert output["observations"]["invocations"][0]["model_response_ids"] == ["chatcmpl-test"]
 
 
 def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path) -> None:

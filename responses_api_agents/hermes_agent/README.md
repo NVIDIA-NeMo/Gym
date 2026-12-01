@@ -149,6 +149,11 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+Hermes retries a model call it dropped at its stale timeout, so a run can complete after one. The worker records
+each dropped call, and the response's failure report carries it as an observed harness failure
+(`model_transport_error`, operation `model_request`, stage `agent`) numbered within its invocation. It is an
+observation: the response keeps its status and the episode is not retried because of it.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.
