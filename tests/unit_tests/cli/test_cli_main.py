@@ -2217,7 +2217,60 @@ class TestAgentSelector:
         monkeypatch.setattr(sys, "argv", argv)
         with pytest.raises(SystemExit):
             main()
-        assert "reflection_agent" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "reflection_agent" in error
+        # The message names the flag that was typed.
+        assert "--agent langgraph_agent/reflexion_agent" in " ".join(error.split())
+
+    def test_agent_takes_an_env_yaml_override_addressed_to_the_composed_instance(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The missing-value error tells the user to give the value in env.yaml, so env.yaml can hold it: the
+        block is applied to the composed agent, as the same override on the command line is."""
+        composed = "gpqa_mcqa_claude_code_agent"
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text(
+            f"{composed}:\n  responses_api_agents:\n    claude_code_agent:\n"
+            "      sandbox_config:\n        image: ubuntu:24.04\n"
+        )
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent", "claude_code_agent", "--model-type", "vllm_model"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        resolved = gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                        "anthropic_api_key": "test-placeholder",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+        agent = resolved[composed].responses_api_agents.claude_code_agent
+        assert agent.sandbox_config.image == "ubuntu:24.04"
+        assert agent.resources_server.name == "gpqa_mcqa_resources_server"
+
+    def test_agent_type_warning_names_the_selection_that_loads_the_same_config(self, monkeypatch: MonkeyPatch) -> None:
+        """`--agent NAME` keeps a workload that already runs NAME, so it is not the same selection."""
+        warnings: list[str] = []
+        monkeypatch.setattr(cli_main.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        old = self._resolve(monkeypatch, *argv, "--agent-type", "simple_agent")
+        (warning,) = [message for message in warnings if message.startswith("--agent-type is being replaced")]
+        assert "`--agent simple_agent/simple_agent` loads the same config" in warning
+        same = self._resolve(monkeypatch, *argv, "--agent", "simple_agent/simple_agent")
+        assert OmegaConf.to_container(old, resolve=False) == OmegaConf.to_container(same, resolve=False)
+
+    def test_env_resolve_takes_the_model_flags_of_env_start(self, monkeypatch: MonkeyPatch) -> None:
+        selection = ["--benchmark", "gpqa", "--model-type", "vllm_model", "--model", "served-model"]
+        selection += ["--model-url", "https://example.invalid/v1", "--model-api-key", "test-placeholder"]
+        _, resolve_overrides = _dispatch_for(monkeypatch, ["env", "resolve", *selection])
+        _, start_overrides = _dispatch_for(monkeypatch, ["env", "start", *selection])
+        assert resolve_overrides == start_overrides
 
     def test_agent_resolves_a_workload_that_inherits_from_the_agents_own_block(
         self, monkeypatch: MonkeyPatch, tmp_path: Path

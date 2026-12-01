@@ -438,7 +438,7 @@ def _translate_agent_to_run(args: argparse.Namespace) -> list[str]:
         raise ValueError("Pass `--agent` or `--agent-type`, not both: each selects the agent to run.")
     tokens = [f"+_agent={_hydra_quote(name)}", "+_agent_only_selects=true"]
     try:
-        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent-type', name))}")
+        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent', name))}")
     except ValueError:
         # An instance name holds no `/`, so NAME/FLAVOR can only be a mistyped agent.
         if "/" in name:
@@ -478,7 +478,7 @@ def _translate_agent(args: argparse.Namespace) -> list[str]:
         return [f"+agent_name={name}"]
     tokens = [f"+_agent={_hydra_quote(name)}"]
     try:
-        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent-type', name))}")
+        tokens.append(f"+_agent_type_config={_hydra_quote(asset_config_path('agent', name))}")
     except ValueError:
         # Not an agent to load. An instance name holds no `/`, so NAME/FLAVOR can only be a mistyped agent. Any
         # other name the parser accepts as an instance, or reports as neither.
@@ -513,9 +513,12 @@ def _translate_agent_type(args: argparse.Namespace) -> list[str]:
             "running, so it cannot be combined with `--no-serve`. Use `--agent` to name one of them."
         )
     config_path = asset_config_path("agent-type", name)
+    same_config = name if "/" in name else f"{name}/{name}"
     logger.warning(
-        "--agent-type is being replaced by --agent, which accepts the same value, and will be removed in a future "
-        f"release. Use `--agent {name}`."
+        "--agent-type is being replaced by --agent and will be removed in a future release. "
+        f"`--agent {same_config}` loads the same config. `--agent {name.partition('/')[0]}` lets Gym choose the "
+        "agent's config for the run: it keeps a workload that already runs that agent as it is, and uses the "
+        "agent's benchmark profile where it has one."
     )
     # The parser reads the selected config to compose its LangGraph agent (null-bound LangGraph configs also serve
     # independently wired session agents, so only an explicit selection replaces the workload's agent), and to refuse
@@ -1636,6 +1639,9 @@ COMMANDS = {
             SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
             SEARCH_DIR,
+            MODEL,
+            MODEL_URL,
+            MODEL_API_KEY,
         ),
     ),
     "env schema": Command(
