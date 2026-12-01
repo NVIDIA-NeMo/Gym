@@ -1903,7 +1903,7 @@ def test_the_rubric_judge_prompt_is_finance_agent_v2s() -> None:
 
 
 def test_the_task_data_takes_as_of_date_and_rubric_as_seed_and_verify_do() -> None:
-    from nemo_gym.data.task_data import load_task_data_schema, validate_jsonl_rows
+    from nemo_gym.data import load_task_data_schema, validate_jsonl_rows
     from resources_servers.finance_sec_search.task_data import TaskData
 
     for name, wire in (("as_of_date", FinanceAgentSeedSessionRequest), ("rubric", FinanceAgentVerifyRequest)):
@@ -2158,7 +2158,7 @@ class TestRubricReward:
     def test_wrong_and_unsubmitted_answers_are_measured_and_unscorable_ones_are_not(self, tmp_path) -> None:
         from fastapi.testclient import TestClient
 
-        from nemo_gym.metrics.reward_profile import select_measured
+        from nemo_gym.metrics import select_measured
 
         judged = self._server(tmp_path, lambda c: self._score(0 if c == "Cites the 10-K" else 1))
         unjudged = self._server(tmp_path, lambda _: self._score(1))
@@ -2229,7 +2229,7 @@ class TestRubricReward:
         assert rubric.compute_metrics(rollouts)["mean/rubric_partial_credit"] == 1.0
 
     def test_a_judge_failure_is_counted_beside_the_score_and_kept_out_of_it(self, tmp_path) -> None:
-        from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+        from nemo_gym.metrics import compute_aggregate_metrics
 
         server = self._server(tmp_path, lambda _: self._score(1))
         judged = {
