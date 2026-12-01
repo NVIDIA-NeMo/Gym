@@ -1056,6 +1056,67 @@ async def test_a_forwarded_permanent_failure_is_the_cause_of_only_the_call_it_en
         await runner.cleanup()
 
 
+def test_with_reported_cost_copies_a_header_only_cost_into_the_usage() -> None:
+    from nemo_gym.client.openai_client import with_reported_cost
+
+    body = {"id": "c", "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    priced = with_reported_cost(body, {"X-LiteLLM-Response-Cost": "0.25"})
+    assert priced["usage"] == {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}
+    assert "cost" not in body["usage"]
+    # The body's own cost wins, and a header that is no cost changes nothing.
+    reported = {"usage": {"prompt_tokens": 10, "cost": 0.1}}
+    assert with_reported_cost(reported, {"x-litellm-response-cost": "0.25"}) is reported
+    for headers in (None, {}, {"x-litellm-response-cost": "n/a"}, {"x-litellm-response-cost": "-1"}):
+        assert with_reported_cost(body, headers) is body
+    # Nowhere to put it: a body without usage is returned as it came.
+    assert with_reported_cost({"id": "c"}, {"x-litellm-response-cost": "0.25"}) == {"id": "c"}
+
+
+async def test_a_cost_the_provider_reports_only_in_a_header_reaches_the_chat_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over real HTTP: the caller of a Gym model server never sees the provider's headers, so the client
+    carries a header-only cost in the body it returns."""
+    import socket
+
+    import aiohttp
+    from aiohttp import web
+
+    import nemo_gym.client.http_client
+    from nemo_gym.client.openai_client import NeMoGymAsyncOpenAI
+
+    completion = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response(completion, headers={"x-litellm-response-cost": "0.25"})
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    session = aiohttp.ClientSession()  # a real HTTP client owned by this test's event loop
+    monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+    try:
+        client = NeMoGymAsyncOpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="k")
+        body = await client.create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
+        assert body["usage"] == {**completion["usage"], "cost": 0.25}
+    finally:
+        await session.close()
+        await runner.cleanup()
+
+
 def test_log_api_cost_appends_cost_headers_and_usage(tmp_path, monkeypatch) -> None:
     from nemo_gym.client.openai_client import API_COST_LOG_ENV_VAR_NAME, log_api_cost
 
