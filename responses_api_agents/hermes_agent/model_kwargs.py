@@ -119,6 +119,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
 
     def attach_token_data(response: Any, normalized: Any) -> Any:
         raw = response.choices[0].message
+        for call in getattr(normalized, "tool_calls", None) or []:
+            # Hermes repairs names in place before building history. Keep execution's repaired name,
+            # but retain the sampled spelling on this call even if Hermes later changes its ID.
+            call.provider_data = {**(call.provider_data or {}), "gym_original_tool_name": call.function.name}
         fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
         bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
         if bundle:
@@ -149,6 +153,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
 
     def build_message(assistant_message: Any, finish_reason: str) -> dict[str, Any]:
         message = original_build_message(assistant_message, finish_reason)
+        for call, replay in zip(assistant_message.tool_calls or [], message.get("tool_calls", []), strict=True):
+            original_name = (call.provider_data or {}).get("gym_original_tool_name")
+            if original_name is not None:
+                replay["function"]["name"] = original_name
         message.update((assistant_message.provider_data or {}).get("gym_training", {}))
         return message
 
