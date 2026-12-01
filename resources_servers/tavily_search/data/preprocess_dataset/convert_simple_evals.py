@@ -296,10 +296,21 @@ def write_train_validation_samples(rl_samples, output_data_folder, train_file_na
             file.write(json.dumps(rl_sample) + "\n")
 
 
+def _validate_input_output_paths(input_paths: list[Path], output_paths: list[Path]) -> None:
+    """Reject any output path that aliases a source file before writing begins."""
+    for input_path in input_paths:
+        for output_path in output_paths:
+            same_path = input_path.resolve() == output_path.resolve()
+            same_file = input_path.exists() and output_path.exists() and os.path.samefile(input_path, output_path)
+            if same_path or same_file:
+                raise ValueError(
+                    f"input and output paths refer to the same file; refusing to overwrite source data: "
+                    f"{input_path} -> {output_path}"
+                )
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Convert BrowseComp JSONL files for the Tavily Search environment"
-    )
+    parser = argparse.ArgumentParser(description="Convert BrowseComp JSONL files for the Tavily Search environment")
     parser.add_argument(
         "--input-dir",
         type=Path,
@@ -315,8 +326,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     input_dir = args.input_dir
     output_dir = args.output_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     SOURCE_FILES = [
         "browsecomp_test_set.jsonl",
         "browsecomp_n_10.jsonl",
@@ -329,10 +338,16 @@ if __name__ == "__main__":
         "browsecomp_n_1200.jsonl",
     ]
 
-    for filename in SOURCE_FILES:
-        input_path = input_dir / filename
-        output_path = output_dir / filename
+    input_paths = [input_dir / filename for filename in SOURCE_FILES]
+    output_paths = [output_dir / filename for filename in SOURCE_FILES]
+    try:
+        _validate_input_output_paths(input_paths, output_paths)
+    except ValueError as error:
+        parser.error(str(error))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for input_path, output_path in zip(input_paths, output_paths, strict=True):
         print(f"\n{'=' * 60}")
-        print(f"Processing: {filename}")
+        print(f"Processing: {input_path.name}")
         print(f"{'=' * 60}")
         add_tools_to_dataset(input_path, output_path)
