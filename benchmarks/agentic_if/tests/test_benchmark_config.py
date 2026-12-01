@@ -28,7 +28,7 @@ def test_the_benchmark_routes_to_opencode_through_single_agent_turn() -> None:
     benchmark = BenchmarkConfig.from_config_path(BENCHMARK_DIR / "config.yaml")
 
     assert benchmark.name == "agentic_if"
-    assert benchmark.dataset.taskset == "agentic_if:benchmark"
+    assert benchmark.dataset.taskset == "agentic_if"
     assert benchmark.environment_server == "agentic_if_environment_server"
     assert benchmark.agent_name == "agentic_if_opencode_agent"
 

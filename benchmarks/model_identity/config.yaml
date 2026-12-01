@@ -3,7 +3,8 @@
 config_paths:
 - resources_servers/nemo_user_sim/configs/nemo_user_sim.yaml
 environment_server_routes:
-  model_identity:benchmark: nemo_user_sim_environment
+  model_identity: nemo_user_sim_environment
+  model_identity:example: nemo_user_sim_environment
 user_model_base_url: ???
 user_model_api_key: ???
 user_model_name: ???
@@ -37,14 +38,14 @@ model_identity_resources:
         type: benchmark
         jsonl_fpath: benchmarks/model_identity/data/benchmark.jsonl
         prepare_script: benchmarks/model_identity/prepare.py
-        taskset: model_identity:benchmark
+        taskset: model_identity
         num_repeats: 1
         license: NVIDIA Evaluation Dataset License Agreement
       # Five rows (stock UserSim openings, synthetic persona) for the server's CI data check.
       - name: example
         type: example
         jsonl_fpath: resources_servers/model_identity/data/example.jsonl
-        taskset: model_identity:benchmark
+        taskset: model_identity:example
         num_repeats: 1
         license: Apache 2.0
 nemo_user_sim_assistant:

@@ -93,13 +93,15 @@ def renamed_catalog_name_warning(old: str, new: str) -> str:
 # it. Results that carry an old name come from runs before the rename; a repository check refuses the old names in
 # configs.
 RENAMED_TASKSETS: dict[str, tuple[str, ...]] = {
+    "agentic_if:benchmark": ("agentic_if",),
     "bird_interact:a_interact": ("bird_interact/lite/a_interact", "bird_interact/full/a_interact"),
     # The BIRD-Interact Environment Server's own example, which is no catalog entry.
     "bird_interact:a_interact_example": ("bird_interact_example:a_interact",),
     "bird_interact:c_interact": ("bird_interact/lite/c_interact", "bird_interact/full/c_interact"),
     "bird_interact:c_interact_example": ("bird_interact_example:c_interact",),
     "mm-coding:opencode": ("mm_coding_opencode",),
-    "officeqa_pro_examples": ("officeqa_pro:examples",),
+    "model_identity:benchmark": ("model_identity", "model_identity:example"),
+    "officeqa_pro_examples": ("officeqa_pro:example",),
     "swebench:multilingual": ("swebench/multilingual",),
     "swebench:multimodal": ("swebench/multimodal",),
     "swebench:multimodal_test": ("swebench/multimodal_test",),
