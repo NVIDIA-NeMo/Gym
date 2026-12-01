@@ -175,11 +175,23 @@ def _read_install_id(path: Path) -> str | None:
         return None
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write `text` to a new or truncated file that only the user can read (0600)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            with suppress(OSError):  # Some mounts refuse chmod; the file is still written.
+                os.fchmod(fd, 0o600)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 def _create_exclusively(path: Path, install_id: str) -> bool:
     """Save the ID only if no file exists yet; True when this call created it."""
     temp_path = path.with_name(f"{path.name}.{install_id}.tmp")
     try:
-        temp_path.write_text(f"{install_id}\n")
+        _write_private(temp_path, f"{install_id}\n")
         try:
             # A hard link publishes the complete file atomically and fails if one exists, so concurrent first runs
             # agree on one ID and no reader sees a half-written file.
@@ -226,7 +238,7 @@ def get_or_create_install_id() -> tuple[str, bool]:
         # An expired, empty or corrupt file is replaced, then read back, so concurrent replacements report the ID
         # that was kept.
         temp_path = path.with_name(f"{path.name}.{install_id}.tmp")
-        temp_path.write_text(f"{install_id}\n")
+        _write_private(temp_path, f"{install_id}\n")
         os.replace(temp_path, path)
         return _read_install_id(path) or install_id, False
     except OSError:

@@ -241,6 +241,23 @@ class TestInstallId:
         assert created_again is False
         assert get_or_create_install_id() == (rotated, False)
 
+    def test_install_id_file_is_private_to_the_user(self, tmp_path: Path) -> None:
+        previous_umask = os.umask(0o022)  # The common default, under which a plain write would be 0644.
+        try:
+            self._create_and_rotate_install_id(tmp_path)
+        finally:
+            os.umask(previous_umask)
+
+    def _create_and_rotate_install_id(self, tmp_path: Path) -> None:
+        get_or_create_install_id()
+        path = tmp_path / "config" / "nemo_gym" / "telemetry_id"
+        assert path.stat().st_mode & 0o777 == 0o600
+
+        expired = time.time() - usage_telemetry.INSTALL_ID_ROTATION_SECONDS - 60
+        os.utime(path, (expired, expired))
+        get_or_create_install_id()
+        assert path.stat().st_mode & 0o777 == 0o600
+
     def test_corrupt_file_is_replaced_with_a_uuid(self, tmp_path: Path) -> None:
         path = tmp_path / "config" / "nemo_gym" / "telemetry_id"
         path.parent.mkdir(parents=True)
