@@ -10,6 +10,16 @@ modality: text
 licensing: Apache-2.0 AND LicenseRef-OpenMDW-1.1 AND CC-BY-SA-4.0
 authors:
 - Dane Corneil
+maintainers:
+- danecor
+capabilities:
+- planning_and_autonomy/task_planning
+- tool_and_computer_use/tool_calling
+domains:
+- chemistry
+requirements:
+  gpu: false
+  network: unknown
 reward:
   range:
   - 0.0

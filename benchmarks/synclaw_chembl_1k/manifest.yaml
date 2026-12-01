@@ -10,6 +10,17 @@ modality: text
 licensing: CC-BY-SA-3.0
 authors:
 - Dane Corneil
+maintainers:
+- danecor
+capabilities:
+- planning_and_autonomy/task_planning
+- tool_and_computer_use/tool_calling
+domains:
+- chemistry
+requirements:
+  gpu: false
+  network: unknown
+primary_metric: mean/reward
 reward:
   range:
   - 0.0
