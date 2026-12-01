@@ -90,7 +90,7 @@ The server supports `num_workers > 1`. Episode state and cleanup remain local to
 
 ## A sandbox for each attempt
 
-This server can start a sandbox for each attempt, lend it to the agent and verifier, and stop it. Set `sandbox_provider` to a named provider block and `sandbox_config` to the sandbox's settings. Set both fields together. The agent must support running its loop in a borrowed sandbox. With restricted egress, include the harness and its dependencies in the image or make its package sources reachable under the configured rule.
+This server can start a sandbox for each attempt, lend it to the agent and verifier, and stop it. Set `sandbox_provider` to a named provider block and `sandbox_config` to the sandbox's settings. Set both fields together. The agent must accept the borrowed sandbox at seed. If its harness runs inside the sandbox, include the harness and its dependencies in the image or make its package sources reachable under the configured egress rule.
 
 ```yaml
 environment_servers:
@@ -107,12 +107,12 @@ environment_servers:
 For OpenSandbox, the example requires packet-level egress enforcement on the deployment.
 Set `networking.enforces_network_policy: true` in the OpenSandbox provider block once it enforces that policy.
 
-Each attempt then runs in one sandbox:
+The server manages one sandbox per attempt:
 
 | Step | What happens |
 |------|--------------|
 | Seed | After the Resources and tool server seeds, the server starts the sandbox through its `OwnedSandboxes` with the typed network rule, then seeds the agent with operate-scope `sandbox_access` to it. A Resources seed that lends a sandbox of its own fails the attempt (not retried): one attempt has one sandbox owner. |
-| Agent turn | The agent borrows the sandbox and runs its turn in it. `model_only` lets the sandbox reach the model server's host and no other host. |
+| Agent turn | The harness chooses which operations to run through the borrowed handle. `model_only` limits connections from the sandbox to the model server's host. Operations the harness runs on the agent host use that host's network policy. |
 | Verify | After the agent closes, `/verify` also receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to the same sandbox. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
 | Cleanup | At episode end the server closes the agent session and then stops the sandbox. At server shutdown, outstanding cleanups run concurrently so a stalled agent close cannot prevent a sandbox stop. On providers that enforce `ttl_s`, expiration also reclaims a sandbox after a server crash. Enroot, Apptainer, bwrap and OpenShell ignore `ttl_s` and warn at creation. An orphan on these providers needs manual cleanup. |
 
