@@ -14,8 +14,11 @@
 # limitations under the License.
 """The read-only Store selection reads large rows in chunks, without the trajectory values it never uses."""
 
+import base64
 import json
 import random
+import re
+import sys
 import tracemalloc
 
 import pytest
@@ -108,6 +111,58 @@ def test_a_top_level_key_with_escapes_is_matched_at_every_cut():
     data = rb'{"k\"ey\\":{"x":"\\\""},"tail":1}'
     expected = rb'{"k\"ey\\":null,"tail":1}'
     assert all(_project(data, [cut], frozenset({'k"ey\\'})) == expected for cut in range(len(data) + 1))
+
+
+class _CountingPattern:
+    """Counts calls to a compiled pattern and the bytes each call examines.
+
+    It exposes only ``match`` and ``search``, so a projector that calls any other method fails instead of going
+    uncounted.
+    """
+
+    def __init__(self, pattern: re.Pattern[bytes]):
+        self.pattern, self.calls, self.scanned = pattern, 0, 0
+
+    def _count(self, found, data: bytes, pos: int, endpos: int):
+        self.calls += 1
+        self.scanned += (found.end() if found else min(endpos, len(data))) - pos
+        return found
+
+    def match(self, data: bytes, pos: int = 0, endpos: int = sys.maxsize):
+        return self._count(self.pattern.match(data, pos, endpos), data, pos, endpos)
+
+    def search(self, data: bytes, pos: int = 0, endpos: int = sys.maxsize):
+        return self._count(self.pattern.search(data, pos, endpos), data, pos, endpos)
+
+
+_IMAGE = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 4096).decode()
+
+
+@pytest.mark.parametrize(
+    "value, long_strings",
+    [
+        ({"messages": [{"role": "user", "content": [{"image_url": _IMAGE}]}] * 2}, True),
+        ({"text": ('say "hi"\n' + "x" * 200) * 5000}, True),
+        ([f"s{i}" for i in range(20000)], False),
+    ],
+    ids=["base64 images", "escaped text", "short strings"],
+)
+def test_a_skipped_value_is_crossed_in_a_few_regex_calls(monkeypatch, value, long_strings):
+    # The projector is fast when it skips a long string with ``bytes.find`` and many short strings with a single regex
+    # match. A regex call per short string or per escape, or a regex that steps through a long string, makes it 4x to
+    # 250x slower. The test counts regex calls and scanned bytes, so it does not depend on the machine's speed.
+    # Brackets are not covered because the projector takes one step per bracket to track depth.
+    patterns = {
+        name: _CountingPattern(value) for name, value in vars(records).items() if isinstance(value, re.Pattern)
+    }
+    for name, counting in patterns.items():
+        monkeypatch.setattr(records, name, counting)
+    data = json.dumps({"ng_trajectory": value, "keep": 1}).encode()
+    assert len(data) > 1 << 17
+    assert json.loads(_project(data, [])) == {"ng_trajectory": None, "keep": 1}
+    assert sum(counting.calls for counting in patterns.values()) < 100
+    if long_strings:
+        assert sum(counting.scanned for counting in patterns.values()) < len(data) // 100
 
 
 def _store(tmp_path, rows: int, trajectory_bytes: int):
