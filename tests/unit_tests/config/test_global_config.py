@@ -54,6 +54,8 @@ from nemo_gym.config.global_config import (
     ALLOW_UNSUPPORTED_PAIRING_KEY_NAME,
     DEFAULT_HEAD_SERVER_PORT,
     NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
+    ROLLOUT_STOP_AGENT_TYPES,
+    STEP_DRIVEN_AGENT_TYPES,
     USE_ABSOLUTE_IP,
     UV_CACHE_DIR_KEY_NAME,
     UV_LOCK_TIMEOUT_KEY_NAME,
@@ -3649,6 +3651,16 @@ class TestComposeUnboundAgent:
             "default_episode_timeout_seconds": 600,
         }
 
+    @mark.parametrize("harness_type", ["opencode_sandboxed_agent", "prime_agent"])
+    def test_swap_rejects_a_legacy_relay_that_would_drop_the_attempt_sandbox(self, harness_type: str) -> None:
+        config = self._session_environment_config(harness_type)
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        server["sandbox_provider"] = "attempt_sandboxes"
+        server["sandbox_config"] = {"image": "python", "workdir": "/workspace", "network": "inherit", "ttl_s": 3600}
+
+        with raises(ConfigError, match="legacy_agent relay.*cannot lend"):
+            GlobalConfigDictParser().compose_unbound_agent(config)
+
     @mark.parametrize("configured", [None, 600, 43200])
     def test_legacy_relay_keeps_an_explicit_episode_deadline(self, configured: object) -> None:
         config = self._session_environment_config("opencode_sandboxed_agent")
@@ -3737,6 +3749,33 @@ class TestComposeUnboundAgent:
         }
 
         assert implementing == AGENT_SESSION_AGENT_TYPES
+
+    def test_step_driven_agent_types_match_the_agent_apps(self) -> None:
+        """Every agent app that reads the episode's step limit, and so takes one step per activation that names it, is
+        listed, and nothing else is; each keeps agent sessions. A subclass that inherits the reading is not listed
+        until it is checked to take one step."""
+        agents_root = Path(nemo_gym.config.global_config.__file__).parents[2] / "responses_api_agents"
+        reading = {
+            app.parent.name
+            for app in agents_root.glob("*/app.py")
+            if "AGENT_EPISODE_STEP_LIMIT_HEADER" in app.read_text(encoding="utf-8")
+        }
+
+        assert reading == STEP_DRIVEN_AGENT_TYPES
+        assert STEP_DRIVEN_AGENT_TYPES <= AGENT_SESSION_AGENT_TYPES
+
+    def test_rollout_stop_agent_types_match_the_agent_apps(self) -> None:
+        """Every agent app that returns its sandbox session for a rollout stop is listed, and nothing else is; each
+        keeps agent sessions."""
+        agents_root = Path(nemo_gym.config.global_config.__file__).parents[2] / "responses_api_agents"
+        stopping = {
+            app.parent.name
+            for app in agents_root.glob("*/app.py")
+            if "def _rollout_sandbox_session(" in app.read_text(encoding="utf-8")
+        }
+
+        assert stopping == ROLLOUT_STOP_AGENT_TYPES
+        assert ROLLOUT_STOP_AGENT_TYPES <= AGENT_SESSION_AGENT_TYPES
 
     def test_langgraph_swap_keeps_unrelated_session_tool_grants(self) -> None:
         config = self._session_environment_config("langgraph_agent")

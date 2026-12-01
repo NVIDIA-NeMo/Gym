@@ -2,27 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Resources Server's side of a tool sidecar: start its tool host in the group, and read its tool state back.
 
+Three roles share an attempt whose tools run in a sidecar:
+
+- the Resources Server, in its own process: seeds the episode's session and owns its lifecycle, starts the tool host
+  and seeds the same session in it, copies the tool state back before ``/verify``, and closes the session;
+- the tool host, in the tool sidecar: the Resources Server's own class serving only its tool routes, for that one
+  session (``tool_sidecar_host.py``);
+- the verifier: the Resources Server's ``/verify``, which grades the state copied back, where the verifier mode says.
+
 A Resources Server opts in by listing :class:`ToolSidecarResources` first among its bases and using a config that
-derives from :class:`ToolSidecarResourcesConfig`. With ``tool_sidecar`` set:
+derives from :class:`ToolSidecarResourcesConfig`. With ``tool_sidecar`` set, an attempt goes:
 
-- its seed declares the sidecar in ``sandbox_group``, and the Environment Server starts it with the attempt's group;
-- ``/prepare_sandbox`` installs a private Python runtime in the sidecar if the image lacks it, unpacks this server's
-  ``nemo_gym`` sources and its own package there, starts the tool host (``tool_sidecar_host.py``), and seeds the
-  episode's session in it with the seed's identity and ``task_data``, which the prepare request carries. The tool host
-  signs sessions with this server's key, so the Resources session's cookies name the same session there;
-- ``/tool_sidecar/import_state`` reads the session's tool state from the tool host (:meth:`export_tool_state` there) and
-  hands it to :meth:`import_tool_state` here, so ``/verify`` grades the state the agent's tool calls left. ``/verify``
-  refuses (HTTP 409) a session whose state was never read back, as with an Environment Server that does not grant tool
-  sidecars: grading it would score state no tool call touched.
+1. Seed: the seed declares the sidecar in ``sandbox_group``, and the Environment Server starts it with the group.
+2. Prepare (``/prepare_sandbox``): install a private Python runtime in the sidecar if the image lacks it, unpack this
+   server's ``nemo_gym`` sources and its own package there, start the tool host, and seed the episode's session in it
+   with the seed's identity and ``task_data``. The tool host signs sessions with this server's key, so the Resources
+   session's cookies name the same session there.
+3. Import (``/tool_sidecar/import_state``): read the session's tool state from the tool host
+   (:meth:`~ToolSidecarResources.export_tool_state` there) into this server's session
+   (:meth:`~ToolSidecarResources.import_tool_state` here).
+4. Verify: ``/verify`` refuses (HTTP 409) a session whose state was never read back, as with an Environment Server
+   that does not grant tool sidecars: grading it would score state no tool call touched.
 
-A server whose tools keep no state the grader reads, such as a lookup, overrides neither hook. With ``tool_sidecar``
-set, the Resources Server itself refuses every tool call (HTTP 409), so none falls back to its process.
+This process keeps its tool routes, but the Environment Server grants the agent only the sidecar's address. A server
+whose tools keep no state the grader reads, such as a lookup, overrides neither state hook.
 """
 
 import asyncio
 import functools
 import gzip
-import hashlib
 import inspect
 import io
 import json
@@ -154,77 +162,11 @@ class ToolSidecarResourcesConfig(BaseResourcesServerConfig):
         return self
 
 
-class _SidecarShell:
-    """A sidecar as :class:`SandboxPythonRuntime` installs into one: shell commands through ``sh``, files by upload."""
-
-    def __init__(self, sidecar: AsyncSandboxSidecar, provider_name: str) -> None:
-        self._sidecar = sidecar
-        self.provider_name = provider_name
-
-    async def exec(
-        self, command: str, *, cwd: str | None = None, timeout_s: float, env: Mapping[str, str] | None = None
-    ) -> SandboxExecResult:
-        prefix = "".join(f"{name}={shlex.quote(value)} " for name, value in (env or {}).items())
-        script = f"cd {shlex.quote(cwd)} && {prefix}{command}" if cwd else f"{prefix}{command}"
-        return await self._sidecar.exec("sh", "-c", script, timeout_s=timeout_s)
-
-    async def upload(self, local_path: Path | str, remote_path: str) -> None:
-        await self._sidecar.upload(local_path, remote_path)
-
-
-def _check(result: SandboxExecResult, action: str) -> None:
-    if result.return_code != 0 or result.error_type is not None:
-        detail = result.error_type or (result.stderr or result.stdout or "").strip()[-2000:]
-        raise RuntimeError(f"Could not {action} in the tool sidecar: {detail}")
-
-
-@functools.cache
-def _private_dir() -> Path:
-    """A directory only this process's user can write, so no one else can stage what the sidecar runs."""
-    return Path(tempfile.mkdtemp(prefix="nemo-gym-tool-sidecar-"))
-
-
-@functools.cache
-def _sources_bytes(sources: tuple[tuple[str, str], ...]) -> bytes:
-    """``nemo_gym``'s Python sources and each ``(directory, name in the archive)`` pair's, as a reproducible tarball.
-
-    Fixed member times and order, and a gzip header without a time, keep the bytes the same for the same sources.
-    """
-    package = Path(nemo_gym.__file__).parent
-    members = [(path, f"nemo_gym/{path.relative_to(package)}") for path in sorted(package.rglob("*.py"))]
-    for directory, name in sources:
-        root = Path(directory)
-        members += [
-            (path, f"{name}/{path.relative_to(root)}")
-            for path in sorted(root.rglob("*.py"))
-            if not {"tests", ".venv", "__pycache__"} & set(path.relative_to(root).parts)
-        ]
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
-        for path, name in members:
-            data = path.read_bytes()
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            info.mode = 0o644
-            archive.addfile(info, io.BytesIO(data))
-    return gzip.compress(buffer.getvalue(), compresslevel=6, mtime=0)
-
-
-def _write_private(content: bytes, suffix: str) -> Path:
-    """``content`` in a file only this process's user can write, named by its hash. Blocking: run it off the loop."""
-    directory = _private_dir()
-    target = directory / f"{hashlib.sha256(content).hexdigest()[:16]}{suffix}"
-    if not target.is_file() or target.read_bytes() != content:
-        partial = target.with_name(f".{target.name}.{uuid4().hex}")
-        partial.write_bytes(content)
-        partial.replace(target)
-    return target
-
-
 class ToolSidecarResources:
     """Serve this Resources Server's tools from a sidecar of the attempt's group, when its config sets
     ``tool_sidecar``. List it before the Resources Server class among the bases.
 
+    This process stays the Resources Server, and the same class runs in the sidecar as the tool host (see the module).
     The tool host gets the Python files of the server's own directory and of ``tool_sidecar_sources``, not their data
     files. Until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an
     agent that runs no model-written code in the agent container, such as Simple Agent without a code-execution tool:
@@ -262,6 +204,8 @@ class ToolSidecarResources:
                     "reads none of it"
                 )
 
+    # The hooks a server overrides.
+
     def export_tool_state(self, session_id: str) -> JsonValue:
         """In the sidecar: the session's tool state that grading reads, as JSON. None when the tools keep none."""
         return None
@@ -278,31 +222,7 @@ class ToolSidecarResources:
         """
         return task_data
 
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()  # type: ignore[misc]
-        if self.config.tool_sidecar is not None:  # type: ignore[attr-defined]
-            # Every route the server adds from here on is one of its tools, which its tool sidecar serves instead.
-            app.router.dependencies.append(Depends(_tools_run_in_the_sidecar))
-        return app
-
-    def setup_liveness(self, app: FastAPI) -> None:
-        # The health routes come after the server's tools: they answer as on any server, never with the tools' 409.
-        app.router.dependencies[:] = [
-            dependency
-            for dependency in app.router.dependencies
-            if dependency.dependency is not _tools_run_in_the_sidecar
-        ]
-        super().setup_liveness(app)  # type: ignore[misc]
-
-    def register_protocol_routes(self, app: FastAPI) -> None:
-        super().register_protocol_routes(app)  # type: ignore[misc]
-        if self.config.tool_sidecar is not None:  # type: ignore[attr-defined]
-            app.post(TOOL_SIDECAR_IMPORT_STATE_PATH)(self.import_tool_sidecar_state)
-            # The sessions whose tool state was read back from the sidecar, until their /verify succeeds. A session's
-            # import and verify reach the same worker, so each worker keeps its own.
-            app.state.nemo_gym_tool_state_collected = set()
-            _guard_route(app, "/verify", self._graded_after_collecting)
-            _guard_route(app, "/close_session", _forget_collected_on_close)
+    # 1. Seed: declare the sidecar.
 
     def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
         """The seed's declaration, with the tool sidecar that serves this server's tools added to whatever group the
@@ -315,35 +235,27 @@ class ToolSidecarResources:
         declaration["sandbox_group"] = group.model_copy(update={"sidecars": [*group.sidecars, config.group_sidecar()]})
         return declaration
 
-    def _own_prepare_sandbox(self) -> Any:
-        """The ``prepare_sandbox`` a class after this mixin among the server's bases defines, which this one runs
-        first; None if none. A subclass that overrides it calls ``super()`` as usual."""
-        mro = type(self).__mro__
-        for cls in mro[mro.index(ToolSidecarResources) + 1 :]:
-            if cls is not SimpleResourcesServer and "prepare_sandbox" in vars(cls):
-                return vars(cls)["prepare_sandbox"]
-        return None
+    # 2. Prepare: start the tool host and seed the session in it.
 
     def _prepares_sandbox(self) -> bool:
         # Only a server whose tools run in a sidecar, or that prepares the group itself, serves /prepare_sandbox: with
         # the tools in process, its seed declares nothing to prepare.
-        overrides = any(
-            "prepare_sandbox" in vars(cls)
-            for cls in type(self).__mro__
-            if cls not in (ToolSidecarResources, SimpleResourcesServer)
-        )
-        return self.config.tool_sidecar is not None or overrides  # type: ignore[attr-defined]
+        overridden = type(self).prepare_sandbox is not ToolSidecarResources.prepare_sandbox
+        return self.config.tool_sidecar is not None or overridden or self._bases_prepare_sandbox()  # type: ignore[attr-defined]
+
+    def _bases_prepare_sandbox(self) -> bool:
+        """Whether a class after this mixin among the server's bases prepares the group itself."""
+        return super().prepare_sandbox.__func__ is not SimpleResourcesServer.prepare_sandbox  # type: ignore[misc]
 
     async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
-        """Prepare the group as the server does, if it does, then start the tool host in the group's sidecar unless it
-        runs, and seed the episode's session in it.
+        """Prepare the group as the server's bases do, if they do, then start the tool host in the group's sidecar
+        unless it runs, and seed the episode's session in it.
 
         Raises:
             ResourcesSeedRejectedError: If the tool host refuses the seed, as no retry can change.
         """
-        own = self._own_prepare_sandbox()
-        if own is not None:
-            await own(self, body)
+        if self._bases_prepare_sandbox():
+            await super().prepare_sandbox(body)  # type: ignore[misc]
         config = self.config.tool_sidecar  # type: ignore[attr-defined]
         if config is None:
             return
@@ -368,11 +280,101 @@ class ToolSidecarResources:
         if reply["status"] != 200:
             raise RuntimeError(f"The tool host failed the seed with HTTP {reply['status']}: {reply['body'][:2000]}")
 
+    def tool_host_runtime(self) -> SandboxPythonRuntime:
+        """The tool host's private Python in the sidecar, pinned to this server's package versions."""
+        return SandboxPythonRuntime(
+            harness="tool-sidecar",
+            requirements=(*TOOL_HOST_REQUIREMENTS, *self.tool_sidecar_requirements),
+            import_check=_IMPORT_CHECK,
+        )
+
+    def tool_host_spec(self) -> dict[str, Any]:
+        """What the tool host builds: this server's class, from its module, with this config, on the sidecar's port."""
+        server_file = Path(inspect.getfile(type(self))).resolve()
+        module = PurePosixPath(server_file.relative_to(server_file.parents[2]).with_suffix("")).parts
+        return {
+            "module": ".".join(module),
+            "class": type(self).__qualname__,
+            # The tool host serves the tools itself, whatever this config class's default.
+            "config": self.config.model_dump(mode="json") | {"tool_sidecar": None},  # type: ignore[attr-defined]
+            "port": self.config.tool_sidecar.port,  # type: ignore[attr-defined]
+        }
+
+    async def _start_tool_host(
+        self, sidecar: AsyncSandboxSidecar, provider_name: str, config: ToolSidecarConfig
+    ) -> None:
+        """Install the runtime and sources unless the sidecar has them, start the tool host, and wait until it answers.
+
+        A tool host that already answers, from an earlier prepare of this group, is left as it is.
+        """
+        runtime = self.tool_host_runtime()
+        if await _ready(sidecar, runtime.python, config.port):
+            return
+        server_dir = Path(inspect.getfile(type(self))).resolve().parent
+        root = server_dir.parents[1]
+        own = str(server_dir.relative_to(root))
+        sources = tuple(
+            (str(root / source), target) for source, target in {own: own, **self.tool_sidecar_sources}.items()
+        )
+        shell = _SidecarShell(sidecar, provider_name)
+        async with asyncio.timeout(config.install_timeout_seconds):
+            if not await runtime.is_installed(shell):  # type: ignore[arg-type]
+                await runtime.install(shell, timeout_s=config.install_timeout_seconds)  # type: ignore[arg-type]
+            _check(
+                await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30), "prepare its directories"
+            )
+            uploads = {
+                "sources.tar.gz": await asyncio.to_thread(_sources_bytes, sources),
+                "spec.json": json.dumps(self.tool_host_spec()).encode(),
+            }
+            # A temporary directory only this process's user can read, so no one else can stage what the sidecar runs.
+            with tempfile.TemporaryDirectory() as scratch:
+                for name, content in uploads.items():
+                    local = Path(scratch) / name
+                    await asyncio.to_thread(local.write_bytes, content)
+                    await sidecar.upload(local, f"{_ROOT}/{name}")
+            _check(
+                await shell.exec(f"tar -xzf {_ROOT}/sources.tar.gz -C {_ROOT}/tool_host", timeout_s=120),
+                "unpack the tool host's sources",
+            )
+            command = shlex.join([runtime.python, "-E", "-s", _HOST, f"{_ROOT}/spec.json"])
+            # Detached, so the tool host outlives this exec; it stops with the group.
+            started = await shell.exec(
+                f"setsid nohup {command} >{_ROOT}/host.log 2>&1 </dev/null & echo $! >{_ROOT}/host.pid",
+                cwd="/",
+                timeout_s=30,
+            )
+            _check(started, "start the tool host")
+        deadline = time.monotonic() + config.ready_timeout_seconds
+        while not await _ready(sidecar, runtime.python, config.port):
+            alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
+            if alive.error_type is not None:
+                raise RuntimeError(f"The tool host's process could not be checked: {alive.error_type}")
+            if alive.return_code != 0 or time.monotonic() > deadline:
+                log = await shell.exec(f"tail -c 4000 {_ROOT}/host.log", timeout_s=30)
+                state = (
+                    "exited" if alive.return_code != 0 else f"did not answer within {config.ready_timeout_seconds}s"
+                )
+                raise RuntimeError(f"The tool host {state}: {(log.stdout or '').strip()}")
+            await asyncio.sleep(0.5)
+
+    # 3. Import: copy the tool state back. 4. Verify: grade only state copied back.
+
+    def register_protocol_routes(self, app: FastAPI) -> None:
+        super().register_protocol_routes(app)  # type: ignore[misc]
+        if self.config.tool_sidecar is not None:  # type: ignore[attr-defined]
+            app.post(TOOL_SIDECAR_IMPORT_STATE_PATH)(self.import_tool_sidecar_state)
+            # The sessions whose tool state was read back from the sidecar, until their /verify succeeds. A session's
+            # import and verify reach the same worker, so each worker keeps its own.
+            app.state.nemo_gym_tool_state_collected = set()
+            _guard_route(app, "/verify", self._graded_after_collecting)
+            _guard_route(app, "/close_session", _forget_collected_on_close)
+
     async def import_tool_sidecar_state(
         self, request: Request, body: ToolSidecarImportStateRequest
     ) -> ToolSidecarImportStateResponse:
         """Copy the session's tool state from the sidecar into this server's session of the same episode."""
-        config = self._tool_sidecar_config()
+        config = self.config.tool_sidecar  # type: ignore[attr-defined]
         python = self.tool_host_runtime().python
         sandbox = await borrow(body.sandbox_access)
         try:
@@ -413,101 +415,6 @@ class ToolSidecarResources:
         # Kept when grading raises, so a retried /verify still grades the state read back.
         collected.discard(session_id)
 
-    def _tool_sidecar_config(self) -> ToolSidecarConfig:
-        config = self.config.tool_sidecar  # type: ignore[attr-defined]
-        if config is None:
-            raise HTTPException(status_code=404, detail="this Resources Server serves its tools in process")
-        return config
-
-    def tool_host_spec(self) -> dict[str, Any]:
-        """What the tool host builds: this server's class, from its module, with this config, on the sidecar's port."""
-        config = self._tool_sidecar_config()
-        server_dir = Path(inspect.getfile(type(self))).resolve().parent
-        root = server_dir.parents[1]
-        module = PurePosixPath(Path(inspect.getfile(type(self))).resolve().relative_to(root).with_suffix("")).parts
-        return {
-            "module": ".".join(module),
-            "class": type(self).__qualname__,
-            # The tool host serves the tools itself, whatever this config class's default.
-            "config": self.config.model_dump(mode="json") | {"tool_sidecar": None},  # type: ignore[attr-defined]
-            "port": config.port,
-        }
-
-    def _tool_host_sources(self) -> tuple[tuple[str, str], ...]:
-        server_dir = Path(inspect.getfile(type(self))).resolve().parent
-        root = server_dir.parents[1]
-        own = str(server_dir.relative_to(root))
-        return tuple(
-            (str(root / source), target) for source, target in {own: own, **self.tool_sidecar_sources}.items()
-        )
-
-    def tool_host_runtime(self) -> SandboxPythonRuntime:
-        """The tool host's private Python in the sidecar, pinned to this server's package versions."""
-        return SandboxPythonRuntime(
-            harness="tool-sidecar",
-            requirements=(*TOOL_HOST_REQUIREMENTS, *self.tool_sidecar_requirements),
-            import_check=_IMPORT_CHECK,
-        )
-
-    async def _start_tool_host(
-        self, sidecar: AsyncSandboxSidecar, provider_name: str, config: ToolSidecarConfig
-    ) -> None:
-        """Install the runtime and sources unless the sidecar has them, start the tool host, and wait until it answers.
-
-        A tool host that already answers, from an earlier prepare of this group, is left as it is.
-        """
-        runtime = self.tool_host_runtime()
-        if await _ready(sidecar, runtime.python, config.port):
-            return
-        shell = _SidecarShell(sidecar, provider_name)
-        async with asyncio.timeout(config.install_timeout_seconds):
-            if not await runtime.is_installed(shell):  # type: ignore[arg-type]
-                await runtime.install(shell, timeout_s=config.install_timeout_seconds)  # type: ignore[arg-type]
-            _check(
-                await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30), "prepare its directories"
-            )
-            archive = await asyncio.to_thread(
-                lambda: _write_private(_sources_bytes(self._tool_host_sources()), ".tar.gz")
-            )
-            await sidecar.upload(archive, f"{_ROOT}/sources.tar.gz")
-            _check(
-                await shell.exec(f"tar -xzf {_ROOT}/sources.tar.gz -C {_ROOT}/tool_host", timeout_s=120),
-                "unpack the tool host's sources",
-            )
-            spec = await asyncio.to_thread(lambda: _write_private(json.dumps(self.tool_host_spec()).encode(), ".json"))
-            await sidecar.upload(spec, f"{_ROOT}/spec.json")
-            command = shlex.join([runtime.python, "-E", "-s", _HOST, f"{_ROOT}/spec.json"])
-            # Detached, so the tool host outlives this exec; it stops with the group.
-            started = await shell.exec(
-                f"setsid nohup {command} >{_ROOT}/host.log 2>&1 </dev/null & echo $! >{_ROOT}/host.pid",
-                cwd="/",
-                timeout_s=30,
-            )
-            _check(started, "start the tool host")
-        deadline = time.monotonic() + config.ready_timeout_seconds
-        while not await _ready(sidecar, runtime.python, config.port):
-            alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
-            if alive.error_type is not None:
-                raise RuntimeError(f"The tool host's process could not be checked: {alive.error_type}")
-            if alive.return_code != 0 or time.monotonic() > deadline:
-                log = await shell.exec(f"tail -c 4000 {_ROOT}/host.log", timeout_s=30)
-                state = (
-                    "exited" if alive.return_code != 0 else f"did not answer within {config.ready_timeout_seconds}s"
-                )
-                raise RuntimeError(f"The tool host {state}: {(log.stdout or '').strip()}")
-            await asyncio.sleep(0.5)
-
-
-async def _tools_run_in_the_sidecar(request: Request) -> None:
-    """Refuse a tool call on the Resources host, whatever its method: its tools run in the tool sidecar.
-
-    Only routes the server adds after the base's own get this dependency, and it is dropped before the health routes
-    are added, so health checks and the protocol routes still answer.
-    """
-    raise HTTPException(
-        status_code=409, detail="this Resources Server's tools run in its tool sidecar, not in this process"
-    )
-
 
 async def _forget_collected_on_close(request: Request) -> AsyncIterator[None]:
     """Forget, once ``/close_session`` has answered, that the closed session's tool state was read back.
@@ -540,6 +447,60 @@ def _guard_route(app: FastAPI, path: str, guard: Any) -> None:
     routes[index] = routes.pop()
 
 
+# Commands in the sidecar. The Resources host is not on the group's network, so it reaches the tool host only by
+# running commands in the sidecar through the provider.
+
+
+class _SidecarShell:
+    """A sidecar as :class:`SandboxPythonRuntime` installs into one: shell commands through ``sh``, files by upload."""
+
+    def __init__(self, sidecar: AsyncSandboxSidecar, provider_name: str) -> None:
+        self._sidecar = sidecar
+        self.provider_name = provider_name
+
+    async def exec(
+        self, command: str, *, cwd: str | None = None, timeout_s: float, env: Mapping[str, str] | None = None
+    ) -> SandboxExecResult:
+        prefix = "".join(f"{name}={shlex.quote(value)} " for name, value in (env or {}).items())
+        script = f"cd {shlex.quote(cwd)} && {prefix}{command}" if cwd else f"{prefix}{command}"
+        return await self._sidecar.exec("sh", "-c", script, timeout_s=timeout_s)
+
+    async def upload(self, local_path: Path | str, remote_path: str) -> None:
+        await self._sidecar.upload(local_path, remote_path)
+
+
+def _check(result: SandboxExecResult, action: str) -> None:
+    if result.return_code != 0 or result.error_type is not None:
+        detail = result.error_type or (result.stderr or result.stdout or "").strip()[-2000:]
+        raise RuntimeError(f"Could not {action} in the tool sidecar: {detail}")
+
+
+@functools.cache
+def _sources_bytes(sources: tuple[tuple[str, str], ...]) -> bytes:
+    """``nemo_gym``'s Python sources and each ``(directory, name in the archive)`` pair's, as a reproducible tarball.
+
+    Fixed member times and order, and a gzip header without a time, keep the bytes the same for the same sources.
+    """
+    package = Path(nemo_gym.__file__).parent
+    members = [(path, f"nemo_gym/{path.relative_to(package)}") for path in sorted(package.rglob("*.py"))]
+    for directory, name in sources:
+        root = Path(directory)
+        members += [
+            (path, f"{name}/{path.relative_to(root)}")
+            for path in sorted(root.rglob("*.py"))
+            if not {"tests", ".venv", "__pycache__"} & set(path.relative_to(root).parts)
+        ]
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for path, name in members:
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(data))
+    return gzip.compress(buffer.getvalue(), compresslevel=6, mtime=0)
+
+
 async def _ready(sidecar: AsyncSandboxSidecar, python: str, port: int) -> bool:
     """Whether a tool host answers in the sidecar.
 
@@ -566,7 +527,7 @@ async def _call(
     """
     call = f"{_ROOT}/calls/{uuid4().hex}"
     payload = json.dumps({"method": method, "path": path, "body": body, "cookies": dict(cookies)}).encode()
-    with tempfile.TemporaryDirectory(dir=_private_dir()) as scratch:
+    with tempfile.TemporaryDirectory() as scratch:
         request = Path(scratch) / "request.json"
         await asyncio.to_thread(request.write_bytes, payload)
         await sidecar.upload(request, f"{call}.request.json")
@@ -575,7 +536,7 @@ async def _call(
             python, "-E", "-s", _HOST, "--call", str(port), f"{call}.request.json", f"{call}.reply.json", timeout_s=300
         )
         _check(result, f"call {path} on the tool host")
-        with tempfile.TemporaryDirectory(dir=_private_dir()) as scratch:
+        with tempfile.TemporaryDirectory() as scratch:
             local = Path(scratch) / "reply.json"
             await sidecar.download(f"{call}.reply.json", local)
             return json.loads(await asyncio.to_thread(local.read_text))
