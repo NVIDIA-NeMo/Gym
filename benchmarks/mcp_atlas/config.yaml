@@ -9,6 +9,7 @@ mcp_atlas_benchmark_simple_agent:
       datasets:
       - name: mcp_atlas
         type: benchmark
+        taskset: mcp_atlas
         jsonl_fpath: benchmarks/mcp_atlas/data/mcp_atlas_benchmark.jsonl
         prepare_script: benchmarks/mcp_atlas/prepare.py
         num_repeats: 1
