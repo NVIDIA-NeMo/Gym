@@ -192,6 +192,24 @@ def test_each_recorded_prefix_names_the_model_the_harness_gives_opencode(name):
     assert named == {("nemo_gym", "dummy_model")}
 
 
+@pytest.mark.parametrize("name", [INDEX, STATUS])
+def test_each_recorded_prefix_has_opencode_ids_in_time_order_before_any_run(name):
+    # OpenCode keeps an imported prefix's IDs and lists a session's messages, and a message's parts, by ID. An
+    # ascending ID's 12 hex digits are the low 48 bits of ms * 0x1000 + a counter from 1, so they wrap every 2**36 ms.
+    # A prefix out of time order, or not before a run in the same cycle, mixes with the continued session, and
+    # OpenCode never sees the last turn finish (a live run looped until the agent timeout).
+    cycle, added = 26 * 2**36, 1_795_564_800_000  # the cycle from 2026-08-14T11:19:55.136Z; the rows, on 2026-11-25
+    messages = ROWS[name]["agentic_if"]["continuation"]["prefix_export"]["messages"]
+    ids = [message["info"]["id"] for message in messages]
+    assert ids == sorted(set(ids))
+    for message in messages:
+        parts = [part["id"] for part in message["parts"]]
+        assert parts == sorted(set(parts))
+        created = message["info"]["time"]["created"]
+        counter = (int(message["info"]["id"].removeprefix("msg_")[:12], 16) - created * 0x1000) % 2**48
+        assert cycle <= created < added and 0 < counter < 0x1000
+
+
 # ------------------------------------------------------------------------------------------ scripted sessions
 
 
