@@ -2379,6 +2379,11 @@ Pass each config with --config (it builds the list for you), e.g.:
         held_dotenv_overrides = self._hold_back_composed_agent_overrides(
             dotenv_extra_config, config_files_dict, selected_agent=selected_agent
         )
+        # An env.yaml block for an instance a config file defines tunes that instance, as before: it stays in
+        # the merge even when composition reuses the instance's name.
+        for name in [name for name in held_dotenv_overrides if name in config_files_dict]:
+            with open_dict(dotenv_extra_config), open_dict(held_dotenv_overrides):
+                dotenv_extra_config[name] = held_dotenv_overrides.pop(name)
 
         # Dot env overrides previous configs
         extra_configs.append(dotenv_extra_config)
