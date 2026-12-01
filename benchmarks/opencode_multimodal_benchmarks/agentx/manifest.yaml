@@ -7,10 +7,31 @@ kind: benchmark
 integration_profile: custom-gym-verifier
 domain: agent
 description: 605 non-generative image/video tasks scored with an independent reference-answer judge.
-modality: image and video
+modality:
+- text
+- image
+- video
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- katerynaCh
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/web_search
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
+primary_metric: accuracy
+requirements:
+  gpu: false
+  network: public
 reward:
   range:
   - 0.0
@@ -27,5 +48,9 @@ datasets:
   prepare_script: benchmarks/opencode_multimodal_benchmarks/agentx_prepare.py
   num_repeats: 1
 model_server: policy_model
-canonical_split: non_generative
+canonical_split: full
 prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/Tajamul21/Agent-X
+  ref: 0440efc38bef0b9fa176c3ad09f5352a1e838211  # pragma: allowlist secret
+  reconciled: '2026-11-18'
