@@ -32,7 +32,7 @@ from nemo_gym.trajectory import (
 )
 
 
-# Compaction format compatibility: tested with Codex 0.144.4.
+# Compaction format compatibility: tested with Codex 0.144.4 and replayed from Codex 0.166.0.
 # This covers native compacted records and summary wrappers here, plus request
 # metadata and completed SSE responses in sandbox_launcher.mjs; revalidate them together.
 # Source: https://github.com/openai/codex/tree/rust-v0.144.4/codex-rs/core/src
@@ -460,9 +460,13 @@ def _parse_codex_transcript(
                 continue
             if event.get("type") == "compacted":
                 native_event = True
-                message = event["payload"]["message"]
+                payload = event["payload"]
+                message = payload["message"]
                 if not isinstance(message, str) or not message.startswith(_COMPACTION_PREFIX):
                     raise ValueError("unsupported Codex compaction summary")
+                response_id = payload.get("compaction_response_id")
+                if response_id is not None and (not isinstance(response_id, str) or not response_id):
+                    raise ValueError("invalid Codex compaction response ID")
                 compactions.append(
                     ContextCompactionObservation(
                         invocation_id=invocation_id,
@@ -470,6 +474,7 @@ def _parse_codex_transcript(
                         trigger="automatic",
                         outcome="completed",
                         summary=message.removeprefix(_COMPACTION_PREFIX),
+                        compaction_response_id=response_id,
                     )
                 )
                 continue
@@ -619,8 +624,9 @@ def associate_codex_compaction_calls(
 ) -> AgentObservationBundle:
     """Attach session-local helper identities before returning the agent's bundle.
 
-    The session transport records only completed responses to explicit compaction
-    requests. The native compacted event must independently confirm the summary.
+    The session transport records only completed responses to explicit compaction requests.
+    The session's compacted event independently confirms the summary, including text reused
+    from an earlier message when the compaction response contains only reasoning.
     """
     result = bundle.model_copy(deep=True)
     events = [record for record in result.records if isinstance(record, ContextCompactionObservation)]
@@ -642,19 +648,36 @@ def associate_codex_compaction_calls(
         ):
             helpers.append(helper)
     candidates = [
-        [i for i, helper in enumerate(helpers) if event.summary and helper["summary"] == event.summary]
+        [
+            i
+            for i, helper in enumerate(helpers)
+            if event.summary
+            and helper["summary"] == event.summary
+            and event.compaction_response_id in (None, helper["response_id"])
+            and (
+                "summary_source_message_id" not in helper
+                or (
+                    event.compaction_response_id is not None
+                    and isinstance(helper["summary_source_message_id"], str)
+                    and helper["summary_source_message_id"]
+                    and helper.get("invocation_id") == event.invocation_id
+                )
+            )
+        ]
         for event in events
     ]
     counts = Counter(index for matches in candidates for index in matches)
     identities = Counter(helper["response_id"] for helper in helpers)
     for event, matches in zip(events, candidates):
         event.model_calls = []
+        event.summary_source_message_id = None
         owners = [inv for inv in invocations if inv.invocation_id == event.invocation_id]
         if model_ref is not None and len(matches) == 1 and counts[matches[0]] == 1 and len(owners) == 1:
             helper = helpers[matches[0]]
             if identities[helper["response_id"]] == 1:
                 reference = ModelCallRef(model_ref=model_ref, response_id=helper["response_id"])
                 event.model_calls = [reference]
+                event.summary_source_message_id = helper.get("summary_source_message_id")
                 if reference not in owners[0].model_calls:
                     owners[0].model_calls.append(reference)
                 continue
