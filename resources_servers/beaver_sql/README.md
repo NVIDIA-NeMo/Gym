@@ -4,8 +4,8 @@ Execution-based text-to-SQL verification on [BEAVER](https://beaverbench.github.
 scored with BEAVER's official execution accuracy (`ex_acc`). The benchmark that uses it is
 [`benchmarks/beaver`](../../benchmarks/beaver/README.md).
 
-Binary reward, no LLM judge. The verifier runs the gold query and the model's query on MySQL and scores them as BEAVER's
-official evaluator ([`eval/utils/ex_acc.py`](https://github.com/beaverbench/beaver/blob/81a2a88a1a2e236281c5d09b3171edd7580f8ec9/eval/utils/ex_acc.py))
+Binary reward, no LLM judge. The verifier runs the gold query and the model's query on MySQL and scores them as
+BEAVER's official evaluator ([`eval/utils/ex_acc.py`](https://github.com/beaverbench/beaver/blob/81a2a88a1a2e236281c5d09b3171edd7580f8ec9/eval/utils/ex_acc.py))
 does (`ex_acc.py` here):
 
 - Each query gets its own connection, with no session settings, and 10 seconds, from connecting to the last row read.
@@ -84,11 +84,11 @@ that every database is loaded from the pinned dump and that the verifier's user 
 
 The verifier's user can only read: a query that writes or creates a temporary table fails, and is scored as an empty
 result; `LOAD_FILE()` returns NULL. (The official evaluator connects as `MYSQL_USER`, which BEAVER's README example sets
-to root.) Startup reads every table as the verifier, and refuses a verifier user that holds anything beyond `SELECT` on the
-BEAVER databases and `_beaver_meta.loaded`: another privilege, a role, `SELECT` elsewhere, or grant authority
+to root.) Startup reads every table as the verifier, and refuses a verifier user that holds anything beyond `SELECT`
+on the BEAVER databases and `_beaver_meta.loaded`: another privilege, a role, `SELECT` elsewhere, or grant authority
 (`WITH GRANT OPTION`). The loader creates that user if it doesn't exist and never changes an existing user's password;
-it refuses a verifier DSN that names its own (admin) user, runs one loader at a time per server (`GET_LOCK`), and creates
-a database only if no one else has, even between its check and its load.
+it refuses a verifier DSN that names its own (admin) user, runs one loader at a time per server (`GET_LOCK`), and
+creates a database only if no one else has, even between its check and its load.
 
 ## Configuration
 

@@ -85,8 +85,8 @@ _DSN_PASSWORD = re.compile(r"^[^:/?#]*://[^/?#@:]*:[^@]*@")
 
 
 class MySqlDsnError(Exception):
-    """A MySQL DSN the verifier refuses. Its message never quotes the DSN. Not a ``ValueError``, so pydantic doesn't wrap
-    it, at server startup, in an error that prints the config holding the DSN."""
+    """A MySQL DSN the verifier refuses. Its message never quotes the DSN. Not a ``ValueError``, so pydantic doesn't
+    wrap it, at server startup, in an error that prints the config holding the DSN."""
 
 
 def parse_mysql_dsn(dsn: str, password: str | None = None) -> dict[str, object]:
@@ -294,8 +294,8 @@ def load_dump(conn, db_id: str, dump_path: Path, owned: bool) -> int:
 
 
 def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: str | None, db_ids: list[str]) -> None:
-    """Create the verifier's user (from ``reader_dsn``) if it doesn't exist, and grant it ``SELECT`` on the BEAVER databases
-    and the meta table.
+    """Create the verifier's user (from ``reader_dsn``) if it doesn't exist, and grant it ``SELECT`` on the BEAVER
+    databases and the meta table.
 
     An existing user keeps its password (this never resets an account it may not own); the startup check then refuses it
     if it holds anything beyond ``SELECT``, or if ``reader_password`` is wrong.
@@ -404,8 +404,8 @@ def verifier_privilege_problems(grants: list[str]) -> list[str]:
 def check_beaver_mysql(
     reader_dsn: str, db_ids: list[str], connection_timeout: int | None = 10, *, password: str | None = None
 ) -> None:
-    """Raise unless the verifier's user holds only ``SELECT`` and can read every table of every ``db_id``, loaded from the
-    pinned dump.
+    """Raise unless the verifier's user holds only ``SELECT`` and can read every table of every ``db_id``, loaded from
+    the pinned dump.
 
     Run at startup: a missing database or grant would otherwise score every model query as an empty result, and a user
     that can write would let a model's query change the data.
@@ -435,7 +435,8 @@ def check_beaver_mysql(
             cur.execute(f"SELECT db_id, dump_sha256, tables FROM `{META_DB}`.loaded")
         except Exception as e:
             raise RuntimeError(
-                f"BEAVER MySQL has no {META_DB}.loaded table visible to the verifier; set mysql_admin_dsn to load the data"
+                f"BEAVER MySQL has no {META_DB}.loaded table visible to the verifier; "
+                "set mysql_admin_dsn to load the data"
             ) from e
         loaded = {db_id: (sha, tables) for db_id, sha, tables in cur.fetchall()}
         problems = []

@@ -104,12 +104,13 @@ def extract_sql_from_response(text: str | None) -> str | None:
 class BeaverSqlResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     name: str = "beaver_sql"
-    # The verifier's (read-only) user; the database is chosen per task. A DSN holding a password is refused: a run records
-    # its DSN, so the password goes in mysql_password, set from the environment (`${oc.env:BEAVER_MYSQL_PASSWORD}`).
-    # Gym redacts credential-named settings such as mysql_password in what a run saves.
+    # The verifier's (read-only) user; the database is chosen per task. A DSN holding a password is refused: a run
+    # records its DSN, so the password goes in mysql_password, set from the environment
+    # (`${oc.env:BEAVER_MYSQL_PASSWORD}`). Gym redacts credential-named settings such as mysql_password in what a run
+    # saves.
     mysql_dsn: str = "mysql://beaver_reader@127.0.0.1:3306"
     mysql_password: SecretStr | None = None
-    # With an admin DSN, startup downloads the pinned dumps, loads any missing database and creates the verifier's user.
+    # With an admin DSN, startup downloads the pinned dumps, loads missing databases and creates the verifier's user.
     mysql_admin_dsn: str | None = None
     mysql_admin_password: SecretStr | None = None
     # Databases checked (and, with mysql_admin_dsn, loaded) at startup. dw_real questions use dw.
