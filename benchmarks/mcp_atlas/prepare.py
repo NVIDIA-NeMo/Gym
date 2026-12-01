@@ -123,6 +123,10 @@ def build_row(record: dict[str, str], catalog: dict[str, dict[str, Any]], server
             f"task {record['TASK']}: tool_catalog.json is missing tools {missing} of supported servers "
             f"{unexported}; export them first"
         )
+    claims = extract_claims(record["GTFA_CLAIMS"])
+    if not claims:
+        # The server refuses a row it cannot judge; fail here rather than at the first seed.
+        raise ValueError(f"task {record['TASK']}: no ground-truth claims survive normalization")
     served = [name for name in catalog if name in set(names)]
     tools = [
         {
@@ -141,7 +145,7 @@ def build_row(record: dict[str, str], catalog: dict[str, dict[str, Any]], server
             "task_id": record["TASK"],
             "enabled_tools": served,
             "servers": sorted({catalog[name]["server"] for name in served}),
-            "claims": extract_claims(record["GTFA_CLAIMS"]),
+            "claims": claims,
             "dropped_tools": sorted(set(names) - set(served)),
             "backend": BACKEND,
             "backend_metadata": {},

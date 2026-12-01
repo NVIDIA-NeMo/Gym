@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -41,7 +42,9 @@ async def http_server():
         await runner.cleanup()
 
 
-async def run_helper(port: int, request: object = None, *, raw: str | None = None) -> dict:
+async def run_helper(
+    port: int, request: object = None, *, raw: str | None = None, request_file: str | None = None
+) -> dict:
     # Change only the external server port. Run the actual staged source, with no Gym imports/dependencies.
     command = "import runpy,sys; runpy.run_path(sys.argv[1])['main'](port=int(sys.argv[2]))"
     process = await asyncio.create_subprocess_exec(
@@ -51,7 +54,11 @@ async def run_helper(port: int, request: object = None, *, raw: str | None = Non
         str(Path(sandbox_http.__file__)),
         str(port),
         env={
-            sandbox_http.REQUEST_ENV: raw if raw is not None else json.dumps(request),
+            **(
+                {sandbox_http.REQUEST_FILE_ENV: request_file}
+                if request_file is not None
+                else {sandbox_http.REQUEST_ENV: raw if raw is not None else json.dumps(request)}
+            ),
             "HTTP_PROXY": "http://127.0.0.1:1",
             "ALL_PROXY": "http://127.0.0.1:1",
         },
@@ -71,6 +78,29 @@ async def run_helper(port: int, request: object = None, *, raw: str | None = Non
 
 def bridge_request(*, method="POST", path="/call-tool", timeout_s=2, payload=None) -> dict:
     return {"method": method, "path": path, "timeout_s": timeout_s, "json": payload}
+
+
+async def test_bridge_reads_a_large_request_from_its_uploaded_file_and_removes_it(http_server) -> None:
+    port, calls, _ = http_server
+    content = "z" * 200_000
+    request_file = Path(f"{sandbox_http.REQUEST_FILE_PREFIX}test-{os.getpid()}.json")
+    request_file.write_text(json.dumps(bridge_request(payload={"tool_args": {"content": content}})))
+    try:
+        assert await run_helper(port, request_file=str(request_file)) == {"status": 200, "body": {"ok": True}}
+        assert json.loads(calls[-1][2]) == {"tool_args": {"content": content}}
+        assert not request_file.exists()
+    finally:
+        request_file.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("path", ["/etc/hostname", "/tmp/nemo-gym-mcp-atlas-request-../../etc/hostname"])
+async def test_bridge_refuses_a_request_file_outside_its_own_prefix(http_server, path: str) -> None:
+    port, calls, _ = http_server
+    assert await run_helper(port, request_file=path) == {
+        "error": "invalid_request",
+        "message": "unexpected request file path",
+    }
+    assert calls == []
 
 
 @pytest.mark.parametrize(

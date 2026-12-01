@@ -384,6 +384,7 @@ class ExecSandbox:
         self.stopped = False
         self.commands = []
         self.requests = []
+        self.uploads = {}
         self.next_result = None
         self.next_error = None
 
@@ -396,7 +397,11 @@ class ExecSandbox:
             return self.startup_result
         if command.startswith("tail "):
             return SandboxExecResult("service log", "", 0)
-        request = json.loads(env[sandbox_module.HTTP_REQUEST_ENV])
+        if sandbox_module.HTTP_REQUEST_FILE_ENV in env:
+            # As the staged helper does: read the uploaded request once and remove it.
+            request = json.loads(self.uploads.pop(env[sandbox_module.HTTP_REQUEST_FILE_ENV]))
+        else:
+            request = json.loads(env[sandbox_module.HTTP_REQUEST_ENV])
         self.requests.append(request)
         if self.next_error is not None:
             error, self.next_error = self.next_error, None
@@ -414,6 +419,9 @@ class ExecSandbox:
         else:
             body = {"received": request["json"]}
         return SandboxExecResult(json.dumps({"status": 200, "body": body}), "", 0)
+
+    async def upload(self, local_path, remote_path) -> None:
+        self.uploads[remote_path] = Path(local_path).read_text()
 
     async def stop(self) -> None:
         if self.stop_errors:
@@ -533,6 +541,43 @@ async def test_exec_provider_exception_is_an_infrastructure_failure_without_repl
         with pytest.raises(SandboxError, match="sandbox HTTP exec failed: RuntimeError"):
             await call_sandbox_tool(box, "calculator_calculate", {}, timeout_s=1)
         assert len(provider.requests) == before + 1
+    finally:
+        await sandboxes.close()
+
+
+async def test_a_request_over_the_environment_string_limit_is_uploaded_as_a_file() -> None:
+    sandboxes, created = exec_pool()
+    try:
+        box = await sandboxes.start("s1", servers=["filesystem"], tools=["filesystem_write_file"])
+        provider = created[0]
+        small = {"path": "/data/a.txt", "content": "x" * 1024}
+        assert await call_sandbox_tool(box, "filesystem_write_file", small, timeout_s=1) == (
+            200,
+            {"received": {"tool_name": "filesystem_write_file", "tool_args": small, "use_cache": False}},
+        )
+        assert sandbox_module.HTTP_REQUEST_ENV in provider.commands[-1][2] and provider.uploads == {}
+        # Linux refuses an environment string of about 128 KB ("argument list too long"); 200 KB must still arrive.
+        large = {"path": "/data/b.txt", "content": "y" * 200_000}
+        status, body = await call_sandbox_tool(box, "filesystem_write_file", large, timeout_s=1)
+        assert status == 200 and body["received"]["tool_args"] == large
+        environment = provider.commands[-1][2]
+        assert set(environment) == {sandbox_module.HTTP_REQUEST_FILE_ENV}
+        assert environment[sandbox_module.HTTP_REQUEST_FILE_ENV].startswith(sandbox_module.HTTP_REQUEST_FILE_PREFIX)
+        assert all(len(value) < 1024 for value in environment.values())
+        assert provider.uploads == {}, "the helper consumes the uploaded request"
+    finally:
+        await sandboxes.close()
+
+
+async def test_a_failed_request_upload_is_an_infrastructure_failure() -> None:
+    sandboxes, created = exec_pool()
+    try:
+        box = await sandboxes.start("s1", servers=["filesystem"], tools=["filesystem_write_file"])
+        created[0].upload = AsyncMock(side_effect=RuntimeError("provider refused the upload"))
+        before = len(created[0].requests)
+        with pytest.raises(SandboxError, match="sandbox HTTP exec failed: RuntimeError"):
+            await call_sandbox_tool(box, "filesystem_write_file", {"content": "y" * 200_000}, timeout_s=1)
+        assert len(created[0].requests) == before, "no exec runs without its request"
     finally:
         await sandboxes.close()
 

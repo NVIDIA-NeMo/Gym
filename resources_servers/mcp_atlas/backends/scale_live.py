@@ -34,7 +34,7 @@ try:
         task_environment,
         validate_workload_environment,
     )
-    from ..sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool
+    from ..sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool, sandbox_server_answers
     from .base import (
         BackendConfigurationError,
         BackendStartError,
@@ -66,7 +66,7 @@ except ImportError:
         task_environment,
         validate_workload_environment,
     )
-    from sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool
+    from sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool, sandbox_server_answers
 
 
 logger = logging.getLogger(__name__)
@@ -113,8 +113,8 @@ MODEL_RESULT_SERVERS = frozenset(
     }
 )
 # These tools run model-written programs or commands inside the sandbox, so they can end its own server. A
-# transport failure after one of them, while the provider still answers for the sandbox, is scored (see
-# EnvironmentDestroyedError); the call order alone is not evidence, the probe is.
+# transport failure after one of them is scored (see EnvironmentDestroyedError) only when the provider still
+# runs commands in the sandbox and the server's port refuses connections; the call order alone is not evidence.
 PROCESS_SERVERS = frozenset({"cli-mcp-server", "desktop-commander", "mcp-code-executor", "mcp-server-code-runner"})
 PROBE_TIMEOUT_S = 30
 # Services a deployment's egress may be unable to reach. Such a reply is a tool result the model sees and the
@@ -250,10 +250,12 @@ class ScaleLiveBackend(MCPAtlasBackend):
         return ToolResult(status, payload)
 
     async def _destroyed_from_inside(self, handle: AtlasSandbox) -> bool:
-        """Whether the sandbox still answers the provider although its server does not, after a program tool ran.
+        """Whether the model's own program ended the sandbox's server: a program or command tool ran, the
+        provider still runs commands in the sandbox, and the server's port refuses connections.
 
-        A shared development environment has no provider to ask, and a sandbox no program or command ran in
-        has no model-caused explanation, so both stay infrastructure failures.
+        Every other case stays an infrastructure failure: a shared development environment has no provider to
+        ask, a sandbox no program ran in has no model-caused explanation, and a server that still answers (a
+        transient provider or transport error) was not destroyed.
         """
         if not handle.process_tool_calls or handle.sandbox is None or handle.stopped:
             return False
@@ -262,7 +264,9 @@ class ScaleLiveBackend(MCPAtlasBackend):
         except Exception as exc:
             logger.info("MCP-Atlas sandbox probe failed after a transport error; provider loss: %s", exc)
             return False
-        return result.error_type is None and result.return_code == 0
+        if result.error_type is not None or result.return_code != 0:
+            return False
+        return await sandbox_server_answers(handle) is False
 
     def classify_tool_error(
         self, handle: AtlasSandbox, task: BackendTask, tool_name: str, status: int, diagnostic: str

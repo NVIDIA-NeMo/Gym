@@ -35,7 +35,7 @@ task's coverage is the mean rounded to three places, and a task passes at covera
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+from typing import Any
 
 from nemo_gym.core import NeMoGymResponse
 
@@ -102,7 +102,7 @@ def final_answer(response: NeMoGymResponse) -> str:
     return ""
 
 
-def judge_request(*, claim: str, answer: str, max_tokens: Optional[int]) -> dict[str, Any]:
+def judge_request(*, claim: str, answer: str, max_tokens: int | None) -> dict[str, Any]:
     """One Chat Completions request that judges one claim (temperature 0, structured output).
 
     The judge model server fills in its own model name.
@@ -122,7 +122,7 @@ def judge_request(*, claim: str, answer: str, max_tokens: Optional[int]) -> dict
     return params
 
 
-def parse_verdict(claim: str, content: Optional[str]) -> Optional[dict[str, Any]]:
+def parse_verdict(claim: str, content: str | None) -> dict[str, Any] | None:
     """Read the judge's JSON verdict, or None when the reply has no valid ``coverage_outcome``."""
     try:
         verdict = json.loads(content or "")

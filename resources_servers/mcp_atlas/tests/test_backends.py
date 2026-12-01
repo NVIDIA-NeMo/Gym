@@ -170,8 +170,7 @@ async def test_a_saved_row_of_another_backend_is_refused_at_verify_without_judgi
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
         response=verify_body("answer").response,
         verifier_metadata={**META, "backend": OTHER},
-        service_errors=[],
-        tool_calls=0,
+        mcp_atlas_environment={"service_errors": [], "tool_calls": 0},
     )
     with pytest.raises(HTTPException) as rejected:
         await server.verify(http_request("reverify"), body)

@@ -22,8 +22,10 @@ at revision `8c563b55`) with the servers of the upstream agent-environment image
   resources server sets no per-task wall-clock deadline. Its bridge timeout defaults to 1860 s, giving a
   response the upstream task budget plus 60 s of transport headroom; this is not a tool execution limit.
   The bridge timeout and sandbox TTL do not enforce the upstream task deadline.
-- **Concurrency.** Tool calls within one rollout are serialized under its session lock. Verification and
-  close wait for the active call before stopping its sandbox. `tool_call_timeout_s` is a fresh per-call
+- **Concurrency.** Tool calls within one rollout are serialized under its session lock. Verification waits
+  for the active call; a close or a retirement ends it instead (the model-visible result is an error and the
+  rollout is masked), so an abandoned episode frees its sandbox without waiting for the bridge deadline. A
+  close naming another episode than the one that seeded the session is refused with HTTP 409. `tool_call_timeout_s` is a fresh per-call
   bridge/provider budget (1860 s by default); cancellation cleanup can add delay, and the sandbox's
   remaining TTL can expire earlier. Different rollouts can run concurrently.
 - **Answer.** The final answer is the last assistant message with non-empty text.
@@ -48,7 +50,7 @@ and the masking policy. The system that serves a task's tools is a **backend** (
 
 The backend's name is explicit everywhere: a prepared row carries `verifier_metadata.backend` (and
 `backend_metadata`, fields only that backend reads; empty for `scale_live`), every verify response reports
-`backend` and a `provenance` record that starts with it, and `gym eval reverify` reuses the saved `provenance`.
+`backend` and a `provenance` record that starts with it, and `gym eval reverify` reuses the saved record.
 A server refuses a seed or a saved row prepared for another backend with HTTP 422, and an unknown `backend`
 name stops startup with the list of available names. A deployment adds a backend by registering a class that
 implements `backends/base.py` (`register_backend`, or a module of the `backends` package named after the
@@ -113,18 +115,22 @@ establish that a model program timed out; it retains its historical service-fail
 Calling a program tool before a transport failure does not by itself establish that the program caused the
 failure: provider loss, sandbox TTL expiry and a terminated bridge can report the same error. So after a
 transport failure `scale_live` asks the provider: when the model has called a tool of `cli-mcp-server`,
-`desktop-commander`, `mcp-code-executor` or `mcp-server-code-runner` in this rollout and the sandbox still
-answers an `exec` probe although its own server does not, the environment was ended from inside. That
+`desktop-commander`, `mcp-code-executor` or `mcp-server-code-runner` in this rollout, the sandbox still
+answers an `exec` probe, and its server's port refuses a `/health` connection, the environment was ended
+from inside. That
 rollout records `environment_destroyed` in `service_errors` and `provenance`, the model sees
 `Error: tool call failed: ...` as upstream's harness would feed back, and the rollout is scored without a
-`failure_kind`, so breaking the environment is not a way out of a zero. A probe the provider fails, a
+`failure_kind`, so breaking the environment is not a way out of a zero. A probe the provider fails, a server that still answers (a transient
+transport error), a
 shared development environment, and a rollout with no program or command call stay
 `mcp_atlas:sandbox_unreachable`. Returned errors with a recognized leading connection/session diagnostic
 from servers outside the local-tool list remain `service_error`, masked when `mask_service_errors` is set;
 returned errors from the listed local tools are still scored, for example a returned connection error from
 `memory` or `filesystem` is a model observation.
-`service_errors` in a scored verify response lists its recorded failures. `gym eval reverify` recomputes
-the score and mask from saved `service_errors` and `tool_calls`, preserving that attribution.
+`service_errors` in a scored verify response lists its recorded failures. The same record, with
+`tool_calls` and `provenance`, is saved under `mcp_atlas_environment`, the one field `gym eval reverify`
+forwards: it recomputes the score and mask from it, preserving that attribution. A row with no usable
+ground-truth claims is rejected at seed and at verify with HTTP 422, rather than scored 0.
 
 ### Check rollouts before publishing
 

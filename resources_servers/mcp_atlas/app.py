@@ -22,7 +22,7 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
@@ -41,6 +41,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
     ResourcesSessionFences,
     ReverifyMode,
     SimpleResourcesServer,
@@ -111,19 +112,19 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_options: dict[str, Any] = Field(default_factory=dict)
     sandbox_env: dict[str, str] = Field(default_factory=dict, repr=False)
     # None selects provider defaults; an explicit mapping replaces them, including an empty mapping.
-    sandbox_files: Optional[dict[str, str]] = None
+    sandbox_files: dict[str, str] | None = None
     service_env_names: list[str] = Field(default_factory=lambda: list(SERVICE_ENV_NAMES))
     sandbox_port_range: tuple[int, int] = (27000, 28999)
     sandbox_max_concurrency: PositiveInt = 32
     sandbox_startup_timeout_s: PositiveFloat = 600
     sandbox_ttl_s: PositiveFloat = 3600
-    sandbox_scratch_root: Optional[str] = None
+    sandbox_scratch_root: str | None = None
     # Give a tool response the upstream driver's 1800 s task budget plus transport headroom.
     # This is a bridge deadline, not a claim about every installed tool's execution limit.
     tool_call_timeout_s: PositiveFloat = 1860
     max_tool_calls: PositiveInt = 100
     judge_model_server: ModelServerRef
-    judge_max_tokens: Optional[PositiveInt] = None
+    judge_max_tokens: PositiveInt | None = None
     judge_max_concurrency: PositiveInt = 64
     # Judge calls per claim until one gives a readable verdict; upstream also makes 8.
     judge_max_attempts: PositiveInt = 8
@@ -156,16 +157,23 @@ class MCPAtlasVerifyResponse(BaseVerifyResponse):
     # The backend that served the tools, and what a report needs to interpret the reward (always ``backend``).
     backend: str
     provenance: dict[str, Any]
+    # The rollout's environment record (tool_calls, service_errors, provenance) under one MCP-Atlas-named key:
+    # the only saved field ``gym eval reverify`` forwards, so a re-judged row keeps its environment attribution.
+    mcp_atlas_environment: dict[str, Any]
 
 
 @dataclass
 class _Rollout:
     task: BackendTask
-    handle: Optional[BackendHandle] = None
+    # The episode a typed seed bound the session to; None for a cookie seed, which names no episode.
+    episode_id: EpisodeId | None = None
+    # The tool call in flight, so a close from an abandoned episode can end it instead of waiting behind it.
+    inflight: asyncio.Future | None = None
+    handle: BackendHandle | None = None
     tool_calls: int = 0
     # (kind, detail) of every environment failure seen in this rollout.
     failures: list[tuple[str, str]] = field(default_factory=list)
-    configuration_error: Optional[str] = None
+    configuration_error: str | None = None
 
 
 def tool_output_text(body: Any) -> str:
@@ -182,25 +190,36 @@ def tool_output_text(body: Any) -> str:
     return text if text.strip() else EMPTY_RESULT
 
 
+SAVED_ENVIRONMENT_KEY = "mcp_atlas_environment"
+
+
 def saved_environment(
     body: MCPAtlasVerifyRequest,
-) -> Optional[tuple[list[tuple[str, str]], int, Optional[dict[str, Any]]]]:
+) -> tuple[list[tuple[str, str]], int, dict[str, Any] | None] | None:
     """The environment failures, tool-call count and provenance a saved rollout row records, or None for a live
     request.
 
-    ``gym eval reverify`` posts the saved row without a session, so its first verify's ``service_errors``,
-    ``tool_calls`` and ``provenance`` take the place of the live rollout state; the answer is then judged again.
+    ``gym eval reverify`` posts the saved row without a session and forwards its ``mcp_atlas_environment``
+    record, which takes the place of the live rollout state; the answer is then judged again.
     """
-    extra = body.model_extra or {}
-    errors, tool_calls = extra.get("service_errors"), extra.get("tool_calls")
+    record = (body.model_extra or {}).get(SAVED_ENVIRONMENT_KEY)
+    if not isinstance(record, dict):
+        return None
+    errors, tool_calls = record.get("service_errors"), record.get("tool_calls")
     if not isinstance(errors, list) or not isinstance(tool_calls, int):
         return None
     failures = []
     for entry in errors:
         kind, _, detail = str(entry).partition(": ")
         failures.append((kind, detail))
-    provenance = extra.get("provenance")
+    provenance = record.get("provenance")
     return failures, tool_calls, provenance if isinstance(provenance, dict) else None
+
+
+def usable_claims(meta: dict[str, Any]) -> list[str]:
+    """The row's ground-truth claims the judge can check: the non-empty strings."""
+    claims = meta.get("claims")
+    return [claim for claim in claims if isinstance(claim, str) and claim] if isinstance(claims, list) else []
 
 
 class MCPAtlasResourcesServer(SimpleResourcesServer):
@@ -209,7 +228,7 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
     _backend: MCPAtlasBackend = PrivateAttr()
     _rollouts: dict[str, _Rollout] = PrivateAttr(default_factory=dict)
     _judge_slots: asyncio.Semaphore = PrivateAttr()
-    _reaper: Optional[asyncio.Task] = PrivateAttr(default=None)
+    _reaper: asyncio.Task | None = PrivateAttr(default=None)
     _closed_sessions: ResourcesSessionFences[EpisodeId] = PrivateAttr()
     _terminal_auth_sessions: ResourcesSessionFences[str] = PrivateAttr()
 
@@ -281,17 +300,23 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
         else:
             session_id = request.session[SESSION_ID_KEY]
             meta = body.verifier_metadata
+        if not usable_claims(meta):
+            # Nothing to judge: such a row would score 0 as if the model had failed.
+            raise ResourcesSeedRejectedError("MCP-Atlas task has no ground-truth claims to judge")
+        episode_id = body.episode_id if typed else None
         async with self.session_lock(session_id):
             if session_id in self._closed_sessions:
                 raise ValueError(f"MCP-Atlas session {session_id} is already closed")
             previous = self._rollouts.get(session_id)
+            if previous is not None and previous.episode_id not in (None, episode_id):
+                raise ResourcesSessionConflictError("The resources session is bound to another episode")
             if previous is not None and previous.configuration_error:
                 raise ResourcesSeedRejectedError(previous.configuration_error)
             try:
                 task = backend_task(meta, backend=self.config.backend)
             except BackendConfigurationError as exc:
                 raise ResourcesSeedRejectedError(str(exc)) from exc
-            rollout = _Rollout(task=task)
+            rollout = _Rollout(task=task, episode_id=episode_id)
             try:
                 rollout.handle = await self._backend.start(session_id, task)
                 await self._backend.reset(rollout.handle, task)
@@ -321,7 +346,13 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
         # A /run close names its run in the body and this server's session in the cookie; a typed close names
         # the same session in both.
         session_ids = {body.resources_session_id, request.session.get(SESSION_ID_KEY)} - {None}
+        for session_id in session_ids:
+            rollout = self._rollouts.get(session_id)
+            if rollout is not None and rollout.episode_id not in (None, body.episode_id):
+                # A stale or retried close of another episode must not stop this one's sandbox.
+                raise ResourcesSessionConflictError("episode_id does not match the resources session")
         for session_id in sorted(session_ids):
+            self._cancel_inflight(session_id)
             async with self.session_lock(session_id):
                 await self._backend.stop(session_id)
                 rollout = self._rollouts.pop(session_id, None)
@@ -330,8 +361,16 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                 self._closed_sessions.fence(session_id, body.episode_id)
         return ResourcesCloseSessionResponse(resources_session_id=body.resources_session_id)
 
+    def _cancel_inflight(self, session_id: str) -> None:
+        """End the session's tool call in flight, so a close or retirement does not queue behind a call that may
+        hold the session lock for the whole bridge deadline."""
+        rollout = self._rollouts.get(session_id)
+        if rollout is not None and rollout.inflight is not None and not rollout.inflight.done():
+            rollout.inflight.cancel()
+
     async def retire_session_state(self, session_id: str) -> None:
         """Release a retired attempt, retaining ownership when sandbox teardown fails."""
+        self._cancel_inflight(session_id)
         async with self.session_lock(session_id):
             await self._backend.stop(session_id)
             self._rollouts.pop(session_id, None)
@@ -354,10 +393,22 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
             rollout.tool_calls += 1
             if rollout.handle is None:
                 return "Error: the MCP environment is unavailable"
-            try:
-                result = await self._backend.call_tool(
+            call = asyncio.ensure_future(
+                self._backend.call_tool(
                     rollout.handle, rollout.task, tool_name, body, timeout_s=self.config.tool_call_timeout_s
                 )
+            )
+            rollout.inflight = call
+            try:
+                result = await call
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if call.cancelled() and (task is None or not task.cancelling()):
+                    # A close or retirement ended the call; this request itself was not cancelled.
+                    rollout.failures.append(("sandbox_unreachable", f"{tool_name}: session closed during the call"))
+                    return "Error: the session was closed during this tool call"
+                call.cancel()
+                raise
             except asyncio.TimeoutError:
                 # This is an HTTP/provider deadline, not evidence that model-written code timed out.
                 rollout.failures.append(("sandbox_unreachable", f"{tool_name}: transport timeout"))
@@ -369,6 +420,8 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
             except BackendTransportError as exc:
                 rollout.failures.append(("sandbox_unreachable", f"{tool_name}: {exc}"))
                 return f"Error: tool call failed: {exc.kind}"
+            finally:
+                rollout.inflight = None
             if result.status == 200:
                 # The pinned bridge has a separate HTTP error path for MCP is_error results. Successful
                 # content can be arbitrary file/program text, including strings that look like auth errors.
@@ -452,7 +505,9 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
             try:
                 if rollout is not None and rollout.configuration_error:
                     raise HTTPException(422, rollout.configuration_error)
-                claims = [c for c in body.verifier_metadata.get("claims", []) if isinstance(c, str) and c]
+                claims = usable_claims(body.verifier_metadata)
+                if not claims:
+                    raise HTTPException(422, "MCP-Atlas task has no ground-truth claims to judge")
                 answer = final_answer(body.response)
                 provenance = None
                 if rollout is not None:
@@ -470,12 +525,10 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                         failures, tool_calls, provenance = saved
                 if provenance is None:
                     provenance = self._backend.provenance(None)
-                body.__pydantic_extra__ = {
-                    **(body.model_extra or {}),
-                    "tool_calls": tool_calls,
-                    "service_errors": [f"{kind}: {detail}" for kind, detail in failures],
-                    "provenance": provenance,
-                }
+                service_errors = [f"{kind}: {detail}" for kind, detail in failures]
+                environment = {"tool_calls": tool_calls, "service_errors": service_errors, "provenance": provenance}
+                # judge_failsafe saves the request when the judge fails; carry the record so a later reverify has it.
+                body.__pydantic_extra__ = {**(body.model_extra or {}), SAVED_ENVIRONMENT_KEY: environment}
                 kinds = {kind for kind, _ in failures}
                 sandbox_down = bool(kinds & {"sandbox_start_failed", "session_lost"})
                 # Upstream scores an empty or "ERROR:" answer 0 without calling the judge.
@@ -497,9 +550,10 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                     n_claims=len(claims),
                     verdicts=verdicts,
                     tool_calls=tool_calls,
-                    service_errors=[f"{kind}: {detail}" for kind, detail in failures],
+                    service_errors=service_errors,
                     backend=self.config.backend,
                     provenance=provenance,
+                    mcp_atlas_environment=environment,
                     mask_sample=masked,
                     failure_kind=f"mcp_atlas:{worst}" if worst else None,
                     failure_reason="; ".join(f"{kind}: {detail}" for kind, detail in failures)[:2000] or None,

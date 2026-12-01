@@ -19,6 +19,7 @@ from nemo_gym.server_runtime import (
     ResourcesParticipant,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
 )
 from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.mcp_atlas.app import (
@@ -635,7 +636,9 @@ async def test_bridge_timeout_remains_an_infrastructure_failure_even_for_a_code_
 async def test_legacy_saved_tool_timeout_retains_its_original_environment_attribution() -> None:
     server = make_server("http://unused", judge_client("not_fulfilled", "not_fulfilled"))
     body = verify_body("wrong answer")
-    body.__pydantic_extra__ = {"service_errors": ["tool_timeout: legacy bridge deadline"], "tool_calls": 1}
+    body.__pydantic_extra__ = {
+        "mcp_atlas_environment": {"service_errors": ["tool_timeout: legacy bridge deadline"], "tool_calls": 1}
+    }
     result = await server.verify(http_request("reverify"), body)
     assert result.reward == 0 and result.mask_sample is True
     assert result.failure_kind == "mcp_atlas:tool_timeout"
@@ -656,7 +659,7 @@ async def test_closed_auth_session_cannot_bypass_rejection_with_saved_fields_but
         ResourcesCloseSessionRequest(resources_session_id="s1", episode_id=EpisodeId(rollout_id="episode")),
     )
     body = verify_body("wrong answer")
-    body.__pydantic_extra__ = {"service_errors": [], "tool_calls": 0}
+    body.__pydantic_extra__ = {"mcp_atlas_environment": {"service_errors": [], "tool_calls": 0}}
     with pytest.raises(HTTPException) as closed:
         await server.verify(http_request(), body)
     assert closed.value.status_code == 422
@@ -807,6 +810,118 @@ async def test_an_environment_server_seed_without_verifier_metadata_is_rejected(
     server._backend.start.assert_not_awaited()
 
 
+async def test_a_transport_failure_while_the_server_still_answers_is_not_scored_as_destroyed(monkeypatch) -> None:
+    """A program tool ran and the provider is fine, but the server is up: a transient failure stays masked."""
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+
+    server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
+    server._backend.pool = pool(PROCESS_TOOLS)
+    await seed(server, metadata=PROCESS_META)
+    assert await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "ls"}) == "ok"
+    real_call = scale_live_module.call_sandbox_tool
+    failures = iter([SandboxError("sandbox exec failed: error_type=None, return_code=255")])
+
+    async def flaky_call(box, name, arguments, *, timeout_s):
+        for error in failures:
+            raise error
+        return await real_call(box, name, arguments, timeout_s=timeout_s)
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", flaky_call)
+    output = await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"})
+    assert output == "Error: tool call failed: SandboxError"
+    handle = server._rollouts["s1"].handle
+    assert handle.destroyed is False
+    # The server was never down: the next call succeeds, and nothing later is treated as destroyed.
+    assert await server.call_tool(http_request(), "calculator_calculate", {"expression": "2"}) == "ok"
+    body = verify_body("Created 2013, registered 2006.")
+    body.verifier_metadata = PROCESS_META
+    result = await server.verify(http_request(), body)
+    assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
+    assert "environment_destroyed" not in result.provenance
+    assert [error.split(":")[0] for error in result.service_errors] == ["sandbox_unreachable"]
+
+
+async def test_a_close_from_another_episode_is_refused_and_leaves_the_sandbox_running(environment) -> None:
+    env, url = environment
+    server = make_server(url, judge_client("fulfilled", "fulfilled"))
+    await server.seed_session(SimpleNamespace(session={}, cookies={}), typed_seed())
+    stale = ResourcesCloseSessionRequest(resources_session_id="episode-1", episode_id=EpisodeId(rollout_id="other"))
+    with pytest.raises(ResourcesSessionConflictError, match="episode_id does not match"):
+        await server.close_resources_session(http_request("episode-1"), stale)
+    assert "episode-1" in server._rollouts and "episode-1" not in server._closed_sessions
+    assert await server.call_tool(http_request("episode-1"), "calculator_calculate", {"expression": "1"}) == "14"
+    # Another episode cannot take the live session over by seeding it either.
+    other = typed_seed().model_copy(update={"episode_id": EpisodeId(rollout_id="other")})
+    with pytest.raises(ResourcesSessionConflictError, match="bound to another episode"):
+        await server.seed_session(SimpleNamespace(session={}, cookies={}), other)
+    await server.close_resources_session(http_request("episode-1"), close_body("episode-1"))
+    assert "episode-1" not in server._rollouts
+
+
+async def test_close_ends_a_tool_call_in_flight_instead_of_waiting_for_its_deadline(monkeypatch) -> None:
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+
+    server = make_server("http://unused", judge_client())
+    server._backend.pool = pool(TOOLS)
+    await seed(server)
+    started = asyncio.Event()
+
+    async def hanging_call(box, name, arguments, *, timeout_s):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", hanging_call)
+    call = asyncio.create_task(server.call_tool(http_request(), "calculator_calculate", {"expression": "1"}))
+    await asyncio.wait_for(started.wait(), 2)
+    box = server._rollouts["s1"].handle
+    # The call holds the session lock for up to tool_call_timeout_s (1860 s); the close must not queue behind it.
+    await asyncio.wait_for(server.close_resources_session(http_request(), close_body()), 2)
+    assert await asyncio.wait_for(call, 2) == "Error: the session was closed during this tool call"
+    assert box.stopped and "s1" not in server._rollouts
+
+
+async def test_a_cancelled_tool_request_still_propagates_its_own_cancellation(monkeypatch) -> None:
+    import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+
+    server = make_server("http://unused", judge_client())
+    server._backend.pool = pool(TOOLS)
+    await seed(server)
+    started = asyncio.Event()
+
+    async def hanging_call(box, name, arguments, *, timeout_s):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(scale_live_module, "call_sandbox_tool", hanging_call)
+    call = asyncio.create_task(server.call_tool(http_request(), "calculator_calculate", {"expression": "1"}))
+    await asyncio.wait_for(started.wait(), 2)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert server._rollouts["s1"].inflight is None and server._rollouts["s1"].failures == []
+    await server._shutdown()
+
+
+@pytest.mark.parametrize("claims", [[], None, ["", 7]])
+async def test_a_task_without_usable_claims_is_rejected_instead_of_scored_zero(claims) -> None:
+    server = make_server("http://unused", judge_client())
+    server._backend = AsyncMock()
+    body = MCPAtlasSeedSessionRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        verifier_metadata={**META, "claims": claims},
+    )
+    with pytest.raises(HTTPException) as rejected:
+        await server.seed_session(http_request(), body)
+    assert rejected.value.status_code == 422 and "no ground-truth claims" in rejected.value.detail
+    server._backend.start.assert_not_awaited()
+    # A saved row without claims cannot be re-judged either.
+    saved = verify_body("answer")
+    saved.verifier_metadata = {**META, "claims": claims}
+    with pytest.raises(HTTPException) as unverifiable:
+        await server.verify(http_request("reverify"), saved)
+    assert unverifiable.value.status_code == 422
+
+
 async def test_calls_after_the_sandbox_stopped_are_refused_and_masked(environment) -> None:
     env, url = environment
     server = make_server(url, judge_client("fulfilled", "fulfilled"))
@@ -897,8 +1012,10 @@ async def test_mcp_reverification_rejudges_answer_and_retains_environment(errors
                 "tool_choice": "auto",
                 "tools": [],
             },
-            "service_errors": errors,
-            "tool_calls": 1,
+            # The saved row's top-level metrics are not forwarded; its environment record is.
+            "service_errors": ["service_error: must not be forwarded under a generic name"],
+            "tool_calls": 99,
+            "mcp_atlas_environment": {"service_errors": errors, "tool_calls": 1},
             "reward": 0.0,
             "_ng_failure_class": "judge_failed",
         },
@@ -1220,19 +1337,20 @@ async def test_judge_failsafe_preserves_environment_snapshot(environment, servic
     failed = await judge_failsafe(server.verify)(http_request(), verify_body("answer"))
     saved = json.loads(failed.body)
     assert saved["_ng_failure_class"] == "judge_failed"
-    assert saved["tool_calls"] == 1
+    environment_record = saved["mcp_atlas_environment"]
+    assert environment_record["tool_calls"] == 1
     if service_failure:
-        assert len(saved["service_errors"]) == 1
-        assert "429" in saved["service_errors"][0]
+        assert len(environment_record["service_errors"]) == 1
+        assert "429" in environment_record["service_errors"][0]
     else:
-        assert saved["service_errors"] == []
+        assert environment_record["service_errors"] == []
     client.post.side_effect = judge_client("fulfilled", "fulfilled").post.side_effect
     again = await server.verify(http_request("reverify"), MCPAtlasVerifyRequest.model_validate(saved))
     assert again.reward == 1.0
     assert again.coverage == 1.0
     assert again.tool_calls == 1
     assert again.mask_sample is service_failure
-    assert again.service_errors == saved["service_errors"]
+    assert again.service_errors == environment_record["service_errors"]
 
 
 @pytest.mark.parametrize(
@@ -1354,7 +1472,7 @@ async def test_ordinary_closed_verification_is_masked_and_cannot_replay_saved_fi
         ResourcesCloseSessionRequest(resources_session_id="s1", episode_id=EpisodeId(rollout_id="episode")),
     )
     body = verify_body("answer")
-    body.__pydantic_extra__ = {"service_errors": [], "tool_calls": 7}
+    body.__pydantic_extra__ = {"mcp_atlas_environment": {"service_errors": [], "tool_calls": 7}}
     result = await server.verify(http_request(), body)
     assert result.mask_sample and result.failure_kind == "mcp_atlas:session_lost"
     assert result.tool_calls == 0 and result.reward == 0

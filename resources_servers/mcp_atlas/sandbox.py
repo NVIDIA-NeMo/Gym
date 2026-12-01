@@ -21,11 +21,12 @@ import shutil
 import socket
 import stat
 import tempfile
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, Optional
+from typing import Any
 
 from aiohttp import ClientError, ClientTimeout
 
@@ -47,6 +48,11 @@ logger = logging.getLogger(__name__)
 LOG_PATH = "/tmp/mcp-atlas-sandbox.log"
 HTTP_HELPER_PATH = "/tmp/nemo-gym-mcp-atlas-http.py"
 HTTP_REQUEST_ENV = "MCP_ATLAS_HTTP_REQUEST"
+HTTP_REQUEST_FILE_ENV = "MCP_ATLAS_HTTP_REQUEST_FILE"
+HTTP_REQUEST_FILE_PREFIX = "/tmp/nemo-gym-mcp-atlas-request-"
+# Linux caps one environment string at about 128 KB, so a larger request (a tool argument such as a file's
+# content) is uploaded as a file instead; the common small request keeps the single exec.
+HTTP_REQUEST_INLINE_LIMIT = 64_000
 SANDBOX_PORT = 1984
 POLL_INTERVAL_S = 2.0
 LIST_TOOLS_ATTEMPTS = 5
@@ -129,10 +135,10 @@ class AtlasSandbox:
     tool_names: dict[str, str]
     missing_tools: list[str]
     exec_transport: bool = False
-    sandbox: Optional[AsyncSandbox] = None
-    server_task: Optional[asyncio.Task] = None
-    port: Optional[int] = None
-    scratch_dir: Optional[str] = None
+    sandbox: AsyncSandbox | None = None
+    server_task: asyncio.Task | None = None
+    port: int | None = None
+    scratch_dir: str | None = None
     last_used_at: float = field(default_factory=monotonic)
     # Known-unavailable service replies seen in this rollout, by KNOWN_UNAVAILABLE_MARKERS name (scale_live).
     tool_outcomes: dict[str, int] = field(default_factory=dict)
@@ -204,9 +210,18 @@ async def _sandbox_http_json(
         # Socket deadlines alone reset on each read. Bound the whole exec, including provider overhead,
         # while allowing the provider's cancellation cleanup to finish before reporting the timeout.
         async with asyncio.timeout(timeout_s) as deadline:
+            if len(envelope.encode("utf-8")) <= HTTP_REQUEST_INLINE_LIMIT:
+                request_env = {HTTP_REQUEST_ENV: envelope}
+            else:
+                remote_path = f"{HTTP_REQUEST_FILE_PREFIX}{uuid.uuid4().hex}.json"
+                with tempfile.TemporaryDirectory(prefix="mcp-atlas-request-") as directory:
+                    local_path = Path(directory) / "request.json"
+                    local_path.write_text(envelope, encoding="utf-8")
+                    await box.sandbox.upload(local_path, remote_path)
+                request_env = {HTTP_REQUEST_FILE_ENV: remote_path}
             result = await box.sandbox.exec(
                 shlex.join(["/agent-environment/.venv/bin/python", HTTP_HELPER_PATH]),
-                env={HTTP_REQUEST_ENV: envelope},
+                env=request_env,
                 timeout_s=timeout_s + 5,
             )
         if deadline.expired():
@@ -231,6 +246,18 @@ async def _sandbox_http_json(
         if response["error"] == "transport":
             raise OSError(f"sandbox HTTP request failed: {response['message']}")
     raise SandboxError("sandbox HTTP exec returned an invalid response envelope")
+
+
+async def sandbox_server_answers(box: AtlasSandbox, *, timeout_s: float = 10) -> bool | None:
+    """Whether the sandbox's MCP server answers ``/health`` at all: False when its port refuses the connection,
+    None when the probe itself could not tell (a deadline, or the provider failing the exec)."""
+    try:
+        await _sandbox_http_json(box, "GET", "/health", timeout_s)
+    except (ClientError, OSError):
+        return False
+    except (asyncio.TimeoutError, SandboxError):
+        return None
+    return True
 
 
 async def call_sandbox_tool(
@@ -291,9 +318,9 @@ class SandboxPool:
         max_concurrency: int,
         startup_timeout_s: float,
         ttl_s: float,
-        scratch_root: Optional[str] = None,
-        sandbox_metadata: Optional[Mapping[str, Any]] = None,
-        sandbox_options: Optional[Mapping[str, Any]] = None,
+        scratch_root: str | None = None,
+        sandbox_metadata: Mapping[str, Any] | None = None,
+        sandbox_options: Mapping[str, Any] | None = None,
         sandbox_factory: Callable[[Mapping[str, Any], SandboxSpec], AsyncSandbox] = AsyncSandbox,
     ) -> None:
         self.image = image
@@ -312,8 +339,9 @@ class SandboxPool:
             reserved_paths = {HTTP_HELPER_PATH, *map(str, Path(HTTP_HELPER_PATH).parents)}
             if any(posixpath.normpath("/" + path.lstrip("/")) in reserved_paths for path in self.sandbox_files):
                 raise ValueError(f"sandbox_files must not replace the HTTP helper at {HTTP_HELPER_PATH}")
-            if HTTP_REQUEST_ENV in self.sandbox_env:
-                raise ValueError(f"sandbox_env must not set the reserved {HTTP_REQUEST_ENV}")
+            for reserved in (HTTP_REQUEST_ENV, HTTP_REQUEST_FILE_ENV):
+                if reserved in self.sandbox_env:
+                    raise ValueError(f"sandbox_env must not set the reserved {reserved}")
             self.sandbox_files[HTTP_HELPER_PATH] = Path(__file__).with_name("sandbox_http.py").read_text()
         elif self.sandbox_options:
             raise ValueError("sandbox_options are supported only for OpenSandbox")
@@ -326,7 +354,7 @@ class SandboxPool:
         self._sandboxes: dict[str, AtlasSandbox] = {}
         self._sessions = ResourcesSessionLocks()
 
-    def get(self, session_id: str) -> Optional[AtlasSandbox]:
+    def get(self, session_id: str) -> AtlasSandbox | None:
         box = self._sandboxes.get(session_id)
         if box is not None:
             box.last_used_at = monotonic()

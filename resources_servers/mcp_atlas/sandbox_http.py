@@ -11,6 +11,10 @@ import os
 
 
 REQUEST_ENV = "MCP_ATLAS_HTTP_REQUEST"
+# A request too large for one environment string (Linux caps each at about 128 KB) arrives as a file the host
+# uploaded; this variable names it. The file is removed once read.
+REQUEST_FILE_ENV = "MCP_ATLAS_HTTP_REQUEST_FILE"
+REQUEST_FILE_PREFIX = "/tmp/nemo-gym-mcp-atlas-request-"
 PORT = 1984
 ALLOWED_ROUTES = {("GET", "/health"), ("POST", "/list-tools"), ("POST", "/call-tool")}
 
@@ -22,7 +26,21 @@ def main(*, port: int = PORT) -> None:
     Neither request data nor process environment can override the HTTP destination.
     """
     try:
-        request = json.loads(os.environ[REQUEST_ENV])
+        request_file = os.environ.get(REQUEST_FILE_ENV)
+        if request_file is None:
+            text = os.environ[REQUEST_ENV]
+        else:
+            if not request_file.startswith(REQUEST_FILE_PREFIX) or "/" in request_file[len(REQUEST_FILE_PREFIX) :]:
+                raise ValueError("unexpected request file path")
+            try:
+                with open(request_file, encoding="utf-8") as source:
+                    text = source.read()
+            finally:
+                try:
+                    os.remove(request_file)
+                except OSError:
+                    pass
+        request = json.loads(text)
         if not isinstance(request, dict) or set(request) != {"method", "path", "timeout_s", "json"}:
             raise ValueError("invalid request fields")
         method, path, timeout = request["method"], request["path"], request["timeout_s"]
@@ -36,7 +54,7 @@ def main(*, port: int = PORT) -> None:
         ):
             raise ValueError("timeout_s must be a finite positive number")
         body = None if request["json"] is None else json.dumps(request["json"], allow_nan=False).encode("utf-8")
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, OSError, TypeError, ValueError) as exc:
         print(json.dumps({"error": "invalid_request", "message": str(exc)}))
         return
 

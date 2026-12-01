@@ -819,9 +819,15 @@ class TestBuildVerifyPayload:
             },
             rollout={
                 "response": {"output": []},
+                # The row's generic top-level metric names are not forwarded; another server may use them itself.
                 "service_errors": errors,
                 "tool_calls": 1,
                 "provenance": {"backend": "scale_live"},
+                "mcp_atlas_environment": {
+                    "service_errors": errors,
+                    "tool_calls": 1,
+                    "provenance": {"backend": "scale_live"},
+                },
                 "reward": 0.0,
                 "coverage": 0.0,
                 "mask_sample": True,
@@ -832,9 +838,11 @@ class TestBuildVerifyPayload:
         assert build_reverification_payload(input_row=pair.input, saved_row=pair.rollout) == {
             "verifier_metadata": {"task_id": "a", "claims": ["A claim"]},
             "response": {"output": []},
-            "service_errors": errors,
-            "tool_calls": 1,
-            "provenance": {"backend": "scale_live"},
+            "mcp_atlas_environment": {
+                "service_errors": errors,
+                "tool_calls": 1,
+                "provenance": {"backend": "scale_live"},
+            },
         }
 
     @pytest.mark.parametrize("forward", [None, False, True])

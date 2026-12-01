@@ -145,3 +145,14 @@ def test_catalog_names_carry_their_server_prefix() -> None:
     catalog, servers = load_catalog()
     assert len(servers) == 36
     assert all(tool["server"] in servers and name.startswith(f"{tool['server']}_") for name, tool in catalog.items())
+
+
+def test_a_task_whose_claims_do_not_survive_normalization_fails_preparation() -> None:
+    record = {
+        "TASK": "689f",
+        "PROMPT": "How old is the domain?",
+        "ENABLED_TOOLS": json.dumps(["whois_whois_domain"]),
+        "GTFA_CLAIMS": "['ab', '-']",
+    }
+    with pytest.raises(ValueError, match="task 689f: no ground-truth claims survive normalization"):
+        build_row(record, CATALOG, SERVERS)
