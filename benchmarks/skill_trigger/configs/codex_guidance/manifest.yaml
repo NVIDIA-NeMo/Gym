@@ -5,10 +5,27 @@ kind: benchmark
 integration_profile: external-agent-loop
 domain: agent
 description: Skill instructions returned by codex_guidance under standard Harbor execution.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - Daniel Burkhardt
+maintainers:
+- dburkhardt
+capabilities:
+- memory_and_state
+- memory_and_state/skill_use
+- memory_and_state/procedural_memory
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+domains:
+- general
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: public
 reward:
   range:
   - 0.0
@@ -25,6 +42,6 @@ datasets:
   prepare_script: benchmarks/skill_trigger/package.py
   num_repeats: 1
 model_server: null
-canonical_split: positive-trigger
+canonical_split: full
 prompt_source: agent
 lifecycle: active
