@@ -172,6 +172,47 @@ def test_a_strict_run_left_incomplete_by_the_pass_removes_the_files_it_regraded(
     assert complete_dir.exists() is isinstance(before, dict)
 
 
+@pytest.mark.parametrize("retryable, recomputed", [(0, 1), (1, 0)], ids=["eligible", "still-retryable"])
+def test_an_incomplete_aggregate_keeps_the_completion_files_the_pass_did_not_regrade(
+    tmp_path, monkeypatch, pass_settles_one_row, retryable, recomputed
+) -> None:
+    """An opted-in strict run with nothing left to retry writes its aggregate without a complete run, so the files of
+    the outcomes the pass saved are removed and the others stand beside it, unrefreshed."""
+    complete_dir = tmp_path / "rollouts_agent_complete"
+    complete_dir.mkdir()
+    (complete_dir / "alpha.json").write_text("{}")
+    removed = []
+    refreshed = []
+    store = SimpleNamespace(coverage=lambda: {"retryable": retryable}, failures=lambda: [])
+
+    monkeypatch.setattr(eval_cli, "_saved_run_complete", lambda output: False)
+    monkeypatch.setattr(eval_cli, "_refresh_settled_source", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        "nemo_gym.rollouts.rollout_store.RolloutStore", SimpleNamespace(read=lambda *args, **kwargs: store)
+    )
+    monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.selected_outcomes", lambda output: {"alpha-rollout": ()})
+    monkeypatch.setattr(
+        "nemo_gym.rollouts.rollout_collection.remove_agent_complete_files",
+        lambda output, selected_before: removed.append(selected_before),
+    )
+    monkeypatch.setattr(
+        "nemo_gym.rollouts.rollout_collection.refresh_agent_complete_files",
+        lambda output, global_config_dict: refreshed.append(output),
+    )
+
+    eval_cli._rejudge_saved_judge_failures(
+        {},
+        tmp_path / "rollouts.jsonl",
+        SimpleNamespace(disable_aggregation=False, allow_incomplete_aggregate=True),
+        complete_only=True,
+    )
+
+    assert len(pass_settles_one_row) == recomputed
+    assert removed == [{"alpha-rollout": ()}]
+    assert refreshed == []
+    assert (complete_dir / "alpha.json").exists()
+
+
 def test_a_strict_pass_that_saves_one_regrade_and_then_disconnects_keeps_the_other_servers_file(
     tmp_path, monkeypatch, pass_settles_one_row
 ) -> None:
