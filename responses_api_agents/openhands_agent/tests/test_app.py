@@ -324,6 +324,7 @@ def session_state(**session):
         "cleanup": {"timed_out": False, "return_code": 0, "cleanup_confirmed": True, "error": None},
         "artifacts": None,
         "expired": False,
+        "expire_completed": False,
         "sandbox": SimpleNamespace(sandbox_id="nemo-gym-task"),
     }
     return adapter.OpenHandsSandboxSession(
@@ -589,7 +590,7 @@ def test_request_sampling_becomes_the_runs_llm_settings():
 
 
 def test_runner_input_carries_the_mcp_grants_and_finish_tools():
-    instance = agent(finish_tool_names=["finish", "abandon_task_finish"], mcp_tool_timeout_seconds=300)
+    instance = agent(finish_tool_names=["finish", "abandon_task_finish"], mcp_tool_timeout_seconds=1.2345)
     state = session_state()
     state.request = seed(
         tool_accesses=[
@@ -610,7 +611,7 @@ def test_runner_input_carries_the_mcp_grants_and_finish_tools():
             "url": "http://resources:8080/mcp",
             "headers": {"x-nemo-gym-mcp-session": "token"},
             "required": True,
-            "timeout": 300,
+            "timeout": 1235,
         }
     }
     assert runner_input["finish_tool_names"] == ["finish", "abandon_task_finish"]
