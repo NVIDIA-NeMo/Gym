@@ -8,6 +8,7 @@ worker's side and imports nothing the sandbox runtime lacks.
 """
 
 import asyncio
+import inspect
 import logging
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -148,6 +149,17 @@ def agent_class_with_task_tools(agent_class: type[Any], tools: Mapping[str, MCPT
     if execution is None:
         return metaclass(f"{agent_class.__name__}WithTaskTools", (agent_class,), namespace)
     return metaclass(f"{agent_class.__name__}WithTaskTools", (agent_class,), namespace, execution=execution)
+
+
+def validate_task_tool_bindings(agent: Any, tools: Mapping[str, MCPTool]) -> None:
+    """Reject an instance field, created by ``__init__``, that hides a task MCP tool.
+
+    The seed can only check the agent class. A field its constructor assigns is seen here, on the instance, before
+    the agent is invoked; the field keeps its value and the run fails.
+    """
+    for attribute, tool in tools.items():
+        if inspect.getattr_static(agent, attribute, None) is not tool:
+            raise ValueError(f"agent instance field {attribute!r} conflicts with the task's MCP server of that name")
 
 
 def name_task_skills(agent: Any, skills_dir: str | None) -> None:

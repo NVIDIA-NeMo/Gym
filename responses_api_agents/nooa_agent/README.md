@@ -70,7 +70,8 @@ session from the first call to the end of the run, so a server that holds state 
 it. NOOA has no loader for `SKILL.md` folders, so `skills_dir` is named in a `task_skills` context block of the prompt.
 A declaration NOOA cannot be given (a server without a name or endpoint, a name that is not a free agent attribute, a
 relative `skills_dir`) refuses the seed, and a file that cannot be read fails it, rather than run the task without its
-tools. Embedded mode does not declare the capability.
+tools. The seed checks the agent class; a field the agent's constructor assigns under a server's name is found on the
+instance and fails the run before the model is called. Embedded mode does not declare the capability.
 
 Close raises if the worker stop is unconfirmed or the remaining activation cannot be joined within its budget;
 the session stays available for a close retry. The bounded join also applies to embedded mode. An activation
