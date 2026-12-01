@@ -18,7 +18,12 @@ The adapter runs deepagents 0.6.12 (`deepagents<0.7.0` in `pyproject.toml`, reso
 capability level: it returns responses for verification, and its close bundles record the missing invocation
 and tool-call evidence as gaps.
 
-## Quick start
+## Starting the Tavily search services
+
+The bundled Tavily graph calls its search tool in the Agent Server process. The `single_agent_turn` and
+`single_agent_turn_legacy` environment servers refuse this profile at seed, even on rows with no declared tools.
+The commands below start the services for callers using the agent's direct API. For environment-server
+episodes with DeepAgents, use the [sandboxed builtin profile](#sandboxed-execution-tool_profile-builtin).
 
 ### env.yaml
 
@@ -49,7 +54,7 @@ above is a test fixture usable as-is for a quick run — swap in your own list f
 ### Launch
 
 This agent always composes with `--model-type`, since it has no provider credentials of its own — it
-reaches `model_server`, not a provider directly. Two ready-to-run combo configs bundle a resources server
+reaches `model_server`, not a provider directly. Two configs bundle a resources server
 with this agent:
 
 ```bash
@@ -77,34 +82,17 @@ and updates the existing environment server's agent reference. Leave `resources_
 generic agent config unset (`???`): overriding it disables this automatic composition and can leave an
 extra agent without an environment server, causing configuration validation to fail.
 
-### Run the agent
+## Tavily search agent sessions
 
-For the prebundled `reasoning_gym` combo above, use the command below. If you launched with the generic
-`--agent-type` example instead, use `--agent reasoning_gym_langchain_deepagents_agent`.
-
-```bash
-gym eval run --no-serve --agent reasoning_gym_langchain_deepagents_agent_model_server \
-    --input resources_servers/reasoning_gym/data/example.jsonl \
-    --output /tmp/langchain_deepagents_agent_rg.jsonl
-```
-
-Expect `mean/reward: 1.0` over those 5 rows — `reasoning_gym` scores deterministically by extracting the
-`<answer>` tag, so there's no judge noise in the number.
-
-## Environment Server and agent sessions
-
-Both bundled search configs select `app.py` with `tool_profile: tavily_search` behind `single_agent_turn_legacy`,
-so the commands above are unchanged.
-The Environment Server seeds the resources server, opens an agent session, runs the graph once, closes the
-session, and then calls `/verify`. The agent's side of that contract:
+Direct callers of the search profile's session endpoints can seed a session, activate the graph, and close the
+session to collect its observations.
 
 - **Seed** refuses any *required* tool grant with HTTP 422, because the graph runs only its own tools; an
   optional grant is skipped. Keep `resources_tool_transports: []`, including on a `single_agent_turn_legacy`
   Environment Server you swap this agent into with `--agent-type`.
 - **Task sandbox.** Seed refuses `sandbox_access` with HTTP 422: the graph runs in the agent server, its files
   live in graph state, and it has no `execute` tool. Use the [builtin profile](#sandboxed-execution-tool_profile-builtin)
-  for a benchmark that lends its task sandbox. When the environment server has an attempt sandbox provider,
-  it lends a group even on tasks without declared tools because the search graph has its own Tavily tool.
+  for a benchmark that lends its task sandbox or an Environment Server configured to provision one for each attempt.
 - **Activation** runs the graph once per session. An identical retry joins that run, and a different request or
   a request for another rollout answers 409. A client that disconnects does not cancel the run.
 - **Output budget.** Both profiles reject a non-null request `max_output_tokens` with HTTP 422 before starting or
