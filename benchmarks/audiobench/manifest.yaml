@@ -3,12 +3,23 @@ version: 0.1.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
-domain: other
+domain: audio_understanding
 description: 63 AudioBench test sets for audio language models (speech recognition and translation, spoken question answering, instruction following, spoken math, paralinguistics, audio and music understanding), scored by automatic metrics or an LLM judge.
 modality: audio
 licensing: CC0-1.0 AND CC-BY-4.0 AND CC-BY-SA-4.0 AND Apache-2.0 AND CC-BY-NC-4.0 AND CC-BY-NC-ND-3.0 AND LicenseRef-SODL-1.0 AND LicenseRef-AudioBench-Dataset-Terms
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- pzelasko
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+domains:
+- general
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
