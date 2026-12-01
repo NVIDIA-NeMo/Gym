@@ -44,6 +44,7 @@ import orjson
 CaptureFormat = Literal["full", "delta"]
 
 CAPTURE_FORMAT_KEY = "capture_format"
+# Starts at 2: captures written by this format before it was upstreamed already carry it, and stay readable.
 DELTA_FORMAT_VERSION = 2
 BLOB_DIR_NAME = "blobs"
 # Shorter data URLs (icons, tiny crops) are cheaper inline than as a file.
@@ -170,8 +171,10 @@ class DeltaCaptureWriter:
         line = _extract_blobs(line, [], blobs)
         if blobs:
             directory = self._blob_root / rollout_id
-            for _, digest, text in blobs:
-                _write_blob(directory, digest, text)
+            written = [_write_blob(directory, digest, text) for _, digest, text in blobs]
+            if any(written):
+                # One directory fsync makes every new blob of the line durable before the line names them.
+                _fsync_directory(directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
         return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
@@ -263,25 +266,34 @@ def _extract_blobs(value: Any, path: list[Any], blobs: list[list[Any]]) -> Any:
     return value
 
 
-def _write_blob(directory: Path, digest: str, text: str) -> None:
-    """Write a blob once, atomically and durably, so a line written after it never names a partial file."""
+def _write_blob(directory: Path, digest: str, text: str) -> bool:
+    """Write a blob once and atomically; True when this call wrote it.
+
+    The blob's own data is fsynced here. Its name is durable once the caller fsyncs ``directory``, which it does
+    before writing a line that names the blob, so such a line never names a partial or missing file.
+    """
     target = directory / digest
     if target.exists():
-        return
-    if not directory.is_dir():
+        return False
+    temporary = directory / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        handle = temporary.open("wb")
+    except FileNotFoundError:
+        # The rollout's first blob: create its directory, durably, only then.
         directory.mkdir(parents=True, exist_ok=True)
         _fsync_directory(directory.parent.parent)
         _fsync_directory(directory.parent)
-    temporary = directory / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
+        handle = temporary.open("wb")
     try:
-        with temporary.open("wb") as handle:
+        with handle:
             handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
-    _fsync_directory(directory)
+        raise
+    return True
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -369,7 +381,7 @@ class CaptureReader:
                     continue
                 shared = 0
                 for left, right in zip(items, previous):
-                    if left is not right and left != right:
+                    if left is not right and not _same_json(left, right):
                         break
                     shared += 1
                 if shared > best_shared:
@@ -392,6 +404,18 @@ class CaptureReader:
                 raise CaptureDecodeError(f"blob {digest} is unreadable: {error}") from error
             self._blobs[digest] = text
         return text
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """Whether two parsed JSON values serialize the same: Python's ``==`` also equates ``1``, ``1.0`` and ``true``
+    and ignores key order, so sharing on it alone could return an item the line does not hold."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return list(left) == list(right) and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
 
 
 def _metadata_view(line: dict[str, Any], *, drop: set[Optional[str]]) -> dict[str, Any]:

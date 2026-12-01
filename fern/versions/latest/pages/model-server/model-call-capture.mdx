@@ -457,8 +457,9 @@ model_call_capture_format: delta
 With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
 (`base_model_call_id`) and how many of its history items come first (`shared_prefix`); request fields equal to
 that line's are listed in `inherited_keys`; large `data:` URLs live in `blobs/<rollout_id>/<sha256>` and the line
-lists their JSON paths. Every Gym reader, including `CaptureStore.read()`, rebuilds full exchanges from both
-formats. A tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
+lists their JSON paths. Every Gym reader that reads through `CaptureStore`, including `CaptureStore.read()`,
+rebuilds full exchanges from both formats; the misalignment monitor reads lines as written and refuses `delta`. A
+tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
 `CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
 captures with `scripts/replay_capture_delta.py convert`. The design and measurements are in
 [Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).

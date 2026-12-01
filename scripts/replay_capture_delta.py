@@ -35,12 +35,10 @@ from typing import Any
 
 import orjson
 
-from nemo_gym.models import CaptureStore
+from nemo_gym.models import CAPTURE_FORMAT_KEY, CaptureStore
 
 
 _CAPTURE_SUFFIX = ".capture.jsonl"
-# The key only a delta-format line has (``CAPTURE_FORMAT_KEY`` in ``nemo_gym/models/capture_format.py``).
-_DELTA_LINE_KEY = "capture_format"
 
 
 def _peak_rss_bytes() -> int:
@@ -78,7 +76,7 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
                 skipped += 1
                 with store.path_for(rollout_id).open("ab") as output:
                     output.write(stripped + b"\n")
-            elif _DELTA_LINE_KEY in exchange:
+            elif CAPTURE_FORMAT_KEY in exchange:
                 # Its rebuilt exchange could never equal the stored line, so every line would read as a mismatch.
                 raise ValueError(
                     f"{source} line {lines} is already in the delta format; convert a full-format capture"

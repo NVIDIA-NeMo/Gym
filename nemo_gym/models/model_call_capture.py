@@ -274,7 +274,12 @@ def _has_outstanding_claim(content: bytes) -> bool:
 
 
 def _validate_rollout_id(rollout_id: str) -> str:
-    if not rollout_id or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id):
+    # "." and ".." would name the capture directory or its parent as a rollout's blob directory.
+    if (
+        not rollout_id
+        or rollout_id in (".", "..")
+        or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id)
+    ):
         raise ValueError(f"Invalid rollout id: {rollout_id!r}")
     return rollout_id
 
@@ -541,6 +546,8 @@ class CaptureStore:
         """
         path = self.path_for(rollout_id)
         writer = self._delta_writer
+        # Serialized and hashed before the lock, so a large request never holds up other writers or readers.
+        full_line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE) if writer is None else b""
         prepared = writer.prepare(exchange) if writer is not None else None
         # Readable as well: the last byte shows a partial line, and the delta writer reads back its base line's head.
         with path.open("a+b") as handle:
@@ -551,7 +558,7 @@ class CaptureStore:
                     handle.write(b"\n")
                     offset += 1
                 if writer is None:
-                    line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE)
+                    line = full_line
                 else:
                     assert prepared is not None
                     line = writer.encode(rollout_id, prepared, handle.fileno())
