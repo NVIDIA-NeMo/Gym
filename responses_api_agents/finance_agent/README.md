@@ -45,6 +45,8 @@ Custom overlays should use `done_tool_requires_success` in place of the earlier
 `sequential_done_tool_requires_success` key.
 
 Tool failures come back to the model as a tool result so the rollout survives.
+Only the request's function tools run; a call to any other name, such as the resources
+server's `verify` or `seed_session`, comes back as a "does not exist" error without reaching it.
 Resources servers can set `x-nemo-gym-tool-error: true` or `false` on tool responses to
 identify failures explicitly. Successful response bodies are preserved even when they
 contain an `error` field or begin with `[ERROR]`. Responses without this header retain

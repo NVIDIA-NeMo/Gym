@@ -43,6 +43,7 @@ from nemo_gym.client import SESSION_ID_KEY, get_response_json
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     JUDGE_FAILED,
+    VERIFIER_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -518,6 +519,16 @@ def cap_tool_dates(args: Dict[str, Any], as_of_date: str) -> Dict[str, Any]:
     return capped
 
 
+def _calendar_date(value: Any) -> Any:
+    """``value`` as YYYY-MM-DD if it is a date in any form ``date.fromisoformat`` reads, else unchanged."""
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+    return value
+
+
 class FinanceAgentRunRequest(BaseRunRequest):
     """Run request with question and expected answer."""
 
@@ -810,13 +821,16 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         return None
 
     def _capped_at_as_of_date(self, request: Request, body: _DatedToolRequest) -> _DatedToolRequest:
-        """``body`` with its dates capped at the session's as_of_date, when it has one."""
+        """``body`` with its dates capped at the session's as_of_date, when it has one.
+
+        The cap compares YYYY-MM-DD strings, so dates in the other forms edgar_search reads, such as the
+        week date 2020-W53-7 (2021-01-03), are rewritten to YYYY-MM-DD first.
+        """
         as_of_date = self._as_of_dates.get(request.session.get(SESSION_ID_KEY, ""))
         if as_of_date is None:
             return body
-        return body.model_copy(
-            update=cap_tool_dates({"start_date": body.start_date, "end_date": body.end_date}, as_of_date)
-        )
+        dates = {"start_date": _calendar_date(body.start_date), "end_date": _calendar_date(body.end_date)}
+        return body.model_copy(update=cap_tool_dates(dates, as_of_date))
 
     def _checked_as_of_date(self, value: Any) -> str:
         """``value`` if it is a YYYY-MM-DD calendar date, which finance_agent_v2's seed also requires."""
@@ -2025,19 +2039,28 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 rubric_total=len(criteria),
             )
 
+        # Missing task data or judge configuration is not the model's fault: mask.
         if not criteria:
+            reason = "no usable rubric criteria — unlabeled dry run, not scorable"
             return FinanceAgentRubricVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
-                judge_error="no usable rubric criteria — unlabeled dry run, not scorable",
+                judge_error=reason,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=reason,
             )
 
         if not self.config.judge_model_server:
+            reason = "no judge_model_server configured — cannot score the rubric"
             return FinanceAgentRubricVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
                 rubric_total=len(criteria),
-                judge_error="no judge_model_server configured — cannot score the rubric",
+                judge_error=reason,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=reason,
             )
 
         # Criteria are independent; a question is ~9 criteria x 3-10 calls, so judge
@@ -2234,7 +2257,9 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         - ``criterion_pass_rate`` pools criteria, so rubric length does not skew it.
         - ``judge_disagreement_rate`` is the share of resolved criteria the judge
           contradicted itself on; a rise means a less decisive judge, not a worse model.
-        - the ``rubric/*`` counters keep judge failures out of the score.
+
+        A rollout the judge failed on is masked, so it reaches none of these; the shared
+        ``coverage/masked_rollouts`` counts it.
         """
         if self.config.reward_mode != "rubric":
             return super().compute_metrics(tasks)
@@ -2278,18 +2303,14 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                     criteria.append(j)
 
         resolved = [j for j in criteria if j.get("score") is not None]
-        unresolved = len(criteria) - len(resolved)
         # Only resolved criteria carry a meaningful unanimity flag.
         contested = sum(1 for j in resolved if j.get("unanimous") is False)
-        judge_error_rollouts = sum(1 for r in rollouts if r.get("judge_error"))
         no_submission = len(give_ups)
 
         metrics: Dict[str, Any] = {
             "rubric/rollouts": len(rollouts),
             "rubric/criteria_total": len(criteria),
             "rubric/criteria_resolved": len(resolved),
-            "rubric/criteria_unresolved": unresolved,
-            "rubric/rollouts_with_judge_error": judge_error_rollouts,
             "rubric/rollouts_without_submission": no_submission,
             "rubric/parse_failures": sum(int(j.get("parse_failures") or 0) for j in criteria),
             "rubric/api_failures": sum(int(j.get("api_failures") or 0) for j in criteria),
@@ -2326,18 +2347,15 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         return {name: value for name, value in self.compute_metrics(tasks).items() if name.startswith("mean/")}
 
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """Headline metrics: the usual mean/* plus judge-health counters.
+        """Headline metrics: the usual mean/* plus the no-submission and dealbreaker counters.
 
-        The counters are promoted deliberately — a run whose judge failed on a
-        third of its criteria should not be read as a low score, and that is only
-        obvious if the failure count sits next to the score.
+        Judge failures need no counter here: their rollouts are masked, and the shared
+        aggregation puts ``coverage/masked_rollouts`` next to the score.
         """
         if self.config.reward_mode != "rubric":
             return super().get_key_metrics(agent_metrics)
         key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/")}
         for k in (
-            "rubric/criteria_unresolved",
-            "rubric/rollouts_with_judge_error",
             "rubric/rollouts_without_submission",
             "rubric/dealbreakers_failed",
         ):

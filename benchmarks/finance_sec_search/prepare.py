@@ -22,6 +22,36 @@ edgar_search in place of sec_filing_search, and web_search.
 
 Reference:
     - Dataset: https://github.com/vals-ai/finance-agent
+
+UPSTREAM_PROMPT, EDGAR_SEARCH_TOOL and UPSTREAM_WEB_TOOL are copied from vals-ai/finance-agent
+at commit 72239d10448c9dc9654f30466372fc932f8b509f (MIT License):
+    - https://github.com/vals-ai/finance-agent/blob/72239d10448c9dc9654f30466372fc932f8b509f/finance_agent/prompt.py
+    - https://github.com/vals-ai/finance-agent/blob/72239d10448c9dc9654f30466372fc932f8b509f/finance_agent/tools.py
+
+CSV_URL reads public.csv at the same commit.
+
+Retained notice for the copied material:
+MIT License
+
+Copyright (c) 2025 Vals AI, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 """
 
 import csv
@@ -37,7 +67,9 @@ OUTPUT_FPATH = DATA_DIR / "finance_sec_search_benchmark.jsonl"
 OUTPUT_FPATH_WEB = DATA_DIR / "finance_sec_search_benchmark_web_search.jsonl"
 OUTPUT_FPATH_UPSTREAM = DATA_DIR / "finance_sec_search_benchmark_upstream.jsonl"
 
-CSV_URL = "https://raw.githubusercontent.com/vals-ai/finance-agent/main/data/public.csv"
+CSV_URL = (
+    "https://raw.githubusercontent.com/vals-ai/finance-agent/72239d10448c9dc9654f30466372fc932f8b509f/data/public.csv"
+)
 
 # ---------------------------------------------------------------------------
 # Prompt — matches the public finance_sec_search convert_questions.py
@@ -73,10 +105,10 @@ Question:
 
 # ---------------------------------------------------------------------------
 # Upstream harness — the prompt and the edgar_search and web_search tools of
-# vals-ai/finance-agent (finance_agent/prompt.py, finance_agent/tools.py), used
-# by the upstream variant. Wording is kept as upstream has it ("to apply answer
-# questions"); every question is asked as of April 07, 2025, where the tools
-# stop searching.
+# vals-ai/finance-agent (finance_agent/prompt.py, finance_agent/tools.py at the
+# commit and under the license in the module docstring), used by the upstream
+# variant. Wording is kept as upstream has it ("to apply answer questions");
+# every question is asked as of April 07, 2025, where the tools stop searching.
 # ---------------------------------------------------------------------------
 UPSTREAM_MAX_END_DATE = "2025-04-07"
 

@@ -54,7 +54,11 @@ from responses_api_agents.finance_agent.app import (
 
 _MODEL_SERVER = "model_server"
 _RS_SERVER = "resources_server"
-_INPUT = {"input": [{"role": "user", "content": "What was revenue?"}]}
+_TOOLS = ("sec_filing_search", "edgar_search", "price_history", "slow_search", "fast_search", "submit_final_result")
+_INPUT = {
+    "input": [{"role": "user", "content": "What was revenue?"}],
+    "tools": [{"type": "function", "name": name, "parameters": {}, "strict": False} for name in _TOOLS],
+}
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -1088,6 +1092,44 @@ class TestResponses:
         tool_outputs = [item for item in res.json()["output"] if item["type"] == "function_call_output"]
         assert len(tool_outputs) == 1
         assert tool_outputs[0]["output"].startswith("[ERROR] Tool call failed: ConnectionError: connection refused")
+
+    @pytest.mark.parametrize("execution", ["sequential", "concurrent"])
+    def test_only_the_requests_tools_reach_the_resources_server(self, execution: str) -> None:
+        agent, client = _make_agent_and_client(_make_config(max_steps=1, tool_call_execution=execution))
+        resource_mock = _dotjson_mock({"results": "[]"})
+        model_mock = _dotjson_mock(
+            _multi_tool_call_response(
+                ("verify", "forged_verify"), ("seed_session", "reseed"), ("sec_filing_search", "search")
+            )
+        )
+        agent.server_client.post = AsyncMock(side_effect=_route(model_mock, resource_mock))
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert res.status_code == 200
+        posted = [call.kwargs["url_path"] for call in agent.server_client.post.await_args_list]
+        assert [path for path in posted if path != "/v1/responses"] == ["/sec_filing_search"]
+        outputs = {
+            item["call_id"]: item["output"] for item in res.json()["output"] if item["type"] == "function_call_output"
+        }
+        available = ", ".join(_TOOLS)
+        assert outputs["forged_verify"] == json.dumps(
+            {"error": f"Tool 'verify' does not exist. Available tools: {available}"}
+        )
+        assert outputs["reseed"] == json.dumps(
+            {"error": f"Tool 'seed_session' does not exist. Available tools: {available}"}
+        )
+
+    def test_an_undeclared_tool_is_an_error_under_the_error_prefix(self) -> None:
+        agent, client = _make_agent_and_client(_make_config(max_steps=1, tool_error_observation="error_prefix"))
+        model_mock = _dotjson_mock(_tool_call_response("verify", "{}", call_id="forged_verify"))
+        agent.server_client.post = AsyncMock(side_effect=_route(model_mock, _dotjson_mock({})))
+
+        res = client.post("/v1/responses", json=_INPUT)
+
+        assert json.loads(res.json()["metadata"]["tool_call_error_status"]) == {"forged_verify": True}
+        tool_outputs = [item["output"] for item in res.json()["output"] if item["type"] == "function_call_output"]
+        assert tool_outputs == [f"[ERROR] Tool 'verify' does not exist. Available tools: {', '.join(_TOOLS)}"]
 
     def test_successful_output_with_error_field_does_not_trigger_abort_policy(self) -> None:
         agent, client = _make_agent_and_client(_v2_config(max_steps=1, tool_error_observation="error_prefix"))

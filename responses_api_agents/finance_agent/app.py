@@ -336,8 +336,20 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         self,
         output_function_call: NeMoGymResponseFunctionToolCall,
         cookies: Any,
+        declared_tools: List[str],
     ) -> Tuple[str, Any, Optional[bool]]:
-        """Execute one tool call and render failures as tool outputs."""
+        """Execute one tool call and render failures as tool outputs.
+
+        Only the request's function tools run: the resources server serves its lifecycle endpoints, such
+        as verify and seed_session, at the same paths as its tools.
+        """
+        if output_function_call.name not in declared_tools:
+            error = f"Tool '{output_function_call.name}' does not exist. Available tools: {', '.join(declared_tools)}"
+            tool_output = (
+                error if self.config.tool_error_observation == "error_prefix" else json.dumps({"error": error})
+            )
+            return tool_output, None, True if self.config.tool_error_observation == "error_prefix" else None
+
         response_cookies = None
         is_error = None
         try:
@@ -405,6 +417,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
 
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
+        declared_tools = [tool["name"] for tool in body.tools if tool.get("type") == "function"]
 
         new_outputs: List[Any] = []
         tool_call_error_status: dict[str, bool] = {}
@@ -521,7 +534,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             aborted = False
             if self.config.tool_call_execution == "concurrent":
                 results = await asyncio.gather(
-                    *(self._execute_tool_call(call, resources_server_cookies) for call in all_fn_calls)
+                    *(self._execute_tool_call(call, resources_server_cookies, declared_tools) for call in all_fn_calls)
                 )
                 resources_server_cookies = self._merge_cookies(
                     resources_server_cookies,
@@ -567,6 +580,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 tool_output, response_cookies, is_error = await self._execute_tool_call(
                     output_function_call,
                     resources_server_cookies,
+                    declared_tools,
                 )
                 if response_cookies is not None:
                     resources_server_cookies = response_cookies

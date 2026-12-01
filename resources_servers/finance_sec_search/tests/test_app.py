@@ -17,6 +17,7 @@
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import urllib.error
 from pathlib import Path
@@ -29,6 +30,8 @@ from fastapi import HTTPException
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    JUDGE_FAILED,
+    VERIFIER_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
@@ -51,6 +54,9 @@ from resources_servers.finance_sec_search.app import (
     aggregate_rubric_scores,
     per_worker_rate_limiter,
 )
+from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
+from resources_servers.sec_local_index.live_edgar_search import LiveEdgarSearch
+from resources_servers.sec_local_index.local_edgar_search import LocalEdgarSearch
 from resources_servers.sec_local_index.tests.index_fixtures import build_index
 
 
@@ -839,6 +845,34 @@ class TestAsOfDateCap:
             ("2024-03-01", "2024-03-01"),
             ("2024-03-01", "2024-03-01"),
         )
+
+    @pytest.mark.asyncio
+    async def test_on_a_date_in_any_form_edgar_search_reads_is_capped(self, server, tmp_path) -> None:
+        index = build_index(tmp_path / "index.sqlite")
+        with sqlite3.connect(index) as connection:
+            connection.execute("UPDATE documents SET filing_date = '2020-11-01' WHERE id = 1")
+            connection.execute("UPDATE documents SET filing_date = '2021-01-03' WHERE id = 2")
+        local = EdgarSearchService(LocalEdgarSearch(index, max_end_date="2030-01-01"), max_end_date="2030-01-01")
+        live = EdgarSearchService(LiveEdgarSearch("test-key"), max_end_date="2030-01-01")
+        server.config.cap_tool_dates_at_as_of_date = True
+        await self._seed(server, "2021-01-01")
+
+        # The week dates are 2021-01-03 too, but sort before 2021-01-01 as text.
+        for day_after in ("2021-01-03", "2020-W53-7", "2020W537"):
+            server._edgar_search_service = local
+            response = await server.edgar_search(
+                _mock_request(), EdgarSearchRequest(search_query="quantum pineapple", end_date=day_after)
+            )
+            assert [hit["filedAt"] for hit in json.loads(response.results)] == ["2020-11-01"]
+
+            server._edgar_search_service = live
+            with patch.object(LiveEdgarSearch, "_post", new=AsyncMock(return_value={"filings": []})) as post:
+                await server.edgar_search(
+                    _mock_request(),
+                    EdgarSearchRequest(search_query="revenue", start_date=day_after, end_date=day_after),
+                )
+            payload = post.await_args.args[0]
+            assert (payload["startDate"], payload["endDate"]) == ("2021-01-01", "2021-01-01")
 
     @pytest.mark.asyncio
     async def test_a_later_seed_never_moves_the_date(self, server) -> None:
@@ -1868,6 +1902,34 @@ def test_the_rubric_judge_prompt_is_finance_agent_v2s() -> None:
     )
 
 
+def test_the_task_data_takes_as_of_date_and_rubric_as_seed_and_verify_do() -> None:
+    from nemo_gym.data.task_data import load_task_data_schema, validate_jsonl_rows
+    from resources_servers.finance_sec_search.task_data import TaskData
+
+    for name, wire in (("as_of_date", FinanceAgentSeedSessionRequest), ("rubric", FinanceAgentVerifyRequest)):
+        ours, theirs = TaskData.model_fields[name], wire.model_fields[name]
+        assert (ours.annotation, ours.default) == (theirs.annotation, theirs.default)
+
+    row = {
+        "question": "What was revenue?",
+        "expected_answer": "$391.0 billion",
+        "responses_create_params": {"input": []},
+    }
+    rows = [
+        {**row, "as_of_date": "2024-03-01"},
+        {**row, "rubric": json.dumps([{"criteria": "Revenue was $391.0 billion"}])},
+        {**row, "as_of_date": 20240301, "rubric": [{"criteria": "any shape, unread outside rubric mode"}]},
+    ]
+    schema = load_task_data_schema(_SERVERS / "finance_sec_search")
+    report = validate_jsonl_rows("finance_sec_search", schema, "rows.jsonl", map(json.dumps, rows))
+    assert (report.error_rows, report.unknown_keys, report.clean) == (0, {}, True)
+    assert [FinanceAgentSeedSessionRequest.model_validate(r).as_of_date for r in rows] == [
+        "2024-03-01",
+        None,
+        20240301,
+    ]
+
+
 class TestRubricReward:
     """reward_mode 'rubric': each criterion judged on its own, Partial Credit as the reward."""
 
@@ -2093,15 +2155,37 @@ class TestRubricReward:
                 result.judge_error,
             )
 
-    @pytest.mark.asyncio
-    async def test_only_an_unsettled_criterion_masks_the_sample(self, tmp_path) -> None:
-        server = self._server(tmp_path, lambda c: self._score(0 if c == "Cites the 10-K" else 1))
-        failed = await server.verify(self._http_request(), self._request("$391.0 billion, up 2%"))
-        unsubmitted = await server.verify(self._http_request(), self._request(None))
-        unscorable = await server.verify(self._http_request(), self._request("$391.0 billion", rubric=None))
+    def test_wrong_and_unsubmitted_answers_are_measured_and_unscorable_ones_are_not(self, tmp_path) -> None:
+        from fastapi.testclient import TestClient
 
-        assert [result.reward for result in (failed, unsubmitted, unscorable)] == [0.0, 0.0, 0.0]
-        assert [result.mask_sample for result in (failed, unsubmitted, unscorable)] == [False, False, False]
+        from nemo_gym.metrics.reward_profile import select_measured
+
+        judged = self._server(tmp_path, lambda c: self._score(0 if c == "Cites the 10-K" else 1))
+        unjudged = self._server(tmp_path, lambda _: self._score(1))
+        unjudged.config.judge_model_server = None
+        results = []
+        for server, cases in (
+            (judged, (("$391.0 billion, up 2%", self.RUBRIC), (None, self.RUBRIC), ("$391.0 billion", None))),
+            (unjudged, (("$391.0 billion", self.RUBRIC),)),
+        ):
+            # Without a cache, setup_webserver downloads SEC's ticker list, which this test does not use.
+            with patch.object(FinanceAgentResourcesServer, "_load_tickers_or_fail"):
+                app = server.setup_webserver()
+            with TestClient(app) as client:
+                for answer, rubric in cases:
+                    # model_dump() leaves the rubric out, as every response does.
+                    row = {**self._request(answer).model_dump(mode="json"), "rubric": rubric}
+                    assert client.post("/seed_session", json=row).status_code == 200
+                    results.append(client.post("/verify", json=row).json())
+
+        _, measured, masked, _ = select_measured([], results)
+        assert [result["reward"] for result in results] == [0.0] * 4
+        assert len(measured) == 2
+        assert [(result["failure_kind"], result["failure_reason"]) for result in masked] == [
+            (VERIFIER_ERROR, "no usable rubric criteria — unlabeled dry run, not scorable"),
+            (VERIFIER_ERROR, "no judge_model_server configured — cannot score the rubric"),
+        ]
+        unjudged.server_client.post.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_submission_scores_explicit_zeros_without_calling_the_judge(self, tmp_path) -> None:
@@ -2121,7 +2205,7 @@ class TestRubricReward:
         server = self._server(tmp_path, lambda _: self._score(1))
         for rubric in (None, "not json", json.dumps({"criteria": "x"}), [{"criteria": "a list, not JSON"}]):
             result = await server.verify(self._http_request(), self._request("$391.0 billion", rubric=rubric))
-            assert result.reward == 0.0
+            assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
             assert result.judge_error.startswith("no usable rubric criteria")
         server.server_client.post.assert_not_awaited()
 
@@ -2143,3 +2227,37 @@ class TestRubricReward:
         assert binary.compute_metrics(rollouts) == {}
         assert binary.compute_repeat_metrics(rollouts) == {}
         assert rubric.compute_metrics(rollouts)["mean/rubric_partial_credit"] == 1.0
+
+    def test_a_judge_failure_is_counted_beside_the_score_and_kept_out_of_it(self, tmp_path) -> None:
+        from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+
+        server = self._server(tmp_path, lambda _: self._score(1))
+        judged = {
+            "_ng_task_index": 0,
+            "reward": 1.0,
+            "rubric_partial_credit": 1.0,
+            "rubric_judgements": [{"score": 1}],
+        }
+        failed = {
+            "_ng_task_index": 1,
+            "reward": 0.0,
+            "rubric_partial_credit": 0.0,
+            "rubric_judgements": [{"score": None, "parse_failures": 10}],
+            "judge_error": "1/1 criteria unresolved",
+            "mask_sample": True,
+            "failure_kind": JUDGE_FAILED,
+        }
+
+        def key_metrics(responses):
+            return compute_aggregate_metrics(
+                responses, compute_metrics_fn=server.compute_metrics, get_key_metrics_fn=server.get_key_metrics
+            ).key_metrics
+
+        mixed = key_metrics([judged, failed])
+        assert (mixed["mean/rubric_partial_credit"], mixed["coverage/masked_rollouts"]) == (1.0, 1)
+        assert key_metrics([failed]) == {
+            "coverage/measured_rollouts": 0,
+            "coverage/masked_rollouts": 1,
+            "coverage/measured_tasks": 0,
+            "coverage/fully_masked_tasks": 1,
+        }
