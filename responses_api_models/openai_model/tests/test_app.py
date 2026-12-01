@@ -525,6 +525,27 @@ class TestApp:
         assert res.status_code == 200
         assert res.json()["service_tier"] == "on-demand"
 
+    async def test_chat_completions_keeps_the_cost_reported_in_the_usage(self) -> None:
+        """A judge behind this server reads the provider's cost from ``usage.cost``: the client puts a
+        header-only cost there, and this endpoint must not drop it."""
+        server = self._setup_server()
+        client = TestClient(server.setup_webserver())
+        server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        server._client.create_chat_completion = AsyncMock(
+            return_value={
+                "id": "chatcmpl-cost",
+                "choices": [{"finish_reason": "stop", "index": 0, "message": {"content": "hi", "role": "assistant"}}],
+                "created": 1753983922,
+                "model": "dummy_model",
+                "object": "chat.completion",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "cost": 0.25},
+            }
+        )
+
+        res = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        assert res.status_code == 200
+        assert res.json()["usage"]["cost"] == 0.25
+
     async def test_drop_input_reasoning_items_strips_reasoning(self, monkeypatch: MonkeyPatch) -> None:
         server = self._setup_server(drop_input_reasoning_items=True)
         client = TestClient(server.setup_webserver())
