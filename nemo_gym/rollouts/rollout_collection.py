@@ -774,6 +774,8 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
             # Every Environment Server failure was routed as this class before its kind became the class.
             # Keep it as the legacy class, so existing selectors such as count_failure_classes_as_zero still match.
             record[NG_FAILURE_LEGACY_CLASS_KEY] = ENVIRONMENT_SERVER_FAILURE_CLASS
+        if failure.get("failure_outcome_action") == "retry":
+            record["failure_outcome_action"] = "retry"
         if failure.get("stage") is not None:
             record["_ng_failure_stage"] = failure["stage"]
         # Keep the diagnostic kind separate from the routing class above.

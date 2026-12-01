@@ -320,8 +320,8 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
     result = run_health_checks(rollout_path, workers=2)
 
     assert set(result.summary["run"]["issues"]) == {spec.id for spec in CHECK_REGISTRY}
-    # Run-scope checks judge the run accounting, not records; TestRunExcessiveFailuresCheck covers them.
-    record_checks = [spec for spec in CHECK_REGISTRY if spec.evaluation_scope != health.CheckScope.RUN]
+    # These synthetic rows have no managed retry history or run-level accounting.
+    record_checks = [spec for spec in CHECK_REGISTRY if health.CheckInput.RUN_ACCOUNTING not in spec.reads]
     assert all(result.summary["run"]["issues"][spec.id] > 0 for spec in record_checks if spec.id not in RUNNER_CHECKS)
     assert all(result.summary["run"]["issues"][check_id] == 0 for check_id in RUNNER_CHECKS)
     assert result.summary["tasks"]["0"]["flags"] == ["task_consistently_unhealthy"]

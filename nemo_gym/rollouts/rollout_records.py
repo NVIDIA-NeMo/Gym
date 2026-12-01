@@ -62,6 +62,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     masked_kept_answer_kind,
     matches_failure_class,
     observed_elapsed,
+    retries_verifier_deadline,
     saved_failure_classification,
 )
 from nemo_gym.utils.path_utils import failures_path_for, resubmit_offset_path_for
@@ -746,6 +747,7 @@ class RolloutRecords:
             # replace it. Not when a server-side fault cut the agent's window short: that answer is not its result.
             saved_answer=failure_class is not None
             and not infrastructure
+            and not retries_verifier_deadline(row)
             and (_holds_saved_answer(row) or has_recorded_grade(row) or keeps_partial_response(row)),
             masked_infrastructure=masked_infrastructure,
             rerun_approved=rerun_approved,
@@ -947,25 +949,20 @@ class RolloutRecords:
             self.overridden_terminal_counts[identity] if self.retry_terminal_timeouts else 0
         )
 
-    def exhausted_count(self, max_attempts: int) -> int:
-        exhausted = 0
-        for identity in self.expected:
-            outcome = self.payloads.get((identity, self.latest.get(identity)))
-            # Stopping an unclassified execution does not refund the failures already spent at its cap.
-            stopped_unknown = (
-                outcome is not None
-                and outcome.unclassified_execution_failure
-                and not (
-                    outcome.terminal
-                    or outcome.final_zero
-                    or outcome.saved_answer
-                    or outcome.interruption_cause_unknown
-                )
+    def retry_budget_exhausted(self, identity: str, max_attempts: int) -> bool:
+        outcome = self.payloads.get((identity, self.latest.get(identity)))
+        # Stopping an unclassified execution does not refund the failures already spent at its cap.
+        stopped_unknown = (
+            outcome is not None
+            and outcome.unclassified_execution_failure
+            and not (
+                outcome.terminal or outcome.final_zero or outcome.saved_answer or outcome.interruption_cause_unknown
             )
-            exhausted += (self._retryable(identity) or stopped_unknown) and self.failure_count(
-                identity
-            ) >= max_attempts
-        return exhausted
+        )
+        return (self._retryable(identity) or stopped_unknown) and self.failure_count(identity) >= max_attempts
+
+    def exhausted_count(self, max_attempts: int) -> int:
+        return sum(self.retry_budget_exhausted(identity, max_attempts) for identity in self.expected)
 
     def allocation_end_charges(self) -> list[dict]:
         """The failure rows that charge a rollout for each later end of an allocation it was in flight in.

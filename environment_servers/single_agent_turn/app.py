@@ -1179,7 +1179,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
                 raise
             await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
-            return SingleAgentTurnResult.model_validate(payload)
+            result = SingleAgentTurnResult.model_validate(payload)
         except Exception as error:
             raise dependency_failure(
                 error,
@@ -1189,6 +1189,35 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 trajectory=trajectory,
                 verifier_invocations=verifier_invocations,
             ) from error
+
+        # A verifier may exhaust its own retries and ask collection to run a fresh episode.
+        # Require its applied decision and selected verification failure before routing the episode.
+        if (
+            result.failure_outcome_action == OutcomeAction.RETRY
+            and result.mask_sample
+            and payload.get("evaluation_completed") is False
+        ):
+            cause = rebuild_failure(FailureReportRow.report(payload))
+            if (
+                cause
+                and cause.boundary == FailureBoundary.RESOURCES_SERVER
+                and cause.deadline is not None
+                and cause.stage == "verification"
+                and cause.failure_kind == result.failure_kind
+            ):
+                failure = self._failure(
+                    stage="verification",
+                    failure_kind=cause.failure_kind,
+                    failure_reason=cause.failure_reason,
+                    terminal=False,
+                    partial_response=agent_response,
+                    agent_observations=observations,
+                    trajectory=trajectory,
+                    verifier_invocations=verifier_invocations,
+                )
+                failure.episode_evidence["failure_outcome_action"] = "retry"
+                raise failure from cause
+        return result
 
     @staticmethod
     def _verify_body(request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:

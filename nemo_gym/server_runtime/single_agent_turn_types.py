@@ -4,6 +4,7 @@
 """Wire contracts for the built-in single-agent-turn protocol."""
 
 from collections.abc import Mapping
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
@@ -106,6 +107,7 @@ class SingleAgentTurnResult(BaseVerifyResponse):
 class SingleAgentTurnFailure(EpisodeFailure):
     """Extend the shared failure with any usable agent response and agent evidence for diagnostics."""
 
+    failure_outcome_action: Literal["retry"] | None = Field(default=None, exclude_if=lambda value: value is None)
     partial_response: NeMoGymResponse | None = None
     agent_observations: AgentObservationBundle | None = None
     # The harness's own turns from its session close, when the run failed after taking some: rollout collection

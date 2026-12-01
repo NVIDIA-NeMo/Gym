@@ -74,6 +74,28 @@ from nemo_gym.utils.path_utils import (
 )
 
 
+def retries_verifier_deadline(row: Mapping[str, Any]) -> bool:
+    """An explicit retry decision for an ungraded deadline in the selected failure chain."""
+    if (
+        row.get("failure_outcome_action") != "retry"
+        or row.get("_ng_failure_stage") != "verification"
+        or row.get("_ng_failure_terminal")
+        or row.get("_ng_failure_counts_as_zero")
+        or row.get("evaluation_completed") is True
+    ):
+        return False
+    from nemo_gym.core.failure_transport import FailureReportRow
+
+    report = FailureReportRow.report(row)
+    selected = report.failure_id
+    while selected is not None:
+        event = report.events[selected]
+        if event.stage == "verification" and event.boundary == "resources_server" and event.deadline is not None:
+            return event.failure_kind == (row.get("failure_kind") or row.get("_ng_failure_kind"))
+        selected = event.cause_id
+    return False
+
+
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
     """Recognize retained response data, including a completed response with empty output.
 

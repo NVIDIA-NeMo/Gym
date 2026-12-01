@@ -1409,6 +1409,36 @@ async def test_the_deadlines_own_rule_and_an_explicit_fail_decide_over_the_bound
     assert response.mask_sample is (action == "fail")
 
 
+@pytest.mark.parametrize("recovers", [False, True])
+async def test_deadline_retry_uses_the_same_patch_and_preserves_every_attempt(task_assets, monkeypatch, recovers):
+    deadline = VerifierResult(evaluation_completed=True, reward=0, verifier_timeout_s=1, verifier_exit_code=124)
+    second = VerifierResult(evaluation_completed=True, reward=1) if recovers else deadline
+    policy = _config(task_assets, verification_policy={"by_failure_kind": {TEST_DEADLINE: "retry"}}).outcome_policy
+    server, sandboxes = _rollout_server(
+        task_assets,
+        monkeypatch,
+        verifier_results=[deadline, second],
+        inconclusive_verification_retries=1,
+        outcome_policy=policy,
+    )
+    response, log = await _verify(server)
+    assert response.verification_attempts == 2
+    assert response.evaluation_completed is recovers
+    assert response.mask_sample is not recovers
+    calls = server._run_verifier.await_args_list
+    assert [call.args[0] for call in calls] == sandboxes[1:]
+    assert calls[0].args[2] == calls[1].args[2] == b"agent patch\n"
+    events = list(log.report.events.values())
+    assert len({event.attempt_id for event in events}) == (1 if recovers else 2)
+    assert all(event.deadline.configured_s == 1 for event in events)
+    if recovers:
+        assert response.reward == 1 and response.failure_kind is None
+    else:
+        row = response.model_dump()
+        assert row["failure_outcome_action"] == "retry" and row["_ng_failure_terminal"] is False
+        assert row["_ng_failure_id"] in log.report.events
+
+
 def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(task_assets: Path) -> None:
     config = _config(task_assets).model_dump()
     config.pop("outcome_policy")
@@ -1428,16 +1458,13 @@ def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(ta
 @pytest.mark.parametrize(
     "policy,message",
     [
-        ({"by_failure_kind": {TEST_DEADLINE: "retry"}}, "a confirmed test deadline is never run again"),
-        ({"by_failure_kind": {TEST_DEADLINE: "verify"}}, "a confirmed test deadline is never run again"),
+        ({"by_failure_kind": {TEST_DEADLINE: "verify"}}, "supports only count_as_zero, fail, retry"),
         ({"by_failure_kind": {"verifier_error": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"by_failure_class": {"model": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"default_action": "count_as_zero"}, "verification policy supports only fail, retry"),
     ],
 )
-def test_a_verification_policy_cannot_retry_a_deadline_or_count_other_zeros(
-    task_assets: Path, policy: dict, message: str
-) -> None:
+def test_a_verification_policy_rejects_unsupported_actions(task_assets: Path, policy: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _config(task_assets, verification_policy=policy)
 

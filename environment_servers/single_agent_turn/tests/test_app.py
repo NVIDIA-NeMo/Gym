@@ -2204,6 +2204,68 @@ async def test_unvalidated_seed_observations_do_not_enter_session_handles(
     assert handles.observation is None
 
 
+async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
+    from nemo_gym.core import FailureReportRow
+    from nemo_gym.core.failure_records import DeadlineDetails
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_collection import _episode_record
+    from nemo_gym.rollouts.rollout_health import run_health_checks
+    from nemo_gym.rollouts.rollout_recovery import RunManifest
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    environment, client = _environment_server()
+    kind = "deepswe:test_deadline"
+    event = NgFailureEvent(
+        boundary="resources_server",
+        stage="verification",
+        operation="verify",
+        failure_kind=kind,
+        failure_reason="deadline",
+        deadline=DeadlineDetails(limit="verifier_timeout_s", enforcer="deepswe", evidence="internal"),
+    )
+    report = failure_report_for(event)
+    client.responses[4] = _Response(
+        {
+            "responses_create_params": {"input": "task"},
+            "response": _agent_response().model_dump(mode="json"),
+            "reward": 0.0,
+            "mask_sample": True,
+            "evaluation_completed": False,
+            "failure_kind": kind,
+            "failure_outcome_action": "retry",
+            **FailureReportRow.fields(report),
+        }
+    )
+    episode = await environment.run_request(_request())
+    assert episode.failure.stage == "verification" and episode.failure.terminal is False
+    record = _episode_record(episode.model_dump(mode="json"))
+    legacy = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)._legacy_result(
+        episode
+    )
+    assert legacy["_ng_failure_class"] == record["failure_kind"] == kind
+    assert event.event_id in record["_ng_failure_events"]
+    identity = {"_ng_task_index": 0, "_ng_rollout_index": 0}
+    source = tmp_path / "source.jsonl"
+    source.write_text("{}\n")
+    output = tmp_path / "rollouts.jsonl"
+    manifest = RunManifest.create(source, [identity], {}, {}).model_copy(update={"max_rollout_attempts": 2})
+    with RolloutStore.start_or_resume(output, lambda: ([identity], manifest), resume=False) as store:
+        for attempt in range(2):
+            [row] = store.pending(2)
+            store.record_dispatch(row)
+            store.record_outcome(row | legacy)
+            health = run_health_checks(output, workers=1)
+            assert health.summary["run"]["stats"]["timeouts"]["timed_out"] == 1
+            if attempt == 0:
+                assert health.rollouts == []
+            else:
+                assert store.pending(2) == []
+                [digest] = health.rollouts
+                assert digest.verdict == "unhealthy"
+                assert "rollout_verifier_deadline_exhausted" in [f.check for f in digest.findings]
+                assert health.summary["run"]["artifacts"]["scored"] == 0
+
+
 @pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout"])
 async def test_verifier_evidence_reaches_collector_through_result_or_failure(outcome, tmp_path):
     from fastapi.testclient import TestClient

@@ -19,11 +19,12 @@ The section is a report. It changes no row, reward, score or health verdict, and
 
 A rollout counts as timed out on one of two kinds of evidence:
 
-- ``typed``: a :class:`TimeoutEvent` in the row's ``timeouts`` list, added by the component that enforces
-  the limit. The operation records in ``ng_trajectory`` have no field for it, so the event goes on the row.
+- ``typed``: a confirmed deadline in the selected failure chain or the failure that determined the grade.
+  Older rows can also carry a :class:`TimeoutEvent` in their ``timeouts`` list.
 - ``legacy``: a field that a Gym component writes today when its own deadline fires. Each one is listed in
   :data:`LEGACY_TIMEOUT_SIGNALS` together with the component that writes it.
 
+The distinct origin event IDs across final rows and earlier failed attempts give the occurrence count.
 How long a rollout took never makes it count as timed out.
 
 For the timed-out rollouts, the section also splits their time between the policy model, other model
