@@ -63,6 +63,7 @@ from nemo_gym.models import (
     ChatCompletionsConverter,
     ExternalCaptureHandler,
     SimpleResponsesAPIModel,
+    ToolParameterType,
     add_dynamo_gym_extras,
     context_overflow_error_fields,
     is_propagated_refusal,
@@ -287,6 +288,15 @@ _OUTPUT_BUDGET_KEYS = (*_CHAT_BUDGET_KEYS, "max_output_tokens")
 _OUTPUT_BUDGET_KEY_BY_API = {"completions": "max_tokens", "responses": "max_output_tokens"}
 
 
+def turn_priority(messages: list[dict[str, Any]]) -> int:
+    """vLLM's request ``priority`` for a model call: minus the assistant messages in its history.
+
+    The first model call of a rollout gets 0 and each later one 1 less. vLLM's priority scheduler runs a smaller
+    value first and preempts it last, so the calls of rollouts already in flight go before the first calls of new ones.
+    """
+    return -sum(1 for message in messages if message.get("role") == "assistant")
+
+
 def _effective_budget_key(outbound: Dict[str, Any], keys: tuple[str, ...]) -> str | None:
     """The key of the output budget the engine applies to ``outbound``, or None when it carries none."""
     return next((key for key in keys if outbound.get(key) is not None), None)
@@ -438,6 +448,9 @@ def _transport_log_context(request: Request) -> Dict[str, Any]:
                 continue
         else:
             context[field] = value
+    identity = request.scope.get("state", {}).get("nemo_gym_model_call_identity")
+    if isinstance(identity, dict):
+        context.update({key: identity[key] for key in ("rollout_id", "model_call_id")})
     return context
 
 
@@ -758,6 +771,22 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "sent as `high`. Requires `is_responses_native: false`."
         ),
     )
+    tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
+        default_factory=dict,
+        description=(
+            "The JSON type of tool parameters, by tool name and then parameter name, for example "
+            "`{exec_command: {yield_time_ms: integer, tty: boolean}}`. The engine's tool parser types a "
+            "parameter from the schema that the request declares, so every parameter of a tool that the "
+            "request did not declare comes back as a string. A harness that runs such a call all the same "
+            "(the Codex CLI answers a direct `exec_command` or `write_stdin` in a code-mode session, which "
+            "declares only `exec` and `wait`) then refuses a string where it expects a number or a boolean. "
+            "The Chat-to-Responses conversion gives the parameters listed here their type back: a string "
+            "that spells a whole number of at most 18 digits becomes an `integer`, and `true` or `false` "
+            "in any letter case becomes a `boolean`. Whitespace and quote characters around the value are "
+            "ignored. Every other value, and every tool and parameter not listed, is returned as the engine "
+            "sent it. Empty by default, which converts nothing. Requires `is_responses_native: false`."
+        ),
+    )
 
     # Whether or not the model can generate a reasoning output, and called again to produce additional reasoning output.
     sequential_reasoning_allowed: bool = True
@@ -807,6 +836,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     # Corresponds to the extra_body of OpenAI Client.
     extra_body: Optional[Dict[str, Any]] = None
+
+    priority_by_turn: bool = Field(
+        default=False,
+        description=(
+            "Send every engine call vLLM's request `priority` set to minus the number of assistant messages in its "
+            "history: 0 for a rollout's first model call, -1 for its second, and so on. An engine started with "
+            "`--scheduling-policy priority` schedules a smaller priority first and preempts it last, so the later "
+            "model calls of rollouts already in flight run before the first model calls of new ones. Without that "
+            "policy the value does not change scheduling. A `priority` set in `extra_body` or `metadata.extra_body` "
+            "is kept. Applies to the chat and Responses routes and to `use_completions_api`, and with "
+            "`dynamo_frontend`, where the priority rides in the `nemo_rl:gym:` annotation; not supported with "
+            "`is_responses_native`."
+        ),
+    )
 
     default_headers: Dict[str, str] = Field(default_factory=dict)
     session_key_headers: List[str] = Field(
@@ -901,6 +944,15 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
         return self
 
     @model_validator(mode="after")
+    def _validate_priority_by_turn(self) -> "VLLMModelConfig":
+        if self.priority_by_turn and self.is_responses_native:
+            raise ValueError(
+                "priority_by_turn requires is_responses_native=false: the native Responses route forwards the "
+                "request without the chat messages the priority is counted from"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_prefix_supply(self) -> "VLLMModelConfig":
         if self.supply_prefix_token_ids and not self.return_token_id_information:
             raise ValueError("supply_prefix_token_ids requires return_token_id_information=true")
@@ -918,6 +970,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "native Responses route forwards requests without the Responses-to-Chat conversion that "
                 "implements the bridge, and vLLM's native route renders function tools only, so a custom "
                 "tool would be accepted but never shown to the model."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_tool_parameter_types(self) -> "VLLMModelConfig":
+        if self.tool_parameter_types and self.is_responses_native:
+            raise ValueError(
+                "tool_parameter_types is not supported with is_responses_native=true: the native Responses "
+                "route forwards the engine's response without the Chat-to-Responses conversion that converts "
+                "the parameters, so the setting would have no effect."
             )
         return self
 
@@ -1236,6 +1298,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             preserve_thinking_blocks=self.config.preserve_thinking_blocks,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
+            tool_parameter_types=self.config.tool_parameter_types,
         )
 
     def model_post_init(self, context):
@@ -1711,6 +1774,8 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
+        if self.config.priority_by_turn:
+            body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
         self._splice_audio_from_metadata(body_dict, metadata)
 
@@ -1755,10 +1820,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         Every request carries the ``nemo_rl:gym:`` annotation. Without capture, it holds the last echoed
         turn's tokens as ``required_prefix_token_ids``, which NeMo RL's native server derives from the
         messages itself. A capture call resolves its prefix from staging, and the capture handler has
-        already added its ``ng_capture``. The echoed token fields, which the frontend also rejects, are
-        then stripped from the messages.
+        already added its ``ng_capture``. A request ``priority`` (``priority_by_turn``'s, or one set in
+        ``extra_body``) moves into the annotation too, and NeMo RL's chat engine hands it to the engine.
+        The echoed token fields, which the frontend also rejects, are then stripped from the messages.
         """
         extras = {}
+        if "priority" in body_dict:
+            extras["priority"] = body_dict.pop("priority")
         if self._external_capture_handler is None:
             for message_dict in reversed(body_dict.get("messages") or []):
                 if "prompt_token_ids" in message_dict:
@@ -2710,6 +2778,8 @@ class VLLMModel(SimpleResponsesAPIModel):
                 # A null request limit is unset; /v1/completions would turn it into its 16-token default.
                 out.pop("max_tokens", None)
             out = extra_body | out
+        if self.config.priority_by_turn:
+            out.setdefault("priority", turn_priority(chat_body_dict.get("messages") or []))
 
         if self.config.return_token_id_information:
             # Prefer vLLM's inline prompt and generation token IDs. Keep the
