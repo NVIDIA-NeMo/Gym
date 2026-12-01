@@ -403,12 +403,19 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
             if self.config.model_sidecar is not None:
                 state.session.model_sidecar = await start_model_sidecar(
-                    sandbox, global_config, self.config.model_sidecar, rollout_id=body.episode_id.capture_key
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
                 )
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
             except BaseException:
+                raise AgentSessionSetupError(state, error=error) from error
+            if not state.session.cleanup_confirmed:
+                # A cleanup left unconfirmed, such as a model sidecar's stop, stays for the close to report.
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
