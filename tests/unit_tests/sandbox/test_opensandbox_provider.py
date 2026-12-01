@@ -1201,6 +1201,38 @@ async def test_create_network_policy_custom_default_and_per_sandbox_override(fak
     assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == override_policy
 
 
+async def test_the_deny_default_allows_the_model_servers_and_other_policies_are_used_as_given(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(opensandbox_provider, "model_server_hosts", lambda: ["10.0.0.7", "pypi.org"])
+
+    def sent() -> dict[str, object]:
+        return FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True)
+
+    await opensandbox_provider.OpenSandboxProvider(probe={"command": None}).create(SandboxSpec(image="image:tag"))
+    assert sent() == {
+        "defaultAction": "deny",
+        "egress": [{"action": "allow", "target": "10.0.0.7"}, {"action": "allow", "target": "pypi.org"}],
+    }
+
+    # A deployment's own deny policy keeps its rules and gains only the hosts it does not name.
+    configured = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}
+    provider = opensandbox_provider.OpenSandboxProvider(create={"network_policy": configured}, probe={"command": None})
+    await provider.create(SandboxSpec(image="image:tag"))
+    assert sent()["egress"] == [{"action": "allow", "target": "pypi.org"}, {"action": "allow", "target": "10.0.0.7"}]
+
+    # A sandbox's own policy and an allow-by-default deployment policy are sent unchanged.
+    own = {"defaultAction": "deny", "egress": []}
+    await provider.create(SandboxSpec(image="image:tag", provider_options={"network_policy": own}))
+    assert sent() == own
+    open_policy = {"defaultAction": "allow", "egress": []}
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"network_policy": open_policy}, probe={"command": None}
+    )
+    await provider.create(SandboxSpec(image="image:tag"))
+    assert sent() == open_policy
+
+
 def test_create_network_policy_rejects_non_mapping() -> None:
     with pytest.raises(TypeError, match="create.network_policy must be a mapping"):
         opensandbox_provider.OpenSandboxCreateConfig(network_policy="deny")  # type: ignore[arg-type]

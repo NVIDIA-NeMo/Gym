@@ -177,7 +177,8 @@ daemon is not listening yet, and the resulting 502 kills the rollout.
 ## Egress controls
 
 By default, `create.network_policy` applies a deny-all egress policy (`defaultAction: deny`,
-`egress: []`) to every sandbox. For benchmarks this prevents an agent from `pip install`ing its
+`egress: []`) to every sandbox, plus allow rules for the hosts of the run's model servers, so a
+harness inside the sandbox still reaches the model. For benchmarks this prevents an agent from `pip install`ing its
 way around a task, fetching an upstream fix from GitHub, or exfiltrating the test set.
 Harness-level deny lists (such as opencode's `git fetch` / `curl github.com` permission rules)
 are advisory; the network policy is the enforced layer.

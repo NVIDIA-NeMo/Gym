@@ -251,7 +251,9 @@ E2B supplies the sandbox isolation boundary; when using a compatible gateway, it
 responsible for the deployment's security posture. The shipped config uses `secure: true`, so
 the sandbox envd service requires an access token.
 
-Outbound internet access is denied by default (`create.allow_internet_access: false`). Set
+Outbound internet access is denied by default (`create.allow_internet_access: false`). The default
+still allows the hosts of the model servers in the run's config, so a harness inside the sandbox
+reaches the model, unless `create.network` is set, which is used as written. Set
 `create.allow_internet_access: true` for workloads that require unrestricted egress (such as
 installing dependencies at runtime). To allow only specific destinations, set `create.network`
 with `allow_out`/`deny_out` lists of CIDRs, IPs or hostnames, or pass a per-sandbox

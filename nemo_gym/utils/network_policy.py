@@ -3,8 +3,10 @@
 """Egress rules that limit a sandbox to a few hosts, for agents and for resources servers that lend a sandbox."""
 
 import ipaddress
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from urllib.parse import urlsplit
+
+from nemo_gym.config.global_config import MODEL_SERVER_TYPE_KEY_NAME, maybe_get_global_config_dict
 
 
 def reachable_host(url: str) -> str:
@@ -38,3 +40,23 @@ def allowlist_policy(hosts: Iterable[str]) -> dict[str, object]:
     # The egress sidecar strips a query name's trailing dot, so a rule written with one would never match.
     targets = sorted({host.rstrip(".") for host in hosts})
     return {"defaultAction": "deny", "egress": [{"action": "allow", "target": target} for target in targets]}
+
+
+def model_server_hosts() -> list[str]:
+    """Hosts of the model servers in this process's Gym config that a remote sandbox can reach, sorted.
+
+    A provider adds them to its deny-by-default egress policy, so a harness inside a sandbox still reaches the model.
+    A model server on a loopback host is left out, and so is every server when the process has no Gym config.
+    """
+    hosts = set()
+    for server in (maybe_get_global_config_dict() or {}).values():
+        implementations = server.get(MODEL_SERVER_TYPE_KEY_NAME) if isinstance(server, Mapping) else None
+        for implementation in (implementations or {}).values() if isinstance(implementations, Mapping) else ():
+            host = implementation.get("host") if isinstance(implementation, Mapping) else None
+            if not isinstance(host, str):
+                continue
+            try:
+                hosts.add(reachable_host(f"http://{host}"))
+            except ValueError:
+                continue
+    return sorted(hosts)

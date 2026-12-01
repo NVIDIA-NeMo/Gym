@@ -102,7 +102,7 @@ from nemo_gym.telemetry.gym_metrics import record_sandbox_create_retry
 from nemo_gym.telemetry.setup import is_metrics_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.exception_inspection import error_to_http_status, explicit_causes
-from nemo_gym.utils.network_policy import allowlist_policy
+from nemo_gym.utils.network_policy import allowlist_policy, model_server_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1571,11 +1571,22 @@ class OpenSandboxProvider:
         return resolved
 
     def _resolve_network_policy(self, policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
-        """Return the effective egress policy: per-sandbox option when set, else ``create.network_policy``."""
-        effective = policy if policy is not None else self._create.network_policy
-        if effective is None:
+        """Return the effective egress policy: per-sandbox option when set, else ``create.network_policy``.
+
+        A ``create.network_policy`` that denies by default also allows the hosts of the model servers in the run's
+        config, so a harness inside the sandbox reaches the model. A per-sandbox policy is used as given.
+        """
+        if policy is not None:
+            return copy.deepcopy(dict(policy))
+        if self._create.network_policy is None:
             return None
-        return copy.deepcopy(dict(effective))
+        effective = copy.deepcopy(dict(self._create.network_policy))
+        if effective.get("defaultAction", "deny") == "deny":
+            egress = list(effective.get("egress") or [])
+            allowed = {rule.get("target") for rule in egress if isinstance(rule, Mapping)}
+            egress += [{"action": "allow", "target": host} for host in model_server_hosts() if host not in allowed]
+            effective["egress"] = egress
+        return effective
 
     def _connection_config(
         self,

@@ -79,7 +79,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.e2b._sdk import E2B_SDK_CONSTRAINT, require_e2b_sdk
 from nemo_gym.sandbox.providers.utils import require_shell_text
-from nemo_gym.utils.network_policy import allowlist_policy
+from nemo_gym.utils.network_policy import allowlist_policy, model_server_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -838,6 +838,11 @@ class E2BProvider:
             kwargs["network"] = {key: list(rules) for key, rules in self._create.network.items()}
         # A sandbox's own network policy overrides the provider-wide default.
         network_policy = (spec.provider_options or {}).get("network_policy")
+        if network_policy is None and not self._create.allow_internet_access and not self._create.network:
+            # The deny-all default still allows the model servers in the run's config, so a harness inside the
+            # sandbox reaches the model. An operator's own create.network is left as written.
+            if hosts := model_server_hosts():
+                network_policy = allowlist_policy(hosts)
         if network_policy is not None:
             if self._create.network and not self._warned_network_replaced:
                 self._warned_network_replaced = True

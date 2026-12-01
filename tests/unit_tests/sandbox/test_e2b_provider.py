@@ -1142,6 +1142,24 @@ class TestCreateAndLifecycle:
         assert handle.raw.create_kwargs["allow_internet_access"] is False
         assert handle.raw.create_kwargs["network"] == _NETWORK
 
+    async def test_the_deny_default_allows_the_model_servers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(e2b_provider, "model_server_hosts", lambda: ["10.0.0.7"])
+
+        default = await E2BProvider(create={"template": "base"}).create(_spec())
+        assert default.raw.create_kwargs["allow_internet_access"] is False
+        assert default.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": ["10.0.0.7"]}
+
+        # An operator's own create.network and an unrestricted deployment are left as written.
+        configured = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
+        assert configured.raw.create_kwargs["network"] == _NETWORK
+        unrestricted = await E2BProvider(create={"template": "base", "allow_internet_access": True}).create(_spec())
+        assert "network" not in unrestricted.raw.create_kwargs
+
+        # A sandbox's own policy is used as given.
+        own = {"defaultAction": "deny", "egress": []}
+        handle = await E2BProvider(create={"template": "base"}).create(_spec(provider_options={"network_policy": own}))
+        assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": []}
+
     async def test_extension_params_create_through_rest_api_then_connect(self) -> None:
         provider = E2BProvider(
             connection={"api_key": "secret-key", "api_url": "http://gw:8080", "request_timeout_s": 30.0},
