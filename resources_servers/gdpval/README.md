@@ -95,8 +95,24 @@ gdpval_resources_server:
 gdpval_stirrup_agent:
   responses_api_agents:
     stirrup_agent:
-      model_sidecar: {image: <image>}
+      model_sidecar: {image: <image>, upstream_base_url: <model endpoint the task sandbox reaches>}
 ```
+
+A sidecar that names `ports` needs a task sandbox that can reach it. On OpenSandbox the create is refused until the
+deployment declares that, which it does only where its sandboxes can connect to each other directly:
+
+```yaml
+sandbox:
+  opensandbox:
+    networking:
+      enabled: true
+```
+
+With a restricted policy on the task sandbox, OpenSandbox also needs `networking.rule_ports_enforced: true`, set only
+where the deployment's egress layer applies a rule's ports, and the model sidecar needs its own
+`provider_options.network_policy` for the upstream, because it does not inherit the task sandbox's. The
+[OpenSandbox sidecar requirements](../../fern/versions/latest/pages/infrastructure/sandbox/opensandbox.mdx#sidecars)
+explain each one.
 
 ## Office to PDF conversion
 
