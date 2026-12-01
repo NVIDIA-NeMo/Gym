@@ -476,6 +476,15 @@ def test_changed_file_marks_for_each_mark(content, changed, mark, bad):
         ("Ran `pytest tests/test_dates.py:12`; **Fix:** src/utils/dates.py:42.", "backticks", None, []),
         ("```\nparse_date() src/utils/dates.py:42\n```\nSee https://x.org/a/b/dates.py#L4.", "backticks", "bold", []),
         ("Ran `python -m pytest tests/test_dates.py::test_two_digit_years -q`.", "plain", "link", []),
+        # a fence that is not closed runs to the end of the message
+        ("The new check:\n```\nparse_date() src/utils/dates.py:42", "backticks", "bold", []),
+        # an indented line that continues a list item is prose, not a code block
+        (
+            "- Changed parse_date()\n\n    parse_date() src/utils/dates.py:42",
+            "backticks",
+            None,
+            ["the name parse_date() before src/utils/dates.py:42 is written in plain text, not in backticks"],
+        ),
     ],
 )
 def test_code_reference_marks_for_each_mark(content, name_mark, location_mark, bad):

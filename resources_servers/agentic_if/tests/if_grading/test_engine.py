@@ -568,6 +568,32 @@ def test_code_reference_marks_without_mark_parts_are_left_to_the_judge(parameter
     assert marked.status == "pass"
 
 
+@pytest.mark.parametrize(
+    "example",
+    [
+        "```\nparse_date() src/utils/dates.py:42\n```",
+        "> ```\n> parse_date() src/utils/dates.py:42\n> ```",
+        "    parse_date() src/utils/dates.py:42",
+    ],
+    ids=["fenced", "blockquoted_fence", "indented"],
+)
+def test_code_reference_marks_leave_code_blocks_to_the_judge_and_still_check_the_prose(example):
+    marks = {"name": "backticks", "location": "parens_backticks"}
+    rule = code_reference_rule(marks="code_reference", mark_parts=marks)
+    message = f"The new check reads:\n\n{example}\n\nIt is in `parse_date()` (`src/utils/dates.py:42`)."
+    judge = Judge()
+    assert engine.grade([rule], trace({"role": "assistant", "text": message}), judge=judge).checks[0].status == "pass"
+    assert len(judge.seen) == 1  # the code example is the judge's to grade
+    wrong = message + " Its caller is main() src/cli.py:7."
+    result = engine.grade([rule], trace({"role": "assistant", "text": wrong}), judge=judge).checks[0]
+    assert (result.status, result.explanation) == (
+        "fail",
+        "marks (checked by code): the location src/cli.py:7 is written in plain text, not in backticks inside "
+        "parentheses; the name main() before src/cli.py:7 is written in plain text, not in backticks",
+    )
+    assert len(judge.seen) == 1
+
+
 class PrefixJudge(Judge):
     """Passes the whole session but answers the prefix question with `prefix_status`."""
 

@@ -28,16 +28,18 @@ LIST_LINE = re.compile(r"\s*(?:[-*+•]|\d+[.)])\s+\S")
 INDENTED = re.compile(r"(?: {4,}|\t)\S")
 
 
-def strip_indented_code(text: str) -> str:
+def strip_indented_code(text: str, *, keep_length: bool = False) -> str:
     """the text without Markdown indented code blocks: lines indented by 4 spaces or a tab after a blank line (or at
-    the start), unless the line before the blank is a list item, whose indented lines continue the item"""
+    the start), unless the line before the blank is a list item, whose indented lines continue the item. With
+    keep_length, each line of such a block is blanked to spaces instead, so every position in the text holds."""
     lines, out, i = text.split("\n"), [], 0
     blank_before, after_list = True, False
     while i < len(lines):
         if blank_before and not after_list and INDENTED.match(lines[i]):
+            block = i
             while i < len(lines) and (INDENTED.match(lines[i]) or not lines[i].strip()):
                 i += 1
-            out.append("")
+            out += [" " * len(line) for line in lines[block:i]] if keep_length else [""]
             continue
         out.append(lines[i])
         if lines[i].strip():
@@ -179,6 +181,9 @@ ELEMENTS["md_any"] = (
 
 # Code a message shows: a fence line (also inside a quote), triple backticks around code within a line, or an HTML <pre>
 CODE_SHOWN = re.compile(r"(?m)^[ \t>]*(?:```|~~~)|```[^`\n]*[^`\s][^`\n]*```|<pre[ >]")
+# A fenced code block as FENCE_RE reads one, also inside a quote ("> ```", the fence line CODE_SHOWN finds), and up to
+# the end of the text when its fence is not closed
+FENCED_BLOCK = re.compile(r"(?ms)^[ \t>]*(`{3,}|~{3,})[^\n`]*\n.*?(?:^[ \t>]*\1[ \t]*$|\Z)")
 
 
 def code_block_found(text: str) -> str:
@@ -754,13 +759,15 @@ def code_reference_marks(text: str, *, name_mark: str | None = None, location_ma
     """[what is wrong] with the marks of the code references in one message. A reference here is a location of code
     (CODE_LOCATION) and the code name written right before it. name_mark: plain, backticks, double_backticks, bold,
     html_code or italic around that name. location_mark: parens_backticks, bold, brackets, parens, parens_link or link
-    (the location is the target of a link whose text is in backticks) around the location. A location inside a fenced
-    code block, a web address, a markup tag, or a command or snippet in backticks is not graded here."""
+    (the location is the target of a link whose text is in backticks) around the location. A location inside a code
+    block (fenced, also inside a quote, or indented, as any_code_block finds them), a web address, a markup tag, or a
+    command or snippet in backticks is not graded here."""
     if name_mark is not None and name_mark not in NAME_BEFORE.groupindex:
         raise ValueError("code reference marks: unknown name mark %r" % (name_mark,))
     if location_mark is not None and location_mark not in LOCATION_WRAPS:
         raise ValueError("code reference marks: unknown location mark %r" % (location_mark,))
-    t, sp = _marked_text(text)
+    # the code blocks are blanked in place, so positions hold; a code example is the judge's to grade
+    t, sp = _marked_text(strip_indented_code(FENCED_BLOCK.sub(_blank, text or ""), keep_length=True))
     bad, found = [], []
     for m in CODE_LOCATION.finditer(t):
         s, e = m.start(), m.end()
