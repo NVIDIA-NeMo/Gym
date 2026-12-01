@@ -141,8 +141,9 @@ Raw `--env`/`--env-file` extra arguments are also rejected on both paths. Set wo
 `SandboxSpec.env` is retained. These guards do not establish deployment isolation.
 
 Tool calls within one rollout run serially under its session lock. Verification waits for the active
-call; a close ends it, so an abandoned episode frees its sandbox without waiting for the bridge deadline. `tool_call_timeout_s` is a fresh per-call bridge/provider budget (1860 s by default);
-cancellation cleanup can add delay, and the sandbox's remaining TTL can expire earlier. Different
+call; a close ends it, so an abandoned episode frees its sandbox without waiting for the bridge deadline.
+`tool_call_timeout_s` is a fresh per-call bridge/provider budget (1860 s by default); cancellation cleanup
+can add delay, and the sandbox's remaining TTL can expire earlier. Different
 rollouts can run concurrently.
 The [pinned upstream evaluation driver](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/run_eval.py#L344-L345)
 uses a default 1800 s per-task request deadline and records timeout as an `ERROR` response. This resources

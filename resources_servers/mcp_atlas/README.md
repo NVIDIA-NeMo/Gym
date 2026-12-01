@@ -25,8 +25,9 @@ at revision `8c563b55`) with the servers of the upstream agent-environment image
 - **Concurrency.** Tool calls within one rollout are serialized under its session lock. Verification waits
   for the active call; a close or a retirement ends it instead (the model-visible result is an error and the
   rollout is masked), so an abandoned episode frees its sandbox without waiting for the bridge deadline. A
-  close naming another episode than the one that seeded the session is refused with HTTP 409. `tool_call_timeout_s` is a fresh per-call
-  bridge/provider budget (1860 s by default); cancellation cleanup can add delay, and the sandbox's
+  close naming another episode than the one that seeded the session is refused with HTTP 409.
+  `tool_call_timeout_s` is a fresh per-call bridge/provider budget (1860 s by default); cancellation
+  cleanup can add delay, and the sandbox's
   remaining TTL can expire earlier. Different rollouts can run concurrently.
 - **Answer.** The final answer is the last assistant message with non-empty text.
 - **Judge.** Each ground-truth claim is judged on its own against the final answer only, with upstream's
