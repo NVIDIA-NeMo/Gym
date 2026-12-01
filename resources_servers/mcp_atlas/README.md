@@ -168,7 +168,12 @@ An evaluated Python tool must be unable to reach other rollouts or the NeMo Gym 
    `nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml` and selects its named `sandbox` block.
    Provider credentials stay in the host client. Validate image architecture, user permissions, `/root`
    tool/config access and writable private `/tmp` on the actual deployment before using this path.
-2. Supply an operator-reviewed `sandbox_options.network_policy` with explicit `defaultAction: deny`.
+2. Declare that the deployment enforces network policies, `networking.enforces_network_policy: true` in the
+   OpenSandbox provider block, once that is verified. Without the declaration the server refuses to start
+   for scoring, before any sandbox is allocated: a policy the provider does not enforce is not a boundary
+   between evaluated programs, other rollouts and Gym's control endpoints. Only
+   `sandbox_development_mode: true` runs without it, and such runs must not produce scores.
+   Supply an operator-reviewed `sandbox_options.network_policy` with explicit `defaultAction: deny`.
    The server rejects policy fields the installed SDK silently drops or changes, including unsupported
    port restrictions. Configure the full policy through `mcp_atlas_sandbox_options`; no external-service
    allowlist is invented here. Required task services and bootstrap hosts must work under the same policy.

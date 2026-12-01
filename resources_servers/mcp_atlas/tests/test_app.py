@@ -45,6 +45,10 @@ APPTAINER_PROVIDER = {
 }
 
 
+# A deployment whose operator declares that network policies are enforced; scoring requires the declaration.
+ENFORCING_NETWORK = {"networking": {"enforces_network_policy": True}}
+ENFORCING_OPENSANDBOX = {"opensandbox": ENFORCING_NETWORK}
+
 TOOLS = ["calculator_calculate", "github_get_repository", "met-museum_get-museum-object"]
 META = {
     "task_id": "t1",
@@ -161,10 +165,52 @@ def test_opensandbox_requires_an_explicit_default_deny_policy(options: dict) -> 
             "",
             judge_client(),
             sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
-            sandbox_provider={"opensandbox": {}},
+            sandbox_provider=ENFORCING_OPENSANDBOX,
             sandbox_options=options,
             sandbox_development_mode=False,
         )
+
+
+@pytest.mark.parametrize("networking", [None, {}, {"enforces_network_policy": False}])
+def test_opensandbox_scoring_requires_a_deployment_that_declares_network_enforcement(
+    monkeypatch: pytest.MonkeyPatch, networking: dict | None
+) -> None:
+    """A default-deny policy the SDK preserves is a request; without declared enforcement it is not a boundary."""
+    pool_factory = MagicMock()
+    monkeypatch.setattr("resources_servers.mcp_atlas.backends.scale_live.SandboxPool", pool_factory)
+    provider = {"opensandbox": {} if networking is None else {"networking": networking}}
+    options = {"network_policy": {"defaultAction": "deny", "egress": []}}
+    with pytest.raises(ValueError, match="requires a deployment that enforces network policies"):
+        make_server(
+            "",
+            judge_client(),
+            sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
+            sandbox_provider=provider,
+            sandbox_options=options,
+            sandbox_development_mode=False,
+        )
+    pool_factory.assert_not_called()
+    # Explicit development mode keeps the transport usable for runs that must not produce scores.
+    server = make_server(
+        "",
+        judge_client(),
+        sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
+        sandbox_provider=provider,
+        sandbox_options=options,
+        sandbox_development_mode=True,
+    )
+    assert server._backend.provenance(None)["development_mode"] is True
+    # With the declaration, the same policy is passed through unchanged.
+    pool_factory.reset_mock()
+    make_server(
+        "",
+        judge_client(),
+        sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
+        sandbox_provider=ENFORCING_OPENSANDBOX,
+        sandbox_options=options,
+        sandbox_development_mode=False,
+    )
+    assert pool_factory.call_args.kwargs["sandbox_options"] == options
 
 
 def test_opensandbox_rejects_a_local_sif(tmp_path) -> None:
@@ -175,7 +221,7 @@ def test_opensandbox_rejects_a_local_sif(tmp_path) -> None:
             "",
             judge_client(),
             sandbox_image=str(image),
-            sandbox_provider={"opensandbox": {}},
+            sandbox_provider=ENFORCING_OPENSANDBOX,
             sandbox_options={"network_policy": {"defaultAction": "deny", "egress": []}},
         )
 
@@ -189,7 +235,7 @@ def test_opensandbox_rejects_domain_port_restrictions_before_pool_creation(monke
         "",
         judge_client(),
         sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
-        sandbox_provider={"opensandbox": {}},
+        sandbox_provider=ENFORCING_OPENSANDBOX,
         sandbox_options=options,
         sandbox_development_mode=False,
     )
@@ -204,7 +250,7 @@ def test_opensandbox_rejects_domain_port_restrictions_before_pool_creation(monke
             "",
             judge_client(),
             sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
-            sandbox_provider={"opensandbox": {}},
+            sandbox_provider=ENFORCING_OPENSANDBOX,
             sandbox_options={
                 "network_policy": {
                     "defaultAction": "deny",
@@ -236,7 +282,7 @@ def test_opensandbox_rejects_policy_fields_the_sdk_silently_discards(
             "",
             judge_client(),
             sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
-            sandbox_provider={"opensandbox": {}},
+            sandbox_provider=ENFORCING_OPENSANDBOX,
             sandbox_options={"network_policy": policy},
             sandbox_development_mode=False,
         )
@@ -251,7 +297,10 @@ def test_opensandbox_resolves_provider_and_keeps_control_credentials_host_side(m
     monkeypatch.setenv("INFERENCE_API_KEY", "model-only")
     monkeypatch.setenv("NVAUTH_TOKEN", "host-only")
     client = judge_client()
-    block = {"opensandbox": {"connection": {"api_key": "provider-only"}}, "default_metadata": {"team": "atlas"}}
+    block = {
+        "opensandbox": {"connection": {"api_key": "provider-only"}, **ENFORCING_NETWORK},
+        "default_metadata": {"team": "atlas"},
+    }
     client.global_config_dict = {"sandbox": block}
     options = {"network_policy": {"defaultAction": "deny", "egress": []}}
     server = make_server(
@@ -286,7 +335,7 @@ async def test_resolved_provider_stages_cache_defaults_and_preserves_file_overri
     before = dict(requested_files) if requested_files is not None else None
     overrides = {} if files_mode == "omitted" else {"sandbox_files": requested_files}
     client = judge_client()
-    provider = APPTAINER_PROVIDER if provider_name == "apptainer" else {provider_name: {}}
+    provider = APPTAINER_PROVIDER if provider_name == "apptainer" else {provider_name: ENFORCING_NETWORK}
     client.global_config_dict = {"runtime": provider}
     image = "ghcr.io/scaleapi/mcp-atlas:1.2.7"
     options = {"network_policy": {"defaultAction": "deny", "egress": []}}

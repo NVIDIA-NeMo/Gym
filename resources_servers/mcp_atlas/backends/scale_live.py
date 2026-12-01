@@ -21,7 +21,12 @@ from typing import Any, ClassVar
 
 from aiohttp import ClientError
 
-from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import (
+    get_provider_class,
+    provider_capabilities,
+    resolve_provider_config,
+    resolve_provider_metadata,
+)
 
 
 try:
@@ -166,6 +171,16 @@ class ScaleLiveBackend(MCPAtlasBackend):
         elif self.provider_name == "opensandbox":
             if os.path.isabs(config.sandbox_image) or config.sandbox_image.endswith(".sif"):
                 raise ValueError("OpenSandbox sandbox_image must be an OCI image reference, not a local SIF")
+            # A serialized policy is a request, not enforcement. Scoring needs a deployment whose provider declares
+            # that it enforces network restrictions, or evaluated programs could reach other rollouts and Gym's
+            # control endpoints; refuse before any sandbox is allocated.
+            capabilities = provider_capabilities(get_provider_class("opensandbox"), config=provider["opensandbox"])
+            if not config.sandbox_development_mode and set(capabilities.network_rules) <= {"inherit"}:
+                raise ValueError(
+                    "MCP-Atlas scoring on OpenSandbox requires a deployment that enforces network policies: set "
+                    "networking.enforces_network_policy: true on the provider once that is verified, or "
+                    "sandbox_development_mode=true for runs that must not produce scores"
+                )
             policy = config.sandbox_options.get("network_policy")
             if not isinstance(policy, dict) or policy.get("defaultAction") != "deny":
                 raise ValueError(

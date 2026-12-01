@@ -243,6 +243,7 @@ def test_provider_setup_credential_route_is_rejected_by_real_resources_startup(n
     provider = {
         "opensandbox": {
             "connection": {"api_key": "fake host identity"},
+            "networking": {"enforces_network_policy": True},
             "setup": {"env": {name: "fake provider inherited sentinel"}},
         }
     }
