@@ -600,44 +600,17 @@ async def test_cleanup_cannot_discard_a_new_cancellation_suppressed_by_its_hook(
     agent._close_agent_session_state.assert_awaited_once()
 
 
-async def test_pending_auxiliary_cleanup_retains_session_for_a_fresh_close(agent):
+async def test_an_unconfirmed_close_is_final_and_releases_the_session(agent):
     seed = _seed()
     await agent.seed_agent_session(SimpleNamespace(session={}), seed)
-    state = agent._require_agent_session(seed.agent_session_id)
-    pending = AgentCloseSessionResponse(
-        agent_session_id=seed.agent_session_id, cleanup_confirmed=False, cleanup_pending=True
-    )
-    confirmed = AgentCloseSessionResponse(agent_session_id=seed.agent_session_id, cleanup_confirmed=True)
-    agent._close_agent_session_state.side_effect = [pending, confirmed]
+    unconfirmed = AgentCloseSessionResponse(agent_session_id=seed.agent_session_id, cleanup_confirmed=False)
+    agent._close_agent_session_state.side_effect = [unconfirmed]
     request = SimpleNamespace(session={})
 
     first = await agent.close_agent_session(request, _close(seed))
-    assert first.cleanup_pending and first.cleanup_confirmed is False
-    assert agent._session_records[seed.agent_session_id].state is state
-    with pytest.raises(HTTPException, match="closing"):
-        agent._require_agent_session(seed.agent_session_id)
 
-    second = await agent.close_agent_session(request, _close(seed))
-    assert second.cleanup_confirmed and not second.cleanup_pending
+    # A failed auxiliary stop is on the receipt. The agent does not hold the session for a retry.
+    assert first.cleanup_confirmed is False
     assert agent._session_records[seed.agent_session_id].state is None
-    assert await agent.close_agent_session(request, _close(seed)) == second
-    assert agent._close_agent_session_state.await_count == 2
-
-
-def test_normal_close_route_omits_the_new_false_field_for_strict_readers(agent):
-    from fastapi.testclient import TestClient
-
-    seed = _seed()
-    with TestClient(agent.setup_webserver()) as client:
-        created = client.post("/v1/agent_sessions", json=seed.model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        closed = client.post("/v1/agent_sessions/close", json=_close(seed).model_dump(mode="json"))
-        assert closed.status_code == 200, closed.text
-        assert "cleanup_pending" not in closed.json()
-        assert closed.json()["agent_session_id"] == seed.agent_session_id
-
-
-@pytest.mark.parametrize("confirmed", [None, True])
-def test_pending_cleanup_requires_an_explicit_unconfirmed_receipt(confirmed):
-    with pytest.raises(ValidationError, match="cleanup_pending requires cleanup_confirmed=false"):
-        AgentCloseSessionResponse(agent_session_id="s", cleanup_pending=True, cleanup_confirmed=confirmed)
+    assert await agent.close_agent_session(request, _close(seed)) == first
+    agent._close_agent_session_state.assert_awaited_once()

@@ -40,8 +40,9 @@ class ModelSidecarConfig(BaseModel):
     """A preinstalled Gym model server in a sandbox-owned container."""
 
     image: str = Field(min_length=1)
-    # A task-sandbox route provisioned independently from the framework's model endpoint.
-    upstream_base_url: str | None = None
+    # The task sandbox's own route to the model, provisioned independently from the framework's model endpoint.
+    # The network authorizes it. Task code can read the sidecar, so the host's key and headers never go there.
+    upstream_base_url: str = Field(min_length=1)
     name: str = "gym-model"
     python: str = "python"
     remote_dir: str = "/tmp/nemo-gym-model"
@@ -62,18 +63,15 @@ class ModelSidecarConfig(BaseModel):
             raise ValueError("remote_dir must be an absolute normalized sandbox path")
         if self.port == self.registry_port:
             raise ValueError("model and registry must use different ports")
-        if self.upstream_base_url is not None:
-            url = urlsplit(self.upstream_base_url)
-            if (
-                url.scheme not in ("http", "https")
-                or not url.hostname
-                or url.username is not None
-                or url.query
-                or url.fragment
-            ):
-                raise ValueError(
-                    "upstream_base_url must be an HTTP(S) endpoint without credentials, query or fragment"
-                )
+        url = urlsplit(self.upstream_base_url)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("upstream_base_url must be an HTTP(S) endpoint without credentials, query or fragment")
         return self
 
     def sidecars(self) -> list[SandboxSidecarSpec]:
@@ -120,13 +118,12 @@ def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarCo
         raise ValueError("resolved policy_model.responses_api_models.vllm_model must be a mapping")
     if "${" in json.dumps(model):
         raise ValueError("model config must be resolved before staging")
-    if config.upstream_base_url is not None:
-        if model.get("endpoint_file") or model.get("generation_cut_control_url"):
-            raise ValueError(
-                "model_sidecar requires a static upstream without an endpoint file or generation-cut control URL"
-            )
-        # The task route uses network authorization. Do not stage the framework endpoint's key or headers.
-        model.update(base_url=config.upstream_base_url, api_key="gym", default_headers={})
+    if model.get("endpoint_file") or model.get("generation_cut_control_url"):
+        raise ValueError(
+            "model_sidecar requires a static upstream without an endpoint file or generation-cut control URL"
+        )
+    # The task route uses network authorization. The framework endpoint's key and headers never reach the stage.
+    model.update(base_url=config.upstream_base_url, api_key="gym", default_headers={})
     model.update(
         host="0.0.0.0",
         port=config.port,
@@ -195,7 +192,7 @@ def _check_exec(result: SandboxExecResult, operation: str) -> None:
 
 @dataclass
 class ModelSidecar:
-    """A ready model listener owned by an agent session."""
+    """A model listener owned by an agent session; ready once ``start_model_sidecar`` returns it."""
 
     _origin: str
     registry_port: int
@@ -252,12 +249,21 @@ class ModelSidecar:
             raise ModelSidecarError("The model URL carries no rollout segment to forward to the sidecar")
         return f"{self._origin}{path[start:]}"
 
+    @property
+    def stopped(self) -> bool:
+        """Whether the sidecar process was seen to exit, whatever its status. Its supervisor reaps the model first."""
+        run = self._run
+        return (
+            run is not None
+            and run.done()
+            and not run.cancelled()
+            and run.exception() is None
+            and run.result().error_type is None
+        )
+
     async def shutdown(self) -> None:
         """Confirm sidecar shutdown once while the sandbox is still reachable."""
-        if self._shutdown_task is None or (
-            self._shutdown_task.done()
-            and (self._shutdown_task.cancelled() or self._shutdown_task.exception() is not None)
-        ):
+        if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(self._stop())
         await asyncio.shield(self._shutdown_task)
 
@@ -268,10 +274,13 @@ async def start_model_sidecar(
     config: ModelSidecarConfig,
     *,
     rollout_id: str,
+    on_launch: Callable[[ModelSidecar], None] | None = None,
 ) -> ModelSidecar:
     """Stage a model-only config and wait for its model server and registry.
 
-    An unsuccessful start requests shutdown before returning control to the caller.
+    ``on_launch`` receives the sidecar just before its process starts. An unsuccessful start requests the sidecar's
+    shutdown before returning control to the caller, so a caller holding the sidecar learns from ``shutdown`` and
+    ``stopped`` whether that stop reached the process.
     """
     if not _ID.fullmatch(rollout_id):
         raise ValueError("rollout_id must be a valid Gym correlation key")
@@ -284,7 +293,6 @@ async def start_model_sidecar(
     capture = _capture_config(resolved_config)
     host_store = CaptureStore(capture.model_call_capture_dir) if capture.observability_enabled else None
     serving = False
-    capture_exported = False
     process_exited = False
 
     async def quiesce() -> None:
@@ -300,9 +308,8 @@ async def start_model_sidecar(
             if run is not None:
                 if run.done() and not run.cancelled():
                     run.exception()
-                elif not serving:
-                    # Failed startup has no returned session to retry cleanup. A ready session keeps
-                    # its exec waiter so a later stop can still confirm the remote process's exit.
+                else:
+                    # This only releases the exec waiter. A lost stop request leaves a quiescence gap.
                     run.cancel()
 
     async def export_capture(*, incomplete: bool = False) -> None:
@@ -347,18 +354,16 @@ async def start_model_sidecar(
                 await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
 
     async def stop() -> None:
-        nonlocal capture_exported
         quiesce_error: BaseException | None = None
         try:
             await quiesce()
         except BaseException as error:
             quiesce_error = error
         try:
-            if serving and host_store is not None and not capture_exported:
+            if serving and host_store is not None:
                 if process_exited:
                     # Export once the supervisor has stopped accepting calls, including a failed process exit.
                     await export_capture(incomplete=quiesce_error is not None)
-                    capture_exported = True
                 else:
                     await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
         except BaseException:
@@ -373,6 +378,7 @@ async def start_model_sidecar(
         if quiesce_error is not None:
             raise quiesce_error
 
+    handle = ModelSidecar(origin, config.registry_port, rollout_id, stop)
     ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     marker = f"{_READY} {token}"
     pending = ""
@@ -390,7 +396,7 @@ async def start_model_sidecar(
                 config.python, "-c", _PREPARE, config.remote_dir, timeout_s=config.start_timeout_s
             )
             _check_exec(result, "prepare")
-            # The stage contains credentials. Use the container's file transfer, not the exec argv.
+            # The stage holds the resolved model settings. Use the container's file transfer, not the exec argv.
             with TemporaryDirectory(prefix="nemo-gym-model-sidecar-") as local:
                 staged_path = Path(local) / "config.json"
                 staged_path.write_text(json.dumps(staged))
@@ -424,15 +430,20 @@ async def start_model_sidecar(
                 process_exited = result.error_type is None
                 return result
 
-            run = asyncio.create_task(observe_process())
+            if on_launch is not None:
+                on_launch(handle)
+            run = handle._run = asyncio.create_task(observe_process())
             await asyncio.wait({run, ready}, return_when=asyncio.FIRST_COMPLETED)
             if run.done():
                 _check_exec(run.result(), "startup")
                 raise ModelSidecarError("Model sidecar exited before readiness")
             serving = True
-            return ModelSidecar(origin, config.registry_port, rollout_id, stop, _run=run)
+            return handle
     except BaseException:
-        cleanup = asyncio.create_task(stop())
+        # The stop runs once, as the sidecar's shutdown, whose outcome a caller holding the sidecar reads.
+        if handle._shutdown_task is None:
+            handle._shutdown_task = asyncio.create_task(stop())
+        cleanup = handle._shutdown_task
         # The caller may release the sandbox as soon as this method returns or raises.
         while not cleanup.done():
             try:

@@ -427,6 +427,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                     global_config,
                     self.config.model_sidecar,
                     rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
                 )
         except BaseException as error:
             try:
@@ -435,6 +436,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 LOG.exception(
                     "Could not clean failed mini-SWE setup %s; retaining it for close", body.agent_session_id
                 )
+                raise AgentSessionSetupError(state, error=error) from error
+            if not state.session.cleanup_confirmed:
+                # A cleanup left unconfirmed, such as a model sidecar's stop, stays for the close to report.
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
@@ -499,7 +503,6 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
             cleanup_confirmed=state.session.cleanup_confirmed,
-            cleanup_pending=state.session.cleanup_pending,
         )
 
     @staticmethod

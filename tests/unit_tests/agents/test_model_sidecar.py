@@ -18,6 +18,7 @@ import psutil
 import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.agents.utils import model_sidecar
 from nemo_gym.agents.utils.model_sidecar import (
@@ -48,7 +49,7 @@ def test_resolved_sampling_is_preserved():
         "endpoint_connection_retries": 4,
     }
     source = {"policy_model": {"responses_api_models": {"vllm_model": model}}, "agent": {"unused": True}}
-    config = ModelSidecarConfig(image="local-only")
+    config = ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1")
     result = model_only_config(source, config)
     assert set(result) == {"head_server", "policy_model"}
     actual = result["policy_model"]["responses_api_models"]["vllm_model"]
@@ -92,22 +93,27 @@ def test_task_endpoint_replaces_framework_auth_without_replacing_sampling():
     assert resolved.policy_model.responses_api_models.vllm_model.api_key == "synthetic-framework-key"
 
 
+def test_a_sidecar_without_its_own_upstream_route_is_refused_before_anything_is_staged():
+    # Task code can read the sidecar, so the host's endpoint, key and headers are never the default.
+    with pytest.raises(ValidationError, match="upstream_base_url"):
+        ModelSidecarConfig(image="test/gym:sidecar")
+
+
 def test_reject_unresolved_config():
     with pytest.raises(ValueError, match="resolved"):
         model_only_config(
             {"policy_model": {"responses_api_models": {"vllm_model": {"model": "${name}"}}}},
-            ModelSidecarConfig(image="local-only"),
+            ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1"),
         )
 
 
 class LocalSidecarSandbox:
     """Run provider execs as local subprocesses with a separate capture directory."""
 
-    def __init__(self, *, config, hold_readiness=False, lose_observation=False, drop_first_stop=False):
+    def __init__(self, *, config, hold_readiness=False, lose_observation=False):
         self.config = config
         self.hold_readiness = hold_readiness
         self.lose_observation = lose_observation
-        self.drop_first_stop = drop_first_stop
         self.drop_stream = asyncio.Event()
         self.observation_lost = asyncio.Event()
         self.process_waiter = None
@@ -134,9 +140,6 @@ class LocalSidecarSandbox:
         shutil.copyfile(remote, local)
 
     async def sidecar_exec(self, handle, sidecar, argv, *, timeout_s, on_stdout=None):
-        if model_sidecar._STOP in argv and self.drop_first_stop:
-            self.drop_first_stop = False
-            raise ConnectionError("stop request was not delivered")
         if on_stdout is not None and self.lose_observation:
             self.lose_observation = False
             self.process_waiter = asyncio.create_task(
@@ -195,6 +198,8 @@ class LocalSidecarSandbox:
 def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=12, max_lifetime_s=120):
     return ModelSidecarConfig(
         image="preinstalled-test-image",
+        # Only the tests that call the model point this at their fake upstream.
+        upstream_base_url="http://127.0.0.1:1/v1",
         python=sys.executable,
         remote_dir=str(tmp_path / "runtime"),
         port=unused_tcp_port_factory(),
@@ -305,17 +310,26 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     model = {
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
+        "api_key": "fake-test-secret",
         "return_token_id_information": False,
         "uses_reasoning_parser": False,
     }
-    if failure != "invalid-config":
-        model["api_key"] = "fake-test-secret"
+    if failure == "invalid-config":
+        # The sidecar sets its own key, so the server refuses a model without a name instead.
+        del model["model"]
+    held = []
+
+    def hold(sidecar):
+        assert sandbox.launch is None, "the caller must hold the sidecar before its process starts"
+        held.append(sidecar)
+
     task = asyncio.create_task(
         start_model_sidecar(
             sandbox,
             {"policy_model": {"responses_api_models": {"vllm_model": model}}},
             config,
             rollout_id="ep",
+            on_launch=hold,
         )
     )
     if failure == "cancelled-start":
@@ -335,6 +349,12 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     assert sandbox.launch.returncode is not None, sandbox.results
     assert sandbox.child is not None and not sandbox.child.is_running()
     assert not list((tmp_path / "runtime").glob("*/config.json"))
+    # The caller held the sidecar through the failed start and saw its process exit.
+    (sidecar,) = held
+    assert sidecar.stopped
+    if failure == "readiness-timeout":
+        # Its shutdown reports the stop the failed start sent, which reached the server: it exited cleanly.
+        await sidecar.shutdown()
 
 
 @pytest.mark.parametrize("force_shutdown", [False, True], ids=["graceful", "forced"])
@@ -391,6 +411,8 @@ async def test_forced_model_shutdown_is_reported(tmp_path, unused_tcp_port_facto
         await runtime.shutdown()
     assert not sandbox.child.is_running()
     assert sandbox.launch.returncode == 1
+    # The exit was seen, so a session counts the sidecar as stopped and keeps the status as a diagnosis.
+    assert runtime.stopped
 
 
 @pytest.mark.asyncio
@@ -426,6 +448,7 @@ async def test_expired_lifetime_is_reported_at_shutdown_not_as_a_clean_stop(
     assert failure.value.failure_kind == MODEL_TRANSPORT_ERROR
     with pytest.raises(ModelSidecarError, match="shutdown failed"):
         await runtime.shutdown()
+    assert runtime.stopped
 
 
 def test_local_url_keeps_every_segment_the_activation_carries():
@@ -455,9 +478,9 @@ def test_local_url_keeps_every_segment_the_activation_carries():
         "forced",
         "slow-disk",
         "cancel-export",
+        "failed-fsync",
         "marker-failure",
         "lost-observation",
-        "lost-observation-failed-stop",
     ],
 )
 async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
@@ -496,9 +519,8 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
         "observability_enabled": True,
         "model_call_capture_dir": str(capture_dir),
     }
-    lost = shutdown.startswith("lost-observation")
-    failed_stop = shutdown == "lost-observation-failed-stop"
-    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost, drop_first_stop=failed_stop)
+    lost = shutdown == "lost-observation"
+    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost)
     runtime = None
     try:
         runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep.2")
@@ -534,13 +556,6 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
             activation = asyncio.create_task(harness())
             await runtime.wait_for_activation(activation)
             assert (await activation).stdout == "settled answer"
-        if failed_stop:
-            with pytest.raises(ConnectionError, match="not delivered"):
-                await runtime.shutdown()
-            async with aiohttp.ClientSession() as client:
-                async with client.post(f"{runtime.local_url(host_url + '/v1')}/responses", json=body) as response:
-                    assert response.status == 200, await response.text()
-            assert not CaptureStore(capture_dir, create=False).read("ep.2")
     finally:
         try:
             if runtime is not None:
@@ -586,17 +601,26 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
                     finally:
                         released.set()
                         await asyncio.gather(close, return_exceptions=True)
+                elif shutdown == "failed-fsync":
+
+                    def failed_fsync(fd):
+                        raise OSError("synthetic fsync failure")
+
+                    monkeypatch.setattr(model_sidecar.os, "fsync", failed_fsync)
+                    # The stop runs once, so a second close cannot import the same calls again.
+                    for _ in range(2):
+                        with pytest.raises(OSError, match="synthetic fsync failure"):
+                            await runtime.shutdown()
                 else:
                     await runtime.shutdown()
                     if sandbox.process_waiter is not None:
                         await asyncio.wait_for(asyncio.shield(sandbox.process_waiter), 5)
-                    await runtime.shutdown()
         finally:
             await runner.cleanup()
 
     store = CaptureStore(capture_dir, create=False)
-    assert len(store.read("ep.2")) == activations + int(failed_stop)
-    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export"} or failed_stop)
+    assert len(store.read("ep.2")) == activations
+    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export", "failed-fsync"})
     assert sandbox.launch.returncode == int(shutdown in {"forced", "marker-failure"}), sandbox.results
 
 
@@ -609,55 +633,6 @@ COMPLETION = {
     "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
     "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
 }
-
-
-@pytest.mark.asyncio
-async def test_failed_stop_request_keeps_live_waiter_for_a_real_shutdown_retry(tmp_path, unused_tcp_port_factory):
-    class UndeliveredStopSandbox(LocalSidecarSandbox):
-        stop_calls = 0
-
-        async def sidecar_exec(self, handle, sidecar, argv, **kwargs):
-            if model_sidecar._STOP in argv:
-                self.stop_calls += 1
-                if self.stop_calls == 1:
-                    raise ConnectionError("stop request was not delivered")
-            return await super().sidecar_exec(handle, sidecar, argv, **kwargs)
-
-    config = _local_config(tmp_path, unused_tcp_port_factory)
-    sandbox = UndeliveredStopSandbox(config=config)
-    resolved = {
-        "policy_model": {
-            "responses_api_models": {
-                "vllm_model": {
-                    "model": "fake",
-                    "base_url": "http://127.0.0.1:1/v1",
-                    "api_key": "gym",
-                    "uses_reasoning_parser": False,
-                    "return_token_id_information": False,
-                }
-            }
-        }
-    }
-    runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep")
-    try:
-        with pytest.raises(ConnectionError, match="not delivered"):
-            await asyncio.gather(runtime.shutdown(), runtime.shutdown())
-        assert sandbox.stop_calls == 1
-        assert not runtime._run.done()
-        assert sandbox.child.is_running()
-        async with aiohttp.ClientSession() as client:
-            async with client.get(f"http://127.0.0.1:{config.port}/readyz") as response:
-                assert response.status == 200
-        await asyncio.gather(runtime.shutdown(), runtime.shutdown())
-        await runtime.shutdown()
-        assert sandbox.stop_calls == 2
-        assert sandbox.launch.returncode == 0
-        assert not sandbox.child.is_running()
-        for port in (config.port, runtime.registry_port):
-            with socket.socket() as probe:
-                assert probe.connect_ex(("127.0.0.1", port)) != 0
-    finally:
-        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
