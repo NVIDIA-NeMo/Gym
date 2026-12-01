@@ -121,19 +121,62 @@ def _messages_text(response: Any) -> str | None:
     return "".join(parts) or None
 
 
-def _normalize_compaction_output(text: str) -> str:
-    normalized = re.sub(r"<analysis>[\s\S]*?</analysis>", "", text, count=1)
-    summary = re.search(r"<summary>([\s\S]*?)</summary>", normalized)
-    if summary is not None:
-        normalized = (
-            normalized[: summary.start()] + f"Summary:\n{summary.group(1).strip()}" + normalized[summary.end() :]
-        )
-    return re.sub(r"\n\n+", "\n\n", normalized).strip()
+_JS_TRIM_CHARS = (
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _expand_compaction_summary(prefix: str, summary: str, suffix: str, max_length: int) -> str | None:
+    # Claude Code 2.1.108 uses a JavaScript replacement string with no capture groups.
+    substitutions = {"$$": "$", "$&": f"<summary>{summary}</summary>", "$`": prefix, "$'": suffix}
+    newline_runs = re.compile(r"\n\n+")
+    substitutions = {token: newline_runs.sub("\n\n", value) for token, value in substitutions.items()}
+    body = re.split(r"(\$[$&`'])", summary.strip(_JS_TRIM_CHARS))
+
+    # Trim the global edges before bounding the join. Cache the stripped replacements
+    # so that repeated whitespace-only pieces also take linear time.
+    ending = suffix.rstrip(_JS_TRIM_CHARS)
+    if not ending:
+        stripped = {token: value.rstrip(_JS_TRIM_CHARS) for token, value in substitutions.items()}
+        while body and not ending:
+            part = body.pop()
+            ending = stripped.get(part, part.rstrip(_JS_TRIM_CHARS))
+    label = "Summary:\n" if body or ending else "Summary:"
+    chunks = [newline_runs.sub("\n\n", prefix.lstrip(_JS_TRIM_CHARS)), label]
+    chunks.extend(substitutions.get(part, newline_runs.sub("\n\n", part)) for part in body)
+    chunks.append(newline_runs.sub("\n\n", ending))
+
+    # Each join can remove at most two newlines. Reject impossible matches before
+    # materializing an expansion that could grow quadratically in the helper output.
+    if sum(map(len, chunks)) > max_length + 2 * (len(chunks) - 1):
+        return None
+    return newline_runs.sub("\n\n", "".join(chunks))
+
+
+def _normalize_compaction_output(text: str, *, max_expanded_length: int | None = None) -> str | None:
+    before_analysis, _, analysis = text.partition("<analysis>")
+    _, analysis_close, after_analysis = analysis.partition("</analysis>")
+    normalized = before_analysis + after_analysis if analysis_close else text
+    prefix, _, summary_text = normalized.partition("<summary>")
+    summary, summary_close, suffix = summary_text.partition("</summary>")
+    if summary_close:
+        if max_expanded_length is not None:
+            return _expand_compaction_summary(prefix, summary, suffix, max_expanded_length)
+        normalized = f"{prefix}Summary:\n{summary.strip()}{suffix}"
+    trim_chars = _JS_TRIM_CHARS if max_expanded_length is not None else None
+    return re.sub(r"\n\n+", "\n\n", normalized).strip(trim_chars)
 
 
 def _matches_compaction_summary(summary: str, model_output: str) -> bool:
-    expected = _COMPACTION_SUMMARY_PREFIX + _normalize_compaction_output(model_output)
-    return summary.startswith(expected) and _COMPACTION_SUFFIX_RE.fullmatch(summary[len(expected) :]) is not None
+    for limit in (None, len(summary)):
+        normalized = _normalize_compaction_output(model_output, max_expanded_length=limit)
+        if normalized is None:
+            return False
+        expected = _COMPACTION_SUMMARY_PREFIX + normalized
+        if summary.startswith(expected) and _COMPACTION_SUFFIX_RE.fullmatch(summary[len(expected) :]) is not None:
+            return True
+    return False
 
 
 def _is_compaction_summary(event: dict[str, Any]) -> bool:
@@ -772,8 +815,6 @@ def associate_claude_code_compaction_calls(
                 and (call.model_call_id is not None or (call.model_ref is not None and call.response_id is not None))
                 and (not model_refs or call.model_ref in model_refs)
                 and _is_compaction_request(call.request)
-                and (response_text := _messages_text(call.response)) is not None
-                and _matches_compaction_summary(compaction.summary, response_text)
                 and (
                     compaction.before_model_call is None
                     or (before_index is not None and call.call_index > before_index)
@@ -781,6 +822,8 @@ def associate_claude_code_compaction_calls(
                 and (
                     compaction.after_model_call is None or (after_index is not None and call.call_index < after_index)
                 )
+                and (response_text := _messages_text(call.response)) is not None
+                and _matches_compaction_summary(compaction.summary, response_text)
             ]
         )
 

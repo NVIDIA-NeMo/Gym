@@ -30,6 +30,7 @@ from nemo_gym.trajectory import (
 )
 from responses_api_agents.claude_code_agent.app import ClaudeCodeAgent, ClaudeCodeAgentConfig
 from responses_api_agents.claude_code_agent.observability import (
+    _normalize_compaction_output,
     associate_claude_code_compaction_calls,
     captured_claude_code_usage,
     extract_claude_code_observations,
@@ -672,6 +673,40 @@ def test_compaction_matches_native_continuation_suffix(separator: str) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("generated", "persisted", "matches"),
+    [
+        ("Keep $` and $$.", "Keep before and $.", True),
+        ("Keep $& then $'.", "Keep <summary>Keep $& then $'.</summary> then after.", True),
+        ("Keep $$ and $1.", "Keep $ and $1.", True),
+        ("Keep $$ and $1.", "Keep $$ and $1.", True),
+        ("Keep $$ and $1.", "Keep $ and $2.", False),
+    ],
+)
+def test_compaction_call_correlation_handles_javascript_replacement(
+    generated: str, persisted: str, matches: bool
+) -> None:
+    bundle = _compaction_bundle()
+    [compaction] = _records(bundle, ContextCompactionObservation)
+    compaction.summary = compaction.summary.replace("Summary:\nKeep this.", f"beforeSummary:\n{persisted}after", 1)
+
+    compact = _captured_call("call-compact", "msg-compact", compact=True)
+    compact["response"]["content"][0]["text"] = (
+        f"<analysis>private</analysis>before<summary>{generated}</summary>after"
+    )
+    calls = [
+        ModelCallRecord.model_validate(call | {"call_index": index})
+        for index, call in enumerate(
+            [_captured_call("call-before", "msg-before"), compact, _captured_call("call-after", "msg-after")]
+        )
+    ]
+
+    associated = associate_claude_code_compaction_calls(bundle, calls)
+
+    [compaction] = _records(associated, ContextCompactionObservation)
+    assert [ref.model_call_id for ref in compaction.model_calls] == (["call-compact"] if matches else [])
+
+
 def test_compaction_call_correlation_rejects_ambiguous_matches() -> None:
     calls = [
         ModelCallRecord.model_validate(_captured_call("call-before", "msg-before") | {"call_index": 0}),
@@ -686,6 +721,29 @@ def test_compaction_call_correlation_rejects_ambiguous_matches() -> None:
     assert compaction.model_calls == []
     assert "compaction_model_call_reference_unavailable" in {gap.code for gap in associated.gaps}
     assert "compaction_model_call_match_ambiguous" in {gap.code for gap in associated.gaps}
+
+
+def test_compaction_summary_expansion_cannot_exceed_persisted_text() -> None:
+    output = "<summary>" + "$&" * 8192 + "</summary>"
+    assert _normalize_compaction_output(output, max_expanded_length=32) is None
+
+
+def test_compaction_summary_expansion_bounds_after_whitespace_normalization() -> None:
+    expected = "Summary:\nKeep this."
+    output = "<summary>Keep this." + "$'" * 8192 + "</summary>" + " " * 8192
+    assert _normalize_compaction_output(output, max_expanded_length=len(expected)) == expected
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("\ufeff<summary>\ufeff$$\u2029</summary>\ufeff", "Summary:\n$"),
+        ("<summary>\u0085$$</summary>\u0085", "Summary:\n\u0085$\u0085"),
+        ("\ufeffplain summary\u2028", "plain summary"),
+    ],
+)
+def test_compaction_summary_expansion_uses_javascript_whitespace(output: str, expected: str) -> None:
+    assert _normalize_compaction_output(output, max_expanded_length=len(expected)) == expected
 
 
 @pytest.mark.parametrize("case", ["marker_in_history", "failed_call", "outside_boundaries"])
