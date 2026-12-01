@@ -97,7 +97,8 @@ def _resolve_under_cwd_or_install(
     """Resolve a possibly-relative path for *reading* a built-in or user-supplied file against the ordered
     :func:`component_search_roots`.
 
-    Absolute paths are returned unchanged. A relative path is returned rooted at the first root where it
+    Existing absolute paths are returned unchanged. Deprecated catalog paths fall back to their replacement only
+    when the requested path is absent. A relative path is returned rooted at the first root where it
     exists (earliest-wins: extra roots > cwd > install root), so a repo-relative path like
     ``benchmarks/<name>/config.yaml`` or ``resources_servers/<env>/data/example.jsonl`` resolves by name
     from any cwd or plugin root. ``validator`` overrides the default ``Path.exists`` check — pass it when a
@@ -109,14 +110,21 @@ def _resolve_under_cwd_or_install(
     must stay relative to the user's writable cwd rather than the install root.
     """
     p = Path(rel_path)
-    if p.is_absolute():
-        return p
     is_valid = validator if validator is not None else Path.exists
-    roots = component_search_roots()
+    roots = [Path()] if p.is_absolute() else component_search_roots()
     for root in roots:
         candidate = root / p
         if is_valid(candidate):
             return candidate
+    # A rename must not override an explicit file in any component search root.
+    from nemo_gym._catalog_aliases import catalog_path_alias, warn_catalog_path_alias
+
+    if (replacement := catalog_path_alias(p)) is not None:
+        for root in roots:
+            candidate = root / replacement
+            if is_valid(candidate):
+                warn_catalog_path_alias(p, replacement)
+                return candidate
     return roots[0] / p
 
 
