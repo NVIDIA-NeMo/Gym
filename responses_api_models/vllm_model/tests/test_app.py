@@ -2311,6 +2311,79 @@ class TestApp:
             assert await self._release(server, f"task-{i}-0")
         assert self._session_counts(server) == [0, 0]
 
+    async def test_least_sessions_rollout_moved_off_two_failed_endpoints_probes_the_first_one(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A rollout moved A -> B -> C before A's retry interval runs out still probes A: the second move must not
+        overwrite the record of the first. Existing rollouts alone restore both endpoints."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:3]
+        first, second, third = server._clients
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(3)] == [first, second, third]
+        server._note_endpoint_failure(first)
+        assert self._resolve_rollout(server, "task-0-0") is second
+        clock[0] += 10.0
+        server._note_endpoint_failure(second)
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(3)] == [third, third, third]
+        assert self._session_counts(server) == [0, 0, 3]
+
+        # The first endpoint's interval runs out first: the rollout that started there is its trial call.
+        clock[0] += 50.0
+        assert self._resolve_rollout(server, "task-1-0") is third
+        assert self._resolve_rollout(server, "task-0-0") is first
+        assert self._resolve_rollout(server, "task-2-0") is third
+        server._note_endpoint_success(first)
+        # Then the second's: its own rollout probes it, and the rollout back on the first endpoint stays there.
+        clock[0] += 10.0
+        assert self._resolve_rollout(server, "task-0-0") is first
+        assert self._resolve_rollout(server, "task-1-0") is second
+        server._note_endpoint_success(second)
+        for _ in range(2):
+            assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(3)] == [first, second, third]
+        assert self._session_counts(server) == [1, 1, 1]
+        assert not server._rollout_session_moved_from
+        for i in range(3):
+            assert await self._release(server, f"task-{i}-0")
+        assert self._session_counts(server) == [0, 0, 0]
+
+    async def test_least_sessions_rollout_goes_back_to_its_earliest_failed_endpoint(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """When the endpoint a rollout left second recovers first, the rollout goes there and still keeps the
+        first one, returning to it once that one serves."""
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+            endpoint_selection="least_sessions",
+        )
+        server._clients = server._clients[:3]
+        first, second, third = server._clients
+        assert [self._resolve_rollout(server, f"task-{i}-0") for i in range(3)] == [first, second, third]
+        server._note_endpoint_failure(first)
+        assert self._resolve_rollout(server, "task-0-0") is second
+        clock[0] += 10.0
+        server._note_endpoint_failure(second)
+        assert self._resolve_rollout(server, "task-0-0") is third
+        # Another caller restores the second endpoint; the rollout goes back there, as the first is not due yet.
+        server._note_endpoint_success(second)
+        assert self._resolve_rollout(server, "task-0-0") is second
+        clock[0] += 50.0
+        assert self._resolve_rollout(server, "task-0-0") is first
+        assert self._session_counts(server) == [1, 1, 1]
+        assert not server._rollout_session_moved_from
+
     def test_least_sessions_keeps_the_hash_for_calls_without_a_rollout(self, monkeypatch: MonkeyPatch) -> None:
         server = self._setup_routing_server(monkeypatch, route_around=False, endpoint_selection="least_sessions")
         hashed = self._hashed_client_idx("session-a", 4)
