@@ -44,7 +44,7 @@ deepswe_hermes_agent:
           prepare_script: benchmarks/deepswe/prepare.py
           num_repeats: 10
 
-deepswe_environment_server:
+deepswe_hermes_environment_server:
   _inherit_from: single_agent_turn_legacy
   environment_servers:
     single_agent_turn_legacy:
@@ -57,3 +57,8 @@ deepswe_environment_server:
       # Hermes's run (10800) plus seed, installation and verification, and no longer than the agent sandbox's
       # ttl_s (18000 in deepswe.yaml).
       default_episode_timeout_seconds: 18000
+      # Every agent sandbox first receives Hermes's runtime while its episode's deadline runs. An episode waits for
+      # admission before its deadline starts, so admitting 128 at once bounds how long the last of a full burst waits.
+      max_concurrent_episodes: 128
+      # Longer than a whole run takes 128 at a time, even if every episode used its full 18,000 seconds.
+      queue_timeout_seconds: 259200
