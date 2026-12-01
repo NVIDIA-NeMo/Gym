@@ -711,11 +711,15 @@ def _capture(*calls: dict) -> list[ModelCallRecord]:
     return [ModelCallRecord.model_validate(call | tokens | {"call_index": index}) for index, call in enumerate(calls)]
 
 
-def _unused_summary_call(call_id: str, block: dict) -> dict:
-    """Return a captured summary call whose answer is ``block``, which is not the persisted summary."""
-    return _captured_call(call_id, f"msg-{call_id}", compact=True) | {
-        "response": {"id": f"msg-{call_id}", "content": [block]}
-    }
+def _unused_summary_call(call_id: str, block: dict, session: str | None = "session") -> dict:
+    """Return a captured summary call whose answer is ``block``, which is not the persisted summary.
+
+    Its request states ``session`` as a request of Claude Code 2.1.312 does, or no session for None.
+    """
+    call = _captured_call(call_id, f"msg-{call_id}", compact=True)
+    if session is not None:
+        call["request"]["metadata"] = {"user_id": json.dumps({"device_id": "d", "session_id": session})}
+    return call | {"response": {"id": f"msg-{call_id}", "content": [block]}}
 
 
 def test_summary_record_behind_attachments_joins_its_boundary_record(tmp_path: Path) -> None:
@@ -890,6 +894,51 @@ def test_unused_summary_call_does_not_join_the_only_invocation_with_a_compaction
         for invocation in _records(joined, AgentInvocation)
         if "unused" in {reference.model_call_id for reference in invocation.model_calls}
     ] == ([session_id] if session_id else [])
+
+
+@pytest.mark.parametrize("stated", ["session", None], ids=["states its session", "states no session"])
+@pytest.mark.parametrize("interleaved", [False, True], ids=["one after the other", "interleaved"])
+def test_unused_summary_call_of_another_activation_joins_no_invocation_of_this_one(
+    tmp_path: Path, stated: str | None, interleaved: bool
+) -> None:
+    """One capture holds the calls of every activation of a rollout. An activation names a request for a summary
+    whose answer was not used only where the request states its session, so it names no call of the other
+    activation, and the observations of the two together hold no call twice."""
+    first = [
+        _captured_call("call-1", "msg-1"),
+        _unused_summary_call("unused", REASONING_ALONE, session=stated),
+        _captured_call("call-summary", "msg-summary", compact=True),
+        _captured_call("call-last", "msg-last"),
+    ]
+    second = [
+        _captured_call("call-1-other", "msg-1-other"),
+        _captured_call("call-summary-other", "msg-summary-other", compact=True),
+        _captured_call("call-last-other", "msg-last-other"),
+    ]
+    calls = _capture(*([*first[:3], second[0], first[3], *second[1:]] if interleaved else first + second))
+    bundles = []
+    for session in ("session", "other"):
+        _kept_messages_transcript(tmp_path / session, turns=1, session=session)
+        bundle = extract_claude_code_observations(tmp_path / session, model_ref=MODEL_REF)
+        bundles.append(associate_claude_code_compaction_calls(bundle, calls))
+
+    named = {
+        invocation.invocation_id: [
+            reference.model_call_id or reference.response_id for reference in invocation.model_calls
+        ]
+        for bundle in bundles
+        for invocation in _records(bundle, AgentInvocation)
+    }
+    assert named == {
+        "session": ["msg-1", *(["unused"] if stated else []), "call-summary", "msg-last"],
+        "other": ["msg-1-other", "call-summary-other", "msg-last-other"],
+    }
+    # For each activation the capture holds a summary call that it does not name: the other activation's.
+    assert [captured_claude_code_usage(bundle, calls) for bundle in bundles] == [None, None]
+    together = AgentObservationBundle(
+        source="claude_code", records=[record for bundle in bundles for record in bundle.records]
+    )
+    assert "model_call_reference_conflict" not in {gap.code for gap in join_agent_model_calls(together, calls).gaps}
 
 
 def test_summary_request_without_compaction_leaves_usage_unreconciled(tmp_path: Path) -> None:

@@ -132,6 +132,18 @@ def _is_answered_compaction_request(call: ModelCallRecord) -> bool:
     )
 
 
+def _request_session(call: ModelCallRecord) -> str | None:
+    """Return the session that the call's request states, or None.
+
+    Claude Code 2.1.312 sends ``metadata.user_id`` with every request: the JSON text of an object whose
+    ``session_id`` names its session. The invocation of that session has the same id.
+    """
+    try:
+        return json.loads(call.request["metadata"]["user_id"])["session_id"]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _messages_text(response: Any) -> str | None:
     if not isinstance(response, dict) or not isinstance(response.get("content"), list):
         return None
@@ -873,12 +885,17 @@ def associate_claude_code_compaction_calls(
     # Claude Code writes no record for a summary call whose answer it did not use: an answer of reasoning alone,
     # after which its events state a failed attempt, or an answer without a summary block, after which it asks
     # again. The capture still holds the call: a request for a summary that no reference owns. Where the run has
-    # one invocation and it has a compaction, these calls are calls of that invocation. With several invocations,
-    # nothing says which of them made such a call.
+    # one invocation and it has a compaction, the requests that state its session are calls of that invocation.
+    # The capture of a rollout can hold the calls of another activation, and with several invocations nothing says
+    # which of them made such a call.
     if len(invocations) == 1 and any(compaction.invocation_id in invocations for compaction in compactions):
         [invocation] = invocations.values()
         model_refs = [reference.model_ref for reference in invocation.model_calls if reference.model_ref is not None]
-        unowned = [index for index in range(len(calls)) if is_unowned_summary_call(index, model_refs)]
+        unowned = [
+            index
+            for index, call in enumerate(calls)
+            if is_unowned_summary_call(index, model_refs) and _request_session(call) == invocation.invocation_id
+        ]
         # The failed attempts take the calls in their order where every completed compaction has its call and
         # there are as many calls as failed attempts.
         failed = [compaction for compaction in compactions if compaction.outcome == "failed"]
@@ -922,8 +939,9 @@ def captured_claude_code_usage(
     - a named call lacks a token count.
 
     ``associate_claude_code_compaction_calls`` names an unowned request for a summary only where the run has one
-    invocation and that invocation has a compaction, so the third case arises in a run with several invocations and
-    in a run without a compaction.
+    invocation, that invocation has a compaction and the request states its session. So the third case arises in a
+    run with several invocations, in a run without a compaction, and with a request of another activation of the
+    rollout.
     """
     if any(
         isinstance(record, ContextCompactionObservation) and record.outcome == "completed" and not record.model_calls
