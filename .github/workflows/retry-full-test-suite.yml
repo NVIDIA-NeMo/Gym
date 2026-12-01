@@ -8,30 +8,35 @@ on:
     workflows: ["Full test suite"]
     types: [completed]
 
-permissions:
-  actions: write
-  contents: read
+permissions: {}
 
 concurrency:
   group: retry-full-test-suite-${{ github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
-  retry-failed-jobs:
-    name: Retry failed jobs
+  classify-failed-jobs:
+    name: Classify failed jobs
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      retryable: ${{ steps.classify.outputs.retryable }}
+      failed_job_ids: ${{ steps.classify.outputs.failed_job_ids }}
     env:
       GH_TOKEN: ${{ github.token }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
       REPOSITORY: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
     steps:
-      - name: Classify failure and retry failed jobs
+      - name: Classify failed jobs
+        id: classify
         run: |
           set -euo pipefail
           gh api \
@@ -55,9 +60,64 @@ jobs:
             fi
           done
 
-          if [[ "${retryable}" != true ]]; then
+          {
+            echo "failed_job_ids=$(printf '%s\n' "${failed_job_ids[@]}" | sort -n | paste -sd ' ' -)"
+            echo "retryable=${retryable}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Only this job can start a retry, and it runs no repository code.
+  retry-failed-jobs:
+    name: Retry failed jobs
+    needs: [classify-failed-jobs]
+    if: >-
+      !cancelled() &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CLASSIFY_RESULT: ${{ needs.classify-failed-jobs.result }}
+      CLASSIFIED_JOB_IDS: ${{ needs.classify-failed-jobs.outputs.failed_job_ids }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      REPOSITORY: ${{ github.repository }}
+      RETRYABLE: ${{ needs.classify-failed-jobs.outputs.retryable }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Retry failed jobs
+        run: |
+          set -euo pipefail
+          if [[ "${CLASSIFY_RESULT}" != success ]]; then
+            echo "Failed jobs could not be classified; not retrying the run."
+            exit 1
+          fi
+          if [[ "${RETRYABLE}" != true ]]; then
             echo "At least one failed job was deterministic; not retrying the run."
             exit 0
+          fi
+
+          run_state=$(gh api "repos/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            --jq '[.name, .path, .run_attempt, .status, .conclusion, .head_branch, .head_sha, .head_repository.full_name] | @tsv')
+          expected=$(printf '%s\t' "Full test suite" ".github/workflows/full-test-suite.yml" 1 completed failure \
+            "${DEFAULT_BRANCH}" "${HEAD_SHA}" "${REPOSITORY}")
+          if [[ "${run_state}" != "${expected%$'\t'}" ]]; then
+            echo "Run ${RUN_ID} is no longer a failed first attempt of Full test suite on ${DEFAULT_BRANCH}; not retrying."
+            exit 0
+          fi
+
+          failed_job_ids=$(
+            gh api --paginate \
+              "repos/${REPOSITORY}/actions/runs/${RUN_ID}/attempts/1/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure" and .name != "Server suite") | .id' |
+              sort -n | paste -sd ' ' -
+          )
+          if [[ -z "${failed_job_ids}" || "${failed_job_ids}" != "${CLASSIFIED_JOB_IDS}" ]]; then
+            echo "::error::The failed jobs differ from the jobs the classifier marked retryable."
+            exit 1
           fi
 
           gh api --method POST "repos/${REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"
