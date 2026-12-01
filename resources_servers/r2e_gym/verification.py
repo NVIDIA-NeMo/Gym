@@ -300,7 +300,7 @@ async def run_verification(
         await asyncio.to_thread(_persist_log)
 
     error_type = getattr(result, "error_type", None)
-    if error_type not in (None, "timeout"):
+    if error_type not in (None, "timeout") or getattr(result, "timeout_scope", None) == "request":
         # The provider ended the eval script without an exit status (a dropped stream, a provider error), so the
         # partial log cannot grade the run: it is no verdict. A timeout stays a verdict, as before: a test the patch
         # made hang still scores 0.

@@ -365,6 +365,7 @@ async def test_exec_runs_and_classifies_failures(system) -> None:
         await sandbox.exec("true", user="root")
     timed_out = await sandbox.exec("sleep 30", timeout_s=0.3)
     assert timed_out.error_type == "timeout" and timed_out.return_code == 125
+    assert timed_out.timeout_scope == "command"
     assert not provider._processes and not list(sandbox._handle.raw.run_dir.iterdir())
     # A command that prints bwrap-like text fails as itself: bwrap had reported its namespace init.
     spoofed = await sandbox.exec('echo "bwrap: Can\'t mount proc on /newroot/proc" >&2; exit 3')

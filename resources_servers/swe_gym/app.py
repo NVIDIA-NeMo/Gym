@@ -364,7 +364,7 @@ class SWEGymResourcesServer(SandboxSessionResourcesServer):
                 except CaptureCommandError as exc:
                     # Git itself exiting non-zero can reflect a repository the agent damaged, so that keeps its
                     # empty-patch grading. Execution the provider could not complete is the infrastructure's.
-                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
+                    incomplete = exc.execution_unavailable
                     return PatchCapture.static("", mode, "none"), f"Failed to extract model patch: {exc}", incomplete
                 except Exception as exc:
                     return PatchCapture.static("", mode, "none"), f"Failed to extract model patch: {exc}", True

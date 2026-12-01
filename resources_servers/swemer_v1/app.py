@@ -388,7 +388,7 @@ class SwemerV1ResourcesServer(RepoTaskSessionResourcesServer):
                 except CaptureCommandError as exc:
                     # A real git failure can reflect a repository damaged by the agent. Keep its empty-patch
                     # grading behavior; unavailable execution belongs to the infrastructure denominator.
-                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
+                    incomplete = exc.execution_unavailable
                     error = f"Failed to extract model patch: {exc}"
                     return saved_capture(PatchCapture.static("", mode, "none"), error, incomplete)
                 except Exception as exc:

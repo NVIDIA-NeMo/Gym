@@ -392,12 +392,15 @@ class TestRunVerification:
         assert result.completed is True and result.resolved is False and result.test_results is not None
 
     @pytest.mark.asyncio
-    async def test_a_provider_failure_of_the_test_run_is_incomplete_not_a_zero(self) -> None:
+    @pytest.mark.parametrize(("error_type", "scope"), [("sandbox", None), ("timeout", "request")])
+    async def test_a_provider_failure_of_the_test_run_is_incomplete_not_a_zero(self, error_type, scope) -> None:
         """No exit status from the provider: the partial log cannot grade the run, so it has no verdict."""
         log = f"{TEST_OUTPUT_BEGIN}\nshort test summary info\nPASSED r2e_tests/test_1.py::TestContextHandler::test_fast_save\n"
-        result = await run_verification(_FakeSandbox(log, return_code=125, error_type="sandbox"), _inputs())
+        sandbox = _FakeSandbox(log, return_code=125, error_type=error_type)
+        sandbox.result.timeout_scope = scope
+        result = await run_verification(sandbox, _inputs())
         assert result.completed is False and result.resolved is False and result.test_results is None
-        assert result.error.startswith("test run did not finish (sandbox)")
+        assert result.error.startswith(f"test run did not finish ({error_type})")
 
     @pytest.mark.asyncio
     async def test_a_timed_out_test_run_is_still_a_graded_zero(self) -> None:

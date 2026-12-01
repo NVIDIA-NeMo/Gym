@@ -312,6 +312,17 @@ async def run_verification(
 
         await asyncio.to_thread(_persist)
 
+    if getattr(result, "timeout_scope", None) == "request":
+        return VerificationResult(
+            completed=False,
+            resolved=False,
+            patch_applied=False,
+            test_results=None,
+            test_output=output,
+            error="verifier exec request timed out without a process result",
+            exec_error_type=result.error_type,
+        )
+
     # The script exits 97 only before it prints the begin marker. After it, the exit status is pytest's own, which code
     # from the patch can choose.
     if result.return_code == 97 and TEST_OUTPUT_BEGIN not in output:

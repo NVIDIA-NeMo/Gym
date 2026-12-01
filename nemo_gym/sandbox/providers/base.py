@@ -266,6 +266,11 @@ class SandboxExecResult:
     when the sandbox runtime reports an execution failure without a process
     exit code.
 
+    For timeouts, ``timeout_scope="command"`` means the provider observed the
+    command running at its deadline or received its timed-out exit status.
+    ``"request"`` means the provider request failed without a process result.
+    Leave the scope unset when the adapter cannot distinguish these cases.
+
     ``error_type="user_switch_unavailable"`` means the provider confirmed that
     credential switching prevented process launch. Helpers that allow the image's
     default user can choose that branch without reporting a failure event.
@@ -275,6 +280,7 @@ class SandboxExecResult:
     stderr: str | None
     return_code: int
     error_type: str | None = None
+    timeout_scope: Literal["command", "request"] | None = field(default=None, kw_only=True)
 
 
 ExecResult = SandboxExecResult

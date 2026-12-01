@@ -4029,7 +4029,9 @@ class OpenSandboxProvider:
             stderr = f"{stderr}\n{DELETED_OUTPUT_NOTE}" if stderr else DELETED_OUTPUT_NOTE
         if timed_out:
             note = f"Command timed out after {command_timeout_s:g}s; Gym interrupted it"
-            return SandboxExecResult(stdout, f"{stderr}\n{note}" if stderr else note, 124, error_type="timeout")
+            return SandboxExecResult(
+                stdout, f"{stderr}\n{note}" if stderr else note, 124, error_type="timeout", timeout_scope="command"
+            )
         error_type = None
         if status.exit_code is not None:
             if status.exit_code == 0 and status_error is not None:

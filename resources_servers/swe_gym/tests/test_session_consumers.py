@@ -17,7 +17,7 @@ from resources_servers.r2e_gym import app as r2e_app
 from resources_servers.r2e_gym.tests import test_sessions as r2e_sessions
 from resources_servers.swe_gym import app as swe_app
 from resources_servers.swe_gym.tests import test_sessions as swe_sessions
-from resources_servers.swebench.patch_capture import CaptureCommandError
+from resources_servers.swebench.patch_capture import CaptureCommandError, capture_model_patch
 
 
 @pytest.fixture(params=[(swe_app, swe_sessions, "SWEGym"), (r2e_app, r2e_sessions, "R2EGym")], ids=["swe", "r2e"])
@@ -457,6 +457,36 @@ def test_a_patch_the_provider_could_not_read_is_masked_without_grading(consumer,
     # An unread patch is not graded as an empty one.
     module.run_verification.assert_not_awaited()
     assert len(sandboxes) == 1
+
+
+@pytest.mark.parametrize("episode", [True, False], ids=["episode", "agent_run"])
+@pytest.mark.parametrize("scope", ["command", "request", None])
+def test_capture_deadline_on_a_responsive_sandbox(consumer, monkeypatch, episode, scope):
+    module, fixtures, server, sandboxes, _ = consumer
+    monkeypatch.setattr(module, "capture_model_patch", capture_model_patch)
+    module.run_verification.return_value = type(module.run_verification.return_value)(
+        True, False, True, {"resolved": False}, "FAILED"
+    )
+    with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
+        assert client.post("/seed_session", json=_seed_json(fixtures, episode)).status_code == 200
+        sandboxes[0].exec.side_effect = [
+            SandboxExecResult(
+                stdout="", stderr="capture deadline", return_code=124, error_type="timeout", timeout_scope=scope
+            ),
+            SandboxExecResult(stdout="", stderr="", return_code=0),
+        ]
+        verified = client.post("/verify", json=fixtures._VERIFY)
+    assert verified.status_code == 200, verified.text
+    result = verified.json()
+    if scope != "command":
+        assert (
+            not result["evaluation_completed"] and result["mask_sample"] and result["failure_kind"] == VERIFIER_ERROR
+        )
+        module.run_verification.assert_not_awaited()
+        return
+    assert result["evaluation_completed"] and result["reward"] == 0 and not result["mask_sample"]
+    assert "capture timed out on a responsive sandbox" in result["error"]
+    assert module.run_verification.await_args.kwargs["inputs"].patch == ""
 
 
 @pytest.mark.parametrize("failure", ["no_verdict", "verifier_raised"])
