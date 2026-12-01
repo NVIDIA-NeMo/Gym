@@ -77,6 +77,8 @@ class Exporter(ABC):
     # Identifier used on the command line and in logs, e.g. "atif".
     name: ClassVar[str]
     config_model: ClassVar[type[RunExportConfig]]
+    # Whether the export carries the run's aggregate metrics, which an incomplete strict run must not publish.
+    publishes_aggregate: ClassVar[bool] = True
 
     def __init__(self, config: RunExportConfig) -> None:
         self.config = config
@@ -564,6 +566,10 @@ class BaseExporter(Exporter):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if exc_type is not None:
+            # An export that raised did not deliver everything; teardown marks the run failed. The exception still
+            # propagates.
+            self._delivery_failed = True
         self.teardown()
 
 
