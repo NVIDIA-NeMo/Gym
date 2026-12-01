@@ -22,7 +22,7 @@ import sys
 import tempfile
 import threading
 from asyncio import Semaphore
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import monotonic, time
 from typing import Any, Callable, ClassVar, Optional
@@ -277,6 +277,11 @@ LOG = logging.getLogger(__name__)
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 
 
+def _hermes_mcp_prefix(server: str) -> str:
+    """The prefix Hermes gives the tools of the MCP server ``server``."""
+    return "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
+
+
 def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     """Rename Hermes' ``mcp__<server>__<tool>`` to Gym's ``mcp__<granted server>__<tool>``, which Gym strips.
 
@@ -286,10 +291,18 @@ def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     name stays as Hermes wrote it.
     """
     for server in sorted(server_names, key=len, reverse=True):
-        prefix = "mcp__" + re.sub(r"[^A-Za-z0-9_]", "_", server) + "__"
+        prefix = _hermes_mcp_prefix(server)
         if name.startswith(prefix):
             return f"mcp__{server}__{name[len(prefix) :]}"
     return name
+
+
+def _indistinguishable_mcp_servers(server_names: Iterable[str]) -> list[list[str]]:
+    """Groups of different server names whose tools Hermes names with one prefix, such as ``a-b`` and ``a_b``."""
+    by_prefix: dict[str, set[str]] = {}
+    for server in server_names:
+        by_prefix.setdefault(_hermes_mcp_prefix(server), set()).add(server)
+    return sorted(sorted(names) for names in by_prefix.values() if len(names) > 1)
 
 
 def _model_call_timeout_failures(raw_observations: object) -> list[NgFailureEvent]:
@@ -729,7 +742,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
     async def _check_task_tools(self, body: AgentSeedSessionRequest, task_context: Mapping[str, Any]) -> None:
         """Refuse at seed a declaration Hermes cannot be given, not at the first activation."""
         servers = task_mcp_servers(task_context)
-        task_skills_dir(task_context)
+        skills_dir = task_skills_dir(task_context)
         granted = {access.name for access in self.effective_tool_accesses(body) if isinstance(access, MCPToolAccess)}
         # Hermes exposes each MCP server as a toolset of the same name, so a name must not shadow a built-in one.
         own = set(servers) - granted
@@ -737,6 +750,23 @@ class HermesAgent(SimpleResponsesAPIAgent):
         if colliding:
             raise AgentSeedRejectedError(
                 "The task's MCP servers collide with Hermes toolsets: " + ", ".join(colliding)
+            )
+        # One name used by a grant and the task is one server; two names with one prefix are two servers whose
+        # calls the response could not tell apart.
+        indistinguishable = _indistinguishable_mcp_servers(granted | set(servers))
+        if indistinguishable:
+            raise AgentSeedRejectedError(
+                "Hermes gives the tools of these MCP servers the same name prefix: "
+                + "; ".join(" and ".join(names) for names in indistinguishable)
+            )
+        # The worker passes disabled_toolsets on, and Hermes applies it after the toolsets it enables.
+        disabled = set(self.config.disabled_toolsets or [])
+        withheld = sorted(disabled & set(servers)) + (
+            ["skills"] if skills_dir is not None and "skills" in disabled else []
+        )
+        if withheld:
+            raise AgentSeedRejectedError(
+                "disabled_toolsets withholds toolsets the task declares: " + ", ".join(withheld)
             )
 
     def _model_name(self) -> str:

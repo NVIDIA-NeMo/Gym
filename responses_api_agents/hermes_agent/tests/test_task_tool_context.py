@@ -329,3 +329,77 @@ async def test_a_task_server_named_like_a_hermes_toolset_refuses_the_seed(agent,
     await agent._check_task_tools(body, CONTEXT)
     with pytest.raises(AgentSeedRejectedError, match="collide with Hermes toolsets: terminal"):
         await agent._check_task_tools(body, {"mcp_servers": [{"name": "terminal", "url": "http://sidecar:1/mcp"}]})
+
+
+def url_server(name: str) -> dict:
+    return HarborMCPServer(name=name, transport="streamable-http", url=f"http://{name}:1/mcp").model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "granted, declared, refused",
+    [
+        ([], ["foo-bar", "foo_bar"], "foo-bar and foo_bar"),
+        (["foo-bar"], ["foo_bar"], "foo-bar and foo_bar"),
+        (["a.b"], ["a b", "docs"], "a b and a.b"),
+    ],
+    ids=["task-task", "grant-task", "grant-task-other-characters"],
+)
+async def test_servers_hermes_names_with_one_prefix_refuse_the_seed(agent, monkeypatch, granted, declared, refused):  # noqa: F811
+    """Hermes writes `foo-bar` and `foo_bar` as `mcp__foo_bar__`, so a call could be saved under the wrong server."""
+    monkeypatch.setattr(hermes_app, "builtin_toolsets", lambda: {"terminal", "skills"})
+    accesses = [grant(name, required=True) for name in granted]
+    monkeypatch.setattr(agent.__class__, "effective_tool_accesses", lambda self, request: accesses)
+
+    with pytest.raises(AgentSeedRejectedError, match=f"same name prefix: {refused}$"):
+        await agent._check_task_tools(SimpleNamespace(), {"mcp_servers": [url_server(name) for name in declared]})
+
+
+async def test_one_name_for_a_grant_and_a_task_server_is_one_server(agent, monkeypatch):  # noqa: F811
+    """A grant and a task server of the same name stay accepted, the grant keeps its connection, and a call to a
+    hyphenated server is saved under that server's own name."""
+    monkeypatch.setattr(hermes_app, "builtin_toolsets", lambda: {"terminal", "skills"})
+    accesses = [grant("foo-bar", required=False)]
+    monkeypatch.setattr(agent.__class__, "effective_tool_accesses", lambda self, request: accesses)
+    context = {"mcp_servers": [url_server("foo-bar"), url_server("docs-v2")]}
+
+    await agent._check_task_tools(SimpleNamespace(), context)
+
+    config = yaml.safe_load(agent._build_config(accesses, context))
+    assert config["mcp_servers"]["foo-bar"]["url"] == "http://resources:8000/foo-bar/mcp"
+    payload = agent._worker_payload(
+        NeMoGymResponseCreateParamsNonStreaming(input="task"),
+        agent_session_id="session",
+        rollout_id="episode-a1",
+        mcp_accesses=accesses,
+        task_context=context,
+    )
+    assert payload["mcp_servers"] == ["foo-bar", "docs-v2"]
+    assert hermes_app._gym_mcp_tool_name("mcp__foo_bar__read", payload["mcp_servers"]) == "mcp__foo-bar__read"
+    assert hermes_app._gym_mcp_tool_name("mcp__docs_v2__read", payload["mcp_servers"]) == "mcp__docs-v2__read"
+
+
+@pytest.mark.parametrize(
+    "disabled, context, withheld",
+    [
+        (["skills"], {"skills_dir": "/app/skills"}, "skills"),
+        (["docs", "web"], {"mcp_servers": [url_server("docs")]}, "docs"),
+        (["skills", "docs"], {"mcp_servers": [url_server("docs")], "skills_dir": "/app/skills"}, "docs, skills"),
+    ],
+    ids=["skills", "mcp-server", "both"],
+)
+async def test_a_task_whose_tools_the_configuration_disables_refuses_the_seed(  # noqa: F811
+    agent, monkeypatch, disabled, context, withheld
+):
+    """Hermes subtracts disabled_toolsets after the toolsets the worker enables, so the task would run, and be
+    graded, without the tools it declares."""
+    monkeypatch.setattr(hermes_app, "builtin_toolsets", lambda: {"terminal", "skills", "web"})
+    monkeypatch.setattr(agent.__class__, "effective_tool_accesses", lambda self, request: [])
+    agent.config.disabled_toolsets = disabled
+
+    with pytest.raises(AgentSeedRejectedError, match=f"withholds toolsets the task declares: {withheld}$"):
+        await agent._check_task_tools(SimpleNamespace(), context)
+
+    # The same configuration serves a task that declares none of them.
+    await agent._check_task_tools(SimpleNamespace(), {})
+    agent.config.disabled_toolsets = ["web"]
+    await agent._check_task_tools(SimpleNamespace(), context)
