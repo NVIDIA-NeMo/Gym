@@ -25,7 +25,7 @@ from aiohttp import ClientResponseError
 from nooa import Agent, strategy
 from nooa.errors import GenerationError, LoopDetectedError
 
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
 from responses_api_agents.nooa_agent import resource_tools
@@ -528,6 +528,16 @@ async def test_real_codeact_sends_an_image_a_cell_showed_as_a_responses_part() -
     ]
     assert [part["type"] for part in shown] == ["input_text", "input_image"]
     assert shown[1] == {"type": "input_image", "image_url": f"data:image/png;base64,{png}", "detail": "auto"}
+    # The saved rollout pairs the cell's call with what the cell showed the model: the same text and image.
+    saved = result.episode.response.model_dump(mode="json", exclude_none=True)["output"]
+    feedback = next(item for item in saved if item["type"] == "function_call_output" and item["call_id"] == "call-1")
+    assert feedback["output"] == shown
+    executed = next(tool for tool in result.trajectory.tool_calls if tool.tool_call_id == "call-1")
+    assert executed.output == shown
+    assert "python_output_projection_unavailable" not in {gap.code for gap in result.episode.observations.gaps}
+    # The parts survive the JSON the sandbox worker publishes its result as.
+    published = NeMoGymResponse.model_validate_json(result.episode.response.model_dump_json())
+    assert published.model_dump(mode="json", exclude_none=True)["output"] == saved
 
 
 @pytest.mark.asyncio
