@@ -716,3 +716,28 @@ def test_several_workers_are_allowed() -> None:
     agent = BrowsecompAgent(config=config, server_client=MagicMock(spec=ServerClient))
     refuse_unsupported_num_workers(agent)
     assert agent.routes_sessions_to_owner
+
+
+async def test_tokenize_body_omits_null_fields_of_tool_call_turns() -> None:
+    """A round kept across a context reset has no reasoning, so its assistant turn has no content.
+
+    The /tokenize body must omit that `content` instead of sending null: vLLM validates a null-content
+    assistant message as a type whose `tool_calls` stay a lazy iterator, which some tokenizers cannot copy.
+    """
+    tokenize = AsyncMock(return_value={"count": 42})
+    agent = MagicMock(_policy_model_openai_client=MagicMock(create_tokenize=tokenize))
+    body = NeMoGymResponseCreateParamsNonStreaming(
+        input=[
+            {"role": "user", "content": "q"},
+            {"type": "function_call", "call_id": "c1", "name": "search", "arguments": '{"queries": ["q"]}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "results"},
+        ]
+    )
+
+    assert await BrowsecompAgent._count_prompt_tokens(agent, body) == 42
+
+    messages = tokenize.await_args.kwargs["messages"]
+    assistant = next(m for m in messages if m["role"] == "assistant")
+    assert "content" not in assistant
+    assert assistant["tool_calls"][0]["function"]["name"] == "search"
+    assert all(value is not None for message in messages for value in message.values())

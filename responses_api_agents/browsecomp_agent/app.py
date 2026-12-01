@@ -1521,7 +1521,10 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         (ported from gym-gitlab b66e37c6)"""
         converter = ChatCompletionsConverter(return_token_id_information=False)
         chat_completion_create_params = converter.responses_to_chat_completion_create_params(body)
-        chat_completion_create_params = chat_completion_create_params.model_dump()
+        # A tool-call turn without reasoning text (every round kept across a context reset) has `content: None`.
+        # vLLM's /tokenize then validates that message as the OpenAI assistant type, whose lazy `tool_calls`
+        # iterator a tokenizer that deep-copies the messages cannot copy (HTTP 400). An omitted field renders the same.
+        chat_completion_create_params = chat_completion_create_params.model_dump(exclude_none=True)
         # Same projection as vllm_model/app.py's tokenize path.
         tokenize_body_dict = {}
         for key in ("model", "messages", "tools", "chat_template_kwargs"):
