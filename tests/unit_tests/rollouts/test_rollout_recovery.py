@@ -234,6 +234,22 @@ def test_resume_allows_new_server_addresses_and_operational_options(saved_manife
     assert "model-A" not in path.read_text()
 
 
+@pytest.mark.parametrize(
+    "limit",
+    [
+        {"num_samples_in_parallel": 10},
+        {"num_samples_in_parallel_file": "/run/rollout-limit"},
+        {"num_samples_in_parallel_file": "/run/after-a-restart/rollout-limit"},
+    ],
+    ids=["a fixed limit", "a limit file", "a limit file elsewhere"],
+)
+def test_resume_allows_another_limit_on_concurrent_requests(saved_manifest, limit):
+    source, rows, materialized, config, servers, saved, path = saved_manifest
+    current = RunManifest.create(source, rows, config | limit, servers)
+    assert current.config_digest == saved.config_digest
+    assert validate_resume(path, current, materialized).run_id == saved.run_id
+
+
 @pytest.mark.parametrize("changed", ["source", "materialized", "sampling", "model", "tool_schema"])
 def test_resume_rejects_changed_identity(saved_manifest, changed):
     source, rows, materialized, config, servers, saved, path = saved_manifest
