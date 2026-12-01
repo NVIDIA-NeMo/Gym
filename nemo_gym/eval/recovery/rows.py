@@ -114,7 +114,7 @@ from nemo_gym.eval.recovery.policy import (
     _sidecar_action,
 )
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
-from nemo_gym.rollouts.rollout_recovery import matches_failure_class
+from nemo_gym.rollouts.rollout_recovery import is_unanswered_agent_quota_failure, matches_failure_class
 
 
 def _judge_failure_row(row: Mapping[str, Any]) -> bool:
@@ -454,7 +454,7 @@ def decide_recovery(
             if (row.get("_line") if isinstance(row.get("_line"), int) else index) >= resubmit_offset
             and not is_omitted_rollout_row(row)
         ]
-        kind = _retry_kind(last)
+        kind = PROVIDER_QUOTA_EXHAUSTED if is_unanswered_agent_quota_failure(last) else _retry_kind(last)
         reason = None
         unscored = False
         # A kind the producer did not record, or did not register, is read from the recorded cause instead.
@@ -532,7 +532,7 @@ def decide_recovery(
             else:
                 state = IdentityState.UNKNOWN
                 reason = f"the policy's request failed ({kind}), a final model result, but a resume would run it again"
-        elif last.get(TERMINAL) is True:
+        elif is_terminal_failure(last):
             state = IdentityState.TERMINAL
         elif (
             action := _recovery_action(last, kind or "unknown", policy, http_status=_policy_evidence(last)[1])

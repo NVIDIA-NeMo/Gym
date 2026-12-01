@@ -53,6 +53,7 @@ from nemo_gym.core.failure_kinds import (
     MODEL_SERVER_ERROR,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_FAILURE_KINDS,
+    PROVIDER_QUOTA_EXHAUSTED,
     SESSION_EXPIRED,
     SESSION_LOST,
     TRANSPORT_PEER_DROP,
@@ -1550,11 +1551,30 @@ def matches_failure_class(record: Mapping[str, Any], classes: Collection[str]) -
     return record.get("_ng_failure_class") in classes or record.get("_ng_failure_legacy_class") in classes
 
 
+def is_unanswered_agent_quota_failure(row: Mapping[str, Any]) -> bool:
+    """An agent request refused for lack of quota can run after funding is restored."""
+    record = row.get("_ng_failure_record")
+    failure = record.get("failure") if isinstance(record, Mapping) else None
+    if isinstance(failure, Mapping):
+        kind, stage = failure.get("failure_kind"), failure.get("stage")
+    else:
+        kind = row.get("_ng_failure_kind") or row.get("failure_kind") or row.get("_ng_failure_class")
+        stage = row.get("_ng_failure_stage")
+    return (
+        kind == PROVIDER_QUOTA_EXHAUSTED
+        and stage == "agent"
+        and not row.get("_ng_failure_counts_as_zero")
+        and not has_recorded_grade(row)
+        and not has_saved_generation(row)
+        and not keeps_partial_response(row)
+        and not has_unclassified_execution_failure(row)
+    )
+
+
 def is_terminal_failure(record: Mapping[str, Any], *, retry_terminal_timeouts: bool = False) -> bool:
     """Whether a persisted failure must be gated on resume.
 
-    By default a row is terminal iff it is stamped ``_ng_failure_terminal``, so
-    an agent that marks its timeouts terminal on purpose keeps them gated.
+    A terminal stamp gates the row, except for an unanswered agent request refused for lack of quota.
 
     ``retry_terminal_timeouts`` is for agents whose older builds incorrectly
     stamped per-attempt timeouts terminal. A timeout reflects the
@@ -1569,11 +1589,14 @@ def is_terminal_failure(record: Mapping[str, Any], *, retry_terminal_timeouts: b
     As ``failure_kinds`` requires, this function decides retryability for the
     occurrence, under an explicit caller opt-in; the name carries no retry meaning.
     """
+    # Earlier agent-side quota stops stamped the unanswered attempt terminal.
+    if not record.get("_ng_failure_terminal") or is_unanswered_agent_quota_failure(record):
+        return False
     if not retry_terminal_timeouts:
-        return bool(record.get("_ng_failure_terminal"))
+        return True
     if matches_failure_class(record, {"timeout_exceeded"}):
         return False
-    return bool(record.get("_ng_failure_terminal"))
+    return True
 
 
 def run_lock_path_for(output: Path) -> Path:

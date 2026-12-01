@@ -1927,8 +1927,13 @@ def test_invalid_agent_policy_config_rejected(config: dict) -> None:
 
 
 async def _assert_classified_agent_failure_policy(
-    outcome: dict, verifiable: bool, retryable: bool, *, config: dict | None = None
-) -> None:
+    outcome: dict,
+    verifiable: bool,
+    retryable: bool,
+    *,
+    config: dict | None = None,
+    message: str = "Native failure details",
+) -> SingleAgentTurnResponse:
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 
     environment, client = _environment_server()
@@ -1939,7 +1944,7 @@ async def _assert_classified_agent_failure_policy(
     response = _agent_response().model_dump(mode="json")
     response.update(
         status="failed",
-        error={"code": "server_error", "message": "Native failure details"},
+        error={"code": "server_error", "message": message},
         metadata={AGENT_OUTCOME_METADATA_KEY: AgentOutcome.model_validate(outcome).model_dump_json()},
     )
     client.responses[2] = _Response(response)
@@ -1964,7 +1969,7 @@ async def _assert_classified_agent_failure_policy(
         assert result.result is None
         assert result.failure.stage == "agent"
         assert result.failure.terminal is not retryable
-        assert result.failure.failure_reason == "Native failure details"
+        assert result.failure.failure_reason == message
         assert result.failure.partial_response.model_dump(mode="json") == response
         assert result.failure.agent_observations == AgentObservationBundle.model_validate(observations)
         legacy = SingleAgentTurnLegacyEnvironmentServer(
@@ -1975,6 +1980,45 @@ async def _assert_classified_agent_failure_policy(
         assert legacy["ng_agent_observations"] == result.failure.agent_observations.model_dump(mode="json")
         assert "reward" not in legacy
     assert [path for _, path, _ in client.calls][-1] == "/close_session"
+
+    return result
+
+
+_BUDGET_EXCEEDED = (
+    '{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","param":null,"code":"422"}}'
+)
+
+
+@pytest.mark.parametrize(
+    "status_code, body, exhausted",
+    [
+        (422, _BUDGET_EXCEEDED, True),
+        (429, '{"error":{"code":"insufficient_quota"}}', True),
+        (422, '{"error":{"code":"unprocessable_entity","message":"Budget has been exceeded"}}', False),
+        (404, _BUDGET_EXCEEDED, False),
+    ],
+    ids=["422-budget-exceeded", "429-insufficient-quota", "422-other-code", "404-budget-body"],
+)
+async def test_a_model_endpoint_with_a_spent_key_stops_the_evaluation(
+    status_code: int, body: str, exhausted: bool
+) -> None:
+    from nemo_gym.core import PROVIDER_QUOTA_EXHAUSTED
+    from nemo_gym.rollouts.rollout_collection import _quota_exhausted_stop
+
+    outcome = {"failure_kind": "model_request_error", "status_code": status_code}
+    # A 422 that is not a spent key keeps its grading; a 429 rate limit keeps its retry.
+    verifiable = status_code == 422 and not exhausted
+    retryable = exhausted or status_code == 429
+    result = await _assert_classified_agent_failure_policy(
+        outcome, verifiable, retryable, message=f"Model HTTP {status_code}: {body}"
+    )
+    if verifiable:
+        return
+    assert (result.failure.failure_kind == PROVIDER_QUOTA_EXHAUSTED) is exhausted
+    if exhausted:
+        assert result.failure.terminal is False
+        stop = _quota_exhausted_stop([{"failure_kind": result.failure.failure_kind}])
+        assert stop is not None and stop.failure_kind == PROVIDER_QUOTA_EXHAUSTED
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])
