@@ -1451,7 +1451,9 @@ async def test_unresolved_yaml_shapes_fail_before_provisioning(tmp_path, documen
     assert provider.created == []
 
 
-async def test_cleanup_failure_still_attempts_volume_helper_and_transport():
+async def test_cleanup_failure_still_attempts_volume_helper_and_keeps_the_transport_for_the_retry():
+    """A failed stop leaves the provider open, as ``AsyncSandbox.stop`` does: a closed one could not reach the
+    sandbox that is still up, and the retry would fail until its TTL ends it."""
     provider = Provider()
     provider.aclose = AsyncMock()
     group = AsyncSandboxCompose(provider, None)
@@ -1467,6 +1469,10 @@ async def test_cleanup_failure_still_attempts_volume_helper_and_transport():
     assert len(exc.value.exceptions) == 2
     healthy.stop.assert_awaited_once()
     helper.stop.assert_awaited_once()
+    provider.aclose.assert_not_awaited()
+
+    broken.stop.side_effect = None
+    await group.stop()
     provider.aclose.assert_awaited_once()
 
 
