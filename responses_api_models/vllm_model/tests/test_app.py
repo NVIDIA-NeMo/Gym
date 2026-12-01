@@ -4987,10 +4987,14 @@ class TestChatCompletionsConverter:
         )
         request = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
 
-        for _ in range(2):
-            response = client.post("/v1/chat/completions", json=request)
-            assert response.status_code == 200, response.text
-            assert captured_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+        response = client.post("/v1/chat/completions", json=request)
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+
+        response = client.post("/v1/chat/completions", json={**request, "reasoning_effort": "medium"})
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["reasoning_effort"] == "medium"
+        assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
 
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
