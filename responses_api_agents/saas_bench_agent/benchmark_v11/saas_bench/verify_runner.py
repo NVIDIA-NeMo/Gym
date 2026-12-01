@@ -360,7 +360,14 @@ def _parse_reference_output(stderr_text: str) -> dict:
                 detail = detail[:_MAX_DETAIL_CHARS].rstrip() + " …[truncated]"
             # Backward compatibility for existing task verifiers, which historically caught
             # infrastructure/query exceptions and printed them as ordinary FAIL checks.
-            if status == "FAIL" and detail.lower().startswith("exception:"):
+            # healthcare_001 raises this exact sentinel after a successful query
+            # finds no requested form. Its preceding existence check already records
+            # the task failure; dependent field checks must retain that same outcome.
+            # Unknown exceptions and explicit ERROR records remain infrastructure faults.
+            missing_form = detail == "exception: form not found" and any(
+                check["status"] == "FAIL" and check["detail"] == "form not found" for check in checks
+            )
+            if status == "FAIL" and detail.lower().startswith("exception:") and not missing_form:
                 status = "ERROR"
             has_errors = has_errors or status == "ERROR"
             checks.append(

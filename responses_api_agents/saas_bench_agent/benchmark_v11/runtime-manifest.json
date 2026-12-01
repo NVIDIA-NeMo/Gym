@@ -803,7 +803,7 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/verifier_pristine.py"
     },
     "saas_bench/verify_runner.py": {
-      "sha256": "3b0834098ffe2c1e6b95c2c3e0ab9db3082c345c3b7beb0dda63e8b9f87fc7b4",
+      "sha256": "1b6434676ed74fc1ab49c74a56c24643783305b1cbb10c29c4a75cd9246ed4ae",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/verify_runner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
