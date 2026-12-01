@@ -37,6 +37,7 @@ Tools implement ``async execute(args, state, logger)`` and share a per-session
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -111,6 +112,11 @@ except ImportError:  # pragma: no cover - exercised only under flat entrypoint e
     )
 
 logger = logging.getLogger(__name__)
+
+
+class _SessionLogger(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f"[session={self.extra['session']}] {msg}", kwargs
 
 # Ceiling on the escalated judge output budget (see _judge_attempt). A correct judge
 # never reaches it: gpt-5.2 answers this prompt in ~200 output tokens at effort=high.
@@ -891,10 +897,11 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         if not isinstance(args, dict):
             args = {}
 
+        session_logger = _SessionLogger(logger, {"session": session_id})
         try:
-            output = await tool.execute(args, state, logger)
+            output = await tool.execute(args, state, session_logger)
         except Exception as e:  # noqa: BLE001 — surface as a tool error, never 500 the agent
-            logger.warning("Tool '%s' raised %s: %s", tool_name, type(e).__name__, e)
+            session_logger.warning("Tool '%s' raised %s: %s", tool_name, type(e).__name__, e)
             error = f"{type(e).__name__}: {e}"
             self._record_tool_outcome(session_id, tool_name, args, error)
             return {"results": json.dumps({"error": error})}
@@ -1292,6 +1299,10 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         tool_usage = self._tool_usage(session_id) if session_id else {}
         tool_outcomes = self._tool_outcomes(session_id) if session_id else None
         if session_id:
+            answer_key = hashlib.sha1(" ".join((body.expected_answer or "").split()).encode()).hexdigest()
+            started = self._session_start_times.get(session_id)
+            elapsed_s = time.monotonic() - started if started is not None else -1
+            logger.info("rollout_tag session=%s answer_key=%s elapsed_s=%.0f", session_id, answer_key, elapsed_s)
             self._end_session(session_id)
 
         if self._frontier_finance_grader is not None:
