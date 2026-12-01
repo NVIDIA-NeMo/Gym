@@ -80,6 +80,7 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
 )
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import BaseEpisodeRequest, EpisodeId
@@ -14573,6 +14574,71 @@ class TestEnvironmentServerRouting:
         assert record[nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "legacy_agent"
         assert record[AGENT_REF_KEY_NAME] == {"name": "hermes_legacy"}
 
+    async def test_run_from_config_names_a_flat_rows_taskset_on_its_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flat row whose dataset declares a taskset without a route runs as today, and its record names the taskset.
+
+        The agent's reply cannot set or replace the name: the collector writes it from the row.
+        """
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_bytes(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
+                    TASKSET_STAMP_KEY_NAME: "aime24",
+                }
+            )
+            + b"\n"
+        )
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                assert server_name == "legacy_environment"
+                assert json[TASKSET_STAMP_KEY_NAME] == "aime24"
+                return FakeResponse(200, {"reward": 1.0, "response": {}, TASKSET_STAMP_KEY_NAME: "echoed"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        client.global_config_dict = self._mixed_batch_config()
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: client.global_config_dict
+        )
+
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_jsonl_fpath),
+                output_jsonl_fpath=str(output_jsonl_fpath),
+                disable_health_check=True,
+            )
+        )
+
+        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
+        assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
+
+    def test_every_record_names_its_taskset_under_one_key(self) -> None:
+        """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
+        completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
+        stamp = nemo_gym.rollouts.rollout_collection._stamp_collector_fields
+        identity = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        rows = {
+            "episode": self._materialized_row() | identity,
+            "flat": {TASKSET_STAMP_KEY_NAME: "aime24"} | identity,
+            "unnamed": dict(identity),
+        }
+        records = {name: {} for name in rows}
+        for name, row in rows.items():
+            stamp(completed(row=row, result=records[name], rollout_latency_ms=None), records[name])
+
+        assert {name: record.get(TASKSET_STAMP_KEY_NAME) for name, record in records.items()} == {
+            "episode": "swe_pro",
+            "flat": "aime24",
+            "unnamed": None,
+        }
+
     async def test_progress_reward_averages_only_results_that_report_a_reward(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -18910,3 +18976,22 @@ def test_an_episode_request_carries_a_rollout_that_skips_token_capture(
     assert request.skip_token_capture is bool(episode_setting)
     # The model leaves the setting out when it is false, so a request that does not skip is unchanged.
     assert ("skip_token_capture" in request.model_dump()) is bool(episode_setting)
+
+
+def test_a_counted_judge_failure_counts_as_zero_whatever_placeholder_it_carries():
+    import nemo_gym.rollouts.rollout_collection as rollout_collection
+
+    row = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "_ng_failure_class": "judge_failed",
+        "failure_kind": "judge_unparseable",
+        "mask_sample": True,
+        "reward": 3.0,
+    }
+    [counted] = rollout_collection._counted_failure_rows([row], ["judge_failed"])
+    assert (counted["reward"], counted["mask_sample"]) == (0.0, False)
+    [kept] = rollout_collection._counted_failure_rows(
+        [row | {"_ng_failure_class": "agent_run_error"}], ["agent_run_error"]
+    )
+    assert kept["reward"] == 3.0
