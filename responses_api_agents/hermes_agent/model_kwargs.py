@@ -121,6 +121,9 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
     if getattr(agent, "_gym_model_calls_configured", False):
         return
     agent._disable_streaming = agent._disable_streaming_seed = True
+    # Distinct sampled calls must each survive execution and replay, even when their payloads agree.
+    # Hermes still validates calls, limits delegation, and applies its per-action guardrails.
+    agent._deduplicate_tool_calls = lambda tool_calls: tool_calls
     _install_continuation_fragment_capture()
     original_build_kwargs = agent._build_api_kwargs
     original_build_message = agent._build_assistant_message
