@@ -266,6 +266,26 @@ class FakeSandboxProvider:
         self.aclosed = True
 
 
+def test_sync_sandbox_connect_uses_the_existing_handle_and_closes_it() -> None:
+    class ReconnectableProvider(FakeSandboxProvider):
+        async def serialize_handle(self, handle, *, scope=None):
+            return {"sandbox_id": handle.sandbox_id}
+
+        async def connect(self, descriptor):
+            return SandboxHandle(sandbox_id=descriptor["sandbox_id"], provider_name=self.name, raw={})
+
+    provider = ReconnectableProvider()
+    sandbox = Sandbox.connect(provider, {"sandbox_id": "existing", "workdir": "/work"})
+    try:
+        sandbox.exec("pwd")
+        assert provider.created_specs == []
+        assert provider.exec_calls[0]["handle"].sandbox_id == "existing"
+        assert provider.exec_calls[0]["cwd"] == "/work"
+    finally:
+        sandbox.stop()
+    assert [handle.sandbox_id for handle in provider.closed] == ["existing"]
+
+
 class PlainSandboxProvider:
     name = "plain"
 

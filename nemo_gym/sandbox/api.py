@@ -1297,8 +1297,7 @@ class _AsyncLoopRunner:
 class Sandbox:
     """Synchronous wrapper around ``AsyncSandbox``.
 
-    ``pty``, ``serialize`` and ``connect`` are async-only; use ``AsyncSandbox``
-    for those."""
+    ``pty`` and ``serialize`` are async-only; use ``AsyncSandbox`` for those."""
 
     def __init__(
         self,
@@ -1368,6 +1367,25 @@ class Sandbox:
 
     def resume(self) -> None:
         self._runner.run("resume", self._async_sandbox.resume)
+
+    @classmethod
+    def connect(cls, provider: Mapping[str, Any] | SandboxProvider, descriptor: Mapping[str, Any]) -> "Sandbox":
+        """Attach to a sandbox another process created; :meth:`stop` then stops it."""
+        sandbox = cls.__new__(cls)
+        sandbox._runner = _AsyncLoopRunner()
+        try:
+            sandbox._async_sandbox = sandbox._runner.run(
+                "connect",
+                lambda: AsyncSandbox.connect(
+                    descriptor,
+                    provider=create_provider(provider) if isinstance(provider, Mapping) else provider,
+                ),
+            )
+        except BaseException:
+            sandbox._runner.close()
+            raise
+        sandbox._closed = False
+        return sandbox
 
     def stop(self) -> None:
         if self._closed:
