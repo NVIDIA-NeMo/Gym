@@ -318,6 +318,14 @@ the session's granted MCP catalog. For example, `bash_command` and the original
 name the model emitted. A name shared by multiple tools or already used by a native tool remains
 available through its qualified MCP names.
 
+For OpenClaw 2026.11.5, the plugin also preserves whitespace-only assistant text before tool calls
+and the model's `bash` spelling in subsequent Chat Completions requests. OpenClaw still authorizes
+and executes that call as `exec`. The plugin records completed provider responses within each
+prepared stream and session, then restores these two fields only when replay retains the same
+tool-call IDs, arguments, expected execution names, and visible text. It leaves changed or ambiguous
+calls unchanged. This record is not persisted across CLI restarts; it does not establish capture
+support for resumed sessions or compaction.
+
 Sandbox request support is deliberately explicit:
 
 - One activation per session. Concurrent sessions are independent.
