@@ -89,6 +89,9 @@ def _extract_text(outputs):
 
 
 class ParallelThinkingAgent(LangGraphAgentAdapter):
+    # With no tools, the graph only calls the model server and runs nothing the model wrote,
+    # so a seed that lends no sandbox runs it in this process, as Simple Agent's loop.
+    runs_loop_without_sandbox = True
     config: ParallelThinkingAgentConfig
 
     async def _call_model(self, state, prompt):

@@ -141,6 +141,9 @@ def _substitute_evidence(text: str, results: dict[str, str]) -> str:
 
 
 class ReWOOAgent(LangGraphAgentAdapter):
+    # With no tools, the graph only calls the model server (its LLM[...] steps are model calls) and runs nothing
+    # the model wrote, so a seed that lends no sandbox runs it in this process, as Simple Agent's loop.
+    runs_loop_without_sandbox = True
     config: ReWOOAgentConfig
 
     async def _call_model(self, state, prompt):

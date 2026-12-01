@@ -99,6 +99,9 @@ def _extract_text(outputs):
 
 # TODO: Use LangGraph's Send() API for the parallel worker dispatch, see langgraphs workflows.md Orchestrator-Worker pattern.
 class OrchestratorAgent(LangGraphAgentAdapter):
+    # With no tools, the graph only calls the model server and runs nothing the model wrote,
+    # so a seed that lends no sandbox runs it in this process, as Simple Agent's loop.
+    runs_loop_without_sandbox = True
     config: OrchestratorAgentConfig
 
     async def _call_model(self, state, prompt):
