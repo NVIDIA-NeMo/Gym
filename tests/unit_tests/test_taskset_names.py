@@ -5,11 +5,13 @@
 Results carry the catalog name in `_ng_taskset` (and an episode request's in `task_id.taskset`), so every dataset a
 catalog config declares names its taskset, and every manifest's config runs that manifest's taskset. A config that a
 manifest points at may only declare tasksets named after that manifest. A run preset (a config with no manifest) is
-held to the one manifest whose dataset it runs, else to the manifest whose config sits beside it (when the configs of
-several manifests sit there, the one its tasksets and routes name), or else to the nearest manifest above it. The
-optional label is run-local, such as a split (`:train`), a harness route (`:opencode`) or another test set of the entry
-(`:conv`). A config in a catalog folder that no manifest owns yet names nothing, and configs outside the catalog trees,
-such as a resources server's example config, name no catalog entry, so only the renamed names are refused there.
+held to the manifest whose dataset it runs, else to the manifest whose config sits beside it (when the configs of
+several manifests sit there, the one its tasksets and routes name), or else to the nearest manifest above it. When
+several manifests declare that dataset, as entries that run the same rows with different tools do, the preset may name
+any of them that is its place's entry or nested under it, or any of them when none is. The optional label is run-local,
+such as a split (`:train`), a harness route (`:opencode`) or another test set of the entry (`:conv`). A config in a
+catalog folder that no manifest owns yet names nothing, and configs outside the catalog trees, such as a resources
+server's example config, name no catalog entry, so only the renamed names are refused there.
 """
 
 import re
@@ -48,6 +50,17 @@ UNNAMED_MANIFESTS = {
     "terminal_bench_science": _TASK_FOLDERS,
     "vision2code": _INCLUDED,
 }
+# Run presets held to the entry their place gives, not to the entry that declares their dataset, and why. A dataset
+# file names rows, not the tools an entry grants, so the check cannot tell these presets from that entry's own runs.
+# This list only shrinks: an entry that is no longer needed fails the check.
+_FULL_SET_RELAY = (
+    "a deprecated relay preset, removed with the relay; it runs the full set that `hle_diamond/with_tools` declares "
+    "without that entry's tools"
+)
+NOT_HELD_TO_THEIR_DATASET = {
+    "benchmarks/hle_diamond/opencode_full.yaml": _FULL_SET_RELAY,
+    "benchmarks/hle_diamond/opencode_search_full.yaml": _FULL_SET_RELAY,
+}
 
 
 def taskset_problem(taskset: str, catalog_name: str) -> str | None:
@@ -59,6 +72,21 @@ def taskset_problem(taskset: str, catalog_name: str) -> str | None:
     if not LABEL.fullmatch(taskset.removeprefix(f"{catalog_name}:")):
         return "its label must be one name of letters, digits, `_`, `.` or `-`"
     return None
+
+
+def tasksets_problem(taskset: str, catalog_names: frozenset[str]) -> str | None:
+    """Why ``taskset`` names none of the catalog entries ``catalog_names``, or None when it names one."""
+    problems = [taskset_problem(taskset, name) for name in sorted(catalog_names)]
+    if None in problems:
+        return None
+    if len(problems) == 1:
+        return problems[0]
+    return f"must name one of {_listed(catalog_names)}, each with an optional `:<label>`"
+
+
+def _listed(catalog_names: frozenset[str]) -> str:
+    names = [f"`{name}`" for name in sorted(catalog_names)]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
 def renamed_problem(taskset: str) -> str | None:
@@ -157,49 +185,111 @@ def _declared_names(config_path: Path) -> set[tuple[str, str]]:
     return named | {("taskset", taskset) for taskset in _dataset_tasksets(composed)}
 
 
-def _owning_catalog_name(config_path: Path) -> str | None:
-    """The catalog name a config's tasksets must carry, or None when no catalog entry owns the config.
-
-    A run preset is matched first by what it runs: the one manifest that declares its datasets' files
-    (`hle_diamond/opencode.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the
-    config of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s
-    Claude Code copy), else under the nearest manifest above it. When the configs of several manifests sit beside it,
-    it is held to the one of them that its tasksets and routes name: `terminal_bench_science/miniswe_legacy_agent.yaml`
-    sits beside the configs of `terminal_bench_science` (`miniswe.yaml`) and `terminal_bench_science/resources_server`
-    (`codex.yaml`). When they name none of them, or more than one, the nearest manifest above holds it.
-    """
-    config_path = config_path.resolve()
-    names = _catalog_names_by_config()
-    if (name := names.get(config_path)) is not None:
-        return name
-    if config_path.relative_to(REPO_ROOT).parts[0] not in CATALOG_TREES:
-        return None
+def _dataset_owners(config_path: Path) -> frozenset[str]:
+    """The catalog names of the manifests that declare the dataset files a config runs, when all its files agree."""
     try:
         datasets = _datasets(_composed(config_path))
     except ConfigPathNotFoundError:
         datasets = _datasets(_load(config_path))
     declared = _catalog_names_by_dataset()
     runs = {frozenset(owners) for dataset in datasets if (owners := declared.get(str(dataset.get("jsonl_fpath"))))}
-    if len(runs) == 1 and len(owners := runs.pop()) == 1:
-        return next(iter(owners))
-    beside = {name for config, name in names.items() if config.parent == config_path.parent}
-    if len(beside) > 1:
-        beside &= {name.partition(":")[0] for _kind, name in _declared_names(config_path)}
+    return runs.pop() if len(runs) == 1 else frozenset()
+
+
+def _placed_catalog_name(config_path: Path) -> str | None:
+    """The catalog name a config's place gives: the one manifest config beside it, else the nearest manifest above."""
+    beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}
     if len(beside) == 1:
         return beside.pop()
     folders = _manifest_folders()
     return next((folders[folder] for folder in config_path.parents if folder in folders), None)
 
 
+def _named_beside(config_path: Path) -> str | None:
+    """The one entry, of several whose configs sit beside a config, that the config's tasksets and routes name.
+
+    `terminal_bench_science/miniswe_legacy_agent.yaml` sits beside the configs of `terminal_bench_science`
+    (`miniswe.yaml`) and `terminal_bench_science/resources_server` (`codex.yaml`), and runs rows that no manifest
+    declares.
+    """
+    beside = {name for config, name in _catalog_names_by_config().items() if config.parent == config_path.parent}
+    named = beside & {name.partition(":")[0] for _kind, name in _declared_names(config_path)}
+    return named.pop() if len(beside) > 1 and len(named) == 1 else None
+
+
+def _owning_catalog_names(config_path: Path) -> frozenset[str]:
+    """The catalog names a config's tasksets may carry, one of them each; empty when no catalog entry owns the config.
+
+    A run preset is matched first by what it runs: the manifests that declare its datasets' files
+    (`hle_diamond/opencode.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the
+    config of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s
+    Claude Code copy), else under the nearest manifest above it. When it runs no manifest's rows and the configs of
+    several manifests sit beside it, it is held to the one of them that its tasksets and routes name. When several
+    manifests declare its files, an entry that grants other tools nests under the one it extends, so the preset may
+    name any of them that is its place's entry or nested under it, or any of them when none is:
+    `hle_diamond/pi_search.yaml` runs the text rows that `hle_diamond/text` runs without tools and its two nested
+    entries run with tools.
+    """
+    config_path = config_path.resolve()
+    if (name := _catalog_names_by_config().get(config_path)) is not None:
+        return frozenset({name})
+    relative = config_path.relative_to(REPO_ROOT)
+    if relative.parts[0] not in CATALOG_TREES:
+        return frozenset()
+    placed = _placed_catalog_name(config_path)
+    owners = frozenset() if relative.as_posix() in NOT_HELD_TO_THEIR_DATASET else _dataset_owners(config_path)
+    if len(owners) > 1 and placed is not None:
+        owners = frozenset(name for name in owners if name == placed or name.startswith(f"{placed}/")) or owners
+    if owners:
+        return owners
+    if (named := _named_beside(config_path)) is not None:
+        return frozenset({named})
+    return frozenset() if placed is None else frozenset({placed})
+
+
 def test_every_catalog_config_names_its_catalog_entry_in_its_tasksets() -> None:
     problems = []
     for path in _tracked_yaml():
-        if path.name == "manifest.yaml" or (catalog_name := _owning_catalog_name(path)) is None:
+        if path.name == "manifest.yaml" or not (catalog_names := _owning_catalog_names(path)):
             continue
         for kind, name in sorted(_declared_names(path)):
-            if (problem := taskset_problem(name, catalog_name)) is not None:
+            if (problem := tasksets_problem(name, catalog_names)) is not None:
                 problems.append(f"{path.relative_to(REPO_ROOT)}: {kind} `{name}` {problem}")
     assert not problems, "Tasksets that do not name their catalog entry:\n" + "\n".join(problems)
+
+
+def test_every_preset_not_held_to_its_dataset_still_needs_the_exception() -> None:
+    problems = []
+    for relative in sorted(NOT_HELD_TO_THEIR_DATASET):
+        path = REPO_ROOT / relative
+        if not path.is_file():
+            problems.append(f"{relative}: no such config; remove the entry")
+            continue
+        owners = _dataset_owners(path.resolve())
+        tasksets = _dataset_tasksets(_composed(path))
+        if not owners or all(tasksets_problem(taskset, owners) is None for taskset in tasksets):
+            problems.append(
+                f"{relative}: no entry declares its dataset, or its tasksets name one that does; remove it"
+            )
+    assert not problems, "Entries of NOT_HELD_TO_THEIR_DATASET that are no longer needed:\n" + "\n".join(problems)
+
+
+def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None:
+    # Three entries run the HLE-Diamond text rows, with no tools, Tavily search, or upstream's web tools. A preset in
+    # `benchmarks/hle_diamond/` that runs those rows may name any of them, but not `hle_diamond`, the entry its
+    # folder holds, whose rows are the full set.
+    text_entries = frozenset({"hle_diamond/text", "hle_diamond/text/tavily_search", "hle_diamond/text/with_tools"})
+    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle_diamond/pi_search.yaml") == text_entries
+    assert tasksets_problem("hle_diamond/text/tavily_search", text_entries) is None
+    assert tasksets_problem("hle_diamond/text:opencode", text_entries) is None
+    assert tasksets_problem("hle_diamond", text_entries) == (
+        "must name one of `hle_diamond/text`, `hle_diamond/text/tavily_search` or `hle_diamond/text/with_tools`, "
+        "each with an optional `:<label>`"
+    )
+    # Only the entries at or below its place count: HLE's presets run rows that a suite's entry outside `hle` declares
+    # too, and must still name `hle`.
+    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/opencode.yaml").resolve()) > {"hle"}
+    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/opencode.yaml") == {"hle"}
 
 
 def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
@@ -207,14 +297,14 @@ def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
     # unnamed. Only the config's own declarations count; one it includes from another catalog config is checked there.
     problems = []
     for path in _tracked_yaml():
-        if path.name == "manifest.yaml" or (catalog_name := _owning_catalog_name(path)) is None:
+        if path.name == "manifest.yaml" or not (catalog_names := _owning_catalog_names(path)):
             continue
         own = _load(path)
         for dataset in _datasets(own) if isinstance(own, dict) else ():
             if dataset.get("taskset") is None:
                 problems.append(
                     f"{path.relative_to(REPO_ROOT)}: dataset `{dataset.get('name')}` sets no `taskset`; "
-                    f"name it `{catalog_name}`, or `{catalog_name}:<label>` for a split such as `:train`"
+                    f"name it {_listed(catalog_names)}, with `:<label>` for a split such as `:train`"
                 )
     assert not problems, "Datasets that do not name their taskset:\n" + "\n".join(problems)
 
@@ -270,7 +360,7 @@ def test_a_run_preset_beside_several_entries_configs_belongs_to_the_one_it_names
     preset = folder / "preset.yaml"
     preset.write_text(yaml.safe_dump(config), encoding="utf-8")
 
-    assert _owning_catalog_name(preset) == owner
+    assert _owning_catalog_names(preset) == {owner}
 
 
 def test_no_config_uses_a_renamed_taskset() -> None:

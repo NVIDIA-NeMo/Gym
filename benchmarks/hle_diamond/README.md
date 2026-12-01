@@ -48,11 +48,29 @@ cover 728/1000 questions. They run `opencode_agent` and `pi_agent` in agent sess
 sandbox and attaches it with `opencode run --file`, so the image reaches the model call as an `image_url`
 part (Sandboxed agents (with tools) > Image questions through OpenCode). `opencode_full` and
 `opencode_search_full` run all 1000 the same way on the deprecated `opencode_sandboxed_agent`. The
-deprecated Pi adapter accepts `input_text` parts only, so no Pi preset covers the image rows. The search
-presets and `opencode_hle_tools` are selectable with `--benchmark` but, exactly like `hle/opencode_search`
-and `hle/pi_search`, do not appear in `gym list benchmarks` because they extend another preset without
-redeclaring the dataset; `hle_diamond/opencode_reference` restates it (its header says why) and is listed,
-and `hle_diamond/opencode_hle_tools_full` declares its own dataset and is listed too.
+deprecated Pi adapter accepts `input_text` parts only, so no Pi preset covers the image rows. Every preset
+is selectable with `--benchmark hle_diamond/<preset>`. The tool presets restate their dataset to carry their
+own taskset (Catalog entries and tasksets below), so `gym list benchmarks` lists them too: `opencode_search`,
+`opencode_hle_tools` and `opencode_hle_tools_full` under the catalog entry whose config each is, the others
+under `hle_diamond/<preset>`.
+
+**Catalog entries and tasksets.** Rollout collection stamps a preset's taskset on every result, and results
+under one taskset are compared as one measurement: the same rows, the same tools granted by the environment
+and the same judge. Only the harness may differ: the agent (the simple agent, or OpenCode or Pi with their
+built-in tools) and the prompt layout it takes. A preset that grants other tools therefore runs another catalog
+entry, nested under the one it extends:
+
+| Catalog entry (taskset) | Rows | Tools the environment grants | Presets |
+| --- | --- | --- | --- |
+| `hle_diamond` | 1000 | none | `config.yaml` |
+| `hle_diamond/text` | 728 | none | `text.yaml`, `opencode`, `pi` |
+| `hle_diamond/text/tavily_search` | 728 | Tavily search and page tools | `opencode_search` (the entry's config), `pi_search`, `opencode_reference` |
+| `hle_diamond/text/with_tools` | 728 | upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools` |
+| `hle_diamond/with_tools` | 1000 | upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools_full` |
+
+The deprecated relay presets keep the tasksets they had, `hle_diamond/text` for the five `*_legacy_agent`
+presets and `hle_diamond` for `opencode_full` and `opencode_search_full`, although four of them grant Tavily
+search. Do not pool their results with those of the presets above.
 
 **Deprecated relay presets.** A preset named `*_legacy_agent` runs a deprecated sandboxed agent
 (`opencode_sandboxed_agent` or `pi_sandboxed_agent`) behind the `legacy_agent` relay and goes away
@@ -509,7 +527,7 @@ Commands that were run from the repository root with `hf_token`, `policy_base_ur
 gym eval prepare --benchmark hle_diamond        # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl (272 with an image)
 gym eval prepare --benchmark hle_diamond/text   # Wrote 728 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl (skipped 272 image questions)
 gym eval prepare --benchmark hle_diamond/opencode_full  # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl (272 with an image)
-gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, and the listed *_legacy_agent presets
+gym list benchmarks | grep hle_diamond          # the five catalog entries (hle_diamond, hle_diamond/text, hle_diamond/text/tavily_search, hle_diamond/text/with_tools, hle_diamond/with_tools), hle_diamond/opencode, hle_diamond/pi, hle_diamond/pi_search, hle_diamond/opencode_reference, hle_diamond/opencode_full, and the listed *_legacy_agent presets
 ```
 
 `gym eval prepare --benchmark hle_diamond/opencode_hle_tools_full` prepares the same
@@ -968,7 +986,7 @@ search and page tools in place of exactly `web_search` and `web_fetch` (the note
 provides exactly those two tools, keeping this agent, image and egress policy (Upstream web tools)), the
 weaker leakage policy (Search exclusions), 728/1000 text rows, and the judge alias. The preset restates the dataset block
 because Gym's `_inherit_from` is a single-step rename (a chained `_inherit_from` leaves the agent
-without an entrypoint), which is also why it appears in `gym list benchmarks`; a test holds its agent
+without an entrypoint), and its results go under `opencode_search`'s taskset, `hle_diamond/text/tavily_search`; a test holds its agent
 equal to `opencode_search`'s apart from the image and the note.
 
 **OpenSandbox gate: open.** No OpenSandbox run of this preset, of `opencode_hle_tools`, of `opencode_hle_tools_full` or of the image exists; the only run is the

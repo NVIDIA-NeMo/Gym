@@ -13,9 +13,9 @@
 #
 # The agent keeps the reference preset's name (hle_diamond_opencode_reference_agent): the agent IS the reference
 # agent, the tool server is what differs, and sandbox_docker_local.yaml therefore refuses to compose with this
-# preset unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported (see that file). Not a
-# benchmark of its own (no dataset redeclared), exactly like opencode_search.yaml: selectable with --benchmark,
-# not listed.
+# preset unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported (see that file). It restates
+# the dataset only to file its results under its own taskset, hle_diamond/text/with_tools, whose manifest
+# (text/with_tools/manifest.yaml) points here.
 config_paths:
 - benchmarks/hle_diamond/opencode_reference.yaml
 # The Tavily tool server of opencode_search.yaml is not started: web_tools is the only tool server.
@@ -32,6 +32,15 @@ web_tools:
 hle_diamond_opencode_reference_agent:
   responses_api_agents:
     opencode_agent:
+      # The taskset lives on the dataset entry, so this preset restates the dataset it inherits with its own taskset.
+      datasets:
+      - name: hle_diamond_text
+        type: benchmark
+        taskset: hle_diamond/text/with_tools
+        jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+        prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+        prepare_script: benchmarks/hle_diamond/prepare_text.py
+        num_repeats: 1
       tool_servers:
       - type: resources_servers
         name: web_tools
