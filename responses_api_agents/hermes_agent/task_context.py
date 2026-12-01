@@ -11,30 +11,68 @@ from typing import Any
 from pydantic import JsonValue
 
 from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.core import FailureBoundary, NgFailureEvent
+from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN, PROVIDER_COMMAND_TIMEOUT
 from nemo_gym.sandbox import AsyncSandbox
 
 
 # Where a Harbor environment server leaves the task's own MCP servers and skills directory in the agent's sandbox.
 TASK_CONTEXT_FILE = "/tmp/.nemo-gym/task.json"
+# The ``operation`` of the harness failure a read the sandbox did not finish raises.
+READ_TASK_CONTEXT_OPERATION = "hermes.read_task_context"
+
+
+def _read_command(path: str) -> str:
+    """Shell that prints ``present`` and then the file, or nothing when the file is confirmed absent.
+
+    ``[ -e ]`` is also false for a file inside a folder the user cannot search, so absence counts only when the
+    nearest existing folder above the file can be searched. Otherwise the command exits 3. A file that exists and
+    cannot be read fails in ``cat``.
+    """
+    return (
+        f"path={quote(path)}; "
+        'if [ -e "$path" ] || [ -L "$path" ]; then echo present && cat "$path"; exit; fi; '
+        'dir=$(dirname "$path"); '
+        "while :; do "
+        'if [ -d "$dir" ]; then '
+        'if [ -x "$dir" ]; then exit 0; fi; echo "cannot search $dir" >&2; exit 3; '
+        "fi; "
+        'if [ "$dir" = / ]; then exit 3; fi; '
+        'dir=$(dirname "$dir"); '
+        "done"
+    )
 
 
 async def read_task_context(sandbox: AsyncSandbox) -> dict[str, JsonValue]:
     """The task's own MCP servers and skills directory, from the file a Harbor environment server writes.
 
-    A read that ran and found nothing returns ``{}``. A provider failure raises, because running the task without
-    the tools it declares would score a silent zero. A file that is not a JSON object is the task's own error, so
-    the seed is refused rather than retried.
+    Only a file that is confirmed absent returns ``{}``. A command the sandbox did not finish raises a harness
+    failure with the provider's evidence, and a file or folder the user cannot read raises, because running the
+    task without the tools it declares would score a silent zero. A file that is empty or not a JSON object is the
+    task's own error, so the seed is refused rather than retried.
     """
-    path = quote(TASK_CONTEXT_FILE)
-    # A file that exists but cannot be read fails the read instead of passing for an absent one.
-    result = await sandbox.exec(f"if [ -e {path} ]; then cat {path}; fi", cwd="/", timeout_s=30)
-    if result.error_type is not None or result.return_code != 0:
-        raise RuntimeError(
-            f"The sandbox could not read {TASK_CONTEXT_FILE}: {result.error_type or result.return_code}"
+    result = await sandbox.exec(_read_command(TASK_CONTEXT_FILE), cwd="/", timeout_s=30)
+    if result.error_type is not None:
+        # The provider reports its own events; this one names the seed step that could not finish.
+        raise NgFailureEvent(
+            boundary=FailureBoundary.HARNESS,
+            failure_kind=(
+                PROVIDER_COMMAND_TIMEOUT if result.error_type == "timeout" else PROVIDER_COMMAND_OUTCOME_UNKNOWN
+            ),
+            failure_reason=f"The sandbox did not finish reading {TASK_CONTEXT_FILE}: {result.error_type}",
+            operation=READ_TASK_CONTEXT_OPERATION,
+            stage="seed",
         )
-    text = (result.stdout or "").strip()
-    if not text:
+    if result.return_code != 0:
+        raise RuntimeError(
+            f"The sandbox could not read {TASK_CONTEXT_FILE}: exit {result.return_code}: "
+            f"{(result.stderr or '').strip()[:500]}"
+        )
+    present, _, text = (result.stdout or "").partition("\n")
+    if not present.strip():
         return {}
+    if present.strip() != "present":
+        raise RuntimeError(f"The sandbox returned an unexpected answer reading {TASK_CONTEXT_FILE}")
     try:
         context = json.loads(text)
     except json.JSONDecodeError as error:
