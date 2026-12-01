@@ -170,6 +170,11 @@ class PreparedTaskset:
     # Where the dataset came from (``manifest.toml``'s ``[dataset].source``: ``harbor-registry``,
     # ``harbor-package-store``, ``git`` or ``local``), for the run summary.
     dataset_source: str | None = None
+    # The hub reference the dataset was fetched from (``manifest.toml``'s ``[dataset].ref``, such as
+    # ``harbor:terminal-bench@2.0``), ``None`` for a local folder.
+    dataset_ref: str | None = None
+    # The committed dataset entry the target named or a hub pull landed in (``environments/harbor/<entry>``).
+    entry: str | None = None
 
 
 @dataclass(frozen=True)
@@ -458,6 +463,8 @@ def prepare_target(
         dataset=dataset or GymDatasetConfig(),
         task_source=task_source,
         dataset_source=identity.source,
+        dataset_ref=identity.ref,
+        entry=entry.name if entry is not None else None,
     )
 
 

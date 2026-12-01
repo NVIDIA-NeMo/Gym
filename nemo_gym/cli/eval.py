@@ -49,7 +49,7 @@ from nemo_gym.cli.utils import (
     print_rich_table,
     render_component_inspection,
 )
-from nemo_gym.client.usage_telemetry import begin_run, record_no_run
+from nemo_gym.client.usage_telemetry import begin_run, note_task_folders, record_no_run
 from nemo_gym.config.config_types import (
     BaseNeMoGymCLIConfig,
     ConfigError,
@@ -1695,6 +1695,9 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         validate_target(args, overrides, agent=agent, preparation_overrides=preparation_overrides)
         return
     prepared = _prepare_for_agent(args, preparation_overrides or overrides, agent, sandbox)
+    note_task_folders(
+        taskset=prepared.taskset, entry=prepared.entry, source=prepared.dataset_source, ref=prepared.dataset_ref
+    )
     if prepared.skipped and not getattr(args, "skip_unloadable", False):
         args._parser.error(
             f"{len(prepared.skipped)} task(s) could not load (see {prepared.output_dir / 'skipped.json'}):"

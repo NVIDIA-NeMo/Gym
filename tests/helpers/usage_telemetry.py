@@ -54,6 +54,8 @@ def isolate_usage_telemetry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.delenv(usage_telemetry._SERVER_PROCESS_ENV_VAR, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(usage_telemetry, "_run", None)
+    monkeypatch.setattr(usage_telemetry, "_pending_task_sources", {})
+    monkeypatch.setattr(usage_telemetry, "_pending_tasksets", {})
     monkeypatch.setattr(usage_telemetry, "_in_cli_command", False)
 
 

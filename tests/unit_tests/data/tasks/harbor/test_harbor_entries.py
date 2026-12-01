@@ -1232,7 +1232,12 @@ class TestPullDataset:
         pull_dataset("ds_entry")
         first = Manifest.read(destination)
         assert first.ref == "harbor:ds@1.0"
-        assert prepare_target("ds_entry", output_root=tmp_path / "out").dataset_source == "harbor-registry"
+        prepared = prepare_target("ds_entry", output_root=tmp_path / "out")
+        assert (prepared.dataset_source, prepared.dataset_ref, prepared.entry) == (
+            "harbor-registry",
+            "harbor:ds@1.0",
+            "ds_entry",
+        )
         # Unpinned: the recorded version is the registry's pick, so the name resolves without a pull.
         (entry / "dataset.toml").write_text('[gym]\nsource = "harbor:ds"\n')
         assert prepare_target("ds_entry", output_root=tmp_path / "out").dataset_source == "harbor-registry"

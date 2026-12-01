@@ -57,7 +57,7 @@ def test_dispatches_add_up_across_calls(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     [parameters] = run_events(payloads)
     assert (parameters["taskCount"], parameters["rolloutCount"], parameters["concurrency"]) == (6, 12, 16)
-    assert parameters["environments"] == ["example_single_tool_call"]
+    assert parameters["resourcesServers"] == ["example_single_tool_call"]
     assert parameters["agentHarnesses"] == ["custom"]
     assert parameters["modelNames"] == ["Qwen/Qwen3-8B"]
 
