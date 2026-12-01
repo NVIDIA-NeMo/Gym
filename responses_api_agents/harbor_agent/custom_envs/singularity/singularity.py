@@ -726,6 +726,9 @@ class SingularityEnvironment(BaseEnvironment):
             except asyncio.CancelledError:
                 pass
 
+        # Forget the process, so a later call cannot signal a group that has since reused its PID
+        self._server_process = None
+
     def _kill_server_group(self) -> None:
         """SIGKILL the server's process group (pgid == pid, see start_new_session)."""
         try:
