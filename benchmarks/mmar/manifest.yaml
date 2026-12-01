@@ -3,12 +3,24 @@ version: 0.1.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
-domain: other
+domain: audio_understanding
 description: Multiple-choice reasoning over the 1,000 MMAR audio questions (speech, sound, music and mixtures; the 294 speech questions can be selected alone), scored by accuracy per category.
 modality: audio
 licensing: CC-BY-NC-4.0
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- pzelasko
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+- reasoning
+domains:
+- general
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
