@@ -8,9 +8,9 @@ manifest points at may only declare tasksets named after that manifest. A run pr
 held to the manifest whose dataset it runs, else to the manifest whose config sits beside it, or else to the
 nearest manifest above it. When several manifests declare that dataset, as entries that run the same rows with
 different tools do, the preset may name any of them that is its place's entry or nested under it, or any of them when
-none is. The optional label is run-local, such as a split (`:train`), a harness route (`:opencode`) or another test set of the entry (`:conv`). A
-config in a catalog folder that no manifest owns yet names nothing, and configs outside the catalog trees, such as a
-resources server's example config, name no catalog entry, so only the renamed names are refused there.
+none is. The optional label is run-local, such as a split (`:train`), a harness route (`:opencode`) or a smoke run
+(`:smoke`). A config in a catalog folder that no manifest owns yet names nothing, and configs outside the catalog
+trees, such as a resources server's example config, name no catalog entry, so only the renamed names are refused there.
 """
 
 import re
@@ -170,13 +170,21 @@ def _manifest_folders() -> dict[Path, str]:
 
 
 def _dataset_owners(config_path: Path) -> frozenset[str]:
-    """The catalog names of the manifests that declare the dataset files a config runs, when all its files agree."""
+    """The catalog names of the manifests that declare the dataset files a config runs, when all its files agree.
+
+    Only datasets that name a taskset count: a dataset without one that the config includes from a resources server,
+    such as the Arena server's `validation` set, is not one of the config's tasksets.
+    """
     try:
         datasets = _datasets(_composed(config_path))
     except ConfigPathNotFoundError:
         datasets = _datasets(_load(config_path))
     declared = _catalog_names_by_dataset()
-    runs = {frozenset(owners) for dataset in datasets if (owners := declared.get(str(dataset.get("jsonl_fpath"))))}
+    runs = {
+        frozenset(owners)
+        for dataset in datasets
+        if dataset.get("taskset") is not None and (owners := declared.get(str(dataset.get("jsonl_fpath"))))
+    }
     return runs.pop() if len(runs) == 1 else frozenset()
 
 
@@ -270,6 +278,16 @@ def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None
     hle_entries = frozenset({"hle", "hle/tavily_search"})
     assert _dataset_owners((REPO_ROOT / "benchmarks/hle/opencode.yaml").resolve()) > hle_entries
     assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/opencode.yaml") == hle_entries
+
+
+def test_a_dataset_without_a_taskset_does_not_pick_the_entry() -> None:
+    # The GLM judge config also composes the Arena resources server's `validation` set, which names no taskset and
+    # sits at `lmarena_v3`'s data file; the preset runs `lmarena_v3/nano35`'s rows.
+    config = (REPO_ROOT / "benchmarks/lmarena_v3/config_nano35_glm53_judge.yaml").resolve()
+    assert "benchmarks/lmarena_v3/data/lmarena_v3_validation.jsonl" in {
+        str(dataset.get("jsonl_fpath")) for dataset in _datasets(_composed(config))
+    }
+    assert _owning_catalog_names(config) == {"lmarena_v3/nano35"}
 
 
 def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
