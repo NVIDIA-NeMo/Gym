@@ -254,27 +254,20 @@ def test_a_failed_recount_disables_the_status_after_an_aggregation_holding_it(tm
     status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
     refresh_run_status(output)
     read_by_aggregation = status.read_text()
-    recount_reached_the_status = threading.Event()
-    real_lock = rollout_collection.run_status_lock
+    recount_disabled = threading.Event()
     real_disable = rollout_collection.disable_run_status
-
-    @contextmanager
-    def lock_once_waiting(status_fpath):
-        recount_reached_the_status.set()
-        with real_lock(status_fpath):
-            yield
 
     def disable_then_report(status_fpath, error):
         real_disable(status_fpath, error)
-        recount_reached_the_status.set()
+        recount_disabled.set()
 
     def aggregation():
-        with real_lock(status):
+        with batch_status.run_status_lock(status):
             aggregation_holds_the_lock.set()
-            recount_reached_the_status.wait(timeout=30)
+            # A recount that ignored the lock disables in this window; one that waits for it cannot.
+            recount_disabled.wait(timeout=1)
             status.write_text(read_by_aggregation)
 
-    monkeypatch.setattr(rollout_collection, "run_status_lock", lock_once_waiting)
     monkeypatch.setattr(rollout_collection, "disable_run_status", disable_then_report)
     monkeypatch.setattr(RolloutStore, "read", classmethod(lambda cls, *args, **kwargs: None))
     aggregation_holds_the_lock = threading.Event()
