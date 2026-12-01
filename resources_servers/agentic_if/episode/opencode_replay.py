@@ -4,7 +4,7 @@
 
 The workspace half runs at seed: replay the prefix's shell commands, reset the files to the episode's base tree and
 apply the recorded diff, which is taken against that tree (or reset them to the Git index the replayed commands leave,
-for a prefix whose diffs were taken against the index).
+for a prefix whose diffs were taken against the index; each of its commands then runs on the files it was recorded on).
 The session half is OpenCode's: the harness imports the staged prefix export and continues it. Verification binds the
 continued root session back to the prefix it restored (``continued_session``).
 """
@@ -30,6 +30,21 @@ async def _workspace_diff(sandbox: BoundSandbox, *, base: str | None, exclude: t
     return current.stdout or ""
 
 
+async def _reset_files(sandbox: BoundSandbox, *, against: str | None, exclude: tuple[str, ...], staging: str) -> None:
+    """Undo, as a patch, what the files hold beyond ``against`` (the Git index when None), leaving out ``exclude``.
+
+    The index stays as it is. This is a fresh, resource-owned task sandbox, never the host checkout.
+    """
+    replayed = quote(f"{staging}/replayed.patch")
+    reset = await sandbox.exec(
+        command=f"( {workspace_diff_command(against, exclude=exclude)} ) > {replayed} && "
+        f"{{ [ ! -s {replayed} ] || git apply -R --binary --whitespace=nowarn {replayed}; }}",
+        timeout_s=600,
+    )
+    if reset.return_code != 0 or reset.error_type:
+        raise RuntimeError("cannot reset the sandbox repository before restoring the prefix")
+
+
 async def restore_workspace(
     sandbox: BoundSandbox, spec: RuntimeSpec, continuation: ContinuationSpec, *, base: str, staging: str
 ) -> dict[str, JsonValue]:
@@ -37,15 +52,18 @@ async def restore_workspace(
 
     ``base`` is the episode's base tree, which the recorded diff is taken against, unless the continuation's diffs were
     taken against the Git index (``workspace_diff_base``): the files are then reset to, and compared against, the index
-    the replayed commands leave. ``staging`` is a directory of the task identity, outside the repository, for the
-    patches. A replayed command that times out fails the restore, unless the continuation counts it as a mismatch
-    (``replay_timeouts``).
+    the replayed commands leave, and a replayed command after an edit or write (which replay does not rerun) first gets
+    the files it was recorded on, so that what it stages is what the prefix staged. ``staging`` is a directory of the
+    task identity, outside the repository, for the patches. A replayed command that times out fails the restore, unless
+    the continuation counts it as a mismatch (``replay_timeouts``).
     """
     source = continuation.prefix_export
     workdir = sandbox.workdir or str(source["info"].get("directory") or ".")
     against = None if continuation.workspace_diff_base == "index" else base
     mismatches, timeouts = [], []
-    commands = opencode_prefix.recorded_commands(source, default_workdir=workdir)
+    commands = opencode_prefix.recorded_commands(
+        source, default_workdir=workdir, with_workspace=continuation.workspace_diff_base == "index"
+    )
     remote = None
     touched = set()
     if continuation.workspace_diff.strip():
@@ -66,6 +84,21 @@ async def restore_workspace(
         initial_paths.append(path)
     untouched = tuple(path for path in initial_paths if path not in touched)
     for index, recorded in enumerate(commands):
+        if recorded.workspace_before is not None:
+            # Against the index, the restored diff is only as good as the index the replayed commands leave. A command
+            # that stages (git add, git commit -a) after an edit or write must stage the files the prefix staged.
+            await _reset_files(sandbox, against=None, exclude=untouched, staging=staging)
+            if recorded.workspace_before.strip():
+                before = f"{staging}/before.patch"
+                await upload_text(sandbox, before, recorded.workspace_before)
+                applied = await sandbox.exec(
+                    command=f"git apply --binary --whitespace=nowarn {quote(before)}", timeout_s=600
+                )
+                if applied.return_code != 0 or applied.error_type:
+                    raise RuntimeError(
+                        f"cannot restore the files replayed command {index} ran on: the prefix's index cannot be "
+                        "reconstructed"
+                    )
         result = await sandbox.exec(
             command=f'"${{SHELL:-/bin/sh}}" -c {quote(recorded.command)}',
             cwd=recorded.workdir,
@@ -81,18 +114,10 @@ async def restore_workspace(
         observed = ((result.stdout or "") + (result.stderr or "")).strip()
         if result.return_code != 0 or observed != recorded.output.strip():
             mismatches.append(index)
-    # Back to the recorded diff's base: undo, as a patch, what the replayed commands left in the files. The index they
-    # may have staged stays as it is. Against the base tree, the recorded diff describes the files whatever was staged;
-    # against the index, it describes them relative to what the replayed commands staged again. This is a fresh,
-    # resource-owned task sandbox, never the host checkout.
-    replayed = quote(f"{staging}/replayed.patch")
-    reset = await sandbox.exec(
-        command=f"( {workspace_diff_command(against, exclude=untouched)} ) > {replayed} && "
-        f"{{ [ ! -s {replayed} ] || git apply -R --binary --whitespace=nowarn {replayed}; }}",
-        timeout_s=600,
-    )
-    if reset.return_code != 0 or reset.error_type:
-        raise RuntimeError("cannot reset the sandbox repository before restoring the prefix")
+    # Back to the recorded diff's base: undo what the replayed commands left in the files. The index they may have
+    # staged stays as it is. Against the base tree, the recorded diff describes the files whatever was staged; against
+    # the index, it describes them relative to what the replayed commands staged again.
+    await _reset_files(sandbox, against=against, exclude=untouched, staging=staging)
     if continuation.workspace_diff.strip():
         applied = await sandbox.exec(command=f"git apply --binary --whitespace=nowarn {quote(remote)}", timeout_s=600)
         if applied.return_code != 0 or applied.error_type:

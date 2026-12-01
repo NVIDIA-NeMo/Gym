@@ -77,3 +77,25 @@ def test_recorded_diff_is_the_last_record_unless_a_later_file_change_has_none() 
     failed = session([stamped("edit", "completed", "diff-1")], [stamped("bash", "error", None)])
     with pytest.raises(ReplayError, match="no record of its own"):
         recorded_workspace_diff(failed)
+
+
+def test_a_command_after_an_edit_or_write_carries_the_files_it_ran_against() -> None:
+    steps = [
+        ("bash", "d0"),
+        ("edit", "d1"),
+        ("read", None),
+        ("bash", "d2"),
+        ("bash", "d3"),
+        ("write", "d4"),
+        ("edit", "d5"),
+        ("bash", "d6"),
+    ]
+    recorded = export(*(stamped(name, "completed", diff) for name, diff in steps))
+    commands = recorded_commands(recorded, default_workdir="/w", with_workspace=True)
+    assert [command.workspace_before for command in commands] == [None, "d1", None, "d5"]
+    # The last edit before a command recorded no workspace diff: the files that command ran against are unknown.
+    unknown = export(*(stamped(name, "completed", None if diff == "d5" else diff) for name, diff in steps))
+    with pytest.raises(ReplayError, match="recorded no workspace diff"):
+        recorded_commands(unknown, default_workdir="/w", with_workspace=True)
+    # A restore against the base tree asks for neither.
+    assert {command.workspace_before for command in recorded_commands(unknown, default_workdir="/w")} == {None}

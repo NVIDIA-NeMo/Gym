@@ -10,6 +10,7 @@ import subprocess
 
 import pytest
 
+from resources_servers.agentic_if.episode.opencode_prefix import ReplayError
 from resources_servers.agentic_if.episode.opencode_replay import restore_prefix_workspace, restore_workspace
 from resources_servers.agentic_if.episode.runtime import BoundSandbox
 from resources_servers.agentic_if.episode.session_evidence import with_seed_facts
@@ -253,3 +254,90 @@ async def test_what_a_prefix_staged_is_no_change_of_the_continued_session_and_it
     assert (marked["l2"]["changed_repo"], marked["l2"]["changed_paths"]) == (True, ["kept.txt"])
     result = engine.grade([NO_CHANGE_AFTER_QUESTION], evidence, judge=Judge()).checks[0]
     assert result.status == "fail" and result.explanation == "called: edit kept.txt"
+
+
+def files_and_index(repo) -> tuple[dict[str, bytes], str]:
+    """The worktree's files and the staged entries (mode, blob, stage, path)."""
+    files = {
+        str(path.relative_to(repo)): path.read_bytes()
+        for path in sorted(repo.rglob("*"))
+        if path.is_file() and ".git" not in path.relative_to(repo).parts
+    }
+    return files, git(repo, "ls-files", "--stage")
+
+
+async def restore_steps(tmp_path, steps, *, unrecorded=()):
+    """Record a prefix in the task repository, return the repository to its commit and restore the prefix as seed does.
+
+    Each step is (tool, argument, text): a bash call runs the command `argument`; an edit or write call writes `text` to
+    the file `argument`, as the model's file tools do, which replay does not rerun. Each call is stamped with the
+    index-relative diff after it, except the steps in `unrecorded`. Returns the repository, the receipt and the files and
+    staged entries the prefix left."""
+    repo, sandbox, base = await repository(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    parts = []
+    for ident, (tool, argument, text) in enumerate(steps):
+        if tool == "bash":
+            subprocess.run(["/bin/sh", "-c", argument], cwd=repo, check=True)
+            args = {"command": argument}
+        else:
+            (repo / argument).write_text(text)
+            args = {"filePath": argument}
+        parts.append(tool_part(f"p{ident}", tool, args, index_relative_diff(repo, scratch)))
+        if ident in unrecorded:
+            del parts[-1]["state"]["metadata"]["nemo_gym_profile"]["workspace_diff"]
+    recorded = files_and_index(repo)
+    git(repo, "reset", "-q", "--hard")
+    git(repo, "clean", "-fdq")
+    prefix = exported("root")
+    prefix["info"]["directory"] = str(repo)
+    prefix["messages"][1]["parts"] = parts
+    continuation = {
+        "mode": "restore",
+        "prefix_export": prefix,
+        "workspace_diff": parts[-1]["state"]["metadata"]["nemo_gym_profile"]["workspace_diff"],
+        "source_task_sha256": "a" * 64,
+        "source_tools_sha256": "b" * 64,
+        "workspace_diff_base": "index",
+    }
+    spec = RuntimeSpec(harness="opencode", task_backend="swe", continuation=continuation)
+    return repo, await restore_prefix_workspace(sandbox, spec, base=base), recorded
+
+
+# Prefixes that stage with git around the model's edits and writes. The last two, which the restore already reproduced,
+# stage a rename and a removal before and after the model's edits.
+STAGED = {
+    "edit, then git add": [("edit", "kept.txt", "kept, edited\n"), ("bash", "git add kept.txt", None)],
+    "new file, then git add": [("write", "new.txt", "new\n"), ("bash", "git add new.txt", None)],
+    "git add, then an unstaged edit": [
+        ("edit", "kept.txt", "kept, edited\n"),
+        ("bash", "git add kept.txt", None),
+        ("edit", "kept.txt", "kept, edited\nnot staged\n"),
+    ],
+    "git mv and git rm, then edits": [
+        ("bash", "git mv moved.txt renamed.txt && git rm -q removed.txt", None),
+        ("edit", "renamed.txt", "line one\nline two, edited\n"),
+        ("write", "new.txt", "new\n"),
+    ],
+    "edits, then git mv and git rm": [
+        ("edit", "moved.txt", "line one\nline two, edited\n"),
+        ("write", "new.txt", "new\n"),
+        ("bash", "git mv moved.txt renamed.txt && git rm -q removed.txt", None),
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", STAGED.values(), ids=STAGED.keys())
+async def test_the_restore_leaves_the_files_and_index_the_prefix_left(tmp_path, steps):
+    repo, receipt, recorded = await restore_steps(tmp_path, steps)
+    assert receipt["workspace_matches_diff"] is True
+    assert files_and_index(repo) == recorded
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_command_after_an_edit_without_a_record_fails_the_seed(tmp_path):
+    # What `git add` staged cannot be told: the edit before it recorded no workspace diff.
+    with pytest.raises(ReplayError, match="recorded no workspace diff"):
+        await restore_steps(tmp_path, STAGED["edit, then git add"], unrecorded={0})

@@ -113,8 +113,9 @@ class ContinuationSpec(Contract):
     unreceipted_rejected_calls: list[str] | None = None
     # "index": workspace_diff and the prefix's per-call diffs were taken against the Git index, as
     # opencode_sandboxed_agent took them, so a change the prefix staged (git mv, git rm, git add) is not in them. The
-    # restore then resets the files to the index the replayed commands leave, applies the diff and compares against
-    # that index. Unset, they were taken against the episode's base tree.
+    # restore then runs each replayed command that follows an edit or write on the files its per-call diff recorded
+    # (none recorded fails the seed), resets the files to the index the replayed commands leave, applies the diff and
+    # compares against that index. Unset, they were taken against the episode's base tree.
     workspace_diff_base: Literal["index"] | None = None
 
     @model_serializer(mode="wrap")
