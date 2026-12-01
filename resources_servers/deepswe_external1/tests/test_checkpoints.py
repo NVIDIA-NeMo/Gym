@@ -331,11 +331,29 @@ def test_a_saved_capture_round_trips_and_a_malformed_one_is_refused() -> None:
         saved_capture("sb-1", b"", collection_error=module.InvalidSubmissionError("gone"))
     )
     assert (sandbox_id, patch, type(error), str(error)) == ("sb-1", b"", module.InvalidSubmissionError, "gone")
+    # Any other error keeps the name of its class for the reply, as the original raise did.
+    _, _, error = loaded_capture(saved_capture("sb-1", b"", collection_error=TimeoutError()))
+    assert module._error_type_name(error) == "TimeoutError" and str(error) == ""
     # A checkpoint whose capture lost a field fails at restore, not later in grading.
     malformed = saved_capture("sb-1", PATCH)
     del malformed["model_patch_base64"]
     with pytest.raises(ValidationError):
         loaded_capture(malformed)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_collection_reports_its_own_error_type(
+    task: InlineTask, tmp_path: Path, verifiers: VerifierProvider
+) -> None:
+    server = make_server(AgentProvider(), checkpointing_config(tmp_path / "state"))
+    server._collect_model_patch = AsyncMock(side_effect=TimeoutError())
+    async with http(server) as client:
+        await seed(client, episode_seed(task))
+        verified = await client.post("/ng-rollout/r/verify", json=verify_body(task))
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["mask_sample"] is True
+    assert verified.json()["failure_reason"] == "TimeoutError: "
+    await server.shutdown()
 
 
 @pytest.mark.asyncio

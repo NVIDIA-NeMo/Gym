@@ -110,6 +110,14 @@ class InvalidSubmissionError(RuntimeError):
     """The seeded repository no longer contains a collectable submission."""
 
 
+class SavedCollectionError(RuntimeError):
+    """A collection error replayed from a saved capture; ``original_type`` names the class of the error it replays."""
+
+    def __init__(self, message: str, *, original_type: str) -> None:
+        super().__init__(message)
+        self.original_type = original_type
+
+
 class SessionMismatchError(RuntimeError):
     """The seeded agent sandbox is missing or does not match the task being verified."""
 
@@ -153,6 +161,8 @@ class PatchCollectionError(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     invalid_submission: bool
+    # The class name of the original error, so the reply names it as the original raise did.
+    error_type: str
     message: str
 
 
@@ -169,6 +179,11 @@ class SavedCapture(BaseModel):
     collection_error: PatchCollectionError | None = None
 
 
+def _error_type_name(error: BaseException) -> str:
+    """The class name a reply reports for ``error``: for a replayed collection error, the original one's."""
+    return error.original_type if isinstance(error, SavedCollectionError) else type(error).__name__
+
+
 def saved_capture(
     agent_sandbox_id: str | None, model_patch: bytes, *, collection_error: Exception | None = None
 ) -> dict[str, JsonValue]:
@@ -176,7 +191,9 @@ def saved_capture(
     error = None
     if collection_error is not None:
         error = PatchCollectionError(
-            invalid_submission=isinstance(collection_error, InvalidSubmissionError), message=str(collection_error)
+            invalid_submission=isinstance(collection_error, InvalidSubmissionError),
+            error_type=type(collection_error).__name__,
+            message=str(collection_error),
         )
     capture = SavedCapture(
         agent_sandbox_id=agent_sandbox_id,
@@ -192,7 +209,11 @@ def loaded_capture(saved: JsonValue) -> tuple[str | None, bytes, RuntimeError | 
     error = capture.collection_error
     failure = None
     if error is not None:
-        failure = (InvalidSubmissionError if error.invalid_submission else RuntimeError)(error.message)
+        failure = (
+            InvalidSubmissionError(error.message)
+            if error.invalid_submission
+            else SavedCollectionError(error.message, original_type=error.error_type)
+        )
     return capture.agent_sandbox_id, b64decode(capture.model_patch_base64, validate=True), failure
 
 
@@ -698,7 +719,7 @@ class DeepsweExternal1ResourcesServer(DeepSWEResourcesServer, CheckpointedSandbo
                 failure_kind = ENVIRONMENT_SERVER_FAILED
             logger.exception("Task %s failed during %s", task_id, failure_stage)
             result = VerifierResult(
-                evaluation_completed=False, reward=0.0, verifier_error=f"{type(error).__name__}: {error}"
+                evaluation_completed=False, reward=0.0, verifier_error=f"{_error_type_name(error)}: {error}"
             )
         finally:
             if agent_sandbox is not None:
