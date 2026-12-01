@@ -38,7 +38,7 @@ from nemo_gym.orchestration.executors.script_templates import (
     render_gym_cmd,
     render_write_file_from_base64,
 )
-from nemo_gym.orchestration.executors.utils import flatten_run_args, render_target_args
+from nemo_gym.orchestration.executors.utils import flatten_run_args, render_target_args, target_output_root
 from nemo_gym.orchestration.jobs import ARTIFACTS_DIRNAME, LOGS_DIRNAME, ROLLOUTS_FILENAME
 
 
@@ -236,7 +236,7 @@ def _driver_command(
             benchmark.target,
             agent=benchmark.agent,
             sandbox=benchmark.sandbox,
-            output_root=f"{run_dir}/{ARTIFACTS_DIRNAME}/harbor",
+            output_root=target_output_root(benchmark.target, f"{run_dir}/{ARTIFACTS_DIRNAME}"),
         )
         gym_cmd = render_gym_cmd(
             "eval run", "GYM_CMD", target_args + [output_path] + extra_flags + flatten_run_args(benchmark.run)

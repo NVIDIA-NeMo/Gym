@@ -84,7 +84,12 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     render_resume_epilogue,
     render_resume_prologue,
 )
-from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args, render_target_args
+from nemo_gym.orchestration.executors.utils import (
+    flatten_export_args,
+    flatten_run_args,
+    render_target_args,
+    target_output_root,
+)
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import (
     ARTIFACTS_DIRNAME,
@@ -1309,7 +1314,7 @@ def build_sbatch_script(
             benchmark.target,
             agent=benchmark.agent,
             sandbox=benchmark.sandbox,
-            output_root=f"{remote_bench_dir}/{ARTIFACTS_DIRNAME}/harbor",
+            output_root=target_output_root(benchmark.target, f"{remote_bench_dir}/{ARTIFACTS_DIRNAME}"),
         )
         gym_cmd = render_gym_cmd(
             "eval run", "GYM_CMD", target_args + [output_path] + extra_flags + flatten_run_args(run_args)
