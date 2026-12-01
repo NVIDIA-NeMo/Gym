@@ -25,12 +25,10 @@ import socket
 import subprocess
 import sys
 import time
-import warnings
 from pathlib import Path
 
 import pytest
 from hydra.core.override_parser.overrides_parser import OverridesParser
-from omegaconf import OmegaConf
 
 from nemo_gym.orchestration.api import NodePool, SubmitConfig
 from nemo_gym.orchestration.config_base import SAVED_CONFIG
@@ -2638,7 +2636,7 @@ def test_a_pd_service_deploys_as_two_tiers_and_a_router(tmp_path):
 
 def test_the_tiers_inherit_the_model_and_take_the_next_ports(tmp_path):
     services = _pd_services(port=9000)
-    services["policy"]["decode"] |= {"port": 9100, "model": "/other", "container": "other"}
+    services["policy"]["decode"] |= {"port": 9200, "model": "/other", "container": "other"}
     deployed = _pd_config(tmp_path, services=services).deployed_services
     prefill, decode = deployed["policy-prefill"], deployed["policy-decode"]
     assert (prefill.model, prefill.served_model_name, prefill.container, prefill.port) == (
@@ -2651,9 +2649,9 @@ def test_the_tiers_inherit_the_model_and_take_the_next_ports(tmp_path):
         "/other",
         "super35",
         "other",
-        9100,
+        9200,
     )
-    assert (prefill.health_check.port, decode.health_check.port) == (9001, 9100)
+    assert (prefill.health_check.port, decode.health_check.port) == (9001, 9200)
 
 
 def test_decode_takes_the_nixl_port_one_above_prefills(tmp_path):
@@ -2690,20 +2688,16 @@ def test_a_pd_service_is_recorded_as_written(tmp_path):
 
 def test_a_reloaded_pd_config_keeps_the_derived_tier_values_out(tmp_path):
     # Written back in, a derived value would be refused on reload or fixed at its old value.
-    services = _pd_services(server_per_node=True, nixl_side_channel_port=7000)
-    for tier in ("prefill", "decode"):
-        services["policy"][tier]["number_of_instances"] = 1
+    services = _pd_services(nixl_side_channel_port=7000)
     dumped = _pd_config(tmp_path, services=services).model_dump(mode="json")
     for tier in ("prefill", "decode"):
-        derived = {"server_per_node", "nixl_side_channel_port", "kv_transfer_config"} & set(
-            dumped["services"]["policy"][tier]
-        )
+        derived = {"nixl_side_channel_port", "kv_transfer_config"} & set(dumped["services"]["policy"][tier])
         assert not derived
     for benchmark in dumped["driver"]["benchmarks"].values():
         benchmark["run"] = {}
     dumped["services"]["policy"]["nixl_side_channel_port"] = 8000
     decode = SubmitConfig.model_validate(dumped, context={SAVED_CONFIG: True}).deployed_services["policy-decode"]
-    assert (decode.nixl_side_channel_port, decode.server_per_node) == (8001, True)
+    assert decode.nixl_side_channel_port == 8001
 
 
 def test_a_tiers_missing_mount_is_named_by_its_path_in_the_config(tmp_path):
@@ -2714,11 +2708,12 @@ def test_a_tiers_missing_mount_is_named_by_its_path_in_the_config(tmp_path):
 
 
 @pytest.mark.parametrize("tier", ["prefill", "decode"])
-@pytest.mark.parametrize("field", ["nixl_side_channel_port", "server_per_node"])
-def test_service_wide_settings_are_refused_on_a_tier(tmp_path, tier, field):
+def test_service_wide_settings_are_refused_on_a_tier(tmp_path, tier):
     services = _pd_services()
-    services["policy"][tier][field] = 1
-    with pytest.raises(ValueError, match=f"{field} is set on the {tier} tier. Set it on the vllm_pd service itself"):
+    services["policy"][tier]["nixl_side_channel_port"] = 1
+    with pytest.raises(
+        ValueError, match=f"nixl_side_channel_port is set on the {tier} tier. Set it on the vllm_pd service itself"
+    ):
         _pd_config(tmp_path, services=services)
 
 
@@ -2801,7 +2796,6 @@ def test_an_empty_kv_config_renders_no_kv_transfer_flag():
         container="img",
         model="/ckpt",
         nixl_side_channel_port=5600,
-        server_per_node=False,
         kv_transfer_config={},
     )
     assert tier._kv_transfer_flag() == ""
@@ -2943,76 +2937,11 @@ def _per_node_services():
     return services
 
 
-def test_a_per_node_tier_runs_one_plain_server_on_every_node(tmp_path):
-    # One srun over the pool, each task a standalone server: no data-parallel ranks.
-    script = _pd_script(tmp_path, services=_per_node_services())
-    prefill = _step(script, "policy-prefill")
-    assert '--nodelist="${GYM_POOL_PREFILL_NODES}" --nodes=4 --ntasks=4' in prefill
-    assert "vllm serve /ckpt --port 8001 --tensor-parallel-size 4" in prefill
-    assert "--data-parallel" not in prefill and "--headless" not in prefill
-
-
-def test_the_router_lists_every_node_of_a_per_node_tier(tmp_path):
-    router = _step(_pd_script(tmp_path, services=_per_node_services()), "policy")
-    assert [f'--prefill "http://${{gym_nodes[{i}]}}:8001"' in router for i in range(4)] == [True] * 4
-    assert [f'--decode "http://${{gym_nodes[{i}]}}:8002"' in router for i in range(4, 10)] == [True] * 6
-    assert "gym_nodes[10]" not in router
-
-
-def test_a_router_that_starts_after_its_components_waits_for_every_node_of_a_per_node_tier(tmp_path):
-    services = _per_node_services()
-    services["policy"]["health_check"] = {"start": "after_components"}
-    script = _pd_script(tmp_path, services=services)
-    router = script.index("# service: policy\n")
-    assert [script.index(f"Wait for policy-prefill-node{i}") < router for i in range(1, 4)] == [True] * 3
-    assert [script.index(f"Wait for policy-decode-node{i}") < router for i in range(1, 6)] == [True] * 5
-
-
-def test_a_per_node_tier_is_sized_as_one_node(tmp_path):
-    # TP4 on a 4-GPU node fills it; judged against the pool total it would warn of idle GPUs.
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        _pd_config(tmp_path, services=_per_node_services())
-
-
-def test_server_per_node_needs_one_instance(tmp_path):
-    services = _per_node_services()
-    services["policy"]["prefill"]["number_of_instances"] = 4
-    with pytest.raises(ValueError, match="number_of_instances must be 1"):
-        _pd_config(tmp_path, services=services)
-
-
-def test_an_unpinned_service_in_a_multi_node_job_runs_on_one_node(tmp_path):
-    # Without a node count srun starts the router on every node, and each copy
-    # tries to bind the hostname the batch script resolved on the first one.
-    router = _step(_pd_script(tmp_path, services=_per_node_services()), "policy")
-    assert router.count("--nodes=1 --ntasks=1") == 1
-
-
 def test_the_router_answers_on_localhost(tmp_path):
     # driver.policy_model and the health probe both call http://localhost:<port>;
     # binding $(hostname) would leave nothing listening there.
     router = _step(_pd_script(tmp_path), "policy")
     assert "--host 0.0.0.0" in router and "$(hostname)" not in router
-
-
-def test_a_routable_policy_address_is_written_in_the_policy_node(tmp_path):
-    # An agent in a remote sandbox cannot reach the driver's localhost.
-    node = {"responses_api_models": {"openai_model": {"openai_base_url": "http://${oc.env:HEAD_NODE_IP}:8000/v1"}}}
-    config = SubmitConfig.model_validate(
-        {
-            "services": _per_node_services(),
-            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _PD_POOLS}},
-            "driver": {"container": "img", "benchmarks": {"b": {"run": {"policy_model": node}}}},
-            "job": {"output_path": str(tmp_path / "jobs")},
-        }
-    )
-    run = config.driver.benchmarks["b"].run
-    assert run["policy_model"] == node
-    assert config.driver.benchmarks["b"].policy_model_type is None
-    assert run.get("policy_base_url") is None
 
 
 # ---------------------------------------------------------------------------
@@ -3078,13 +3007,6 @@ def test_vllm_traces_reach_only_the_apis_the_plan_put_beside_the_collector(tmp_p
     assert _TRACES_FLAG in _step(script, "policy")
     # The judge fills the second node, away from the collector on the policy's node.
     assert _TRACES_FLAG not in _step(script, "judge")
-
-
-def test_vllm_traces_skip_a_tier_with_one_server_per_node(tmp_path):
-    # One API per pool node: a localhost endpoint would reach the collector from one node only.
-    script = _traced_script(tmp_path, _per_node_services(), _PD_POOLS)
-    assert _TRACES_FLAG not in _step(script, "policy-prefill")
-    assert _TRACES_FLAG not in _step(script, "policy-decode")
 
 
 def test_vllm_traces_skip_multi_node_ray_serve_but_trace_single_node_ray_serve(tmp_path):
@@ -3256,90 +3178,6 @@ def render_per_node_script(tmp_path):
 @pytest.fixture
 def per_node_script(per_node_config, render_per_node_script):
     return render_per_node_script(per_node_config())
-
-
-def test_a_per_node_vllm_service_starts_one_single_node_server_on_every_pool_node(per_node_script, pool_size):
-    step = _step(per_node_script, "policy")
-    assert f'--nodelist="${{GYM_POOL_GPU_NODES}}" --nodes={pool_size} --ntasks={pool_size}' in step
-    assert "vllm serve /ckpt --port 8000 --tensor-parallel-size 4" in step
-    assert "ray" not in step and "--headless" not in step
-
-
-def test_without_server_per_node_the_service_is_one_engine_on_the_nodes_it_needs(
-    per_node_config, render_per_node_script
-):
-    config = per_node_config(server_per_node=False)
-    script = render_per_node_script(config)
-    step = _step(script, "policy")
-    # TP4 fits one 4-GPU node, so it takes one node of the pool and leaves the others free.
-    assert "ray symmetric-run" not in step and "vllm serve /ckpt --port 8000" in step
-    assert '--nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1' in step
-    assert "GYM_POOL_GPU_NODE_" not in script and "policy-node" not in script
-    assert "+policy_base_url=http://localhost:8000/v1" in script
-
-
-def test_a_per_node_service_is_not_reported_as_leaving_gpus_idle(per_node_config):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        warnings.filterwarnings("ignore", message=".*so submit bound the only model service")
-        per_node_config()
-
-
-def test_every_node_of_a_per_node_service_is_probed_where_it_runs(per_node_script, pool_size):
-    assert "Waiting for policy at http://localhost:8000" in per_node_script
-    for node in range(1, pool_size):
-        assert f"Waiting for policy-node{node} at http://${{gym_nodes[{node}]}}:8000" in per_node_script
-    assert "policy-node0" not in per_node_script
-
-
-def test_a_per_node_service_exports_every_pool_node_to_the_driver(per_node_script, pool_size):
-    for node in range(pool_size):
-        assert f'export GYM_POOL_GPU_NODE_{node}="${{gym_nodes[{node}]}}"' in per_node_script
-
-
-def test_a_per_node_service_names_the_variable_and_url_of_each_node(per_node_config, pool_size):
-    config = per_node_config()
-    service = config.services["policy"]
-    assert service.node_host_var(2) == "GYM_POOL_GPU_NODE_2"
-    assert service.node_urls(2) == [
-        "http://${oc.env:GYM_POOL_GPU_NODE_0}:8000/v1",
-        "http://${oc.env:GYM_POOL_GPU_NODE_1}:8000/v1",
-    ]
-    assert config.driver.benchmarks["b"].run["policy_base_url"] == service.node_urls(pool_size)
-
-
-def test_the_driver_resolves_the_policy_url_list_to_the_pool_hosts(per_node_script, pool_size, monkeypatch):
-    token = re.search(r"'(\+policy_base_url=[^']*)'", per_node_script).group(1)
-    for node in range(pool_size):
-        monkeypatch.setenv(f"GYM_POOL_GPU_NODE_{node}", f"host{node}")
-    override = OverridesParser.create().parse_overrides([token])[0]
-    config = OmegaConf.create({"policy_base_url": override.value(), "model": {"base_url": "${policy_base_url}"}})
-    assert OmegaConf.to_container(config, resolve=True)["model"]["base_url"] == [
-        f"http://host{node}:8000/v1" for node in range(pool_size)
-    ]
-
-
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"node_pool": None}, "has no node_pool"),
-        ({"number_of_instances": 4}, "number_of_instances must be 1"),
-        ({"use_ray_serve": True}, "drop use_ray_serve"),
-    ],
-    ids=["no_pool", "several_instances", "ray_serve"],
-)
-def test_a_per_node_service_refuses_a_setting_that_leaves_one_server_per_node_undefined(
-    per_node_config, overrides, message
-):
-    with pytest.raises(ValueError, match=message):
-        per_node_config(**overrides)
-
-
-def test_a_prefill_decode_tier_still_cannot_set_server_per_node(tmp_path):
-    services = _pd_services()
-    services["policy"]["prefill"]["server_per_node"] = True
-    with pytest.raises(ValueError, match="Set it on the vllm_pd service itself"):
-        _pd_config(tmp_path, services=services)
 
 
 def _run_job_script(

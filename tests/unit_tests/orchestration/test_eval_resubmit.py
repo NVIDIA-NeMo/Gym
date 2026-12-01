@@ -867,10 +867,12 @@ def test_a_run_with_a_policy_model_and_no_env_loads_back(tmp_path: Path) -> None
     assert reloaded.driver.benchmarks == config.driver.benchmarks
 
 
-def test_a_saved_per_node_policy_url_list_loads_back(tmp_path: Path) -> None:
-    """A `server_per_node` policy writes one URL per node; the saved list is the one the policy model derives again."""
+def test_a_saved_policy_url_list_of_copies_loads_back(tmp_path: Path) -> None:
+    """A policy with copies and no front writes one URL per copy; the saved list is the one the policy derives again."""
     raw = _policy_config(tmp_path, {})
-    raw["services"]["vllm_model"].update({"node_pool": "gpu", "tensor_parallel_size": 4, "server_per_node": True})
+    raw["services"]["vllm_model"].update(
+        {"node_pool": "gpu", "tensor_parallel_size": 4, "route": {"copies": 2, "front": "none"}}
+    )
     for bench in raw["driver"]["benchmarks"].values():
         bench["run"]["policy_model"]["responses_api_models"] = {"vllm_model": "service:vllm_model"}
     raw["compute"]["cluster"]["node_pools"] = {
@@ -882,8 +884,8 @@ def test_a_saved_per_node_policy_url_list_loads_back(tmp_path: Path) -> None:
     reloaded = _saved_config(job_dir)
 
     assert reloaded.driver.benchmarks["gsm8k"].run["policy_base_url"] == [
-        "http://${oc.env:GYM_POOL_GPU_NODE_0}:8000/v1",
-        "http://${oc.env:GYM_POOL_GPU_NODE_1}:8000/v1",
+        "http://${oc.env:GYM_SERVICE_VLLM_MODEL_0_HOST}:8000/v1",
+        "http://${oc.env:GYM_SERVICE_VLLM_MODEL_1_HOST}:8000/v1",
     ]
     assert reloaded.driver.benchmarks == config.driver.benchmarks
 

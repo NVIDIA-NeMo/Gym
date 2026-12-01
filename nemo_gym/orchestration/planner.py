@@ -195,6 +195,39 @@ def _system_ports(config: SubmitConfig, total_nodes: int, driver: int) -> list[t
     return held
 
 
+def _assign_copy_ports(
+    components: list[PlannedComponent], parts: dict[str, object], system: list[tuple[str, int, list[int]]]
+) -> None:
+    """Give each copy of a routed service ports that no other component holds on its nodes.
+
+    Everything that is not a copy keeps the ports in its config, and so does the front, whose port is the service's
+    configured port, so the copies move around it. A copy keeps its configured value unless it is taken on one of
+    its nodes, and then takes the next free value above it, in planner order. Copies on other nodes keep theirs.
+    """
+    taken: dict[int, set[int]] = {}
+
+    def claim(nodes: list[int], port: int) -> None:
+        for node in nodes:
+            taken.setdefault(node, set()).add(port)
+
+    for _, port, nodes in system:
+        claim(nodes, port)
+    copies = [component for component in components if component.copy is not None]
+    for component in components:
+        if component.copy is None:
+            for port in component.ports.values():
+                claim(component.nodes, port)
+    for component in copies:
+        for field in parts[component.path].per_copy_fields:
+            if field not in component.ports:
+                continue
+            port = component.ports[field]
+            while any(port in taken.get(node, ()) for node in component.nodes):
+                port += 1
+            component.ports[field] = port
+            claim(component.nodes, port)
+
+
 def _check_ports(components: list[PlannedComponent], system: list[tuple[str, int, list[int]]]) -> None:
     """Fail when two claims on one node name the same port: ports share one namespace per node, whatever the field
     is called. Ports on different nodes never conflict."""
@@ -234,6 +267,7 @@ def plan_kubernetes(config: SubmitConfig) -> Plan:
         if hasattr(service, "components")
         for path, part in walk_components(name, service)
     ]
+    components.append(PlannedComponent(path=DRIVER_COMPONENT, service=DRIVER_COMPONENT, nodes=[]))
     return Plan(components=components)
 
 
@@ -283,20 +317,6 @@ def _pack(
         request = part.resource_request()
         candidates = [node for node in free if request.pool is None or node_pool[node] == request.pool]
         total = request.gpu_total
-        if getattr(part, "server_per_node", False):
-            # One server per node: every node of the pool runs one with the same GPU ids.
-            need = request.groups_per_replica * request.gpus_per_group
-            ids = free[candidates[0]][:need]
-            if len(ids) < need or any(not set(ids) <= set(free[node]) for node in candidates):
-                raise ValueError(
-                    f"Service '{path}' runs one server per node and needs {need} free GPUs on each of nodes "
-                    f"{candidates}, but the free GPUs are: {_describe_free({n: free[n] for n in candidates})}. "
-                    "Reorder or pin the services, or reduce parallelism."
-                )
-            for node in candidates:
-                free[node] = [i for i in free[node] if i not in ids]
-            placed[path] = (candidates, ids)
-            continue
         fitting = [node for node in candidates if len(free[node]) >= total]
         if fitting:
             node = fitting[0]
@@ -377,6 +397,7 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
         key = path.removeprefix(f"{name}/") if path != name else None
         if path == name and isinstance(service, VllmPDServiceConfig):
             key = "router"
+        copy = getattr(part, "_copy_index", None)
         gpus = None
         if path in packed:
             nodes, gpus = packed[path]
@@ -389,6 +410,7 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
                 path=path,
                 service=name,
                 component=key,
+                copy=copy,
                 nodes=nodes,
                 gpu_count=part.resource_request().gpu_total,
                 gpus=gpus,
@@ -403,6 +425,7 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
             PlannedComponent(path=COLLECTOR_SERVICE_NAME, service=COLLECTOR_SERVICE_NAME, nodes=[driver])
         )
     pools = {name: list(range(start, start + count)) for name, (start, count) in offsets.items()}
+    _assign_copy_ports(components, dict(entries), _system_ports(config, total_nodes, driver))
     _check_ports(components, _system_ports(config, total_nodes, driver))
     idle = {node: len(ids) for node, ids in free.items() if ids}
     return Plan(components=components, pools=pools, idle_gpus=idle)

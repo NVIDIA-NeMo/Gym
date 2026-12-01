@@ -147,14 +147,7 @@ def test_a_vllm_service_launches_one_process_on_the_nodes_of_its_pool_with_its_h
     (process,) = spec.processes
     assert process.nodes == [0, 1] and process.pool == "gpu"
     assert "vllm serve /ckpt" in process.command and "--pipeline-parallel-size 2" in process.command
-    assert spec.health.port == 8000 and spec.health.path == "/health" and not spec.health.every_node
-
-
-def test_a_server_per_node_service_asks_for_a_probe_of_every_node():
-    config = _config({"policy": _vllm(8000, "gpu", tensor_parallel_size=8, server_per_node=True)})
-    (spec,) = _launch(config, "policy")
-    assert spec.processes[0].nodes == [0, 1] and spec.health.every_node
-    assert "--tensor-parallel-size 8" in spec.processes[0].command and "ray" not in spec.processes[0].command
+    assert spec.health.port == 8000 and spec.health.path == "/health"
 
 
 def test_the_router_reads_the_nodes_of_its_tiers_from_the_plan():
@@ -197,7 +190,7 @@ def test_a_kubernetes_plan_places_nothing_and_counts_the_gpus_of_each_component(
             "job": {"output_path": "/jobs"},
         }
     )
-    (component,) = plan_kubernetes(config).components
+    component = plan_kubernetes(config).component("policy")
     assert (component.path, component.nodes, component.gpus, component.gpu_count) == ("policy", [], None, 4)
     assert component.ports == {"port": 8000}
 

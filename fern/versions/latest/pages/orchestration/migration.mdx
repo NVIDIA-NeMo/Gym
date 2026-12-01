@@ -46,6 +46,41 @@ driver:
 
 **Error users see.** The warning names the removal release and prints the `run.policy_model` snippet built from your values. A benchmark with a `command` and several model services cannot be translated, because `command` and `run` are exclusive; the error says to keep one model service or run the benchmark through `gym eval run`. If a benchmark's `run` already sets `policy_model` while `driver.policy_model` is set, the error asks you to remove one.
 
+### `server_per_node`: one server on every node of a pool (2026-12-01)
+
+**Affects.** Every config that sets `server_per_node: true` on a `vllm` service or on a `vllm_pd` service. Removed in 0.11.0.
+
+**Why.** `server_per_node` tied the number of servers to the size of a pool. A service with `route` says how many independent copies run, and the planner places them.
+
+**Before.**
+
+```yaml
+services:
+  policy:
+    type: vllm
+    tensor_parallel_size: 8
+    node_pool: gpu          # pool gpu: 4 nodes
+    server_per_node: true
+```
+
+**After.**
+
+```yaml
+services:
+  policy:
+    type: vllm
+    tensor_parallel_size: 8
+    node_pool: gpu
+    route: {copies: 4, front: none}
+```
+
+- `copies` is the node count of the service's `node_pool`, read from the compute config, and `front: none` hands the model server the list of the copies' URLs, as `server_per_node` did.
+- On a `vllm_pd` entry the field is dropped and each tier gets its own `route` with the node count of its pool.
+- One difference: `server_per_node` put exactly one server on each node. The planner places copies, so when a server does not fill its node it may share a node with other copies. The warning says so in that case.
+- With no `node_pool`, or a pool that the compute does not declare, the translation fails and asks for `route` written by hand.
+
+**Error users see.** The warning names the removal release and prints the `route` each service is treated as.
+
 ## Process for a breaking change
 
 A change is breaking when a valid config becomes invalid or behaves differently: a removed or renamed field, a changed default, or a changed `NEMO_GYM_*` variable or file that user scripts read.

@@ -60,7 +60,7 @@ The tiers inherit `container`, `model`, and `served_model_name` from the `vllm_p
 - **Each tier needs a `node_pool`.** The two tiers run side by side, and the router addresses each by its pool's first node. Pools must agree on `partition`, `ntasks_per_node`, and `gpus_per_node`, as always.
 - **Names are reserved.** `llm-prefill` and `llm-decode` may not already exist in `services`.
 - **Tiers use different RPC ports.** `data_parallel_rpc_port` defaults to 13345 for prefill and 13346 for decode. Overriding one so they match is an error.
-- **`server_per_node` and `nixl_side_channel_port` belong on the `vllm_pd` entry**, not on a tier, because they apply to both. Setting them on a tier is an error.
+- **`nixl_side_channel_port` belongs on the `vllm_pd` entry**, not on a tier, because it applies to both. Setting it on a tier is an error. To run a tier as several servers, give it a `route`: `route: {copies: 4, front: none}`. The router lists each copy, or the tier's front (`front: {kind: haproxy, container: <image>}`) when it has one. The old `server_per_node` is translated into this, with a warning.
 - **The router, if pinned, goes on the first pool.** The driver reaches it over localhost from the allocation's first node. Leaving `node_pool` unset on the router is simplest.
 - **Each tier is sized against its own pool**, so a one-node pool is a single-node deployment with that pool's GPUs.
 
@@ -68,7 +68,6 @@ The tiers inherit `container`, `model`, and `served_model_name` from the `vllm_p
 
 | Field | Default | Use |
 | --- | --- | --- |
-| `server_per_node` | `false` | Run an independent server on every node of each tier, and list each as a router endpoint, instead of one data-parallel engine across a tier. Requires `number_of_instances: 1` on each tier. |
 | `prefill_policy`, `decode_policy` | `cache_aware` | Router routing policy per tier. |
 | `request_timeout_secs` | `86400` | Raise or lower the router timeout. The default is long because agentic benchmarks keep requests open for a long time. |
 | `kv_load_failure_policy` | `fail` | Fail loudly if a KV transfer breaks, instead of silently recomputing the prefill. |
