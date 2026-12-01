@@ -62,6 +62,7 @@ from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     NeMoGymEasyInputMessage,
@@ -585,7 +586,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read pinned assistant errors. A context overflow is an incomplete response, never classified here."""
+        """Classify the pinned CLI's typed context limit or terminal assistant error."""
+        if native_result.get("kind") == "context_overflow":
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         message = str(native_result.get("errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
         if native_result.get("stopReason") in {"error", "aborted"}:
@@ -1271,21 +1274,27 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
         envelope_error = meta.get("error") if isinstance(meta, dict) else None
-        # The pinned CLI's typed result when the prompt exceeds the model's context window, from its own precheck
-        # or a provider refusal. That is a limit, not a failure: the partial work is graded as an incomplete
-        # response, whatever the CLI's exit code. A missing or failed cleanup receipt still fails the activation.
-        context_limited = (
-            isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow" and not error
+        # Both the CLI precheck and a model refusal have this typed envelope. The
+        # Environment Server can apply its policy once worker cleanup is confirmed.
+        context_error = (
+            envelope_error
+            if isinstance(envelope_error, dict)
+            and envelope_error.get("kind") == "context_overflow"
+            and result
+            and not result["error"]
+            and not result["timed_out"]
+            else None
         )
-        if not context_limited:
-            if last.get("stopReason") == "error" or (
-                last.get("stopReason") == "aborted" and not (result and result["timed_out"])
-            ):
-                error = error or last.get("errorMessage") or f"OpenClaw model call {last['stopReason']}"
-            if result and result["return_code"] and not result["timed_out"]:
-                stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
-                error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
-        incomplete = context_limited or bool(result and result["timed_out"]) or last.get("stopReason") == "length"
+        if context_error:
+            error = str(context_error.get("message") or "OpenClaw context overflow")
+        elif last.get("stopReason") == "error" or (
+            last.get("stopReason") == "aborted" and not (result and result["timed_out"])
+        ):
+            error = error or last.get("errorMessage") or f"OpenClaw model call {last['stopReason']}"
+        if result and result["return_code"] and not result["timed_out"]:
+            stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
+            error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
+        incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
@@ -1296,9 +1305,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             object="response",
             output=output,
             status=status,
-            # The Responses API names no context-window reason; Gym's vllm_model reports a context-length
-            # refusal as max_output_tokens too.
-            incomplete_details={"reason": "max_output_tokens"} if context_limited else None,
             error={"code": "server_error", "message": error} if error else None,
             tool_choice=body.tool_choice,
             tools=body.tools,
@@ -1340,6 +1346,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 source=OPENCLAW_OBSERVATION_SOURCE,
                 gaps=[ObservationGap(code="observation_capture_failed"), *gaps],
             )
+        if context_error:
+            return self.report_outcome(response, context_error)
         if (
             result
             and (
@@ -1365,7 +1373,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # owns verify/retry/fail policy for the preserved model response.
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
-            # report_outcome leaves a context-limited (incomplete) response without an outcome.
             return self.report_outcome(response, last)
         return response
 

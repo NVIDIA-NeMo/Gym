@@ -218,6 +218,12 @@ such as a startup crash. A supervisor timeout before any model/tool activity
 remains an incomplete response eligible for verification, even if startup ended before the
 receipt was written; the missing receipt is still recorded as an observation gap.
 
+The plugin also exposes an executable bare-name alias for each uniquely named, provider-safe tool in
+the session's granted MCP catalog. For example, `bash_command` and the original
+`browsecomp_advanced_harness_re__bash_command` call the same tool. OpenClaw can replay the exact
+name the model emitted. A name shared by multiple tools or already used by a native tool remains
+available through its qualified MCP names.
+
 Sandbox request support is deliberately explicit:
 
 - One activation per session. Concurrent sessions are independent.
@@ -256,11 +262,10 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 `model_request_error`; unrecognized causes remain `unknown`. The environment decides whether
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
-A context overflow, which the CLI reports as an error of kind `context_overflow` in its JSON output after its own
-precheck or a provider refusal, is a limit rather than a failure: whatever the CLI's exit code, the response is
-`incomplete` with `incomplete_details.reason` `max_output_tokens` (the reason Gym's `vllm_model` gives a
-context-length refusal), keeps its partial output and carries no `ng_agent_outcome`, so it is verified. A failed
-cleanup still fails the activation.
+A CLI precheck or provider refusal reported as `context_overflow` returns a failed response with
+`model_context_limit`, its original message, partial output and usage. The Environment Server defaults
+to failing this outcome. Set `agent_outcome_policy.by_failure_kind.model_context_limit` to `verify`
+to grade the partial work or `retry` to run the episode again. Cleanup failures still fail the activation.
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
 messages carrying cumulative usage do not count again or override the model's terminal status.

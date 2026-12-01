@@ -2775,7 +2775,7 @@ def test_model_transport_errors_reach_environment(setup, stop_reason, message, p
 @pytest.mark.parametrize("partial", [False, True])
 # 1 with FailoverError is how 2026.6.11 surfaces a provider refusal; the others show the exit code is not consulted.
 @pytest.mark.parametrize("exit_code,stderr", [(0, ""), (1, "FailoverError: context"), (1, "diagnostics"), (2, "")])
-def test_context_overflow_is_an_incomplete_graded_response(setup, stop_reason, message, partial, exit_code, stderr):
+def test_context_overflow_respects_environment_policy(setup, stop_reason, message, partial, exit_code, stderr):
     from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
     from nemo_gym.core import NeMoGymResponse
 
@@ -2796,24 +2796,22 @@ def test_context_overflow_is_an_incomplete_graded_response(setup, stop_reason, m
         response = client.post(path, json={"input": "task"})
         assert response.status_code == 200, response.text
         body = response.json()
-        assert body["status"] == "incomplete"
-        assert body["incomplete_details"] == {"reason": "max_output_tokens"}
-        assert body["error"] is None
-        # Only a failed response carries an outcome; this one is graded like any other limit.
-        assert "ng_agent_outcome" not in body["metadata"]
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == message
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         # The partial work is kept for the verifier.
         assert [item["type"] for item in body["output"]] == (
             ["reasoning", "function_call", "function_call_output"] if partial else []
         )
         assert body["usage"]["total_tokens"] == (15 if partial else 0)
         typed = NeMoGymResponse.model_validate(body)
-        assert agent_outcome_policy(typed) == OutcomeAction.VERIFY
-        # The Environment Server's failure policy applies to failed responses only, so it cannot fail this one.
-        fail_context = AgentOutcomePolicyConfig(by_failure_kind={"model_context_limit": "fail"}, default_action="fail")
-        assert agent_outcome_policy(typed, config=fail_context) == OutcomeAction.VERIFY
+        assert agent_outcome_policy(typed) == OutcomeAction.FAIL
+        for action in (OutcomeAction.FAIL, OutcomeAction.RETRY, OutcomeAction.VERIFY):
+            policy = AgentOutcomePolicyConfig(by_failure_kind={"model_context_limit": action})
+            assert agent_outcome_policy(typed, config=policy) == action
         assert client.post(path, json={"input": "task"}).json() == body
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
-        assert closed["agent_observations"]["records"][0]["status"] == "incomplete"
+        assert closed["agent_observations"]["records"][0]["status"] == "failed"
     sandbox.launch.assert_awaited_once()
 
 
