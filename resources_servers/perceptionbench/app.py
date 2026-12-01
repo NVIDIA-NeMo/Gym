@@ -37,9 +37,12 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_ERROR,
+    FailureBoundary,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -222,6 +225,17 @@ class PerceptionbenchResourcesServer(SimpleResourcesServer):
                 evaluation_completed=True,
                 failure_kind=MODEL_CONTEXT_LIMIT,
                 failure_reason="the policy model rejected the prompt for its context window",
+            )
+
+        if body.response.status == "failed" or body.response.error is not None:
+            # The policy model's request failed. Whatever text it left is still scored as before, so the row is not
+            # mistaken for the model's own miss.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=MODEL_REQUEST_ERROR,
+                failure_reason=(body.response.error.message if body.response.error else None)
+                or "The policy response has status failed",
+                stage="verification",
             )
 
         candidate = extract_candidate_answer(body.response)

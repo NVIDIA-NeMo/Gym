@@ -65,8 +65,10 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    AGENT_RUN_ERROR,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -84,6 +86,7 @@ from nemo_gym.core import (
     SandboxFailureDetails,
     agent_route_failure,
     observe_failure,
+    observe_scored_despite_failure,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
 from nemo_gym.models import ChatCompletionsConverter
@@ -812,6 +815,13 @@ async def _read_stuck_marker(sandbox: Any, stuck_dir: str = STUCK_DIR) -> Option
         return json.loads(res.stdout).get("scenario") if (res.stdout or "").strip() else None
     except Exception:
         print("Reading the stuck marker failed", format_exc(), file=sys.stderr)
+        # The run is graded as if no stuck scenario was recorded, as before; the failed read is recorded.
+        observe_scored_despite_failure(
+            boundary=FailureBoundary.HARNESS,
+            failure_kind=AGENT_RUN_ERROR,
+            failure_reason="Reading the stuck marker failed; the run is graded without it",
+            stage="agent",
+        )
         return None
 
 
@@ -1489,6 +1499,13 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 raise  # a typed provider failure is reported (ungraded, retried), not graded as a short clean run
             except Exception:
                 print("Idle check failed; not nudging", format_exc(), file=sys.stderr)
+                # The short run is graded as it stands, as before; the failed check is recorded.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.HARNESS,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason="The idle check failed, so the run was not nudged and is graded as is",
+                    stage="agent",
+                )
                 break
             reason = _idle_reason(session_export, nudge_config.stop_on_text)
             if reason is None:
