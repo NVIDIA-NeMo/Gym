@@ -43,7 +43,7 @@ from typing import Any, Optional
 from fastapi import FastAPI
 from pydantic import ConfigDict
 
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -328,8 +328,6 @@ class FailureCode(str, Enum):
     TOOL_NAME_MISMATCH = "tool_name_mismatch"
     TARGET_MISMATCH = "target_mismatch"
     ARGUMENT_BELOW_THRESHOLD = "argument_below_threshold"
-    # The model's call could not be scored: arguments that are not an object, or values of the wrong type.
-    MALFORMED_TOOL_CALL = "malformed_tool_call"
     UNKNOWN_ERROR = "unknown_error"
 
 
@@ -465,19 +463,20 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             "num_rollout_tool_calls": 0,
             "failure_reason": FailureCode.NONE,
             "model_output": "",
-            "mask_sample": False,
-            "failure_kind": None,
         }
 
+        expected = None
         try:
             expected = extract_expected_action(body)
-            e_name = expected["name"] if expected else None
-            e_args = _strip_ignored(expected["arguments"]) if expected else None
-            if expected is None or not self._expected_is_scorable(e_name, e_args):
-                # Bad task data, not a model result: the row cannot be scored.
+            if expected is None:
+                # Bad task data. Scored 0.0 as before, and recorded.
                 state["failure_reason"] = FailureCode.EXPECTED_ACTION_INVALID
-                state["mask_sample"] = True
-                state["failure_kind"] = VERIFIER_ERROR
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason="The row has no usable expected action",
+                    stage="verification",
+                )
                 return self._build(body, state)
 
             text = extract_assistant_text(body.response)
@@ -511,18 +510,15 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             # The demonstrated pivot is a single action; score the first call.
             rollout = rollout_calls[0]
             r_name = str(rollout.get("name", ""))
+            r_args = _strip_ignored(rollout.get("arguments") or {})
+            e_name = expected["name"]
+            e_args = _strip_ignored(expected["arguments"])
+
+            state["model_output"] = f"{r_name}({json.dumps(r_args)[:400]})"
             state["rollout_tool_name"] = r_name
             state["expected_tool_name"] = e_name
             family = tool_family(e_name)
             state["tool_family"] = family
-            raw_args = rollout.get("arguments") or {}
-            if not isinstance(raw_args, dict):
-                # The model's own malformed call: a real zero, not a verifier fault.
-                state["model_output"] = f"{r_name}({json.dumps(raw_args)[:400]})"
-                state["failure_reason"] = FailureCode.MALFORMED_TOOL_CALL
-                return self._build(body, state)
-            r_args = _strip_ignored(raw_args)
-            state["model_output"] = f"{r_name}({json.dumps(r_args)[:400]})"
 
             # --- Level 0 ---
             state["tool_name_match"] = verify_tool_name_match(r_name, e_name, self.config.unify_region_inspect_tools)
@@ -559,22 +555,30 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
                 state["reward"] = 0.0
 
         except Exception as e:  # noqa: BLE001 - must never crash the rollout
-            # The expected action scored against itself before the model's call was read, so what fails here is the
-            # model's output (for example a bbox of the wrong type): a real zero, logged to keep scorer bugs visible.
-            logger.exception(f"image_tools_pivot could not score the model's call: {type(e).__name__} {e}")
+            logger.error(f"image_tools_pivot verify error: {type(e).__name__} {e}")
             state["reward"] = 0.0
-            state["failure_reason"] = FailureCode.MALFORMED_TOOL_CALL
+            state["failure_reason"] = FailureCode.UNKNOWN_ERROR
+            # Scored 0.0 as before. When the task's own expected action cannot be scored the fault is the task's, not
+            # the model's, so it is recorded; a failure on the model's call (for example arguments that are not an
+            # object) is a wrong answer and is not.
+            if expected is not None and not self._expected_is_scorable(expected):
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=f"The expected action cannot be scored: {type(e).__name__}: {e}",
+                    stage="verification",
+                )
 
         return self._build(body, state)
 
-    def _expected_is_scorable(self, e_name: str, e_args: dict) -> bool:
-        """Whether the task's own expected action can be scored, so a later scoring error is the model's output."""
-        family = tool_family(e_name)
+    def _expected_is_scorable(self, expected: dict) -> bool:
+        """Whether the task's expected action scores against itself, so a failure is not caused by the model's call."""
+        e_args = _strip_ignored(expected["arguments"])
+        family = tool_family(expected["name"])
         try:
             verify_target_match(family, e_args, e_args)
             compute_argument_score(family, e_args, e_args, self.config.numeric_tolerance)
         except Exception:  # noqa: BLE001 - any failure here is bad task data
-            logger.exception("image_tools_pivot expected action is not scorable: %s", e_name)
             return False
         return True
 
@@ -602,8 +606,6 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             tool_family=state["tool_family"],
             num_rollout_tool_calls=state["num_rollout_tool_calls"],
             failure_reason=state["failure_reason"],
-            mask_sample=state["mask_sample"],
-            failure_kind=state["failure_kind"],
             metadata=body.metadata,
         )
 

@@ -377,25 +377,34 @@ class TestMultiWorkerEntrypoint:
                 )
 
 
-class TestVerifyDoesNotGradeAFailedExtraction:
-    """A patch that could not be extracted is not an empty patch: grading it would score a failure as a failed task."""
+class TestVerifyRecordsWhatItGradesDespiteAFailure:
+    """Grading is unchanged: a patch that could not be extracted is graded as an empty patch. A sandbox failure, or a
+    session whose base commit was already consumed, is recorded; the agent's own damage to its checkout is not."""
 
     @staticmethod
-    def _server():
+    def _server(monkeypatch):
         from unittest.mock import AsyncMock, MagicMock
 
         from nemo_gym.client import ServerClient
+        from resources_servers.denovo_swe import app as denovo_app
         from resources_servers.denovo_swe.app import DeNovoSWEResourcesServer, DeNovoSWEResourcesServerConfig
+        from resources_servers.denovo_swe.verification import VerificationResult
 
         config = DeNovoSWEResourcesServerConfig(
             host="localhost", port=0, entrypoint="", name="", sandbox_provider="p", sandbox_config={}
         )
         server = DeNovoSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
-        server._create_sandbox = AsyncMock(side_effect=AssertionError("an unextracted patch must not be graded"))
-        return server
+        server._create_sandbox = AsyncMock(return_value=MagicMock())
+        server._stop_sandbox = AsyncMock()
+        graded = VerificationResult(
+            completed=True, resolved=False, patch_applied=False, test_results={}, test_output="", error=None
+        )
+        run_verification = AsyncMock(return_value=graded)
+        monkeypatch.setattr(denovo_app, "run_verification", run_verification)
+        return server, run_verification
 
-    @classmethod
-    def _body(cls):
+    @staticmethod
+    def _body():
         from resources_servers.denovo_swe.app import DeNovoSWEVerifyRequest
 
         return DeNovoSWEVerifyRequest.model_validate(TestVerifyResponseShape._body())
@@ -408,94 +417,89 @@ class TestVerifyDoesNotGradeAFailedExtraction:
 
         return Request({"type": "http", "session": {SESSION_ID_KEY: "s1"}})
 
-    async def test_a_session_without_a_base_commit_is_masked_as_lost(self) -> None:
-        server = self._server()
-        result = await server.verify(self._request(), self._body())
-        assert result.reward == 0.0 and result.mask_sample is True
-        assert result.failure_kind == "session_lost"
-        assert result.evaluation_completed is False and result.resolved is False
+    @staticmethod
+    def _recorded(log):
+        return [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
 
-    async def test_an_extraction_failure_is_masked_as_a_verifier_error_and_a_retry_is_masked_as_lost(self) -> None:
-        from unittest.mock import AsyncMock
+    async def test_a_session_without_a_base_commit_is_graded_as_before_and_recorded(self, monkeypatch) -> None:
+        from nemo_gym.core import RequestFailureLog
 
-        server = self._server()
-        server._session_id_to_base_commit["s1"] = "abc123"
-        server._extract_model_patch = AsyncMock(side_effect=RuntimeError("git diff failed"))
+        server, run_verification = self._server(monkeypatch)
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(self._request(), self._body())
 
-        first = await server.verify(self._request(), self._body())
-        assert first.mask_sample is True and first.failure_kind == "verifier_error"
-        assert "git diff failed" in first.failure_reason and first.error == first.failure_reason
-        assert first.evaluation_completed is False
-
-        # The first verify consumed the base commit, so a retried verify must not grade an empty patch either.
-        retry = await server.verify(self._request(), self._body())
-        assert retry.mask_sample is True and retry.failure_kind == "session_lost"
-
-    async def test_agent_caused_git_damage_is_a_scored_failure_not_a_masked_one(self, monkeypatch) -> None:
-        """The agent controls its checkout: git failing there (for example after moving .git) is the agent's result."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from resources_servers.denovo_swe import app as denovo_app
-        from resources_servers.denovo_swe.app import AgentRepositoryError
-        from resources_servers.denovo_swe.verification import VerificationResult
-
-        server = self._server()
-        server._session_id_to_base_commit["s1"] = "abc123"
-        server._extract_model_patch = AsyncMock(side_effect=AgentRepositoryError("fatal: not a git repository"))
-        server._create_sandbox = AsyncMock(return_value=MagicMock())
-        server._stop_sandbox = AsyncMock()
-        graded = VerificationResult(
-            completed=True, resolved=False, patch_applied=False, test_results={}, test_output="", error=None
-        )
-        run_verification = AsyncMock(return_value=graded)
-        monkeypatch.setattr(denovo_app, "run_verification", run_verification)
-
-        result = await server.verify(self._request(), self._body())
-
-        assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind is None
-        assert result.evaluation_completed is True
-        assert "not a git repository" in result.error
+        assert result.reward == 0.0 and result.mask_sample is False and result.evaluation_completed is True
+        assert "no base commit recorded" in result.error
         assert run_verification.await_args.kwargs["inputs"].patch == ""
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "session_lost",
+            "verification",
+        )
 
-    @pytest.mark.parametrize(
-        "exec_result, expected_error",
-        [
-            (
-                SimpleNamespace(return_code=128, error_type=None, stdout="", stderr="fatal: not a git repository"),
-                "agent",
-            ),
-            (SimpleNamespace(return_code=None, error_type="timeout", stdout="", stderr=""), "sandbox"),
-            (SimpleNamespace(return_code=1, error_type="provider", stdout="", stderr="x"), "sandbox"),
-        ],
-    )
-    async def test_extraction_tells_a_git_failure_from_a_sandbox_failure(self, exec_result, expected_error) -> None:
+    async def test_a_sandbox_failure_during_extraction_is_graded_as_before_and_recorded(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
-        from resources_servers.denovo_swe.app import AgentRepositoryError
+        from nemo_gym.core import RequestFailureLog
 
-        server = self._server()
-        sandbox = MagicMock()
-        sandbox.exec = AsyncMock(return_value=exec_result)
-        server._session_id_to_sandbox["s1"] = sandbox
-        server._stop_sandbox = AsyncMock()
-
-        with pytest.raises(RuntimeError) as raised:
-            await server._extract_model_patch("s1", "/workspace/repo", "abc123")
-
-        assert isinstance(raised.value, AgentRepositoryError) == (expected_error == "agent")
-        server._stop_sandbox.assert_awaited_once_with(sandbox)
-
-    async def test_a_raising_sandbox_exec_is_masked_not_scored(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock
-
-        server = self._server()
+        server, run_verification = self._server(monkeypatch)
         server._session_id_to_base_commit["s1"] = "abc123"
         sandbox = MagicMock()
         sandbox.exec = AsyncMock(side_effect=ConnectionError("provider gone"))
         server._session_id_to_sandbox["s1"] = sandbox
-        server._stop_sandbox = AsyncMock()
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(self._request(), self._body())
 
-        result = await server.verify(self._request(), self._body())
+        assert result.reward == 0.0 and result.mask_sample is False and result.evaluation_completed is True
+        assert "provider gone" in result.error
+        assert run_verification.await_args.kwargs["inputs"].patch == ""
+        (event,) = self._recorded(log)
+        assert event.failure_kind == "verifier_error" and "provider gone" in event.failure_reason
 
-        assert result.mask_sample is True and result.failure_kind == "verifier_error"
-        assert "provider gone" in result.failure_reason
+    async def test_agent_caused_git_damage_is_graded_and_records_nothing(self, monkeypatch) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from nemo_gym.core import RequestFailureLog
+
+        server, run_verification = self._server(monkeypatch)
+        server._session_id_to_base_commit["s1"] = "abc123"
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(
+            return_value=SimpleNamespace(return_code=128, error_type=None, stdout="", stderr="fatal: not a git repo")
+        )
+        server._session_id_to_sandbox["s1"] = sandbox
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(self._request(), self._body())
+
+        assert result.reward == 0.0 and result.mask_sample is False and result.evaluation_completed is True
+        assert "not a git repo" in result.error
+        assert run_verification.await_args.kwargs["inputs"].patch == ""
+        assert self._recorded(log) == []
+
+    @pytest.mark.parametrize(
+        "exec_result, is_agents",
+        [
+            (SimpleNamespace(return_code=128, error_type=None, stdout="", stderr="fatal"), True),
+            (SimpleNamespace(return_code=None, error_type="timeout", stdout="", stderr=""), False),
+            (SimpleNamespace(return_code=1, error_type="provider", stdout="", stderr="x"), False),
+        ],
+    )
+    async def test_extraction_tells_a_git_failure_from_a_sandbox_failure(
+        self, exec_result, is_agents, monkeypatch
+    ) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from resources_servers.denovo_swe.app import AgentRepositoryError
+
+        server, _ = self._server(monkeypatch)
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(return_value=exec_result)
+        server._session_id_to_sandbox["s1"] = sandbox
+
+        with pytest.raises(RuntimeError) as raised:
+            await server._extract_model_patch("s1", "/workspace/repo", "abc123")
+
+        assert isinstance(raised.value, AgentRepositoryError) == is_agents
+        server._stop_sandbox.assert_awaited_once_with(sandbox)

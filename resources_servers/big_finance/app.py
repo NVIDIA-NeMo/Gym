@@ -49,9 +49,11 @@ from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     VERIFIER_ERROR,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -710,11 +712,15 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
         except Exception as exc:  # noqa: BLE001 - preserve rollout and expose scoring failure
             error = f"{type(exc).__name__}: {exc}"
             logger.exception("BigFinance answer scoring failed")
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=error,
+                stage="verification",
+            )
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
-                mask_sample=True,
-                failure_kind=VERIFIER_ERROR,
                 final_answer=answer,
                 final_answer_correct=False,
                 judge_error=error,
@@ -774,11 +780,15 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
         except Exception as exc:  # noqa: BLE001 - preserve rollout and expose scoring failure
             error = f"{type(exc).__name__}: {exc}"
             logger.exception("BigFinance scoring failed")
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=error,
+                stage="verification",
+            )
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
-                mask_sample=True,
-                failure_kind=VERIFIER_ERROR,
                 final_answer=answer,
                 final_answer_correct=False,
                 rubric_points_possible=possible,

@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -59,7 +59,6 @@ from nemo_gym.server_runtime import (
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
-    lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.denovo_swe.verification import (
@@ -290,26 +289,6 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
         self._session_id_to_sandbox[session_id] = sandbox
         return DeNovoSWESeedSessionResponse(sandbox_handle=str(sandbox._handle.sandbox_id))
 
-    @staticmethod
-    def _unscored(body: DeNovoSWEVerifyRequest, masked: dict[str, Any]) -> DeNovoSWEVerifyResponse:
-        """A verify response that grades nothing: the sample is masked and records why."""
-        return DeNovoSWEVerifyResponse.model_validate(
-            body.model_dump()
-            | masked
-            | {
-                "evaluation_completed": False,
-                "resolved": False,
-                "patch_applied": False,
-                "instance_id": body.instance_id,
-                "language": body.language,
-                "test_results": None,
-                "test_output": "",
-                "error": masked["failure_reason"],
-                "eval_sandbox_start_time_taken": 0.0,
-                "patch_verification_time_taken": 0.0,
-            }
-        )
-
     async def verify(self, request: Request, body: DeNovoSWEVerifyRequest) -> DeNovoSWEVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
         is_golden = self.config.is_verifying_golden_patch
@@ -317,30 +296,35 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
         if is_golden:
             patch = body.patch
         else:
-            # The base commit and the agent's sandbox are consumed by the first verify of a session, so a retried
-            # verify finds neither. Grading an empty patch then would score a failure to look as a failed task.
             base_commit = self._session_id_to_base_commit.pop(session_id, "")
             if not base_commit:
-                return self._unscored(
-                    body,
-                    lost_session_verification(
-                        "No base commit is recorded for this session: seed_session did not run, or a verify of "
-                        "this session already consumed it and its agent sandbox"
-                    ),
-                )
-            try:
-                patch = await self._extract_model_patch(session_id, body.workdir, base_commit)
-            except AgentRepositoryError as exc:
-                # The agent damaged its own checkout, so it has no patch: grade the empty patch, as an agent that
-                # produced nothing would be.
                 patch = ""
-                extraction_error = f"Failed to extract model patch: {exc}"
-            except Exception as exc:
-                reason = f"Failed to extract model patch: {exc}"
-                return self._unscored(
-                    body,
-                    {"reward": 0.0, "mask_sample": True, "failure_kind": VERIFIER_ERROR, "failure_reason": reason},
+                extraction_error = "Failed to extract model patch: no base commit recorded (seed_session did not run for this session)"
+                # The empty patch is graded as before. The first verify of a session consumes its base commit and
+                # agent sandbox, so a retried verify lands here: record it rather than let it pass as a failed task.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=SESSION_LOST,
+                    failure_reason=extraction_error,
+                    stage="verification",
                 )
+            else:
+                try:
+                    patch = await self._extract_model_patch(session_id, body.workdir, base_commit)
+                except AgentRepositoryError as exc:
+                    # The agent damaged its own checkout: its result, graded on the empty patch.
+                    patch = ""
+                    extraction_error = f"Failed to extract model patch: {exc}"
+                except Exception as exc:
+                    # A sandbox failure, not the agent's. The empty patch is graded as before, and recorded.
+                    patch = ""
+                    extraction_error = f"Failed to extract model patch: {exc}"
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.RESOURCES_SERVER,
+                        failure_kind=VERIFIER_ERROR,
+                        failure_reason=extraction_error,
+                        stage="verification",
+                    )
 
         inputs = self._inputs(body, patch)
         log_dir = Path(__file__).parent / "logs" / body.instance_id

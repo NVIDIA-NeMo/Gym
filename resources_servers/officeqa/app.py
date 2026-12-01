@@ -4,7 +4,6 @@
 """OfficeQA document sandbox and trusted official verification using Gym contracts."""
 
 import asyncio
-import logging
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -16,7 +15,6 @@ from pydantic import ConfigDict, Field, JsonValue, ValidationError
 from nemo_gym.agents import restricted_network_policy, sandbox_server_url
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -54,8 +52,6 @@ from resources_servers.officeqa.verifiers.officeqa_pro import (
 )
 from resources_servers.officeqa.verifiers.officeqa_pro_task import OfficeQAProTask
 
-
-logger = logging.getLogger(__name__)
 
 TOLERANCES: dict[str, float] = {
     "correct_tol_0": 0.0,
@@ -268,35 +264,17 @@ class OfficeQAResourcesServer(SimpleResourcesServer):
         # Chat clients can retain Gym's reasoning inline; grade only the answer text.
         answer = ChatCompletionsConverter.THINK_TAG_PATTERN.sub("", answer).strip()
         complete = body.response.status in (None, "completed") and not body.response.incomplete_details
-        try:
-            reward = (
-                score_answer(task.expected_answer, answer, self.config.numeric_tolerance)
-                if answer and complete
-                else 0.0
-            )
-            final_answer = extract_final_answer(answer)
-            # Without a FINAL_ANSWER tag, the scorer grades the whole text. no_answer counts only tagged answers.
-            tagged_answer, reasoning = extract_final_answer_from_xml(answer)
-            tagged = bool(answer) and (reasoning is not None or tagged_answer != answer)
-            scores = {
-                name: score_answer(task.expected_answer, answer, tolerance) if answer and complete else 0.0
-                for name, tolerance in TOLERANCES.items()
-            }
-        except Exception as exc:  # noqa: BLE001 - a scorer fault must not become a model's zero
-            logger.exception("OfficeQA scorer failed for task %s", task.task_id)
-            return OfficeQAVerifyResponse.model_validate(
-                body.model_dump(exclude={"uid"})
-                | {
-                    "reward": 0.0,
-                    "mask_sample": True,
-                    "evaluation_completed": False,
-                    "failure_kind": VERIFIER_ERROR,
-                    "failure_reason": f"The OfficeQA scorer failed: {type(exc).__name__}: {exc}",
-                    "final_answer": "",
-                    "has_final_answer": False,
-                    **dict.fromkeys(TOLERANCES),
-                }
-            )
+        reward = (
+            score_answer(task.expected_answer, answer, self.config.numeric_tolerance) if answer and complete else 0.0
+        )
+        final_answer = extract_final_answer(answer)
+        # Without a FINAL_ANSWER tag, the scorer grades the whole text. no_answer counts only tagged answers.
+        tagged_answer, reasoning = extract_final_answer_from_xml(answer)
+        tagged = bool(answer) and (reasoning is not None or tagged_answer != answer)
+        scores = {
+            name: score_answer(task.expected_answer, answer, tolerance) if answer and complete else 0.0
+            for name, tolerance in TOLERANCES.items()
+        }
         return OfficeQAVerifyResponse.model_validate(
             body.model_dump()
             | {

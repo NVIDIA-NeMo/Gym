@@ -39,7 +39,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from nemo_gym.client import PermanentEndpointError, ServerClient
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, ModelServerRef
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, RequestFailureLog
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import ReverifyMode
 from resources_servers.big_finance.app import (
@@ -1125,32 +1125,41 @@ def test_answer_match_without_a_boolean_verdict_is_a_judge_failure() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reward_mode", ["answer_match", "final_answer"])
-async def test_scoring_fault_is_masked_not_scored_zero(reward_mode: str) -> None:
+async def test_scoring_fault_is_still_scored_zero_and_is_recorded(reward_mode: str) -> None:
     server = _server(reward_mode=reward_mode)
     request = _request(_response([_final_answer_call("$10 million")]))
     # A judge reply of the wrong shape breaks scoring after the judge call itself succeeded.
     reply = ({"correct": True, "rubric": 5}, "{}")
 
-    with (
-        patch.object(server, "_judge", AsyncMock(return_value=reply)),
-        patch.object(server, "_judge_answer", AsyncMock(side_effect=RuntimeError("scoring bug"))),
-    ):
-        result = await server.verify(MagicMock(), request)
+    with RequestFailureLog.capture() as log:
+        with (
+            patch.object(server, "_judge", AsyncMock(return_value=reply)),
+            patch.object(server, "_judge_answer", AsyncMock(side_effect=RuntimeError("scoring bug"))),
+        ):
+            result = await server.verify(MagicMock(), request)
 
-    assert result.reward == 0.0 and result.mask_sample is True
-    assert result.failure_kind == "verifier_error"
+    assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind is None  # unchanged
     assert result.judge_error and result.failure_reason == result.judge_error
+    (event,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+    assert (event.boundary.value, event.failure_kind, event.stage) == (
+        "resources_server",
+        "verifier_error",
+        "verification",
+    )
+    assert event.failure_reason == result.judge_error
 
 
 @pytest.mark.asyncio
-async def test_answer_match_wrong_answer_is_still_a_real_zero() -> None:
+async def test_answer_match_wrong_answer_is_a_real_zero_and_records_nothing() -> None:
     server = _server(reward_mode="answer_match")
     request = _request(_response([_final_answer_call("$10 million")]))
 
-    with patch.object(server, "_judge_answer", AsyncMock(return_value=({"correct": False}, "{}"))):
-        result = await server.verify(MagicMock(), request)
+    with RequestFailureLog.capture() as log:
+        with patch.object(server, "_judge_answer", AsyncMock(return_value=({"correct": False}, "{}"))):
+            result = await server.verify(MagicMock(), request)
 
-    assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind is None
+    assert result.reward == 0.0 and result.mask_sample is False and result.judge_error is None
+    assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
 
 
 def test_yaml_reward_mode_can_select_answer_match() -> None:

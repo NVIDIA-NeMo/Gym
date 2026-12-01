@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 
 from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, RequestFailureLog
 from nemo_gym.server_runtime import ReverifyMode
 from resources_servers.asr_with_pc.app import (
     ASRWithPCConfig,
@@ -496,21 +496,40 @@ class TestHallucinationDispatch:
         assert result.is_correct is False
         assert result.hallucination_rate == 1.0
 
-    @pytest.mark.parametrize("audio_duration", [None, 0.0])
-    async def test_hallucination_missing_duration_is_masked_not_a_pass(self, audio_duration) -> None:
+    async def test_hallucination_missing_duration_is_correct_and_is_recorded(self) -> None:
         server = _make_server(task_type="Hallucination")
         body = ASRWithPCVerifyRequest(
             responses_create_params=MINIMAL_RESPONSES_CREATE_PARAMS,
             response=_make_response("x" * 200),
             expected_answer="",
-            audio_duration=audio_duration,
+            audio_duration=None,
         )
-        result = await server.verify(body)
-        # Without a clip length the row cannot be scored: it must not count as a correct, non-hallucinating row.
-        assert result.reward == 0.0
-        assert result.mask_sample is True
-        assert result.failure_kind == "verifier_error"
-        assert "missing_audio_duration" in result.failure_reason
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(body)
+        # Missing duration falls back to is_correct=True; the failure is recorded.
+        assert result.is_correct is True
+        assert result.hallucination_rate == 0.0
+        assert result.reward == 1.0 and result.mask_sample is False
+        (event,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "verifier_error",
+            "verification",
+        )
+        assert "missing_audio_duration" in event.failure_reason
+
+    async def test_hallucination_with_a_duration_records_nothing(self) -> None:
+        server = _make_server(task_type="Hallucination")
+        body = ASRWithPCVerifyRequest(
+            responses_create_params=MINIMAL_RESPONSES_CREATE_PARAMS,
+            response=_make_response("x" * 200),
+            expected_answer="",
+            audio_duration=5.0,
+        )
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(body)
+        assert result.is_correct is False and result.reward == 0.0
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
 
 
 class TestAsrLeaderboardDispatch:

@@ -28,7 +28,13 @@ from fastapi import FastAPI
 from pydantic import Field, field_validator
 
 from nemo_gym.client import request
-from nemo_gym.core.failure_kinds import JUDGE_SKIPPED, PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED
+from nemo_gym.core import FailureBoundary, observe_scored_despite_failure
+from nemo_gym.core.failure_kinds import (
+    JUDGE_FAILED,
+    JUDGE_SKIPPED,
+    PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
+)
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -86,14 +92,10 @@ def graded_accuracy(response: Dict[str, Any], batch_size: int, max_judge_errors:
     AA reports one accuracy for the whole batch and ``judge_error_count`` items it could not grade. Assumed (AA does
     not document it): accuracy is correct items over ``batch_size``, so an ungraded item counts as incorrect. A batch
     with up to ``max_judge_errors`` such items is accepted and its accuracy rescaled to the graded items,
-    ``accuracy * batch_size / (batch_size - judge_error_count)``, clamped to 1.0. A batch with more is rejected, and
-    so is a response without a numeric ``accuracy``: a missing value is not a score of 0.
+    ``accuracy * batch_size / (batch_size - judge_error_count)``, clamped to 1.0. A batch with more is rejected.
     """
-    try:
-        accuracy = float(response["accuracy"])
-    except (KeyError, TypeError, ValueError):
-        return None
     errors = int(response.get("judge_error_count") or 0)
+    accuracy = float(response.get("accuracy", 0.0))
     if errors == 0:
         return accuracy
     if errors > max_judge_errors or errors >= batch_size:
@@ -530,13 +532,21 @@ class CritPtResourcesServer(SimpleResourcesServer):
                 )
             )
         judge_error_count = int(result.get("judge_error_count") or 0)
+        if "accuracy" not in result:
+            # The batch is scored 0.0 below, as before; the missing value is recorded.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=JUDGE_FAILED,
+                failure_reason="The CritPt grader response has no accuracy; the batch is scored 0.0",
+                stage="verification",
+            )
         accuracy = graded_accuracy(result, self.config.batch_size, self.config.max_judge_errors)
         if accuracy is None:
-            # AA could not grade more items than max_judge_errors allows, so the aggregate accuracy undercounts, or
-            # it returned no numeric accuracy at all. Neither is a score.
+            # AA could not grade more items than max_judge_errors allows; the aggregate accuracy then undercounts,
+            # so it is not a score.
             raise judge_call_failed(
-                f"CritPt grader returned no usable accuracy for the batch (accuracy={result.get('accuracy')!r}, "
-                f"judge_error_count={judge_error_count}, max_judge_errors={self.config.max_judge_errors})",
+                f"CritPt grader reported judge_error_count={judge_error_count} for the batch "
+                f"(max_judge_errors={self.config.max_judge_errors})",
                 operation="critpt.grade",
             )
         timeout_rate = result.get("timeout_rate", 0.0)

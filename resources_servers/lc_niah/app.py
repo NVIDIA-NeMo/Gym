@@ -39,7 +39,7 @@ from enum import Enum
 
 from pydantic import ConfigDict
 
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -144,17 +144,14 @@ class LCNIAHResourcesServer(SimpleResourcesServer):
         reasoning_text = _extract_reasoning_text(body.response)
         input_text = _extract_input_text(body.responses_create_params)
 
-        # An unreadable gold list is bad task data, not a wrong answer: graded as an empty set it would score 1.0 for
-        # an empty prediction and 0.0 for everything else.
+        # An unreadable gold list is graded as an empty set, as before: it scores 1.0 for an empty prediction and 0.0
+        # for any other. That is bad task data, not a model result, so it is recorded.
         if not self._expected_answer_is_a_list(body.expected_answer):
-            return LCNIAHVerifyResponse(
-                **body.model_dump(),
-                reward=0.0,
-                mask_sample=True,
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
                 failure_kind=VERIFIER_ERROR,
-                failure_reason="expected_answer is not a JSON list of node ids",
-                answer_score=0.0,
-                reasoning_overlap=0.0,
+                failure_reason="expected_answer is not a JSON list of node ids; it is graded as an empty set",
+                stage="verification",
             )
 
         answer_score = self._grade_answer(answer_text, body.expected_answer)
