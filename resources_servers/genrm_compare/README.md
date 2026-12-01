@@ -431,8 +431,8 @@ Judge failures (including judge deadlines) use Gym's standard `JudgeError` fails
 receives HTTP 200 with its original generated `response`, `_ng_failure_class: judge_failed`, and
 `_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, not a valid GenRM score. It is 0.0 on main
 today. Once [#6675](https://github.com/NVIDIA-NeMo/Gym/pull/6675) and
-[#6673](https://github.com/NVIDIA-NeMo/Gym/pull/6673) land, it is the server's `judge_failure_reward()`, which for
-this server is `default_score` (3.0 by default).
+[#6673](https://github.com/NVIDIA-NeMo/Gym/pull/6673) land, it is the server's
+`judge_failure_placeholder_reward()`, which for this server is `default_score` (3.0 by default).
 The collector automatically saves these rows in the failures sidecar and excludes them from reward
 metrics by default. They are not counted by an `agent_run_error` zero-fill policy. An explicit
 `count_failure_classes_as_zero: [judge_failed]` evaluation policy includes them as zeros in metric
@@ -453,9 +453,9 @@ TransferQueue path must preserve it in the loss mask, and unavailable judge rewa
 group advantage statistics. Coordinate the Gym dependency update with
 [NeMo RL #4160](https://github.com/NVIDIA-NeMo/RL/pull/4160), tracked by
 [#4061](https://github.com/NVIDIA-NeMo/RL/issues/4061), and validate a real failed `/run` response through
-training. The proposed `masked_reward_policy: exclude` is the appropriate setting for judge-failure
-placeholders; `include` is an explicit research ablation. Top-level field ingestion remains separate RL
-migration work, so retain the nested field until that migration is complete. Gym HTTP tests do not prove
+training. Under NeMo RL's default `masked_reward_policy: exclude_infra`, a judge-failure row leaves the group
+baseline. `include` is an explicit choice that counts its placeholder there. Top-level field ingestion remains
+separate RL migration work, so retain the nested field until that migration is complete. Gym HTTP tests do not prove
 zero policy loss or correct advantage statistics in a downstream trainer.
 
 A late request to a retained failed explicit-ID group, or to a member masked alone in a retained completed
@@ -501,9 +501,9 @@ this.
 - **Scoring:** every other member is scored from all of its comparisons, including those against a masked
   member, which still measure it. Bonuses and length and style adjustments apply as usual, over the scored
   members only.
-- **Consumer requirement:** a masked member's reward is a placeholder. A trainer must keep it out of the
-  group's baseline and normalization. In NeMo RL, set `grpo.masked_reward_policy` to `exclude_infra`
-  (`judge_failed` is not a policy failure kind) or to `exclude`. Under `include`, NeMo RL's default, the
+- **Consumer requirement:** a masked member's reward is a placeholder, and it must stay out of the group's
+  baseline and normalization. NeMo RL's default `grpo.masked_reward_policy: exclude_infra` keeps it out,
+  because `judge_failed` is not a policy failure kind, and so does `exclude`. Under `include`, the
   placeholder still counts in the group mean and std, and it shifts the advantages of the member's
   siblings. Also keep `env.should_mask_flagged_samples` on, its default. With it off, NeMo RL trains the
   masked members on their placeholder rewards.
