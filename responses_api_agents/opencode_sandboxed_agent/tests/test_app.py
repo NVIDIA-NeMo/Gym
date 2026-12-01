@@ -67,8 +67,10 @@ from nemo_gym.trajectory import (
     TrajectoryRecord,
 )
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
+from responses_api_agents.opencode_agent.runtime import argv_prompt
 from responses_api_agents.opencode_sandboxed_agent import app as app_module
 from responses_api_agents.opencode_sandboxed_agent.app import (
+    OPENCODE_QUERY_ENV,
     OpenCodeSandboxedAgent,
     OpenCodeSandboxedAgentConfig,
     OpenCodeSandboxedAgentRunRequest,
@@ -709,9 +711,10 @@ class TestOpenCodeSandboxedAgent:
             "/tmp/nemo-gym-attachments/image-1.png",
             "-f",
             "/tmp/nemo-gym-attachments/image-2.jpg",
-            "--",
+            "&&",
         ]
-        assert run_tokens[run_tokens.index("--") + 1] == query
+        # The text follows on stdin from the exec environment, never as an argument.
+        assert sandbox_mock.exec.await_args_list[0].kwargs["env"] == {OPENCODE_QUERY_ENV: argv_prompt(query)}
         # Neither the image bytes nor their base64 reach the command line.
         command = sandbox_mock.exec.await_args_list[0].kwargs["command"]
         assert base64.b64encode(png).decode() not in command and "detail" not in command
@@ -786,7 +789,7 @@ class TestOpenCodeSandboxedAgent:
 
     @mark.parametrize("content", ["hello", [{"type": "input_text", "text": "hello"}]])
     async def test_text_only_turns_launch_without_attachment_flags(self, monkeypatch: MonkeyPatch, content) -> None:
-        """A string or single input_text turn stays the bare `-- <query>` launch with nothing uploaded for it."""
+        """A string or single input_text turn launches with no attachment flags and nothing uploaded for it."""
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
         sandbox_mock = self._mock_sandbox(monkeypatch, server)
 
@@ -796,8 +799,9 @@ class TestOpenCodeSandboxedAgent:
         )
 
         command = sandbox_mock.exec.await_args_list[0].kwargs["command"]
-        # The f-string's line continuations fold the launch line into one; the query follows `--` directly.
-        assert "--thinking -- hello " in command and "nemo-gym-attachments" not in command
+        # The f-string's line continuations fold the launch line into one; the query is on stdin, not after `--`.
+        assert "--thinking && " in " ".join(command.split()) and "nemo-gym-attachments" not in command
+        assert sandbox_mock.exec.await_args_list[0].kwargs["env"] == {OPENCODE_QUERY_ENV: "hello"}
         assert sandbox_mock.upload.await_count == 0
         assert server._sandbox_id_to_run_result[""]["opencode_attachment_count"] == 0
         assert server._create_opencode_config.await_args.kwargs == {"image_input": False}
@@ -1168,13 +1172,16 @@ class TestOpenCodeSandboxedAgent:
     async def test_responses_builds_opencode_command(
         self, opencode_export_test_data: Dict[str, Any], monkeypatch: MonkeyPatch, via_stdin: bool, tmp_path: Path
     ) -> None:
-        """The `opencode run` command carries opencode_env, and stdin mode delivers the query verbatim.
+        """The `opencode run` command carries opencode_env, and the query reaches stdin from the exec environment.
 
-        The question below is shaped like a real BrowseComp row: it starts with a quoted proper
-        noun, which argv mode mangles because run.ts re-wraps any space-bearing argv in double
-        quotes and backslash-escapes the inner ones.
+        The question below is shaped like a real BrowseComp row: it starts with a quoted proper noun, which run.ts
+        re-wraps in double quotes (backslash-escaping the inner ones) when it is an argv word. By default stdin carries
+        that re-wrapped text, which is what the model received when the query was an argument; stdin mode sends it
+        verbatim. Either way no command line holds the question, so a task script's `pkill -f` cannot match the run.
         """
-        question = 'Which "Company A" was founded after 2002? Say "unknown" if unsure.'
+        # A token made at run time, so the `pkill -f` below can match only a process that holds this question.
+        token = f"svc-{os.urandom(8).hex()}"
+        question = f'Which "Company A" was founded after 2002? Say "unknown" if unsure. Restart {token} when done.'
         config = self._create_config()
         config.artifacts_dir = str(tmp_path)
         config.opencode_env = {"OPENCODE_ENABLE_EXA": "true", "EXA_API_KEYS": "k0:k1"}
@@ -1283,24 +1290,50 @@ class TestOpenCodeSandboxedAgent:
 
         argv = run_argv(commands)
 
-        if via_stdin:
-            # No positional message at all, so run.ts's `message` is "" and resolveRunInput returns
-            # the piped text untouched. A bare "--" would put us back on the quote-rewrapping path.
-            assert "--" not in argv, argv
-            # The question is piped in, not staged in a file and redirected.
-            assert "<" not in argv, argv
+        # No positional message at all, so run.ts's `message` is "" and resolveRunInput returns the piped text
+        # untouched. A bare "--" would put the text back on the command line.
+        assert "--" not in argv, argv
+        # `printf '%s' "$NEMO_GYM_OPENCODE_QUERY" | <VAR=value...> opencode run ...`: one && entry, because `|` binds
+        # tighter than `&&`, so the trailing `&& echo "OpenCode run finished"` gates on opencode's status.
+        pipeline = next(c for c in commands if c and c[0] == "printf")
+        assert pipeline[pipeline.index("%s") + 1 :][:2] == [f"${OPENCODE_QUERY_ENV}", "|"], pipeline
+        assert pipeline.index("|") < pipeline.index("opencode"), pipeline
+        run_call = next(
+            call for call in sandbox_mock.exec.await_args_list if "opencode run" in (call.kwargs.get("command") or "")
+        )
+        expected = question if via_stdin else argv_prompt(question)
+        assert run_call.kwargs["env"] == {OPENCODE_QUERY_ENV: expected}
+        for word in ("Company A", token):
+            assert word not in command
 
-            # `printf '%s' <question> | <VAR=value...> opencode run ...`: one && entry, because `|`
-            # binds tighter than `&&`. The chain therefore waits on the pipeline -- whose status is
-            # opencode's -- so the trailing `&& echo "OpenCode run finished"` still gates on the run.
-            pipeline = next(c for c in commands if c and c[0] == "printf")
-            assert pipeline[pipeline.index("%s") + 1] == question, pipeline
-            assert pipeline[pipeline.index("%s") + 2] == "|", pipeline
-            assert pipeline.index("|") < pipeline.index("opencode"), pipeline
-        else:
-            assert "<" not in argv, argv
-            assert argv[-2] == "--", argv
-            assert argv[-1] == question, argv
+        if shutil.which("pkill") is None or not Path("/proc/self/cmdline").exists():
+            return
+        # Run the launch command in a real shell with a stand-in `opencode` that keeps its stdin, and meanwhile send
+        # `pkill -f` with words of the question, as a task script that names its service does. With the question on
+        # a command line, pkill killed the run; now nothing matches.
+        home = tmp_path / "agent-home"
+        bin_dir = home / ".opencode/bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "opencode").write_text(
+            '#!/bin/sh\nif [ "$1" = --version ]; then echo; exit 0; fi\ncat > "$HOME/stdin.txt"\nsleep 2\n'
+        )
+        (bin_dir / "opencode").chmod(0o755)
+        environment = {"HOME": str(home), "PATH": f"{bin_dir}{os.pathsep}{os.defpath}", **run_call.kwargs["env"]}
+        launch = subprocess.Popen(
+            ["sh", "-c", command.replace("curl -fL", "true")],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(1)
+        killed = subprocess.run(["pkill", "-f", token], capture_output=True, timeout=10)
+        stdout, stderr = launch.communicate(timeout=30)
+        assert killed.returncode == 1, "pkill matched a process of the run"
+        assert launch.returncode == 0, stderr
+        assert "OpenCode run finished" in stdout
+        # read_bytes: this test patches Path.read_text above.
+        assert (home / "stdin.txt").read_bytes().decode() == expected
 
     @mark.parametrize(
         "operation,boundary,kind",
@@ -2655,6 +2688,42 @@ class TestBenchmarkLifecycle:
         assert run_result["opencode_export_found"] is True
 
 
+async def test_no_saved_session_reports_how_the_opencode_command_ended(tmp_path: Path) -> None:
+    """An OpenCode command that exits nonzero before `opencode run` saves a session leaves `session list` printing
+    nothing with exit 0. The failure names that, with the command's exit code and output, instead of a JSON error."""
+    config = TestOpenCodeSandboxedAgent()._create_config()
+    config.artifacts_dir = str(tmp_path)
+    server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    sandbox = MagicMock()
+
+    async def execute(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "session list" in command:
+            return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+        if "opencode run" in command:
+            return SimpleNamespace(
+                stdout="Shell: /bin/bash\nsetup step output",
+                stderr="cp: cannot stat '/opt/rg': No such file or directory",
+                return_code=1,
+                error_type=None,
+            )
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+    sandbox.exec = AsyncMock(side_effect=execute)
+    server._sandbox_id_to_sandbox = {"session": sandbox}
+    server._create_opencode_config = AsyncMock(return_value={})
+    request = SimpleNamespace(
+        cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
+    )
+    body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+    with raises(NgFailureEvent, match="OpenCode did not return any sessions after the OpenCode command") as caught:
+        await server.responses(request, body)
+    reason = caught.value.failure_reason
+    assert "return_code=1" in reason and "cannot stat '/opt/rg'" in reason and "setup step output" in reason
+    assert "Expecting value" not in reason
+    assert caught.value.failure_kind == "agent_route_failed"
+    sandbox.download.assert_not_called()
+
+
 @mark.parametrize(
     ("failure", "error"),
     [
@@ -3749,10 +3818,13 @@ async def test_finish_instruction_is_appended_to_the_first_prompt(tmp_path: Path
     sent as is."""
     for instruction in ("Reply with exactly TASK_COMPLETE when done.", None):
         commands: List[str] = []
+        run_envs: List[Any] = []
         written: Dict[str, str] = {}
 
         async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
             commands.append(command)
+            if "opencode run --title" in command:
+                run_envs.append(kwargs.get("env"))
             ok = lambda out="": SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)  # noqa: E731
             if "session list" in command:
                 return ok('[{"id": "ses_main"}]')
@@ -3784,9 +3856,11 @@ async def test_finish_instruction_is_appended_to_the_first_prompt(tmp_path: Path
         )
         [first] = [c for c in commands if "opencode run --title" in c]
         expected = "build it\n\n" + instruction if instruction else "build it"
-        assert shlex.quote(expected) in first
-        # on stdin, not as an argument: OpenCode would wrap an argument containing a space in literal double quotes
-        assert f"printf '%s' {shlex.quote(expected)} |" in first and " -- " not in first
+        # verbatim on stdin (opencode_query_via_stdin), not as an argument: OpenCode would wrap an argument containing
+        # a space in literal double quotes
+        assert run_envs == [{OPENCODE_QUERY_ENV: expected}]
+        assert f"printf '%s' \"${OPENCODE_QUERY_ENV}\" |" in first and " -- " not in first
+        assert "build it" not in first
 
 
 def _resume_world(
