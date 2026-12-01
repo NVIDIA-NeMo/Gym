@@ -33,8 +33,8 @@ simpleqa_simple_agent:
         jsonl_fpath: resources_servers/simpleqa/data/example.jsonl
         license: MIT
 
-# No tools are granted, so no sandbox group starts and Simple Agent runs in the Agent Server process; the judge call
-# runs in the Resources Server.
+# This answer-only pairing grants no tools and configures no sandbox provider. Simple Agent calls the policy model
+# from the Agent Server, and the Resources Server calls the judge model.
 simpleqa_environment_server:
   environment_servers:
     single_agent_turn_legacy:
