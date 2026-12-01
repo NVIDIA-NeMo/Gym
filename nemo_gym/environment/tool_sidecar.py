@@ -16,8 +16,9 @@ derives from :class:`ToolSidecarResourcesConfig`. With ``tool_sidecar`` set, an 
 1. Seed: the seed declares the sidecar in ``sandbox_group``, and the Environment Server starts it with the group.
 2. Prepare (``/prepare_sandbox``): install a private Python runtime in the sidecar if the image lacks it, unpack this
    server's ``nemo_gym`` sources and its own package there, start the tool host, and seed the episode's session in it
-   with the seed's identity and ``task_data``. The tool host signs sessions with this server's key, so the Resources
-   session's cookies name the same session there.
+   with the seed's identity and only the ``task_data`` its tools read (:meth:`~ToolSidecarResources.tool_host_task_data`,
+   none by default). The tool host signs sessions with this server's key, so the Resources session's cookies name the
+   same session there.
 3. Import (``/tool_sidecar/import_state``): read the session's tool state from the tool host
    (:meth:`~ToolSidecarResources.export_tool_state` there) into this server's session
    (:meth:`~ToolSidecarResources.import_tool_state` here).
@@ -215,12 +216,13 @@ class ToolSidecarResources:
         return None
 
     def tool_host_task_data(self, task_data: dict[str, Any]) -> dict[str, Any]:
-        """The ``task_data`` the tool host is seeded with: by default all of it.
+        """The ``task_data`` the tool host is seeded with: by default none of it.
 
-        Code in the agent container can reach the sidecar, so a server whose task data holds what only grading reads,
-        such as the expected answer or the checks on the final state, leaves it out here.
+        Code in the agent container can reach the sidecar, so the tool host never gets what only grading reads, such as
+        the expected answer or the checks on the final state. A server whose tools read part of the task overrides this
+        to hand over that part alone.
         """
-        return task_data
+        return {}
 
     # 1. Seed: declare the sidecar.
 

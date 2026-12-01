@@ -565,6 +565,24 @@ async def test_a_sidecar_without_the_runtime_gets_it_before_the_tool_host_starts
     assert ".request.json" in removed and ".reply.json" in removed
 
 
+class _LedgerWithTheDefaultTaskData(LedgerResourcesServer):
+    tool_host_task_data = ToolSidecarResources.tool_host_task_data
+
+
+async def test_the_tool_host_is_seeded_with_only_the_task_data_its_server_hands_over(
+    simulated: SimpleNamespace,
+) -> None:
+    prepare = _prepare().model_copy(update={"task_data": {"opening": "hi", "expected_answer": "pay twice"}})
+
+    # Code in the agent container can reach the sidecar, so by default the tool host gets none of the task.
+    default = _LedgerWithTheDefaultTaskData(config=_config(), server_client=_server(_config()).server_client)
+    await default.prepare_sandbox(prepare)
+    # A server whose tools read part of the task hands over that part alone.
+    await _server(_config()).prepare_sandbox(prepare)
+
+    assert [call["body"]["task_data"] for call in simulated.calls] == [{}, {"opening": "hi"}]
+
+
 async def test_a_tool_host_that_fails_the_seed_fails_the_prepare_for_a_retry(simulated: SimpleNamespace) -> None:
     simulated.replies["/seed_session"] = (503, "busy")
 

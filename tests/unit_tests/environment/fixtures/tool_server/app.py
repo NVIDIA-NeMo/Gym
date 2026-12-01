@@ -52,6 +52,10 @@ class LedgerResourcesServer(ToolSidecarResources, SimpleResourcesServer):
     async def release_session_state(self, session_id: str) -> None:
         self._ledgers.pop(session_id, None)
 
+    def tool_host_task_data(self, task_data: dict[str, Any]) -> dict[str, Any]:
+        # The ledger's tools read its opening entry and nothing else of the task.
+        return {key: task_data[key] for key in ("opening",) if key in task_data}
+
     async def call_tool(self, request: Request, tool_name: str, arguments: Any = Body(None)) -> PlainTextResponse:
         ledger = self._ledgers[request.session[SESSION_ID_KEY]]
         ledger.append(f"{tool_name}:{(arguments or {}).get('value')}")
