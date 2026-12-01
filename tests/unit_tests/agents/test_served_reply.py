@@ -62,6 +62,15 @@ const events = [
 ];
 assert.deepEqual(observe(events), {response_id:'response',output_item_ids:['item'],tool_call_ids:['tool']});
 assert.equal(observe(events.slice(0,2)), null);
+const calls = [];
+const framed = replyIds(() => calls.push('item'));
+framed.feed(encode('data: ' + JSON.stringify(events[1]) + '\n'));
+assert.deepEqual(calls, []);
+framed.feed(encode('\n'));
+assert.deepEqual(calls, ['item']);
+framed.feed(encode('data: ' + JSON.stringify({type:'response.completed',response:{id:'response',status:'completed',output:[events[1].item]}}) + '\n\n'));
+assert.deepEqual(calls, ['item']);
+
 assert.equal(observe([...events,{type:'response.failed',response:{id:'response',status:'failed'}}]), null);
 assert.equal(observe([...events,{type:'response.created',response:{id:'foreign'}}]), null);
 """
