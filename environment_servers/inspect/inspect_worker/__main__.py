@@ -3,17 +3,26 @@
 
 """The Inspect worker: the one process that imports ``inspect_ai`` and an eval's code.
 
-Gym starts it, to prepare a task, as ``python -m inspect_worker <command>`` and talks to
+The environment server (and ``gym eval run``, to prepare) starts it as ``python -m inspect_worker <command>`` and talks to
 it in JSON lines: settings and commands on stdin, messages on stdout. Everything else the process prints goes to
 stderr. Commands:
 
 - ``check``: the part of the pre-run check that needs no ``inspect_ai``: where the worker runs and whether the
   task's package is trusted. Run before anything is installed for the task.
 - ``prepare``: load the task, run the pre-run check, write one line per sample (id and hash) to a file.
+- ``serve``: load the task once, then run the samples named by ``run`` commands until ``stop``. The
+  samples run one after another, each in its own ``eval_async`` call.
+- ``metrics``: recompute the task's own metrics from finished samples.
+
+The worker never decides what an episode's outcome means: it reports scores, errors and each model call, and the
+environment server applies Gym's rules.
 """
 
+import asyncio
+import copy
 import json
 import os
+import shutil
 import sys
 import threading
 import traceback
@@ -22,6 +31,9 @@ from typing import Any
 
 from . import precheck
 from .precheck import Finding
+
+
+SELF_TEST_EPISODE = "gym-self-test"
 
 
 class Protocol:
@@ -347,7 +359,414 @@ def extra(protocol: Protocol) -> None:
     protocol.emit({"type": "extra", **found})
 
 
-COMMANDS = {"check": check, "prepare": prepare, "extra": extra}
+# -- serve -------------------------------------------------------------------------------------------------------
+
+
+class Server:
+    """Runs the samples the environment server names, one ``eval_async`` call at a time in this process."""
+
+    def __init__(self, protocol: Protocol, settings: dict[str, Any], task: Any, samples: list[Any]) -> None:
+        from . import hooks as inspect_hooks
+        from .task_loading import path_roots, sample_key
+
+        self.protocol = protocol
+        self.settings = settings
+        self.task = task
+        self.hooks = inspect_hooks
+        self.index = {sample_key(sample.id): sample for sample in samples}
+        self.roots = path_roots(task)
+        self.epochs = int(getattr(task, "epochs", None) or 1)
+        self.commands: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.header_sent = False
+        self.episodes_started = 0
+        self.open: dict[str, Any] = {}
+
+    # -- settings shared by every eval call ----------------------------------------------------------------------
+
+    def eval_arguments(self, *, concurrency: int) -> dict[str, Any]:
+        from inspect_ai.model import get_model
+
+        settings = self.settings
+        roles = {role: get_model(model, max_retries=0) for role, model in (settings.get("model_roles") or {}).items()}
+        arguments: dict[str, Any] = {
+            "model": settings["model"],
+            # The SDK client of the model under test sends once; Gym's Model Server owns retries.
+            "model_args": {**(settings.get("model_args") or {}), "max_retries": 0},
+            "max_samples": concurrency,
+            "max_connections": concurrency,
+            "max_tasks": 1,
+            "max_retries": 0,
+            "retry_on_error": 0,
+            # One failing sample must not cancel the others in the same call.
+            "fail_on_error": False,
+            "log_samples": bool(settings.get("keep_inspect_log")),
+            "log_buffer": 250,
+            "log_realtime": False,
+            "score_display": False,
+            # Inspect writes a small header file per eval call even with its sample log off.
+            "log_dir": settings.get("log_dir") or os.path.join(os.path.expanduser("~"), "inspect-logs"),
+        }
+        if roles:
+            arguments["model_roles"] = roles
+        return arguments
+
+    # -- results -------------------------------------------------------------------------------------------------
+
+    def _episode_ended(self, episode: Any) -> None:
+        if episode.key == SELF_TEST_EPISODE:
+            return
+        self.open.pop(episode.key, None)
+        if not self.header_sent and self.hooks.STATE.header is not None:
+            self.protocol.emit({"type": "header", "header": self.hooks.STATE.header})
+            self.header_sent = True
+        self.protocol.emit(self._result(episode))
+
+    def _unrouted(self, model_name: str, episode: str | None) -> None:
+        finding = precheck.unrouted_call(model_name)
+        self.protocol.fatal(finding.code, finding.message, finding.fix, episode=episode, model=model_name)
+
+    def _result(self, episode: Any) -> dict[str, Any]:
+        epochs = []
+        for number in sorted(episode.ended):
+            sample = episode.ended[number]
+            epochs.append(
+                {
+                    "epoch": number,
+                    "error": sample.error.message if sample.error else None,
+                    "limit": sample.limit.type if sample.limit else None,
+                    "model_calls": self.hooks.model_event_summary(sample),
+                    # Events repeat every message and are large; the messages, output, scores and usage stay.
+                    "sample": sample.model_dump(
+                        mode="json", exclude={"events", "attachments", "events_data", "timelines", "store"}
+                    ),
+                }
+            )
+        return {
+            "type": "result",
+            "episode": episode.key,
+            "sample_id": episode.sample_id,
+            "epochs": epochs,
+            "scores": self._reduced_scores(episode),
+        }
+
+    def _reduced_scores(self, episode: Any) -> dict[str, Any]:
+        """Each scorer's value over the sample's epochs, reduced by the task's own rule and turned into numbers."""
+        from inspect_ai.scorer import mean_score, value_to_float
+
+        to_float = value_to_float()
+        reducers = getattr(self.task, "epochs_reducer", None) or [mean_score()]
+        reduce = reducers[0]
+        by_scorer: dict[str, list[Any]] = {}
+        for number in sorted(episode.ended):
+            for name, score in (episode.ended[number].scores or {}).items():
+                by_scorer.setdefault(name, []).append(score)
+        if any(len(scores) != len(episode.ended) for scores in by_scorer.values()):
+            return {}
+        reduced: dict[str, Any] = {}
+        for name, scores in by_scorer.items():
+            value = (reduce(scores) if len(scores) > 1 else scores[0]).value
+            try:
+                if isinstance(value, dict):
+                    reduced[name] = {key: to_float(item) for key, item in value.items()}
+                elif isinstance(value, list):
+                    reduced[name] = {str(position): to_float(item) for position, item in enumerate(value)}
+                else:
+                    reduced[name] = to_float(value)
+            except (TypeError, ValueError):
+                reduced[name] = None
+        return reduced
+
+    def _failed(self, key: str, sample_id: Any, code: str, message: str) -> None:
+        self.open.pop(key, None)
+        self.protocol.emit(
+            {"type": "result", "episode": key, "sample_id": sample_id, "error": code, "message": message}
+        )
+
+    # -- one command ---------------------------------------------------------------------------------------------
+
+    def _checked_sample(self, command: dict[str, Any]) -> Any | None:
+        """The sample a ``run`` command names, when it is still the sample prepare saw."""
+        from .task_loading import sample_hash, sample_key
+
+        sample = self.index.get(sample_key(command["sample_id"]))
+        found = sample_hash(sample, self.roots) if sample is not None else None
+        if found != command["sample_hash"]:
+            self.protocol.fatal(
+                "sample_hash_mismatch",
+                f"Sample {command['sample_id']!r} "
+                + ("is not in the task's dataset any more." if sample is None else "differs from the prepared row.")
+                + " The dataset changed since the rows were prepared, or the eval generates its samples from "
+                "randomness the load seed does not reach (unseeded sample generation).",
+                "Prepare the task again, then rerun. If it stops again, the eval builds different samples on "
+                "every load and cannot be run one sample per episode.",
+                episode=command["episode"],
+                expected=command["sample_hash"],
+                found=found,
+            )
+            return None
+        return sample.model_copy(deep=True)
+
+    def _begin(self, command: dict[str, Any]) -> tuple[Any, Any] | None:
+        from .task_loading import reseed_from_entropy
+
+        # Each sample, and each repeat of it, starts from a state no other sample or worker shares.
+        reseed_from_entropy()
+        sample = self._checked_sample(command)
+        if sample is None:
+            self._failed(command["episode"], command["sample_id"], "sample_hash_mismatch", "sample hash mismatch")
+            return None
+        episode = self.hooks.Episode(key=command["episode"], sample_id=sample.id, epochs=self.epochs)
+        self.hooks.expect(episode)
+        self.open[episode.key] = episode
+        return sample, episode
+
+    async def _run_single(self, command: dict[str, Any]) -> None:
+        from inspect_ai import eval_async
+        from inspect_ai.dataset import MemoryDataset
+
+        from .task_loading import escape_sample_id
+
+        begun = self._begin(command)
+        if begun is None:
+            return
+        sample, episode = begun
+        one = copy.copy(self.task)
+        full = self.task.dataset
+        one.dataset = MemoryDataset([sample], name=full.name, location=full.location)
+        # A worker runs many samples one after another. Each gets a response cache of its own, removed with it, so
+        # no model call of one sample is answered from what another sample cached.
+        cache_root = os.environ.get("INSPECT_CACHE_DIR") or os.path.join(os.path.expanduser("~"), "inspect-cache")
+        cache_dir = os.path.join(cache_root, f"episode-{self.episodes_started}")
+        self.episodes_started += 1
+        os.environ["INSPECT_CACHE_DIR"] = cache_dir
+        logs: list[Any] = []
+        try:
+            logs = await eval_async(one, sample_id=[escape_sample_id(sample.id)], **self.eval_arguments(concurrency=1))
+        except Exception as error:
+            traceback.print_exc()
+            self.hooks.forget(episode)
+            if episode.key in self.open:
+                self._failed(episode.key, sample.id, "eval_failed", f"{type(error).__name__}: {error}")
+            return
+        finally:
+            os.environ["INSPECT_CACHE_DIR"] = cache_root
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        if episode.key in self.open:
+            self.hooks.forget(episode)
+            # The eval ended before the sample started; its own log says why.
+            log = logs[0] if logs else None
+            detail = (
+                getattr(getattr(log, "error", None), "message", None) or f"eval status {getattr(log, 'status', None)}"
+            )
+            self._failed(
+                episode.key, sample.id, "sample_not_run", f"Inspect returned without running the sample: {detail}"
+            )
+
+    # -- start-up checks -----------------------------------------------------------------------------------------
+
+    async def self_test(self) -> str | None:
+        """One failing model call through the hooks: it must reach the wire once, carrying its episode.
+
+        Both the send-once setting and writing a header from a hook rest on behavior Inspect and the OpenAI SDK do
+        not document, so every worker checks them before it runs a sample. Returns what failed, or ``None``.
+        """
+        from inspect_ai import Task, eval_async
+        from inspect_ai.dataset import Sample
+        from inspect_ai.model import get_model
+        from inspect_ai.scorer import includes
+        from inspect_ai.solver import solver
+
+        seen: list[str | None] = []
+
+        async def refuse(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin1")
+                headers = {
+                    name.strip().lower(): value.strip()
+                    for name, _, value in (line.partition(":") for line in head.split("\r\n")[1:])
+                }
+                await reader.readexactly(int(headers.get("content-length", 0)))
+                seen.append(headers.get(self.hooks.SESSION_HEADER))
+                body = b'{"error": {"message": "worker self test", "type": "server_error"}}'
+                writer.write(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+
+        listener = await asyncio.start_server(refuse, "127.0.0.1", 0)
+        port = listener.sockets[0].getsockname()[1]
+        os.environ["GYMSELFTEST_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+        os.environ["GYMSELFTEST_API_KEY"] = "self-test"
+        episode = self.hooks.Episode(key=SELF_TEST_EPISODE, sample_id="self-test", epochs=1)
+        self.hooks.expect(episode)
+
+        @solver(name="gym_self_test_lookup")
+        def lookup() -> Any:
+            async def solve(state: Any, generate: Any) -> Any:
+                # Looked up by name, as an eval's judge is: no argument of Gym's reaches this model's client, so
+                # only the SDK default decides whether a failed request is sent again.
+                state.output = await get_model("openai-api/gymselftest/probe").generate(state.messages)
+                return state
+
+            return solve
+
+        probe = Task(
+            name="gym_self_test",
+            dataset=[Sample(id="self-test", input="ping", target="pong")],
+            solver=lookup(),
+            scorer=includes(),
+        )
+        arguments = self.eval_arguments(concurrency=1)
+        arguments.pop("model_roles", None)
+        arguments.pop("model_args", None)
+        arguments.update(model="mockllm/model", log_samples=False)
+        try:
+            await eval_async(probe, **arguments)
+        finally:
+            listener.close()
+            await listener.wait_closed()
+            self.hooks.forget(episode)
+            self.hooks.STATE.header = None
+        if len(seen) != 1:
+            return f"a failing model request was sent {len(seen)} times, not once"
+        if seen[0] != SELF_TEST_EPISODE:
+            return f"the model request carried {self.hooks.SESSION_HEADER}={seen[0]!r}, not its episode"
+        ended = episode.ended.get(1)
+        if ended is None or not any(call["error"] for call in self.hooks.model_event_summary(ended)):
+            return "the failed model call was not reported on the finished sample"
+        return None
+
+    # -- main loop -----------------------------------------------------------------------------------------------
+
+    def _read_commands(self, loop: asyncio.AbstractEventLoop) -> None:
+        for line in sys.stdin:
+            if line.strip():
+                loop.call_soon_threadsafe(self.commands.put_nowait, json.loads(line))
+        # The environment server went away: finish what is in flight and exit.
+        loop.call_soon_threadsafe(self.commands.put_nowait, None)
+
+    async def run(self) -> None:
+        self.hooks.install()
+        self.hooks.STATE.on_episode_end = self._episode_ended
+        self.hooks.STATE.on_unrouted_call = self._unrouted
+        if self.settings.get("self_test", True):
+            failed = await self.self_test()
+            if failed is not None:
+                self.protocol.fatal(
+                    "send_once_check_failed",
+                    f"The worker's start-up check failed: {failed}.",
+                    "This inspect_ai or openai version does not behave as the tested range does.",
+                )
+                return
+        self.protocol.emit(
+            {
+                "type": "ready",
+                "versions": _versions(self.settings["task"]),
+                "epochs": self.epochs,
+                "pid": os.getpid(),
+            }
+        )
+        threading.Thread(target=self._read_commands, args=(asyncio.get_running_loop(),), daemon=True).start()
+        while True:
+            command = await self.commands.get()
+            if command is None or command.get("cmd") == "stop":
+                return
+            await self._run_single(command)
+
+
+def serve(protocol: Protocol) -> None:
+    settings = _read_json_line()
+    loaded = _load_checked(protocol, settings)
+    if loaded is None:
+        return
+    task, samples, _facts, notices = loaded
+    for notice in notices:
+        protocol.emit({"type": "notice", **notice.as_dict()})
+    try:
+        # A patch of the SDK's classes, so it also reaches clients the eval built while its task loaded.
+        from .hooks import name_direct_calls
+
+        name_direct_calls()
+    except Exception as error:
+        protocol.fatal("send_once_check_failed", f"The installed openai SDK cannot be set up for Gym: {error}")
+        return
+    asyncio.run(Server(protocol, settings, task, samples).run())
+
+
+# -- metrics -----------------------------------------------------------------------------------------------------
+
+
+def metrics(protocol: Protocol) -> None:
+    """Compute the task's metrics with Inspect, once per run of the dataset, from the task's own metric objects.
+
+    Inspect's ``recompute_metrics`` rebuilds metrics from the names a log header records. Two metrics registered
+    under one name (two evals of a package that each define ``precision``, say) then resolve to whichever was
+    registered last. The loaded task holds the metric objects themselves, as an `inspect eval` run uses them.
+    """
+    settings = _read_json_line()
+    loaded = _load_checked(protocol, settings)
+    if loaded is None:
+        return
+    task = loaded[0]
+    from inspect_ai._eval.task.results import eval_results
+    from inspect_ai.log import EvalLog
+    from inspect_ai.scorer import SampleScore
+
+    request = json.loads(Path(settings["request_path"]).read_text(encoding="utf-8"))
+    runs: dict[str, Any] = {}
+    task_name = None
+    try:
+        # Each run is one pass over the dataset, as one `inspect eval` run is: its metrics come from its own samples only.
+        for name, samples in request["runs"].items():
+            log = EvalLog.model_validate({**request["header"], "samples": samples})
+            task_name = log.eval.task
+            scores = [
+                {
+                    scorer: SampleScore(score=score, sample_id=sample.id, sample_metadata=sample.metadata)
+                    for scorer, score in sample.scores.items()
+                }
+                for sample in log.samples or []
+                if sample.scores
+            ]
+            results, _ = eval_results(
+                samples=len(log.samples or []),
+                scores=scores,
+                reducers=getattr(task, "epochs_reducer", None),
+                scorers=getattr(task, "scorer", None),
+                metrics=getattr(task, "metrics", None),
+                completed_samples=sum(1 for sample in log.samples or [] if sample.error is None),
+                headline_metric=getattr(task, "headline_metric", None),
+            )
+            runs[name] = [
+                {
+                    "scorer": score.name,
+                    "reducer": score.reducer,
+                    "unscored_samples": score.unscored_samples or 0,
+                    "metrics": {metric: value.value for metric, value in score.metrics.items()},
+                }
+                for score in results.scores
+            ]
+    except Exception as error:
+        # The eval's own metric code failed. The server reports it with the run's metrics.
+        protocol.emit(
+            {
+                "type": "metrics_failed",
+                "error": type(error).__name__,
+                "message": str(error)[:1000],
+                "module": error.name if isinstance(error, ModuleNotFoundError) else None,
+            }
+        )
+        return
+    protocol.emit({"type": "metrics", "task": task_name, "runs": runs})
+
+
+COMMANDS = {"check": check, "prepare": prepare, "extra": extra, "serve": serve, "metrics": metrics}
 
 
 def main(argv: list[str]) -> int:
