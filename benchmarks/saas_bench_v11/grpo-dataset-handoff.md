@@ -16,6 +16,8 @@ in [Gym PR6940](https://github.com/NVIDIA-NeMo/Gym/pull/6940) and the
 [training-job handoff](grpo-agent-handoff.md). It is separate from the official
 106-task SaaS evaluation dataset.
 
+AGA deployment paths and current wrapper-v2 evaluation/training bindings: [AGA ARM64 site handoff](aga-arm64.md).
+
 ## Published asset
 
 | Item | Value |
