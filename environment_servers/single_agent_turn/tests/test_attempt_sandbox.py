@@ -52,6 +52,8 @@ class _Provider:
         self.boxes: dict[str, dict[str, Any]] = {}
         self.rules: list[tuple[str, list[str]]] = []
         self.fail_create: Exception | None = None
+        self.commands: list[tuple[str, str | None]] = []
+        self.exec_result = SandboxExecResult(stdout="", stderr=None, return_code=0)
         # The serialize call, counting from 1, that fails: the second describes the sandbox to the verifier.
         self.fail_serialize_at: int | None = None
         self.serializations = 0
@@ -68,7 +70,8 @@ class _Provider:
         return SandboxHandle(sandbox_id=sandbox_id, provider_name=self.name, raw=None)
 
     async def exec(self, handle: SandboxHandle, command: str, **kwargs: Any) -> SandboxExecResult:
-        return SandboxExecResult(stdout="", stderr=None, return_code=0)
+        self.commands.append((command, kwargs.get("cwd")))
+        return self.exec_result
 
     async def upload_file(self, handle: SandboxHandle, source_path: Any, target_path: str) -> None:
         pass
@@ -231,6 +234,33 @@ async def test_a_sandbox_that_cannot_start_fails_the_attempt_for_a_retry_before_
     assert "/verify" not in paths
     # The Resources session it seeded is still closed.
     assert paths == ["/seed_session", "/close_session"]
+
+
+async def test_the_workdir_is_created_from_root_before_lending() -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider, sandbox_config=_attempt_sandbox_config(workdir="/task dir"))
+
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert provider.commands == [("mkdir -p '/task dir'", "/")]
+    seed = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"])
+    assert seed.sandbox_access.workdir == "/task dir"
+
+
+async def test_a_failed_workdir_setup_stops_the_sandbox_before_lending() -> None:
+    provider = _Provider()
+    provider.exec_result = SandboxExecResult(stdout="", stderr="read-only filesystem", return_code=1)
+    server, client = _lending_server(provider)
+
+    result = await server.run_request(_request())
+
+    assert (result.failure.stage, result.failure.terminal) == ("seed", False)
+    assert "read-only filesystem" in result.failure.failure_reason
+    assert provider.serializations == 0
+    assert [path for _, path, _ in client.calls] == ["/seed_session", "/close_session"]
+    assert list(provider.boxes) == ["sb-1"]
+    assert provider.running() == []
 
 
 async def test_a_failed_agent_turn_still_stops_the_sandbox() -> None:
