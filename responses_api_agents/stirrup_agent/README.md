@@ -70,12 +70,12 @@ installed. The sandbox provider must support sidecars and let the task reach the
 default). A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already, as the GDPVal
 resources server does with `sandbox_config.sidecars` (see `resources_servers/gdpval/README.md`).
 
-Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. Set
-`upstream_base_url` for a separate, network-authorized endpoint that the sidecar can reach without the host's API
-key or default headers. With it unset, the sidecar uses the endpoint and credentials from the resolved model config.
-`max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and `session_close_timeout_seconds`, and a run that
-captures training tokens is refused because the sidecar cannot export them. The sidecar stops before the sandbox is
-released. A stop that fails is reported as a `model_sidecar_shutdown_failed` gap, and a close retry finishes it.
+Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. The required
+`upstream_base_url` is the task's own network-authorized route to the model, and the host's API key and default
+headers never reach the sidecar. `max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and
+`session_close_timeout_seconds`, and a run that captures training tokens is refused because the sidecar cannot export
+them. The sidecar stops before the sandbox is released. A stop that fails leaves the close's cleanup unconfirmed with a
+`model_sidecar_shutdown_failed` gap, and the sandbox owner's teardown removes the sidecar.
 
 ## Dynamic `max_completion_tokens` sizing
 
