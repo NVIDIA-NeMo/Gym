@@ -174,8 +174,8 @@ class AttemptSandboxConfig(SandboxConfig):
     the episode. ``network`` must name a rule, so no attempt starts with the provider's default egress by accident:
     ``model_only``, with ``model_server`` set to the agent's model server, for an agent that only calls the model;
     ``model_and_tools`` with ``tool_servers`` naming every server whose tools the episode grants. A rule allows a
-    server's whole host. ``ttl_s`` must be set, so the provider reclaims a sandbox this server could not stop; it must
-    exceed the episode timeout plus the cleanup timeout.
+    server's whole host. On providers that enforce it, ``ttl_s`` bounds the sandbox's lifetime. Allow time for
+    the episode, its cleanup and any checkpoint pauses.
 
     Attributes:
         image: The sandbox image.
@@ -184,13 +184,12 @@ class AttemptSandboxConfig(SandboxConfig):
 
     image: str
     workdir: str
+    ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def _explicit_network_and_lifetime(self) -> "AttemptSandboxConfig":
+    def _explicit_network(self) -> "AttemptSandboxConfig":
         if self.network is None:
             raise ValueError("an attempt sandbox needs a network rule, such as network: model_only")
-        if self.ttl_s is None:
-            raise ValueError("an attempt sandbox needs ttl_s, so the provider reclaims one this server cannot stop")
         return self
 
 
@@ -247,12 +246,12 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
             raise ValueError("set sandbox_provider and sandbox_config together, or neither")
         if self.sandbox_config is not None and self.default_episode_timeout_seconds is not None:
-            # The provider must not reclaim a sandbox while its episode, or the episode's cleanup, still uses it.
+            # This is a lower bound. Checkpoints pause the episode deadline while the provider's TTL keeps counting.
             lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
             if self.sandbox_config.ttl_s <= lifetime:
                 raise ValueError(
                     f"sandbox_config.ttl_s ({self.sandbox_config.ttl_s}) must exceed default_episode_timeout_seconds "
-                    f"plus cleanup_timeout_seconds ({lifetime})"
+                    f"plus cleanup_timeout_seconds ({lifetime}). Allow additional time for checkpoint pauses."
                 )
         return self
 
