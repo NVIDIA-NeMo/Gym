@@ -17,6 +17,7 @@ from nooa_bench.bench_agent import BenchAgent
 
 from nemo_gym.core import (
     FailureHeader,
+    NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
 )
@@ -226,6 +227,25 @@ async def test_the_model_calls_a_task_server_through_one_held_session(tmp_path):
     executed = next(tool for tool in result.trajectory.tool_calls if tool.tool_call_id == "call-1")
     # Two calls answered by one server process: the session was held, not opened for each call.
     assert "1 2" in executed.output
+    # Each call the cell made to the task's server is in the saved rollout, in order, under the cell's invocation.
+    counted = [tool for tool in result.trajectory.tool_calls if tool.tool_name == "call_counter.count"]
+    assert [(tool.status, tool.output, tool.invocation_id) for tool in counted] == [
+        ("completed", "1", executed.invocation_id),
+        ("completed", "2", executed.invocation_id),
+    ]
+    first, second = (tool.tool_call_id for tool in counted)
+    assert first != second
+    output = result.episode.response.output
+    calls = [item for item in output if isinstance(item, NeMoGymResponseFunctionToolCall)]
+    assert [(item.call_id, item.name) for item in calls if item.call_id in (first, second)] == [
+        (first, "call_counter.count"),
+        (second, "call_counter.count"),
+    ]
+    results = {item.call_id: item for item in output if isinstance(item, NeMoGymFunctionCallOutput)}
+    assert [(results[call].output, results[call].status) for call in (first, second)] == [
+        ("1", "completed"),
+        ("2", "completed"),
+    ]
 
 
 async def test_the_benchmark_agent_documents_the_tools_of_a_task_server(tmp_path):
