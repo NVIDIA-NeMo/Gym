@@ -1647,8 +1647,8 @@ async def test_responses_lifecycle_events_are_liveness_not_the_answer(tmp_path: 
 async def test_messages_ping_events_are_liveness_not_the_answer() -> None:
     """``stream_keepalive_s`` opens a Messages stream with ``ping`` events long before generation finishes.
 
-    A ping starts no answer: a checkpoint holds the call instead of waiting for it, and the call's ledger row is
-    published when the first event of the message reaches the gate.
+    A ping starts no answer: a checkpoint holds the call instead of waiting for it, and the gate publishes the call
+    when the first event of the message reaches it.
     """
     participant = PolicyModelParticipant()
     controller = ParticipantControlPlane(participant, instance_name="policy", lease_grace_seconds=60)

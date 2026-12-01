@@ -159,6 +159,16 @@ def context_overflow_error_fields(error: BaseException) -> tuple[str, str | None
 
 # Stateless; shared by every model server's default /v1/messages handler.
 _ANTHROPIC_CONVERTER = AnthropicConverter()
+# The error types of Anthropic's API for the HTTP statuses that have a type of their own.
+_ANTHROPIC_ERROR_TYPES = {
+    401: "authentication_error",
+    402: "billing_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    529: "overloaded_error",
+}
 
 
 def _request_messages(body: Any) -> list[dict]:
@@ -1069,9 +1079,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 status = exc.status
         elif isinstance(exc, HTTPException):
             status = exc.status_code
-        if status == 429:
-            return "rate_limit_error", message
-        return ("api_error" if status >= 500 else "invalid_request_error"), message
+        return _ANTHROPIC_ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error"), message
 
     async def _invoke_responses(
         self, request: Request, params: NeMoGymResponseCreateParamsNonStreaming, *, response_id: Optional[str] = None
