@@ -87,7 +87,8 @@ _NPM_CPU = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64
 #: What the installers and the runtime check say of an image that cannot load the exec tool's process helper.
 EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
 # The newest glibc whose symbols the exec tool's compiled process helper (@openclaw/proc-safe) uses. A sandbox with
-# an older one is sent the newer glibc below, which the installer uses only when the helper does not load.
+# an older one is sent the newer glibc below for a release that ships the helper; the installer uses it only when
+# the helper does not load.
 _HELPER_GLIBC_MINOR = 34
 # Debian 12's glibc, from a snapshot that keeps serving this version, and the static patchelf that points Node.js at
 # it. By npm CPU: Debian's name for the architecture and its library directory, patchelf's name for the CPU, and the
@@ -449,6 +450,17 @@ async def _openclaw_archive(openclaw_version: str, platform: SandboxPlatform) ->
     return await _cached(path, install)
 
 
+@functools.cache
+def _ships_exec_helper(openclaw_archive: Path) -> bool:
+    """Whether the release in ``openclaw_archive`` holds the exec tool's compiled process helper.
+
+    A release without it runs the exec tool on any glibc the pinned Node.js runs on, so it never needs the newer
+    glibc. Reads the whole archive, once per archive in this process.
+    """
+    with tarfile.open(openclaw_archive) as tar:
+        return any("/node_modules/@openclaw/proc-safe/" in member.name for member in tar)
+
+
 def _readable_in_sandbox(archive: Path) -> Path:
     """Let every user read ``archive``, whatever umask wrote it or whoever put it in the cache.
 
@@ -496,7 +508,8 @@ async def upload_openclaw_runtime(
     """Publish the runtime to ``runtime_dir`` in the sandbox unless one is there already.
 
     Builds both archives for the sandbox's platform on this host if needed, uploads them and unpacks them. A sandbox
-    whose glibc is older than the exec tool's process helper needs is also sent a newer glibc for Node.js. A runtime
+    whose glibc is older than the exec tool's process helper needs is also sent a newer glibc for Node.js, when the
+    release ships that helper. A runtime
     directory that exists was published whole by an earlier seed and is left alone; the caller checks that it runs
     ``openclaw_version`` on a Node.js the release accepts and that the exec tool's compiled process helper loads
     there. ``timeout_s`` bounds the whole installation, including a build that another seed started.
@@ -521,7 +534,12 @@ async def upload_openclaw_runtime(
             node_archive = _readable_in_sandbox(await _node_archive(sandbox_node_build(platform)))
             openclaw_archive = _readable_in_sandbox(await _openclaw_archive(openclaw_version, platform))
             newer_glibc = None
-            if platform.glibc_minor is not None and platform.glibc_minor < _HELPER_GLIBC_MINOR:
+            if (
+                platform.glibc_minor is not None
+                and platform.glibc_minor < _HELPER_GLIBC_MINOR
+                # A release without the helper needs no download: a prepopulated host cache then serves it offline.
+                and await asyncio.to_thread(_ships_exec_helper, openclaw_archive)
+            ):
                 # The installer uses it only when the exec tool's process helper does not load.
                 newer_glibc = _readable_in_sandbox(await _newer_glibc_archive(platform))
             # Beside the runtime directory, on its filesystem, so publishing is one rename.

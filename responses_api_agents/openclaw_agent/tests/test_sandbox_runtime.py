@@ -59,6 +59,11 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
         del manifest["engines"]
     (package / "package.json").write_text(json.dumps(manifest))
     (package / "openclaw.mjs").write_text("")
+    if os.environ.get("FAKE_NPM_SHIPS_HELPER"):
+        # A release whose exec tool runs commands through the compiled process helper.
+        helper = package.parent / "@openclaw/proc-safe"
+        helper.mkdir(parents=True)
+        (helper / "package.json").write_text("{}")
     if os.environ.get("FAKE_NPM_PID_FILE"):
         Path(os.environ["FAKE_NPM_PID_FILE"]).write_text(str(os.getpid()))
     time.sleep(float(os.environ.get("FAKE_NPM_SLEEP", "0")))
@@ -624,6 +629,7 @@ async def test_seeding_publishes_the_runtime_and_leaves_the_task_untouched(task)
 @pytest.mark.parametrize("glibc_minor", [31, 36, None])
 async def test_only_a_sandbox_with_an_older_glibc_is_sent_the_newer_one(task, monkeypatch, glibc_minor) -> None:
     """The exec tool's process helper needs glibc 2.34; its Node.js alone gets the newer glibc."""
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
     platform = SandboxPlatform("x86_64", "gnu", glibc_minor)
     monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
     built = AsyncMock(return_value=_newer_glibc(task.root / "newer-glibc.tar.gz"))
@@ -655,8 +661,43 @@ async def test_only_a_sandbox_with_an_older_glibc_is_sent_the_newer_one(task, mo
 
 
 @pytest.mark.sandbox
+async def test_a_release_without_the_helper_needs_no_newer_glibc_on_an_older_one(task, monkeypatch) -> None:
+    """A host cache prepared ahead serves such a release with no network: nothing more is downloaded."""
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    offline = AsyncMock(side_effect=AssertionError("the newer glibc is not downloaded"))
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", offline)
+
+    await _upload(task)
+
+    offline.assert_not_awaited()
+    assert sorted(os.listdir(task.runtime)) == ["node", "openclaw"]
+    assert _leftovers(task) == []
+
+
+@pytest.mark.sandbox
+async def test_a_failed_download_of_a_needed_newer_glibc_fails_the_seed_and_the_next_one_retries(
+    task, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
+    monkeypatch.setenv("FAKE_PATCHELF_LOG", str(task.root / "patchelf.log"))
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    built = AsyncMock(side_effect=[RuntimeError("download failed"), _newer_glibc(task.root / "newer-glibc.tar.gz")])
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", built)
+
+    with pytest.raises(RuntimeError, match="download failed"):
+        await _upload(task)
+    assert not task.runtime.exists() and _leftovers(task) == []
+
+    await _upload(task)
+    assert sorted(os.listdir(task.runtime)) == ["glibc", "node", "openclaw"]
+
+
+@pytest.mark.sandbox
 async def test_an_image_whose_helper_does_not_load_with_the_newer_glibc_either_is_named(task, monkeypatch) -> None:
     """The installer's verdict on the image is raised apart from a failed installation, which may pass later."""
+    monkeypatch.setenv("FAKE_NPM_SHIPS_HELPER", "1")
     platform = SandboxPlatform("x86_64", "gnu", 31)
     monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
     # This patchelf changes nothing, so the helper does not load under the newer glibc either.
