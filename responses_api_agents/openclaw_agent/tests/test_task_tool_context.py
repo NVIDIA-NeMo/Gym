@@ -3,11 +3,14 @@
 """A task's own MCP servers and skills directory in a borrowed-sandbox OpenClaw session."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.harbor.app import HarborEnvironmentServer
 from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.openclaw_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers
 from responses_api_agents.openclaw_agent.tests.test_mcp_grants import grant, install_probe_fake
@@ -28,6 +31,10 @@ SERVERS = {
     "file-tools": {"command": "npx", "args": ["-y", "1"]},
     "search": {"url": "http://search:1/mcp", "transport": "streamable-http"},
 }
+
+
+# The endpoint ``grant("task_tools", ...)`` names.
+GRANT_URL = "http://resources.example:8000/task_tools/mcp"
 
 
 def declare(sandbox, context, *, skills=(), return_code=0, error_type=None) -> None:
@@ -96,6 +103,56 @@ def test_task_mcp_servers_and_skills_reach_openclaw(setup):  # noqa: F811
         assert closed.status_code == 200, closed.text
 
 
+@pytest.mark.parametrize("task_mcp_grants", ["off", "optional", "required"])
+def test_a_task_server_the_environment_also_grants_is_one_server(setup, task_mcp_grants):  # noqa: F811
+    """A Harbor environment server writes the task's servers to the task file and may grant them too."""
+    harbor = SimpleNamespace(config=SimpleNamespace(task_mcp_grants=task_mcp_grants, compose_overlay=None))
+    declared = [HarborMCPServer(name="task_tools", transport="streamable-http", url=GRANT_URL)]
+    # The environment server's own conversion of the declaration into a grant.
+    granted = HarborEnvironmentServer._task_tool_accesses(harbor, SimpleNamespace(task_id="task"), declared)
+    assert len(granted) == (0 if task_mcp_grants == "off" else 1)
+
+    agent, sandbox = setup
+    agent.config.mcp_tool_timeout_seconds = 900
+    declare(sandbox, {"mcp_servers": [server.model_dump(mode="json") for server in declared], "skills_dir": None})
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [access.model_dump(mode="json") for access in granted]
+    if granted:
+        # The grant carries what the declaration cannot: the headers of the session it was made for.
+        body["tool_accesses"][0]["connection"]["headers"] = {"x-session": "token"}
+    probes = install_probe_fake(sandbox, set(), "exit")
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        state = agent._session_records[created.json()["agent_session_id"]].state
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        assert [probe["name"] for probe in probes] == ["task_tools"]
+        config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
+        entry = {"url": GRANT_URL, "transport": "streamable-http"}
+        if granted:
+            entry |= {"headers": {"x-session": "token"}, "timeout": 900}
+        assert config["mcp"]["servers"] == {"task_tools": entry}
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
+def test_a_task_server_granted_as_optional_must_still_connect(setup):  # noqa: F811
+    agent, sandbox = setup
+    declare(sandbox, {"mcp_servers": [{"name": "task_tools", "transport": "streamable-http", "url": GRANT_URL}]})
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant("task_tools", required=False)]
+    install_probe_fake(sandbox, {"task_tools"}, "diagnostic")
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body)
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        # The task declares the server, so the run needs it, whatever the grant says.
+        assert result.status_code == 502
+        assert "task_tools" in result.json()["detail"]
+        sandbox.launch.assert_not_awaited()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+
+
 def test_a_task_server_that_does_not_connect_stops_the_run_before_the_model(setup):  # noqa: F811
     agent, sandbox = setup
     declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
@@ -130,10 +187,21 @@ def test_a_task_without_declarations_changes_nothing(setup):  # noqa: F811
     [
         ("{not json", [], "is not JSON"),
         ({"skills_dir": "skills"}, [], "skills_dir must be an absolute"),
+        # A grant of the same name is the task's server only when both reach one streamable HTTP endpoint.
         (
-            {"mcp_servers": [{"name": "task_tools", "url": "http://a:1/mcp"}]},
+            {"mcp_servers": [{"name": "task_tools", "transport": "streamable-http", "url": "http://a:1/mcp"}]},
             ["task_tools"],
-            "names of MCP tool grants",
+            "MCP tool grants for another endpoint: task_tools",
+        ),
+        (
+            {"mcp_servers": [{"name": "task_tools", "transport": "sse", "url": GRANT_URL}]},
+            ["task_tools"],
+            "MCP tool grants for another endpoint: task_tools",
+        ),
+        (
+            {"mcp_servers": [{"name": "task_tools", "transport": "stdio", "command": "npx"}]},
+            ["task_tools"],
+            "MCP tool grants for another endpoint: task_tools",
         ),
     ],
 )

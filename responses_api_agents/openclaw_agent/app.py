@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -100,7 +100,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     upload_text,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPToolAccess
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
@@ -572,6 +572,16 @@ def _mcp_probe_problem(name: str, result: SandboxExecResult, *, url: str | None 
     if name not in report["servers"]:
         return "not connected"
     return None
+
+
+def _same_mcp_endpoint(task_server: Mapping[str, Any], grant: MCPToolAccess) -> bool:
+    """Whether a task's MCP server entry and a grant reach one endpoint over streamable HTTP, a grant's transport."""
+    if task_server.get("transport") != "streamable-http":
+        return False
+    try:
+        return MCPStreamableHTTPConnection(url=task_server.get("url")).url == grant.connection.url
+    except ValidationError:
+        return False
 
 
 # The version fast path can succeed on a Node release the agent refuses at activation.
@@ -1123,7 +1133,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         mcp_servers, required_grants = self._granted_mcp_servers(state.request)
         # The task declares its own MCP servers for its tools: each must connect, as a required grant must.
         task_servers = task_mcp_servers(state.task_context)
-        mcp_servers.update(task_servers)
+        for name, entry in task_servers.items():
+            # A grant of the same name reaches the same endpoint (checked at seed): its entry, with the grant's
+            # headers and timeout, is the one server OpenClaw is given.
+            mcp_servers.setdefault(name, entry)
         required_grants |= set(task_servers)
         if (skills_dir := task_skills_dir(state.task_context)) is not None:
             # OpenClaw loads the task's skills from their directory and shows the agent only those: the allow list
@@ -1250,11 +1263,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         """Refuse at seed a declaration OpenClaw cannot be given, not at the first activation."""
         servers = task_mcp_servers(task_context)
         task_skills_dir(task_context)
-        granted = {access.name for access in self.effective_tool_accesses(body) if isinstance(access, MCPToolAccess)}
-        colliding = sorted(set(servers) & granted)
-        if colliding:
+        # An environment server may also grant a server the task declares, under the same name. The two are one
+        # server when they reach the same streamable HTTP endpoint; any other pair of definitions is ambiguous.
+        conflicting = sorted(
+            access.name
+            for access in self.effective_tool_accesses(body)
+            if isinstance(access, MCPToolAccess)
+            and access.name in servers
+            and not _same_mcp_endpoint(servers[access.name], access)
+        )
+        if conflicting:
             raise AgentSeedRejectedError(
-                "The task's MCP servers have the names of MCP tool grants: " + ", ".join(colliding)
+                "The task's MCP servers have the names of MCP tool grants for another endpoint: "
+                + ", ".join(conflicting)
             )
 
     def _granted_mcp_servers(self, request: AgentSeedSessionRequest) -> tuple[dict[str, Any], set[str]]:
