@@ -148,6 +148,10 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+Identical tool calls with distinct IDs are retained and dispatched separately, each with its own result.
+Gym disables Hermes's per-turn payload deduplication so replay preserves the sampled batch. Normal
+argument validation, delegation limits, and tool-loop guards remain active.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.
