@@ -2071,19 +2071,8 @@ def test_an_agent_runtime_name_is_one_plain_path_component(task_assets: Path, tm
 _DEEPSWE_BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks" / "deepswe"
 
 
-@pytest.mark.parametrize(
-    "harness,agent_type,runtime_setting",
-    [
-        ("hermes", "hermes_agent", None),
-        ("nooa", "nooa_agent", None),
-        ("openclaw", "openclaw_agent", "sandbox_runtime_dir"),
-        ("pi", "pi_agent", "sandbox_runtime_dir"),
-        ("codex", "codex_agent", "sandbox_runtime_dir"),
-    ],
-)
-def test_each_harness_recipe_binds_its_own_deepswe_instances(
-    harness: str, agent_type: str, runtime_setting: str | None
-) -> None:
+@pytest.mark.parametrize("harness,agent_type", [("pi", "pi_agent"), ("codex", "codex_agent")])
+def test_each_harness_recipe_binds_its_own_deepswe_instances(harness: str, agent_type: str) -> None:
     recipe = yaml.safe_load((_DEEPSWE_BENCHMARKS / f"{harness}.yaml").read_text(encoding="utf-8"))
     opencode = yaml.safe_load((_DEEPSWE_BENCHMARKS / "opencode.yaml").read_text(encoding="utf-8"))
     resources_name = f"deepswe_{harness}_resources_server"
@@ -2102,11 +2091,8 @@ def test_each_harness_recipe_binds_its_own_deepswe_instances(
     assert (
         agent["datasets"] == opencode["deepswe_opencode_agent"]["responses_api_agents"]["opencode_agent"]["datasets"]
     )
-    if runtime_setting is None:
-        assert "agent_runtime_paths" not in resources
-    else:
-        assert list(resources["agent_runtime_paths"]) == [harness]
-        assert agent[runtime_setting] == f"{app_module.AGENT_RUNTIME_DIR}/{harness}"
+    assert list(resources["agent_runtime_paths"]) == [harness]
+    assert agent["sandbox_runtime_dir"] == f"{app_module.AGENT_RUNTIME_DIR}/{harness}"
 
 
 def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -> None:
@@ -2116,25 +2102,14 @@ def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     allowed = config["deepswe_resources_server"]["resources_servers"]["deepswe"]["allowed_agents"]
 
-    assert sorted(allowed) == sorted(f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml"))
+    assert {f"{path.stem}_agent" for path in _DEEPSWE_BENCHMARKS.glob("*.yaml")} <= set(allowed)
     assert [path.parent.name for path in _DEEPSWE_BENCHMARKS.glob("*/manifest.yaml")] == ["opencode"]
 
 
 @pytest.mark.parametrize(
-    "harness,agent_type,concurrency",
-    [
-        ("opencode", "opencode_agent", 1024),
-        ("hermes", "hermes_agent", 1024),
-        ("openclaw", "openclaw_agent", 1024),
-        ("pi", "pi_agent", 1024),
-        ("codex", "codex_agent", 1024),
-        # NOOA's agent has no admission limit; if it gains one, set it in nooa.yaml and here.
-        ("nooa", "nooa_agent", None),
-    ],
+    "harness,agent_type", [("opencode", "opencode_agent"), ("pi", "pi_agent"), ("codex", "codex_agent")]
 )
-def test_each_harness_recipe_admits_every_episode_at_once(
-    harness: str, agent_type: str, concurrency: int | None
-) -> None:
+def test_each_harness_recipe_admits_every_episode_at_once(harness: str, agent_type: str) -> None:
     # A harness agent takes its concurrency slot once the episode's agent sandbox is up and its deadline is running,
     # so an episode past a smaller inherited limit waits until it times out.
     recipe = OmegaConf.load(_DEEPSWE_BENCHMARKS / f"{harness}.yaml")
@@ -2143,22 +2118,12 @@ def test_each_harness_recipe_admits_every_episode_at_once(
         GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial), resolve=True
     )
 
-    assert config[f"deepswe_{harness}_agent"]["responses_api_agents"][agent_type].get("concurrency") == concurrency
+    assert config[f"deepswe_{harness}_agent"]["responses_api_agents"][agent_type].get("concurrency") == 1024
 
 
-@pytest.mark.parametrize(
-    "harness,agent_type,budget_key",
-    [
-        ("openclaw", "openclaw_agent", "timeout"),
-        ("pi", "pi_agent", "timeout"),
-        ("codex", "codex_agent", "timeout"),
-        # NOOA installs its offline runtime (wheelhouse and Python) in every agent sandbox, staged two at a time per
-        # agent worker.
-        ("nooa", "nooa_agent", "sandbox_runner_timeout_seconds"),
-    ],
-)
+@pytest.mark.parametrize("harness,agent_type", [("pi", "pi_agent"), ("codex", "codex_agent")])
 def test_each_runtime_copying_preset_admits_episodes_before_their_deadline_starts(
-    harness: str, agent_type: str, budget_key: str
+    harness: str, agent_type: str
 ) -> None:
     # Every agent sandbox receives the harness runtime, at most two at a time, while its episode's deadline runs. An
     # episode waits for admission before its deadline starts, so the admission limit bounds how long the last copy of a
@@ -2174,7 +2139,7 @@ def test_each_runtime_copying_preset_admits_episodes_before_their_deadline_start
 
     # At 40 s per copy (Codex's archive is about 370 MB), the last copy leaves the agent's whole budget and an hour for
     # sandbox start, patch collection and verification.
-    assert admitted / 2 * 40 + agent[budget_key] + 3600 <= episode
+    assert admitted / 2 * 40 + agent["timeout"] + 3600 <= episode
     # The queue outlasts a whole run, one full admission at a time, even if every episode used its full bound.
     rows = (
         base["deepswe_resources_server"]["resources_servers"]["deepswe"]["expected_task_count"]

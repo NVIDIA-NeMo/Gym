@@ -141,7 +141,7 @@ by the resources server.
 
 ## Run other harnesses
 
-`benchmarks/deepswe/{hermes,nooa,openclaw,pi,codex}.yaml` are presets of the DeepSWE benchmark: the same tasks,
+`benchmarks/deepswe/{pi,codex}.yaml` are presets of the DeepSWE benchmark: the same tasks,
 resources server and verifier, with another harness in place of OpenCode. A preset is not a benchmark of its own and
 has no manifest; the resources server's `allowed_agents` (`configs/deepswe.yaml`) lists every preset's harness. Each
 preset binds its own resources server, agent and `single_agent_turn_legacy` Environment Server instances
@@ -160,9 +160,7 @@ The agent sandbox cannot download a harness runtime, so each config gets one in 
 | Config (`--benchmark`) | Runtime in the agent sandbox | What to provide |
 | --- | --- | --- |
 | `deepswe/opencode` | The OpenCode binary (`sandbox_executable_path`) | A mounted copy, or `agent_runtime_paths.opencode` (above) |
-| `deepswe/hermes` | Built by the Hermes agent server for the sandbox's platform and uploaded at seed | Nothing; the agent server needs network to build it once |
-| `deepswe/nooa` | Installed from an offline wheelhouse the controller prepares | `NOOA_SWE_RUNTIME_WHEELHOUSE`, built with the `manylinux_2_28` builder (see the file's header) |
-| `deepswe/openclaw`, `deepswe/pi`, `deepswe/codex` | Node and the harness package (`sandbox_runtime_dir`) | `DEEPSWE_OPENCLAW_RUNTIME`, `DEEPSWE_PI_RUNTIME`, `DEEPSWE_CODEX_RUNTIME` |
+| `deepswe/pi`, `deepswe/codex` | Node and the harness package (`sandbox_runtime_dir`) | `DEEPSWE_PI_RUNTIME`, `DEEPSWE_CODEX_RUNTIME` |
 
 `agent_runtime_paths` maps a name to a file or directory on the resources server's host. The resources server copies
 each into every agent sandbox, after ripgrep and before the agent session starts: a file to
@@ -176,7 +174,6 @@ Build a Node runtime with the harness's own installer on an x86_64 Linux host wi
 benchmark pins and at the path it will have in the sandbox:
 
 ```bash
-bash responses_api_agents/openclaw_agent/install_openclaw_runtime.sh /tmp/nemo-gym-deepswe/openclaw 2026.6.11
 bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/nemo-gym-deepswe/pi 0.80.2
 bash responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/nemo-gym-deepswe/codex 0.144.4
 ```
@@ -184,10 +181,9 @@ bash responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/nemo-gym-dee
 The task images are Debian with glibc, so a runtime built on a glibc host runs there. One way to get such a host is
 a sandbox of a task image with network, from which the directory is downloaded. Each runtime is a few hundred
 megabytes, and every agent sandbox receives its copy, at most two uploads at a time per resources server, while its
-episode's deadline runs. NOOA's offline runtime (the wheelhouse and Python, about 450 MB) likewise goes into every
-agent sandbox inside the deadline, staged at most two at a time per agent worker. So the OpenClaw, Pi, Codex and NOOA
-presets admit at most 128 episodes at once (`max_concurrent_episodes`), and the others wait for admission before
-their deadline starts. At high concurrency, a runtime mounted read-only into the sandboxes avoids that cost.
+episode's deadline runs. So the Pi and Codex presets admit at most 128 episodes at once (`max_concurrent_episodes`),
+and the others wait for admission before their deadline starts. At high concurrency, a runtime mounted read-only into
+the sandboxes avoids that cost.
 
 ```bash
 export DEEPSWE_PI_RUNTIME=/path/to/pi-runtime
