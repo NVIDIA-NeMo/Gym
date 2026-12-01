@@ -1771,7 +1771,15 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(
     "gpu_key,gpu_value,gpu_env",
     [("gpus-per-node", "4", "SBATCH_GPUS_PER_NODE"), ("gres", "gpu:4", "SBATCH_GRES")],
 )
-async def test_warmup_real_launcher_waits_and_publishes(tmp_path, monkeypatch, outcome, gpu_key, gpu_value, gpu_env):
+async def test_warmup_real_launcher_waits_and_publishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    gpu_key: str,
+    gpu_value: str,
+    gpu_env: str,
+) -> None:
     # Run the actual launcher with a fake sbatch. No allocation or GPU is used.
     benchmark = tmp_path / BENCHMARK
     benchmark.mkdir(parents=True)
@@ -1872,6 +1880,16 @@ sys.exit(7 if outcome == "failure" else 0)
             assert env["TEST_LITERAL"] == config.warmup.env["TEST_LITERAL"]
             assert "--nodes=4" in submitted["args"]
             assert "--comment=" + config.warmup.env["SLURM_COMMENT"] in submitted["args"]
+            # The ID must reach the console while sbatch is still waiting, even
+            # though the launcher captures its stdout in a command substitution.
+            progress = ""
+            while "[Warmup] Submitted Slurm job: 12345;test-cluster\n" not in progress:
+                progress += capsys.readouterr().out
+                if task.done():
+                    await task
+                    pytest.fail("Warmup finished before reporting the Slurm job ID")
+                await asyncio.sleep(0.01)
+            assert not task.done()
             if outcome == "cancel":
                 job_file = saved_path.parent / "job-id"
                 while not job_file.exists() or not job_file.read_text().strip():
@@ -1884,6 +1902,7 @@ sys.exit(7 if outcome == "failure" else 0)
             elif outcome == "success":
                 (tmp_path / "release").touch()
                 await task
+                assert "Submitted batch job 12345\n" in capsys.readouterr().out
                 assert config.output_container_fpath.read_bytes() == b"warmed"
             else:
                 (tmp_path / "release").touch()

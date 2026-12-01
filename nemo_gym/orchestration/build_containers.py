@@ -1206,11 +1206,16 @@ class BuildContainerHelper(BaseModel):
                 SAVE_WARMED_CONTAINER=str(warmed),
                 SBATCH_WAIT="1",
             )
-            # sbatch prints its ID before --wait completes. Record it without
-            # changing the launcher's output, so interruption can cancel that job.
+            # The launcher captures sbatch stdout until --wait completes. Report
+            # the ID on stderr immediately, preserving stdout and cancellation tracking.
             script = (
                 "set -euo pipefail\n"
-                f'sbatch() {{ command sbatch "$@" | tee {quote(str(job_file))}; }}\n'
+                "sbatch() {\n"
+                f'    command sbatch "$@" | tee {quote(str(job_file))} | while IFS= read -r job; do\n'
+                "        printf '%s\\n' \"$job\"\n"
+                "        printf '[Warmup] Submitted Slurm job: %s\\n' \"$job\" >&2\n"
+                "    done\n"
+                "}\n"
                 "export -f sbatch\n"
                 f"exec bash {quote(str(launcher))}\n"
             )
