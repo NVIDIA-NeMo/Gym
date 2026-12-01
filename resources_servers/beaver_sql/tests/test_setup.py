@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import mysql.connector
+import pymysql
 import pytest
 
 from resources_servers.beaver_sql import setup_beaver_mysql as setup
@@ -201,7 +201,7 @@ class _FakeCur:
         elif sql.startswith("CREATE DATABASE"):
             name = sql.split("`")[1]
             if name in s.databases:
-                raise mysql.connector.errors.DatabaseError("database exists", errno=1007)
+                raise pymysql.err.DatabaseError(1007, "database exists")
             s.databases.add(name)
             s.tables[name] = 0
         elif sql.startswith("DROP DATABASE"):
@@ -214,7 +214,7 @@ class _FakeCur:
                 s.tables[self.db] += 1
         elif "FROM `_beaver_meta`.loaded" in sql and sql.startswith("SELECT db_id, dump_sha256, tables"):
             if "_beaver_meta" not in s.databases:
-                raise mysql.connector.errors.ProgrammingError("no such table", errno=1146)
+                raise pymysql.err.ProgrammingError(1146, "no such table")
             self.result = [(k, sha, n) for k, (sha, n) in s.loaded.items()]
         elif sql.startswith("SELECT db_id, dump_sha256 FROM"):
             self.result = [(k, sha) for k, (sha, _) in s.loaded.items()]
@@ -237,11 +237,11 @@ class _FakeCur:
         elif sql.startswith("GRANT SELECT"):
             s.grants.append((sql.split(" ON ")[1].split(" TO ")[0], f"{params[0]}@{params[1]}"))
         elif "mysql." in sql and not s.system_tables_readable:
-            raise mysql.connector.errors.ProgrammingError("SELECT command denied", errno=1142)
+            raise pymysql.err.ProgrammingError(1142, "SELECT command denied")
         elif sql.startswith("REVOKE SELECT"):
             grant = (sql.split(" ON ")[1].split(" FROM ")[0], f"{params[0]}@{params[1]}")
             if grant not in s.grants:
-                raise mysql.connector.errors.ProgrammingError("There is no such grant defined", errno=1141)
+                raise pymysql.err.ProgrammingError(1141, "There is no such grant defined")
             s.grants.remove(grant)
         elif sql.startswith("SELECT GET_LOCK"):
             self.result = [(1 if s.lock_free else 0,)]
@@ -257,7 +257,7 @@ class _FakeCur:
             self.result = [(f"t{i}",) for i in range(counts.get(params[0], 0))]
         elif sql.startswith("SELECT * FROM `"):
             if sql.split("`")[3] in s.unreadable:
-                raise mysql.connector.errors.ProgrammingError("SELECT command denied", errno=1142)
+                raise pymysql.err.ProgrammingError(1142, "SELECT command denied")
 
     def fetchall(self) -> list[tuple]:
         return self.result
@@ -273,7 +273,7 @@ class _FakeCur:
 def fake_mysql(monkeypatch):
     def install(**kwargs: Any) -> _FakeMySql:
         server = _FakeMySql(**kwargs)
-        monkeypatch.setattr(mysql.connector, "connect", server.connect)
+        monkeypatch.setattr(pymysql, "connect", server.connect)
         return server
 
     return install
@@ -356,7 +356,7 @@ def test_a_gone_database_that_someone_else_creates_meanwhile_is_not_dropped(
 
     monkeypatch.setattr(setup, "ensure_beaver_dumps", download_then_race)
     start = len(server.statements)
-    with pytest.raises(mysql.connector.errors.DatabaseError, match="database exists"):
+    with pytest.raises(pymysql.err.DatabaseError, match="database exists"):
         ensure_beaver_mysql(tmp_path, ["tiny"], ADMIN, READER)
     assert not any(s.startswith("DROP DATABASE") for s in server.statements[start:])
     # Its old record went before the load, so the next start sees someone else's database and leaves it alone.
@@ -421,7 +421,7 @@ def test_a_database_created_by_someone_else_meanwhile_is_not_dropped(tmp_path, t
         return paths
 
     monkeypatch.setattr(setup, "ensure_beaver_dumps", download_then_race)
-    with pytest.raises(mysql.connector.errors.DatabaseError, match="database exists"):
+    with pytest.raises(pymysql.err.DatabaseError, match="database exists"):
         ensure_beaver_mysql(tmp_path, ["tiny"], ADMIN, READER)
     # The failed CREATE left no record, so the next start sees someone else's database and leaves it alone.
     assert "tiny" not in server.loaded

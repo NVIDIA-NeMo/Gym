@@ -8,8 +8,10 @@ version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev]",
-    # Runs the gold and model queries, as BEAVER's official evaluator does (its default C extension).
-    "mysql-connector-python>=9.1",
+    # Runs the gold and model queries. MIT. The official evaluator uses mysql-connector-python (GPL-2.0 with the
+    # Universal FOSS Exception), which this server doesn't depend on: run benchmarks/beaver/official_check.py, which
+    # imports it, with `uv run --with mysql-connector-python`.
+    "pymysql>=1.1",
     # The comparison builds each result into a DataFrame, as the official evaluator does. pandas 2: pandas 3 turns a
     # NULL into a missing value where pandas 2 prints "None", which changes verdicts (see ex_acc.py).
     "pandas>=2.2,<3",

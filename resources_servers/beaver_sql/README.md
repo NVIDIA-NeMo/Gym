@@ -15,9 +15,12 @@ does (`ex_acc.py` here):
   answer). A gold query that times out is an empty result too, so its task stays in the score. A gold query that
   *errors* within the 10 seconds masks the row instead: every gold query runs on a correctly set-up server (see the
   benchmark's gold check), so that means the setup is wrong. (The official evaluator would score it as an empty result.)
-- A result over 5,000,000 rows or about 1 GiB is not compared and **never matches**, not even an empty gold result
-  (officially it would be read whole and compared). Reading stops at the limit and the query's connection is killed.
-  The largest BEAVER gold result has 622,224 rows.
+- A result over 1,000,000 rows or about 1 GiB is not compared and **never matches**, not even an empty gold result.
+  Reading stops at the limit and the query's connection is killed. Officially it would be read whole and compared as a
+  set of rows, so an answer of many repeats of a gold's rows (the largest gold result has 622,224 rows) can match
+  there, if the official driver reads it within 10 s; here it doesn't. The limit stays low on purpose: PyMySQL reads
+  rows at about half the official driver's rate, and a huge result that ran on to the 10 s would score as empty (and
+  match an empty gold) and slow the other queries running beside it.
 - Two results match when both are empty, or when their rows, built into a `pandas.DataFrame` and converted with
   `astype(str)` and stripped, are equal sets with the same number of columns. Row order, duplicate rows and column
   names don't matter. `150.250` and `150.25` differ; `1` and `'1'` don't.
@@ -123,12 +126,18 @@ time out, and a gold query that times out is an empty result, so those tasks the
 None of them is in the default 300-question sample, whose slowest gold takes 3.2 s alone. The official evaluator runs
 one query at a time; lower `max_concurrency` on a slower server, or when you score all of `dw`.
 
-**Driver.** `mysql-connector-python` 26.10.0 with its C extension, as the official evaluator's default. It runs a
-string with several statements and returns the first statement's result (`SELECT 1; SELECT 2` gives `1`), so an
-answer whose first statement is a `SET` returns no rows. Statements after the first would run on after the result is
-read, so when the driver reports more results pending, the verifier kills that connection (`KILL CONNECTION`). On 12
-such probes (`SELECT 1; SELECT 2`, a trailing comment, `SET @x = 3; SELECT @x`, ...) the official `ex_acc.py` and this
-verifier returned the same result.
+**Driver.** PyMySQL (MIT), reading rows unbuffered and with multi-statement strings allowed. The official evaluator
+uses `mysql-connector-python` (GPL-2.0 with the Universal FOSS Exception), which this server doesn't depend on. Like
+it, the verifier runs a string with several statements and returns the first statement's result (`SELECT 1; SELECT 2`
+gives `1`), so an answer whose first statement is a `SET` returns no rows. The server runs the statements after the
+first as soon as that result is sent, so a short one finishes; one still running when the verifier sees more results
+pending is stopped by killing the connection (`KILL CONNECTION`). On 13 such probes (`SELECT 1; SELECT 2`, a trailing
+comment, `SET @x = 3; SELECT @x`, a trailing `DO SLEEP(30)`, ...) the official `ex_acc.py` and this verifier returned
+the same result. PyMySQL reads rows at about half the official driver's rate (about 350,000 against 735,000 a second
+for one wide result on a laptop), which is why the size limit counts distinct rows and is 1,000,000. Parity with the
+official driver
+on 1,200 saved answers (three 400-question `dw` runs): `benchmarks/beaver/official_check.py` gives the same verdict on
+all 1,200, and replays through `gym eval run` give the same reward on every task as before the switch.
 
 **Known limits.** All verifier connections share one MySQL user, so a model answer can `KILL QUERY` another rollout's
 query, which then scores as a timeout; nothing stops that short of a user per connection. A gold query runs again for
@@ -146,7 +155,8 @@ never matches; and statements after the first are stopped rather than left runni
 `BEAVER_MYSQL_TEST_ADMIN_DSN` and `BEAVER_MYSQL_TEST_DSN` set (DSNs without passwords, on a MySQL 8 server with
 `--lower-case-table-names=1`) and their passwords in `BEAVER_MYSQL_TEST_ADMIN_PASSWORD` and
 `BEAVER_MYSQL_TEST_PASSWORD`, a live test also loads a one-table dump and checks that the verifier's user can't write. With `BEAVER_OFFICIAL_EX_ACC`
-pointing at a copy of the official `ex_acc.py`, the comparison cases also run against it.
+pointing at a copy of the official `ex_acc.py`, the comparison cases also run against it; that file imports
+`mysql.connector`, so add it for that run (`uv run --with mysql-connector-python`).
 
 ## Licensing information
 
@@ -158,5 +168,5 @@ pointing at a copy of the official `ex_acc.py`, the comparison cases also run ag
 
 Dependencies
 - nemo_gym: Apache 2.0
-- mysql-connector-python: GPL-2.0 with the Universal FOSS Exception
+- pymysql: MIT
 - pandas: BSD-3-Clause

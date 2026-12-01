@@ -10,9 +10,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import mysql.connector
 import pandas as pd
+import pymysql
 import pytest
+from pymysql.constants import CLIENT
+from pymysql.cursors import SSCursor
 
 from resources_servers.beaver_sql.ex_acc import (
     CannedRunner,
@@ -124,7 +126,7 @@ class _FakeServer:
         self.lock = threading.Lock()
         self.interrupt = threading.Event()
         # How long closing a connection takes, and when each connection (by id) was opened and closed. Closing a
-        # connection with rows still unread takes drain_s more, as the C driver reads them all, unless the connection
+        # connection with rows still unread takes drain_s more, as a driver may read them all, unless the connection
         # was killed first.
         self.close_delay = 0.0
         self.drain_s = 0.0
@@ -143,18 +145,22 @@ class _FakeServer:
             return _FakeConnection(self, self.next_id)
 
 
-class _FakeCMySql:
+class _FakeResult:
     def __init__(self, server: _FakeServer) -> None:
         self.server = server
 
-    def more_results(self) -> bool:
+    @property
+    def has_next(self) -> bool:
         return self.server.more_results
 
 
 class _FakeConnection:
     def __init__(self, server: _FakeServer, connection_id: int) -> None:
         self.server, self.connection_id = server, connection_id
-        self._cmysql = _FakeCMySql(server)
+        self._result = _FakeResult(server)
+
+    def thread_id(self) -> int:
+        return self.connection_id
 
     def cursor(self) -> "_FakeCursor":
         self._cursor = _FakeCursor(self)
@@ -191,7 +197,7 @@ class _FakeCursor:
             answer = (["x"], [(1,)])
         if isinstance(answer, float):
             if server.interrupt.wait(answer):
-                raise mysql.connector.errors.DatabaseError("Query execution was interrupted", errno=1317)
+                raise pymysql.err.DatabaseError(1317, "Query execution was interrupted")
             answer = (["x"], [(1,)])
         if isinstance(answer, Exception):
             raise answer
@@ -211,7 +217,7 @@ class _FakeCursor:
 def fake(monkeypatch):
     def install(script: dict[str, Any], **kwargs: Any) -> _FakeServer:
         server = _FakeServer(script, **kwargs)
-        monkeypatch.setattr(mysql.connector, "connect", server.connect)
+        monkeypatch.setattr(pymysql, "connect", server.connect)
         return server
 
     return install
@@ -232,7 +238,10 @@ def test_runner_rows_and_params(fake) -> None:
         "host": "db.example",
         "port": 3307,
         "database": "dw",
-        "connection_timeout": 10,
+        "connect_timeout": 10,
+        "charset": "utf8mb4",
+        "client_flag": CLIENT.MULTI_STATEMENTS,
+        "cursorclass": SSCursor,
     }
     no_result_set = _run(runner, "SET @x = 1")
     assert no_result_set.status == "ok" and no_result_set.empty
@@ -243,11 +252,11 @@ def test_runner_rows_and_params(fake) -> None:
 @pytest.mark.parametrize(
     "error,status",
     [
-        (mysql.connector.errors.ProgrammingError("syntax", errno=1064), "error"),
-        (mysql.connector.errors.DatabaseError("max_execution_time", errno=3024), "timeout"),
+        (pymysql.err.ProgrammingError(1064, "syntax"), "error"),
+        (pymysql.err.DatabaseError(3024, "max_execution_time"), "timeout"),
         # Refused because the verifier's user may only read: the query's error, not the server's.
-        (mysql.connector.errors.ProgrammingError("access denied to database", errno=1044), "error"),
-        (mysql.connector.errors.ProgrammingError("unknown database", errno=1049), "error"),
+        (pymysql.err.ProgrammingError(1044, "access denied to database"), "error"),
+        (pymysql.err.ProgrammingError(1049, "unknown database"), "error"),
         (ValueError("bad value"), "error"),
     ],
 )
@@ -259,19 +268,19 @@ def test_runner_query_failures(fake, error, status) -> None:
 @pytest.mark.parametrize("errno", [1038, 1114, 1037])
 def test_runner_server_resource_errors_are_the_query_failure(fake, errno) -> None:
     # A runaway sort or GROUP BY causes these itself; officially they're errors, scored as an empty result.
-    fake({"Q": mysql.connector.errors.DatabaseError("out of sort memory", errno=errno)})
+    fake({"Q": pymysql.err.DatabaseError(errno, "out of sort memory")})
     assert _run(MySqlRunner("mysql://r@h"), "Q").status == "error"
 
 
 @pytest.mark.parametrize("errno", [2013, 2006])
 def test_runner_unavailable_during_query(fake, errno) -> None:
-    fake({"Q": mysql.connector.errors.OperationalError("gone", errno=errno)})
+    fake({"Q": pymysql.err.OperationalError(errno, "gone")})
     with pytest.raises(MySqlUnavailableError):
         _run(MySqlRunner("mysql://r@h"), "Q")
 
 
 def test_runner_unavailable_at_connect(fake) -> None:
-    fake({}, connect_error=mysql.connector.errors.InterfaceError("refused", errno=2003))
+    fake({}, connect_error=pymysql.err.InterfaceError(2003, "refused"))
     with pytest.raises(MySqlUnavailableError):
         _run(MySqlRunner("mysql://r@h"), "Q")
 
@@ -322,8 +331,8 @@ def test_runner_slow_connect_is_unavailable(fake) -> None:
     "answer",
     [
         (["x"], [(1,)]),
-        mysql.connector.errors.ProgrammingError("syntax", errno=1064),
-        mysql.connector.errors.OperationalError("gone", errno=2013),
+        pymysql.err.ProgrammingError(1064, "syntax"),
+        pymysql.err.OperationalError(2013, "gone"),
     ],
     ids=["rows", "error", "connection lost"],
 )
@@ -339,7 +348,7 @@ def test_runner_outcome_after_limit_is_a_timeout(fake, answer) -> None:
 
 
 def test_runner_connect_failure_after_limit_is_still_unavailable(fake) -> None:
-    fake({}, connect_error=mysql.connector.errors.InterfaceError("refused", errno=2003))
+    fake({}, connect_error=pymysql.err.InterfaceError(2003, "refused"))
     runner = MySqlRunner("mysql://r@h", timeout_s=5.0)
     clock = iter([0.0, 6.0])
     runner._clock = lambda: next(clock)
@@ -369,9 +378,9 @@ def test_kill_query_failure_is_ignored(fake, monkeypatch) -> None:
     fake({})
 
     def refuse(**params: Any):
-        raise mysql.connector.errors.InterfaceError("refused", errno=2003)
+        raise pymysql.err.InterfaceError(2003, "refused")
 
-    monkeypatch.setattr(mysql.connector, "connect", refuse)
+    monkeypatch.setattr(pymysql, "connect", refuse)
     runner = MySqlRunner("mysql://r@h")
     runner._kill(7, "QUERY")
     assert runner.kill_failures == 1
@@ -386,13 +395,23 @@ def test_runner_verifier_out_of_memory_is_unavailable(fake) -> None:
 def test_runner_result_too_large_never_matches(fake, monkeypatch) -> None:
     monkeypatch.setattr("resources_servers.beaver_sql.ex_acc._FETCH_CHUNK_ROWS", 10)
     monkeypatch.setattr("resources_servers.beaver_sql.ex_acc.MAX_RESULT_ROWS", 25)
-    fake({"BIG": (["x"], [(i,) for i in range(100)]), "WIDE": (["x"], [("y" * 100,) for _ in range(5)])})
+    fake({"BIG": (["x"], [(i,) for i in range(100)]), "WIDE": (["x"], [("y" * 100 + str(i),) for i in range(5)])})
     big = _run(MySqlRunner("mysql://r@h"), "BIG")
     assert (big.status, big.error, big.empty, big.oversized) == ("error", "result too large", False, True)
     # Officially a huge result is non-empty, so it doesn't match an empty gold result either.
     assert not results_match(QueryOutcome(status="ok", frame=pd.DataFrame([], columns=["x"])), big)
     monkeypatch.setattr("resources_servers.beaver_sql.ex_acc.MAX_RESULT_BYTES", 300)
     assert _run(MySqlRunner("mysql://r@h"), "WIDE").error == "result too large"
+
+
+def test_repeats_count_toward_the_limit(fake, monkeypatch) -> None:
+    # Every row read counts, repeats included, so a huge result stops early as oversized. Officially, comparing sets,
+    # many repeats of a gold's rows could match; the README lists this as a departure.
+    monkeypatch.setattr("resources_servers.beaver_sql.ex_acc._FETCH_CHUNK_ROWS", 10)
+    monkeypatch.setattr("resources_servers.beaver_sql.ex_acc.MAX_RESULT_ROWS", 25)
+    fake({"REPEATS": (["x"], [(1,) for _ in range(100)])})
+    repeats = _run(MySqlRunner("mysql://r@h"), "REPEATS")
+    assert (repeats.status, repeats.oversized) == ("error", True)
 
 
 def test_cancelled_request_stops_its_query_before_releasing_the_slot(fake) -> None:
@@ -485,11 +504,11 @@ def test_kill_connection_is_bounded(fake, monkeypatch) -> None:
 
     def connect(**params):
         seen.update(params)
-        raise mysql.connector.errors.InterfaceError("refused", errno=2003)
+        raise pymysql.err.InterfaceError(2003, "refused")
 
-    monkeypatch.setattr(mysql.connector, "connect", connect)
+    monkeypatch.setattr(pymysql, "connect", connect)
     MySqlRunner("mysql://r@h")._kill(7, "QUERY")
-    assert seen["read_timeout"] == seen["write_timeout"] == seen["connection_timeout"] == 2
+    assert seen["read_timeout"] == seen["write_timeout"] == seen["connect_timeout"] == 2
 
 
 def test_a_busy_event_loop_does_not_time_out_a_fast_query(fake) -> None:
@@ -524,6 +543,6 @@ def test_one_statement_kills_nothing(fake) -> None:
 
 @pytest.mark.parametrize("errno", [1049, 1045])
 def test_runner_connect_errors_are_unavailable(fake, errno) -> None:
-    fake({}, connect_error=mysql.connector.errors.ProgrammingError("not loaded", errno=errno))
+    fake({}, connect_error=pymysql.err.ProgrammingError(errno, "not loaded"))
     with pytest.raises(MySqlUnavailableError):
         _run(MySqlRunner("mysql://r@h"), "Q")

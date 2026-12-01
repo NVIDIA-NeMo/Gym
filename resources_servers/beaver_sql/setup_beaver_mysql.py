@@ -90,7 +90,7 @@ class MySqlDsnError(Exception):
 
 
 def parse_mysql_dsn(dsn: str, password: str | None = None) -> dict[str, object]:
-    """``mysql://user@host:port[/database]`` and the user's password as ``mysql.connector.connect`` keyword arguments.
+    """``mysql://user@host:port[/database]`` and the user's password as ``pymysql.connect`` keyword arguments.
 
     The password comes apart from the DSN (``mysql_password`` in the server's config, from the environment), and a DSN
     that holds one is refused: a run records its DSN as a setting, and a password must never be in it. The database
@@ -223,11 +223,11 @@ def create_table_statements(dump_path: Path) -> list[str]:
 
 
 def _connect(dsn: str, password: str | None = None, **overrides):
-    import mysql.connector
+    import pymysql
 
     params = parse_mysql_dsn(dsn, password)
     params.update(overrides)
-    return mysql.connector.connect(**params)
+    return pymysql.connect(**params, charset="utf8mb4")
 
 
 def _ensure_meta(cur) -> None:
@@ -300,21 +300,21 @@ def _ensure_reader(cur, admin_user: str, reader_dsn: str, reader_password: str |
     An existing user keeps its password (this never resets an account it may not own); the startup check then refuses it
     if it holds anything beyond ``SELECT``, or if ``reader_password`` is wrong.
     """
-    import mysql.connector
+    import pymysql
 
     params = parse_mysql_dsn(reader_dsn, reader_password)
     user, password = str(params["user"]), str(params["password"])
     if not user or user == admin_user:
         raise RuntimeError("the verifier's DSN must use its own read-only user, not the loader's")
-    # The host is a parameter too: the driver's C extension leaves a literal '%%' as two characters.
+    # The host is a parameter too, so the driver quotes it.
     cur.execute("CREATE USER IF NOT EXISTS %s@%s IDENTIFIED BY %s", (user, "%", password))
     # The meta database is granted by its table: in a database-level grant `_` is a wildcard (unless partial_revokes is
     # on), so `_beaver_meta`.* would reach every database named like it. That grant, which this loader used to make,
     # is revoked; revoking it directly needs no read access to the grant tables, and "no such grant" is the usual case.
     try:
         cur.execute(f"REVOKE SELECT ON `{META_DB}`.* FROM %s@%s", (user, "%"))
-    except mysql.connector.Error as e:
-        if e.errno != _NO_SUCH_GRANT:
+    except pymysql.err.MySQLError as e:
+        if not e.args or e.args[0] != _NO_SUCH_GRANT:
             raise
     cur.execute(f"GRANT SELECT ON {_META_TABLE} TO %s@%s", (user, "%"))
     for db in db_ids:
@@ -410,7 +410,7 @@ def check_beaver_mysql(
     Run at startup: a missing database or grant would otherwise score every model query as an empty result, and a user
     that can write would let a model's query change the data.
     """
-    conn = _connect(reader_dsn, password, connection_timeout=connection_timeout)
+    conn = _connect(reader_dsn, password, connect_timeout=connection_timeout)
     try:
         cur = conn.cursor()
         require_case_insensitive_names(cur)

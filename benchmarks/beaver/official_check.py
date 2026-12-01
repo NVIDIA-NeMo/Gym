@@ -10,6 +10,9 @@ twice on the same MySQL server:
   ``compare_results``, as in the official ``evaluate_ex_acc.py``;
 - with Gym's verifier: ``MySqlRunner`` and ``results_match`` from ``resources_servers/beaver_sql/ex_acc.py``.
 
+The official file imports ``mysql.connector`` (GPL-2.0 with the Universal FOSS Exception), which ``beaver_sql`` doesn't depend on (it runs queries with
+PyMySQL), so add it for this check only: ``uv run --project resources_servers/beaver_sql --with mysql-connector-python``.
+
 Predictions come from a rollouts file (any rows with ``id`` and ``model_output``; the SQL is taken with the verifier's
 own ``extract_sql_from_response``) or, with ``--gold-as-prediction``, are the gold queries themselves. Writes
 ``results.jsonl`` (id, both verdicts, timings) and prints agreement counts. A disagreement where any query took more

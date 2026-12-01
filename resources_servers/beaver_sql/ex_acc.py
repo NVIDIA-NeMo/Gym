@@ -61,8 +61,11 @@ _CONNECTION_LOST_ERRNOS = frozenset({2006, 2013, 2055})
 _INTERRUPTED_ERRNOS = frozenset({1317, 3024})
 _FETCH_CHUNK_ROWS = 10_000
 # A result over this size isn't read to the end or compared: it never matches. The largest BEAVER gold result (dw,
-# dw_real, neutron) has 622,224 rows. Text and binary cells count by length, other cells as 8 bytes.
-MAX_RESULT_ROWS = 5_000_000
+# dw_real, neutron) has 622,224 rows. Text and binary cells count by length, other cells as 8 bytes. The row limit is
+# low enough to be reached well within the 10 s, at PyMySQL's rate (about half the official driver's), so a huge result
+# is stopped in a few seconds, as oversized, rather than running out of time and scoring as an empty one, and doesn't
+# hold the server or the verifier while other queries run.
+MAX_RESULT_ROWS = 1_000_000
 MAX_RESULT_BYTES = 1 << 30
 # A KILL connection may take this long to connect, send and read before it's given up on.
 _KILL_IO_TIMEOUT_S = 2
@@ -80,8 +83,9 @@ class QueryOutcome:
     frame: pd.DataFrame | None = None
     error: str | None = None
     seconds: float = 0.0
-    # Returned more rows than MAX_RESULT_*: a non-empty result that matches nothing, as it would officially fail to
-    # match any gold result (all far smaller).
+    # Returned more rows than MAX_RESULT_*: a non-empty result that matches nothing. Officially it's compared as a set,
+    # so it could match a gold (the largest has 622,224 rows) whose rows equal its distinct rows, as with many repeats
+    # of the gold's rows; and an empty gold only if the official driver runs out of time reading it.
     oversized: bool = False
 
     @property
@@ -264,16 +268,27 @@ class MySqlRunner:
         return attempt.done.is_set()
 
     def _connect(self, database: str):
-        import mysql.connector
+        import pymysql
+        from pymysql.constants import CLIENT
+        from pymysql.cursors import SSCursor
 
-        return mysql.connector.connect(**self._params, database=database, connection_timeout=self.connection_timeout_s)
+        # Unbuffered (SSCursor), so rows are read in chunks as they arrive, and with multi-statement strings
+        # allowed: the official driver runs a string with several statements and returns the first result.
+        return pymysql.connect(
+            **self._params,
+            database=database,
+            connect_timeout=self.connection_timeout_s,
+            charset="utf8mb4",
+            client_flag=CLIENT.MULTI_STATEMENTS,
+            cursorclass=SSCursor,
+        )
 
     def _execute(self, db_id: str, sql: str, attempt: _Attempt) -> None:
-        import mysql.connector
+        import pymysql
 
         attempt.started = self._clock()
-        conn = None
-        # Set while a result has rows left to read: closing the connection then would read them all.
+        conn = cur = None
+        # Set while a result has rows left to read: closing the connection then would leave the query running.
         unread = False
         try:
             try:
@@ -286,7 +301,7 @@ class MySqlRunner:
             if attempt.cancelled.is_set():
                 # Connected only after the limit: the query never starts, and the caller reports the server.
                 return
-            attempt.connection_id = conn.connection_id
+            attempt.connection_id = conn.thread_id()
             try:
                 cur.execute(sql)
                 columns, rows = [], []
@@ -307,13 +322,14 @@ class MySqlRunner:
                             return
                     unread = False
                 attempt.outcome = QueryOutcome(status="ok", frame=pd.DataFrame(rows, columns=columns))
-            except mysql.connector.Error as e:
-                if attempt.cancelled.is_set() or e.errno in _INTERRUPTED_ERRNOS:
+            except pymysql.err.MySQLError as e:
+                errno = e.args[0] if e.args and isinstance(e.args[0], int) else None
+                if attempt.cancelled.is_set() or errno in _INTERRUPTED_ERRNOS:
                     attempt.outcome = QueryOutcome(status="timeout", error="timeout")
-                elif e.errno in _CONNECTION_LOST_ERRNOS:
+                elif errno in _CONNECTION_LOST_ERRNOS:
                     attempt.unavailable = e
                 else:
-                    attempt.outcome = QueryOutcome(status="error", error=f"mysql {e.errno}")
+                    attempt.outcome = QueryOutcome(status="error", error=f"mysql {errno}")
             except MemoryError as e:
                 # The verifier ran out of memory: not the query's fault.
                 attempt.unavailable = e
@@ -328,14 +344,15 @@ class MySqlRunner:
             try:
                 if conn is not None:
                     if attempt.connection_id is not None and (unread or _more_results_pending(conn)):
-                        # Closing with rows unread would read every one of them while the query runs on (a result
-                        # stopped at the size limit or the time limit), and statements after the first would run on
-                        # after close, unwatched. Killing the connection first ends both.
+                        # Closing with rows unread would leave the query running on the server (a result stopped at
+                        # the size limit or the time limit), and statements after the first would run on after close,
+                        # unwatched. Killing the connection first ends both.
                         self._kill(attempt.connection_id, "CONNECTION")
                     try:
                         conn.close()
                     except Exception:
                         pass
+                    _discard_unread(conn, cur)
             finally:
                 attempt.done.set()
                 attempt.notify_done()
@@ -357,11 +374,11 @@ class MySqlRunner:
 
     def _kill(self, connection_id: int, what: Literal["QUERY", "CONNECTION"]) -> None:
         try:
-            import mysql.connector
+            import pymysql
 
-            conn = mysql.connector.connect(
+            conn = pymysql.connect(
                 **self._params,
-                connection_timeout=_KILL_IO_TIMEOUT_S,
+                connect_timeout=_KILL_IO_TIMEOUT_S,
                 read_timeout=_KILL_IO_TIMEOUT_S,
                 write_timeout=_KILL_IO_TIMEOUT_S,
             )
@@ -375,13 +392,27 @@ class MySqlRunner:
             logger.debug("BEAVER KILL %s %s failed: %s", what, connection_id, e)
 
 
-def _more_results_pending(conn: Any) -> bool:
-    """Whether the server has more result sets coming on this connection (a string with several statements)."""
+def _discard_unread(conn: Any, cur: Any) -> None:
+    """After the connection is closed (and, with rows unread, killed), stop PyMySQL's unbuffered result and cursor from
+    reading on when they're garbage-collected: there is nothing left to read, and each would log a traceback
+    ("Exception ignored in ..."). Uses PyMySQL attributes (``_result``, ``unbuffered_active``, ``connection``)."""
     try:
-        cmysql = getattr(conn, "_cmysql", None)
-        if cmysql is not None:
-            return bool(cmysql.more_results())
-        return bool(getattr(conn, "_have_next_result", False))
+        result = getattr(conn, "_result", None)
+        if result is not None:
+            result.unbuffered_active = False
+        if cur is not None:
+            cur.connection = None
+    except Exception:
+        pass
+
+
+def _more_results_pending(conn: Any) -> bool:
+    """Whether the server has more result sets coming on this connection (a string with several statements).
+
+    PyMySQL records it on the connection's current result once its last row has been read.
+    """
+    try:
+        return bool(getattr(getattr(conn, "_result", None), "has_next", False))
     except Exception:
         return False
 
