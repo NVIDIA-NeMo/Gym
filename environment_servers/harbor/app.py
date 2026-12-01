@@ -214,10 +214,6 @@ class _TurnProgress:
     trajectory: TrajectoryRecord | None = None
 
 
-class _AgentCleanupPending(RuntimeError):
-    """The task harness stopped; its auxiliary teardown will retry during final unwind."""
-
-
 @dataclass
 class _AgentSessionHandle:
     """An open agent session on the episode's sandbox: its id, the cookies that route to it, and, once closed,
@@ -1207,8 +1203,6 @@ class HarborEnvironmentServer(
             handle.closed = True
             progress.observations = handle.observations
             progress.trajectory = handle.trajectory
-            if agent_close_response.cleanup_pending:
-                raise _AgentCleanupPending("Agent auxiliary cleanup needs another close")
 
         # Register cleanup before seed so cancellation can close a remotely created session even if its response is lost.
         handle.cleanup = cleanup.register_cleanup("agent session", close_agent)
@@ -1336,11 +1330,6 @@ class HarborEnvironmentServer(
         cleanup failure."""
         try:
             await handle.cleanup.close()
-        except _AgentCleanupPending:
-            # The receipt confirms the task harness stopped. Keep its settled result and
-            # observations for verification; the cleanup context retries the helper at unwind.
-            LOGGER.warning(f"{task.task_id}: auxiliary agent cleanup is pending; verifying the finished turn")
-            handle.closed = True
         except TimeoutError as error:
             # The turn is finished; a harness that is slow to tear down must not cost its score. Its
             # observations are lost with the reply, and the final unwind retries the close.

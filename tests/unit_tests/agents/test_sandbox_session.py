@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nemo_gym.agents.utils import supervisor_client
-from nemo_gym.agents.utils.model_sidecar import ModelSidecar
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.agents.utils.sandbox_session import (
     ExpiryUnsupportedError,
     SandboxCommand,
@@ -1425,52 +1425,73 @@ async def test_model_listener_is_observed_until_the_harness_settles(session, out
 
 
 @pytest.mark.parametrize("owned", [False, True])
-@pytest.mark.parametrize("fail_first", [False, True])
-async def test_sidecar_close_retries_borrowed_shutdown_before_release(session, owned, fail_first):
+@pytest.mark.parametrize("fails", [False, True])
+async def test_sidecar_close_shuts_down_before_release(session, owned, fails):
     session.owns_sandbox = owned
     settled = {"response": "submitted answer", "reward": 0.75}
     collect = AsyncMock(return_value=settled)
     assert await execute(session, collect=collect) is settled
-    listener_live = True
-
-    async def stop():
-        nonlocal listener_live
-        if fail_first and stop_helper.await_count == 1:
-            raise ConnectionError("stop request was not delivered")
-        listener_live = False
-
-    stop_helper = AsyncMock(side_effect=stop)
+    stop_helper = AsyncMock(side_effect=ConnectionError("stop request was not delivered") if fails else None)
     session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", stop_helper)
-
-    async def stop_owner(**kwargs):
-        nonlocal listener_live
-        listener_live = False
-
-    session.sandbox.stop.side_effect = stop_owner
-    if fail_first and not owned:
-        await asyncio.gather(session.close(timeout=1), session.close(timeout=1))
-        assert session.cleanup_pending
-        assert not session.closed
-        assert not session.cleanup_confirmed
-        assert listener_live
-        assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
-        session.sandbox.stop.assert_not_awaited()
-        session.sandbox.disconnect.assert_not_awaited()
-        assert session.artifacts is settled
-        collect.assert_awaited_once()
 
     await asyncio.gather(session.close(timeout=1), session.close(timeout=1))
     await session.close(timeout=1)
-    assert session.closed and session.cleanup_confirmed
-    assert not listener_live
+
     assert session.artifacts is settled
-    assert settled == {"response": "submitted answer", "reward": 0.75}
     collect.assert_awaited_once()
-    assert stop_helper.await_count == (2 if fail_first and not owned else 1)
+    stop_helper.assert_awaited_once()
+    assert session.harness_cleanup_confirmed
     if owned:
         session.sandbox.stop.assert_awaited_once()
         session.sandbox.disconnect.assert_not_awaited()
+        assert session.closed and session.cleanup_confirmed
     else:
         session.sandbox.stop.assert_not_awaited()
         session.sandbox.disconnect.assert_awaited_once()
-        assert session.model_sidecar_gap() is None
+        # A sidecar that did not stop is an infrastructure failure on the receipt, and the client is still released.
+        assert session.closed is not fails
+        assert session.cleanup_confirmed is not fails
+    assert (session.model_sidecar_gap() is not None) is fails
+    if fails:
+        assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
+
+
+async def test_a_sidecar_seen_to_exit_after_an_unclean_shutdown_confirms_cleanup(session):
+    settled = {"response": "submitted answer", "reward": 0.75}
+    assert await execute(session, collect=AsyncMock(return_value=settled)) is settled
+
+    async def forced_exit():
+        return SandboxExecResult(None, "", 1)
+
+    run = asyncio.create_task(forced_exit())
+    await run
+    stop = AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)"))
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", stop, _run=run)
+
+    await session.close(timeout=1)
+
+    # Its supervisor reaps the model before it exits, so the status is a diagnosis and nothing is left running.
+    assert session.closed and session.cleanup_confirmed
+    assert session.model_sidecar_gap().code == "model_sidecar_shutdown_unclean"
+    assert session.artifacts is settled
+    session.sandbox.disconnect.assert_awaited_once()
+
+
+async def test_unconfirmed_termination_with_a_failed_sidecar_stop_still_releases_the_borrowed_client(
+    session, receipt_reader
+):
+    receipt = RECEIPT | {"cleanup_confirmed": False, "error": "Harness process group has not terminated"}
+    receipt_reader.return_value = json.dumps(receipt)
+    with pytest.raises(NgFailureEvent, match="harness termination was not confirmed"):
+        await execute(session, collect=AsyncMock())
+    stop_helper = AsyncMock(side_effect=ConnectionError("stop request was not delivered"))
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", stop_helper)
+
+    await session.close(timeout=1)
+
+    assert not session.harness_cleanup_confirmed
+    assert not session.cleanup_confirmed
+    assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
+    stop_helper.assert_awaited_once()
+    session.sandbox.disconnect.assert_awaited_once()
+    session.sandbox.stop.assert_not_awaited()

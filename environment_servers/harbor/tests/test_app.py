@@ -1578,30 +1578,6 @@ class TestAgentStage:
         assert server.server_client.paths().count("/v1/agent_sessions/close") == 2
         assert sandbox.stopped and not server._sandboxes
 
-    async def test_pending_sidecar_cleanup_preserves_the_mini_swe_turn_and_retries_after_verification(
-        self, tmp_path, monkeypatch
-    ):
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, agent_implementation="mini_swe_agent")
-        client = server.server_client
-        client.observations = {"source": "mini_swe", "records": [], "gaps": []}
-        client.close_receipts = [
-            {"cleanup_confirmed": False, "cleanup_pending": True},
-            {"cleanup_confirmed": True, "cleanup_pending": False},
-        ]
-        settled = agent_response().model_dump(mode="json")
-        client.turn_response = settled
-
-        response = await run_episode(server, task)
-
-        assert response.failure is None, response.failure
-        assert response.result.reward == 1.0
-        assert response.result.response.id == settled["id"]
-        assert response.result.ng_agent_observations.source == "mini_swe"
-        assert any("test.sh" in call["command"] for call in sandbox.execs)
-        assert client.paths().count("/v1/agent_sessions/close") == 2
-        assert client.close_receipts == []
-        assert sandbox.stopped and not server._sandboxes
-
     async def test_observations_travel_with_the_result(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch)
         server.server_client.observations = {"source": "harness", "records": [], "gaps": []}
