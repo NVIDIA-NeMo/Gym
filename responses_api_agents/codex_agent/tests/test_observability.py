@@ -486,3 +486,54 @@ def test_native_prompt_images_are_preserved() -> None:
     assert observed[1]["image_url"] == content[1]["image_url"]
     assert observed[1]["detail"] == "high"
     assert not bundle.gaps
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "duplicate", "roots", "stale", "truncated", "malformed"])
+def test_terminal_identity_comes_from_the_rendered_root_not_a_later_child(damage):
+    from responses_api_agents.codex_agent.observability import terminal_message_id
+
+    def message(identity, text):
+        return {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "id": identity,
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }
+
+    root = [
+        {"type": "session_meta", "payload": {"id": "root", "source": "exec"}},
+        message("provider-first", "Working"),
+        message("provider-final", "42"),
+    ]
+    child = [
+        {
+            "type": "session_meta",
+            "payload": {
+                "id": "child",
+                "source": {
+                    "subagent": {"thread_spawn": {"parent_thread_id": "root"}},
+                },
+            },
+        },
+        message("provider-child", "A later helper answer"),
+    ]
+    rendered = ["Working", "42"]
+    if damage == "missing":
+        root[-1]["payload"].pop("id")
+    elif damage == "duplicate":
+        root[1]["payload"]["id"] = "provider-final"
+    elif damage == "roots":
+        child[0]["payload"]["source"] = "exec"
+    elif damage == "stale":
+        rendered[-1] = "older answer"
+    elif damage == "truncated":
+        rendered.pop()
+    elif damage == "malformed":
+        root[-1]["payload"]["content"][0]["text"] = None
+    transcript = "\n".join(json.dumps(row) for row in [*root, *child])
+    assert terminal_message_id(transcript, rendered_messages=rendered) == (
+        "provider-final" if damage is None else None
+    )

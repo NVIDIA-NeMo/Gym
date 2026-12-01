@@ -8,6 +8,7 @@
 // usage: node sandbox_launcher.mjs INPUT_JSON
 //        node sandbox_launcher.mjs --snapshot SESSION_DIR
 
+import { replyIds } from "./reply_ids.mjs";
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -174,7 +175,7 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody) {
+async function forward(incoming, outgoing, url, invocationId, record, nextDelivery, timeoutMs, compressBody) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
@@ -206,6 +207,9 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             return;
         }
         const attemptRecord = { status: upstream.statusCode };
+        let ordinal = null, lastOrdinal = null;
+        const observeIds = upstream.statusCode === 200 && !compacting
+            ? replyIds(() => { lastOrdinal = nextDelivery(); ordinal ??= lastOrdinal; }) : null;
         if (upstream.statusCode === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
             // A cut-short or stalled body must not escape this request, and its attempt is still recorded.
             let error = null;
@@ -228,11 +232,12 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             }
         }
         outgoing.writeHead(upstream.statusCode, [...responseHeaders, "Connection", "close"]);
-        // Keep only bounded helper evidence. Policy response bodies are never buffered here; the shared model
-        // capture owns those.
+        // Forward bytes unchanged. The ID observer parses bounded frames and saves IDs only;
+        // explicit compaction helpers retain their separate bounded summary evidence.
         let evidence = compacting && upstream.statusCode === 200 ? [] : null;
         let evidenceBytes = 0;
         const error = await relay(upstream, outgoing, (chunk) => {
+            observeIds?.feed(chunk);
             if (evidence && evidenceBytes + chunk.length <= MAX_COMPACTION_RESPONSE_BYTES) {
                 evidence.push(chunk);
                 evidenceBytes += chunk.length;
@@ -241,6 +246,8 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
             }
         });
         if (error) attemptRecord.transport_error = error;
+        const reply = !error && observeIds?.finish();
+        if (reply) attemptRecord.reply = { ...reply, invocation_id: headers["x-session-id"], ordinal, last_ordinal: lastOrdinal };
         const helper = evidence && !error ? compactionResponse(Buffer.concat(evidence)) : null;
         if (helper) attemptRecord.compaction_response = helper;
         record(attemptRecord);
@@ -254,9 +261,11 @@ export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { time
     const url = new URL(`${baseUrl}/responses`);
     const compressBody = gzipRequestsEnabled ? (await import("./request_gzip.mjs")).gzipBody : null;
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
+    let delivery = 0;
+    const nextDelivery = () => ++delivery;
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, nextDelivery, timeoutMs, compressBody).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });

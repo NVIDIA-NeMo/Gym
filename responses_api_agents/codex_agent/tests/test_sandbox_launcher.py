@@ -254,6 +254,7 @@ def test_launcher_starts_codex_behind_the_forwarder(tmp_path, gzip_enabled):
     ).encode()
     launcher = shutil.copyfile(LAUNCHER, tmp_path / LAUNCHER.name)
     shutil.copyfile(REQUEST_GZIP_SCRIPT, tmp_path / REQUEST_GZIP_SCRIPT.name)
+    shutil.copyfile(LAUNCHER.with_name("reply_ids.mjs"), tmp_path / "reply_ids.mjs")
 
     class Upstream(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -549,3 +550,80 @@ def test_child_requests_keep_the_capture_route_but_have_separate_owners(tmp_path
         assert {gap.detail for gap in joined.gaps if gap.code == "model_call_ownership_unavailable"} == {
             f"capture:call-{index}:call_index={index}" for index in range(4, 9)
         }
+
+
+def test_concurrent_stream_delivery_is_independent_of_header_order(tmp_path):
+    first_headers = Event()
+    second_finished = Event()
+
+    def wire(name):
+        events = [
+            {"type": "response.created", "response": {"id": name, "status": "in_progress"}},
+            {"type": "response.output_item.done", "item": {"id": f"item-{name}", "type": "message"}},
+            {"type": "response.completed", "response": {"id": name, "status": "completed", "output": []}},
+        ]
+        return "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            first = body["input"] == "first"
+            if not first:
+                assert first_headers.wait(5)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if first:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                first_headers.set()
+                assert second_finished.wait(5)
+            self.wfile.write(wire("first" if first else "second"))
+            self.wfile.flush()
+
+    attempts = tmp_path / "attempts.jsonl"
+    received = {}
+
+    def request(proxy, name):
+        with urlopen(
+            Request(
+                f"{proxy}/responses",
+                data=json.dumps(
+                    {"input": name, "client_metadata": {"session_id": "root", "thread_id": "root"}}
+                ).encode(),
+            )
+        ) as response:
+            received[name] = response.read()
+            if name == "second":
+                second_finished.set()
+
+    with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts, timeout=10) as proxy:
+        threads = [Thread(target=request, args=(proxy, name)) for name in ("first", "second")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+    rows = [json.loads(line)["reply"] for line in attempts.read_text().splitlines()]
+    assert sorted(rows, key=lambda row: row["ordinal"]) == [
+        {
+            "response_id": "second",
+            "output_item_ids": ["item-second"],
+            "tool_call_ids": [],
+            "invocation_id": "invocation",
+            "ordinal": 1,
+            "last_ordinal": 1,
+        },
+        {
+            "response_id": "first",
+            "output_item_ids": ["item-first"],
+            "tool_call_ids": [],
+            "invocation_id": "invocation",
+            "ordinal": 2,
+            "last_ordinal": 2,
+        },
+    ]
+    assert received == {"first": b": keepalive\n\n" + wire("first"), "second": wire("second")}
