@@ -38,6 +38,7 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 from task_data import TaskData
 
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 from nemo_gym.config.global_config import scoped_global_config_dict
@@ -594,6 +595,16 @@ class TestLentSandboxVerify:
             "sandbox_group": SandboxGroupSpec(image="code-gen-verifier:test", workdir="/tmp"),
             "verifier_mode": "separate",
         }
+
+    def test_shipped_pairing_allocates_only_the_grader(self) -> None:
+        recipe = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/code_gen.yaml")
+        environment = recipe.code_gen_environment_server.environment_servers.single_agent_turn_legacy
+        config = SingleAgentTurnLegacyEnvironmentServerConfig(
+            **environment, name="code_gen_environment_server", host="127.0.0.1", port=8000
+        )
+        assert config.sandbox_provider is None and config.sandbox_config is None
+        assert config.verifier_sandbox.provider == recipe.code_gen.resources_servers.code_gen.sandbox_provider
+        assert not config.resources_tool_transports
 
     def test_the_access_is_read_from_the_wire_key_and_never_dumped(self) -> None:
         request = self._lent_request()

@@ -37,7 +37,7 @@ A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) at the grading 
 (harness, NumPy and test inputs) plus `memory_limit_mb`. The harness's per-test stdin copies, about 11 times the
 input, count against it. `metadata.memory` records the baseline and cap; without Linux's `/proc` the sample is masked.
 A fresh sandbox of this server's own gets the task's `memory_limit_mb` plus 2 GiB; the verifier's group the
-Environment Server lends has the memory its pairing's `sandbox_config.resources` sets, so set it above the largest
+Environment Server lends has the memory its pairing's `verifier_sandbox.resources` sets, so set it above the largest
 task's.
 
 Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (including module initialization),
@@ -56,16 +56,21 @@ the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the h
 
 ### Running unit tests in a sandbox
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
-and a runtime image before starting the server. Both `sandbox_provider` and `sandbox_config.image`
-are required; the verifier's group in the shipped pairing starts from the same image.
+and a runtime image before starting the server. Set `sandbox_provider` and `sandbox_config.image` on the
+code_gen Resources Server. It declares that image for the Environment Server's verifier group and uses the
+same image for direct verification.
 The shipped Environment Server admits up to 8 episodes per worker (`max_concurrent_episodes`), so at most 8
 verifier groups per worker can grade at once. Excess episodes wait at admission for up to 6 hours. Size the
 limit for the CPUs and memory available to concurrent grades, including any other Environment Server workers.
 `num_processes` separately limits fresh sandboxes that a code_gen worker starts for direct verification.
 
-Custom single-agent-turn pairings need both `sandbox_provider` and `sandbox_config` on the Environment Server.
-Use a provider that can lend a sandbox and enforce `no_network` for the verifier. The separate group starts
-before `/verify`, even for an empty response that would score zero. A provider startup failure at this point
+For a custom tool-free pairing, replace the Environment Server's `sandbox_provider` and `sandbox_config`
+with `verifier_sandbox`. Put the provider in `verifier_sandbox.provider` and the grader's CPU, memory, and
+TTL in the same block. The stock Simple Agent calls the model from the Agent Server process. Use tool-free
+rows and omit tool grants and agent context. The Environment Server starts one group immediately before
+`/verify` and stops it after grading. The provider must be able to lend the group and enforce the verifier's
+fixed `no_network` policy.
+The group starts even for an empty response that would score zero. A provider startup failure at this point
 makes the episode retryable. With checkpointing enabled, an unfinished episode with a planned group replays from
 its input after a crash. Verification retries use the resources session cookie to reach the same worker and
 serialize grades in the same lent sandbox. Direct callers must preserve that cookie for multi-worker deployments.
