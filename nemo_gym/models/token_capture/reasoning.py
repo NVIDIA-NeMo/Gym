@@ -61,6 +61,8 @@ def _capture_tool_turn(message: dict) -> dict:
     if not isinstance(calls, list) or not calls:
         return message
     visible_text = message.get("content")
+    if visible_text is None:
+        visible_text = ""
     if not isinstance(visible_text, str):
         return message
     reasoning = message.get("reasoning_content")
