@@ -37,6 +37,7 @@ from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.otel import (
     FIXED_COLLECTOR_PORTS,
     NODE_METRICS_FILTER,
+    _collector_plan,
     collector_config_path,
     otel_active,
     render_collector_config,
@@ -150,7 +151,11 @@ def test_scrape_targets_are_the_model_services():
         },
         driver=_NO_POLICY_DRIVER,
     )
-    assert scrape_targets(config) == {"policy": 8000, "judge": 8100}
+    targets = scrape_targets(config, _collector_plan(config))
+    assert [(t.service, t.component, t.host, t.port, t.path) for t in targets] == [
+        ("policy", "policy", "localhost", 8000, "/metrics"),
+        ("judge", "judge", "localhost", 8100, "/metrics"),
+    ]
 
 
 def test_scrape_targets_include_both_tiers_of_a_pd_service():
@@ -166,7 +171,12 @@ def test_scrape_targets_include_both_tiers_of_a_pd_service():
         services={"policy": pd},
         compute={"cluster-a": {"type": "slurm", "account": "acct", "node_pools": pools}},
     )
-    assert scrape_targets(config) == {"policy-prefill": 8001, "policy-decode": 8002, "policy": 8000}
+    targets = scrape_targets(config, _collector_plan(config))
+    assert [(t.service, t.component, t.port) for t in targets] == [
+        ("policy-prefill", "policy/prefill", 8001),
+        ("policy-decode", "policy/decode", 8002),
+        ("policy", "policy", 8000),
+    ]
 
 
 def test_active_without_a_model_service():
@@ -272,7 +282,10 @@ def test_collector_scrapes_every_model_service_on_localhost():
     by_job = {s["job_name"]: s for s in scrapes}
     assert by_job["gym-vllm/policy"]["static_configs"][0]["targets"] == ["localhost:8000"]
     assert by_job["gym-vllm/judge"]["static_configs"][0]["targets"] == ["localhost:8100"]
-    assert by_job["gym-vllm/policy"]["static_configs"][0]["labels"] == {"gym_service": "policy"}
+    assert by_job["gym-vllm/policy"]["static_configs"][0]["labels"] == {
+        "gym_service": "policy",
+        "gym_component": "policy",
+    }
     assert by_job["gym-vllm/policy"]["scrape_interval"] == "15s"
 
 
@@ -1135,7 +1148,7 @@ def test_vllm_traces_are_off_by_default():
 
 
 def test_vllm_traces_point_the_engine_at_the_collector_over_http():
-    line = _policy_line(_script(_config(otel={"vllm_traces": True})))
+    line = _policy_line(_script(_config(otel={"traces": True})))
     assert "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces" in line
     assert "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf" in line
     assert "OTEL_SERVICE_NAME=gym-vllm/policy" in line
@@ -1153,7 +1166,7 @@ def test_vllm_traces_keep_the_services_own_flags_and_let_its_env_win():
                 "env": {"OTEL_SERVICE_NAME": "lit:mine"},
             }
         },
-        otel={"vllm_traces": True, "component": "engine"},
+        otel={"traces": True, "component": "engine"},
     )
     line = _policy_line(_script(config))
     assert "--max-model-len 8192 --otlp-traces-endpoint" in line
@@ -1163,10 +1176,10 @@ def test_vllm_traces_keep_the_services_own_flags_and_let_its_env_win():
 
 
 def test_vllm_traces_need_the_collector():
-    assert "--otlp-traces-endpoint" not in _script(_config(otel={"enabled": False, "vllm_traces": True}))
+    assert "--otlp-traces-endpoint" not in _script(_config(otel={"enabled": False, "traces": True}))
 
 
-def test_vllm_traces_skip_a_tier_whose_api_server_is_on_another_node():
+def test_every_tier_is_traced_wherever_it_runs_and_pushes_to_the_collectors_host():
     config = _config(
         services={
             "policy": {
@@ -1186,12 +1199,13 @@ def test_vllm_traces_skip_a_tier_whose_api_server_is_on_another_node():
                 "node_pools": {"prefill": {"partition": "batch"}, "decode": {"partition": "batch"}},
             }
         },
-        otel={"vllm_traces": True},
+        otel={"traces": True},
     )
     script = _script(config)
     traced = [line for line in script.splitlines() if "--otlp-traces-endpoint" in line]
-    assert len(traced) == 1
-    assert "--port 8001" in traced[0]  # the prefill tier, on the collector's node
+    assert len(traced) == 2
+    assert all("http://${GYM_OTEL_COLLECTOR_HOST}:${GYM_OTEL_HTTP_PORT}/v1/traces" in line for line in traced)
+    assert "--port 8001" in traced[0] and "--port 8002" in traced[1]
 
 
 def test_script_leaves_the_driver_alone_when_disabled():
@@ -1366,7 +1380,7 @@ def _engine_rollout_id_statements(doc):
 
 
 def test_collector_copies_the_rollout_id_out_of_the_engine_request_id_when_vllm_traces_are_on():
-    doc = _rendered(_config(otel={"vllm_traces": True}))
+    doc = _rendered(_config(otel={"traces": True}))
     copy, trim, write, regex, replacement = _engine_rollout_id_statements(doc)
     # Derived in the span-local cache; the attribute is written only while absent, so an id the span
     # already carries is never touched, whatever its value (see the collector round trip in the PR).

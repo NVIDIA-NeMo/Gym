@@ -38,12 +38,15 @@ attribute and silently drops payloads without it while still answering 200.
 import getpass
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 from nemo_gym.orchestration.api import SubmitConfig
-from nemo_gym.orchestration.services import BaseModelServiceConfig
+from nemo_gym.orchestration.plan import DRIVER_COMPONENT, CollectorRef, Plan, RequestIdSource
+from nemo_gym.orchestration.service_refs import service_host_env_var
+from nemo_gym.orchestration.services import DeclarativeServiceConfig, component_step_name, walk_components
 from nemo_gym.telemetry.endpoints import ROLLOUT_ID_ATTRIBUTE
 
 
@@ -98,31 +101,6 @@ def driver_telemetry_env(gym_job_id: str, span_groups: str, *, logs: bool = True
     }
 
 
-VLLM_TRACES_FLAG = "--otlp-traces-endpoint"
-
-
-def vllm_traces_flag(host: str = "localhost") -> str:
-    """The `vllm serve` flag that sends one span per request to the collector's OTLP/HTTP receiver.
-
-    The port is the job's shell variable: the shell that runs the command expands it, and the Ray Serve gateway,
-    which gets the flag inside quotes, expands it itself."""
-    return f"{VLLM_TRACES_FLAG} http://{host}:${{{COLLECTOR_HTTP_PORT_ENV}}}/v1/traces"
-
-
-def vllm_traces_env(component: str, service_name: str) -> dict[str, str]:
-    """Environment for a traced vLLM service.
-
-    vLLM picks the exporter by `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` and defaults to gRPC, so the
-    protocol has to match the HTTP endpoint in the flag. vLLM sets no `service.name` of its own; the
-    collector copies the one given here into `service.name.override`, so the spans carry the same
-    display identity as the service's scraped metrics (`<component>/<service>`).
-    """
-    return {
-        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
-        "OTEL_SERVICE_NAME": f"{component}/{service_name}",
-    }
-
-
 # Seconds the collector keeps running after the driver exits, so one more scrape sees the final
 # counters before it is asked to flush and stop.
 FINAL_SCRAPE_GRACE_SECONDS = 20
@@ -130,13 +108,72 @@ FINAL_SCRAPE_GRACE_SECONDS = 20
 SHUTDOWN_WAIT_SECONDS = 120
 
 
-def scrape_targets(config: SubmitConfig) -> dict[str, int]:
-    """Service name to serving port for every service that exposes a model (and so `/metrics`)."""
-    return {
-        name: service.port
-        for name, service in config.deployed_services.items()
-        if isinstance(service, BaseModelServiceConfig)
-    }
+@dataclass(frozen=True)
+class ScrapeTarget:
+    """One component the collector pulls metrics from."""
+
+    # The component's step name: the `gym_service` label and the display identity of its series.
+    service: str
+    # The component's path: the `gym_component` label.
+    component: str
+    # `localhost` on the collector's own node, otherwise the collector's expansion of the component's host variable.
+    host: str
+    port: int
+    path: str
+
+
+def _host_on(node: int, collector_node: int, variable: str) -> str:
+    return "localhost" if node == collector_node else f"${{env:{variable}}}"
+
+
+def scrape_targets(config: SubmitConfig, plan: Plan) -> list[ScrapeTarget]:
+    """The components that declare a metrics endpoint, with where they answer according to the plan."""
+    collector_node = plan.component(DRIVER_COMPONENT).nodes[0]
+    targets = []
+    for name, service in config.services.items():
+        if isinstance(service, DeclarativeServiceConfig):
+            continue
+        for path, part in walk_components(name, service):
+            endpoint = part.metrics_endpoint()
+            if endpoint is None:
+                continue
+            planned = plan.component(path)
+            targets.append(
+                ScrapeTarget(
+                    service=component_step_name(path),
+                    component=path,
+                    host=_host_on(planned.nodes[0], collector_node, service_host_env_var(path)),
+                    port=planned.ports[endpoint.port_field],
+                    path=endpoint.path,
+                )
+            )
+    return targets
+
+
+def collector_host_variables(config: SubmitConfig, plan: Plan) -> list[str]:
+    """The variables the collector's YAML expands (`${env:...}`) for hosts on other nodes than its own, so its step
+    can list them in its environment."""
+    collector_node = plan.component(DRIVER_COMPONENT).nodes[0]
+    nodes = sorted({node for component in plan.components for node in component.nodes})
+    found = [target.host[len("${env:") : -1] for target in scrape_targets(config, plan) if target.host != "localhost"]
+    if config.otel.gpu_metrics_port is not None or config.otel.node_metrics_port is not None:
+        found += [f"GYM_NODE_{node}" for node in nodes if node != collector_node]
+    return list(dict.fromkeys(found))
+
+
+def request_id_sources(config: SubmitConfig, plan: Plan) -> list[RequestIdSource]:
+    """The distinct ways the traced services' spans carry the rollout id, for the collector's transforms."""
+    if not (otel_active(config) and config.otel.traces):
+        return []
+    found: dict[RequestIdSource, None] = {}
+    for name, service in config.services.items():
+        if isinstance(service, DeclarativeServiceConfig):
+            continue
+        for _, part in walk_components(name, service):
+            injection = part.trace_injection(CollectorRef(host="localhost", port=OTLP_HTTP_PORT), "")
+            if injection is not None and injection.request_id is not None:
+                found[injection.request_id] = None
+    return list(found)
 
 
 def otel_active(config: SubmitConfig) -> bool:
@@ -196,6 +233,14 @@ def _policy_model_name(config: SubmitConfig, benchmark_name: str) -> str | None:
     return config.services[name].accessors(name).model if name in config.services else None
 
 
+def _collector_plan(config: SubmitConfig) -> Plan:
+    from nemo_gym.orchestration.api import SlurmComputeConfig
+    from nemo_gym.orchestration.planner import plan_kubernetes, plan_slurm
+
+    compute = next(iter(config.compute.values()))
+    return plan_slurm(config, compute) if isinstance(compute, SlurmComputeConfig) else plan_kubernetes(config)
+
+
 def render_collector_config(
     config: SubmitConfig,
     benchmark_name: str,
@@ -203,6 +248,7 @@ def render_collector_config(
     *,
     node_local: bool = True,
     job_ports: bool = True,
+    plan: Plan | None = None,
 ) -> str:
     """The collector's YAML for one benchmark job.
 
@@ -215,6 +261,9 @@ def render_collector_config(
     the fixed ports and the default health answer that a job.sh from before the per-job ports expects.
     """
     obs = config.otel
+    plan = plan if plan is not None else _collector_plan(config)
+    collector_node = plan.component(DRIVER_COMPONENT).nodes[0]
+    nodes = sorted({node for component in plan.components for node in component.nodes}) or [collector_node]
     health_check: dict[str, dict[str, str]] = {}
     if job_ports:
         grpc_port, http_port, health_port = (
@@ -231,11 +280,17 @@ def render_collector_config(
     # The job name is what scraped data carries as `service.name`, and so becomes its display identity.
     scrape_configs = [
         {
-            "job_name": f"{obs.component}/{name}",
+            "job_name": f"{obs.component}/{target.service}",
             "scrape_interval": interval,
-            "static_configs": [{"targets": [f"localhost:{port}"], "labels": {"gym_service": name}}],
+            **({"metrics_path": target.path} if target.path != "/metrics" else {}),
+            "static_configs": [
+                {
+                    "targets": [f"{target.host}:{target.port}"],
+                    "labels": {"gym_service": target.service, "gym_component": target.component},
+                }
+            ],
         }
-        for name, port in scrape_targets(config).items()
+        for target in scrape_targets(config, plan)
     ]
     # Node exporters keep their conventional job names so the standard DCGM / node_exporter
     # dashboards' queries apply unchanged; DCGM already labels every sample with `hpc_job`.
@@ -245,7 +300,10 @@ def render_collector_config(
                 {
                     "job_name": job_name,
                     "scrape_interval": interval,
-                    "static_configs": [{"targets": [f"localhost:{port}"]}],
+                    # One target per node of the allocation: each runs its own exporters.
+                    "static_configs": [
+                        {"targets": [f"{_host_on(node, collector_node, f'GYM_NODE_{node}')}:{port}" for node in nodes]}
+                    ],
                 }
             )
     # Each producer's own `service.name` survives as the display identity before `resource` overwrites it.
@@ -270,29 +328,32 @@ def render_collector_config(
         ]
     }
 
-    # vLLM records Gym's `X-Request-Id: <rollout id>-<8 hex>` as `gen_ai.request.id` (prefixed `chatcmpl-`), the
-    # only place the engine span names its rollout. Aggregators group on whole attributes, so copy it into the
-    # key every other Gym span uses. Request ids that are not Gym's (a plain uuid) do not match.
-    gym_engine_request_id = "^(?:chatcmpl-)?(.+)-[0-9a-f]{8}$$"
-    engine_rollout_id = {
-        "trace_statements": [
-            {
-                "context": "span",
-                "statements": [
-                    # Derive in the span-local cache, write only while absent: the pinned collector has no converter
-                    # form of `replace_pattern`, and an id the span already carries must stay as it is.
-                    'set(cache["engine_rollout_id"], attributes["gen_ai.request.id"]) '
-                    f'where name == "llm_request" and attributes["{ROLLOUT_ID_ATTRIBUTE}"] == nil '
-                    'and attributes["gen_ai.request.id"] != nil '
-                    f'and IsMatch(attributes["gen_ai.request.id"], "{gym_engine_request_id}")',
-                    f'replace_pattern(cache["engine_rollout_id"], "{gym_engine_request_id}", "$${{1}}") '
-                    'where cache["engine_rollout_id"] != nil',
-                    f'set(attributes["{ROLLOUT_ID_ATTRIBUTE}"], cache["engine_rollout_id"]) '
-                    f'where attributes["{ROLLOUT_ID_ATTRIBUTE}"] == nil and cache["engine_rollout_id"] != nil',
-                ],
-            }
-        ]
-    }
+    # Aggregators group on whole attributes, so an engine span's request id is copied into the key every other Gym
+    # span uses. Each traced engine declares how its spans carry the rollout id; one transform per distinct
+    # declaration. Request ids that are not Gym's (a plain uuid) do not match.
+    engine_transforms = {}
+    for index, source in enumerate(request_id_sources(config, plan)):
+        pattern = source.pattern.replace("$", "$$")
+        name = "transform/engine_rollout_id" + (f"_{index + 1}" if index else "")
+        engine_transforms[name] = {
+            "trace_statements": [
+                {
+                    "context": "span",
+                    "statements": [
+                        # Derive in the span-local cache, write only while absent: the pinned collector has no
+                        # converter form of `replace_pattern`, and an id the span already carries must stay as is.
+                        f'set(cache["engine_rollout_id"], attributes["{source.attribute}"]) '
+                        f'where name == "{source.span_name}" and attributes["{ROLLOUT_ID_ATTRIBUTE}"] == nil '
+                        f'and attributes["{source.attribute}"] != nil '
+                        f'and IsMatch(attributes["{source.attribute}"], "{pattern}")',
+                        f'replace_pattern(cache["engine_rollout_id"], "{pattern}", "$${{1}}") '
+                        'where cache["engine_rollout_id"] != nil',
+                        f'set(attributes["{ROLLOUT_ID_ATTRIBUTE}"], cache["engine_rollout_id"]) '
+                        f'where attributes["{ROLLOUT_ID_ATTRIBUTE}"] == nil and cache["engine_rollout_id"] != nil',
+                    ],
+                }
+            ]
+        }
 
     attributes = [
         *([("service.name", obs.service_name, "upsert")] if obs.service_name is not None else []),
@@ -325,7 +386,7 @@ def render_collector_config(
     local_receivers = (["prometheus"] if scrape_configs else []) + ["otlp"]
     node_filter = _local_node_metrics_filter(config)
     local_filters = [NODE_METRICS_FILTER] if node_filter else []
-    trace_transforms = ["transform/identity"] + (["transform/engine_rollout_id"] if obs.vllm_traces else [])
+    trace_transforms = ["transform/identity", *engine_transforms]
     doc = {
         "extensions": {"health_check": {"endpoint": f"0.0.0.0:{health_port}", **health_check}},
         "connectors": {"span_metrics": span_metrics},
@@ -344,7 +405,7 @@ def render_collector_config(
             "resource/local": {"attributes": resource_actions},
             "transform/identity": identity,
             "transform/metric_names": rename_colon_metrics,
-            **({"transform/engine_rollout_id": engine_rollout_id} if obs.vllm_traces else {}),
+            **engine_transforms,
             **({NODE_METRICS_FILTER: node_filter} if node_filter else {}),
         },
         "exporters": {

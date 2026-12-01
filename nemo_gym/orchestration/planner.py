@@ -29,7 +29,7 @@ from nemo_gym.orchestration.executors.otel import (
     OTLP_HTTP_PORT,
     otel_active,
 )
-from nemo_gym.orchestration.plan import Plan, PlannedComponent
+from nemo_gym.orchestration.plan import DRIVER_COMPONENT, Plan, PlannedComponent
 from nemo_gym.orchestration.services import (
     RayServiceConfig,
     VllmPDServiceConfig,
@@ -38,9 +38,6 @@ from nemo_gym.orchestration.services import (
     effective_ray_serve,
     walk_components,
 )
-
-
-DRIVER_COMPONENT = "driver"
 
 
 def pool_offsets(compute: SlurmComputeConfig) -> dict[str, tuple[int, int]]:

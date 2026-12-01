@@ -178,7 +178,7 @@ _gym_reconcile_requeue() {
     _prev_state=REQUEUED
     _gym_exit_code=""
     export GYM_CHAIN_ACCOUNTING="$_gym_requeue_rows"
-    _output=$(env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 --no-container-mount-home --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 bash -c '
+    _output=$(env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 --no-container-mount-home --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 bash -c '
     set -euo pipefail
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
@@ -605,7 +605,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             printf '; the chain does not retry it'
         }
         exec 9>&2 2>"$_gym_admission_err"
-        _gym_admission_output=$(env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 --no-container-mount-home --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 bash -c '
+        _gym_admission_output=$(env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 --no-container-mount-home --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 bash -c '
     set -euo pipefail
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
@@ -810,9 +810,71 @@ echo "[gym]   driver: nodes ${gym_nodes[0]}"
 echo "[gym]   otel_collector: nodes ${gym_nodes[0]}"
 export GYM_POOL_COMPUTE_NODES="$(IFS=,; echo "${gym_nodes[*]:0:2}")"
 
-# service: otel_collector
-env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=myaccount --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/gpqa/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/gpqa/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
-OTEL_COLLECTOR_PID=$!
+# Telemetry collector for this job, on ports of its own: another job on the node may hold the ports a fixed choice
+# would take. A collector config from a launcher that predates the per-job ports listens on the fixed ones.
+gym_otel_pick_ports() {
+    if grep -qF -- '${env:GYM_OTEL_HEALTH_PORT}' /jobs/gpqa/otel/collector.yaml; then
+        GYM_OTEL_PORT_BASE=$(bash -c 'slots=$(( (5599 - 4320 + 1) / 3 ))
+used=
+if [ -r /proc/net/tcp ]; then
+    while read -r _ address _; do used="$used $((16#${address##*:}))"; done \
+        < <(tail -q -n +2 /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+fi
+for attempt in $(seq 0 49); do
+    base=$(( 4320 + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
+    free=1
+    for port in $base $((base + 1)) $((base + 2)); do
+        case " 6379 8000 8265 9100 9400 13345 $1 $used " in *" $port "*) free=0; break ;; esac
+        if [ ! -r /proc/net/tcp ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; break; fi
+    done
+    if [ $free -eq 1 ]; then echo $base; exit 0; fi
+done
+exit 1' gym-otel-ports "$GYM_OTEL_TRIED") || GYM_OTEL_PORT_BASE=
+        GYM_OTEL_OWNER="Gym telemetry collector of Slurm job $SLURM_JOB_ID"
+    else
+        GYM_OTEL_PORT_BASE=4317 GYM_OTEL_OWNER=
+    fi
+    if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+        echo "ERROR: no free telemetry collector ports in 4320-5599 on the collector's node." >&2
+        exit 1
+    fi
+    export GYM_OTEL_GRPC_PORT=$GYM_OTEL_PORT_BASE GYM_OTEL_HTTP_PORT=$((GYM_OTEL_PORT_BASE + 1)) GYM_OTEL_HEALTH_PORT=$((GYM_OTEL_PORT_BASE + 2))
+    export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"
+    echo "Telemetry collector ports: OTLP gRPC $GYM_OTEL_GRPC_PORT, OTLP HTTP $GYM_OTEL_HTTP_PORT, health $GYM_OTEL_HEALTH_PORT"
+}
+# It counts as started once its health check answers with this job's id, so another job's collector on the same ports
+# never passes for it. A start that cannot bind its ports is repeated on others, before any step that sends to them.
+GYM_OTEL_TRIED=
+for _start in $(seq 1 5); do
+    gym_otel_pick_ports
+    # service: otel_collector
+    env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} GYM_NODE_1=${GYM_NODE_1} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=myaccount --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/gpqa/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/gpqa/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
+    OTEL_COLLECTOR_PID=$!
+    echo "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}..."
+    GYM_OTEL_STATE=timeout
+    for _i in $(seq 1 300); do
+        # Its own step first: another job's collector may answer on these ports while this one could not bind them.
+        if ! kill -0 $OTEL_COLLECTOR_PID 2>/dev/null; then
+            GYM_OTEL_STATE=exited
+            break
+        fi
+        if GYM_OTEL_BODY=$(curl -sf "http://localhost:${GYM_OTEL_HEALTH_PORT}/" 2>/dev/null) \
+            && { [ -z "$GYM_OTEL_OWNER" ] || [ "$GYM_OTEL_BODY" = "$GYM_OTEL_OWNER" ]; }; then
+            GYM_OTEL_STATE=ready
+            break
+        fi
+        sleep 1
+    done
+    if [ $GYM_OTEL_STATE != exited ] || [ -z "$GYM_OTEL_OWNER" ]; then break; fi
+    echo "  otel_collector exited on ports $GYM_OTEL_PORT_BASE-$((GYM_OTEL_PORT_BASE + 2)). The end of its log:"
+    tail -n 3 logs/otel_collector-$SLURM_JOB_ID.log 2>/dev/null | sed 's/^/    /'
+    GYM_OTEL_TRIED="$GYM_OTEL_TRIED $GYM_OTEL_PORT_BASE"
+done
+case $GYM_OTEL_STATE in
+ready) echo "  otel_collector ready." ;;
+exited) echo "  otel_collector died during startup."; exit 1 ;;
+*) echo "ERROR: otel_collector did not become healthy after 300 seconds."; exit 1 ;;
+esac
 
 # service: vllm_model
 srun --overlap --nodes=2 --ntasks=2 --no-container-mount-home --container-mounts=/lustre/datasets:/data --container-image=vllm/vllm-openai:v0.9.0 --kill-on-bad-exit=1 --wait=1 --account=myaccount --output=logs/vllm_model-$SLURM_JOB_ID.log bash -lc '
@@ -823,27 +885,6 @@ srun --overlap --nodes=2 --ntasks=2 --no-container-mount-home --container-mounts
     fi
 ' &
 VLLM_MODEL_PID=$!
-
-# Wait for otel_collector (try multiple health endpoints)
-echo "Waiting for otel_collector at http://localhost:4319..."
-OTEL_COLLECTOR_READY=0
-for _i in $(seq 1 60); do
-    if curl -sf "http://localhost:4319/" > /dev/null 2>&1; then
-        echo "  otel_collector ready."
-        OTEL_COLLECTOR_READY=1
-        break
-    fi
-    if [ -n "${OTEL_COLLECTOR_PID:-}" ] && ! kill -0 $OTEL_COLLECTOR_PID 2>/dev/null; then
-        echo "  otel_collector died during startup."
-        exit 1
-    fi
-    sleep 5
-done
-if [ $OTEL_COLLECTOR_READY -eq 0 ]; then
-    echo "ERROR: otel_collector did not become healthy after 60 attempts."
-    exit 1
-fi
-
 
 # Wait for vllm_model (try multiple health endpoints)
 echo "Waiting for vllm_model at http://localhost:8000..."
@@ -886,7 +927,7 @@ GYM_CMD=(
     +resume_from_cache=True
 )
 if [ "${_gym_resubmit:-${GYM_RESUBMIT:-}}" = 1 ]; then if [ "${_gym_keep_budget:-${GYM_RESUBMIT_KEEP_BUDGET:-}}" = 1 ]; then GYM_CMD+=(++resume_from_cache=True); else GYM_CMD+=(++resubmit=True ++resume_from_cache=True); fi; fi
-env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_DRIVER_FAILURE_FILE=/jobs/gpqa/.gym_driver_failure."$SLURM_JOB_ID" srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 --output=logs/driver-$SLURM_JOB_ID.log bash -c '
+env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/gpqa GYM_DRIVER_FAILURE_FILE=/jobs/gpqa/.gym_driver_failure."$SLURM_JOB_ID" srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/gpqa:/jobs/gpqa --account=myaccount --container-image=python:3.13 --output=logs/driver-$SLURM_JOB_ID.log bash -c '
     set -euo pipefail
     trap '"'"'_gym_rc=$?; if (( _gym_rc > 0 && _gym_rc <= 128 )) && [[ -n "${GYM_DRIVER_FAILURE_FILE:-}" ]]; then echo driver_install_failed > "$GYM_DRIVER_FAILURE_FILE"; fi'"'"' EXIT
     curl -LsSf https://astral.sh/uv/install.sh | sh

@@ -18,7 +18,13 @@ The models here depend on nothing else in `nemo_gym.orchestration`, so the job r
 importing the planner that computes it.
 """
 
+from dataclasses import dataclass, field
+
 from pydantic import BaseModel, ConfigDict, Field
+
+
+# The path of the driver in a plan.
+DRIVER_COMPONENT = "driver"
 
 
 class ResourceRequest(BaseModel):
@@ -128,3 +134,43 @@ class LaunchSpec(BaseModel):
     processes: list[Process]
     ports: dict[str, int] = {}
     health: HealthTarget | None = None
+
+
+@dataclass(frozen=True)
+class MetricsEndpoint:
+    """Where a component serves Prometheus metrics, which the collector pulls. A service type declares it; the
+    default is none, so a front, Ray or a hosted model is not scraped."""
+
+    # The name of one of the service's port fields.
+    port_field: str = "port"
+    path: str = "/metrics"
+
+
+@dataclass(frozen=True)
+class CollectorRef:
+    """Where a service pushes traces: the job-level collector's host and its OTLP HTTP port, each a shell expansion
+    the job script resolves, since the port is the job's own."""
+
+    host: str
+    port: int | str
+
+
+@dataclass(frozen=True)
+class RequestIdSource:
+    """How the collector finds the rollout id in an engine's spans: select the spans, read the attribute that holds
+    the request id, and extract the id with the pattern (its first group)."""
+
+    span_name: str
+    attribute: str
+    pattern: str
+
+
+@dataclass(frozen=True)
+class TraceInjection:
+    """What a service needs to send its traces to the collector, merged into its launch."""
+
+    # Appended to the service's own launch arguments.
+    extra_args: str
+    # Merged into the step's environment; the service's own env wins.
+    env: dict[str, str] = field(default_factory=dict)
+    request_id: RequestIdSource | None = None
