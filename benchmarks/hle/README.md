@@ -119,6 +119,12 @@ These text-only presets preserve standard preparation and grading, with the
 Explanation/Answer/Confidence instructions in a single user message and one repeat.
 Keep collection repeats at one.
 
+Results under one taskset are compared as one measurement, so the search presets have their own:
+`hle/opencode_search` and `hle/pi_search` run the catalog entry `hle/tavily_search`
+([`tavily_search/manifest.yaml`](tavily_search/manifest.yaml), whose config is `opencode_search.yaml`), while
+`hle/opencode` and `hle/pi` run `hle`. `gym list benchmarks` lists `opencode_search.yaml` as `hle/tavily_search`;
+`--benchmark hle/opencode_search` still selects it. The deprecated `*_search_legacy_agent` presets keep `hle`.
+
 `hle/opencode` and `hle/opencode_search` run `opencode_agent` through this benchmark's `single_agent_turn_legacy`
 Environment Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image
 built from [`offline_science_image`](../../responses_api_agents/opencode_sandboxed_agent/offline_science_image), which
