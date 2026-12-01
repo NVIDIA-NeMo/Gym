@@ -195,15 +195,13 @@ def _validate_offline(provider_config: dict[str, Any], spec: SandboxSpec) -> Non
     elif name == "e2b":
         allowed = {"template"}
         # An allow_out entry stays reachable under a full deny, and custom_extension_params are deployment-defined.
-        # The provider's default rule, model_only, still reaches the model servers, so the block must ask for
-        # no_network, or switch the rule off (inherit) and deny outbound access itself.
-        rule = create.get("network_rule", "model_only")
-        offline = (
-            (rule == "no_network" or (rule == "inherit" and create.get("allow_internet_access") is False))
-            and not create.get("allowed_hosts")
-            and not create.get("network")
-            and not create.get("custom_extension_params")
+        # allow_internet_access: false denies all egress whatever the rule; without it the block must ask for
+        # no_network, since the default rule, model_only, still reaches the model servers.
+        access = create.get("allow_internet_access")
+        denied = access is False or (
+            access is None and create.get("network_rule") == "no_network" and not create.get("allowed_hosts")
         )
+        offline = denied and not create.get("network") and not create.get("custom_extension_params")
     else:
         allowed = set()
         offline = False

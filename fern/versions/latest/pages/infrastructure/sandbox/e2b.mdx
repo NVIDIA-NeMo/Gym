@@ -69,7 +69,7 @@ sandbox:
       reachable_timeout_s: null
       restore_login_env: false
       secure: true
-      allow_internet_access: true
+      allow_internet_access: null
       network: null
       custom_extension_params: null
       strict_resources: false
@@ -253,14 +253,16 @@ the sandbox envd service requires an access token.
 
 Outbound access is denied by default. A sandbox with no `provider_options.network_policy` of its own
 gets the egress rule `create.network_rule` names, one of the typed rules a server's sandbox block also
-uses, as on OpenSandbox. `model_only`, the default, denies all egress but the hosts of the model servers
-in the run's config and the hosts in `create.allowed_hosts`, so a harness inside the sandbox reaches the
-model. `no_network` and `hosts_only` allow only `create.allowed_hosts`. `inherit` switches the rule off
-and leaves egress to E2B's own `create.allow_internet_access`, which is `true`: set
-`create.network_rule: inherit` for workloads that require unrestricted egress (such as installing
-dependencies at runtime). To allow only specific destinations, list them in `create.allowed_hosts`, or
-pass a per-sandbox `provider_options.network_policy`. A `create.network` of your own, with
-`allow_out`/`deny_out` lists of CIDRs, IPs or hostnames, is used as written in place of the rule. For example, this permits only the listed package registries:
+uses, with the same meaning as on OpenSandbox. `model_only`, the default, denies all egress but the hosts
+of the model servers in the run's config and the hosts in `create.allowed_hosts`, so a harness inside the
+sandbox reaches the model. `no_network` and `hosts_only` allow only `create.allowed_hosts`. `inherit` is
+unrestricted egress, for workloads such as installing dependencies at runtime.
+
+E2B's own `create.allow_internet_access` is unset by default. When a config sets it, it takes priority
+over the rule: `true` is unrestricted egress, and `false` denies all of it, the model servers included.
+To allow only specific destinations, list them in `create.allowed_hosts`, or pass a per-sandbox
+`provider_options.network_policy`. A `create.network` of your own, with `allow_out`/`deny_out` lists of
+CIDRs, IPs or hostnames, is used as written in place of the rule. For example, this permits only the listed package registries:
 
 ```yaml
 create:

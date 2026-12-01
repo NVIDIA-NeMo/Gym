@@ -248,9 +248,10 @@ sandbox envd service with an access token.
 
 Outbound access is denied by default, except to the hosts `create.network_rule` allows: under
 `model_only`, the default, the run's model servers and `create.allowed_hosts`. Set
-`create.network_rule: inherit` for workloads that require unrestricted egress, which leaves egress to
-`create.allow_internet_access` (`true`), or allow specific destinations with `create.allowed_hosts`, a
-`create.network` of your own or a per-sandbox `provider_options.network_policy`.
+`create.network_rule: inherit` for unrestricted egress. `create.allow_internet_access`, unset by default,
+takes priority over the rule when a config sets it: `true` is unrestricted egress and `false` denies all
+of it. To allow specific destinations, use `create.allowed_hosts`, a `create.network` of your own or a
+per-sandbox `provider_options.network_policy`.
 Values in `SandboxSpec.env` are injected into the remote sandbox, so pass only secrets that the
 workload needs. Keep E2B API credentials in the provider connection config or host environment,
 not in `SandboxSpec.env`.

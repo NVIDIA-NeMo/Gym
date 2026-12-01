@@ -1146,8 +1146,7 @@ class TestCreateAndLifecycle:
         hosts_only = {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}
         assert await created(hosts_only) == (False, {"deny_out": deny, "allow_out": ["pypi.org"]})
         assert await created({"network_rule": "no_network"}) == (False, {"deny_out": deny, "allow_out": []})
-        # The rule, not allow_internet_access, decides: the switch applies only where the rule does not.
-        assert await created({"allow_internet_access": True}) == (False, {"deny_out": deny, "allow_out": ["10.0.0.7"]})
+        assert await created({"network_rule": "inherit"}) == (True, None)
 
         # A sandbox's own policy is used as given.
         own = {"defaultAction": "deny", "egress": []}
@@ -1161,16 +1160,25 @@ class TestCreateAndLifecycle:
         assert handle.raw.create_kwargs["allow_internet_access"] is False
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": []}
 
-    async def test_inherit_and_an_operators_own_network_leave_egress_to_the_e2b_settings(self) -> None:
-        inherit = await E2BProvider(create={"template": "base", "network_rule": "inherit"}).create(_spec())
-        assert inherit.raw.create_kwargs["allow_internet_access"] is True
-        assert "network" not in inherit.raw.create_kwargs
+    @pytest.mark.parametrize("rule", [None, "model_only", "no_network", "inherit"])
+    async def test_an_explicit_allow_internet_access_takes_priority_over_the_rule(
+        self, monkeypatch: pytest.MonkeyPatch, rule: str | None
+    ) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
+        rule_setting = {} if rule is None else {"network_rule": rule}
 
-        closed = {"template": "base", "network_rule": "inherit", "allow_internet_access": False}
+        opened = {"template": "base", "allow_internet_access": True, **rule_setting}
+        handle = await E2BProvider(create=opened).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
+        assert "network" not in handle.raw.create_kwargs
+
+        # false denies all egress: the rule's hosts, the model servers included, are not added.
+        closed = {"template": "base", "allow_internet_access": False, **rule_setting}
         handle = await E2BProvider(create=closed).create(_spec())
         assert handle.raw.create_kwargs["allow_internet_access"] is False
         assert "network" not in handle.raw.create_kwargs
 
+    async def test_an_operators_own_network_is_used_as_written_in_place_of_the_rule(self) -> None:
         handle = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
         assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert handle.raw.create_kwargs["network"] == _NETWORK
@@ -1725,8 +1733,7 @@ def test_invalid_network_config_is_rejected(create: dict[str, object], message: 
         ("connection", {"request_timeout_s": float("nan")}, "connection.request_timeout_s must be >= 0"),
         ("create", {"timeout_s": 0}, "create.timeout_s must be > 0"),
         ("create", {"timeout_s": float("inf")}, "create.timeout_s must be > 0"),
-        ("create", {"allow_internet_access": "false"}, "create.allow_internet_access must be a boolean"),
-        ("create", {"allow_internet_access": None}, "create.allow_internet_access must be a boolean"),
+        ("create", {"allow_internet_access": "false"}, "create.allow_internet_access must be a boolean or None"),
         ("exec", {"default_timeout_s": -1}, "exec.default_timeout_s must be >= 0"),
         ("exec", {"request_timeout_s": -1}, "exec.request_timeout_s must be >= 0"),
         ("exec", {"reconnect_attempts": -1}, "exec.reconnect_attempts must be >= 0"),
@@ -2936,7 +2943,7 @@ def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.Mon
     # An unknown or misspelt key fails here, not when a job starts.
     provider = E2BProvider(**config["sandbox"]["e2b"])
     assert (provider._create.network_rule, provider._create.allowed_hosts) == ("model_only", ())
-    assert provider._create.allow_internet_access is True
+    assert provider._create.allow_internet_access is None
     if name == "agentenv.yaml":
         assert provider._create.renew_ttl_s == 1200.0 and provider._create.reachable_timeout_s == 120.0
         assert provider._create.timeout_s == 10800.0 and provider._create.auto_resume is False
