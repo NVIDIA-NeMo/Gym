@@ -11,4 +11,5 @@ use a file set `egress_allow_list` (see the sandbox best-practices page).
 | `terminal_bench_4.yaml` | Terminal-Bench 4 (`terminal_bench_4`) |
 | `sweep_lite.yaml`, `agents_last_exam.yaml`, `posttrainbench.yaml`, `programbench.yaml` | Not in Gym yet |
 
-The lists leave out the model server and the package mirror; pass them as `egress_extra_hosts`.
+The lists leave out the model server and the package mirror; name the model server in `sandbox_model_server` and
+pass the mirror in `egress_extra_hosts`.

@@ -21,7 +21,8 @@ import yaml
 from pydantic import Field, PositiveFloat, PositiveInt, model_validator
 
 from nemo_gym import PARENT_DIR
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.client import get_server_url
+from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.sandbox import (
     PLACEMENT_GROUP_KEY,
     AsyncSandbox,
@@ -117,11 +118,15 @@ class EnvironmentConfig(Settings):
     # environment's generated Compose YAML: mappings merge and a null value removes the setting.
     compose_service_overrides: dict[str, dict[str, dict[str, Any]]] = Field(default_factory=dict)
     # Per-task egress allow-list file (e.g. benchmarks/egress_allow_lists/terminal_bench_4.yaml). When set, each
-    # task's sandbox reaches only that task's hosts plus egress_extra_hosts (the model server, the package mirror);
-    # a separate verifier reaches only the task's grading hosts. A task's ``network_mode = "no-network"``, an
-    # explicit sandbox_provider_options.network_policy and a local Docker provider keep their own network.
+    # task's sandbox reaches only that task's hosts plus egress_extra_hosts (such as the package mirror); a separate
+    # verifier reaches only the task's grading hosts. A task's ``network_mode = "no-network"``, an explicit
+    # sandbox_provider_options.network_policy and a local Docker provider keep their own network.
     egress_allow_list: str | None = None
     egress_extra_hosts: list[str] = Field(default_factory=list)
+    # The model server an agent inside the sandbox calls. Its host is added to the egress policy of the agent's
+    # sandbox, never a separate verifier's, so it needs a host the sandbox can reach (use_absolute_ip=true). Without
+    # egress_allow_list the agent's sandbox reaches only this host and egress_extra_hosts.
+    sandbox_model_server: ModelServerRef | None = None
     sandbox_ttl_s: float = Field(gt=0)
     sandbox_ready_timeout_s: float = Field(gt=0)
     default_exec_timeout_s: float = Field(gt=0)
@@ -310,13 +315,16 @@ class Environment:
             options["run_args"] = [*([run_args] if isinstance(run_args, str) else run_args), "--network", "none"]
         elif settings.network_mode == "no-network":
             options["network_policy"] = {"defaultAction": "deny", "egress": []}
-        elif config.egress_allow_list and "network_policy" not in options and "docker" not in self.provider_config:
-            options["network_policy"] = task_egress_policy(
-                _egress_allow_list(config.egress_allow_list),
-                self.task.name,
-                grading=self.verifier,
-                extra_hosts=config.egress_extra_hosts,
-            )
+        elif "network_policy" not in options and "docker" not in self.provider_config:
+            model_server = None if self.verifier else config.sandbox_model_server
+            if config.egress_allow_list or model_server:
+                options["network_policy"] = task_egress_policy(
+                    _egress_allow_list(config.egress_allow_list) if config.egress_allow_list else None,
+                    self.task.name,
+                    grading=self.verifier,
+                    extra_hosts=config.egress_extra_hosts,
+                    server_urls=[get_server_url(model_server.name)] if model_server else (),
+                )
         resources = SandboxResources(
             cpu=settings.cpus,
             memory_mib=settings.memory_mb,

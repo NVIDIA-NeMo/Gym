@@ -928,3 +928,51 @@ async def test_create_sandbox_applies_the_tasks_egress_allow_list(monkeypatch, t
     }
     unlisted = (await spec_for("terminal-bench/other")).provider_options["network_policy"]
     assert {rule["target"] for rule in unlisted["egress"]} == {"github.com", "*.github.com", "model.internal"}
+
+
+async def test_create_sandbox_allows_the_sandbox_model_servers_host(monkeypatch, tmp_path: Path) -> None:
+    sandbox = AsyncMock()
+    sandbox.start_with_setup = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
+    monkeypatch.setattr(terminal_bench_app, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(terminal_bench_app, "resolve_provider_config", lambda *_: MagicMock())
+    monkeypatch.setattr(terminal_bench_app, "resolve_provider_metadata", lambda *_: {})
+    urls = {"policy_model": "http://10.0.0.7:8000"}
+    monkeypatch.setattr(terminal_bench_app, "get_server_url", urls.__getitem__)
+
+    async def policy_for(**config):
+        server = TerminalBench21ResourcesServer(
+            config=TerminalBench21ResourcesServerConfig(
+                sandbox_provider="test",
+                sandbox_model_server={"type": "responses_api_models", "name": "policy_model"},
+                host="",
+                port=0,
+                entrypoint="",
+                name="terminal_bench_2_1_resources_server",
+                **config,
+            ),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        await server._create_sandbox(
+            TerminalBench21SeedSessionRequest(
+                task_name="terminal-bench/test-task", docker_image="image:latest", task_folder=str(tmp_path)
+            )
+        )
+        return sandbox.start_with_setup.call_args.args[0].provider_options["network_policy"]
+
+    # Without an allow-list the sandbox reaches the model server and nothing else.
+    policy = await policy_for(sandbox_config={})
+    assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.7"}]}
+
+    allow_list = tmp_path / "allow.yaml"
+    allow_list.write_text("version: 1\nall_tasks: [files.example.org]\n")
+    policy = await policy_for(sandbox_config={}, egress_allow_list=str(allow_list))
+    assert [rule["target"] for rule in policy["egress"]] == ["10.0.0.7", "files.example.org"]
+
+    explicit = {"defaultAction": "allow"}
+    policy = await policy_for(sandbox_config={"provider_options": {"network_policy": explicit}})
+    assert policy == explicit
+
+    urls["policy_model"] = "http://127.0.0.1:8000"
+    with pytest.raises(ValueError, match="sandbox-reachable host"):
+        await policy_for(sandbox_config={})

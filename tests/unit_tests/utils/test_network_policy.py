@@ -45,6 +45,24 @@ def test_grading_uses_the_grading_section_when_the_file_has_one():
     assert task_egress_policy(without_grading, "build", grading=True) == task_egress_policy(without_grading, "build")
 
 
+def test_server_urls_allow_each_servers_host_with_or_without_an_allow_list():
+    urls = ["http://10.0.0.7:8000/v1"]
+    assert _targets(task_egress_policy(ALLOW_LIST, "unlisted", server_urls=urls)) == [
+        "*.github.com",
+        "10.0.0.7",
+        "github.com",
+    ]
+    assert _targets(task_egress_policy(None, "build", extra_hosts=["mirror.internal"], server_urls=urls)) == [
+        "10.0.0.7",
+        "mirror.internal",
+    ]
+
+
+def test_a_server_the_sandbox_cannot_reach_is_refused():
+    with pytest.raises(ValueError, match="sandbox-reachable host"):
+        task_egress_policy(ALLOW_LIST, "build", server_urls=["http://127.0.0.1:8000"])
+
+
 @pytest.mark.parametrize("content", ["version: 2\n", "- a\n"])
 def test_a_file_that_is_not_a_version_1_allow_list_is_rejected(tmp_path, content):
     path = tmp_path / "allow.yaml"

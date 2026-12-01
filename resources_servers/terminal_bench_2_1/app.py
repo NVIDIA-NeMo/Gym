@@ -23,8 +23,8 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.agents import OutcomeAction, OutcomePolicyConfig, failure_outcome_policy
-from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.client import SESSION_ID_KEY, get_server_url
+from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
     VERIFIER_ERROR,
     EpisodeId,
@@ -124,7 +124,15 @@ class TerminalBench21ResourcesServerConfig(BaseResourcesServerConfig):
     )
     egress_extra_hosts: List[str] = Field(
         default_factory=list,
-        description="Exact hosts every sandbox may reach under egress_allow_list, such as the model server and package mirror.",
+        description="Exact hosts every sandbox may also reach, such as the package mirror.",
+    )
+    sandbox_model_server: Optional[ModelServerRef] = Field(
+        default=None,
+        description=(
+            "The model server an agent inside the sandbox calls. Its host is added to each sandbox's egress policy, "
+            "so it needs a host the sandbox can reach (use_absolute_ip=true). Without egress_allow_list the sandbox "
+            "reaches only this host and egress_extra_hosts."
+        ),
     )
 
     debug: bool = False
@@ -440,9 +448,13 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             verify_request.task_name, sandbox_resources, provider_options
         )
 
-        if self._egress_allow_list is not None and "network_policy" not in provider_options:
+        model_server = self.config.sandbox_model_server
+        if (self._egress_allow_list is not None or model_server) and "network_policy" not in provider_options:
             provider_options["network_policy"] = task_egress_policy(
-                self._egress_allow_list, verify_request.task_name, extra_hosts=self.config.egress_extra_hosts
+                self._egress_allow_list,
+                verify_request.task_name,
+                extra_hosts=self.config.egress_extra_hosts,
+                server_urls=[get_server_url(model_server.name)] if model_server else (),
             )
 
         eval_sandbox_spec = SandboxSpec(

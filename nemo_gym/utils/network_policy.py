@@ -57,14 +57,23 @@ def load_egress_allow_list(path: str | Path) -> dict[str, Any]:
 
 
 def task_egress_policy(
-    allow_list: dict[str, Any], task_name: str, *, grading: bool = False, extra_hosts: Iterable[str] = ()
+    allow_list: dict[str, Any] | None,
+    task_name: str,
+    *,
+    grading: bool = False,
+    extra_hosts: Iterable[str] = (),
+    server_urls: Iterable[str] = (),
 ) -> dict[str, object]:
-    """The egress policy that limits ``task_name`` to its allow-list hosts and ``extra_hosts``.
+    """The egress policy that limits ``task_name`` to its allow-list hosts, ``extra_hosts`` and ``server_urls``.
 
     ``.example.com`` opens ``example.com`` and its subdomains; other hosts, and ``extra_hosts``, are exact. Tasks are
     keyed by the last segment of their name. ``grading`` selects the ``grading`` section when the file has one.
+    ``server_urls`` are servers the sandbox calls, such as the model server: each one's host is allowed, and a host
+    the sandbox cannot reach (loopback) raises ``ValueError``. Without an ``allow_list`` only ``extra_hosts`` and
+    ``server_urls`` are reachable.
     """
+    allow_list = allow_list or {}
     section = allow_list["grading"] if grading and "grading" in allow_list else allow_list
     hosts = [*section.get("all_tasks", ()), *section.get("tasks", {}).get(task_name.rsplit("/", 1)[-1], ())]
     targets = [t for host in hosts for t in ((host[1:], "*" + host) if host.startswith(".") else (host,))]
-    return allowlist_policy([*targets, *extra_hosts])
+    return allowlist_policy([*targets, *extra_hosts, *(reachable_host(url) for url in server_urls)])

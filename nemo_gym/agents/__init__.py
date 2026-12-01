@@ -35,6 +35,8 @@ if TYPE_CHECKING:
         queued_policy_response_timeout,
     )
     from nemo_gym.agents.agent_tools import (
+        SandboxNetworkAccess,
+        restrict_sandbox_network,
         restricted_network_policy,
         sandbox_server_url,
         seed_mcp_servers,
@@ -74,7 +76,6 @@ if TYPE_CHECKING:
         ParkingActivation,
         run_with_checkpoint_pauses,
     )
-    from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
     from nemo_gym.agents.utils.sandbox_session import (
@@ -165,7 +166,7 @@ _PUBLIC_API = {
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
     "SandboxCommand": "utils.sandbox_session",
-    "SandboxNetworkAccess": "utils.sandbox_network",
+    "SandboxNetworkAccess": "agent_tools",
     "SandboxPlatform": "utils.sandbox_python",
     "SandboxPythonRuntime": "utils.sandbox_python",
     "SandboxSession": "utils.sandbox_session",
@@ -191,7 +192,7 @@ _PUBLIC_API = {
     "raises_agent_failure": "testing.failure_assertions",
     "resolve_agent_context_artifact": "utils.agent_context",
     "resolve_agent_timeout": "utils.task_timeout",
-    "restrict_sandbox_network": "utils.sandbox_network",
+    "restrict_sandbox_network": "agent_tools",
     "restricted_network_policy": "agent_tools",
     "run_with_checkpoint_pauses": "utils.run_with_checkpoint_pauses",
     "sandbox_server_url": "agent_tools",

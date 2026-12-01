@@ -205,14 +205,24 @@ sandbox_config:
 Benchmarks whose tasks need the network (package indexes, upstream docs) ship a per-task allow-list under
 `benchmarks/egress_allow_lists/`, built from the hosts each task reached in historical runs. A
 `.example.com` entry opens `example.com` and every subdomain. Point a server's `egress_allow_list` at the file and
-each task's sandbox then reaches only its own hosts, plus the exact hosts in `egress_extra_hosts`. Add the model
-server and package mirror there when the agent runs inside the sandbox, because the lists leave those out.
+each task's sandbox then reaches only its own hosts, plus the exact hosts in `egress_extra_hosts`. The lists leave
+out the model server and the package mirror. When the agent runs inside the sandbox, name the model server it calls
+in `sandbox_model_server` and Gym allows that server's host for the agent's sandbox; the server must advertise a
+host the sandbox can reach (`use_absolute_ip=true`). Add the package mirror to `egress_extra_hosts`.
+
+```yaml
+egress_allow_list: benchmarks/egress_allow_lists/terminal_bench_2_1.yaml
+egress_extra_hosts: [pypi-mirror.example.com]
+sandbox_model_server:
+  type: responses_api_models
+  name: policy_model
+```
 
 | Benchmark | Egress | Setting |
 |-----------|--------|---------|
-| Terminal-Bench 2.1 | per-task allow-list | `terminal_bench_2_1` resources server, `egress_allow_list`, `egress_extra_hosts` |
-| Terminal-Bench 4 | per-task allow-list; a separate verifier reaches only its grading hosts | `terminal_bench_4` resources server, `environment.egress_allow_list`, `environment.egress_extra_hosts` |
-| DeepSWE | deny-all, plus the model server | `enforce_agent_no_network` |
+| Terminal-Bench 2.1 | per-task allow-list | `terminal_bench_2_1` resources server: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
+| Terminal-Bench 4 | per-task allow-list; a separate verifier reaches only its grading hosts | `terminal_bench_4` resources server, under `environment`: `egress_allow_list`, `egress_extra_hosts`, `sandbox_model_server` |
+| DeepSWE | deny-all, plus the model server | `enforce_agent_no_network`, `sandbox_model_server` |
 | AutomationBench | none needed (no sandbox) | |
 | SWEep, Agent's Last Exam, PosttrainBench, ProgramBench | lists vendored for when those benchmarks land | |
 

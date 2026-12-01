@@ -16,11 +16,13 @@ benchmark:
         - opencode_agent
         - openclaw_agent
         - nooa_agent
-      # Each task's sandbox reaches only the hosts its entry of this per-task allow-list names. Add the model
-      # server's host (and your package mirror) to egress_extra_hosts when the agent runs inside the sandbox;
-      # set egress_allow_list to null to leave the provider's default egress policy.
+      # Each task's sandbox reaches only the hosts its entry of this per-task allow-list names; set
+      # egress_allow_list to null to leave the provider's default egress policy. When the agent runs inside the
+      # sandbox, name the model server it calls in sandbox_model_server (type: responses_api_models, name: ...)
+      # so its host is allowed too, and add your package mirror to egress_extra_hosts.
       egress_allow_list: benchmarks/egress_allow_lists/terminal_bench_2_1.yaml
       egress_extra_hosts: []
+      sandbox_model_server: null
       sandbox_config:
         # Leave 600s after the run's 30,000s episode deadline for bounded cleanup.
         # Each verifier command retains the Resources server's 1,800s timeout.

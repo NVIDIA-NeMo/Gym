@@ -217,3 +217,25 @@ def test_an_explicit_network_policy_or_no_network_beats_the_egress_allow_list(tm
         tmp_path, monkeypatch, config=config, task_config={"environment": {"network_mode": "no-network"}}
     )
     assert env.build_spec().provider_options["network_policy"] == explicit
+
+
+@pytest.mark.parametrize("allow_list", [True, False], ids=["with-allow-list", "model-server-only"])
+def test_the_sandbox_model_servers_host_is_allowed_for_the_agent_and_never_a_separate_verifier(
+    tmp_path, monkeypatch, allow_list
+):
+    monkeypatch.setattr(module, "get_server_url", {"policy_model": "http://10.0.0.7:8000"}.__getitem__)
+    config = {"sandbox_model_server": {"type": "responses_api_models", "name": "policy_model"}}
+    if allow_list:
+        config["egress_allow_list"] = _allow_list(tmp_path)
+
+    agent, *_ = make_environment(tmp_path, monkeypatch, config=config)
+    targets = {rule["target"] for rule in agent.build_spec().provider_options["network_policy"]["egress"]}
+    hosts = {"github.com", "*.github.com", "pypi.org", "*.pypi.org"} if allow_list else set()
+    assert targets == hosts | {"10.0.0.7"}
+
+    verifier, *_ = make_environment(tmp_path, monkeypatch, verifier=True, config=config)
+    options = verifier.build_spec().provider_options
+    if allow_list:
+        assert {rule["target"] for rule in options["network_policy"]["egress"]} == {"golang.org", "*.golang.org"}
+    else:
+        assert "network_policy" not in options
