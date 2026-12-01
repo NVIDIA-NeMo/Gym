@@ -15,11 +15,11 @@ capabilities:
 - multimodal_input_understanding
 - multimodal_input_understanding/speech_and_audio_understanding
 domains:
-- unknown
-primary_metric: public
+- language_linguistics
+primary_metric: unknown
 requirements:
   gpu: false
-  network: no-network
+  network: public
 reward:
   range:
   - 0.0
