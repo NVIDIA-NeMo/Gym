@@ -239,16 +239,18 @@ async def test_harbor_dependency_step_runs_first_and_a_failed_install_fails_setu
 def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), cancel_s=0.0):
     """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
 
-    The session directory holds the transcript of one session and of one of its subagents. A command that holds a
-    word of ``failing`` ends with exit code 1. One that holds a word of ``slow`` does not end, and takes ``cancel_s``
-    seconds to end when it is cancelled, as a provider that ends its command first does.
+    The session directory holds the transcript of one session and of one of its subagents. A command runs as a
+    process of ``sandbox.processes``, which goes on when the wait for it is cancelled, as with a provider that ends
+    only its client. A command that holds a word of ``failing`` ends with exit code 1. One that holds a word of
+    ``slow`` does not end, and takes ``cancel_s`` seconds to end when it is cancelled, as a provider that ends its
+    command first does.
     """
     session_dir = tmp_path / "session"
     subagents = session_dir / "config" / "projects" / "-app" / "session-1" / "subagents"
     subagents.mkdir(parents=True)
     (subagents.parents[1] / "session-1.jsonl").write_text('{"type":"user"}\n')
     (subagents / "agent-1.jsonl").write_text('{"type":"assistant"}\n')
-    commands = []
+    commands, processes = [], []
 
     async def run(command, **kwargs):
         commands.append(command)
@@ -260,16 +262,19 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), 
                 raise
         if any(word in command for word in failing):
             return result(code=1)
-        completed = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=30)
-        return result(completed.stdout, code=completed.returncode)
+        process = await asyncio.create_subprocess_exec("bash", "-c", command, stdout=subprocess.PIPE)
+        processes.append(process)
+        stdout, _ = await process.communicate()
+        return result(stdout.decode(), code=process.returncode)
 
     async def download(source, target):
         shutil.copyfile(source, target)
 
+    sandbox = SimpleNamespace(exec=run, download=download, processes=processes)
     state = adapter.ClaudeCodeSandboxSession(
         request=seed(),
         runtime="/runtime",
-        session=SimpleNamespace(session_dir=str(session_dir), sandbox=SimpleNamespace(exec=run, download=download)),
+        session=SimpleNamespace(session_dir=str(session_dir), sandbox=sandbox),
         logs_dir=logs_dir,
     )
     files = {"events.jsonl": RESULT + "\n", "stderr.log": "", "runtime.json": '{"hostname":"worker","pid":1}'}
@@ -321,20 +326,23 @@ async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch)
 
 @requires_timeout
 @pytest.mark.asyncio
-async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch):
-    logs = tmp_path / "logs"
-    # A cp that is still running at the limit, and that would write to the logs directory after it.
-    cp = tmp_path / "bin" / "cp"
-    cp.parent.mkdir()
-    cp.write_text(f'#!/bin/sh\nsleep 3\ntouch "{logs}/late"\n')
-    cp.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{cp.parent}{os.pathsep}{os.environ['PATH']}")
-    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs))
+@pytest.mark.parametrize("tool", ["mkdir", "cp"])
+async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool):
+    # A mkdir or a cp that is still running at the limit, and that would write after it.
+    late = tmp_path / "late"
+    slow = tmp_path / "bin" / tool
+    slow.parent.mkdir()
+    slow.write_text(f'#!/bin/sh\nsleep 3\ntouch "{late}"\n')
+    slow.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{slow.parent}{os.pathsep}{os.environ['PATH']}")
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(tmp_path / "logs"))
     monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
     artifacts = await state.collect_artifacts()
     assert artifacts.events == RESULT + "\n" and artifacts.transcripts
-    # The local command returns when it has ended: the copy was ended, and wrote nothing afterwards.
-    assert logs.exists() and not (logs / "late").exists()
+    # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing after its limit.
+    assert "cp -R" in commands[-1] and len(state.session.sandbox.processes) == len(commands)
+    assert all(process.returncode is not None for process in state.session.sandbox.processes)
+    assert not late.exists()
 
 
 @pytest.mark.asyncio

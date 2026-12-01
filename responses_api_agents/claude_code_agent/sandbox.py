@@ -113,6 +113,9 @@ def parse_artifact_observations(
 _COPY_TIMEOUT_S = 120
 # The time kept free after that limit for the copy's command to return, and once more after it for the capture to end.
 _COPY_RESERVE_S = 1.0
+# Copies the directory $1, if it exists, into the directory $2, which it creates. The copy replaces the shell, so that
+# a timeout(1) that signals only the process that it started ends the copy.
+_COPY_SCRIPT = '[ ! -d "$1" ] || { mkdir -p "$2" && exec cp -R "$1"/. "$2"/; }'
 
 
 @dataclass
@@ -233,17 +236,16 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             return
         projects = f"{self.session.session_dir}/config/projects"
         target = f"{self.logs_dir}/sessions/projects"
-        command = (
-            f"if [ -d {quote(projects)} ]; then mkdir -p {quote(target)} && "
-            f"timeout -s KILL {limit} cp -R {quote(projects)}/. {quote(target)}/; fi"
-        )
+        command = f"timeout -s KILL {limit} sh -c {quote(_COPY_SCRIPT)} sh {quote(projects)} {quote(target)}"
         wait = limit + _COPY_RESERVE_S
         copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=wait))
         try:
             async with asyncio.timeout(wait):
                 result = await asyncio.shield(copy)
             if result.return_code != 0 or result.error_type:
-                LOG.warning("Claude Code transcripts not copied: %s", result.stderr or result.stdout)
+                # A copy that timeout(1) ended leaves no message, only the exit status 137.
+                status = result.error_type or f"exit status {result.return_code}"
+                LOG.warning("Claude Code transcripts not copied (%s): %s", status, result.stderr or result.stdout)
         except Exception:
             LOG.exception("Claude Code transcripts not copied")
         finally:
