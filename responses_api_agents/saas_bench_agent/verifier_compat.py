@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Verifier reference: https://github.com/UniPat-AI/SaaS-Bench/blob/bc95ed489aa4fc5bc74b0a227568ccd2d1a39756/tasks/uni-m/Healthcare/healthcare_045/verify.py
+# Original tasks: CC-BY-4.0, SaaS-Bench Authors; pinned local compatibility bytes are identified below.
+# Adaptation: literal exception-control-flow repairs; goals, criteria, weights and scoring are retained.
 """Audited execution repairs for one immutable v1.1 verifier; criteria stay intact."""
 
 import hashlib
