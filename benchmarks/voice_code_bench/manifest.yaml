@@ -9,6 +9,17 @@ modality: audio
 licensing: MIT AND LicenseRef-VoiceCodeBench-Audio
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- pzelasko
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+domains:
+- computer_science
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
