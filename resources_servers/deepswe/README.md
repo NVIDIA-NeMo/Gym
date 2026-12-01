@@ -174,7 +174,7 @@ Build a Node runtime with the harness's own installer on an x86_64 Linux host wi
 benchmark pins and at the path it will have in the sandbox:
 
 ```bash
-bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/nemo-gym-deepswe/pi 0.80.2
+bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/nemo-gym-deepswe/pi 1.5.2
 bash responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/nemo-gym-deepswe/codex 0.144.4
 ```
 
