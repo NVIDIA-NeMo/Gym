@@ -14,7 +14,11 @@ or run-level `token_id_capture.all_agents: true` route those calls through captu
 store and a model backend that returns token IDs (see
 [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
 Token IDs and generation log probabilities reach the Gym capture store when the backend returns them. This was
-checked for one single-turn call without tools; multi-turn tool episodes and compaction calls are not yet validated.
+checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
+OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
+that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
+model-visible history must not reuse the original token prefix. Multi-turn training, resumed sessions, and compaction
+remain unqualified; preserve the captured exchanges to diagnose these differences.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
 
 ## Quick start
@@ -354,13 +358,12 @@ the session's granted MCP catalog. For example, `bash_command` and the original
 name the model emitted. A name shared by multiple tools or already used by a native tool remains
 available through its qualified MCP names.
 
-For OpenClaw 2026.11.5, the plugin also preserves whitespace-only assistant text before tool calls
-and the model's `bash` spelling in subsequent Chat Completions requests. OpenClaw still authorizes
-and executes that call as `exec`. The plugin records completed provider responses within each
-prepared stream and session, then restores these two fields only when replay retains the same
-tool-call IDs, arguments, expected execution names, and visible text. It leaves changed or ambiguous
-calls unchanged. This record is not persisted across CLI restarts; it does not establish capture
-support for resumed sessions or compaction.
+OpenClaw 2026.11.5 drops whitespace-only assistant text before tool calls and executes and replays
+the model's `bash` call as `exec`. The adapter preserves this behavior in subsequent model requests.
+The model server's captured response retains the original sample; the harness transcript and later
+captured requests describe what OpenClaw retained and replayed. These are separate evidence and must
+not be treated as an unchanged token prefix or made equal by altering model requests. The pinned-CLI
+regression compares the adapter with the #5379 provider baseline using actual tool execution.
 
 Sandbox request support is deliberately explicit:
 
