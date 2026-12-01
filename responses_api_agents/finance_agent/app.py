@@ -104,6 +104,10 @@ def _decoded_object(raw: str) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
+def _tool_label(namespace: Optional[str], name: str) -> str:
+    return name if namespace is None else f"{namespace}.{name}"
+
+
 _RETRYABLE_RESOURCES_STATUSES = frozenset({502, 503, 504})
 
 
@@ -336,15 +340,17 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         self,
         output_function_call: NeMoGymResponseFunctionToolCall,
         cookies: Any,
-        declared_tools: List[str],
+        declared_tools: List[Tuple[Optional[str], str]],
     ) -> Tuple[str, Any, Optional[bool]]:
         """Execute one tool call and render failures as tool outputs.
 
-        Only the request's function tools run: the resources server serves its lifecycle endpoints, such
-        as verify and seed_session, at the same paths as its tools.
+        Only the request's function tools run, each named by its namespace and name: the resources server
+        serves its lifecycle endpoints, such as verify and seed_session, at the same paths as its tools.
         """
-        if output_function_call.name not in declared_tools:
-            error = f"Tool '{output_function_call.name}' does not exist. Available tools: {', '.join(declared_tools)}"
+        tool = (output_function_call.namespace or None, output_function_call.name)
+        if tool not in declared_tools:
+            available = ", ".join(_tool_label(*declared) for declared in declared_tools)
+            error = f"Tool '{_tool_label(*tool)}' does not exist. Available tools: {available}"
             tool_output = (
                 error if self.config.tool_error_observation == "error_prefix" else json.dumps({"error": error})
             )
@@ -417,7 +423,13 @@ class FinanceAgent(SimpleResponsesAPIAgent):
 
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
-        declared_tools = [tool["name"] for tool in body.tools if tool.get("type") == "function"]
+        declared_tools = [(None, tool["name"]) for tool in body.tools if tool.get("type") == "function"] + [
+            (tool["name"], function["name"])
+            for tool in body.tools
+            if tool.get("type") == "namespace"
+            for function in tool.get("tools") or []
+            if function.get("type") == "function"
+        ]
 
         new_outputs: List[Any] = []
         tool_call_error_status: dict[str, bool] = {}

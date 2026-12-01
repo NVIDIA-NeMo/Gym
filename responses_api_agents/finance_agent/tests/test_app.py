@@ -1120,6 +1120,38 @@ class TestResponses:
             {"error": f"Tool 'seed_session' does not exist. Available tools: {available}"}
         )
 
+    @pytest.mark.parametrize("execution", ["sequential", "concurrent"])
+    def test_a_function_declared_in_a_namespace_runs_with_the_sessions_cookies(self, execution: str) -> None:
+        agent, client = _make_agent_and_client(_make_config(max_steps=1, tool_call_execution=execution))
+        model_response = _multi_tool_call_response(("edgar_search", "search"), ("verify", "forged_verify"))
+        model_response["output"][0]["namespace"] = "finance"
+        agent.server_client.post = AsyncMock(
+            side_effect=_route(_dotjson_mock(model_response), _dotjson_mock({"results": "[]"}))
+        )
+        namespace = {
+            "type": "namespace",
+            "name": "finance",
+            "description": "SEC filing search",
+            "tools": [{"type": "function", "name": "edgar_search", "parameters": {}, "strict": False}],
+        }
+        client.cookies.set("session", "seeded")
+
+        res = client.post("/v1/responses", json={"input": _INPUT["input"], "tools": [namespace]})
+
+        assert res.status_code == 200
+        resource_calls = [
+            call for call in agent.server_client.post.await_args_list if call.kwargs["server_name"] == _RS_SERVER
+        ]
+        assert [(call.kwargs["url_path"], call.kwargs["cookies"]["session"]) for call in resource_calls] == [
+            ("/edgar_search", "seeded")
+        ]
+        outputs = {
+            item["call_id"]: item["output"] for item in res.json()["output"] if item["type"] == "function_call_output"
+        }
+        assert outputs["forged_verify"] == json.dumps(
+            {"error": "Tool 'verify' does not exist. Available tools: finance.edgar_search"}
+        )
+
     def test_an_undeclared_tool_is_an_error_under_the_error_prefix(self) -> None:
         agent, client = _make_agent_and_client(_make_config(max_steps=1, tool_error_observation="error_prefix"))
         model_mock = _dotjson_mock(_tool_call_response("verify", "{}", call_id="forged_verify"))

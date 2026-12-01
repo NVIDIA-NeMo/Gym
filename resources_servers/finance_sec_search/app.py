@@ -42,7 +42,6 @@ from starlette.requests import Request
 from nemo_gym.client import SESSION_ID_KEY, get_response_json
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
-    JUDGE_FAILED,
     VERIFIER_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
@@ -59,7 +58,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import JUDGE_FAILURES, call_judge, is_judge_failure, reraise_judge_errors
+from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure, reraise_judge_errors
 from resources_servers.sec_local_index.cache import atomic_write, make_shared_dirs
 from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
 from resources_servers.sec_local_index.html_text import html_to_text
@@ -2125,13 +2124,11 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
 
         if self.config.reward_mode == "rubric":
             response = await self._verify_rubric(body, question)
-            if not response.rubric_unresolved:
-                return response
-            # The judge failed, not the policy, so the sample is masked as a binary-mode judge failure is.
-            # The reward stays finance_agent_v2's.
-            return response.model_copy(
-                update={"mask_sample": True, "failure_kind": JUDGE_FAILED, "failure_reason": response.judge_error}
-            )
+            if response.rubric_unresolved:
+                # The judge failed, not the policy. judge_failsafe masks the sample and files it as a judge
+                # failure, which `gym eval reverify --judge-failed-only` judges again, as in binary mode.
+                raise JudgeError(response.judge_error)
+            return response
 
         # Extract the model's answer from the submit_final_result tool call.
         # HARD GATE: we only accept answers submitted via submit_final_result.
@@ -2258,8 +2255,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         - ``judge_disagreement_rate`` is the share of resolved criteria the judge
           contradicted itself on; a rise means a less decisive judge, not a worse model.
 
-        A rollout the judge failed on is masked, so it reaches none of these; the shared
-        ``coverage/masked_rollouts`` counts it.
+        A rollout the judge failed on is masked and filed as a judge failure, so it reaches none
+        of these.
         """
         if self.config.reward_mode != "rubric":
             return super().compute_metrics(tasks)
@@ -2349,8 +2346,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
         """Headline metrics: the usual mean/* plus the no-submission and dealbreaker counters.
 
-        Judge failures need no counter here: their rollouts are masked, and the shared
-        aggregation puts ``coverage/masked_rollouts`` next to the score.
+        Judge failures need no counter here: their rollouts are filed as judge failures, which
+        the run's failure accounting counts.
         """
         if self.config.reward_mode != "rubric":
             return super().get_key_metrics(agent_metrics)

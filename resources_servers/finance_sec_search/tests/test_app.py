@@ -2136,24 +2136,50 @@ class TestRubricReward:
         assert result.reward == 1.0
 
     @pytest.mark.asyncio
-    async def test_a_criterion_the_judge_never_settles_keeps_v2s_reward_and_masks_the_sample(self, tmp_path) -> None:
+    async def test_a_criterion_the_judge_never_settles_is_scored_unmet_as_in_v2(self, tmp_path) -> None:
         for criterion, reward in (("Cites the 10-K", 0.0), ("Revenue rose 2%", 5 / 6)):
             server = self._server(
                 tmp_path,
                 lambda c, unsettled=criterion: "No verdict." if c == unsettled else self._score(1),
                 judge_max_attempts=4,
             )
-            result = await server.verify(self._http_request(), self._request("$391.0 billion, up 2%, per the 10-K"))
+            result = await server._verify_rubric(self._request("$391.0 billion, up 2%, per the 10-K"), "q")
 
             assert (result.reward, result.rubric_unresolved) == (reward, 1)
             [unresolved] = [j for j in result.rubric_judgements if j.score is None]
             assert unresolved.attempts_used == 4
             assert result.judge_error.startswith("1/3 criteria unresolved")
-            assert (result.mask_sample, result.failure_kind, result.failure_reason) == (
-                True,
-                "judge_failed",
-                result.judge_error,
-            )
+
+    def test_a_criterion_the_judge_never_settles_is_a_judge_failure_recovery_judges_again(self, tmp_path) -> None:
+        from fastapi.testclient import TestClient
+
+        def verify_over_http(replies, row):
+            server = self._server(tmp_path, replies, judge_max_attempts=4)
+            # Without a cache, setup_webserver downloads SEC's ticker list, which this test does not use.
+            with patch.object(FinanceAgentResourcesServer, "_load_tickers_or_fail"):
+                app = server.setup_webserver()
+            with TestClient(app) as client:
+                assert client.post("/seed_session", json=row).status_code == 200
+                return client.post("/verify", json=row).json()
+
+        # model_dump() leaves the rubric out, as every response does.
+        row = {**self._request("$391.0 billion, up 2%, per the 10-K").model_dump(mode="json"), "rubric": self.RUBRIC}
+        failed = verify_over_http(lambda c: "No verdict." if c == "Cites the 10-K" else self._score(1), row)
+        recovered = verify_over_http(lambda _: self._score(1), {**row, "response": failed["response"]})
+
+        assert (failed["_ng_failure_class"], failed["failure_kind"], failed["mask_sample"], failed["reward"]) == (
+            "judge_failed",
+            "judge_failed",
+            True,
+            0.0,
+        )
+        assert failed["failure_reason"].startswith("1/3 criteria unresolved")
+        assert failed["response"]["output"] == row["response"]["output"]
+        assert (recovered["reward"], recovered["mask_sample"], recovered.get("_ng_failure_class")) == (
+            1.0,
+            False,
+            None,
+        )
 
     def test_wrong_and_unsubmitted_answers_are_measured_and_unscorable_ones_are_not(self, tmp_path) -> None:
         from fastapi.testclient import TestClient
