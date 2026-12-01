@@ -242,7 +242,7 @@ The worked example for this wiring is **`workplace_assistant`** — a real envir
 
 ### Its tools go through one catch-all route
 
-Some servers serve *all* their tools through one parameterized route — `workplace_assistant` routes every call through `POST /{path}` and looks the tool up by name, so there are no typed routes to harvest and the per-tool schemas live in data. For these, override one method, `mcp_tools(self, harvested, catchall)`: `harvested` is the auto-harvested typed-route tools, and `catchall.tool(name, input_schema, description)` mints a tool that dispatches through the catch-all route with the path set to `name`.
+Some servers serve *all* their tools through one parameterized route — `workplace_assistant` routes every call through `POST /{tool_name}` and looks the tool up by name, so there are no typed routes to harvest and the per-tool schemas live in data. For these, override one method, `mcp_tools(self, harvested, catchall)`: `harvested` is the auto-harvested typed-route tools, and `catchall.tool(name, input_schema, description)` mints a tool that dispatches through the catch-all route with the path set to `name`.
 
 The shipped `resources_servers/workplace_assistant` stays byte-identical — the override lives in a thin user-side subclass in its own entrypoint file. Save the following as `resources_servers/workplace_assistant/app_mcp.py` (user-written — not shipped with the repo):
 

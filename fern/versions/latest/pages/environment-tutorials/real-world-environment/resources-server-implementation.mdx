@@ -39,8 +39,8 @@ Flow (state is stored per session_id inside the ResourcesServer)
 
 This Resources Server introduces three patterns not seen in the earlier tutorials:
 
-- **Dynamic routing** — a single `/{path}` catch-all endpoint dispatches to any tool function, so you don't need to register each tool individually.
-- **Per-session toolkit initialization** — `seed_session()` creates an independent set of toolkits and data for each episode, so concurrent rollouts don't interfere.
+- **Tools named at run time** — the toolset's `call` looks each tool up by name, so the server serves every tool through one `POST /{tool_name}` route instead of registering each one.
+- **Per-session state** — `seed_state()` builds an independent set of toolkits and data for each episode, so concurrent rollouts don't interfere. The state is a model whose JSON is the session's tables, so it can be checkpointed and its tools can run in a [tool sandbox](/infrastructure/sandbox#tool-sandboxes).
 - **State-based verification** — `verify()` extracts the agent's function calls, replays them in a fresh environment alongside the ground truth, and compares the resulting state rather than the exact call sequence.
 
 **File (simplified from [`resources_servers/workplace_assistant/app.py`](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/workplace_assistant/app.py)):**
@@ -49,26 +49,29 @@ This Resources Server introduces three patterns not seen in the earlier tutorial
 # simplified
 from typing import Any, Dict
 
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import Request
+from pydantic import BaseModel, ConfigDict, model_serializer, model_validator
 
+from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
-    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    SimpleResourcesServer,
+    ResourcesToolset,
+    ToolResult,
+    ToolsetResourcesServer,
 )
-from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.workplace_assistant.utils import get_tools, is_correct
 
+TOOLKITS = ["email", "calendar", "analytics", "project_management", "customer_relationship_manager"]
+
+# export_tool_env(tool_env) encodes the session's tables as JSON, and restore_tool_env(tables) rebuilds them
+# with new tool functions bound to them (see app.py).
+
 class WorkbenchResourcesServerConfig(BaseResourcesServerConfig):
     pass
-
-class WorkbenchRequest(BaseModel):
-    model_config = ConfigDict(extra="allow")
 
 class WorkbenchResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -82,73 +85,56 @@ class WorkbenchVerifyRequest(BaseVerifyRequest):
 class WorkbenchVerifyResponse(BaseVerifyResponse):
     pass
 
-class WorkbenchResourcesServer(SimpleResourcesServer):
-    config: WorkbenchResourcesServerConfig
-    session_id_to_tool_env: Dict[str, Any] = Field(default_factory=dict)
+class WorkbenchSessionState(BaseModel):
+    """A session's in-memory tables, with the tool functions bound to them."""
 
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        # Dynamic routing: any path becomes a tool call
-        app.post("/{path}")(self.route_to_python_function)
-        return app
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    tool_env: dict[str, Any]
 
-    async def seed_session(
-        self,
-        request: Request,
-        body: BaseSeedSessionRequest
-    ) -> BaseSeedSessionResponse:
-        session_id = request.session[SESSION_ID_KEY]
+    @model_validator(mode="before")
+    @classmethod
+    def _rebuild_from_tables(cls, data: Any) -> Any:
+        # Validating the JSON of the tables rebuilds the tables and their tools.
+        if isinstance(data, dict) and "tool_env" not in data:
+            return {"tool_env": restore_tool_env(data)}
+        return data
 
-        # Initialize multiple toolkits for this session
-        toolkits = [
-            "email",
-            "calendar",
-            "analytics",
-            "project_management",
-            "customer_relationship_manager",
-        ]
-        self.session_id_to_tool_env[session_id] = get_tools(toolkits)
-        return BaseSeedSessionResponse()
+    @model_serializer
+    def _encode_tables(self) -> dict[str, Any]:
+        return export_tool_env(self.tool_env)
 
-    # Generic tool router - dispatches to Python functions dynamically
-    async def route_to_python_function(
-        self,
-        path: str,
-        body: WorkbenchRequest,
-        request: Request
-    ) -> WorkbenchResponse:
-        session_id = request.session[SESSION_ID_KEY]
+class WorkbenchTools(ResourcesToolset):
+    state: WorkbenchSessionState
 
-        if session_id not in self.session_id_to_tool_env:
-            raise HTTPException(
-                status_code=400,
-                detail="Session not initialized. Please call seed_session first.",
-            )
-
-        tool_env = self.session_id_to_tool_env[session_id]
-        args = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
-
+    # Tools named at run time: one call dispatches to any tool function by name
+    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        args = {k: v for k, v in arguments.items() if v is not None}
         try:
-            function = tool_env["functions"][path]
-            result = function(**args)
-            return WorkbenchResponse(output=result)
+            result = self.state.tool_env["functions"][name](**args)
         except Exception as e:
             # Return error to model so it can self-correct
-            return WorkbenchResponse(output=f"Error executing tool '{path}': {str(e)}")
+            result = f"Error executing tool '{name}': {str(e)}"
+        return ToolResult(output=WorkbenchResponse(output=result).model_dump(mode="json"))
 
-    async def verify(self, body: WorkbenchVerifyRequest) -> WorkbenchVerifyResponse:
-        ground_truth = body.ground_truth
-        response = body.response.output
+class WorkbenchResourcesServer(ToolsetResourcesServer):
+    config: WorkbenchResourcesServerConfig
+    session_state_model = WorkbenchSessionState
+    toolset = WorkbenchTools
 
+    async def seed_state(self, body: BaseSeedSessionRequest) -> WorkbenchSessionState:
+        # Initialize multiple toolkits for this session
+        return WorkbenchSessionState(tool_env=get_tools(TOOLKITS))
+
+    async def verify(self, request: Request, body: WorkbenchVerifyRequest) -> WorkbenchVerifyResponse:
         # Extract function calls from response
         predicted_function_calls = [
             message.model_dump()
-            for message in response
+            for message in body.response.output
             if message.type == "function_call"
         ]
 
         # Compute reward using custom evaluation function
-        total_score = is_correct(predicted_function_calls, ground_truth, None) * 1.0
+        total_score = is_correct(predicted_function_calls, body.ground_truth, None) * 1.0
         return WorkbenchVerifyResponse(**body.model_dump(), reward=total_score)
 
 if __name__ == "__main__":
@@ -160,10 +146,10 @@ elif is_nemo_gym_fastapi_entrypoint(__file__):
 
 ### Key Pattern
 
-Dynamic routing with `/{path}` allows the environment to expose an arbitrary number of tools without hardcoding each endpoint. The `route_to_python_function` method dispatches incoming requests to Python functions in the per-session `tool_env["functions"]` dictionary.
+A toolset whose `call` looks tools up by name exposes an arbitrary number of tools without hardcoding each endpoint. `call` dispatches each request to a Python function in the session's `tool_env["functions"]` dictionary, and the base serves it at `POST /{tool_name}`.
 
 <Warning>
-The `/{path}` catch-all route **must be registered after** `super().setup_webserver()`. The parent method registers `/seed_session` and `/verify` — if your catch-all is registered first, it will intercept those requests and break the server lifecycle.
+`POST /{tool_name}` matches every one-segment `POST` path that is not routed before it. The base registers `/seed_session`, `/verify` and the server's other routes first. A subclass that adds routes after `setup_webserver()` gives them more than one path segment.
 
 </Warning>
 

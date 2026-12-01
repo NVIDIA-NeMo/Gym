@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import Request
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -16,7 +17,8 @@ from nemo_gym.server_runtime.base_resources_server import (
     BaseVerifyRequest,
     BaseVerifyResponse,
 )
-from nemo_gym.server_runtime.episode_tools import ToolResult, episode_tool
+from nemo_gym.server_runtime.episode_tools import ToolArgumentsError, ToolResult, episode_tool
+from nemo_gym.server_runtime.mcp_auto_exposure import bind_route
 from nemo_gym.server_runtime.tool_access import END_ACTIVATION_HEADER
 from nemo_gym.server_runtime.toolset_resources_server import ResourcesToolset, ToolsetResourcesServer
 
@@ -79,6 +81,25 @@ class EchoServer(ToolsetResourcesServer):
         return BaseVerifyResponse(**body.model_dump(), reward=1.0)
 
 
+class LookupTools(ResourcesToolset):
+    """Tools named at run time, as a server that looks a function up by name has them."""
+
+    state: CounterState
+
+    async def call(self, name: str, arguments: dict[str, object]) -> ToolResult:
+        if name == "add":
+            if not isinstance(arguments.get("amount"), int):
+                raise ToolArgumentsError("amount must be an integer")
+            self.state.count += arguments["amount"]
+        elif name != "read":
+            return ToolResult(output=f"No tool named {name!r}", is_error=True)
+        return ToolResult(output={"count": self.state.count})
+
+
+class LookupServer(CounterServer):
+    toolset = LookupTools
+
+
 def _server(server_class: type[ToolsetResourcesServer]) -> ToolsetResourcesServer:
     config = BaseResourcesServerConfig(host="", port=0, entrypoint="", name="resources")
     return server_class(config=config, server_client=MagicMock(spec=ServerClient))
@@ -132,6 +153,23 @@ class TestTools:
 
         assert server.session_state("resources-session-1") is None
         assert client.post("/add", json={"amount": 1}).status_code == 404
+
+    def test_a_toolset_that_overrides_call_serves_every_name_after_the_servers_own_routes(self) -> None:
+        server = _server(LookupServer)
+        client = TestClient(server.setup_webserver())
+        _seed(client)
+
+        assert client.post("/add", json={"amount": 2}).json() == {"count": 5}
+        assert client.post("/read", json={}).json() == {"count": 5}
+        assert client.post("/write", json={}).json() == "No tool named 'write'"
+        assert client.post("/add", json={"amount": "two"}).status_code == 422
+        # The server's own one-segment routes come before the tool route.
+        assert client.post("/export_session_state", json={}).json() == {"state": {"count": 5}}
+
+    def test_mcp_can_dispatch_the_route_of_a_toolset_that_overrides_call(self) -> None:
+        app = _server(LookupServer).setup_webserver()
+        [route] = [route for route in app.routes if isinstance(route, APIRoute) and route.path == "/{tool_name}"]
+        assert bind_route(route).binding is not None
 
     def test_a_stateless_servers_tools_need_no_seed(self) -> None:
         client = TestClient(_server(EchoServer).setup_webserver())

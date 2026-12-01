@@ -212,18 +212,15 @@ def is_correct(predicted_actions, ground_truth_actions, error):
 Tool execution errors are returned to the model (not terminating the rollout), allowing self-correction:
 
 ```python
-async def route_to_python_function(self, path, body, request):
-    ...
-    tool_env = self.session_id_to_tool_env[session_id]
-    args = body.model_dump(exclude_unset=True)
-
-    try:
-        function = tool_env["functions"][path]
-        result = function(**args)
-        return WorkbenchResponse(output=result)
-    except Exception as e:
-        # Return error to model so it can self-correct
-        return WorkbenchResponse(output=f"Error executing tool '{path}': {str(e)}")
+class WorkbenchTools(ResourcesToolset):
+    async def call(self, name, arguments):
+        args = {k: v for k, v in arguments.items() if v is not None}
+        try:
+            result = self.state.tool_env["functions"][name](**args)
+        except Exception as e:
+            # Return error to model so it can self-correct
+            result = f"Error executing tool '{name}': {str(e)}"
+        return ToolResult(output=WorkbenchResponse(output=result).model_dump(mode="json"))
 ```
 
 </Tab>

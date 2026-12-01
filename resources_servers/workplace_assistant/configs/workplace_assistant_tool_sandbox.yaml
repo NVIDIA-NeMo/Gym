@@ -1,0 +1,51 @@
+# The workplace assistant with its toolset served from a sandbox of each episode. The Environment Server seeds the
+# session's tables on the host, moves them into the episode's tool sandbox, grants the agent the sandbox's tools, then
+# moves the tables the tools left back to the host and verifies there (nemo_gym.server_runtime.resources_tool_sandbox).
+# ground_truth, which only the verifier reads, never enters the sandbox.
+# The image holds the Gym repository at /gym and a Python with nemo-gym and pandas installed.
+config_paths:
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+workplace_assistant_tool_sandbox_resources_server:
+  resources_servers:
+    workplace_assistant:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: Workplace assistant multi-step tool-using environment, with the tools in a sandbox of each episode
+      value: Improve multi-step tool use capability
+workplace_assistant_session_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      max_steps: 6
+      resources_server:
+        type: resources_servers
+        name: workplace_assistant_tool_sandbox_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/workplace_assistant/data/example.jsonl
+
+workplace_assistant_tool_sandbox:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: workplace_assistant_tool_sandbox_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: workplace_assistant_session_agent
+      resources_tool_transports:
+      - direct_http
+      sandbox_provider:
+        docker: {}
+      resources_tool_sandbox:
+        image: ${oc.select:workplace_assistant_tool_sandbox_image,nemo-gym:latest}
+        # The rule bounds what the tools reach; the agent reaches the tools through the sandbox's endpoint. Docker
+        # cannot close the egress of a sandbox whose port it publishes; on OpenSandbox, use no_network.
+        network: inherit

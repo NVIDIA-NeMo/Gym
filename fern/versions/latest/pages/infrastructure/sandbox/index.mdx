@@ -275,7 +275,7 @@ class CounterResourcesServer(ToolsetResourcesServer):
         ...
 ```
 
-The server serves each tool at `POST /<tool name>` as before, so datasets and agents do not change. A toolset sees the server's config and one session's state, and nothing else, and it is built again for each call, so everything a tool changes belongs in the state. A server without `session_state_model` has tools that keep no state. The `example_single_tool_call` and `example_session_state_mgmt` servers are complete examples.
+The server serves each tool at `POST /<tool name>` as before, so datasets and agents do not change. A toolset whose tools are named at run time overrides `call(name, arguments)` instead of declaring `@episode_tool` methods, and the server then serves every name at `POST /{tool_name}`. A toolset sees the server's config and one session's state, and nothing else, and it is built again for each call, so everything a tool changes belongs in the state. A server without `session_state_model` has tools that keep no state. The `example_single_tool_call`, `example_session_state_mgmt` and `workplace_assistant` servers are complete examples; `workplace_assistant` overrides `call`.
 
 The `single_agent_turn` Environment Server runs the tools in a sandbox when its config sets `resources_tool_sandbox`:
 

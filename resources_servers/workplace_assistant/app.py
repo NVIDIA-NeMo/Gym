@@ -12,22 +12,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import asyncio
 import math
 from typing import Any, Dict
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from fastapi import Request
+from pydantic import BaseModel, ConfigDict, model_serializer, model_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
-    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    SimpleResourcesServer,
+    ResourcesToolset,
+    ToolResult,
+    ToolsetResourcesServer,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.workplace_assistant.utils import get_tools, is_correct
@@ -100,10 +100,6 @@ class WorkbenchResourcesServerConfig(BaseResourcesServerConfig):
     pass
 
 
-class WorkbenchRequest(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-
 class WorkbenchResponse(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -119,51 +115,60 @@ class WorkbenchVerifyResponse(BaseVerifyResponse):
     pass
 
 
-class WorkbenchResourcesServer(SimpleResourcesServer):
-    # Each session's tool environment is a set of in-memory tables,
-    # exported whole at a checkpoint. /verify keeps the default "wait"
-    # because it discards the session's tool environment.
-    checkpoint_mode = "exported"
-    config: WorkbenchResourcesServerConfig
-    session_id_to_tool_env: Dict[str, Any] = Field(default_factory=dict)
+class WorkbenchSessionState(BaseModel):
+    """A session's in-memory tables, with the tool functions bound to them.
 
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        app.post("/{path}")(self.route_to_python_function)
-        return app
+    Its JSON is the tables (``_export_tool_env``), and validating that JSON rebuilds the tables and their tools.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    tool_env: dict[str, Any]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _rebuild_from_tables(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "tool_env" in data:
+            return data
+        try:
+            return {"tool_env": _restore_tool_env(data)}
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid workplace assistant state: {error}") from error
+
+    @model_serializer
+    def _encode_tables(self) -> dict[str, Any]:
+        return _export_tool_env(self.tool_env)
+
+
+class WorkbenchTools(ResourcesToolset):
+    """The workplace tools, each looked up by name in the session's tool environment."""
+
+    state: WorkbenchSessionState
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        args = {key: value for key, value in arguments.items() if value is not None}
+        try:
+            result = self.state.tool_env["functions"][name](**args)
+        except Exception as e:
+            # Returned to the model, so that it can correct its call.
+            result = f"Error executing tool '{name}': {str(e)}"
+        return ToolResult(output=WorkbenchResponse(output=result).model_dump(mode="json"))
+
+
+class WorkbenchResourcesServer(ToolsetResourcesServer):
+    # Each session's tool environment is a set of in-memory tables, exported whole at a checkpoint.
+    # /verify keeps the default "wait" because it discards the session's tool environment.
+    config: WorkbenchResourcesServerConfig
+    session_state_model = WorkbenchSessionState
+    toolset = WorkbenchTools
 
     # Register all 27 workplace tools as MCP tools via the catch-all route when expose_tools_over_mcp is enabled.
     def mcp_tools(self, harvested, catchall):
         specs = get_tools(_TOOLKITS)["schemas"]
         return harvested + [catchall.tool(s["name"], s["parameters"], s.get("description")) for s in specs]
 
-    async def seed_session(self, request: Request, body: BaseSeedSessionRequest) -> BaseSeedSessionResponse:
-        # init session once for each sample.
-        session_id = request.session[SESSION_ID_KEY]
-        self.session_id_to_tool_env[session_id] = get_tools(_TOOLKITS)
-        return BaseSeedSessionResponse()
-
-    async def route_to_python_function(self, path: str, body: WorkbenchRequest, request: Request) -> WorkbenchResponse:
-        session_id = request.session[SESSION_ID_KEY]
-
-        # Check if session exists
-        if session_id not in self.session_id_to_tool_env:
-            raise HTTPException(
-                status_code=400,
-                detail="Session not initialized. Please call seed_session first.",
-            )
-
-        tool_env = self.session_id_to_tool_env[session_id]
-        args = {key: value for key, value in body.model_dump(exclude_unset=True).items() if value is not None}
-
-        try:
-            function = tool_env["functions"][path]
-            result = function(**args)
-            return WorkbenchResponse(output=result)
-        except Exception as e:
-            return WorkbenchResponse(
-                output=f"Error executing tool '{path}': {str(e)}"
-            )  # return error to model so that it can correct itself
+    async def seed_state(self, body: BaseSeedSessionRequest) -> WorkbenchSessionState:
+        return WorkbenchSessionState(tool_env=get_tools(_TOOLKITS))
 
     async def verify(self, request: Request, body: WorkbenchVerifyRequest) -> WorkbenchVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
@@ -189,35 +194,9 @@ class WorkbenchResourcesServer(SimpleResourcesServer):
             total_score += is_correct(predicted_function_calls, ground_truth, None) * 1.0
             return WorkbenchVerifyResponse(**body.model_dump(), reward=total_score)
         finally:
-            self.session_id_to_tool_env.pop(session_id, None)
-
-    async def export_session_states(self, session_ids: list[str], *, checkpoint_id: str) -> dict[str, JsonValue]:
-        # A session verify already discarded, for example because it raised, is left out.
-        tool_envs = {
-            session_id: self.session_id_to_tool_env[session_id]
-            for session_id in session_ids
-            if session_id in self.session_id_to_tool_env
-        }
-        # Encoding every table is CPU work; admission is closed during a commit, so no tool call mutates them.
-        return await asyncio.to_thread(
-            lambda: {session_id: _export_tool_env(tool_env) for session_id, tool_env in tool_envs.items()}
-        )
-
-    async def restore_session_states(self, states: dict[str, JsonValue]) -> None:
-        def rebuild() -> dict[str, Any]:
-            restored = {}
-            for session_id, state in states.items():
-                try:
-                    restored[session_id] = _restore_tool_env(state)
-                except (AttributeError, KeyError, TypeError, ValueError) as error:
-                    raise ValueError(f"invalid workplace assistant state for session {session_id}: {error}") from error
-            return restored
-
-        # Rebuild every session before installing any, so an invalid state installs nothing.
-        self.session_id_to_tool_env.update(await asyncio.to_thread(rebuild))
-
-    async def retire_session_state(self, session_id: str) -> None:
-        self.session_id_to_tool_env.pop(session_id, None)
+            # The verifier reads only the response, so the session's tables go now.
+            async with self.session_lock(session_id):
+                await self.release_session_state(session_id)
 
 
 if __name__ == "__main__":

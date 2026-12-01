@@ -13,7 +13,7 @@ from omegaconf import OmegaConf
 from pydantic import BaseModel, JsonValue
 
 from nemo_gym.server_runtime.base_resources_server import BaseVerifyRequest, BaseVerifyResponse
-from nemo_gym.server_runtime.episode_tools import episode_tool
+from nemo_gym.server_runtime.episode_tools import ToolResult, episode_tool
 from nemo_gym.server_runtime.resources_tool_sandbox import (
     ResourcesToolSandboxConfig,
     ResourcesToolSandboxes,
@@ -57,6 +57,20 @@ class CounterServer(ToolsetResourcesServer):
 
     async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
         raise AssertionError("the tool sandbox never verifies")
+
+
+class LookupTools(ResourcesToolset):
+    """Tools named at run time."""
+
+    state: CounterState
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        self.state.count += arguments.get("amount", 0) if name == "add" else 0
+        return ToolResult(output={"count": self.state.count})
+
+
+class LookupServer(CounterServer):
+    toolset = LookupTools
 
 
 class EchoTools(ResourcesToolset):
@@ -115,6 +129,11 @@ class TestRunner:
         assert {route.path for route in app.routes if isinstance(route, APIRoute)} == {"/add", "/fail"}
         for path in ["/seed_session", "/verify", "/close_session", "/export_session_state", "/health"]:
             assert tools.post(path, json={}).status_code == 404, path
+
+    def test_tools_named_at_run_time_run_and_the_file_follows_them(self, tmp_path: Path) -> None:
+        tools = TestClient(build_tool_app(_runner_spec(tmp_path, "LookupServer", state={"count": 3})))
+        assert tools.post("/add", json={"amount": 4}).json() == {"count": 7}
+        assert _state_file(tmp_path) == {"count": 7}
 
     def test_a_stateless_servers_tools_run_and_the_state_is_null(self, tmp_path: Path) -> None:
         tools = TestClient(build_tool_app(_runner_spec(tmp_path, "EchoServer")))

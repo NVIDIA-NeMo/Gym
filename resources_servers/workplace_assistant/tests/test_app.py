@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 from fastapi import Request
+from pydantic import BaseModel, ConfigDict
 from pytest import fixture, raises
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
@@ -25,12 +26,31 @@ from nemo_gym.core import (
 )
 from nemo_gym.server_runtime import BaseSeedSessionRequest
 from resources_servers.workplace_assistant.app import (
-    WorkbenchRequest,
     WorkbenchResourcesServer,
     WorkbenchResourcesServerConfig,
     WorkbenchResponse,
     WorkbenchVerifyRequest,
 )
+
+
+class WorkbenchRequest(BaseModel):
+    """A tool call's arguments, as the agent sends them."""
+
+    model_config = ConfigDict(extra="allow")
+
+
+async def seed(server: WorkbenchResourcesServer, request: Request) -> None:
+    """Seed the request's session as an agent's /run does, by its cookie."""
+    await server.seed_session(BaseSeedSessionRequest(), request=request)
+
+
+async def call_tool(
+    server: WorkbenchResourcesServer, *, path: str, body: WorkbenchRequest, request: Request
+) -> WorkbenchResponse:
+    """Call the tool ``path`` in the request's session, as its route does."""
+    async with server._open_toolset(request) as tools:
+        result = await tools.call(path, body.model_dump(exclude_unset=True))
+    return WorkbenchResponse(**result.output)
 
 
 class TestApp:
@@ -78,11 +98,14 @@ class TestApp:
             session_id = "test_session_company_dir"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             request_body = WorkbenchRequest(**{"name": "aisha"})
-            response = await resources_server.route_to_python_function(
-                path="company_directory_find_email_address", body=request_body, request=mock_request_with_session
+            response = await call_tool(
+                resources_server,
+                path="company_directory_find_email_address",
+                body=request_body,
+                request=mock_request_with_session,
             )
             assert response.output == ["aisha.chen@atlas.com"]
 
@@ -117,12 +140,15 @@ class TestApp:
             session_id = "test_session_email_info"  # Using a unique session ID for clarity
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"email_id": "00000393", "field": "inbox/outbox"})
 
-            response = await resources_server.route_to_python_function(
-                path="email_get_email_information_by_id", body=mock_request_body, request=mock_request_with_session
+            response = await call_tool(
+                resources_server,
+                path="email_get_email_information_by_id",
+                body=mock_request_body,
+                request=mock_request_with_session,
             )
 
             assert response.output == {"inbox/outbox": "inbox"}
@@ -174,11 +200,12 @@ class TestApp:
             session_id = "test_session_email_search"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"query": "aisha.chen@atlas.com"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="email_search_emails",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -216,7 +243,7 @@ class TestApp:
             session_id = "test_session_send_email"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -226,7 +253,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="email_send_email",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -272,11 +300,12 @@ class TestApp:
             session_id = "test_session_delete_email"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"email_id": "00000393"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="email_delete_email",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -314,11 +343,12 @@ class TestApp:
             session_id = "test_session_forward_email"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"email_id": "00000393", "recipient": "aisha.chen@atlas.com"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="email_forward_email",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -355,11 +385,12 @@ class TestApp:
             session_id = "test_session_calendar_get_info"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"event_id": "00000013", "field": "event_id"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="calendar_get_event_information_by_id",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -407,7 +438,7 @@ class TestApp:
         session_id = "test_session_company_dir"
         mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
         mock_request_with_session = Request(scope=mock_scope)
-        await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+        await seed(resources_server, mock_request_with_session)
 
         with (
             patch(
@@ -424,9 +455,7 @@ class TestApp:
             resources_server = self.init_server(config)
             mock_request = WorkbenchRequest(**{"query": "sync up"})
 
-            response = await resources_server.route_to_python_function(
-                path="calendar_search_events", body=mock_request
-            )
+            response = await call_tool(resources_server, path="calendar_search_events", body=mock_request)
 
             assert response.output == expected_output
 
@@ -482,11 +511,12 @@ class TestApp:
             session_id = "test_session_calendar_search"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"query": "sync up"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="calendar_search_events",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -518,11 +548,12 @@ class TestApp:
             session_id = "test_session_calendar_delete"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"event_id": "00000013"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="calendar_delete_event",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -559,11 +590,12 @@ class TestApp:
             session_id = "test_session_calendar_update"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"event_id": "00000013", "field": "duration", "new_value": "100"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="calendar_update_event",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -598,12 +630,13 @@ class TestApp:
             session_id = "test_session_analytics_count"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             # Create the request and call the function on the SAME server
             mock_request_body = WorkbenchRequest(**{"time_min": "2023-10-22", "time_max": "2023-11-22"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_engaged_users_count",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -644,11 +677,12 @@ class TestApp:
             session_id = "test_session_analytics_get_visitor"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"visitor_id": "0860"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_get_visitor_information_by_id",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -687,7 +721,7 @@ class TestApp:
             session_id = "test_session_analytics_plot"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -698,7 +732,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_create_plot",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -744,7 +779,7 @@ class TestApp:
             session_id = "test_session_analytics_traffic_source"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -754,7 +789,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_traffic_source_count",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -780,11 +816,12 @@ class TestApp:
             session_id = "test_session_analytics_total_visits"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"time_min": "2023-10-22", "time_max": "2023-10-22"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_total_visits_count",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -831,11 +868,12 @@ class TestApp:
             session_id = "test_session_analytics_avg_duration"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"time_min": "2023-10-22", "time_max": "2023-10-22"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="analytics_get_average_session_duration",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -864,11 +902,12 @@ class TestApp:
             session_id = "test_session_pm_get_info"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"task_id": "00000149", "field": "task_id"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="project_management_get_task_information_by_id",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -924,7 +963,7 @@ class TestApp:
             session_id = "test_session_pm_search"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -936,7 +975,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="project_management_search_tasks",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -971,7 +1011,7 @@ class TestApp:
             session_id = "test_session_pm_create"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -983,7 +1023,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="project_management_create_task",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1012,11 +1053,12 @@ class TestApp:
             session_id = "test_session_pm_delete"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"task_id": "00000149"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="project_management_delete_task",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1051,11 +1093,12 @@ class TestApp:
             session_id = "test_session_pm_update"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"task_id": "00000149", "field": "board", "new_value": "Design"})
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="project_management_update_task",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1098,7 +1141,7 @@ class TestApp:
             session_id = "test_session_crm_search"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -1113,7 +1156,8 @@ class TestApp:
                 }
             )
 
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="customer_relationship_manager_search_customers",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1150,7 +1194,7 @@ class TestApp:
             session_id = "test_session_crm_update"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -1159,7 +1203,8 @@ class TestApp:
                     "new_value": "new customer",
                 }
             )
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="customer_relationship_manager_update_customer",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1188,7 +1233,7 @@ class TestApp:
             session_id = "test_session_crm_add"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(
                 **{
@@ -1201,7 +1246,8 @@ class TestApp:
                     "notes": "some notes",
                 }
             )
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="customer_relationship_manager_add_customer",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1230,10 +1276,11 @@ class TestApp:
             session_id = "test_session_crm_delete"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request_with_session)
 
             mock_request_body = WorkbenchRequest(**{"customer_id": "00000189"})
-            response = await resources_server.route_to_python_function(
+            response = await call_tool(
+                resources_server,
                 path="customer_relationship_manager_delete_customer",
                 body=mock_request_body,
                 request=mock_request_with_session,
@@ -1271,8 +1318,8 @@ class TestApp:
             mock_email_csv.return_value = mock_email_df
 
             resources_server = self.init_server(config)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
-            assert session_id in resources_server.session_id_to_tool_env
+            await seed(resources_server, mock_request_with_session)
+            assert resources_server.session_state(session_id) is not None
 
             HARDCODED_CURRENT_TIME = pd.to_datetime("2023-11-30T23:59:00")
             SYS_PROMPT = (
@@ -1383,14 +1430,14 @@ class TestApp:
             verification_response = await resources_server.verify(mock_request_with_session, verify_request)
 
             assert verification_response.reward == 1.0
-            assert session_id not in resources_server.session_id_to_tool_env
+            assert resources_server.session_state(session_id) is None
 
     async def test_verify_cleans_up_session_when_scoring_fails(self, config: WorkbenchResourcesServerConfig) -> None:
         resources_server = self.init_server(config)
         session_id = "test_session_scoring_failure"
         mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
         mock_request_with_session = Request(scope=mock_scope)
-        await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
+        await seed(resources_server, mock_request_with_session)
 
         verify_request = MagicMock()
         verify_request.ground_truth = []
@@ -1402,7 +1449,7 @@ class TestApp:
         ):
             await resources_server.verify(mock_request_with_session, verify_request)
 
-        assert session_id not in resources_server.session_id_to_tool_env
+        assert resources_server.session_state(session_id) is None
 
     async def test_stateful_email_deletion_and_fetch(self, config: WorkbenchResourcesServerConfig) -> None:
         """
@@ -1600,8 +1647,8 @@ class TestApp:
             session_id = "test_session_stateful_email"
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request_with_session = Request(scope=mock_scope)
-            await resources_server.seed_session(mock_request_with_session, BaseSeedSessionRequest())
-            assert session_id in resources_server.session_id_to_tool_env
+            await seed(resources_server, mock_request_with_session)
+            assert resources_server.session_state(session_id) is not None
 
             verification_response = await resources_server.verify(mock_request_with_session, verify_request)
 
@@ -1610,7 +1657,7 @@ class TestApp:
             assert verification_response.reward == 1.0, (
                 f"Verification failed with reward {verification_response.reward}"
             )
-            assert session_id not in resources_server.session_id_to_tool_env
+            assert resources_server.session_state(session_id) is None
 
     async def test_extra_arguments_error_handling(self, config: WorkbenchResourcesServerConfig) -> None:
         """
@@ -1646,7 +1693,7 @@ class TestApp:
             mock_scope = {"type": "http", "session": {SESSION_ID_KEY: session_id}}
             mock_request = Request(scope=mock_scope)
 
-            await resources_server.seed_session(mock_request, BaseSeedSessionRequest())
+            await seed(resources_server, mock_request)
 
             # 4. Define the path and body for the request, including an extra argument
             path = "email_get_email_information_by_id"
@@ -1656,9 +1703,7 @@ class TestApp:
                 useless_argument="this should cause an error",  # This is the extra argument
             )
 
-            response = await resources_server.route_to_python_function(
-                path=path, body=request_body, request=mock_request
-            )
+            response = await call_tool(resources_server, path=path, body=request_body, request=mock_request)
 
             assert isinstance(response, WorkbenchResponse)
 

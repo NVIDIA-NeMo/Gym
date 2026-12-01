@@ -81,6 +81,11 @@ def make_server() -> tuple[WorkbenchResourcesServer, FastAPI]:
     return server, server.setup_webserver()
 
 
+def tool_envs(server: WorkbenchResourcesServer) -> dict[str, Any]:
+    """Each held session's tool environment."""
+    return {session_id: state.tool_env for session_id, state in server._session_states.items()}
+
+
 def client_for(app: FastAPI, cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://r")
     client.cookies.update(cookies or {})
@@ -151,7 +156,7 @@ async def test_a_restored_session_continues_exactly_like_an_uncheckpointed_run(t
         await client.post("/ng-rollout/r/seed_session", json=SEED)
         await call_tools(client, BEFORE, "r")
         expected_outputs = await call_tools(client, AFTER, "r")
-        [expected_tables] = [_export_tool_env(env) for env in reference.session_id_to_tool_env.values()]
+        [expected_tables] = [_export_tool_env(env) for env in tool_envs(reference).values()]
         expected_verify = (await client.post("/ng-rollout/r/verify", json=verify_body())).json()
 
     _, source_app = make_server()
@@ -166,7 +171,7 @@ async def test_a_restored_session_continues_exactly_like_an_uncheckpointed_run(t
         assert (await restore(client, tmp_path)).json()["phase"] == "restored"
         await client.post("/ng-control/v1/checkpoint/resume", json=control("r1"), headers=AUTH)
         outputs = await call_tools(client, AFTER, "r-a1")
-        [tables] = [_export_tool_env(env) for env in restored.session_id_to_tool_env.values()]
+        [tables] = [_export_tool_env(env) for env in tool_envs(restored).values()]
         # The replacement attempt verifies, as the restored session's owner.
         verified = (await client.post("/ng-rollout/r-a1/verify", json=verify_body())).json()
         status = (await client.get("/ng-control/v1/checkpoint/status", headers=AUTH)).json()
@@ -180,7 +185,7 @@ async def test_a_restored_session_continues_exactly_like_an_uncheckpointed_run(t
     assert tables == expected_tables
     assert verified["reward"] == expected_verify["reward"] == 1.0
     # Verify ends the session and discards its tool environment.
-    assert restored.session_id_to_tool_env == {}
+    assert tool_envs(restored) == {}
     assert status["report"]["counts"]["sessions"] == 0
 
 
@@ -190,7 +195,8 @@ async def test_invalid_restored_state_installs_nothing(tmp_path: Path) -> None:
         await healthy.post("/ng-rollout/r/seed_session", json=SEED)
         await broken.post("/ng-rollout/q/seed_session", json=SEED)
         await call_tools(healthy, BEFORE, "r")
-        broken_env = source.session_id_to_tool_env[next(reversed(source.session_id_to_tool_env))]
+        envs = tool_envs(source)
+        broken_env = envs[next(reversed(envs))]
         del broken_env["containers"]["analytics"]._plots_data
         commit = await checkpoint(healthy, tmp_path)
         cookies = dict(healthy.cookies)
@@ -202,7 +208,7 @@ async def test_invalid_restored_state_installs_nothing(tmp_path: Path) -> None:
         status = (await client.get("/ng-control/v1/checkpoint/status", headers=AUTH)).json()
 
     assert commit["manifest"]["record_count"] == 2
-    assert restored.session_id_to_tool_env == {}
+    assert tool_envs(restored) == {}
     assert status["phase"] == "idle" and status["report"]["counts"]["sessions"] == 0
 
 
@@ -221,7 +227,7 @@ async def test_a_retired_session_is_gone(tmp_path: Path) -> None:
     assert commit["manifest"]["record_count"] == 0
     # The retire stopped and released the session; a late call is not served from it and does not recreate it.
     assert stale.status_code >= 400
-    assert server.session_id_to_tool_env == {}
+    assert tool_envs(server) == {}
 
 
 async def test_a_session_dropped_by_a_failed_verify_is_left_out_of_the_export(
@@ -250,9 +256,10 @@ async def test_a_session_dropped_by_a_failed_verify_is_left_out_of_the_export(
         continued = await call_tools(live, AFTER[:1], "r-a1")
         gone = await failed.post("/calendar_search_events", json={"query": "Checkpoint sync"})
 
-    assert len(source.session_id_to_tool_env) == 1
+    assert len(tool_envs(source)) == 1
     assert commit["episode_ids"] == ["r"]
     assert commit["manifest"]["record_count"] == 1
-    assert len(restored.session_id_to_tool_env) == 1
+    assert len(tool_envs(restored)) == 1
     assert continued == ["00000301"]
-    assert gone.status_code == 400
+    # A session the server does not hold answers 404.
+    assert gone.status_code == 404
