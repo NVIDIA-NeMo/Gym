@@ -212,9 +212,9 @@ def _assign_copy_ports(
 
     for _, port, nodes in system:
         claim(nodes, port)
-    copies = [component for component in components if component.copy is not None]
+    copies = [component for component in components if component.copy_index is not None]
     for component in components:
-        if component.copy is None:
+        if component.copy_index is None:
             for port in component.ports.values():
                 claim(component.nodes, port)
     for component in copies:
@@ -399,7 +399,7 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
                 path=path,
                 service=name,
                 component=key,
-                copy=copy,
+                copy_index=copy,
                 nodes=nodes,
                 gpu_count=part.resource_request().gpu_total,
                 gpus=gpus,

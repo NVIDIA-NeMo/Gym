@@ -69,7 +69,7 @@ def test_copies_are_placed_independently_each_with_its_own_gpus():
     plan = _plan(config)
     placed = [(plan.component(f"policy/{i}").nodes, plan.component(f"policy/{i}").gpus) for i in range(3)]
     assert placed == [([0], [0, 1, 2, 3]), ([0], [4, 5, 6, 7]), ([1], [0, 1, 2, 3])]
-    assert [plan.component(f"policy/{i}").copy for i in range(3)] == [0, 1, 2]
+    assert [plan.component(f"policy/{i}").copy_index for i in range(3)] == [0, 1, 2]
 
 
 def test_copies_on_one_node_get_the_next_free_ports_and_copies_on_other_nodes_keep_theirs():
