@@ -272,6 +272,45 @@ A rule allows a server's whole host, every port on it, since providers allow egr
 
 A block without `network` keeps today's behavior, the provider's default or its `provider_options.network_policy`, and the server logs a deprecation warning. For a legacy policy with ordered allow and deny rules, review the policy manually before migrating. A later release requires `network`.
 
+## Model Server Sidecar
+
+An agent that borrows a task sandbox can call its model through a Gym model server that runs in a sidecar of that
+sandbox, so the task reaches the model without any credential in the sandbox. Three parts must agree:
+
+- The sandbox owner allocates the sidecar with the sandbox and stops it with the sandbox. The Harbor environment
+  server does this from its own `model_sidecar` setting. DeepSWE and SWE-bench Pro, whose resources servers own the
+  agent sandbox, declare it under `sandbox_config.sidecars` instead, as a sidecar with the same name, image and port.
+- The agent (mini-SWE or OpenCode) sets `model_sidecar`. At seed it stages the resolved `policy_model` settings in
+  the sidecar, starts the model server there and waits for it. At session close it stops the server before it
+  releases the sandbox.
+- The image has Gym and the vLLM model server already installed, and `python` resolves through its `PATH` unless
+  `model_sidecar.python` names another interpreter. `upstream_base_url` is required. It is the task's own route to the
+  model, which the provider's network must allow. The host's API key and default headers never reach the sidecar,
+  because task code can read its files and environment.
+
+A Harbor benchmark with the mini-SWE agent, such as `benchmarks/terminal_bench_science/miniswe.yaml`, takes this
+overlay. The agent reads the owner's mapping, so the two always match:
+
+```yaml
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      model_sidecar:
+        image: <trusted image with Gym and the vLLM model server>
+        upstream_base_url: https://models.example.com/v1
+mini_swe_agent:
+  responses_api_agents:
+    mini_swe_agent:
+      model_sidecar: ${harbor_environment_server.environment_servers.harbor.model_sidecar}
+```
+
+The provider must support sidecars and let the task reach the model port (19001 by default). On OpenSandbox each
+sidecar is a sandbox of its own that does not inherit the task sandbox's network policy, so give the model sidecar
+its own `provider_options.network_policy` for the upstream, as [Sidecars](/infrastructure/sandbox/opensandbox#sidecars)
+shows. The [mini-SWE](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/mini_swe_agent/README.md#model-server-sidecar)
+and [OpenCode](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/opencode_agent/README.md#task-local-policy-model-sidecar)
+READMEs describe how each agent uses the sidecar across a session and its checkpoints.
+
 ## Lifecycle
 
 `AsyncSandbox` and `Sandbox` are lifecycle objects. Construct one with a provider config and optional `SandboxSpec`, call `start()`, run commands or transfer files, then call `stop()`. Context managers close the provider on exit, but they do not start the sandbox automatically.

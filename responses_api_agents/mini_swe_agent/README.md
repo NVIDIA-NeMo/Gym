@@ -128,6 +128,7 @@ Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings 
 The sidecar calls `upstream_base_url`, a required endpoint that the sandbox reaches through network authorization,
 and it never receives the host's API key or default headers, because task code can read the sidecar's files and
 environment. Mini-SWE uses the provider's task-local address and waits for the model listener before activation.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has an owner and agent example.
 
 ### Installation
 

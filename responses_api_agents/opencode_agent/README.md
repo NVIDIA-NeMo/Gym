@@ -815,6 +815,7 @@ its declaration under the resources server's `sandbox_config.sidecars`, only for
 agent's `model_sidecar.name`, image and exposed model port. Keep network authorization with the sandbox owner,
 and remove any host model egress rule when the task uses only the sidecar route. Verifier sandboxes receive no
 sidecars. The Harbor environment server accepts `model_sidecar` directly and declares the sidecar for its task.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has an owner and agent example.
 
 This option requires a provider with sidecar support and a borrowed sandbox. Local execution is rejected.
 At checkpoints, these sessions use the existing episode restart path instead of restoring the harness in place:
