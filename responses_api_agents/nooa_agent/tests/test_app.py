@@ -319,3 +319,46 @@ async def test_no_tool_grant_preserves_resources_cookie_jar(monkeypatch: pytest.
     receipt = await close(instance)
     # SWE-bench Pro has no resource tools; only Resources knows its session cookie.
     assert receipt.resources_cookies is None
+
+
+async def test_stock_nooa_kept_turns_reach_sat_without_manifest_requests(monkeypatch, tmp_path):
+    from nemo_gym.trajectory import ModelCallRef, TrajectoryTurn
+    from tests.helpers.single_agent_turn import _graded_trajectory
+
+    instance, runner_run = agent(monkeypatch)
+    key = "rollout-1"
+    trajectory = TrajectoryRecord(task_id="task", rollout_id=key)
+    for index, name in enumerate(("first", "final"), 1):
+        trajectory.turns.append(
+            TrajectoryTurn(
+                invocation_id="root",
+                task_id="task",
+                rollout_id=key,
+                turn_no=index,
+                timestamp=index,
+                step_count=index,
+                answer="rewritten kept answer",
+                model_calls=[ModelCallRef(model_ref=instance.config.model_server, response_id=f"reply-{name}")],
+            )
+        )
+    retained = result()
+    retained.trajectory = trajectory
+    runner_run.return_value = retained
+    monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test")
+    instance.server_client.global_config_dict = {
+        "token_id_capture": {"enabled": True, "all_agents": True, "external_staging": True, "rebuild_response": False},
+    }
+    instance.server_client.request = AsyncMock(side_effect=AssertionError("No manifest request"))
+    req = await open_session(instance, episode_id={"rollout_id": key})
+    await instance.responses(
+        request(session_id="session", rollout_id=key), NeMoGymResponseCreateParamsNonStreaming(input="task")
+    )
+    receipt = await instance.close_agent_session(
+        req, AgentCloseSessionRequest(agent_session_id="session", episode_id={"rollout_id": key})
+    )
+    graded = await _graded_trajectory(receipt.trajectory)
+    turns = graded["ng_trajectory"]["turns"]
+    assert [turn["model_calls"][0]["response_id"] for turn in turns] == ["reply-first", "reply-final"]
+    instance.server_client.request.assert_not_called()
+    assert all(turn["answer"] == "rewritten kept answer" for turn in turns)
+    assert "terminal_response_id" not in graded

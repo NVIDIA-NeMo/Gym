@@ -281,6 +281,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
+            trajectory=state.result.trajectory
+            if state.result is not None and self._token_id_capture_configured()
+            else None,
             resources_cookies=dict(
                 state.result.resource_cookies if state.result is not None else state.resources_cookies
             )
