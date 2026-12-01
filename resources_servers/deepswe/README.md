@@ -92,6 +92,43 @@ gym env start \
   ++deepswe_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_sha256=<sha256>
 ```
 
+## Run OpenClaw rollouts
+
+`benchmarks/deepswe/openclaw.yaml` runs `openclaw_agent` on the same episode: the same agent sandbox, three-hour
+budget, episode bound and verifier as the OpenCode recipe. The agent sandbox has no network, so the recipe sets
+`sandbox_runtime_upload`: the Agent Server host downloads Node.js and the pinned OpenClaw release once per sandbox
+platform and uploads them at each seed. The host needs HTTPS access to nodejs.org and to the npm registry until that
+cache is warm; nothing has to be mounted or built beforehand.
+
+```bash
+gym env start \
+  --config benchmarks/deepswe/openclaw.yaml \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+  --config responses_api_models/vllm_model/configs/vllm_model.yaml \
+  ++policy_model.responses_api_models.vllm_model.separate_reasoning_in_chat_replies=true \
+  ++deepswe_openclaw_agent.responses_api_agents.openclaw_agent.model_compat.requiresReasoningContentOnAssistantMessages=true
+```
+
+The last two lines let a reasoning model see its earlier reasoning after a tool call. They are separate settings:
+
+- `separate_reasoning_in_chat_replies` is for `vllm_model` with `uses_reasoning_parser: true`. OpenClaw removes
+  `<think>` tags from an assistant reply before it returns the reply on later requests, and `vllm_model` sends the
+  reasoning inline, as those tags, unless this is set. Leave it out for a model without a reasoning parser or for
+  another model server.
+- `model_compat.requiresReasoningContentOnAssistantMessages` is for any model server whose replies carry the
+  reasoning in its own field (`reasoning_content`). At the adapter's default `thinking: off`, OpenClaw 2026.11.5
+  discards that reasoning as it arrives unless this flag is set or it recognizes the model ID as one that needs
+  the reasoning returned. Leave it out for a model that sends no reasoning.
+
+The model's chat template must keep that reasoning too. For Super templates that default to dropping historical
+thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the `vllm_model` server: such a
+template drops the reasoning of every turn before the last user message, and OpenClaw adds user messages during a
+task (after compaction, and when a turn ends without a result).
+
+The recipe declares the 262144-token context window (`context_window`) and a 131072-token output limit per model call
+(`max_output_tokens`); match the window to the serving window when you change it. It raises the limit of one model
+call to 30 minutes (`model_timeout_seconds`). OpenClaw has no model-call limit.
+
 The resources server keeps each episode session until the Environment Server closes it. A session that is never
 closed expires after the agent sandbox's `ttl_s`, and shutdown stops what is left. Verify grades a session once: an
 identical retry returns the same verdict, and a verify after close is masked as a lost session.
