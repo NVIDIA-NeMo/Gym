@@ -17,30 +17,33 @@ SECRET_REFERENCE = re.compile(r"\bsecrets\s*(?:\.\s*(\w+)|\[\s*([^\]]*)\])", re.
 EXTERNAL_CREDENTIALS = {
     (".github/workflows/cicd-main.yml", "pre-flight"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
+        {"NVIDIA_MANAGEMENT_ORG_PAT": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"},
     ),
     (".github/workflows/community-bot.yml", "community-bot"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
+        {"NVIDIA_MANAGEMENT_ORG_PAT": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"},
     ),
     (".github/workflows/suggest-reviewers.yml", "suggest-reviewers"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY"},
+        {"PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}"},
     ),
     (".github/workflows/suggest-reviewers.yml", "suggest-reviewers-selected-ref"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"BOT_KEY": "GYM_PR_APP_PRIVATE_KEY"},
+        {"BOT_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}"},
     ),
     (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
         {
-            "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
-            "MEMBERSHIP_APP_PRIVATE_KEY": "GYM_PR_APP_PRIVATE_KEY",
+            "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
+            "PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+            "MEMBERSHIP_APP_PRIVATE_KEY": (
+                "${{ needs.select-credential.outputs.source == 'repository' && secrets.GYM_PR_APP_PRIVATE_KEY || '' }}"
+            ),
         },
     ),
     (".github/workflows/request-nvskills-ci.yml", "request"): (
         "NVIDIA/skills/.github/workflows/team-request.yml",
-        {"NVSKILLS_CI_DISPATCH_TOKEN": "NVSKILLS_CI_DISPATCH_TOKEN"},
+        {"NVSKILLS_CI_DISPATCH_TOKEN": "${{ secrets.NVSKILLS_CI_DISPATCH_TOKEN }}"},
     ),
 }
 
@@ -103,11 +106,7 @@ def _workflow_violations(path: str, definition: dict) -> Iterator[str]:
         job = jobs.get(job_id, {})
         bindings = job.get("secrets", {})
         if job.get("uses", "").partition("@")[0] == callee and isinstance(bindings, dict):
-            remaining = {
-                key: value
-                for key, value in bindings.items()
-                if key not in allowed or value != "${{ secrets." + allowed[key] + " }}"
-            }
+            remaining = {key: value for key, value in bindings.items() if key not in allowed or value != allowed[key]}
             definition = {**definition, "jobs": {**jobs, job_id: {**job, "secrets": remaining}}}
     yield from _credential_violations(definition)
 
@@ -224,22 +223,57 @@ def test_selected_ref_reviewer_job_uses_the_gym_app() -> None:
     }
 
 
-def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
-    """Check the membership dispatch, schedule and team and roster credentials."""
+@pytest.mark.parametrize(
+    ("ref", "source"),
+    [
+        ("refs/heads/main", "environment"),
+        ("refs/heads/Main", "repository"),
+        ("refs/heads/r0.5.0", "repository"),
+        ("refs/heads/pull-request/42", "repository"),
+        ("refs/tags/main", "repository"),
+    ],
+)
+def test_membership_workflow_preserves_selected_ref_and_credentials(ref: str, source: str, tmp_path: Path) -> None:
+    """Run the actual ref selector and verify the signer, roster and alert bindings."""
     path = ROOT / ".github/workflows/validate-codeowners-membership.yml"
     membership = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     assert membership["on"] == {"schedule": [{"cron": "0 13 * * *"}], "workflow_dispatch": ""}
+    route = membership["jobs"]["select-credential"]
+    assert route["permissions"] == {} and "secrets" not in route
+    assert route["outputs"] == {"source": "${{ steps.select.outputs.source }}"}
+    (select,) = route["steps"]
+    assert select["id"] == "select" and select["env"] == {
+        "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"
+    }
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-eu", "-o", "pipefail", "-c", select["run"]],
+        env={"DEFAULT_BRANCH": "main", "GITHUB_REF": ref, "GITHUB_OUTPUT": str(output)},
+        check=True,
+    )
+    assert output.read_text().splitlines() == ["source=" + source]
     job = membership["jobs"]["validate-codeowners-membership"]
+    assert job["needs"] == "select-credential"
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
         "@cac9f0e66fbc558b010c470f1d5eddff2fc8d349"
     )
-    assert job["with"] == {"membership_app_id": "${{ vars.GYM_PR_APP_ID }}"}
+    assert job["with"] == {
+        "protected-pr-app": "${{ needs.select-credential.outputs.source == 'environment' }}",
+        "membership_app_id": "${{ needs.select-credential.outputs.source == 'repository' && vars.GYM_PR_APP_ID || '' }}",
+    }
     assert job["secrets"] == {
-        "MEMBERSHIP_APP_PRIVATE_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
+        "PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+        "MEMBERSHIP_APP_PRIVATE_KEY": (
+            "${{ needs.select-credential.outputs.source == 'repository' && secrets.GYM_PR_APP_PRIVATE_KEY || '' }}"
+        ),
         "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
     }
+    job["secrets"]["MEMBERSHIP_APP_PRIVATE_KEY"] = "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}"
+    assert list(_workflow_violations(".github/workflows/validate-codeowners-membership.yml", membership)) == [
+        "GYM_PR_APP_PRIVATE_KEY"
+    ]
 
 
 def test_guardwords_receives_only_its_catalog_deploy_key() -> None:
@@ -279,17 +313,19 @@ def test_matrix_secret_candidates() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "job_id", "parameter", "secret"),
+    ("path", "job_id", "parameter", "reference"),
     [
         (path, job_id, name, value)
         for (path, job_id), (_, bindings) in EXTERNAL_CREDENTIALS.items()
         for name, value in bindings.items()
     ],
 )
-def test_external_credential_is_limited_to_its_call_site(path: str, job_id: str, parameter: str, secret: str) -> None:
+def test_external_credential_is_limited_to_its_call_site(
+    path: str, job_id: str, parameter: str, reference: str
+) -> None:
     """Other jobs, aliases, files and callees must not inherit an integration exception."""
     callee, _ = EXTERNAL_CREDENTIALS[path, job_id]
-    reference = "${{ secrets." + secret + " }}"
+    (secret,) = _credential_violations(reference)
     other_parameter = secret if secret != parameter else "OTHER"
     job = {"uses": callee + "@main", "secrets": {parameter: reference, other_parameter: reference}}
     workflow = {"jobs": {job_id: job, "extra": {"steps": [{"env": {"TOKEN": reference}}]}}}

@@ -27,11 +27,30 @@ permissions:
   contents: read
 
 jobs:
+  select-credential:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      source: ${{ steps.select.outputs.source }}
+    steps:
+      - id: select
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "source=environment" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "source=repository" | tee -a "$GITHUB_OUTPUT"
+          fi
+
   validate-codeowners-membership:
+    needs: select-credential
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@cac9f0e66fbc558b010c470f1d5eddff2fc8d349
     with:
-      membership_app_id: ${{ vars.GYM_PR_APP_ID }}
+      protected-pr-app: ${{ needs.select-credential.outputs.source == 'environment' }}
+      membership_app_id: ${{ needs.select-credential.outputs.source == 'repository' && vars.GYM_PR_APP_ID || '' }}
     secrets:
       ROSTER_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
-      MEMBERSHIP_APP_PRIVATE_KEY: ${{ secrets.GYM_PR_APP_PRIVATE_KEY }}
+      PR_AUTOMATION_SIGNING_KEY: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
+      MEMBERSHIP_APP_PRIVATE_KEY: ${{ needs.select-credential.outputs.source == 'repository' && secrets.GYM_PR_APP_PRIVATE_KEY || '' }}
       SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
