@@ -82,16 +82,23 @@ from a genuinely nondeterministic test so neither silently corrupts the other's 
 
 ## Running an agent
 
-`configs/scale_swe_opencode.yaml` wires the opencode sandboxed agent to
-`scale_swe_resources_server`, pointed at `data/scale_swe_training.jsonl`. It lives in a separate
-file rather than folded into `scale_swe.yaml` so golden-patch validation (which never touches an
-agent) doesn't need to pull in the agent's much larger sandbox/permission config.
+`configs/scale_swe_opencode.yaml` runs `opencode_agent` through `single_agent_turn` against
+`scale_swe_resources_server`, pointed at `data/scale_swe_training.jsonl`: the server lends the task sandbox to the
+agent session as described under Episode sessions below, and rows reach it through the `scale_swe` taskset. It lives
+in a separate file rather than folded into `scale_swe.yaml` so golden-patch validation (which never touches an agent)
+doesn't need to pull in the agent's much larger sandbox/permission config. The `opencode_agent` README still lists its
+session path as evaluation only, so check its token capture before you train on these rollouts.
 
 ```bash
 gym env start \
   --config resources_servers/scale_swe/configs/scale_swe_opencode.yaml \
   --config responses_api_models/vllm_model/configs/vllm_model.yaml
 ```
+
+`configs/scale_swe_opencode_legacy_agent.yaml` is deprecated. It wires `opencode_sandboxed_agent` to the same
+resources server through the `legacy_agent` relay, and that agent
+[will be removed](../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx) after the Environment
+Server migration.
 
 ## Episode sessions
 
@@ -130,5 +137,9 @@ names the session for `/verify`, and `/close_session` ends it.
   progress gets that long to finish, and then its sandboxes are stopped anyway. A stop that fails is logged,
   and the provider's TTL reclaims the sandbox.
 
-The cookie path that an Agent's `/run` uses is unchanged: it does not replay or mask, the stops inside its
-requests are not bounded, and the sandboxes it still holds at shutdown are left to the provider's TTL.
+The cookie path that an Agent's `/run` uses grades and masks the same way: a verification without a verdict
+(including a capture lost to infrastructure) is masked with a `failure_kind`, and a repository the agent broke
+scores a completed 0. It does not replay. Its task sandbox stop gets the same bounded wait, but its verifier
+sandbox stops do not. A verification takes the task sandbox and its state out of the session before the capture,
+so a new seed with the same cookie keeps its own sandbox. If the stop of the captured sandbox fails, the
+provider's TTL reclaims it, as it does for the sandboxes the cookie path still holds at shutdown.
