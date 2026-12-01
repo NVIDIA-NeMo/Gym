@@ -62,6 +62,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_RUNTIME_UNSUPPORTED,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -78,7 +79,9 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     NeMoGymSummary,
+    NgFailureEvent,
     UnsupportedContentError,
+    observe_failure,
     split_text_and_media,
 )
 from nemo_gym.models import CaptureStore
@@ -589,6 +592,28 @@ _EXEC_HELPER_CHECK = (
 _EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
 
 
+def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedError:
+    """The seed refusal for a task image that cannot load the exec tool's process helper.
+
+    The refusal fails the episode once. The harness failure it is raised from names the kind and is observed on the
+    request, so the reply forwards it to the caller's failure report.
+    """
+    failure = NgFailureEvent(
+        boundary="harness",
+        failure_kind=AGENT_RUNTIME_UNSUPPORTED,
+        failure_reason=(
+            f"OpenClaw {openclaw_version} {_EXEC_TOOL_UNAVAILABLE}: its compiled process helper does not load "
+            "(it needs glibc 2.33 or newer, or musl)."
+        ),
+        operation="openclaw.setup",
+        stage="seed",
+    )
+    observe_failure(failure)
+    refusal = AgentSeedRejectedError(detail)
+    refusal.__cause__ = failure
+    return refusal
+
+
 # Gym's model server already retries upstream rate limits and errors, so sandbox sessions keep the two same-model
 # retries 2026.6.11 made. 2026.11.5 reads them from the agent's session settings and otherwise retries a rate limit up
 # to 15 times; releases without the setting ignore it.
@@ -938,10 +963,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     checked.stdout or "", self.config.openclaw_version
                 ):
                     # A missing or incomplete runtime, another version or an old Node fails the same way every time.
-                    raise AgentSeedRejectedError(
+                    detail = (
                         f"OpenClaw runtime in {runtime} does not run openclaw_version {self.config.openclaw_version} "
                         f"(exit {checked.return_code}): {details}"
                     )
+                    if checked.return_code == 4 and _EXEC_TOOL_UNAVAILABLE in (checked.stderr or ""):
+                        raise _exec_tool_refusal(self.config.openclaw_version, detail)
+                    raise AgentSeedRejectedError(detail)
             else:
                 # Install only the agent runtime in the existing task sandbox.
                 # Resources has already prepared the task repository and its dependencies.
@@ -956,9 +984,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 unavailable = _EXEC_TOOL_UNAVAILABLE in (installed.stderr or "")
                 if installed.return_code == 3 and not installed.error_type and unavailable:
                     # The image cannot load OpenClaw's compiled process helper; every attempt fails the same way.
-                    raise AgentSeedRejectedError(
+                    raise _exec_tool_refusal(
+                        self.config.openclaw_version,
                         f"OpenClaw {self.config.openclaw_version} cannot run in this task image: "
-                        f"{(installed.stderr or '').strip()[-2000:]}"
+                        f"{(installed.stderr or '').strip()[-2000:]}",
                     )
                 if installed.return_code != 0 or installed.error_type:
                     raise RuntimeError(
