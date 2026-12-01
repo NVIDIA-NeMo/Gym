@@ -3,12 +3,25 @@ version: 0.1.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
-domain: other
+domain: audio_understanding
 description: Spoken question answering, instruction following and safety on 11 VoiceBench subsets, scored per subset with the VoiceBench evaluators and a GPT judge.
 modality: audio
 licensing: Apache-2.0
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- pzelasko
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+domains:
+- general
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
