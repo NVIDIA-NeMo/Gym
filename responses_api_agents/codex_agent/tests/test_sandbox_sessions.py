@@ -245,6 +245,43 @@ def close_body(session_id):
     return {"agent_session_id": session_id, "episode_id": seed().episode_id.model_dump()}
 
 
+def test_gzip_rejects_local_execution_before_calling_resources(setup):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = True
+    agent.config.resources_server = {"type": "resources_servers", "name": "resources"}
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/responses", json={"input": "task"})
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"]
+            == "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+
+        run = client.post("/run", json={"responses_create_params": {"input": "task"}})
+        assert run.status_code == 422
+        assert (
+            run.json()["detail"]
+            == "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+    agent.server_client.post.assert_not_called()
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gzip_enabled", [False, True])
+def test_gzip_helper_is_uploaded_only_when_enabled(setup, gzip_enabled):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = gzip_enabled
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert result.status_code == 200, result.text
+        directory = sandbox.directory
+        assert (f"{directory}/request_gzip.mjs" in sandbox.files) is gzip_enabled
+        payload = json.loads(sandbox.files[f"{directory}/input.json"])
+        assert payload["gzip_requests_enabled"] is gzip_enabled
+
+
 def test_http_agent_session_flow_runs_codex_in_borrowed_sandbox(setup):
     agent, sandbox = setup
     with patch.object(agent, "_run_codex", AsyncMock(side_effect=AssertionError("host Codex must not run"))):
@@ -1294,14 +1331,27 @@ def test_incomplete_model_response_retains_reasoning_and_reports_usage_gap(setup
 
 
 @pytest.mark.parametrize(
-    "condition", ["completed", "failed-turn", "failed-exit", "in-turn", "other-error", "later-error"]
+    "warning,gap_code",
+    [
+        (
+            "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
+            "this can degrade performance and cause issues.",
+            "model_metadata_fallback",
+        ),
+        (
+            "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` "
+            "disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` "
+            "is enabled.",
+            "config_key_deprecated",
+        ),
+    ],
+    ids=["model-metadata", "multi-agent-deprecation"],
 )
-def test_startup_model_metadata_advisory_requires_successful_turn(setup, condition) -> None:
+@pytest.mark.parametrize(
+    "condition", ["completed", "failed-turn", "failed-exit", "in-turn", "other-error", "later-error", "changed-text"]
+)
+def test_startup_advisory_requires_successful_turn(setup, condition, warning, gap_code) -> None:
     agent, sandbox = setup
-    warning = (
-        "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
-        "this can degrade performance and cause issues."
-    )
     diagnostic = {
         "type": "item.completed",
         "item": {"id": "startup", "type": "error", "message": warning},
@@ -1313,6 +1363,8 @@ def test_startup_model_metadata_advisory_requires_successful_turn(setup, conditi
         sandbox.result["return_code"] = 1
     elif condition == "other-error":
         diagnostic["item"]["message"] = "Failed to initialize model client"
+    elif condition == "changed-text":
+        diagnostic["item"]["message"] += " The key is ignored."
     prefix = [started, diagnostic] if condition == "in-turn" else [diagnostic, started]
     if condition == "later-error":
         prefix.append(
@@ -1322,12 +1374,12 @@ def test_startup_model_metadata_advisory_requires_successful_turn(setup, conditi
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == (200 if condition in ("completed", "timed-out") else 502), response.text
+        assert response.status_code == (200 if condition == "completed" else 502), response.text
         body = response.json()
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200, closed.text
         observations = closed.json()["agent_observations"]
-        warnings = [gap for gap in observations["gaps"] if gap["code"] == "model_metadata_fallback"]
+        warnings = [gap for gap in observations["gaps"] if gap["code"] == gap_code]
         if condition == "completed":
             assert body["status"] == "completed"
             assert body["error"] is None
@@ -2879,9 +2931,13 @@ async def test_close_confirms_cleanup_before_provider_cancellation(local_session
     processes = []
     try:
         async with asyncio.timeout(5):
-            while not processes_path.exists():
-                await asyncio.sleep(0.01)
-        processes = json.loads(processes_path.read_text())
+            # The child creates the file before it writes the PIDs, so wait for the whole list.
+            while True:
+                try:
+                    processes = json.loads(processes_path.read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    await asyncio.sleep(0.01)
         processes.append(json.loads((Path(state.session.session_dir) / "runtime.json").read_text())["pid"])
         await state.close(3)
         assert state.session.closed and state.session.cleanup["cleanup_confirmed"] is True
@@ -3675,6 +3731,13 @@ def test_session_uses_native_call_identity_arguments_and_results(setup, custom):
     bundle = closed["agent_observations"]
     invocation, tool = bundle["records"]
     assert invocation["conversation"][1]["call_id"] == tool["tool_call_id"] == "provider-call"
+    assert invocation["conversation"][2]["call_id"] == tool["tool_call_id"]
+    assert tool["native_tool_call_id"] == "provider-call"
+    # The agent session reports schema 2.0 transcript attempts owned by this run's instance and clock.
+    assert bundle["schema_version"] == "2.0"
+    assert invocation["agent_instance"] == tool["agent_instance"] and tool["agent_instance"].startswith("codex-agent:")
+    assert tool["timings"][0]["boundary"] == "transcript"
+    assert tool["timings"][0]["clock_domain"].startswith("codex-wall:")
     assert invocation["conversation"][1]["input" if custom else "arguments"] == (
         "*** Begin Patch\n*** End Patch" if custom else '{"cmd":"exit 7"}'
     )
@@ -3847,6 +3910,7 @@ def test_later_rejection_preserves_real_tool_output_and_available_usage(setup, u
         assert invocation["status"] == "failed"
         assert observed_tool["status"] == "completed"
         assert invocation["conversation"][1]["call_id"] == observed_tool["tool_call_id"] == "provider-call"
+        assert observed_tool["native_tool_call_id"] == "provider-call"
         assert invocation["conversation"][2]["output"] == native_output
 
 
