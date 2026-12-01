@@ -977,8 +977,9 @@ async def test_worker_deadline_stays_a_failure_when_the_provider_finds_neither_r
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
     not_found = report_absent_files_as_not_found(s)
-    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline"):
+    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
         await r.run(payload().request)
+    assert worker_failure(caught.value) is None
     assert r.session.capture_error is not_found
     assert "sandbox_capture_failed" in {gap.code for gap in r.observations.gaps}
     await r.close()
@@ -1092,6 +1093,9 @@ async def test_capture_error_does_not_hide_confirmed_worker_failure(
         await r.run(payload().request)
     assert message in str(caught.value)
     assert not is_transient_infrastructure_error(caught.value)
+    if receipt["timed_out"]:
+        # Evidence that could not be read is not a time limit: the run has no cause the outcome policy can grade.
+        assert worker_failure(caught.value) is None
     assert r.session.capture_error is capture_error
     assert r.diagnostics == "ImportError: worker could not start"
     gaps = {gap.code: gap.detail for gap in r.observations.gaps}
@@ -1130,4 +1134,85 @@ async def test_provider_execution_failure_is_not_replaced_by_a_capture_error() -
         await r.run(payload().request)
     assert caught.value.__cause__ is provider_error
     assert "sandbox_capture_failed" in {gap.code for gap in r.observations.gaps}
+    await r.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_checkpoint", [False, True])
+async def test_capture_budget_spent_at_the_deadline_is_not_a_time_limit(has_checkpoint: bool) -> None:
+    r, s = runner()
+    r.close_timeout = 0.02
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    if has_checkpoint:
+        s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    download = s.download
+
+    async def stalled_result(source: str, destination: Path) -> None:
+        if source.endswith("/result.json"):
+            await asyncio.Event().wait()
+        await download(source, destination)
+
+    s.download = stalled_result
+    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
+        await asyncio.wait_for(r.run(payload().request), timeout=0.5)
+    assert isinstance(r.session.capture_error, TimeoutError)
+    assert worker_failure(caught.value) is None
+    await r.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_response", [False, True])
+async def test_outage_the_worker_published_stays_an_outage_when_closing_reached_the_deadline(
+    has_response: bool,
+) -> None:
+    from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
+
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    outage = artifact(RunnerError(kind="transient", message="ClientConnectionError: model server unreachable"))
+    if not has_response:
+        outage = outage.model_copy(update={"response": None})
+    s.files[r.directory + "/result.json"] = outage.model_dump_json()
+    request = payload().request
+    with pytest.raises((ConnectionError, NOOARunFailure), match="model server unreachable") as caught:
+        await r.run(request)
+    assert is_transient_infrastructure_error(caught.value)
+    assert worker_failure(caught.value) is None
+    assert request.model_cookies == {"model": "new"}
+    assert request.resource_cookies == {"resource": "new"}
+    if has_response:
+        assert caught.value.result.episode.response.output == artifact().response.output
+    await r.close()
+
+
+def rejected_artifact() -> SandboxResult:
+    """What the worker publishes when the model rejected its last request: a failed response and no runner error."""
+    from responses_api_agents.nooa_agent.result import set_response_lifecycle
+
+    work = artifact()
+    detail = "401, message='Unauthorized'"
+    return work.model_copy(
+        update={
+            "response": set_response_lifecycle(work.response, NOOATerminationReason.MODEL_REJECTED, detail),
+            "termination_reason": NOOATerminationReason.MODEL_REJECTED,
+            "termination_error": detail,
+            "model_status_code": 401,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_model_rejection_the_worker_published_is_the_outcome_when_closing_reached_the_deadline(
+    timed_out: bool,
+) -> None:
+    r, s = runner()
+    s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    s.files[r.directory + "/result.json"] = rejected_artifact().model_dump_json()
+    request = payload().request
+    result = await r.run(request)
+    assert result.termination_reason is NOOATerminationReason.MODEL_REJECTED
+    assert result.model_status_code == 401
+    assert result.episode.response == rejected_artifact().response
+    assert request.model_cookies == {"model": "new"}
     await r.close()

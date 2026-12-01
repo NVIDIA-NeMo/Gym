@@ -169,20 +169,38 @@ class SandboxNOOARunner:
             ):
                 await self._collect_diagnostics()
             if cleanup["timed_out"]:
-                evidence = self.artifact or self.checkpoint
+                deadline = "NOOA sandbox worker exceeded its execution deadline"
+                if capture_failure is not None:
+                    # Evidence that could not be read in full says nothing about the work the worker saved, so the
+                    # deadline stays an error without a cause for the outcome policy: nothing is graded.
+                    raise RuntimeError(deadline)
+                published = self.artifact
+                if (
+                    published is not None
+                    and published.error is None
+                    and published.termination_reason is NOOATerminationReason.MODEL_REJECTED
+                    and cleanup["error"] is None
+                ):
+                    # The worker publishes its result before it closes its clients. A model rejection that ended
+                    # the run is the run's outcome, whether or not closing then reached the deadline.
+                    request.model_cookies.update(published.model_cookies)
+                    request.resource_cookies.update(published.resource_cookies)
+                    return published.run_result()
+                if published is not None and published.error is not None and published.error.kind == "transient":
+                    # Likewise a dependency outage the worker published stays that outage.
+                    raise ConnectionError(published.error.message)
+                evidence = published or self.checkpoint
                 # A worker stopped by the supervisor's SIGTERM publishes its work as a cancelled result. A fatal
-                # or transient error in that result is the run's own failure.
+                # error in that result is the run's own failure.
                 stopped = evidence is not None and (evidence.error is None or evidence.error.kind == "cancelled")
                 own_error = evidence is not None and evidence.error is not None and evidence.error.kind == "fatal"
                 # The supervisor stopped the worker at its deadline: a time limit, not a retryable dependency
                 # outage. The run fails with the harness's own limit as its cause, or with its own error when the
                 # worker published one, and the environment's outcome policy decides whether it is graded.
                 failure = NOOAWorkerFailure(
-                    "NOOA sandbox worker exceeded its execution deadline",
-                    failure_kind=AGENT_RUN_ERROR if own_error else AGENT_LIMIT,
-                    ran=True,
+                    deadline, failure_kind=AGENT_RUN_ERROR if own_error else AGENT_LIMIT, ran=True
                 )
-                if cleanup["error"] is None and capture_failure is None and stopped and evidence.response is not None:
+                if cleanup["error"] is None and stopped and evidence.response is not None:
                     # The work the worker saved is the response of the failed run.
                     failure.result = self._deadline_result(request, evidence)
                 raise failure

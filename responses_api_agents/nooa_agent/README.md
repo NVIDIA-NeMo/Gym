@@ -84,8 +84,10 @@ maps `agent_limit` to `fail`, or `agent_run_error` to `verify` or `retry`, in
 `agent_outcome_policy.by_failure_kind`. Each reply that carries such a response forwards one failure event for it
 (boundary `harness`, stage `agent`, operation `harness.run`), with the same ID on a repeated request.
 
-A worker that ended on its
-own without saved work may never have started its task and stays an error, and a dependency outage stays an
-HTTP 503. A checkpoint is the response of such a failed run; it is never returned as a completed one. Transient artifact
+Three outcomes at the deadline are not a limit. Saved work that could not be read in full, after the transfer's
+retry or its time budget, stays an error and is not graded. A dependency outage the worker published before
+closing reached the deadline stays an HTTP 503, and a model rejection it published keeps its own cause and upstream
+status. A worker that ended on its own without saved work may never have started its task and stays an error. A
+checkpoint is the response of such a failed run; it is never returned as a completed one. Transient artifact
 transfer failures receive one retry within the existing capture deadline. Worker startup and supervisor failures
 retain up to 2,000 characters of output-log diagnostics after artifact capture.
