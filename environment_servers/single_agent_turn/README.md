@@ -90,7 +90,7 @@ The server supports `num_workers > 1`. Episode state and cleanup remain local to
 
 ## A sandbox for each attempt
 
-Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. This also applies to a Simple Agent that only calls the model. Omit both settings to have the Environment Server start no sandbox. A sandbox that the Resources Server already lends at seed is still passed to the agent.
+Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. The agent must accept the borrowed group at seed. This also applies to a Simple Agent that only calls the model. Omit both settings to have the Environment Server start no sandbox. A sandbox that the Resources Server already lends at seed is still passed to the agent.
 
 An agent that calls tools needs a sandbox. A supported harness can also start its own and return the sandbox ID when seeded. If the agent has no sandbox for its calls, the episode fails before activation. For a model-only pairing, omit unused tool grants such as `resources_tool_transports: [direct_http]`. Simple Agent can predict function calls for grading with `execute_tools: false`. Each tool service runs where it is deployed.
 
@@ -116,7 +116,7 @@ With the example configuration, each attempt follows these steps.
 | Step | What happens |
 |------|--------------|
 | Seed | After the Resources and tool server seeds, the server starts the sandbox through its `OwnedSandboxes` with the typed network rule, then seeds the agent with operate-scope `sandbox_access` to it. A Resources seed that lends a sandbox of its own fails the attempt (not retried): one attempt has one sandbox owner. |
-| Agent turn | A sandbox-capable harness such as Simple Agent runs its turn in the borrowed group. `model_only` lets the sandbox reach the model server's host and no other host. |
+| Agent turn | Simple Agent runs its whole loop in the borrowed group. Each harness chooses which operations to run through the borrowed handle. `model_only` limits connections from the sandbox to the model server's host. Operations the harness runs on the agent host use that host's network policy. |
 | Verify | After the agent closes, `/verify` runs where the Resources Server's `verifier_mode` says. When it is lent a group, it receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to it. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
 | Cleanup | The server stops every group after its last borrower and retries failed stops during episode cleanup. Providers that enforce `ttl_s` also reclaim groups left running after a crash. |
 
@@ -124,7 +124,7 @@ With the example configuration, each attempt follows these steps.
 
 A network rule allows each named server's whole host, so `model_only` also reaches other servers on the model server's node. An episode that grants tools (`resources_tool_transports` or `tool_servers`) needs `network: model_and_tools` with those servers in `sandbox_config.tool_servers`, since a harness in the sandbox calls them from there.
 
-At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. There is no host fallback: if the sandbox cannot start, or cannot be lent to the verifier, the attempt fails as a retryable infrastructure failure and records no reward. Choose a harness that runs its loop in the borrowed group when the task requires that placement. Simple Agent accepts a lent sandbox when it can reach the model and its granted tools. A subclass using Simple Agent’s seed must explicitly opt in to the standard loop. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
+At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. If the sandbox cannot start, its working directory cannot be created, or a verifier that requires a sandbox cannot borrow its group, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
 
 A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
 
