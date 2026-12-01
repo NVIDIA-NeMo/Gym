@@ -104,9 +104,13 @@ async def main() -> None:
 
     logging.basicConfig(level=logging.WARNING)
     settings = json.loads(Path(sys.argv[1]).read_text())
+    if hermes_source := settings.get("hermes_source"):
+        os.environ["HERMES_SPEC"] = hermes_source
     module = importlib.import_module(settings["agent_module"])
     agent_class = getattr(module, settings["agent_class"])
     config_class = getattr(module, settings["agent_config_class"])
+    if hermes_source and "hermes_version" not in config_class.model_fields:
+        raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
     model_url = settings["model_url"]
     relay_runner = None
     if settings.get("model_relay_port"):

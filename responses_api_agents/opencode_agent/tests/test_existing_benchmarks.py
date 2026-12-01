@@ -9,6 +9,7 @@ from omegaconf import DictConfig, OmegaConf
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, get_first_server_config_dict
 from nemo_gym.environment import discover_agents
 from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig, _session_opencode_config_error
+from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 from responses_api_agents.opencode_sandboxed_agent.app import OpenCodeSandboxedAgentConfig
 
 
@@ -61,7 +62,7 @@ def test_permission_profile_loads_with_cli_override(override: bool, monkeypatch:
     # OpenCode applies the last matching rule, so the denials must follow "*"; a `tools` map would be placed before it.
     assert list(permissions).index("*") < list(permissions).index("webfetch")
     assert "tools" not in settings.opencode_config
-    assert "opencode_version" not in settings
+    assert settings.opencode_version == OPENCODE_VERSION
 
 
 @pytest.mark.parametrize("recipe", ["opencode", "opencode_server_tools"])

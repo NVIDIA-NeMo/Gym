@@ -1755,6 +1755,68 @@ def test_optional_reported_usage_stays_unknown_across_root_and_subagent_calls(un
         )
 
 
+@pytest.mark.parametrize(
+    ("step", "stopped"),
+    [
+        ({"finish": "tool-calls", "time": {"created": 1, "completed": 2}}, False),
+        # Process killed while the step's tools were running: OpenCode never reached step-finish or cleanup.
+        ({"time": {"created": 1}}, True),
+        # Stopped and cleaned up: the message has time.completed and a MessageAbortedError, but no finish.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "MessageAbortedError"}}, True),
+        # A failed model call has no usage to store, so its zero counters count as measured.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "APIError"}}, False),
+        # In an export without step fields, the counters are included in the usage sum.
+        ({}, False),
+    ],
+)
+def test_a_step_stopped_before_step_finish_leaves_the_usage_unknown(step, stopped):
+    infos = [
+        {
+            "role": "assistant",
+            "finish": "stop",
+            "time": {"created": 0, "completed": 1},
+            "tokens": {"input": 10, "output": 3, "reasoning": 2, "cache": {"read": 4, "write": 1}},
+        },
+        {"role": "assistant", "tokens": {"input": 7, "output": 5, "reasoning": 1, "cache": {"read": 2}}, **step},
+    ]
+    usage = OpenCodeAgent._session_usage({"usage_messages": infos})
+    if stopped:
+        assert usage is None
+    else:
+        assert (usage.input_tokens, usage.output_tokens) == (24, 11)
+    assert [OpenCodeAgent._stopped_before_usage(info) for info in infos] == [False, stopped]
+
+
+def test_session_http_reports_a_stopped_step_as_usage_unavailable(setup, tmp_path):
+    agent, sandbox = setup
+    export = json.loads(sandbox.events)
+    # The agent timeout, for example, stopped a subagent's step while its tool was running, so the step's message
+    # kept OpenCode's placeholder zeros. Usage messages include subagent sessions as well and have no IDs of their own.
+    stopped = {
+        "role": "assistant",
+        "time": {"created": 101},
+        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    export["usage_messages"] = [message["info"] for message in export["messages"]] + [stopped]
+    export["activation_message_ids"] = ["msg_user", "msg_answer", "msg_stopped"]
+    sandbox.events = json.dumps(export)
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        activated = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        activated.raise_for_status()
+        response = activated.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        closed.raise_for_status()
+    assert response["status"] == "completed"
+    assert response["usage"] is None
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "model_call_usage_unavailable"] == [
+        "msg_stopped: step stopped before OpenCode stored its usage"
+    ]
+
+
 @pytest.mark.parametrize("cache,reasoning", [(0, 0), (4, 0), (0, 2), (4, 2)])
 def test_session_http_usage_gaps_follow_persisted_optional_counter_availability(setup, tmp_path, cache, reasoning):
     agent, sandbox = setup

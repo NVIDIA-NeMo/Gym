@@ -80,6 +80,7 @@ from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERM
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
 from nemo_gym.utils.path_utils import aggregation_sources_path_for
+from tests.helpers.reverification import build_reverification_payload
 
 
 _TOOL_TRAJECTORY_SHA256 = (
@@ -809,6 +810,41 @@ class TestYieldInputsAndRolloutsPaired:
 
 
 class TestBuildVerifyPayload:
+    @pytest.mark.parametrize("errors", [[], ["service_error: HTTP 429"]])
+    def test_preserves_original_mcp_environment_without_reusing_its_grade(self, errors: list[str]) -> None:
+        pair = InputRolloutPair(
+            input={
+                "task_id": {"taskset": "mcp_atlas", "task_id": "a"},
+                "task_input": {"verifier_metadata": {"task_id": "a", "claims": ["A claim"]}},
+            },
+            rollout={
+                "response": {"output": []},
+                # The row's generic top-level metric names are not forwarded; another server may use them itself.
+                "service_errors": errors,
+                "tool_calls": 1,
+                "provenance": {"backend": "scale_live"},
+                "mcp_atlas_environment": {
+                    "service_errors": errors,
+                    "tool_calls": 1,
+                    "provenance": {"backend": "scale_live"},
+                },
+                "reward": 0.0,
+                "coverage": 0.0,
+                "mask_sample": True,
+                NG_FAILURE_CLASS_KEY: JUDGE_FAILED_FAILURE_CLASS,
+            },
+        )
+
+        assert build_reverification_payload(input_row=pair.input, saved_row=pair.rollout) == {
+            "verifier_metadata": {"task_id": "a", "claims": ["A claim"]},
+            "response": {"output": []},
+            "mcp_atlas_environment": {
+                "service_errors": errors,
+                "tool_calls": 1,
+                "provenance": {"backend": "scale_live"},
+            },
+        }
+
     @pytest.mark.parametrize("forward", [None, False, True])
     def test_saved_agent_evidence_requires_explicit_opt_in(self, forward):
         evidence = {"schema_version": "2.0", "source": "opencode", "records": []}
@@ -2839,6 +2875,28 @@ class TestRolloutReverificationRunFromConfig:
         assert len(returned) == 1
         assert returned[0][TASK_INDEX_KEY_NAME] == 0
         assert returned[0]["reward"] == 1.0
+
+    async def test_a_kill_shaped_result_is_announced_though_it_is_written_nowhere(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        pairs = [
+            (self._make_row("agent_a", task=0), {"reward": 1.0}),
+            (self._make_row("agent_a", task=1), {"reward": 0.0, NG_NO_PERSIST_KEY: True}),
+        ]
+        self._patch_common(monkeypatch, pairs)
+
+        returned = await RolloutReverificationHelper().run_from_config(
+            self._make_config(tmp_path, disable_aggregation=True)
+        )
+
+        # Nothing about where it is written or counted changes: one row in the output, none in the sidecar.
+        assert len(returned) == 1
+        assert len(self._read_jsonl(tmp_path / "output.jsonl")) == 1
+        assert self._read_jsonl(tmp_path / "output_failures.jsonl") == []
+        output = capsys.readouterr()
+        announced = [line for line in (output.out + output.err).splitlines() if "rollout not recorded" in line]
+        assert len(announced) == 1
+        assert "a resume verifies it again" in announced[0] and '"task_index": 1' in announced[0].replace("_ng_", "")
 
     @pytest.mark.parametrize(
         ("include_failure_class", "reported_failure_class", "expected_failure_class"),
