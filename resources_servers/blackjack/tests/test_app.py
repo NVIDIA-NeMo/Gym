@@ -21,9 +21,9 @@ import httpx
 import pytest
 from omegaconf import DictConfig
 
-from nemo_gym.base_resources_server import BaseResourcesServerConfig
-from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseOutputMessage, NeMoGymResponseOutputText
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseOutputMessage, NeMoGymResponseOutputText
+from nemo_gym.server_runtime import BaseResourcesServerConfig
 from resources_servers.blackjack import app as blackjack_app
 from resources_servers.blackjack.app import BlackjackEnv, _hand_value
 
@@ -189,7 +189,8 @@ def _step(action: str) -> dict:
 
 
 def _control(checkpoint_id: str = "c1", **extra) -> dict:
-    return {"checkpoint_id": checkpoint_id, "deadline_ts": time.time() + 5, **extra}
+    # CI runs several server suites on one runner, where checkpoint I/O can take longer than 5 s.
+    return {"checkpoint_id": checkpoint_id, "deadline_ts": time.time() + 30, **extra}
 
 
 def _checkpointed_env() -> tuple[BlackjackEnv, httpx.AsyncClient]:

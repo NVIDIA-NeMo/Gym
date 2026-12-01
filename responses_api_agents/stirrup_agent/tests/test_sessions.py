@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Agent sessions in a borrowed sandbox, run on the local sandbox provider in a temporary directory."""
 
+import asyncio
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -12,15 +16,22 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from nemo_gym.agent_utils import uv_bootstrap
-from nemo_gym.base_responses_api_agent import AgentCloseSessionRequest, AgentSeedSessionRequest
-from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.episode_types import EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, agent_tools
-from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
-from nemo_gym.sandbox.providers.base import SandboxExecResult
-from nemo_gym.server_utils import ServerClient
-from nemo_gym.tool_access import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.agents import (
+    ROLLOUT_STOP_METADATA_KEY,
+    AgentCloseSessionRequest,
+    AgentSeedSessionRequest,
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxSession,
+    agent_tools,
+    raises_agent_failure,
+)
+from nemo_gym.agents.utils import sandbox_python
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from responses_api_agents.stirrup_agent import app, sandbox
 from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupAgentWrapperConfig
 from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
@@ -72,6 +83,7 @@ def root(tmp_path, monkeypatch) -> Path:
         return box
 
     monkeypatch.setattr(AsyncSandbox, "connect", connect)
+    monkeypatch.setattr(SandboxPythonRuntime, "is_installed", AsyncMock(return_value=True))
     monkeypatch.setattr(sandbox, "SANDBOX_PYTHON", sys.executable)
     monkeypatch.setattr(sandbox, "_PACKAGE_DIR", str(tmp_path / "harness/responses_api_agents/stirrup_agent"))
     return root
@@ -87,6 +99,64 @@ def _seed(client: TestClient, **grants):
 def _close(client: TestClient):
     body = AgentCloseSessionRequest(agent_session_id="agent-session", episode_id=_EPISODE)
     return client.post("/v1/agent_sessions/close", json=body.model_dump(mode="json"))
+
+
+async def test_runner_ignores_task_python_settings_but_preserves_them_for_tools(tmp_path, monkeypatch):
+    harness, task = tmp_path / "harness", tmp_path / "task"
+    harness.mkdir()
+    task.mkdir()
+    (harness / "sibling.py").write_text("VALUE = 'trusted'\n")
+    (task / "json.py").write_text("raise RuntimeError('task json imported')\n")
+    (task / "task_only.py").write_text("VALUE = 'task'\n")
+    (harness / "sandbox_runner.py").write_text(
+        "import importlib.util, json, subprocess, sibling\n"
+        "assert sibling.VALUE == 'trusted'\n"
+        "assert importlib.util.find_spec('task_only') is None\n"
+        "print(json.dumps(subprocess.check_output(['python'], text=True).splitlines()))\n"
+    )
+    task_python = task / "python"
+    task_python.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "task-python" "$HOME" "$PATH" "$VIRTUAL_ENV" '
+        '"$PYTHONPATH" "$PYTHONHOME" "$PYTHONUSERBASE"\npwd\n'
+    )
+    task_python.chmod(0o755)
+    task_env = {
+        "HOME": str(task / "home"),
+        "PATH": f"{task}:{os.environ['PATH']}",
+        "VIRTUAL_ENV": str(task / "venv"),
+        "PYTHONPATH": str(task),
+        "PYTHONHOME": str(task / "not-a-python-install"),
+        "PYTHONUSERBASE": str(task / "user-site"),
+    }
+
+    async def execute(_session, *, stage_activation, **_kwargs):
+        command = await stage_activation()
+        process = await asyncio.create_subprocess_exec(
+            *command.argv,
+            cwd=task,
+            env={**os.environ, **task_env},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10)
+        assert process.returncode == 0, stderr.decode(errors="replace")
+        assert json.loads(stdout) == ["task-python", *task_env.values(), str(task)]
+        return {"resources_cookies": {}}
+
+    monkeypatch.setattr(sandbox, "SANDBOX_PYTHON", sys.executable)
+    monkeypatch.setattr(sandbox, "_PACKAGE_DIR", str(harness))
+    monkeypatch.setattr(SandboxSession, "execute", execute)
+    state = sandbox.StirrupSessionState(
+        request=AgentSeedSessionRequest(
+            agent_session_id="session", episode_id=_EPISODE, task_id=TaskId(taskset="test", task_id="task")
+        ),
+        session=SandboxSession(
+            sandbox=AsyncMock(), session_dir=str(tmp_path / "session"), workdir=str(task), harness="stirrup"
+        ),
+        tool_access=None,
+        resources_cookies={},
+    )
+    await state.execute({}, timeout=10, close_timeout=10)
 
 
 def test_an_episode_runs_stirrup_in_the_borrowed_sandbox(agent, client, root, monkeypatch):
@@ -167,6 +237,225 @@ def test_an_agent_that_runs_out_of_wall_time_answers_with_its_partial_run_as_inc
     assert invocation["status"] == "incomplete"
 
 
+def test_a_run_stopped_once_its_task_has_ended_answers_as_completed_and_ends_with_its_last_call(
+    agent, root, monkeypatch
+):
+    """POST /rollouts/{rollout_id}/stop with completed (the environment server's stop once the task has ended) ends
+    the runner while its last call waits for an answer, as the call that ended the task waits until the run is over.
+    The run answers as completed, marked as stopped and not as a timeout, and ends with that call."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer(
+        [
+            _call("code_exec", json.dumps({"cmd": "echo draft > report.txt"})),
+            _call("code_exec", json.dumps({"cmd": "touch started && sleep 30"})),
+            None,
+        ]
+    )
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    responses = []
+    try:
+        # One event loop for the activation and the stop, as in a server.
+        with TestClient(agent.setup_webserver()) as client:
+            _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            activation = threading.Thread(
+                target=lambda: responses.append(
+                    client.post(
+                        f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                        json={
+                            "input": [{"role": "user", "content": "Write the report."}],
+                            "model": "policy",
+                            "tools": _TOOLS,
+                        },
+                    )
+                )
+            )
+            activation.start()
+            deadline = time.monotonic() + 60
+            while not (root / "started").exists():
+                assert time.monotonic() < deadline, "the second tool call never started"
+                time.sleep(0.05)
+            stop = client.post(
+                f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": True}
+            )
+            activation.join(120)
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert stop.status_code == 200, stop.text
+    assert stop.json()["stopped"]
+    (response,) = responses
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["incomplete_details"]) == ("completed", None)
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
+    assert "stop_reason" not in body["metadata"]
+    calls = [item for item in body["output"] if item["type"] == "function_call"]
+    assert len(calls) == 2
+    assert "sleep 30" in calls[-1]["arguments"]
+    assert body["output"][-1]["type"] == "function_call"
+    assert (root / "report.txt").read_text() == "draft\n"
+    assert closed.status_code == 200, closed.text
+    # The close says the run completed, as its response does (report_completed_rollout_stop).
+    (invocation,) = [r for r in closed.json()["agent_observations"]["records"] if r["kind"] == "agent_invocation"]
+    assert invocation["status"] == "completed"
+
+
+@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize("stopped_while", ["seeding", "seeded"])
+def test_a_stop_before_the_runner_starts_answers_without_a_model_call(
+    agent, root, monkeypatch, stopped_while, completed
+):
+    """A rollout stop accepted while the session seeds, or after the seed and before the activation, keeps the runner
+    from starting: the supervisor launches nothing. The activation answers with no turns, the stop's marker and the
+    status the stop asked for, and the session closes with the seed's cookies."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "touch ran"}))])
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    stops = []
+    try:
+        # One event loop for the seed, the activation and the stop, as in a server.
+        with TestClient(agent.setup_webserver()) as client:
+
+            def stop() -> None:
+                stops.append(
+                    client.post(
+                        f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": completed}
+                    )
+                )
+
+            if stopped_while == "seeding":
+                install = sandbox.StirrupSessionState.install_runtime
+
+                async def install_after_a_stop(self, *, timeout):
+                    await asyncio.to_thread(stop)
+                    await install(self, timeout=timeout)
+
+                monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", install_after_a_stop)
+            seeded = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            if stopped_while == "seeded":
+                stop()
+            response = client.post(
+                f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                json={"input": [{"role": "user", "content": "Write the report."}], "model": "policy", "tools": _TOOLS},
+            )
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert seeded.status_code == 200, seeded.text
+    (stopped,) = stops
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["stopped"]
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == ("completed" if completed else "incomplete")
+    marker = {"reason": "task_ended", **({"completed": True} if completed else {})}
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == marker
+    assert "stop_reason" not in body["metadata"]
+    assert body["output"] == []
+    assert model.requests == []
+    assert not (root / "ran").exists()
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["resources_cookies"] == {"session": "seeded"}
+    (invocation,) = [r for r in closed.json()["agent_observations"]["records"] if r["kind"] == "agent_invocation"]
+    assert invocation["status"] == ("completed" if completed else "incomplete")
+
+
+def test_a_run_stopped_before_it_starts_answers_as_an_empty_stopped_run(agent, root, monkeypatch):
+    """A rollout stop that arrives after the seed and before the run ends the runner before launch."""
+    resources = _Resources(_resources_app([]))
+    model = _ModelServer([_call("code_exec", json.dumps({"cmd": "echo draft"}))])
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: model.base_url)
+    tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
+    try:
+        with TestClient(agent.setup_webserver()) as client:
+            _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
+            stop = client.post(
+                f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "task_ended", "completed": True}
+            )
+            response = client.post(
+                f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
+                json={"input": [{"role": "user", "content": "Write the report."}], "model": "policy", "tools": _TOOLS},
+            )
+            closed = _close(client)
+    finally:
+        model.close()
+        resources.close()
+
+    assert stop.json()["stopped"]
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["output"]) == ("completed", [])
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
+    assert model.requests == []
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["agent_observations"]["gaps"] == []
+
+
+@pytest.mark.parametrize("ended_by", ["stop", "deadline"])
+def test_a_runner_ended_during_its_start_is_a_stopped_run_only_when_a_stop_ended_it(
+    agent, root, tmp_path, monkeypatch, ended_by
+):
+    """The supervisor can end the runner during its start, before the runner handles SIGTERM, so it writes no report.
+    A rollout stop that ended it answers as an empty stopped run. A deadline with no stop stays a failure."""
+    # The request names no tools, so no finish tool either.
+    agent.config.finish_tool_names = None
+    started = tmp_path / "runner-started"
+    fake_python = tmp_path / "python"
+    # Only the runner is replaced, by a start that never ends; the supervisor runs on the real interpreter.
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = -c ] && exit 0\n'
+        f"case \"$1 $2 $3\" in '-E -s '*sandbox_runner.py) touch {started}; exec sleep 60;; esac\n"
+        f'exec {sys.executable} "$@"\n'
+    )
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(sandbox, "SANDBOX_PYTHON", str(fake_python))
+    monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: "http://policy.invalid/v1")
+    if ended_by == "deadline":
+        agent.config.sandbox_runner_timeout_seconds = 2
+    responses, errors = [], []
+
+    def activate(client: TestClient) -> None:
+        try:
+            responses.append(_respond(client))
+        except Exception as error:
+            errors.append(error)
+
+    with TestClient(agent.setup_webserver()) as client:
+        _seed(client, sandbox_access=_sandbox_access(str(root)))
+        activation = threading.Thread(target=activate, args=(client,))
+        activation.start()
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert time.monotonic() < deadline and not errors and not responses, f"the runner never started: {errors}"
+            time.sleep(0.05)
+        if ended_by == "stop":
+            stop = client.post(f"/rollouts/{_EPISODE.capture_key}/stop", json={"reason": "budget"})
+            assert stop.json()["stopped"], stop.text
+        activation.join(120)
+        closed = _close(client)
+
+    assert closed.status_code == 200, closed.text
+    if ended_by == "deadline":
+        # The agent route failure, raised from the runner's missing report
+        (error,) = errors
+        assert "Stirrup sandbox runner exited without output" in str(error.__cause__)
+        return
+    assert errors == []
+    (response,) = responses
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["output"]) == ("incomplete", [])
+    assert json.loads(body["metadata"][ROLLOUT_STOP_METADATA_KEY]) == {"reason": "budget"}
+    assert "stop_reason" not in body["metadata"]
+
+
 def test_a_failed_episode_still_closes_with_its_evidence(agent, client, root, monkeypatch):
     resources = _Resources(_resources_app([]))
     model = _ModelServer([_call("fetch_web_page", json.dumps({"url": "x"}))])
@@ -174,7 +463,7 @@ def test_a_failed_episode_still_closes_with_its_evidence(agent, client, root, mo
     tool_access = _TOOL_ACCESS.model_copy(update={"base_url": resources.base_url})
     try:
         _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[tool_access])
-        with pytest.raises(RuntimeError, match="500"):
+        with raises_agent_failure(RuntimeError, match="500"):
             client.post(
                 f"/ng-rollout/{_EPISODE.capture_key}/v1/responses",
                 json={"input": "Write the report.", "model": "policy", "tools": _TOOLS},
@@ -208,7 +497,7 @@ def test_a_remote_sandbox_needs_a_model_server_address_it_can_reach(client, monk
     monkeypatch.setattr(agent_tools, "get_server_url", lambda _: model_url)
     monkeypatch.setattr(AsyncSandbox, "connect", AsyncMock(side_effect=Connected))
 
-    with pytest.raises(Connected if reachable else ValueError):
+    with raises_agent_failure(Connected if reachable else ValueError):
         _seed(client, sandbox_access=_sandbox_access(), tool_accesses=[_TOOL_ACCESS])
 
 
@@ -351,37 +640,22 @@ def test_a_session_requiring_mcp_tools_is_rejected(client):
     assert "Stirrup does not support required MCP tool access: gdpval.mcp" in response.json()["detail"]
 
 
-async def test_the_runtime_installs_with_a_uv_built_for_the_sandbox_architecture(tmp_path, monkeypatch):
-    host_machine = uv_bootstrap.platform.machine().lower()
-    sandbox_machine = "x86_64" if host_machine in ("aarch64", "arm64") else "aarch64"
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(uv_bootstrap.shutil, "which", lambda name: "/host/uv")
-    monkeypatch.setattr(uv_bootstrap, "_host_uv_version", lambda uv: "0.9.0")
-    downloads = []
+async def test_a_missing_runtime_is_installed_with_the_seed_timeout(monkeypatch):
+    install = AsyncMock()
+    monkeypatch.setattr(SandboxPythonRuntime, "is_installed", AsyncMock(return_value=False))
+    monkeypatch.setattr(SandboxPythonRuntime, "install", install)
+    fake_sandbox = MagicMock(exec=AsyncMock(return_value=_ok()), upload=AsyncMock())
+    state = SimpleNamespace(session=SimpleNamespace(sandbox=fake_sandbox, session_dir="/tmp/session"))
 
-    def download(version, target, path):
-        downloads.append(target)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("uv")
+    await sandbox.StirrupSessionState.install_runtime(state, timeout=60)
 
-    monkeypatch.setattr(uv_bootstrap, "_download_uv", download)
-    probe = SimpleNamespace(return_code=0, stdout=f"Linux\n{sandbox_machine}\ngnu\n", stderr="")
-    installed = SimpleNamespace(return_code=0, stdout="", stderr="")
-    fake_sandbox = MagicMock(exec=AsyncMock(side_effect=[probe, installed]), upload=AsyncMock())
-    state = SimpleNamespace(
-        session=SimpleNamespace(sandbox=fake_sandbox, workdir="/root"),
-        _runtime_installed=AsyncMock(return_value=True),
-    )
-
-    await sandbox.StirrupSessionState._install_runtime(state, timeout=60)
-
-    (uploaded, _), _ = fake_sandbox.upload.await_args
-    assert downloads and sandbox_machine in downloads[0]
-    assert uploaded != "/host/uv" and Path(uploaded).read_text() == "uv"
-    (install_command,), install_kwargs = fake_sandbox.exec.await_args
-    assert f"uv venv {sandbox.RUNTIME_DIR}/venv --python {sandbox.PYTHON_VERSION}" in install_command
-    assert f"uv pip install --python {sandbox.SANDBOX_PYTHON} {sandbox.STIRRUP_REQUIREMENT}" in install_command
-    assert install_kwargs["timeout_s"] == 60
+    install.assert_awaited_once_with(fake_sandbox, timeout_s=60)
+    assert sandbox.RUNTIME.requirements == (sandbox.STIRRUP_REQUIREMENT,)
+    # The runtime resolves with the overrides this server's own environment is installed with.
+    assert sandbox.RUNTIME.overrides == ("pillow==12.3.0",)
+    assert sandbox.SANDBOX_PYTHON == f"{sandbox.RUNTIME_DIR}/python/bin/python3"
+    # Seeding never runs in, or writes to, the task's working directory.
+    assert [call.kwargs["cwd"] for call in fake_sandbox.exec.await_args_list] == ["/"]
 
 
 def _respond(client: TestClient, body: dict | None = None, rollout: str = _EPISODE.capture_key):
@@ -468,7 +742,7 @@ def test_a_run_that_never_finishes_within_its_turns_answers_incomplete(agent, cl
 
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "incomplete"
-    assert "stop_reason" not in response.json()["metadata"]
+    assert response.json()["metadata"]["stop_reason"] == "max_turns"
     assert closed.json()["agent_observations"]["records"][0]["status"] == "incomplete"
 
 
@@ -480,7 +754,8 @@ def test_a_runner_that_leaves_no_valid_output_fails_the_activation(agent, client
     fake_python.write_text(
         "#!/bin/sh\n"
         '[ "$1" = -c ] && exit 0\n'
-        f"case \"$1\" in *sandbox_runner.py) printf '%s' '{output}' > \"$3\"; exit 0;; esac\n"
+        # The runner ignores task Python settings and user site-packages.
+        f"case \"$1 $2 $3\" in '-E -s '*sandbox_runner.py) printf '%s' '{output}' > \"$5\"; exit 0;; esac\n"
         f'exec {sys.executable} "$@"\n'
     )
     fake_python.chmod(0o755)
@@ -488,12 +763,14 @@ def test_a_runner_that_leaves_no_valid_output_fails_the_activation(agent, client
     monkeypatch.setattr(StirrupAgentWrapper, "resolve_model_base_url", lambda *_: "http://policy.invalid/v1")
     _seed(client, sandbox_access=_sandbox_access(str(root)))
 
-    with pytest.raises(RuntimeError, match="Stirrup sandbox runner exited without output"):
+    with raises_agent_failure(RuntimeError, match="Stirrup sandbox runner exited without output"):
         _respond(client)
 
 
 class _FakeSandbox:
     """A borrowed sandbox that records its commands and answers each with ``answer(command)``."""
+
+    provider_name = "local"
 
     def __init__(self, answer):
         self.answer = answer
@@ -507,7 +784,7 @@ class _FakeSandbox:
     async def upload(self, local_path, remote_path):
         pass
 
-    async def disconnect(self):
+    async def disconnect(self, **_):
         self.disconnected = True
 
 
@@ -544,30 +821,33 @@ def test_a_session_whose_sandbox_cannot_be_prepared_is_released_and_fails_the_se
         lambda command: _ok(stderr="read-only file system", return_code=1) if "mkdir" in command else _ok()
     )
 
-    with pytest.raises(RuntimeError, match="read-only file system"):
+    with raises_agent_failure(RuntimeError, match="read-only file system"):
         _seed(client, sandbox_access=_sandbox_access())
 
     assert box.disconnected
 
 
-def test_a_failed_runtime_install_fails_the_seed_and_releases_the_sandbox(client, borrow, monkeypatch):
-    monkeypatch.setattr(uv_bootstrap.shutil, "which", lambda name: "/host/uv")
+def test_a_failed_runtime_install_fails_the_seed_and_releases_the_sandbox(client, borrow, monkeypatch, tmp_path):
+    archive = tmp_path / "archive.tar.gz"
+    archive.write_bytes(b"")
+    monkeypatch.setattr(
+        sandbox_python, "probe_sandbox_platform", AsyncMock(return_value=SandboxPlatform("x86_64", "gnu"))
+    )
+    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=archive))
+    monkeypatch.setattr(SandboxPythonRuntime, "_site_packages_archive", AsyncMock(return_value=archive))
 
     def answer(command):
-        if "mkdir" in command:
-            return _ok()
+        if "install_python_runtime.sh" in command:
+            return _ok(stderr="ModuleNotFoundError: No module named 'moviepy'", return_code=1)
         if "import stirrup" in command:
             return _ok(return_code=1)
-        if "uv venv" in command:
-            return _ok(stderr="no network", return_code=2)
         return _ok()
 
     box, _ = borrow(answer)
 
-    with pytest.raises(RuntimeError, match="no network"):
+    with raises_agent_failure(RuntimeError, match="No module named 'moviepy'"):
         _seed(client, sandbox_access=_sandbox_access())
 
-    assert any("pip install" in command for command in box.commands)
     assert box.disconnected
 
 
@@ -583,7 +863,7 @@ def test_a_seed_whose_cleanup_also_fails_keeps_the_session_for_a_close_retry(cli
 
     box, _ = borrow(answer)
 
-    with pytest.raises(RuntimeError, match="read-only file system"):
+    with raises_agent_failure(RuntimeError, match="read-only file system"):
         _seed(client, sandbox_access=_sandbox_access())
     assert not box.disconnected
 
@@ -602,7 +882,14 @@ def test_a_sandbox_that_cannot_be_reached_closes_the_provider(client, borrow, mo
 
     monkeypatch.setattr(AsyncSandbox, "connect", unreachable)
 
-    with pytest.raises(ConnectionError):
+    with raises_agent_failure(ConnectionError):
         _seed(client, sandbox_access=_sandbox_access())
 
     assert provider.closed
+
+
+def test_legacy_run_route_is_not_supported(client):
+    response = client.post("/run", json={"responses_create_params": {"input": []}})
+
+    assert response.status_code == 422
+    assert "StirrupAgentWrapper does not implement /run" in response.json()["detail"]

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -190,8 +191,8 @@ def test_reject_mixed_native_and_legacy_settings(tmp_path: Path) -> None:
         ),
         ("benchmarks/biomnibench_da/config.yaml", "biomnibench_da", "singularity"),
         ("benchmarks/genebench_pro/config.yaml", "genebench_pro", "singularity"),
-        ("environments/labbench2_pdf/config.yaml", "harbor_agent_general", "docker"),
-        ("environments/labbench2_pdf/config_singularity.yaml", "harbor_agent_general", "singularity"),
+        ("benchmarks/labbench2_pdf/harbor_docker.yaml", "harbor_agent_general", "docker"),
+        ("benchmarks/labbench2_pdf/harbor_singularity.yaml", "harbor_agent_general", "singularity"),
     ],
 )
 def test_shipped_configs_resolve_native_job(
@@ -215,11 +216,11 @@ def test_shipped_configs_resolve_native_job(
     assert job.datasets[0].task_names == ["selected-task"]
     assert job.environment.type == environment_type
     assert "job" in settings
-    if filename.startswith("environments/labbench2_pdf/"):
+    if filename.startswith("benchmarks/labbench2_pdf/"):
         assert job.agents[0].model_name == "openai/test-model"
         assert job.jobs_dir == repo / "results/labbench2_pdf/harbor_jobs"
         dataset_name = "tasks_docker" if environment_type == "docker" else "tasks_singularity"
-        assert job.datasets[0].path == repo / "environments/labbench2_pdf/data" / dataset_name
+        assert job.datasets[0].path == repo / "benchmarks/labbench2_pdf/data" / dataset_name
         assert job.job_name.startswith("t0-r0-")
         assert job.agents[0].override_setup_timeout_sec == 900
         assert job.agents[0].env["OPENAI_API_KEY"] == "${OPENAI_API_KEY}"
@@ -345,3 +346,18 @@ def test_temporary_worker_environment_restores_process_state(monkeypatch) -> Non
 
     assert os.environ["EXISTING_WORKER_VALUE"] == "before"
     assert "NEW_WORKER_VALUE" not in os.environ
+
+
+def test_component_lock_retains_harbor_packager_dependency() -> None:
+    project = Path(__file__).resolve().parents[1]
+    with (project / "pyproject.toml").open("rb") as f:
+        component = tomllib.load(f)
+    assert "pathspec" in component["tool"]["uv"]["override-dependencies"]
+    with (GYM_ROOT / "pyproject.toml").open("rb") as f:
+        parent = tomllib.load(f)
+    assert "pathspec; sys_platform == 'never'" in parent["tool"]["uv"]["override-dependencies"]
+    with (project / "uv.lock").open("rb") as f:
+        packages = tomllib.load(f)["package"]
+    harbor = next(package for package in packages if package["name"] == "harbor")
+    assert {"name": "pathspec"} in harbor["dependencies"]
+    assert any(package["name"] == "pathspec" for package in packages)

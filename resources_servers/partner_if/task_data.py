@@ -54,6 +54,10 @@ class GradingContract(StrictModel):
     # Gates use the same verifier registry but never earn points. For example,
     # citation presence must not be confused with full citation coverage.
     prerequisites: list[GradingItem] = Field(default_factory=list)
+    # The judge's copies of what a live agent's harness gives the actor outside the request: its system prompt and
+    # text appended to tool descriptions, by tool ID. The task's own setup delivers them to the harness.
+    actor_system_prompt: Text | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_description_additions: dict[Text, Text] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
     @property
     def checks(self) -> list[GradingItem]:
@@ -65,6 +69,8 @@ class GradingContract(StrictModel):
         by_id = {r.id: r for r in self.checks}
         if len(by_id) != len(self.checks):
             raise ValueError("Duplicate rubric IDs")
+        if (self.actor_system_prompt or self.tool_description_additions) and self.evidence_mode != "live_agent":
+            raise ValueError("An actor system prompt or tool-description additions describe a live agent's harness")
         if not any(r.dimension == "if" for r in self.rubrics):
             raise ValueError("An IF benchmark task must have an IF dimension")
         visited, visiting = set(), set()
@@ -132,6 +138,19 @@ class ToolBackendBundle(StrictModel):
         return self
 
 
+class RecordedContextHarness(StrictModel):
+    """The recorded-context row's stock-agent contract, checked against the resources configuration at reset."""
+
+    version: Literal["gymnasium-v1"]
+    max_parent_turns: int = Field(strict=True, ge=1, le=6)
+    max_policy_calls: int = Field(strict=True, ge=1, le=8)
+    max_delegate_turns: int = Field(strict=True, ge=1, le=6)
+    temperature: float = Field(strict=True, ge=0, allow_inf_nan=False)
+    top_p: float = Field(strict=True, gt=0, le=1, allow_inf_nan=False)
+    max_tokens: int = Field(strict=True, ge=1, le=8192)
+    wire_format: Literal["gym-responses-to-chat"]
+
+
 class TaskData(VerifierMetadata):
     """A row's task-owned fields, flat, as Gym's data tooling validates them.
 
@@ -144,6 +163,11 @@ class TaskData(VerifierMetadata):
     task_name: str | None = Field(default=None, json_schema_extra={"consumed_by": ["run", "provenance"]})
     # The task's own tool backend, for a sandboxed mock-tool server.
     tool_backend: ToolBackendBundle | None = Field(default=None, json_schema_extra={"consumed_by": ["run"]})
+    recorded_context_harness: RecordedContextHarness | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"consumed_by": ["reset", "step", "provenance"]},
+    )
     # The fields of a Scale-SWE instance (resources_servers/scale_swe/task_data.py).
     instance_id: str | None = Field(default=None, json_schema_extra={"consumed_by": ["verify", "provenance"]})
     repo: str | None = Field(default=None, json_schema_extra={"consumed_by": ["provenance"]})

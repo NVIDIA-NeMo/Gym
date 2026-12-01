@@ -25,7 +25,7 @@ import pytest
 from fastapi import FastAPI
 from omegaconf import DictConfig
 
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
 from resources_servers.workplace_assistant import app as workplace_app
 from resources_servers.workplace_assistant.app import (
     WorkbenchResourcesServer,
@@ -88,7 +88,8 @@ def client_for(app: FastAPI, cookies: dict[str, str] | None = None) -> httpx.Asy
 
 
 def control(checkpoint_id: str = "c1", **extra: Any) -> dict[str, Any]:
-    return {"checkpoint_id": checkpoint_id, "deadline_ts": time.time() + 5, **extra}
+    # CI runs several server suites on one runner, where checkpoint I/O can take longer than 5 s.
+    return {"checkpoint_id": checkpoint_id, "deadline_ts": time.time() + 30, **extra}
 
 
 async def call_tools(

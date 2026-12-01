@@ -6,16 +6,11 @@ trap 'status=$?; echo "OpenClaw installer failed (exit $status) at line $LINENO:
 
 runtime=$1
 openclaw_version=$2
-node_version=22.19.0
+node_version=24.22.3
 if [ "$(uname -s)" != Linux ]; then
   echo 'OpenClaw sandbox execution requires a Linux sandbox.' >&2
   exit 1
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-  echo 'OpenClaw sandbox execution requires Python >=3.8 in the task image for descendant supervision.' >&2
-  exit 1
-fi
-python3 -c 'import sys; assert sys.version_info >= (3, 8), "OpenClaw sandbox execution requires Python >=3.8"'
 case "$(uname -m)" in
   x86_64) arch=x64 ;;
   aarch64) arch=arm64 ;;
@@ -53,13 +48,6 @@ install_packages() {
   fi
 }
 
-# Never change the task repository or its dependency environment.
-python3 - "$runtime" "$PWD" <<'PY'
-import pathlib, sys
-runtime, workdir = (pathlib.Path(p).resolve() for p in sys.argv[1:])
-if workdir == runtime or workdir in runtime.parents or runtime in workdir.parents:
-    raise SystemExit('OpenClaw runtime must be outside the task repository')
-PY
 # One sandbox can receive overlapping session setup attempts. Keep the ready
 # check and all cache writes under a version-scoped advisory lock.
 if ! command -v flock >/dev/null 2>&1; then
@@ -77,9 +65,20 @@ verify_version() {
     'const p=require(process.argv[1]); if(p.version!==process.argv[2])throw Error("OpenClaw version mismatch")' \
     "$runtime/openclaw/node_modules/openclaw/package.json" "$openclaw_version"
 }
+# OpenClaw 2026.11.5 runs exec-tool commands through its compiled process helper (@openclaw/proc-safe), whose glibc
+# build needs glibc 2.33 or newer. Releases without the helper pass. Exit 3 marks an image that cannot run the tool.
+verify_exec_helper() {
+  if ! "$runtime/node/bin/node" -e \
+    'const r=require("module").createRequire(process.argv[1]); let p; try { p=r.resolve("@openclaw/proc-safe/reaper") } catch { process.exit(0) } import(require("url").pathToFileURL(p).href).then((m)=>process.exit(m.isSupported()?0:4))' \
+    "$runtime/openclaw/node_modules/openclaw/package.json"; then
+    echo "OpenClaw ${openclaw_version} cannot run its exec tool in this image: its compiled process helper does not load (it needs glibc 2.33 or newer, or musl)." >&2
+    exit 3
+  fi
+}
 if [ -f "$runtime/ready" ]; then
   verify_version
   "$runtime/node/bin/node" "$runtime/openclaw/node_modules/openclaw/openclaw.mjs" --version
+  verify_exec_helper
   exit 0
 fi
 
@@ -94,7 +93,8 @@ if [ "${#missing[@]}" -gt 0 ]; then
   echo "OpenClaw sandbox execution prerequisites missing: ${missing[*]}. Preinstall curl, ca-certificates, tar, gzip, coreutils, gawk." >&2
   install_packages curl ca-certificates tar gzip coreutils gawk
 fi
-if [ "$platform" = linux-x64-musl ] && ! python3 -c 'import ctypes; ctypes.CDLL("libstdc++.so.6")' 2>/dev/null; then
+# musl task images are Alpine-based; apk records whether the C++ runtime Node needs is installed.
+if [ "$platform" = linux-x64-musl ] && command -v apk >/dev/null 2>&1 && ! apk info -e libstdc++ >/dev/null; then
   install_packages libstdc++
 fi
 cd "$runtime"
@@ -103,7 +103,8 @@ curl -fsSL --retry 3 "${node_dist}/${archive}" -o "$archive"
 curl -fsSL --retry 3 "${node_dist}/SHASUMS256.txt" -o SHASUMS256.txt
 awk -v archive="$archive" '$2 == archive' SHASUMS256.txt | sha256sum -c -
 mkdir -p node
-tar -xzf "$archive" --strip-components=1 -C node
+# A root in a user namespace (rootless Podman) cannot take the archive's owner, uid 1000.
+tar --no-same-owner -xzf "$archive" --strip-components=1 -C node
 if [ "$platform" = linux-x64-musl ] && ! "$runtime/node/bin/node" --version; then
   # Confine the newer C++ runtime to our Node binary, preserving task libraries.
   command -v patchelf >/dev/null 2>&1 || install_packages patchelf
@@ -124,3 +125,4 @@ PATH="$runtime/node/bin:$PATH" "$runtime/node/bin/node" \
   "$runtime/openclaw/node_modules/openclaw/package.json" "$openclaw_version"
 "$runtime/node/bin/node" "$runtime/openclaw/node_modules/openclaw/openclaw.mjs" --version
 printf '%s\n' "$openclaw_version" > "$runtime/ready"
+verify_exec_helper

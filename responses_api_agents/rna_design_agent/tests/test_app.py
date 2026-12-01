@@ -26,9 +26,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.rna_design_agent import prepare
 from responses_api_agents.rna_design_agent.app import (
     RnaDesignAgent,
@@ -175,7 +175,7 @@ class TestWorkerPython:
         assert "RNA_WORKER_PYTHON" not in caplog.text
 
     def test_the_shipped_config_leaves_it_to_the_environment(self) -> None:
-        text = (AGENT_DIR.parents[1] / "environments" / "rna_design" / "config_agent.yaml").read_text()
+        text = (AGENT_DIR.parents[1] / "environments" / "rna_design" / "custom_agent.yaml").read_text()
         assert "worker_python: ${oc.env:RNA_WORKER_PYTHON,null}" in text
 
 
@@ -195,7 +195,9 @@ def test_servers_starting_together_build_eternafold_once(tmp_path: Path, monkeyp
         else:
             builds.append(command)
             time.sleep(0.2)
-            (tmp_path / "EternaFold" / "src" / "contrafold").write_text("")
+            # Like real make: `make Defaults.ipp` writes only that file, and only the build writes the binary.
+            target = "Defaults.ipp" if command[-1] == "Defaults.ipp" else "contrafold"
+            (tmp_path / "EternaFold" / "src" / target).write_text("")
 
     errors = []
 
@@ -211,7 +213,8 @@ def test_servers_starting_together_build_eternafold_once(tmp_path: Path, monkeyp
         thread.start()
     for thread in threads:
         thread.join()
-    assert errors == [] and len(builds) == 1
+    # One build for both servers: Defaults.ipp first, then the parallel build.
+    assert errors == [] and len(builds) == 2 and builds[0][-1] == "Defaults.ipp"
 
 
 class TestReviewFixes:

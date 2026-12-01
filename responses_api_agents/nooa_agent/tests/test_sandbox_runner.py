@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nemo_gym.agent_utils.process_supervisor import CleanupReceipt
-from nemo_gym.agent_utils.supervisor_client import HarnessTerminationError
-from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.agents import CleanupReceipt
+from nemo_gym.core import NgFailureEvent
+from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent.result import finalize_run_result
 from responses_api_agents.nooa_agent.runner import NOOARunFailure
 from responses_api_agents.nooa_agent.sandbox_entrypoint import (
@@ -51,6 +51,7 @@ def runner() -> tuple[SandboxNOOARunner, MemorySandbox]:
         model_base_url=str(p.model_base_url),
         model_server_name=p.model_server_name,
         max_policy_calls=3,
+        context_window=p.context_window,
     ), sandbox
 
 
@@ -88,8 +89,8 @@ async def test_launch_quotes_paths_runs_in_task_and_preserves_cookies(limit: int
     assert "'/opt/nooa env/bin/python'" in command
     assert "-I -m responses_api_agents.nooa_agent.sandbox_entrypoint" in command
     assert "sandbox_supervisor" not in command
-    assert "/process_supervisor.py" in command
-    assert r.directory + "/process_supervisor.py" in s.files
+    assert "/process_supervisor.sh" in command
+    assert r.directory + "/process_supervisor.sh" in s.files
     launch_command = await r._stage_activation(request)
     assert launch_command.argv[-2:] == [r.directory + "/input.json", r.directory + "/result.json"]
     assert len(launch_command.argv) == 6
@@ -99,6 +100,7 @@ async def test_launch_quotes_paths_runs_in_task_and_preserves_cookies(limit: int
     assert launch.max_policy_calls == limit
     assert launch.request.rollout_id == request.rollout_id
     assert launch.request.model_url_path == request.model_url_path
+    assert launch.context_window == 262144
     assert request.resource_cookies == result.resource_cookies == {"resource": "new"}
     assert request.model_cookies == {"model": "new"}
     assert r.session.cleanup == cleanup_receipt()
@@ -164,6 +166,7 @@ async def test_terminal_result_waits_for_cleanup_before_capture_and_return() -> 
         NOOATerminationReason.POLICY_BUDGET_EXCEEDED,
         NOOATerminationReason.MAX_ITERATIONS_EXCEEDED,
         NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED,
+        NOOATerminationReason.LOOP_DETECTED,
     ],
 )
 async def test_limit_result_survives_worker_boundary_and_cleanup(reason: NOOATerminationReason) -> None:
@@ -340,7 +343,7 @@ async def test_definitive_negative_receipt_skips_capture_and_releases_for_resour
     )
     download = AsyncMock(wraps=s.download)
     s.download = download
-    with pytest.raises(HarnessTerminationError):
+    with pytest.raises(NgFailureEvent):
         await r.run(payload().request)
     await r.close()
     assert r.artifact is None
@@ -393,7 +396,7 @@ async def test_close_fences_inflight_staging_without_launch() -> None:
     with pytest.raises(asyncio.CancelledError):
         await execution
     assert not r.session.launch_started
-    assert all("process_supervisor.py" not in call.args[0] for call in s.exec.await_args_list)
+    assert all("process_supervisor.sh" not in call.args[0] for call in s.exec.await_args_list)
     s.disconnect.assert_awaited_once()
 
 
@@ -444,7 +447,8 @@ async def test_optional_diagnostics_preserve_recovered_evidence(
     final: str | None, has_checkpoint: bool, log_kind: str
 ) -> None:
     r, s = runner()
-    r.close_timeout = 0.05
+    # Lifecycle capture must finish before the separate diagnostic deadline is exercised.
+    r.close_timeout = 5
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
     if final is not None:
         s.files[r.directory + "/result.json"] = final
@@ -453,13 +457,17 @@ async def test_optional_diagnostics_preserve_recovered_evidence(
     if log_kind == "available":
         s.files[r.directory + "/output.log"] = "diagnostic " * 250
     events = []
+    diagnostic_cancelled = asyncio.Event()
     original_download = s.download
 
     async def download(source: str, destination: Path) -> None:
         events.append(Path(source).name)
         if source.endswith("/output.log"):
             if log_kind == "slow":
-                await asyncio.Event().wait()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    diagnostic_cancelled.set()
             if log_kind == "error":
                 raise ConnectionError("log download failed")
         await original_download(source, destination)
@@ -474,8 +482,9 @@ async def test_optional_diagnostics_preserve_recovered_evidence(
     s.exec.side_effect = execute
     request = payload().request
     with pytest.raises(RuntimeError) as caught:
-        await asyncio.wait_for(r.run(request), timeout=0.5)
+        await asyncio.wait_for(r.run(request), timeout=10)
     assert events.index("checkpoint.json") < events.index("output.log")
+    assert diagnostic_cancelled.is_set() is (log_kind == "slow")
     assert r.session.capture_error is None
     expected_gaps = {"sandbox_result_unavailable"}
     if has_checkpoint:
@@ -539,7 +548,9 @@ async def test_cancelling_optional_diagnostics_retains_checkpoint_and_cancellati
 @pytest.mark.asyncio
 async def test_execution_failure_retains_checkpoint_despite_slow_optional_log() -> None:
     r, s = runner()
-    r.close_timeout = 0.05
+    # Lifecycle capture and close are not under test, so a loaded runner gets time to spare for them.
+    # The log download below never ends, so a run that finishes at all did not wait for it.
+    r.close_timeout = 5
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
     s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
     original_error = ConnectionError("provider disconnected")
@@ -551,14 +562,14 @@ async def test_execution_failure_retains_checkpoint_despite_slow_optional_log() 
         await original_download(source, destination)
 
     async def execute(command: str, **kwargs) -> SandboxExecResult:
-        if "process_supervisor.py" in command:
+        if "process_supervisor.sh" in command:
             raise original_error
         return SandboxExecResult(stdout="", stderr="", return_code=0)
 
     s.download = download
     s.exec.side_effect = execute
     with pytest.raises(NOOARunFailure) as caught:
-        await asyncio.wait_for(r.run(payload().request), timeout=0.5)
+        await asyncio.wait_for(r.run(payload().request), timeout=10)
     assert caught.value.__cause__ is original_error
     assert caught.value.result.termination_reason is NOOATerminationReason.INFRASTRUCTURE_ERROR
     assert caught.value.result.episode.response.status == "failed"
@@ -635,7 +646,7 @@ async def test_checkpoint_is_retrieved_before_session_files_and_handle_are_relea
         s.files.clear()
         return SandboxExecResult(stdout="", stderr="", return_code=0)
 
-    async def disconnect() -> None:
+    async def disconnect(**_) -> None:
         assert events == ["checkpoint", "remove"]
         events.append("disconnect")
 
@@ -667,9 +678,9 @@ async def test_recovered_checkpoint_skips_environment_verification(monkeypatch, 
     assert response.result is None
     assert "/verify" not in _paths(client)
     assert _paths(client)[-2:] == ["/v1/agent_sessions/close", "/close_session"]
-    receipt = next(iter(instance._closed_session_records.values())).close_response
+    saved_reply = next(iter(instance._fenced_session_records.values())).close_response
     assert {"partial_checkpoint", "sandbox_result_unavailable", NOOATerminationReason.INFRASTRUCTURE_ERROR} <= {
-        gap.code for gap in receipt.agent_observations.gaps
+        gap.code for gap in saved_reply.agent_observations.gaps
     }
     await r.close()
 
@@ -697,7 +708,7 @@ async def test_cancelling_active_worker_captures_checkpoint_before_release() -> 
     execution_stopped = asyncio.Event()
 
     async def execute(command: str, **kwargs) -> SandboxExecResult:
-        if "process_supervisor.py" in command:
+        if "process_supervisor.sh" in command:
             active.set()
             try:
                 await asyncio.Event().wait()
@@ -896,7 +907,7 @@ async def test_cancel_without_any_artifact_preserves_bare_cancellation() -> None
     active = asyncio.Event()
 
     async def execute(command: str, **kwargs) -> SandboxExecResult:
-        if "process_supervisor.py" in command:
+        if "process_supervisor.sh" in command:
             active.set()
             await asyncio.Event().wait()
         elif command.startswith("[ -f "):
@@ -984,7 +995,7 @@ async def test_provider_execution_failure_is_not_replaced_by_a_capture_error() -
         await download(source, destination)
 
     async def execute(command: str, **kwargs) -> SandboxExecResult:
-        if "process_supervisor.py" in command:
+        if "process_supervisor.sh" in command:
             raise provider_error
         return SandboxExecResult("", "", 0)
 

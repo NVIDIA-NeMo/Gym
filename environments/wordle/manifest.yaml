@@ -6,11 +6,30 @@ integration_profile: custom-gym-agent-loop
 domain: games
 description: Multi-step Wordle. The model guesses a 5-letter word in 6 attempts with
   tool calls and is rewarded for winning in fewer turns.
-modality: text
+modality:
+- text
 licensing: Apache-2.0
 authors:
 - yyu22
 - cmunley1
+maintainers:
+- cmunley1
+capabilities:
+- reasoning
+- reasoning/deductive_reasoning
+- planning_and_autonomy
+- planning_and_autonomy/strategy_and_search
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- knowledge
+- knowledge/factual_knowledge
+domains:
+- sports_recreation
+- language_linguistics
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
