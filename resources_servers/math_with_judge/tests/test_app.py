@@ -917,15 +917,28 @@ class TestApp:
 
     @mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS is enforced on Linux only")
     async def test_the_verifier_scores_an_answer_past_the_memory_cap_0(
-        self, config: LibraryJudgeMathResourcesServerConfig
+        self, config: LibraryJudgeMathResourcesServerConfig, monkeypatch: MonkeyPatch, tmp_path: Path
     ) -> None:
         server = LibraryJudgeMathResourcesServer(
-            config=config.model_copy(update={"library_verifier_memory_limit_mb": 256}),
+            config=config.model_copy(update={"library_verifier_memory_limit_mb": 32}),
             server_client=MagicMock(spec=ServerClient),
         )
+        refused = tmp_path / "memory-error"
 
-        reward, _ = await server._verify_answer_with_library_async("1", "\\boxed{\\operatorname{eye}(1000000000)}")
+        def allocate_during_check(*args: Any) -> tuple[float, None]:
+            # Use a bounded allocation even if the verifier stops applying its cap.
+            try:
+                bytearray(64 * 1024 * 1024)
+            except MemoryError:
+                refused.touch()
+                raise
+            return 1.0, None
 
+        with monkeypatch.context() as patcher:
+            patcher.setattr(math_with_judge_app, "build_library_verifier", lambda: allocate_during_check)
+            reward, _ = await server._verify_answer_with_library_async("4", "\\boxed{4}")
+
+        assert refused.exists(), "the child must reach the allocation and raise MemoryError"
         assert reward == 0.0
         # The cap leaves room for an ordinary answer.
         assert (await server._verify_answer_with_library_async("4", "\\boxed{4}"))[0] == approx(1.0)
