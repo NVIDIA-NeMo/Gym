@@ -1,13 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import re
 import time
 from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from fastapi import Body
+from pydantic import BaseModel
 
-from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId, MaterializedTask, TaskId
 from nemo_gym.server_runtime._checkpoint.control import (
+    CheckpointRecord,
     CheckpointRequest,
     CommitRequest,
     ParticipantControlPlane,
@@ -20,6 +28,11 @@ from nemo_gym.server_runtime._checkpoint.errors import (
     ControlError,
     ExportFailedError,
     StaleAttemptError,
+)
+from nemo_gym.server_runtime.base_environment_server import (
+    BaseEnvironmentServer,
+    BaseEnvironmentServerConfig,
+    CleanupContext,
 )
 
 
@@ -646,3 +659,153 @@ async def test_an_expired_retire_cannot_be_exported_by_a_later_checkpoint(tmp_pa
         await controller.resume(CheckpointRequest(**request()))
         release.set()
         await task
+
+
+async def test_the_budget_an_episode_spent_is_sampled_at_export_and_charged_to_its_replacement(
+    tmp_path: Path,
+) -> None:
+    """Sampled when the commit exports the episode, so a step in flight then counts in full;
+    time parked for the checkpoint does not."""
+    source = EnvironmentParticipant(mode="exported")
+    source_controller = controller_for(source)
+    episode_id = EpisodeId(rollout_id="r", attempt=1)
+    release = asyncio.Event()
+
+    async def episode() -> None:
+        async with asyncio.timeout(30) as deadline:
+            source.begin(episode_id, TASK, deadline)
+            await source.boundary(episode_id, {"next": "invoke_agent"})
+            # The boundary was recorded before the step, which then runs for a while before the checkpoint.
+            async with source.step(episode_id, "replay"):
+                await release.wait()
+
+    task = asyncio.create_task(episode())
+    await asyncio.sleep(0.3)
+    await source_controller.prepare(CheckpointRequest(**request()))
+    [at_prepare] = source.export_records(None)
+    await asyncio.sleep(0.7)
+    await source_controller.commit(CommitRequest(**request(checkpoint_dir=str(tmp_path))))
+    [at_commit] = source.export_records(None)
+    await source_controller.resume(CheckpointRequest(**request()))
+    release.set()
+    await task
+
+    restored = EnvironmentParticipant(mode="exported")
+    controller = controller_for(restored)
+    await controller.restore(RestoreRequest(**request("r1", checkpoint_dir=str(tmp_path), episode_ids=[episode_id])))
+    await controller.resume(CheckpointRequest(**request("r1")))
+    replacement = EpisodeId(rollout_id="r", attempt=2)
+    async with asyncio.timeout(30) as deadline:
+        restored.begin(replacement, TASK, deadline)
+        charged = restored.steps.elapsed(replacement.capture_key)
+        remaining = deadline.when() - asyncio.get_running_loop().time()
+        await restored.end(replacement)
+
+    assert 0.3 <= at_prepare.elapsed_s < 1.0
+    # Frozen while parked.
+    assert at_commit.elapsed_s == at_prepare.elapsed_s
+    # The replacement has only what is left; a later checkpoint of it records the earlier spend too.
+    assert at_prepare.elapsed_s <= charged < at_prepare.elapsed_s + 0.5
+    assert remaining < 30 - at_prepare.elapsed_s + 0.01
+    # A record written before the field existed loads as nothing spent.
+    assert EpisodeRecord(episode_id=episode_id, task_digest="d", boundary=None).elapsed_s == 0.0
+
+
+def test_a_record_with_nothing_spent_is_written_without_the_field_so_an_earlier_gym_restores_it() -> None:
+    class RecordBeforeTheField(CheckpointRecord):
+        task_digest: str
+        boundary: Any
+
+    episode_id = EpisodeId(rollout_id="r")
+    unspent = EpisodeRecord(episode_id=episode_id, task_digest="d", boundary=None).to_json_record()
+    spent = EpisodeRecord(episode_id=episode_id, task_digest="d", boundary=None, elapsed_s=1.5).to_json_record()
+
+    assert "elapsed_s" not in unspent
+    # Records forbid unknown fields, so this is what a Gym from before the field accepts.
+    assert RecordBeforeTheField.model_validate(unspent).episode_id == episode_id
+    assert EpisodeRecord.model_validate(unspent).elapsed_s == 0.0
+    assert spent["elapsed_s"] == 1.5 and EpisodeRecord.model_validate(spent).elapsed_s == 1.5
+
+
+class _TaskInput(BaseModel):
+    value: str
+
+
+class _EpisodeRequest(BaseEpisodeRequest[_TaskInput]):
+    pass
+
+
+class _EpisodeResponse(BaseEpisodeResponse[str]):
+    pass
+
+
+class _ConfiguredRestarts(BaseEnvironmentServer[_EpisodeRequest, _EpisodeResponse]):
+    """A protocol that records boundaries, declared ``exported``, whose instance, as configured, records none between
+    some of its steps (as single_agent_turn's step loop), so its episodes take part as restarts."""
+
+    request_model = _EpisodeRequest
+    response_model = _EpisodeResponse
+    checkpoint_mode = "exported"
+
+    def checkpoint_mode_in_effect(self) -> Any:
+        return "restart_only"
+
+    async def run(self, request: _EpisodeRequest, cleanup: CleanupContext) -> _EpisodeResponse:
+        return _EpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result="done")
+
+    async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
+        return AggregateMetrics()
+
+
+def _configured(server_type: type[_ConfiguredRestarts]) -> _ConfiguredRestarts:
+    client = MagicMock(spec=ServerClient)
+    client.global_config_dict = {"checkpoint": {"enabled": True, "control_auth_token": "t"}}
+    config = BaseEnvironmentServerConfig(
+        name="environment", host="127.0.0.1", port=1234, entrypoint="app.py", cleanup_timeout_seconds=1
+    )
+    return server_type(config=config, server_client=client)
+
+
+def test_an_environment_whose_instance_restarts_installs_a_restart_only_participant() -> None:
+    server = _configured(_ConfiguredRestarts)
+
+    server.setup_webserver()
+
+    assert isinstance(server._checkpoint, EnvironmentParticipant)
+    assert server._checkpoint.mode == "restart_only"
+
+
+async def test_the_episodes_of_an_environment_whose_instance_restarts_begin_as_restarts() -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class _Blocking(_ConfiguredRestarts):
+        async def run(self, request: _EpisodeRequest, cleanup: CleanupContext) -> _EpisodeResponse:
+            started.set()
+            await release.wait()
+            return await super().run(request, cleanup)
+
+    server = _configured(_Blocking)
+    server.setup_webserver()
+    request = _EpisodeRequest(
+        episode_id=EpisodeId(rollout_id="rollout", attempt=1),
+        task=MaterializedTask(task_id=TaskId(taskset="test:default", task_id="t"), task_input=_TaskInput(value="v")),
+    )
+
+    running = asyncio.create_task(server.run_request(request))
+    await started.wait()
+    report = server._checkpoint.readiness()
+    release.set()
+    response = await running
+
+    # The class declares exported, but the instance's episodes never hold up a checkpoint.
+    assert (report.restarts, report.blocker_count) == (["rollout-a1"], 0)
+    assert response.result == "done"
+
+
+def test_an_unknown_mode_in_effect_stops_the_server_at_setup() -> None:
+    class _UnknownMode(_ConfiguredRestarts):
+        def checkpoint_mode_in_effect(self) -> Any:
+            return "stateless"
+
+    with pytest.raises(ValueError, match=re.escape("checkpoint_mode_in_effect() returned 'stateless'")):
+        _configured(_UnknownMode).setup_webserver()
