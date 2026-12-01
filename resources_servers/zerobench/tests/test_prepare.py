@@ -207,10 +207,13 @@ class TestPreparePipelines:
     def test_prepare_subquestions_split_full(self, tmp_path: Path) -> None:
         rows = [_make_raw_row(f"{(i // 4) + 1}_{(i % 4) + 1}", question_answer=f"ans{i}") for i in range(334)]
         parquet_path = tmp_path / "zerobench_subquestions-00000-of-00001.parquet"
-        _write_synthetic_parquet(parquet_path, rows)
+        sha = _write_synthetic_parquet(parquet_path, rows)
         out_path = tmp_path / "zerobench_subquestions_benchmark.jsonl"
 
-        result = sub_prepare.prepare(source_path=parquet_path, output_path=out_path)
+        with pytest.raises(ValueError, match="expected pinned"):
+            sub_prepare.prepare(source_path=parquet_path, output_path=out_path, expected_sha256="0" * 64)
+
+        result = sub_prepare.prepare(source_path=parquet_path, output_path=out_path, expected_sha256=sha)
         assert result == out_path
         lines = out_path.read_bytes().splitlines()
         assert len(lines) == 334
@@ -267,6 +270,27 @@ class TestPreparePipelines:
         monkeypatch.setattr(huggingface_hub, "hf_hub_download", _raise_gated)
         with pytest.raises(RuntimeError, match="https://huggingface.co/datasets/jonathan-roberts1/zerobench"):
             main_prepare._resolve_source_parquet(None, hf_filename=main_prepare.HF_FILENAME)
+
+    def test_resolve_hf_token_precedence(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import huggingface_hub
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+        monkeypatch.setattr(huggingface_hub, "get_token", lambda: None)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        # No token anywhere -> None
+        assert main_prepare._resolve_hf_token() is None
+
+        # Fallback to ~/.cache/huggingface/token
+        token_file = tmp_path / ".cache" / "huggingface" / "token"
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("hf_cached_file_token\n", encoding="utf-8")
+        assert main_prepare._resolve_hf_token() == "hf_cached_file_token"
+
+        # Env var overrides fallback token file
+        monkeypatch.setenv("HF_TOKEN", "hf_env_token")
+        assert main_prepare._resolve_hf_token() == "hf_env_token"
 
     def test_cli_entrypoints_smoke(self, tmp_path: Path) -> None:
         main_parquet = tmp_path / "main.parquet"

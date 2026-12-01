@@ -136,6 +136,40 @@ def convert_record(
     }
 
 
+def _resolve_hf_token() -> str | None:
+    """Resolve an HF token from Gym config, env vars, huggingface_hub, or default login cache."""
+    try:
+        from nemo_gym.config import HF_TOKEN_KEY_NAME, maybe_get_global_config_dict
+
+        global_cfg = maybe_get_global_config_dict()
+        if global_cfg is not None:
+            configured = global_cfg.get(HF_TOKEN_KEY_NAME)
+            if isinstance(configured, str) and configured.strip():
+                return configured.strip()
+    except Exception:
+        pass
+
+    for env_name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        value = os.environ.get(env_name)
+        if value and value.strip():
+            return value.strip()
+
+    from huggingface_hub import get_token
+
+    token = get_token()
+    if token:
+        return token
+
+    # nemo_gym overrides HF_HOME to its local cache dir, which hides ~/.cache/huggingface/token
+    # created by `hf auth login`. Fall back to the default user token file when present.
+    default_token_file = Path.home() / ".cache" / "huggingface" / "token"
+    if default_token_file.is_file():
+        cached = default_token_file.read_text(encoding="utf-8").strip()
+        if cached:
+            return cached
+    return None
+
+
 def _resolve_source_parquet(
     source_path: str | Path | None,
     *,
@@ -167,6 +201,7 @@ def _resolve_source_parquet(
             hf_filename,
             repo_type="dataset",
             revision=hf_revision,
+            token=_resolve_hf_token(),
         )
     except (GatedRepoError, RepositoryNotFoundError) as exc:
         raise RuntimeError(

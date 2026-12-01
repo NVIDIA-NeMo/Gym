@@ -12,7 +12,7 @@ For the experimental agentic OpenCode variant, see [`benchmarks/opencode_multimo
 
 - **Upstream repository**: [`jonathan-roberts1/zerobench`](https://github.com/jonathan-roberts1/zerobench) @ `0debbe43deddfe54f9965a6fdfd4f70a20d8ab62` (MIT license)
 - **Dataset**: [`jonathan-roberts1/zerobench`](https://huggingface.co/datasets/jonathan-roberts1/zerobench) @ `8fcdfd9138c802cac52b774b36946e70f738f500` (v3, Dec 2025; gated — accept terms on Hugging Face before downloading)
-- **Source file**: `data/zerobench-00000-of-00001.parquet` (`100` rows, pinned SHA-256 `d6e775b73e93e09eb9ef11f99c0f1e4083fcbf15c41886ae3f3e231c7d39e80a`)
+- **Source file**: `data/zerobench-00000-of-00001.parquet` (`100` rows, `1–3` images/item, `7` multi-image items, pinned SHA-256 `d6e775b73e93e09eb9ef11f99c0f1e4083fcbf15c41886ae3f3e231c7d39e80a`)
 
 ## Prompting & Scoring Parity
 

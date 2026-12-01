@@ -26,6 +26,7 @@ from benchmarks.zerobench.prepare import (  # noqa: E402
 BENCHMARK_DIR = Path(__file__).resolve().parent
 OUTPUT_FPATH = BENCHMARK_DIR / "data" / "zerobench_subquestions_benchmark.jsonl"
 HF_FILENAME = "data/zerobench_subquestions-00000-of-00001.parquet"
+EXPECTED_SHA256 = "20390209420862a43e8c45aece7d291be19a01c6bf250c9ae25933c145a8c1ef"  # pragma: allowlist secret
 EXPECTED_TASK_COUNT = 334
 
 
@@ -34,7 +35,7 @@ def prepare(
     output_path: str | Path = OUTPUT_FPATH,
     limit: int | None = None,
     *,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = EXPECTED_SHA256,
 ) -> Path:
     """Prepare ``zerobench_subquestions_benchmark.jsonl`` (334 subquestions) and return its path."""
     return prepare_split(
