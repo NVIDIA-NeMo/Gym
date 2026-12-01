@@ -635,7 +635,7 @@ def test_the_resources_route_gives_a_judge_failure_the_servers_placeholder_rewar
             raise JudgeError("judge unavailable")
 
     if override is not None:
-        Resources.judge_failure_reward = lambda self: override
+        Resources.judge_failure_placeholder_reward = lambda self: override
 
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}

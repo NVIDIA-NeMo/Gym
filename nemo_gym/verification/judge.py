@@ -357,7 +357,9 @@ def judge_failsafe(verify_fn: Callable, *, placeholder_reward: float = 0.0) -> C
     The row is masked, so a trainer that honors ``mask_sample`` adds no loss for it. Gym leaves the row out of its
     aggregates, unless a run counts its class with ``count_failure_classes_as_zero``. A trainer that reads the
     ``/run`` reply gets the placeholder as the row's reward. Under NeMo RL's default
-    ``masked_reward_policy: include``, it counts in the group baseline, so it changes the other rollouts' advantages.
+    ``masked_reward_policy: exclude_infra``, a judge failure is not a policy fault, so the row leaves the group
+    baseline and the placeholder does not change the other rollouts' advantages. It counts in the baseline only under
+    ``include``, or when a recipe adds the judge's failure kind to ``policy_failure_kinds``.
     functools.wraps keeps verify's signature so FastAPI injects the same params
     (``body``, and ``request`` for servers that take it); ``*args, **kwargs`` pass
     them straight through."""
