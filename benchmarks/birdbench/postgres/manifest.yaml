@@ -6,11 +6,30 @@ integration_profile: custom-gym-verifier
 domain: coding
 description: Text-to-SQL with execution-based evaluation on BIRD dev (1534 tasks) in the PostgreSQL dialect, on a
   PostgreSQL server you provide. Binary reward from unordered result-set equality.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - gwarmstrong
 - abelatnvidia
+maintainers:
+- gwarmstrong
+- dkmisra
+capabilities:
+- coding
+- coding/data_query_coding
+- reasoning
+- reasoning/quantitative_reasoning
+- data_analysis
+- data_analysis/tabular_data_analysis
+domains:
+- computer_science
+- data_science
+- general
+primary_metric: pass@1[avg-of-1]/accuracy
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
