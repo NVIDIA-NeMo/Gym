@@ -11,9 +11,6 @@ import pytest
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.models import completion_items
-from nemo_gym.models.token_capture import assistant_fingerprint, select_hermes_sampled_calls
-from nemo_gym.models.token_capture.staging import CallRecord
 from responses_api_agents.hermes_agent.app import HermesAgent, HermesAgentConfig
 from responses_api_agents.hermes_agent.runtime import host_python
 from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion, _ModelServer, _payload, _run
@@ -69,48 +66,8 @@ def _export_response(result: dict) -> NeMoGymResponse:
     )
 
 
-def _select_worker_samples(output: dict, answers: list[dict]) -> tuple[list[CallRecord], str]:
-    """Use actual worker/export/observation evidence against an independently built synthetic capture ledger."""
-    records = []
-    for answer in answers:
-        items = completion_items(answer)
-        records.append(
-            CallRecord(
-                model_call_id=answer["id"] + "-call",
-                response_id=answer["id"],
-                model_ref={"name": "model"},
-                mode="text",
-                prev_len=0,
-                delta_len=3,
-                cum_len=3,
-                weight_version=7,
-                digest="1" * 64,
-                extras_digest="2" * 64,
-                chain_hash="3" * 64,
-                cumulative_hash="4" * 64,
-                staging_key="owner/" + answer["id"],
-                output_items=[{"id": item.get("id"), "fingerprint": assistant_fingerprint([item])} for item in items],
-                response_status="completed",
-                finish_reason="stop",
-                last_output_item={"type": items[-1]["type"]},
-            )
-        )
-    bundle = _adapter()._sandbox_observations(output["result"], output["observations"], runtime_info=None)
-    selected, terminal = select_hermes_sampled_calls(
-        records,
-        {
-            "response": _export_response(output["result"]).model_dump(mode="json", exclude_none=True),
-            "ng_agent_observations": bundle.model_dump(mode="json", exclude_none=True),
-            "terminal_response_id": answers[-1]["id"],
-        },
-    )
-    assert {id(record) for record in selected} == {id(record) for record in records}
-    assert terminal == answers[-1]["id"]
-    return selected, terminal
-
-
 @pytest.mark.parametrize("emitted_name", ["termnal", "TERMINAL"])
-def test_repaired_tool_matches_pinned_history_and_keeps_sample_separate(tmp_path, emitted_name):
+def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_path, emitted_name):
     marker = tmp_path / "executed.txt"
     arguments = json.dumps({"command": f"printf repaired > {shlex.quote(str(marker))}"})
     call = {"id": "call-repair", "type": "function", "function": {"name": emitted_name, "arguments": arguments}}
@@ -146,30 +103,10 @@ def test_repaired_tool_matches_pinned_history_and_keeps_sample_separate(tmp_path
     saved = next(message for message in output["result"]["messages"] if message.get("tool_calls"))
     assert saved["tool_calls"][0]["function"]["name"] == "terminal"
     assert not any(key in saved for key in ("prompt_token_ids", "generation_token_ids", "generation_log_probs"))
-    sample = output["result"]["sampled_responses"][0]
-    assert sample["response_id"] == first["id"]
-    assert sample["invocation_id"] == "root"
-    assert sample["sampled_message"]["tool_calls"] == [call]
-    assert sample["training"] == {
-        "prompt_token_ids": [11, 12],
-        "generation_token_ids": [13],
-        "generation_log_probs": [-0.25],
-    }
-    assert sample["tool_calls_rewritten"]
-    assert sample["contributed_to_history"]
-    assert sample["history_tool_call_indices"] == [[0]]
-    assert sample["history_messages"][0]["tool_calls"] == saved["tool_calls"]
-
     response = _export_response(output["result"])
     calls = [item for item in response.output if item.type == "function_call"]
     assert [item.name for item in calls] == ["terminal"]
-    exported = json.loads(response.metadata["hermes_sampled_responses"])
-    assert len(exported) == 2
-    assert exported[0]["sampled_output"][0]["name"] == emitted_name
-    assert any(item.get("name") == "terminal" for item in exported[0]["history_output"])
-    assert all(record["contributed_to_history"] for record in exported)
-    assert "generation_token_ids" not in response.metadata["hermes_sampled_responses"]
-    _select_worker_samples(output, [first, final])
+    assert all(not item.generation_token_ids for item in response.output if item.type == "message")
 
 
 @pytest.mark.parametrize("source_ids", [("chatcmpl-tool-a", "chatcmpl-tool-b"), ("same", "same")])
@@ -204,19 +141,13 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
     results = [row for row in histories[1][1] if row.get("role") == "tool"]
     assert [row["tool_call_id"] for row in results] == observed_ids
     assert [json.loads(row["content"])["output"] for row in results] == ["0", "1"]
-    sample = output["result"]["sampled_responses"][0]
-    assert [call["id"] for call in sample["sampled_message"]["tool_calls"]] == list(source_ids)
-    assert sample["history_tool_call_indices"] == [[0, 1]]
-    assert sample["contributed_to_history"]
-    assert sample["tool_calls_rewritten"]
-    if len(set(source_ids)) == len(source_ids):
-        _select_worker_samples(output, [first, final])
-    else:
-        with pytest.raises(ValueError, match="ambiguous sampled"):
-            _select_worker_samples(output, [first, final])
+    response = _export_response(output["result"])
+    calls = [item for item in response.output if item.type == "function_call"]
+    assert [item.call_id for item in calls] == observed_ids
+    assert all(not item.generation_token_ids for item in response.output if item.type == "message")
 
 
-def test_delegated_tool_repair_keeps_child_history_and_provenance_scoped(tmp_path):
+def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_path):
     delegate = {
         "id": "call-delegate",
         "type": "function",
@@ -246,12 +177,12 @@ def test_delegated_tool_repair_keeps_child_history_and_provenance_scoped(tmp_pat
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
     assert assistant["tool_calls"][0]["function"]["name"] == "terminal"
-    samples = output["result"]["sampled_responses"]
-    child = next(sample for sample in samples if sample["response_id"] == "child-tool")
-    assert child["invocation_id"] == "root.child-1"
-    assert child["sampled_message"]["tool_calls"] == [repaired]
-    assert child["history_tool_call_indices"] == [[0]]
-    assert child["contributed_to_history"]
-    assert {sample["invocation_id"] for sample in samples} == {"root", "root.child-1"}
-
-    _select_worker_samples(output, answers)
+    invocations = {row["invocation_id"]: row for row in output["observations"]["invocations"]}
+    assert set(invocations) == {"root", "root.child-1"}
+    assert invocations["root.child-1"]["model_response_ids"] == ["child-tool", "child-final"]
+    child_turn = next(row for row in invocations["root.child-1"]["messages"] if row.get("tool_calls"))
+    assert child_turn["tool_calls"][0]["function"]["name"] == "terminal"
+    assert "generation_token_ids" not in child_turn
+    assert invocations["root.child-1"]["spawned_by_tool_call_id"] == "call-delegate"
+    response = _export_response(output["result"])
+    assert [item.name for item in response.output if item.type == "function_call"] == ["delegate_task"]

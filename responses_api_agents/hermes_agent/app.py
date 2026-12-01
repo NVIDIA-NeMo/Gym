@@ -72,7 +72,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     UnsupportedContentError,
 )
-from nemo_gym.models import ChatCompletionsConverter, completion_items
+from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -1033,34 +1033,6 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "failed": "true" if result.get("failed") else "false",
             "partial": "true" if result.get("partial") else "false",
         }
-        sampled_responses = result.get("sampled_responses")
-        if isinstance(sampled_responses, list) and sampled_responses:
-            # The forest selector validates these snapshots against model-server capture and the
-            # actual invocation transcript. Token arrays stay with the sampled worker artifact.
-            metadata["hermes_sampled_responses"] = json.dumps(
-                [
-                    {
-                        **{key: value for key, value in sample.items() if key != "training"},
-                        "sampled_output": completion_items({"choices": [{"message": sample["sampled_message"]}]}),
-                        "history_output": [
-                            item.model_dump(
-                                mode="json",
-                                exclude_none=True,
-                                exclude={
-                                    "prompt_token_ids",
-                                    "generation_token_ids",
-                                    "generation_log_probs",
-                                    "routed_experts",
-                                },
-                            )
-                            for item in _trajectory_to_output_items(
-                                sample["history_messages"] if sample["contributed_to_history"] else [], 0
-                            )
-                        ],
-                    }
-                    for sample in sampled_responses
-                ]
-            )
         if isinstance(result.get("api_calls"), int):
             metadata["turns"] = str(result["api_calls"])
         if result.get("stop_reason"):

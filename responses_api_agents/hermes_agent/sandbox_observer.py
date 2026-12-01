@@ -105,7 +105,6 @@ class SandboxHermesObserver:
                 "status": "unknown",
             }
         }
-        self._sampled_responses: dict[str, list[dict[str, Any]]] = {}
         self._compactions: list[dict[str, Any]] = []
         # Per invocation: the history compactions removed from model context, then the length and last message of
         # the latest compacted list, which locate where the turns added after it begin.
@@ -147,15 +146,9 @@ class SandboxHermesObserver:
                 "tools": list(self._tools.values()),
                 "compactions": list(self._compactions),
                 "gaps": list(self._gaps),
-                "sampled_responses": [
-                    {"invocation_id": invocation_id, **deepcopy(record)}
-                    for invocation_id, records in self._sampled_responses.items()
-                    for record in records
-                ],
             }
 
     def _instrument(self, agent: Any, invocation_id: str, *, wrap_conversation: bool) -> None:
-        self._sampled_responses[invocation_id] = getattr(agent, "_gym_sampled_responses", [])
         agent._gym_invocation_id = invocation_id
         agent._gym_on_iteration_limit_reached = self.on_iteration_limit_reached
         self._chain_callback(agent, "tool_start_callback", self._tool_started, invocation_id)
@@ -456,23 +449,6 @@ class SandboxHermesObserver:
             elif messages:
                 status = "incomplete"
         with self._lock:
-            # A constructed row is not proof Hermes retained it. Witness each response's rows in
-            # the final exported conversation, in order, before marking it as contributing.
-            token_fields = {"prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts"}
-            history = [{key: value for key, value in row.items() if key not in token_fields} for row in messages or []]
-            cursor = 0
-            for record in self._sampled_responses.get(invocation_id, []):
-                end = cursor
-                contributed = bool(record["history_messages"])
-                for constructed in record["history_messages"]:
-                    match = next((index for index in range(end, len(history)) if history[index] == constructed), None)
-                    if match is None:
-                        contributed = False
-                        break
-                    end = match + 1
-                record["contributed_to_history"] = contributed
-                if contributed:
-                    cursor = end
             self._invocations[invocation_id]["messages"] = messages or []
             self._invocations[invocation_id]["status"] = (
                 "incomplete" if self._invocations[invocation_id].get("stop_reason") == "max_iterations" else status

@@ -149,9 +149,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         # Save first: a blocked tool or API call may not unwind before the hard cleanup.
         if output_path is not None:
             partial = progress()
-            observations = observer.finish(partial, None)
-            partial["sampled_responses"] = observations["sampled_responses"]
-            _write_atomic(output_path, {"result": partial, "observations": observations, "runtime": runtime})
+            _write_atomic(
+                output_path,
+                {"result": partial, "observations": observer.finish(partial, None), "runtime": runtime},
+            )
         agent.interrupt("sandbox cancellation" if stop_reason == "cancelled" else "sandbox timeout")
 
     previous_handler = signal.signal(signal.SIGTERM, interrupt)
@@ -182,10 +183,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:
             result[field] = count
-    observations = observer.finish(result, error)
-    result = observer.restore_messages(result)
-    result["sampled_responses"] = observations["sampled_responses"]
-    return {"observations": observations, "result": result, "runtime": runtime}
+    return {
+        "observations": observer.finish(result, error),
+        "result": observer.restore_messages(result),
+        "runtime": runtime,
+    }
 
 
 def _run_worker(input_path: Path, output_path: Path) -> int:

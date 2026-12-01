@@ -4,7 +4,6 @@
 """Shared model-request adaptation for host and sandbox Hermes runtimes (stdlib only)."""
 
 import json
-from copy import deepcopy
 from typing import Any
 
 
@@ -110,7 +109,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
                     kwargs[key] = configured
         return kwargs
 
-    summary_responses: list[tuple[dict[str, Any], dict[str, Any]]] | None = None
+    summary_responses: list[dict[str, Any]] | None = None
 
     def capture_token_data(original_normalize: Any) -> Any:
         def normalize(response: Any, **kwargs: Any) -> Any:
@@ -118,42 +117,28 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
 
         return normalize
 
-    agent._gym_sampled_responses = []
-    sampled_responses: dict[int, tuple[Any, dict[str, Any]]] = {}
-
     def attach_token_data(response: Any, normalized: Any) -> Any:
         raw = response.choices[0].message
         fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
         bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
-        # Retain a separate snapshot before Hermes repairs names/IDs or filters the batch. This is
-        # evidence of the sampled output, never a replacement for the harness's conversation.
-        previous = sampled_responses.get(id(response))
-        if previous is None:
-            sampled = raw.model_dump(mode="json", exclude_none=True)
-            for key in fields:
-                sampled.pop(key, None)
-            record = {
-                "response_id": getattr(response, "id", None),
-                "sampled_message": sampled,
-                "training": deepcopy(bundle),
-                "history_messages": [],
-                "history_tool_call_indices": [],
-                "tool_calls_rewritten": False,
+        if bundle:
+            # NormalizedResponse keeps only recognized provider fields. Carry the data
+            # on this exact response, so retries, summaries and child turns cannot swap it.
+            normalized.provider_data = {
+                **(normalized.provider_data or {}),
+                "gym_training": bundle,
+                "gym_sampled_tool_calls": [
+                    {
+                        "id": getattr(call, "id", None),
+                        "function": {"name": call.function.name, "arguments": call.function.arguments}
+                        if getattr(call, "function", None) is not None
+                        else None,
+                    }
+                    for call in getattr(raw, "tool_calls", None) or []
+                ],
             }
-            # Hermes also normalizes the response while testing for truncation. Keep one record per
-            # actual response object, retaining a strong reference so Python cannot reuse its identity.
-            sampled_responses[id(response)] = (response, record)
-            agent._gym_sampled_responses.append(record)
-        else:
-            record = previous[1]
-        normalized.provider_data = {
-            **(normalized.provider_data or {}),
-            "gym_training": bundle,
-            "gym_sampled_response": record,
-            "gym_sampled_tool_indices": {id(call): index for index, call in enumerate(normalized.tool_calls or [])},
-        }
         if summary_responses is not None:
-            summary_responses.append((bundle, record))
+            summary_responses.append(bundle)
         return normalized
 
     original_get_transport = agent._get_transport
@@ -177,26 +162,12 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
     def build_message(assistant_message: Any, finish_reason: str) -> dict[str, Any]:
         message = original_build_message(assistant_message, finish_reason)
         provider_data = assistant_message.provider_data or {}
-        record = provider_data.get("gym_sampled_response")
-        if record is not None:
-            # This snapshot is the row Hermes constructed at this hook; the final transcript and
-            # executor observations remain the authority for accepted history and side effects.
-            record["history_messages"].append(deepcopy(message))
-            indices = provider_data.get("gym_sampled_tool_indices", {})
-            record["history_tool_call_indices"].append(
-                [indices.get(id(call)) for call in assistant_message.tool_calls or []]
-            )
-            sampled_calls = record["sampled_message"].get("tool_calls") or []
-            history_calls = message.get("tool_calls") or []
-
-            # Hermes adds ID aliases to history. Compare the sampled ID and function payload only.
-            def calls(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                return [{"id": row.get("id"), "function": row.get("function")} for row in rows]
-
-            if calls(sampled_calls) != calls(history_calls):
-                record["tool_calls_rewritten"] = True
-                return message
-        message.update(provider_data.get("gym_training", {}))
+        calls = [{"id": call.get("id"), "function": call.get("function")} for call in message.get("tool_calls") or []]
+        # Hermes may repair names/IDs or collapse calls before writing history. Those rows are
+        # real harness context, but their text was not the sampled sequence the token arrays describe.
+        # Authoritative raw samples stay in Model Server capture; never rewrite replay to match them.
+        if calls == provider_data.get("gym_sampled_tool_calls", []):
+            message.update(provider_data.get("gym_training", {}))
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
@@ -214,10 +185,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         try:
             summary = original_handle_max_iterations(messages, api_call_count)
             if summary_responses and len(messages) > original_length and messages[-1].get("role") == "assistant":
-                bundle, record = summary_responses[-1]
-                record["history_messages"].append(deepcopy(messages[-1]))
-                record["history_tool_call_indices"].append([])
-                messages[-1].update(bundle)
+                messages[-1].update(summary_responses[-1])
             return summary
         finally:
             summary_responses = None

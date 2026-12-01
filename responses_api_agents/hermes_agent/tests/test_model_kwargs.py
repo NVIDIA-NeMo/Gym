@@ -74,3 +74,74 @@ def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     assert completed.returncode == 2
     assert "usage: sandbox_runner.py" in completed.stderr
     assert "ImportError" not in completed.stderr
+
+
+@pytest.mark.parametrize("rewrite", [None, "name", "id", "arguments", "drop"])
+def test_only_unchanged_tool_history_keeps_sampled_token_arrays(tmp_path, rewrite):
+    """Use the pinned normalizer/serializer without a server or modifying Hermes's history policy."""
+    import os
+
+    from responses_api_agents.hermes_agent.runtime import host_python
+    from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion
+
+    completion = _completion(
+        {
+            "content": None,
+            "tool_calls": [{"id": "call-one", "type": "function", "function": {"name": "termnal", "arguments": "{}"}}],
+            "generation_token_ids": [5],
+            "generation_log_probs": [-0.1],
+        }
+    )
+    probe = """
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from openai.types.chat import ChatCompletion
+from run_agent import AIAgent
+from model_kwargs import configure_model_calls
+agent = AIAgent(base_url='http://127.0.0.1:9/v1', api_key='gym', model='policy_model', provider='custom',
+    api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
+    skip_context_files=True, skip_background_review=True, max_iterations=1)
+configure_model_calls(agent, preserve_reasoning_history=False)
+response = ChatCompletion.model_validate(json.loads(sys.argv[2]))
+normalized = agent._get_transport().normalize_response(response)
+rewrite = json.loads(sys.argv[3])
+if rewrite == 'name':
+    normalized.tool_calls[0].name = 'terminal'
+elif rewrite == 'id':
+    normalized.tool_calls[0].id = 'repaired-id'
+elif rewrite == 'arguments':
+    normalized.tool_calls[0].arguments = '{"command":"true"}'
+elif rewrite == 'drop':
+    normalized.tool_calls = []
+message = agent._build_assistant_message(normalized, 'stop')
+pathlib.Path(sys.argv[4]).write_text(json.dumps({'message': message, 'raw': response.model_dump(mode='json')}))
+"""
+    output = tmp_path / "result.json"
+    completed = subprocess.run(
+        [
+            str(host_python()),
+            "-I",
+            "-c",
+            probe,
+            str(Path(__file__).parents[1]),
+            json.dumps(completion),
+            json.dumps(rewrite),
+            str(output),
+        ],
+        env={**os.environ, "HERMES_HOME": str(tmp_path / "home")},
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(output.read_text())
+    raw = result["raw"]["choices"][0]["message"]
+    assert raw["tool_calls"] == completion["choices"][0]["message"]["tool_calls"]
+    assert raw["generation_token_ids"] == [5]
+    if rewrite is None:
+        assert result["message"]["generation_token_ids"] == [5]
+        assert result["message"]["generation_log_probs"] == [-0.1]
+    else:
+        assert "generation_token_ids" not in result["message"]
+        assert "generation_log_probs" not in result["message"]
