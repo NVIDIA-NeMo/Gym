@@ -40,6 +40,7 @@ from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
     SESSION_LOST,
     VERIFIER_ERROR,
+    DeadlineDetails,
     FailureBoundary,
     FailureClass,
     FailureReport,
@@ -53,11 +54,10 @@ from nemo_gym.core import (
     choose_stage_outcome,
     current_verifier_invocation_id,
     failure_kinds,
+    failure_report_for,
     observe_failure,
 )
-from nemo_gym.core.failure_records import DeadlineDetails
 from nemo_gym.core.outcome_policy import declare_action_kind
-from nemo_gym.core.typed_exceptions import failure_report_for
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -138,7 +138,8 @@ def _with_deadline_default(override: object) -> object:
 
     The default is only a default. A rule the deployment wrote for the deadline itself wins, and so does an explicit
     ``fail`` as the verification stage's default action or for the model's class, which leaves the deadline ungraded.
-    A ``retry`` there is the shared default for inconclusive attempts; use an explicit by-kind retry rule to retry a confirmed deadline.
+    A ``retry`` there is the shared default for inconclusive attempts. Retrying a confirmed deadline requires an
+    explicit rule for its kind.
     """
     if isinstance(override, StageOutcomePolicyConfig):
         override = override.model_dump(exclude_unset=True)
@@ -193,10 +194,9 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     logs_dir: Path = Path("resources_servers/deepswe/logs")
     clear_verifier_logs: bool = False
     include_model_patch_in_response: bool = True
-    # A verifier attempt that produced no verdict (no reward.json, or a sandbox that could not be created or run) is
-    # run again on a fresh sandbox with the same collected patch, at most this many more times. A malformed verdict,
-    # a confirmed deadline with the default policy and a conclusive result are not run again; a patch that breaks the
-    # test script leaves no verdict every time, so after the bound the outcome stays masked as before.
+    # Extra attempts on fresh sandboxes for the same patch when verification is inconclusive or policy retries a
+    # confirmed deadline. A malformed verdict ends verification. A patch that leaves no verdict stays masked
+    # after the last attempt.
     inconclusive_verification_retries: int = Field(default=2, ge=0)
 
     @field_validator("outcome_policy", mode="before")
@@ -364,8 +364,8 @@ def _inconclusive_reason(result: VerifierResult, error: Exception | None) -> str
     """Why a verifier attempt produced no verdict that a fresh sandbox could still produce, or None.
 
     A sandbox that could not be created or run, and a verifier that left no reward.json, are run again. A malformed
-    verdict produces no retry reason here. Confirmed test deadlines have their own policy rule. An unclassified TimeoutError is still an unknown
-    infrastructure outcome and can be retried; it does not prove that the verifier exhausted its command budget.
+    verdict produces no retry reason here. Confirmed test deadlines have their own policy rule. An unclassified
+    TimeoutError is an unknown infrastructure outcome and can be retried.
     """
     if isinstance(error, NgFailureEvent) and error.failure_kind == failure_kinds.PROVIDER_COMMAND_TIMEOUT:
         return None

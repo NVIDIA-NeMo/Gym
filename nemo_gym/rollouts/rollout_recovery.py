@@ -65,6 +65,7 @@ from nemo_gym.core.failure_kinds import (
     is_registered,
     is_server_status,
 )
+from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.core.outcome_policy import OutcomeAction
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
@@ -84,8 +85,6 @@ def retries_verifier_deadline(row: Mapping[str, Any]) -> bool:
         or row.get("evaluation_completed") is True
     ):
         return False
-    from nemo_gym.core.failure_transport import FailureReportRow
-
     report = FailureReportRow.report(row)
     selected = report.failure_id
     while selected is not None:

@@ -129,7 +129,11 @@ CHECK_REGISTRY: tuple[CheckSpec, ...] = (
     ),
 )
 
-_ROLLOUT_SPECS = tuple(spec for spec in CHECK_REGISTRY if spec.evaluation_scope == CheckScope.ROLLOUT)
+_ROLLOUT_SPECS = tuple(
+    spec
+    for spec in CHECK_REGISTRY
+    if spec.evaluation_scope == CheckScope.ROLLOUT and CheckInput.RUN_ACCOUNTING not in spec.reads
+)
 _TASK_SPECS = tuple(spec for spec in CHECK_REGISTRY if spec.evaluation_scope == CheckScope.TASK)
 
 

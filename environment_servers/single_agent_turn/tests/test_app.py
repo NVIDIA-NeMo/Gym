@@ -2205,13 +2205,8 @@ async def test_unvalidated_seed_observations_do_not_enter_session_handles(
 
 
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
-    from nemo_gym.core import FailureReportRow
-    from nemo_gym.core.failure_records import DeadlineDetails
-    from nemo_gym.core.typed_exceptions import failure_report_for
-    from nemo_gym.rollouts.rollout_collection import _episode_record
-    from nemo_gym.rollouts.rollout_health import run_health_checks
-    from nemo_gym.rollouts.rollout_recovery import RunManifest
-    from nemo_gym.rollouts.rollout_store import RolloutStore
+    from nemo_gym.core import DeadlineDetails, FailureReportRow, failure_report_for
+    from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
 
     environment, client = _environment_server()
     kind = "deepswe:test_deadline"
@@ -2238,12 +2233,11 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
     )
     episode = await environment.run_request(_request())
     assert episode.failure.stage == "verification" and episode.failure.terminal is False
-    record = _episode_record(episode.model_dump(mode="json"))
     legacy = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)._legacy_result(
         episode
     )
-    assert legacy["_ng_failure_class"] == record["failure_kind"] == kind
-    assert event.event_id in record["_ng_failure_events"]
+    assert legacy["_ng_failure_class"] == episode.failure.failure_kind == kind
+    assert event.event_id in legacy["_ng_failure_events"]
     identity = {"_ng_task_index": 0, "_ng_rollout_index": 0}
     source = tmp_path / "source.jsonl"
     source.write_text("{}\n")
@@ -2262,8 +2256,15 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
                 assert store.pending(2) == []
                 [digest] = health.rollouts
                 assert digest.verdict == "unhealthy"
-                assert "rollout_verifier_deadline_exhausted" in [f.check for f in digest.findings]
-                assert health.summary["run"]["artifacts"]["scored"] == 0
+                assert [f.check for f in digest.findings] == ["rollout_verifier_deadline_exhausted"]
+                assert digest.unobserved == []
+                run = health.summary["run"]
+                assert run["verdicts"]["unhealthy"] == 1
+                assert run["artifacts"]["scored"] == run["artifacts"]["records"] == 0
+                assert run["stats"]["responses"]["rollouts"] == 0
+                assert run["artifacts"]["coverage"]["record_unreadable"]["evaluated"] == 0
+                ignored = run_health_checks(output, workers=1, ignored_checks=["rollout_verifier_deadline_exhausted"])
+                assert ignored.rollouts == []
 
 
 @pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout"])

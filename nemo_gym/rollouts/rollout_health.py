@@ -153,7 +153,6 @@ def evaluate_record(
     *,
     line: _LineSlice | None = None,
     parse_error: str | None = None,
-    exhausted_verifier_deadline: bool = False,
 ) -> RolloutDigest:
     """Evaluate every rollout-level check on one rollout record.
 
@@ -192,12 +191,6 @@ def evaluate_record(
 
     for spec in _ROLLOUT_SPECS:
         if spec.id in ignored_checks:
-            continue
-        if spec.id == "rollout_verifier_deadline_exhausted":
-            if exhausted_verifier_deadline:
-                findings.append(
-                    Finding(check=spec.id, subject=subject, detail={"failure_kind": record.get("failure_kind")})
-                )
             continue
         if parse_error:
             if spec.id == "record_unreadable":
@@ -1131,23 +1124,46 @@ def run_health_checks(
     landed = set(keys)
     scored = {key for key, digest in zip(keys, digests, strict=True) if digest.scored}
     timings = [digest.timing for digest in digests if digest.timing is not None]
+    summary = _reduce(digests, ignored)
+    run = summary["run"]
+    artifacts = run["artifacts"]
+    deadline_check = "rollout_verifier_deadline_exhausted"
+    deadline_coverage = artifacts["coverage"][deadline_check]
     failed_rows = []
     for source_index, path in enumerate(paths):
         history = histories[path]
         for row in _last_failed_attempts(_landed_in(landed, source_index), [path], histories=histories):
             # Legacy sidecars do not record a retry budget. Only the owning Store can confirm exhaustion.
-            if (
-                history is not None
-                and row.get("_ng_failure_stage") == "verification"
-                and history.retry_budget_exhausted(row)
-                and classify_timeout(row)
-            ):
-                digests.append(evaluate_record(row, ignored, exhausted_verifier_deadline=True))
             failed_rows.append(row)
+            if history is None or row.get("_ng_failure_stage") != "verification":
+                continue
+            if deadline_check in ignored:
+                deadline_coverage["ignored"] += 1
+                continue
+            deadline_coverage["evaluated"] += 1
+            if history.retry_budget_exhausted(row) and classify_timeout(row):
+                rollout_id = logical_rollout_id(row)
+                task, rollout = row.get(TASK_INDEX_KEY, rollout_id), row.get(ROLLOUT_INDEX_KEY, 0)
+                finding = Finding(
+                    check=deadline_check,
+                    subject=_subject(task, rollout),
+                    detail={"failure_kind": row.get("failure_kind") or row.get("_ng_failure_kind")},
+                )
+                digests.append(
+                    RolloutDigest(
+                        task_index=task,
+                        rollout_index=rollout,
+                        stage_index=row.get("stage_index"),
+                        rollout_id=rollout_id,
+                        verdict="unhealthy",
+                        findings=[finding],
+                        unobserved=[],
+                        capture_observed=False,
+                    )
+                )
+                run["issues"][deadline_check] += 1
+                run["verdicts"]["unhealthy"] += 1
     timings.extend(read_rollout_timing(row) for row in _with_captured_calls(failed_rows, model_call_capture_dirs))
-    summary = _reduce(digests, ignored)
-    artifacts = summary["run"]["artifacts"]
-    artifacts["records"] = len(lines)
     artifacts.update(
         _rollout_accounting(
             landed,

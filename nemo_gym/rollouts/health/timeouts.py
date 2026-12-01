@@ -291,7 +291,8 @@ def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list
             and event.stage == "verification"
             and event.operation == "verify"
         ):
-            # Older DeepSWE already recorded a confirmed in-sandbox deadline as a shared failure.
+            # Keep this mapping while health supports rows written before DeadlineDetails. DeepSWE already
+            # confirmed the in-sandbox deadline at the producer in those runs.
             deadline = DeadlineDetails(limit="verifier_timeout_s", enforcer="deepswe", evidence="internal")
         if deadline is None:
             continue

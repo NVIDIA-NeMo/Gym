@@ -1039,6 +1039,38 @@ def test_review_same_eligible_failure_retries_or_stops_ungraded_by_configuration
     assert {p.name: p.read_bytes() for p in (job / "artifacts").iterdir()} == before
 
 
+@pytest.mark.parametrize("kind_field", ["failure_kind", "_ng_failure_kind"])
+@pytest.mark.parametrize("action,expected", [("retry", RecoveryAction.RESUBMIT), ("fail", RecoveryAction.STOP)])
+def test_replay_of_a_partial_answer_requires_verifier_deadline_retry(tmp_path, kind_field, action, expected):
+    kind = "deepswe:test_deadline"
+    event = {
+        "event_id": "deadline",
+        "boundary": "resources_server",
+        "operation": "verify",
+        "stage": "verification",
+        "failure_kind": kind,
+        "deadline": {"enforcer": "deepswe", "evidence": "internal"},
+    }
+    row = ident(
+        0,
+        **{kind_field: kind},
+        _ng_failure_class=kind,
+        _ng_failure_stage="verification",
+        _ng_failure_terminal=False,
+        _ng_failure_partial_response=SAVED_ANSWER,
+        _ng_failure_id="deadline",
+        _ng_failure_events={"deadline": event},
+        failure_outcome_action=action,
+    )
+    job = write_job_dir(tmp_path / "job", n=1, results=[], failures=[row])
+    decision = _decide(job)
+    assert decision.action == expected, decision
+    if action == "retry":
+        assert decision.identities["retryable"] == [(0, 0)]
+    else:
+        assert any("kept an answer" in (item.reason or "") for item in decision.evidence)
+
+
 def test_review_status_code_rule_precedes_the_kind_rule(tmp_path):
     row = ident(0, **INFRA, _ng_failure_http_status=503)
     job = write_job_dir(tmp_path / "job", n=1, results=[], failures=[row])
