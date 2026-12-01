@@ -124,6 +124,19 @@ async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(
     assert submitted["response"]["output"] == agent_reply.model_dump(mode="json")["output"]
 
 
+@pytest.mark.parametrize("replaces_response", [False, True])
+async def test_verifier_declaration_is_preserved_when_adapter_has_no_declaration(replaces_response):
+    environment, client = _environment_server()
+    verification = orjson.loads(client.responses[4].body)
+    verification["terminal_response_id"] = "verifier-owned-reply"
+    if replaces_response:
+        verification["response"]["id"] = "replacement"
+    client.responses[4] = _Response(verification)
+    result = await environment.run_request(_request())
+    assert result.failure is None
+    assert result.result.terminal_response_id == "verifier-owned-reply"
+
+
 def test_module_exports_app_for_multi_worker_import(monkeypatch: pytest.MonkeyPatch) -> None:
     worker_app = object()
     monkeypatch.setattr("nemo_gym.utils.server_process.is_nemo_gym_fastapi_entrypoint", lambda _: True)
