@@ -7,13 +7,12 @@ version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
     "nemo-gym[dev,sandbox]",
-
+    "opensandbox==1.2.1",
 ]
 
 [tool.uv]
 package = false
 constraint-dependencies = [
-    "opensandbox==1.2.1",
     "grpcio>=1.84.1,!=1.85.0rc1",
     "certifi>=2026.10.19",
     "msgpack>=1.2.1",

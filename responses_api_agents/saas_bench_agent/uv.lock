@@ -18,7 +18,6 @@ constraints = [
     { name = "certifi", specifier = ">=2026.10.19" },
     { name = "grpcio", specifier = ">=1.84.1,!=1.85.0rc1" },
     { name = "msgpack", specifier = ">=1.2.1" },
-    { name = "opensandbox", specifier = "==1.2.1" },
     { name = "pyarrow", specifier = ">=25.0.1" },
     { name = "transformers", specifier = ">=5.17.0" },
 ]
@@ -1144,6 +1143,7 @@ version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "nemo-gym", extra = ["dev", "sandbox"] },
+    { name = "opensandbox" },
 ]
 
 [package.optional-dependencies]
@@ -1155,6 +1155,7 @@ telemetry = [
 requires-dist = [
     { name = "nemo-gym", extras = ["dev", "sandbox"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
+    { name = "opensandbox", specifier = "==1.2.1" },
 ]
 provides-extras = ["telemetry"]
 

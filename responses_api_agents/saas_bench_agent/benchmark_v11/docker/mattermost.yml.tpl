@@ -64,7 +64,8 @@ services:
       - /tmp
     environment:
       - MM_SQLSETTINGS_DRIVERNAME=postgres
-      - MM_SQLSETTINGS_DATASOURCE=postgres://mmuser:mmuser_password@$prefix-postgres:5432/mattermost?sslmode=disable&connect_timeout=10
+      # Public benchmark seed credentials for this episode's PostgreSQL service.
+      - MM_SQLSETTINGS_DATASOURCE=postgres://mmuser:mmuser_password@$prefix-postgres:5432/mattermost?sslmode=disable&connect_timeout=10 # pragma: allowlist secret
       - MM_BLEVESETTINGS_INDEXDIR=/mattermost/bleve-indexes
       - MM_SERVICESETTINGS_SITEURL=http://$hostname:$port
       - MM_SERVICESETTINGS_LISTENADDRESS=:8065

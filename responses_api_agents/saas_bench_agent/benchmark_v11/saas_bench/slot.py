@@ -1,6 +1,7 @@
 # Source: https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/slot.py; license Apache-2.0.
-# SPDX-FileCopyrightText: Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# NVIDIA modifications; original ownership is identified below.
 # Source: https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/slot.py
 # Original license: Apache-2.0; Copyright: SaaS-Bench Authors; see bundled licenses.
 """Per-slot Docker container manager for SaaS-Bench.
@@ -1042,7 +1043,7 @@ class SlotManager:
         with open(tpl_path) as f:
             raw = Template(f.read()).safe_substitute(prefix=prefix, port=port, hostname=hostname)
         # Rewrite inter-service hostnames to loopback (shared pod netns).
-        # e.g. postgres://user:pass@rollout_0_mattermost-postgres:5432 → ...@127.0.0.1:5432
+        # A PostgreSQL DSN's rollout-local hostname becomes 127.0.0.1.
         raw = re.sub(
             rf"@{re.escape(prefix)}[A-Za-z0-9_-]*:",
             "@127.0.0.1:",
