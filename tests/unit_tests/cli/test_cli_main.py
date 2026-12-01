@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+import re
 import sys
 import types
 from pathlib import Path
@@ -812,15 +813,17 @@ class TestFriendlyValidationError:
         self, monkeypatch: MonkeyPatch, tmp_path: Path, capsys
     ) -> None:
         # The issue's headline: `gym env start` used to initialise Ray and spawn the head server, then die on the
-        # bad value inside HeadServer.run_webserver. `run` now fails in its config parse, before RunHelper exists.
+        # bad value inside HeadServer.run_webserver. `run` now fails in its config parse, before ServerSupervisor exists.
         import nemo_gym.cli.env as cli_env
 
         class _NoServerMayStart:
             def __init__(self, *args, **kwargs) -> None:
-                raise AssertionError("RunHelper must not be built for a malformed head_server")
+                raise AssertionError("ServerSupervisor must not be built for a malformed head_server")
 
-        monkeypatch.setattr(cli_env, "RunHelper", _NoServerMayStart)
-        monkeypatch.setattr(nemo_gym.server_runtime.supervisor.server_supervisor, "RunHelper", _NoServerMayStart)
+        monkeypatch.setattr(cli_env, "ServerSupervisor", _NoServerMayStart)
+        monkeypatch.setattr(
+            nemo_gym.server_runtime.supervisor.server_supervisor, "ServerSupervisor", _NoServerMayStart
+        )
 
         self._run_real_cli_with_a_malformed_head_server(monkeypatch, tmp_path, capsys, ["env", "start"])
 
@@ -1879,7 +1882,7 @@ class TestAgentSelector:
             ),
             # The documented example: a `???`-bound harness is composed onto the benchmark's agent.
             (
-                ["eval", "run", "--benchmark", "terminal_bench_2_1/opencode"],
+                ["eval", "run", "--benchmark", "terminal_bench_2_1/opencode_legacy_agent"],
                 "terminus_2_sandboxed_agent",
                 [],
                 ("terminal_bench_2_1_terminus_2_sandboxed_agent", "terminus_2_sandboxed_agent"),
@@ -2485,12 +2488,117 @@ def test_eval_status_reports_each_exporter_receipt_and_live_run_id(tmp_path, mon
         assert "export receipt: mlflow present (run id run-123), wandb missing (run id w-7)" in output
 
 
+def _status_run_with_exports(tmp_path: Path, results: dict[str, object]) -> Path:
+    """A job's benchmark directory: `artifacts/` with a status file, and `exports/` with each export's result."""
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    status = {
+        "schema_version": "1",
+        "tracking": "enabled",
+        "members": {"a": {"completed_rollout_count": 1, "remaining_rollout_count": 0, "failures_by_class": {}}},
+    }
+    (artifacts / "rollouts_batch_status.json").write_text(json.dumps(status))
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    for name, payload in results.items():
+        (exports / f"{name}.result.json").write_text(payload if isinstance(payload, str) else json.dumps(payload))
+    return artifacts
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_eval_status_says_why_a_post_run_export_has_no_receipt(tmp_path, monkeypatch, capsys, json_output):
+    artifacts = _status_run_with_exports(
+        tmp_path,
+        {
+            "mlflow": {"state": "failed", "exit_code": 1, "error": "ConnectionError: tracking server unreachable"},
+            "wandb": {"state": "running"},
+            "atif": {"state": "success", "exit_code": 0, "error": None},
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "status", str(artifacts), *(["--json"] if json_output else [])])
+    cli_main.main()
+    output = capsys.readouterr().out
+
+    if json_output:
+        [entry] = json.loads(output).values()
+        assert entry["export"]["mlflow"]["result"] == {
+            "state": "failed",
+            "error": "ConnectionError: tracking server unreachable",
+        }
+        assert entry["export"]["wandb"]["result"] == {"state": "running"}
+        assert entry["export"]["atif"]["result"] == {"state": "success"}
+    else:
+        assert "export mlflow: failed: ConnectionError: tracking server unreachable" in output
+        assert "export wandb: running" in output
+        assert "export atif: success" in output
+        # The receipt line is as it was, and a failed export is still missing its receipt.
+        assert "export receipt: atif missing, mlflow missing, wandb missing" in output
+
+
+def test_eval_status_survives_an_unreadable_export_result(tmp_path, monkeypatch, capsys):
+    artifacts = _status_run_with_exports(tmp_path, {"mlflow": "{not json"})
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "status", str(artifacts)])
+    cli_main.main()
+
+    assert "export mlflow: unreadable" in capsys.readouterr().out
+
+
+def test_eval_status_without_export_results_is_as_it_was(tmp_path, monkeypatch, capsys):
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "rollouts_batch_status.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1",
+                "members": {
+                    "a": {"completed_rollout_count": 1, "remaining_rollout_count": 0, "failures_by_class": {}}
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "status", str(artifacts)])
+    cli_main.main()
+    output = capsys.readouterr().out
+
+    assert "export receipt: missing" in output
+    assert re.search(r"^  export (?!receipt)", output, re.MULTILINE) is None
+
+
 def test_eval_status_missing_artifact_is_actionable(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["gym", "eval", "status", str(tmp_path)])
     with pytest.raises(SystemExit) as error:
         cli_main.main()
     assert error.value.code == 2
     assert "No batch_status.json or Gym job record found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_eval_lustre_stats_reads_the_stats_of_a_benchmark_dir(tmp_path, monkeypatch, capsys, json_output):
+    stats = tmp_path / "logs" / "lustre-md-stats-5.tsv"
+    stats.parent.mkdir()
+    stats.write_text("start\t10\tn1\tMDT000b\tclose\t1\nend\t20\tn1\tMDT000b\tclose\t41\n")
+    argv = ["gym", "eval", "lustre-stats", str(tmp_path), *(["--json"] if json_output else [])]
+    monkeypatch.setattr(sys, "argv", argv)
+    cli_main.main()
+    output = capsys.readouterr().out
+    if json_output:
+        [total] = json.loads(output)[str(stats)]["intervals"]
+        assert (total["interval"], total["requests"], total["requests_per_second"]) == ("total", 40, 4.0)
+    else:
+        assert "MDT000b 4.0/s" in output
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [([], "Slurm compute sets lustre_md_stats: true"), (["+x=1"], "does not accept Hydra overrides")],
+    ids=["no_stats", "override"],
+)
+def test_eval_lustre_stats_usage_errors(tmp_path, monkeypatch, capsys, extra, message):
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "lustre-stats", str(tmp_path), *extra])
+    with pytest.raises(SystemExit) as error:
+        cli_main.main()
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_review_eval_status_lists_stem_files_and_expected_aggregation(tmp_path, monkeypatch, capsys):

@@ -23,15 +23,16 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, call
 
 import anyio
 from fastapi import Request
 from pydantic import ValidationError
-from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises, skip
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
@@ -57,6 +58,7 @@ from nemo_gym.core import (
     SandboxFailureDetails,
 )
 from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxHandle
+from nemo_gym.sandbox.testing import fake_sandbox
 from nemo_gym.trajectory import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
@@ -584,8 +586,10 @@ class TestOpenCodeSandboxedAgent:
                 'else rg --version && touch "$HOME/agent-started"; fi\n'
             )
             opencode.chmod(0o755)
-            local_command = command.replace("/tmp/nemo-gym-ripgrep-", shlex.quote(str(uploaded))).replace(
-                "/tmp/nemo-gym-mcp-setup-error", shlex.quote(str(tmp_path / "mcp-error"))
+            local_command = (
+                command.replace("/tmp/nemo-gym-ripgrep-", shlex.quote(str(uploaded)))
+                .replace("/tmp/nemo-gym-mcp-setup-error", shlex.quote(str(tmp_path / "mcp-error")))
+                .replace(app_module.STABLE_DATE_MARKER, shlex.quote(str(tmp_path / "stable-date")))
             )
             try:
                 completed = subprocess.run(
@@ -921,6 +925,27 @@ class TestOpenCodeSandboxedAgent:
         assert sandbox.upload.await_count == 3
         assert len(set(remote_paths)) == 3
 
+    @mark.asyncio
+    async def test_seeded_sandbox_rejects_row_provider_options_and_cleans_up(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        seed = SimpleNamespace(ok=True, cookies={}, json=AsyncMock(return_value={"sandbox_handle": "seed"}))
+        client = MagicMock(spec=ServerClient)
+        client.post = AsyncMock(return_value=seed)
+        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=client)
+        sandbox = MagicMock(stop=AsyncMock())
+        monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
+        request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "seeded-opts"}})
+        body = OpenCodeSandboxedAgentRunRequest(
+            responses_create_params={"input": [{"role": "user", "content": "Solve"}]},
+            sandbox_provider_options={"image": "x"},
+        )
+
+        with raises(ValueError, match="seed-supplied"):
+            await server.run(request, body)
+
+        sandbox.stop.assert_awaited_once()
+
     @mark.parametrize(
         "error_type,expected_attempts",
         [(TimeoutError, 2), (sandbox_io_timeout, 2), (PermissionError, 1), (FileNotFoundError, 1)],
@@ -1044,6 +1069,8 @@ class TestOpenCodeSandboxedAgent:
         config = await server._create_opencode_config(request)
 
         assert config["provider"]["nemo_gym"]["options"]["baseURL"] == expected_base_url
+        stable_date = "file:///tmp/nemo-gym-stable-date.js"
+        assert (stable_date in config.get("plugin", [])) == token_capture_enabled
 
     async def test_create_opencode_config_merges_recursively(self, monkeypatch: MonkeyPatch) -> None:
         """A nested override must not blow away its siblings in the generated config.
@@ -1110,19 +1137,32 @@ class TestOpenCodeSandboxedAgent:
         # Different questions spread over the pool rather than all landing on one key.
         assert len({server._resolve_opencode_env(f"question {i}")["EXA_API_KEY"] for i in range(50)}) == 4
 
+    def test_resolve_opencode_env_exports_provider_id(self) -> None:
+        config = self._create_config()
+        config.opencode_provider_id = "custom"
+        config.opencode_env = {"NEMO_GYM_OPENCODE_PROVIDER_ID": "user"}
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        assert server._resolve_opencode_env("q")["NEMO_GYM_OPENCODE_PROVIDER_ID"] == "custom"
+
     def test_resolve_opencode_env_edge_cases(self) -> None:
         config = self._create_config()
         server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
         # No pool configured -> nothing invented.
         config.opencode_env = {"OPENCODE_ENABLE_EXA": "true"}
-        assert server._resolve_opencode_env("q") == {"OPENCODE_ENABLE_EXA": "true"}
+        assert server._resolve_opencode_env("q") == {
+            "OPENCODE_ENABLE_EXA": "true",
+            "NEMO_GYM_OPENCODE_PROVIDER_ID": "nemo_gym",
+        }
         # An explicit single key wins over the pool.
         config.opencode_env = {"EXA_API_KEY": "pinned", "EXA_API_KEYS": "k0:k1"}
-        assert server._resolve_opencode_env("q") == {"EXA_API_KEY": "pinned"}
+        assert server._resolve_opencode_env("q") == {
+            "EXA_API_KEY": "pinned",
+            "NEMO_GYM_OPENCODE_PROVIDER_ID": "nemo_gym",
+        }
         # An empty pool is not a key.
         config.opencode_env = {"EXA_API_KEYS": "  "}
-        assert server._resolve_opencode_env("q") == {}
+        assert server._resolve_opencode_env("q") == {"NEMO_GYM_OPENCODE_PROVIDER_ID": "nemo_gym"}
 
     @mark.parametrize("via_stdin", [False, True], ids=("argv", "stdin"))
     async def test_responses_builds_opencode_command(
@@ -1662,14 +1702,13 @@ class TestOpenCodeSandboxedAgent:
         server_client.post = AsyncMock(return_value=Response())
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=server_client)
 
-        stopped = anyio.Event()
+        sandbox = fake_sandbox()
 
-        async def stop() -> None:
+        async def slow_close() -> None:
+            # A close that has to await, so a stop the cancelled handler reaches would never finish.
             await anyio.sleep(0)
-            stopped.set()
 
-        sandbox = MagicMock()
-        sandbox.stop = stop
+        sandbox.provider.on_close.side_effect = slow_close
         server._start_sandbox = AsyncMock(return_value=sandbox)
         rollout_started = anyio.Event()
 
@@ -1688,9 +1727,36 @@ class TestOpenCodeSandboxedAgent:
             await rollout_started.wait()
             task_group.cancel_scope.cancel()
 
-        assert stopped.is_set(), "the pod was left running"
+        assert sandbox.provider.closed == ["fake-1"], "the pod was left running"
         assert server._sandbox_id_to_sandbox == {}
         assert server._sandbox_id_to_run_result == {}
+
+    async def test_data_home_in_tmp_sets_xdg_for_run_and_session_commands(self, monkeypatch: MonkeyPatch) -> None:
+        config = self._create_config().model_copy(update={"opencode_data_home_in_tmp": True})
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        sandbox_mock = self._mock_sandbox(monkeypatch, server)
+        monkeypatch.setattr(
+            "responses_api_agents.opencode_sandboxed_agent.app.uuid4", MagicMock(return_value=MagicMock(hex="abc"))
+        )
+
+        await server.responses(
+            request=self._responses_request(),
+            body=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "hello"}]),
+        )
+
+        run_call, session_list_call, export_call = sandbox_mock.exec.await_args_list[:3]
+        # data, state, cache and config all move off $HOME (pyautogui's image failed on ~/.local/state otherwise)
+        expected = {
+            "XDG_DATA_HOME": "/tmp/nemo-gym-opencode-abc",
+            "XDG_STATE_HOME": "/tmp/nemo-gym-opencode-abc-state",
+            "XDG_CACHE_HOME": "/tmp/nemo-gym-opencode-abc-cache",
+            "XDG_CONFIG_HOME": "/tmp/nemo-gym-opencode-abc-config",
+        }
+        for key, value in expected.items():
+            assert f"{key}={value}" in run_call.kwargs["command"]
+        # the session list/export must read the same dirs the run wrote to
+        assert session_list_call.kwargs["env"] == expected
+        assert export_call.kwargs["env"] == expected
 
 
 class TestBenchmarkLifecycle:
@@ -1756,6 +1822,121 @@ class TestBenchmarkLifecycle:
         with raises(ValueError, match="tool_servers"):
             await server._start_sandbox()
 
+    async def test_row_provider_options_are_allowlisted_and_cannot_set_a_restricted_network_policy(self, monkeypatch):
+        sandbox = MagicMock(start=AsyncMock())
+        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
+        monkeypatch.setattr(app_module, "create_provider", lambda *_: SimpleNamespace(name="opensandbox"))
+        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: SimpleNamespace(name="opensandbox"))
+        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
+        monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
+        monkeypatch.setattr(app_module, "sandbox_server_url", lambda _, **kwargs: "http://10.0.0.2:8000")
+        config = self._create_config()
+        config.network_access = "model_only"
+        config.sandbox_row_option_keys = ["volumes", "network_policy"]
+        config.sandbox_config = {
+            "provider_options": {
+                "a": 1,
+                "volumes": ["shared"],
+                "network_policy": {"egress": [{"action": "allow", "target": "example.org"}]},
+            }
+        }
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        await server._start_sandbox(provider_options={"volumes": ["v"]})
+        options = sandbox.start.await_args.args[0].provider_options
+        assert options["a"] == 1 and options["volumes"] == ["v"]
+        assert options["network_policy"]["egress"] == [
+            {"action": "allow", "target": "example.org"},
+            {"action": "allow", "target": "10.0.0.2"},
+        ]
+        with raises(ValueError, match="network_access is restricted"):
+            await server._start_sandbox(provider_options={"network_policy": {"defaultAction": "deny"}})
+        with raises(ValueError, match="sandbox_row_option_keys"):
+            await server._start_sandbox(provider_options={"privileged": True})
+        config.sandbox_row_option_keys = []
+        with raises(ValueError, match="sandbox_row_option_keys"):
+            await server._start_sandbox(provider_options={"volumes": ["v"]})
+        config.sandbox_config = {"provider_options": {"network_policy": {"defaultAction": "allow"}}}
+        with raises(ValueError, match="defaultAction: deny"):
+            await server._start_sandbox()
+
+    async def test_run_forwards_row_options_and_uploads_inputs_before_inference(self, tmp_path, monkeypatch):
+        (tmp_path / "in.txt").write_text("a")
+        config = self._create_config()
+        config.sandbox_upload_roots = [str(tmp_path)]
+        seed = SimpleNamespace(ok=True, cookies={}, json=AsyncMock(return_value={}))
+        client = MagicMock(spec=ServerClient)
+        client.post = AsyncMock(return_value=seed)
+        server = OpenCodeSandboxedAgent(config=config, server_client=client)
+        events = []
+        sandbox = MagicMock(stop=AsyncMock())
+        sandbox.upload = AsyncMock(side_effect=lambda *_: events.append("upload"))
+        start = AsyncMock(return_value=sandbox)
+        monkeypatch.setattr(server, "_start_sandbox", start)
+
+        async def responses(self, *_):
+            events.append("responses")
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(OpenCodeSandboxedAgent, "responses", responses)
+        request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "row-inputs"}})
+        body = OpenCodeSandboxedAgentRunRequest(
+            responses_create_params={"input": [{"role": "user", "content": "Solve"}]},
+            sandbox_provider_options={"volumes": ["v"]},
+            sandbox_uploads={"/work/in.txt": str(tmp_path / "in.txt")},
+        )
+        with raises(RuntimeError, match="stop here"):
+            await server.run(request, body)
+        assert start.await_args.kwargs["provider_options"] == {"volumes": ["v"]}
+        assert events[:2] == ["upload", "responses"]
+
+        events.clear()
+        sandbox.stop.reset_mock()
+        sandbox.upload.side_effect = PermissionError("rejected")
+        with raises(PermissionError):
+            await server.run(request, body)
+        assert events == []
+        sandbox.stop.assert_awaited_once()
+
+    async def test_opencode_config_overrides_must_name_the_configured_ids(self):
+        config = self._create_config()
+        config.opencode_config = {"provider": {"other": {}}}
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        request = MagicMock(json=AsyncMock(return_value={}))
+        with raises(ValueError, match="opencode_provider_id"):
+            await server._create_opencode_config(request)
+        config.opencode_config = {"provider": {config.opencode_provider_id: {"models": {"other": {}}}}}
+        with raises(ValueError, match="opencode_model_id"):
+            await server._create_opencode_config(request)
+
+    async def test_upload_inputs_only_from_the_configured_roots(self, tmp_path):
+        (tmp_path / "root").mkdir()
+        allowed = tmp_path / "root" / "a.txt"
+        allowed.write_text("a")
+        outside = tmp_path / "b.txt"
+        outside.write_text("b")
+        config = self._create_config()
+        config.sandbox_upload_roots = [str(tmp_path / "root")]
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        sandbox = MagicMock(upload=AsyncMock())
+        await server._upload_inputs(sandbox, {"/data/a.txt": str(allowed)})
+        sandbox.upload.assert_awaited_once_with(allowed, "/data/a.txt")
+        (tmp_path / "root" / "link").symlink_to(outside)
+        (tmp_path / "root2").mkdir()
+        (tmp_path / "root2" / "c.txt").write_text("c")
+        escapes = [
+            outside,
+            tmp_path / "root" / ".." / "b.txt",
+            tmp_path / "root" / "link",
+            tmp_path / "root2" / "c.txt",
+        ]
+        for escape in escapes:
+            with raises(ValueError, match="sandbox_upload_roots"):
+                await server._upload_inputs(sandbox, {"/data/x": str(escape)})
+        config.sandbox_upload_roots = []
+        with raises(ValueError, match="sandbox_upload_roots"):
+            await server._upload_inputs(sandbox, {"/data/a.txt": str(allowed)})
+        assert sandbox.upload.await_count == 1
+
     @mark.parametrize("error", [RuntimeError("generation failed"), asyncio.CancelledError()])
     async def test_generation_failure_and_cancellation_cleanup(self, monkeypatch, error):
         seed = MagicMock(cookies={})
@@ -1812,6 +1993,45 @@ class TestBenchmarkLifecycle:
         seeded.json = AsyncMock(return_value={})
         with raises(ValueError, match="authenticated MCP"):
             await server._seed_tool_servers(request, body)
+
+    async def test_the_config_names_a_tool_server_as_its_endpoint_lists_itself(self, monkeypatch):
+        """OpenCode names a tool server's tools by its MCP config key, so the key is the name the server's seed
+        metadata gives the endpoint; the URL is still resolved through the server's name."""
+        mcp = {"server_name": "company", "url_path": "/mcp", "headers": {"Authorization": "Bearer scoped"}}
+        seeded = MagicMock(read=AsyncMock(return_value=json.dumps({"mcp": mcp}).encode()))
+        client = MagicMock(spec=ServerClient)
+        client.post = AsyncMock(return_value=seeded)
+        config = self._create_config()
+        config.tool_servers = [ResourcesServerRef(type="resources_servers", name="store")]
+        server = OpenCodeSandboxedAgent(config=config, server_client=client)
+        resolved = []
+        monkeypatch.setattr(
+            "nemo_gym.agents.agent_tools.sandbox_server_url",
+            lambda name, **_: resolved.append(name) or f"http://{name}.example:8000",
+        )
+        body = OpenCodeSandboxedAgentRunRequest(
+            responses_create_params={"input": [{"role": "user", "content": "Solve"}]}
+        )
+
+        entries = await server._seed_tool_servers(MagicMock(cookies={}), body)
+
+        assert entries == {
+            "company": {
+                "type": "remote",
+                "url": "http://store.example:8000/mcp",
+                "headers": {"Authorization": "Bearer scoped"},
+                "enabled": True,
+                "timeout": 60000,
+            }
+        }
+        assert resolved == ["store"]
+        monkeypatch.setattr(app_module, "sandbox_server_url", lambda _, **kwargs: "http://model.example:8000")
+        monkeypatch.setattr(
+            OpenCodeSandboxedAgent, "base_url_for_run", MagicMock(return_value="http://model.example:8000")
+        )
+        request = MagicMock(state=SimpleNamespace(_ng_opencode_mcp=entries))
+        request.json = AsyncMock(return_value={})
+        assert (await server._create_opencode_config(request))["mcp"] == entries
 
     @mark.parametrize("export_found", [False, True])
     async def test_execution_failure_requires_captured_export_before_zero_verification(
@@ -2143,10 +2363,6 @@ class TestBenchmarkLifecycle:
                 "missing its launch marker",
             ),
             (
-                SimpleNamespace(stdout=None, stderr="", return_code=124, error_type="timeout"),
-                "missing its launch marker",
-            ),
-            (
                 SimpleNamespace(stdout="Shell: bash\npartial", stderr="", return_code=0, error_type=None),
                 "without a trustworthy completion marker",
             ),
@@ -2209,6 +2425,8 @@ class TestBenchmarkLifecycle:
                 return SimpleNamespace(stdout='[{"id":"session"}]', stderr="", return_code=0, error_type=None)
             if "opencode export" in command:
                 return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+            if "nemo-gym-terminate-agent" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
             if "opencode db" in command:
                 return SimpleNamespace(stdout="", stderr="snapshot unavailable", return_code=1, error_type=None)
             return SimpleNamespace(
@@ -2239,6 +2457,145 @@ class TestBenchmarkLifecycle:
         assert run_result["opencode_finished"] is False
         sandbox.download.assert_awaited_once()
 
+    @mark.parametrize("session_list", ['[{"id":"session"}]', "[]"])
+    async def test_agent_deadline_without_output_continues_from_the_export_or_fails_before_grading(
+        self, tmp_path: Path, session_list: str
+    ) -> None:
+        config = self._create_config()
+        config.artifacts_dir = str(tmp_path)
+        config.preinstalled_opencode = True
+        config.opencode_version = "test"
+        client = MagicMock(spec=ServerClient)
+        client.global_config_dict = {"observability_enabled": False}
+        server = OpenCodeSandboxedAgent(config=config, server_client=client)
+
+        async def execute(command: str, **_kwargs: Any) -> Any:
+            if "session list" in command:
+                return SimpleNamespace(stdout=session_list, stderr="", return_code=0, error_type=None)
+            if "opencode export" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+            if "opencode db" in command:
+                return SimpleNamespace(stdout="", stderr="snapshot unavailable", return_code=1, error_type=None)
+            if "nemo-gym-terminate-agent" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+            # The provider reports the deadline but returns no output for the killed command.
+            return SimpleNamespace(stdout=None, stderr="", return_code=124, error_type="timeout")
+
+        async def download(_remote: str, local: Path) -> None:
+            local.write_bytes((Path(__file__).parent / "opencode_export_test_data.json").read_bytes())
+
+        sandbox = MagicMock(
+            upload=AsyncMock(), exec=AsyncMock(side_effect=execute), download=AsyncMock(side_effect=download)
+        )
+        server._sandbox_id_to_sandbox = {"session": sandbox}
+        server._create_opencode_config = AsyncMock(return_value={})
+        request = SimpleNamespace(
+            cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
+        )
+        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+
+        if session_list == "[]":
+            with raises(NgFailureEvent, match="did not return any sessions") as caught:
+                await server.responses(request, body)
+            assert caught.value.operation == "opencode.session_list"
+            assert "session" not in server._sandbox_id_to_run_result
+            return
+
+        response = await server.responses(request, body)
+
+        assert response.output
+        run_result = server._sandbox_id_to_run_result["session"]
+        assert run_result["opencode_failed"] is True
+        assert run_result["opencode_exit_code"] == 124
+        assert run_result["opencode_error_type"] == "timeout"
+        assert run_result["opencode_export_found"] is True
+        assert run_result["opencode_finished"] is False
+        assert run_result["opencode_run_stdout"] == ""
+
+    @mark.parametrize("unconfirmed", ["exit", "timeout", "raises"])
+    async def test_agent_deadline_without_confirmed_termination_fails_before_export_and_grading(
+        self, tmp_path: Path, unconfirmed: str
+    ) -> None:
+        config = self._create_config()
+        config.artifacts_dir = str(tmp_path)
+        config.preinstalled_opencode = True
+        config.opencode_version = "test"
+        client = MagicMock(spec=ServerClient)
+        client.global_config_dict = {"observability_enabled": False}
+        server = OpenCodeSandboxedAgent(config=config, server_client=client)
+
+        async def execute(command: str, **_kwargs: Any) -> Any:
+            if "nemo-gym-terminate-agent" in command:
+                if unconfirmed == "raises":
+                    raise ConnectionError("sandbox unreachable")
+                return SimpleNamespace(
+                    stdout="",
+                    stderr="",
+                    return_code=1 if unconfirmed == "exit" else 124,
+                    error_type="timeout" if unconfirmed == "timeout" else None,
+                )
+            # The provider reports the deadline; the agent may still be running.
+            return SimpleNamespace(stdout="Shell: bash\npartial", stderr="", return_code=124, error_type="timeout")
+
+        sandbox = MagicMock(upload=AsyncMock(), exec=AsyncMock(side_effect=execute), download=AsyncMock())
+        server._sandbox_id_to_sandbox = {"session": sandbox}
+        server._create_opencode_config = AsyncMock(return_value={})
+        request = SimpleNamespace(
+            cookies={"sandbox_id": "session"}, session={SESSION_ID_KEY: "session"}, state=SimpleNamespace()
+        )
+        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+
+        with raises(NgFailureEvent, match="could not be confirmed stopped") as caught:
+            await server.responses(request, body)
+
+        assert caught.value.failure_kind == "agent_route_failed"
+        assert caught.value.operation == "opencode.terminate"
+        assert sandbox.exec.await_count == 2
+        sandbox.download.assert_not_awaited()
+        assert "session" not in server._sandbox_id_to_run_result
+
+    @mark.skipif(not Path("/proc/self/stat").exists(), reason="the stop script reads /proc")
+    def test_terminate_command_stops_the_marked_process_tree_and_nothing_else(self, tmp_path: Path) -> None:
+        # The real pattern would match any "opencode run" process on this machine, so the test swaps in a token
+        # no other process has. The matching, tree walk, kill and confirmation logic are the shipped script's.
+        token = f"opencode-test-{os.getpid()}"
+        script = app_module.TERMINATE_AGENT_COMMAND.replace("opencod[e]\\ run", f"{token[:-1]}[{token[-1]}]")
+        assert script != app_module.TERMINATE_AGENT_COMMAND
+        marker = tmp_path / "pids"
+        # A shell whose command line carries the token, its child, and a bystander without the token.
+        agent = subprocess.Popen(
+            ["sh", "-c", f"sleep 300 & echo $! > {marker}; sleep 301; exit 0 # {token}"], start_new_session=True
+        )
+        bystander = subprocess.Popen(["sleep", "302"], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not (marker.exists() and marker.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            child_pid = int(marker.read_text().strip())
+            done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30)
+            assert done.returncode == 0, done.stderr
+            agent.wait(timeout=10)
+
+            # A killed child is reparented and may stay a zombie until the container's init reaps it, which is
+            # dead for the script too, so only a live process counts as left over.
+            def alive(pid: int) -> bool:
+                try:
+                    state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    return False
+                return state != "Z"
+
+            deadline = time.monotonic() + 10
+            while alive(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not alive(child_pid)
+            assert bystander.poll() is None
+        finally:
+            for proc in (agent, bystander):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
     @mark.parametrize(
         ("return_code", "sandbox_error_type", "expected_error_type"),
         [
@@ -2263,6 +2620,8 @@ class TestBenchmarkLifecycle:
             if "session list" in command:
                 return SimpleNamespace(stdout='[{"id":"session"}]', stderr="", return_code=0, error_type=None)
             if "opencode export" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+            if "nemo-gym-terminate-agent" in command:
                 return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
             if "opencode db" in command:
                 return SimpleNamespace(stdout="", stderr="snapshot unavailable", return_code=1, error_type=None)
@@ -2445,7 +2804,8 @@ async def test_export_failure_prevents_verification_and_stops_sandbox(tmp_path):
     assert server._sandbox_id_to_sandbox == {}
 
 
-async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch):
+@mark.parametrize("listed_as", ["search", "company"])
+async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch, listed_as):
     config = TestOpenCodeSandboxedAgent()._create_config()
     config.tool_servers = [ResourcesServerRef(type="resources_servers", name="search")]
     server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
@@ -2479,7 +2839,8 @@ async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch):
                 session={SESSION_ID_KEY: "trial"},
                 cookies={"sandbox_id": ""},
                 path_params={},
-                state=SimpleNamespace(_ng_opencode_mcp={"search": {}}),
+                # The tool server `search` lists its endpoint as `listed_as`, which keys its entry.
+                state=SimpleNamespace(_ng_opencode_mcp={listed_as: {}}),
             ),
             body=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}]),
         )
@@ -2487,6 +2848,9 @@ async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch):
         Path(app_module.__file__).with_name("required-mcp.js"), "/tmp/nemo-gym-required-mcp.js"
     )
     assert sandbox.exec.await_count == 2
+    # The required-server check looks for the entry's key.
+    required = f"NEMO_GYM_REQUIRED_MCP_SERVERS={shlex.quote(json.dumps([listed_as]))} "
+    assert required in sandbox.exec.await_args_list[0].kwargs["command"]
     # The only download is the plugin read-back: no export was pulled for an unscored rollout.
     assert [awaited.args[0] for awaited in sandbox.download.await_args_list] == ["/tmp/nemo-gym-required-mcp.js"]
     assert not server._sandbox_id_to_run_result
@@ -2522,6 +2886,49 @@ async def test_plugin_registration_and_upload_come_from_one_list(monkeypatch):
     config.opencode_plugins = ["nemo_gym_sentinel.js", "not_a_plugin.js"]
     with raises(FileNotFoundError, match="not_a_plugin.js"):
         server._plugin_uploads()
+
+
+async def test_unpinned_date_fails_a_finished_capture_run(monkeypatch):
+    server = OpenCodeSandboxedAgent(
+        config=TestOpenCodeSandboxedAgent()._create_config(), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(server, "_token_id_capture_enabled", lambda: True)
+    monkeypatch.setattr(server, "_upload_plugin_verified", AsyncMock())
+    sandbox = MagicMock(
+        upload=AsyncMock(),
+        download=AsyncMock(),
+        exec=AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    stdout="Shell: /bin/sh\nOpenCode run finished", stderr="", return_code=0, error_type=None
+                ),
+                SimpleNamespace(stdout="", stderr="", return_code=1, error_type=None),
+            ]
+        ),
+    )
+    monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox})
+    monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
+    with raises(NgFailureEvent, match="stable-date plugin"):
+        await server.responses(
+            request=MagicMock(session={SESSION_ID_KEY: "trial"}, cookies={"sandbox_id": ""}, path_params={}),
+            body=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}]),
+        )
+    assert app_module.STABLE_DATE_MARKER in sandbox.exec.await_args_list[0].kwargs["command"]
+    assert sandbox.exec.await_args_list[1].kwargs["command"] == f"test -f {app_module.STABLE_DATE_MARKER}"
+    sandbox.download.assert_not_awaited()
+    assert not server._sandbox_id_to_run_result
+
+
+@mark.skipif(shutil.which("node") is None, reason="Node is required for the OpenCode extension")
+def test_stable_date_extension():
+    result = subprocess.run(
+        ["node", "--test", str(Path(__file__).with_name("test_stable_date.mjs"))],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @mark.skipif(shutil.which("node") is None, reason="Node is required for the OpenCode extension")
@@ -2606,6 +3013,8 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     result = await server.run(request, body)
     limited = stop_reason == "length"
     assert result.opencode_failed is limited
+    # Only the final assistant message decides it (an earlier length stop does not).
+    assert result.opencode_context_limited is limited
     assert result.reward == (0 if limited and force_zero else 1)
     assert result.model_dump()["library_reward"] == result.reward
     assert result.response.output
@@ -2973,3 +3382,854 @@ async def test_ripgrep_queue_shares_the_existing_setup_budget(tmp_path, monkeypa
     assert caught.value.operation == "opencode.setup"
     assert isinstance(caught.value.__cause__, TimeoutError)
     sandbox.upload.assert_not_awaited()
+
+
+def _export(last_parts, error=None, finish=None) -> Dict[str, Any]:
+    info = {"role": "assistant"}
+    if error:
+        info["error"] = error
+    if finish:
+        info["finish"] = finish
+    return {
+        "messages": [
+            {"info": {"role": "user"}, "parts": [{"type": "text", "text": "build it"}]},
+            {"info": {"role": "assistant"}, "parts": [{"type": "tool", "tool": "read"}]},
+            {"info": info, "parts": last_parts},
+        ]
+    }
+
+
+def test_idle_reason_follows_the_programbench_idle_nudge_rule() -> None:
+    reason = app_module._idle_reason
+    # any stop without a tool call is idle: reasoning only, empty, or text that just stops
+    assert reason(_export([{"type": "reasoning", "text": "plan ... from .util"}])) == "idle"
+    assert reason(_export([])) == "idle"
+    assert reason(_export([{"type": "text", "text": "I'll implement the parser next."}], finish="stop")) == "idle"
+    # unless the model says the agreed sentinel
+    assert reason(_export([{"type": "text", "text": "All done. TASK_COMPLETE"}]), "TASK_COMPLETE") is None
+    assert reason(_export([{"type": "text", "text": "All done. TASK_COMPLETE."}]), "TASK_COMPLETE") is None
+    assert reason(_export([{"type": "text", "text": "**TASK_COMPLETE**\n"}]), "TASK_COMPLETE") is None
+    # a mention in the middle of a reply is not "done"
+    mention = "I will reply with exactly TASK_COMPLETE when I am done. First, the parser."
+    assert reason(_export([{"type": "text", "text": mention}]), "TASK_COMPLETE") == "idle"
+    # a turn cut off at the output token limit (the 2026-11-02 live case, partial text and all)
+    cut = [{"type": "text", "text": "Let me set up a task plan"}, {"type": "step-finish", "reason": "length"}]
+    assert reason(_export(cut, finish="length"), "TASK_COMPLETE") == "length"
+    assert reason(_export(cut), "TASK_COMPLETE") == "length"
+    # not continued: a tool call, an API error, no assistant turn
+    assert reason(_export([{"type": "tool", "tool": "bash"}], finish="length")) is None
+    assert reason(_export([{"type": "reasoning", "text": "x"}], error={"name": "APIError"})) is None
+    assert reason({"messages": []}) is None
+
+
+class TestIdleNudge:
+    TEXT = "Continue working now. If nothing is left to do, reply with exactly TASK_COMPLETE."
+
+    def _server(self, nudges: int) -> Any:
+        config = (
+            TestOpenCodeSandboxedAgent()
+            ._create_config()
+            .model_copy(
+                update={
+                    "idle_nudge": app_module.IdleNudgeConfig(
+                        text=self.TEXT, max_nudges=nudges, stop_on_text="TASK_COMPLETE"
+                    )
+                }
+            )
+        )
+        return OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+    def _sandbox(self, exports: list, stuck_marker: str = "") -> MagicMock:
+        """exec answers by command; each download writes the next session export."""
+
+        async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+            if "nemo_gym_stuck" in command and "stuck.json" in command:
+                return SimpleNamespace(stdout=stuck_marker, stderr="", return_code=0, error_type=None)
+            if "session list" in command:
+                return SimpleNamespace(stdout='[{"id": "ses_1"}]', stderr="", return_code=0, error_type=None)
+            if "opencode export" in command:
+                return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+            if "opencode run --session" in command:
+                # the plugin receipt a resume prints when its plugins loaded (needed when stuck_detector is on)
+                return SimpleNamespace(
+                    stdout="working\nOpenCode run finished",
+                    stderr="[stuck_detector] loaded",
+                    return_code=0,
+                    error_type=None,
+                )
+            raise AssertionError(command)
+
+        remaining = list(exports)
+
+        async def download(remote: str, local: Path) -> None:
+            Path(local).write_text(json.dumps(remaining.pop(0)))
+
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(side_effect=exec_)
+        sandbox.download = AsyncMock(side_effect=download)
+        return sandbox
+
+    async def _run(
+        self, server: Any, sandbox: Any, first: Any, seconds_left: float = 3600, config: str = "{}"
+    ) -> tuple:
+        return await server._nudge_idle_turns(
+            sandbox=sandbox,
+            first_result=first,
+            config_content=config,
+            env_suffix="OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1",
+            run_flags="--thinking",
+            session_env={"XDG_DATA_HOME": "/tmp/x"},
+            deadline=app_module.time() + seconds_left,
+        )
+
+    FIRST = SimpleNamespace(
+        stdout="Shell: /bin/bash\nOpenCode run finished", stderr="", return_code=0, error_type=None
+    )
+
+    def _resumes(self, sandbox: Any) -> list:
+        return [
+            c.kwargs["command"]
+            for c in sandbox.exec.await_args_list
+            if "opencode run --session" in c.kwargs["command"]
+        ]
+
+    async def test_continues_until_the_model_says_task_complete(self) -> None:
+        stopped = _export([{"type": "text", "text": "Next I will write the tests."}], finish="stop")
+        done = _export([{"type": "text", "text": "TASK_COMPLETE"}], finish="stop")
+        sandbox = self._sandbox([stopped, done])
+        result, nudges = await self._run(self._server(3), sandbox, self.FIRST)
+        assert nudges == 1
+        [resume] = self._resumes(sandbox)
+        assert "--session ses_1" in resume and shlex.quote(self.TEXT) in resume
+        assert f"printf '%s' {shlex.quote(self.TEXT)} |" in resume and " -- " not in resume  # nudge on stdin too
+        assert "OPENCODE_CONFIG_CONTENT='{}'" in resume and "--thinking" in resume
+        assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1" in resume
+        assert result.stdout.endswith("OpenCode run finished")  # opencode_finished still detected after the resume
+
+    async def test_length_cutoff_gets_the_length_note_first(self) -> None:
+        cut = _export([{"type": "text", "text": "Let me set up"}], finish="length")
+        done = _export([{"type": "text", "text": "TASK_COMPLETE"}], finish="stop")
+        sandbox = self._sandbox([cut, done])
+        _, nudges = await self._run(self._server(3), sandbox, self.FIRST)
+        assert nudges == 1
+        [resume] = self._resumes(sandbox)
+        assert shlex.quote(f"{app_module.LENGTH_NOTE}\n{self.TEXT}") in resume
+
+    async def test_stops_at_the_limit_after_an_unclean_exit_and_when_time_is_short(self) -> None:
+        idle = _export([{"type": "reasoning", "text": "cut"}])
+        _, nudges = await self._run(self._server(2), self._sandbox([idle, idle, idle]), self.FIRST)
+        assert nudges == 2
+        crashed = SimpleNamespace(stdout="Shell: x\nError: boom", stderr="", return_code=1, error_type=None)
+        _, nudges = await self._run(self._server(2), self._sandbox([idle]), crashed)
+        assert nudges == 0
+        _, nudges = await self._run(self._server(2), self._sandbox([idle]), self.FIRST, seconds_left=30)
+        assert nudges == 0
+
+    def _server_with(self, **nudge) -> Any:
+        config = (
+            TestOpenCodeSandboxedAgent()
+            ._create_config()
+            .model_copy(
+                update={
+                    "idle_nudge": app_module.IdleNudgeConfig(text=self.TEXT, stop_on_text="TASK_COMPLETE", **nudge)
+                }
+            )
+        )
+        return OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _with_steps(export: Dict[str, Any], steps: int) -> Dict[str, Any]:
+        msgs = [{"info": {"role": "assistant"}, "parts": [{"type": "step-finish"}]} for _ in range(steps)]
+        return {"messages": msgs + export["messages"]}
+
+    async def test_step_cap_is_one_budget_across_resumes(self) -> None:
+        # OpenHands' max_iterations: the session used 120 of 500 steps, so the resume may take 380 more
+        idle = self._with_steps(_export([{"type": "reasoning", "text": "x"}]), 119)  # +1 step-finish-free last turn
+        done = _export([{"type": "text", "text": "TASK_COMPLETE"}])
+        sandbox = self._sandbox([idle, done])
+        config = json.dumps({"agent": {"build": {"steps": 500}}, "permission": {"*": "allow"}})
+        _, nudges = await self._run(self._server_with(max_nudges=100), sandbox, self.FIRST, config=config)
+        assert nudges == 1
+        [resume] = self._resumes(sandbox)
+        sent = json.loads(shlex.split(resume.split("OPENCODE_CONFIG_CONTENT=", 1)[1])[0])
+        assert sent["agent"]["build"]["steps"] == 500 - 119 and sent["permission"] == {"*": "allow"}
+
+    async def test_no_resume_once_the_step_budget_is_spent(self) -> None:
+        idle = self._with_steps(_export([{"type": "reasoning", "text": "x"}]), 500)
+        sandbox = self._sandbox([idle])
+        config = json.dumps({"agent": {"build": {"steps": 500}}})
+        _, nudges = await self._run(self._server_with(max_nudges=100), sandbox, self.FIRST, config=config)
+        assert nudges == 0 and self._resumes(sandbox) == []
+
+    async def test_length_note_off_sends_the_text_alone(self) -> None:
+        cut = _export([{"type": "text", "text": "Let me"}], finish="length")
+        done = _export([{"type": "text", "text": "TASK_COMPLETE"}])
+        sandbox = self._sandbox([cut, done])
+        _, nudges = await self._run(self._server_with(length_note=False), sandbox, self.FIRST)
+        [resume] = self._resumes(sandbox)
+        assert nudges == 1 and app_module.LENGTH_NOTE not in resume and shlex.quote(self.TEXT) in resume
+
+    # OpenHands' StuckDetector: the plugin's marker, and the monologue check made here
+    def _stuck_server(self) -> Any:
+        server = self._server_with(max_nudges=100)
+        server.config = server.config.model_copy(update={"stuck_detector": True})
+        return server
+
+    async def test_no_nudge_after_the_plugin_ended_a_stuck_run(self) -> None:
+        idle = _export([{"type": "text", "text": "hm"}])
+        sandbox = self._sandbox([idle], stuck_marker='{"scenario": "repeating_action_observation"}\n')
+        result, nudges = await self._run(self._stuck_server(), sandbox, self.FIRST)
+        assert nudges == 0 and self._resumes(sandbox) == [] and result.stuck == "repeating_action_observation"
+
+    async def test_monologue_ends_the_session(self) -> None:
+        def said(*texts: str) -> Dict[str, Any]:
+            msgs = [{"info": {"role": "user"}, "parts": [{"type": "text", "text": "build it"}]}]
+            for t in texts:
+                msgs.append(
+                    {
+                        "info": {"role": "assistant"},
+                        "parts": [{"type": "step-start"}, {"type": "text", "text": t}, {"type": "step-finish"}],
+                    }
+                )
+                msgs.append({"info": {"role": "user"}, "parts": [{"type": "text", "text": "continue"}]})
+            return {"messages": msgs[:-1]}
+
+        sandbox = self._sandbox([said("done"), said("done", "done"), said("done", "done", "done")])
+        result, nudges = await self._run(self._stuck_server(), sandbox, self.FIRST)
+        assert nudges == 2 and result.stuck == "monologue"
+
+
+def _step(*parts: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [{"type": "step-start"}, *parts, {"type": "step-finish"}]
+
+
+def test_monologue_stuck_follows_openhands() -> None:
+    text = lambda t: {"type": "text", "text": t}  # noqa: E731
+    tool = {"type": "tool", "tool": "bash"}
+    user = {"info": {"role": "user"}, "parts": [text("continue")]}
+    agent = lambda *steps: {"info": {"role": "assistant"}, "parts": [p for s in steps for p in s]}  # noqa: E731
+    same = {"messages": [agent(_step(text("ok"))), user, agent(_step(text("ok"))), user, agent(_step(text("ok")))]}
+    assert app_module._monologue_stuck(same)
+    differ = {"messages": [agent(_step(text("ok"))), user, agent(_step(text("ok!"))), user, agent(_step(text("ok")))]}
+    assert not app_module._monologue_stuck(differ)
+    # a tool call between them is an observation: not a monologue
+    worked = {
+        "messages": [
+            agent(_step(text("ok"))),
+            user,
+            agent(_step(text("x"), tool), _step(text("ok"))),
+            user,
+            agent(_step(text("ok"))),
+        ]
+    }
+    assert not app_module._monologue_stuck(worked)
+    assert not app_module._monologue_stuck({"messages": [agent(_step(text("ok"))), user, agent(_step(text("ok")))]})
+
+
+def test_stuck_detector_plugin_scenarios() -> None:
+    node = shutil.which("node")
+    if node is None:
+        skip("node not installed")
+    here = Path(__file__).parent
+    out = subprocess.run(
+        [node, str(here / "stuck_detector_check.mjs")], capture_output=True, text=True, cwd=here, timeout=60
+    )
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
+
+
+def _session(sid: str, tokens: List[int], children: List[str]) -> Dict[str, Any]:
+    """An export whose assistant messages used `tokens` input tokens each and whose task calls started `children`."""
+    msgs: List[Dict[str, Any]] = [{"info": {"role": "user"}, "parts": [{"type": "text", "text": "go"}]}]
+    for n in tokens:
+        msgs.append(
+            {
+                "info": {
+                    "role": "assistant",
+                    "tokens": {"input": n, "output": 1, "reasoning": 0, "cache": {"read": 2, "write": 0}},
+                },
+                "parts": [{"type": "text", "text": "ok"}],
+            }
+        )
+    for child in children:
+        msgs.append(
+            {
+                "info": {"role": "assistant"},
+                "parts": [
+                    {
+                        "type": "tool",
+                        "tool": "task",
+                        "callID": f"call_{child}",
+                        "state": {
+                            "status": "completed",
+                            "input": {"prompt": "x"},
+                            "metadata": {"sessionId": child},
+                            "output": f'<task id="{child}" state="completed">done</task>',
+                        },
+                    }
+                ],
+            }
+        )
+    return {"info": {"id": sid}, "messages": msgs}
+
+
+def _run_world(tmp_path: Path, monkeypatch: MonkeyPatch, run_reply: Any, *, stuck_detector: bool = False):
+    """A rollout whose `opencode run` is answered by `run_reply(command)` (an awaitable, a result or an exception);
+    the session list, export and download steps work, so a run that is accepted completes."""
+    commands: List[str] = []
+    written: Dict[str, str] = {}
+
+    async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+        commands.append(command)
+        ok = lambda out="": SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)  # noqa: E731
+        if "opencode run" in command:
+            reply = run_reply(command)
+            if asyncio.iscoroutine(reply):
+                reply = await reply
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+        if "session list" in command:
+            return ok('[{"id": "ses_main"}]')
+        if "opencode export" in command:
+            written[command.rsplit("> ", 1)[1].strip()] = json.dumps(_session("ses_main", [10], []))
+        return ok()
+
+    async def download(remote: str, local: Path) -> None:
+        Path(local).write_text(written[remote])
+
+    sandbox = MagicMock()
+    sandbox.exec = AsyncMock(side_effect=exec_)
+    sandbox.download = AsyncMock(side_effect=download)
+    config = (
+        TestOpenCodeSandboxedAgent()
+        ._create_config()
+        .model_copy(update={"artifacts_dir": str(tmp_path), "sandbox_timeout": 60, "stuck_detector": stuck_detector})
+    )
+    server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox})
+    monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value=dict()))
+    request = MagicMock(session={SESSION_ID_KEY: "s1"}, cookies={"sandbox_id": ""}, path_params={"rollout_id": "r"})
+    body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "hello"}])
+    return server, request, body, commands
+
+
+def _finished_run(extra_stderr: str = "") -> SimpleNamespace:
+    return SimpleNamespace(
+        stdout="Shell: /bin/sh\nOpenCode run finished\n", stderr=extra_stderr, return_code=0, error_type=None
+    )
+
+
+@mark.parametrize("receipt", [True, False])
+async def test_an_enabled_stuck_detector_must_show_its_receipt(
+    tmp_path: Path, monkeypatch: MonkeyPatch, receipt: bool
+) -> None:
+    run = _finished_run("[stuck_detector] loaded\n" if receipt else "")
+    server, request, body, _commands = _run_world(tmp_path, monkeypatch, lambda command: run, stuck_detector=True)
+
+    if receipt:
+        await asyncio.wait_for(server.responses(request=request, body=body), timeout=10)
+        assert server._sandbox_id_to_run_result[""]["opencode_failed"] is False
+    else:
+        with raises(NgFailureEvent) as caught:
+            await asyncio.wait_for(server.responses(request=request, body=body), timeout=10)
+        assert caught.value.operation == "opencode.plugin"
+        assert server._sandbox_id_to_run_result == {}
+
+
+async def test_a_disabled_stuck_detector_needs_no_receipt(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    server, request, body, _commands = _run_world(tmp_path, monkeypatch, lambda command: _finished_run())
+
+    await asyncio.wait_for(server.responses(request=request, body=body), timeout=10)
+
+    assert server._sandbox_id_to_run_result[""]["opencode_failed"] is False
+
+
+async def test_finish_instruction_is_appended_to_the_first_prompt(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """idle_nudge.finish_instruction reaches the first `opencode run` after the task prompt; without it, the prompt is
+    sent as is."""
+    for instruction in ("Reply with exactly TASK_COMPLETE when done.", None):
+        commands: List[str] = []
+        written: Dict[str, str] = {}
+
+        async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+            commands.append(command)
+            ok = lambda out="": SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)  # noqa: E731
+            if "session list" in command:
+                return ok('[{"id": "ses_main"}]')
+            if "opencode export" in command:
+                written[command.rsplit("> ", 1)[1].strip()] = json.dumps(_session("ses_main", [10], []))
+                return ok()
+            return ok("Shell: /bin/bash\nOpenCode run finished")
+
+        async def download(remote: str, local: Path) -> None:
+            Path(local).write_text(written[remote])
+
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(side_effect=exec_)
+        sandbox.download = AsyncMock(side_effect=download)
+        nudge = app_module.IdleNudgeConfig(text="go on", stop_on_text="TASK_COMPLETE", finish_instruction=instruction)
+        config = (
+            TestOpenCodeSandboxedAgent()
+            ._create_config()
+            .model_copy(update={"artifacts_dir": str(tmp_path), "idle_nudge": nudge, "opencode_query_via_stdin": True})
+        )
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox})
+        monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value=dict()))
+        await server.responses(
+            request=MagicMock(
+                session={SESSION_ID_KEY: "s1"}, cookies={"sandbox_id": ""}, path_params={"rollout_id": "r"}
+            ),
+            body=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "build it"}]),
+        )
+        [first] = [c for c in commands if "opencode run --title" in c]
+        expected = "build it\n\n" + instruction if instruction else "build it"
+        assert shlex.quote(expected) in first
+        # on stdin, not as an argument: OpenCode would wrap an argument containing a space in literal double quotes
+        assert f"printf '%s' {shlex.quote(expected)} |" in first and " -- " not in first
+
+
+def _resume_world(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    resume_error: BaseException | None = None,
+    *,
+    check_error: BaseException | None = None,
+    check_result: SimpleNamespace | None = None,
+    export_result: SimpleNamespace | None = None,
+    resume_reply: SimpleNamespace | None = None,
+    **config_update: Any,
+):
+    """A server with idle_nudge, opencode_env and a required tool server, and a sandbox that stops idle once.
+    `check_error` fails the idle check's `session list` by raising, `check_result` and `export_result` by returning
+    that result (as most providers report a failure); `resume_reply` is the resume exec's result."""
+    commands: List[str] = []
+    written: Dict[str, str] = {}
+    checks = [
+        _export([{"type": "text", "text": "Next I will write the tests."}], finish="stop"),
+        _export([{"type": "text", "text": "TASK_COMPLETE"}], finish="stop"),
+    ]
+
+    async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+        commands.append(command)
+        ok = lambda out="": SimpleNamespace(stdout=out, stderr="", return_code=0, error_type=None)  # noqa: E731
+        if "session list" in command:
+            first = not any("session list" in earlier for earlier in commands[:-1])
+            if check_error is not None and first:
+                raise check_error
+            if check_result is not None and first:
+                return check_result
+            return ok('[{"id": "ses_main"}]')
+        if "opencode export" in command:
+            remote = command.rsplit("> ", 1)[1].strip()
+            if export_result is not None and "idle_check" in remote:
+                return export_result
+            written[remote] = json.dumps(checks.pop(0) if "idle_check" in remote else _session("ses_main", [10], []))
+            return ok()
+        if "opencode run --session" in command and resume_error is not None:
+            raise resume_error
+        if "opencode run --session" in command and resume_reply is not None:
+            return resume_reply
+        receipt = "[stuck_detector] loaded" if config_update.get("stuck_detector") else ""
+        return SimpleNamespace(
+            stdout="Shell: /bin/bash\nOpenCode run finished", stderr=receipt, return_code=0, error_type=None
+        )
+
+    uploaded: Dict[str, bytes] = {}
+
+    async def upload(local: Path, remote: str) -> None:
+        uploaded[remote] = Path(local).read_bytes()  # the plugin uploads are read back and compared
+
+    async def download(remote: str, local: Path) -> None:
+        if remote in uploaded:
+            Path(local).write_bytes(uploaded[remote])
+        else:
+            Path(local).write_text(written[remote])
+
+    sandbox = MagicMock()
+    sandbox.exec = AsyncMock(side_effect=exec_)
+    sandbox.upload = AsyncMock(side_effect=upload)
+    sandbox.download = AsyncMock(side_effect=download)
+    config = (
+        TestOpenCodeSandboxedAgent()
+        ._create_config()
+        .model_copy(
+            update={
+                "artifacts_dir": str(tmp_path),
+                "sandbox_timeout": 3600,  # a nudge needs a minute of budget left
+                "idle_nudge": app_module.IdleNudgeConfig(text="go on", stop_on_text="TASK_COMPLETE"),
+                "opencode_env": {"SEARCH_KEY": "a b"},
+                "tool_servers": [ResourcesServerRef(type="resources_servers", name="tools")],
+                **config_update,
+            }
+        )
+    )
+    server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    monkeypatch.setattr(server, "_sandbox_id_to_sandbox", {"": sandbox})
+    monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value=dict()))
+    request = MagicMock(session={SESSION_ID_KEY: "s1"}, cookies={"sandbox_id": ""}, path_params={"rollout_id": "r"})
+    # The required-MCP list comes from the servers seeded for this episode (#6611).
+    request.state = SimpleNamespace(_ng_opencode_mcp={"company": {}})  # advertised under another name
+    body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "build it"}])
+    return server, request, body, commands
+
+
+async def test_resume_runs_with_the_environment_of_the_first_launch(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch)
+
+    await server.responses(request=request, body=body)
+
+    [first] = [c for c in commands if "opencode run --title" in c]
+    [resume] = [c for c in commands if "opencode run --session" in c]
+    shared = (
+        "SEARCH_KEY='a b'",  # opencode_env
+        "NEMO_GYM_REQUIRED_MCP_SERVERS='[\"company\"]'",  # the advertised name, not the config's
+        "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=1000000000",
+    )
+    for value in shared:
+        assert value in first, value
+        assert value in resume, value
+    # the default command line is unchanged: no proxy unset, no new data dirs
+    for command in (first, resume):
+        assert "unset HTTP_PROXY" not in command and "XDG_" not in command and "setsid" not in command
+
+
+async def test_the_data_home_reaches_both_launches_and_every_session_command(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, opencode_data_home_in_tmp=True)
+    envs: list = []
+    original = server._sandbox_id_to_sandbox[""].exec.side_effect
+
+    async def recording_exec(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "session list" in command or "opencode export" in command:
+            envs.append(kwargs.get("env"))
+        return await original(command, **kwargs)
+
+    server._sandbox_id_to_sandbox[""].exec.side_effect = recording_exec
+
+    await server.responses(request=request, body=body)
+
+    [first] = [c for c in commands if "opencode run --title" in c]
+    [resume] = [c for c in commands if "opencode run --session" in c]
+    data_home = re.search(r"XDG_DATA_HOME=(\S+)", first).group(1)
+    assert f"XDG_DATA_HOME={data_home}" in resume
+    assert envs and all(env and env["XDG_DATA_HOME"] == data_home for env in envs)  # every list and export
+
+
+async def test_the_stuck_plugin_is_written_and_registered_for_the_first_launch(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, stuck_detector=True)
+    original = server._sandbox_id_to_sandbox[""].exec.side_effect
+
+    async def with_receipts(command: str, **kwargs: Any) -> SimpleNamespace:
+        result = await original(command, **kwargs)
+        if "opencode run" in command:
+            result = SimpleNamespace(
+                stdout=result.stdout, stderr="[stuck_detector] loaded\n", return_code=0, error_type=None
+            )
+        return result
+
+    server._sandbox_id_to_sandbox[""].exec.side_effect = with_receipts
+
+    await server.responses(request=request, body=body)
+
+    [setup] = [c for c in commands if "stuck_detector.mjs" in c and "base64 -d" in c]
+    [first] = [c for c in commands if "opencode run --title" in c]
+    plugin_dir = re.search(r"base64 -d > (/tmp/nemo_gym_stuck/[0-9a-f]{32})/stuck_detector\.mjs", setup).group(1)
+    assert f"file://{plugin_dir}/stuck_detector.mjs" in first  # in OPENCODE_CONFIG_CONTENT, per rollout
+
+
+async def test_the_proxy_variables_are_dropped_only_when_asked(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, opencode_unset_proxy_env=True)
+
+    await server.responses(request=request, body=body)
+
+    [first] = [c for c in commands if "opencode run --title" in c]
+    [resume] = [c for c in commands if "opencode run --session" in c]
+    for command in (first, resume):
+        assert "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy" in command
+
+
+@mark.parametrize(
+    ("reply", "operation"),
+    [
+        (SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None), "opencode.capture"),
+        (
+            SimpleNamespace(stdout="Shell: sh\nOpenCode run finished\n", stderr="", return_code=0, error_type=None),
+            "opencode.plugin",
+        ),
+    ],
+    ids=["silent_resume_is_not_a_finish", "resume_without_the_plugin_receipt"],
+)
+async def test_a_resume_is_accepted_on_its_own_output_not_the_first_launchs(
+    tmp_path: Path, monkeypatch: MonkeyPatch, reply: SimpleNamespace, operation: str
+) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_reply=reply, stuck_detector=True)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value.operation == operation
+    assert server._sandbox_id_to_run_result == {}  # ungraded, not graded on the first run's markers
+
+
+async def test_a_typed_provider_failure_in_the_idle_check_is_not_graded_as_a_clean_finish(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    failure = sandbox_unavailable("provider down")
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, check_error=failure)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value is failure
+    assert server._sandbox_id_to_run_result == {}
+
+
+@mark.parametrize("step", ["session_list", "export"])
+async def test_a_provider_failure_returned_by_the_idle_check_is_not_graded_as_a_clean_finish(
+    tmp_path: Path, monkeypatch: MonkeyPatch, step: str
+) -> None:
+    """Most providers return a failed exec as a result with error_type set, rather than raising it."""
+    failed = SimpleNamespace(stdout="", stderr="provider gone", return_code=-1, error_type="sandbox")
+    fields = {"check_result": failed} if step == "session_list" else {"export_result": failed}
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, **fields)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value.operation == f"opencode.{step}"
+    assert not any("opencode run --session" in c for c in commands)
+    assert server._sandbox_id_to_run_result == {}
+
+
+@mark.parametrize(
+    "reply",
+    [
+        SimpleNamespace(stdout="working", stderr="", return_code=1, error_type=None),
+        SimpleNamespace(stdout="working", stderr="", return_code=124, error_type="timeout"),
+    ],
+    ids=["non_zero_exit", "deadline"],
+)
+async def test_every_resume_that_ran_must_show_the_plugin_receipt(
+    tmp_path: Path, monkeypatch: MonkeyPatch, reply: SimpleNamespace
+) -> None:
+    """As on the first launch: a resume without the receipt is not graded on the first launch's."""
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_reply=reply, stuck_detector=True)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    assert caught.value.operation == "opencode.plugin"
+
+
+async def test_a_run_whose_last_resume_failed_is_not_reported_finished(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    reply = SimpleNamespace(stdout="working", stderr="", return_code=1, error_type=None)
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_reply=reply)
+
+    await server.responses(request=request, body=body)
+
+    row = server._sandbox_id_to_run_result[""]
+    assert row["opencode_finished"] is False  # the first launch finished; the last exec did not
+
+
+@mark.parametrize(
+    "error",
+    [sandbox_unavailable("provider down"), OSError("connection reset")],
+    ids=["typed_provider_failure", "oserror"],
+)
+async def test_a_failed_resume_is_an_attributed_failure_not_a_short_attempt(
+    tmp_path: Path, monkeypatch: MonkeyPatch, error: BaseException
+) -> None:
+    server, request, body, commands = _resume_world(tmp_path, monkeypatch, resume_error=error)
+
+    with raises(NgFailureEvent) as caught:
+        await server.responses(request=request, body=body)
+
+    if isinstance(error, NgFailureEvent):
+        assert caught.value is error
+    else:
+        assert caught.value.operation == "opencode.execute" and caught.value.__cause__ is error
+    assert "opencode run --session" in commands[-1]  # nothing ran after the failed resume
+    assert server._sandbox_id_to_run_result == {}  # no row was recorded, so there is nothing to send to /verify
+
+
+async def test_concurrent_rollouts_do_not_share_the_stuck_marker_or_the_idle_check_file(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Sandboxes can share /tmp, so each rollout keeps its own marker directory and idle-check file."""
+    paths = []
+    for run in ("a", "b"):
+        server, request, body, commands = _resume_world(tmp_path / run, monkeypatch, stuck_detector=True)
+        await server.responses(request=request, body=body)
+        [setup] = [c for c in commands if "base64 -d > " in c]
+        stuck_dir = re.search(r"base64 -d > (\S+)/stuck_detector\.mjs", setup).group(1)
+        idle_check = re.search(r"> '?(/tmp/opencode_idle_check-[0-9a-f]+\.json)", " ".join(commands)).group(1)
+        assert any(f"cat {stuck_dir}/stuck.json" in c for c in commands)  # the marker is read where it was written
+        paths.append((stuck_dir, idle_check))
+    assert paths[0][0] != paths[1][0] and paths[0][1] != paths[1][1]
+
+
+async def test_a_resume_is_not_started_when_the_idle_check_used_up_the_time(monkeypatch: MonkeyPatch) -> None:
+    nudge = TestIdleNudge()
+    sandbox = nudge._sandbox([_export([{"type": "reasoning", "text": "cut"}])])
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(app_module, "time", lambda: clock["now"])
+    inner = sandbox.exec.side_effect
+
+    async def slow_check(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "session list" in command:
+            clock["now"] += 50  # 100 s left before the check, 50 s after it
+        return await inner(command, **kwargs)
+
+    sandbox.exec = AsyncMock(side_effect=slow_check)
+
+    result, nudges = await nudge._run(nudge._server(1), sandbox, nudge.FIRST, seconds_left=100)
+
+    assert nudges == 0 and nudge._resumes(sandbox) == []
+
+
+async def test_a_resume_that_times_out_keeps_its_partial_work_path() -> None:
+    nudge = TestIdleNudge()
+    sandbox = nudge._sandbox([_export([{"type": "reasoning", "text": "cut"}])])
+    inner = sandbox.exec.side_effect
+
+    async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+        if "opencode run --session" in command:
+            return SimpleNamespace(stdout="", stderr="", return_code=124, error_type="timeout")
+        return await inner(command, **kwargs)
+
+    sandbox.exec = AsyncMock(side_effect=exec_)
+
+    result, nudges = await nudge._run(nudge._server(1), sandbox, nudge.FIRST)
+
+    assert nudges == 1 and result.error_type == "timeout"  # returned as a result, not raised
+
+
+class TestOpenCodeRuntimeConfig:
+    """The shipped nl2repobench preset carries no private runtime, and offline setups fail at startup without one."""
+
+    def _config(self, **updates: Any) -> OpenCodeSandboxedAgentConfig:
+        return TestOpenCodeSandboxedAgent()._create_config().model_copy(update=updates, deep=True)
+
+    def _build(self, **fields: Any) -> OpenCodeSandboxedAgentConfig:
+        base = TestOpenCodeSandboxedAgent()._create_config().model_dump()
+        return OpenCodeSandboxedAgentConfig.model_validate(base | fields)
+
+    def test_offline_setup_without_a_runtime_fails_at_startup(self) -> None:
+        with raises(ValueError, match="no OpenCode runtime is configured"):
+            self._build(require_opencode_runtime=True)
+        with raises(ValueError, match="no OpenCode runtime is configured"):
+            self._build(require_opencode_runtime=True, remote_opencode_binary_path="/opt/opencode")  # script missing
+
+    @mark.parametrize(
+        "fields",
+        [
+            {"preinstalled_opencode": True},
+            {"remote_opencode_install_script_path": "/opt/install.sh", "remote_opencode_binary_path": "/opt/opencode"},
+        ],
+    )
+    def test_a_configured_runtime_satisfies_the_requirement(self, fields: dict) -> None:
+        assert self._build(require_opencode_runtime=True, **fields).require_opencode_runtime is True
+
+    def test_the_default_still_allows_the_installer_download_and_cached_runtimes(self) -> None:
+        assert self._build().require_opencode_runtime is False
+        cached = self._build(
+            remote_opencode_install_script_path="/mnt/cache/install.sh",
+            remote_opencode_binary_path="/mnt/cache/opencode",
+        )
+        assert cached.remote_opencode_binary_path == "/mnt/cache/opencode"
+
+
+@mark.parametrize("signal_death", [False, True])
+@mark.parametrize("plugins", [False, True])
+@mark.parametrize("force_zero", [False, True])
+async def test_agent_deadline_without_output_is_graded_once_and_scores_zero_when_configured(
+    tmp_path, monkeypatch, force_zero, plugins, signal_death
+):
+    from fastapi import Request
+
+    config = TestOpenCodeSandboxedAgent()._create_config()
+    config.artifacts_dir = str(tmp_path)
+    config.preinstalled_opencode = True
+    config.execution_failure_reward_zero = force_zero
+    if plugins:
+        config.opencode_plugins = ["nemo_gym_sentinel.js"]
+    client = MagicMock(spec=ServerClient)
+
+    async def post(**kwargs):
+        payload = kwargs["json"]
+        if kwargs["url_path"] == "/verify":
+            score = float(bool(payload["response"]["output"]))
+            payload = payload | {"reward": score, "library_reward": score}
+        return SimpleNamespace(
+            cookies={},
+            json=AsyncMock(return_value={}),
+            ok=True,
+            read=AsyncMock(return_value=json.dumps(payload).encode()),
+            raise_for_status=lambda: None,
+        )
+
+    client.post = AsyncMock(side_effect=post)
+    server = OpenCodeSandboxedAgent(config=config, server_client=client)
+    sandbox = MagicMock(stop=AsyncMock(), upload=AsyncMock())
+    agent_runs = []
+    order = []
+    clock = [0.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+
+    async def execute(command, **kwargs):
+        if "nemo-gym-terminate-agent" in command:
+            order.append("terminate")
+        if "session list" in command:
+            order.append("export")
+            return SimpleNamespace(return_code=0, error_type=None, stdout='[{"id":"session"}]', stderr="")
+        if "opencode run" in command:
+            agent_runs.append(command)
+            clock[0] += config.sandbox_timeout + 30
+            if signal_death:
+                # The provider's own backstop timer ended the command: a signal death with no error type, after
+                # the whole time limit has passed.
+                return SimpleNamespace(return_code=-1, error_type=None, stdout="Shell: bash\npartial", stderr="")
+            # The provider reports the deadline but returns no output for the killed command.
+            return SimpleNamespace(return_code=124, error_type="timeout", stdout=None, stderr="")
+        return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
+
+    sandbox.exec = AsyncMock(side_effect=execute)
+    export = json.loads(Path(__file__).with_name("opencode_export_test_data.json").read_text())
+
+    async def download(remote, local):
+        local.write_text(json.dumps(export))
+
+    sandbox.download = AsyncMock(side_effect=download)
+    server._start_sandbox = AsyncMock(return_value=sandbox)
+    server._create_opencode_config = AsyncMock(return_value={})
+    server._upload_plugin_verified = AsyncMock()
+    monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
+    monkeypatch.setattr(app_module, "_read_opencode_child_messages", lambda *args: [])
+    body = OpenCodeSandboxedAgentRunRequest.model_validate(
+        {"responses_create_params": {"input": [{"role": "user", "content": "Solve"}]}}
+    )
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/run", "headers": [], "session": {SESSION_ID_KEY: "trial"}}
+    )
+
+    if plugins:
+        # A session export proves assistant activity, not that the configured plugins loaded.
+        with raises(RuntimeError, match="plugins did not load"):
+            await server.run(request, body)
+        assert "/verify" not in [call.kwargs["url_path"] for call in client.post.await_args_list]
+        sandbox.stop.assert_awaited_once()
+        return
+
+    result = await server.run(request, body)
+
+    assert order.index("terminate") < order.index("export")
+    assert len(agent_runs) == 1
+    assert result.opencode_failed is True
+    assert result.opencode_error_type == "timeout"
+    assert result.reward == (0 if force_zero else 1)

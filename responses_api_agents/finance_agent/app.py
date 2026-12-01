@@ -48,6 +48,8 @@ from nemo_gym.agents.utils.verify_call import masked_verify_failure, verify_with
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -56,6 +58,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NgFailureEvent,
     accumulate_response_usage,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -118,6 +121,14 @@ class StopReason(str, Enum):
     MAX_OUTPUT_TOKENS = "max_output_tokens"
     TEXT_ONLY = "text_only"
     ERROR = "error"
+
+
+class ErrorCause(str, Enum):
+    """Why a loop that ended with ``StopReason.ERROR`` failed, recorded as ``error_cause``."""
+
+    MODEL_CALL_FAILED = "model_call_failed"
+    CONTEXT_OVERFLOW = "context_overflow"
+    TOOL_ABORTED = "tool_aborted"
 
 
 class FinanceAgentConfig(BaseResponsesAPIAgentConfig):
@@ -409,6 +420,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         max_time_seconds = self.config.max_time_seconds
         started_at = time.monotonic()
         stop_reason = StopReason.ERROR
+        error_cause: Optional[ErrorCause] = None
 
         # Check max_steps at the TOP so we never start a turn past the limit.
         while max_steps is None or step < max_steps:
@@ -449,6 +461,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                     step,
                 )
                 stop_reason = StopReason.ERROR
+                error_cause = ErrorCause.MODEL_CALL_FAILED
                 break
             except Exception as e:
                 if self.config.truncate_on_overflow and self._is_context_overflow_error(e):
@@ -464,6 +477,9 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                         continue
                 logger.error("Model call failed on step %d: %s: %s", step, type(e).__name__, e)
                 stop_reason = StopReason.ERROR
+                error_cause = (
+                    ErrorCause.CONTEXT_OVERFLOW if self._is_context_overflow_error(e) else ErrorCause.MODEL_CALL_FAILED
+                )
                 break
 
             output = model_response.output
@@ -541,6 +557,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                     )
                     if aborted:
                         stop_reason = StopReason.ERROR
+                        error_cause = ErrorCause.TOOL_ABORTED
 
                 if done or aborted:
                     break
@@ -583,6 +600,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                     )
                     aborted = True
                     stop_reason = StopReason.ERROR
+                    error_cause = ErrorCause.TOOL_ABORTED
                     break
 
             if done or aborted:
@@ -627,6 +645,8 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             "stop_reason": stop_reason.value,
             "steps": str(step),
         }
+        if error_cause is not None:
+            last_model_response.metadata["error_cause"] = error_cause.value
         if tool_call_error_status:
             # Keep explicit provenance for stateless reverification without
             # adding fields to the shared Responses API tool-output type.
@@ -640,6 +660,13 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             return await self._run_inner(request, body)
         except Exception as e:
             logger.error("run() failed — returning reward=0: %s: %s", type(e).__name__, e)
+            # The reward stays 0; the rollout is recorded as scored despite the crash.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.AGENT,
+                failure_kind=AGENT_RUN_ERROR,
+                failure_reason=f"run() failed and was scored 0: {type(e).__name__}: {e}",
+                stage="agent",
+            )
             empty_response = NeMoGymResponse(
                 id="error",
                 created_at=0.0,
