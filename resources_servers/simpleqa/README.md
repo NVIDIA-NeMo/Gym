@@ -61,7 +61,7 @@ gym eval run --no-serve \
 |-------|----------|-----|
 | Agent Server process | `none` | No tools; the verifier only reads the answer (a judge call). |
 
-`SimpleQAServer` declares `verifier_mode = "none"`. `simpleqa_environment_server` grants no tools
+`SimpleQAServer` uses the default verifier mode, `none`. `simpleqa_environment_server` grants no tools
 (`resources_tool_transports: []`) and sets no `sandbox_provider` or `sandbox_config`, so no sandbox group starts. See
 [Where it runs](../../environment_servers/single_agent_turn/README.md#where-it-runs) in the single-agent-turn README.
 
