@@ -26,6 +26,7 @@ from nemo_gym.rollouts.rollout_recovery import run_lock
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from nemo_gym.utils.path_utils import batch_status_path_for
 from tests.unit_tests.eval.test_rejudge_saved_judge_failures import _run as _run_with_judge_failures
+from tests.unit_tests.eval.test_rejudge_saved_judge_failures import _settle
 from tests.unit_tests.eval.test_reverify_saved_results import (
     ANSWER,
     _run,
@@ -285,6 +286,34 @@ def test_a_failed_recount_disables_the_status_after_an_aggregation_holding_it(tm
     aggregating.join(timeout=30)
 
     assert json.loads(status.read_text())["tracking"] == "disabled"
+
+
+def test_an_aggregation_keeps_the_counts_a_recount_wrote_after_its_scan(tmp_path, monkeypatch) -> None:
+    """Aggregation scans the Store before it takes the lock; a judge-only job that settles a row and recounts in that
+    window leaves newer counts than the scan's, so aggregation keeps them and only records its own outcome."""
+    output, failures = _run_with_judge_failures(tmp_path, judge_failures=1, failure_fields={"response": ANSWER})
+    status = batch_status_path_for(output)
+    status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
+    refresh_run_status(output)
+    real_lock = rollout_collection.run_status_lock
+    settled = []
+
+    @contextmanager
+    def settle_before_the_lock(status_fpath):
+        if not settled:
+            settled.append(True)
+            _settle(output, failures[0], 1.0)
+            refresh_run_status(output)
+        with real_lock(status_fpath):
+            yield
+
+    monkeypatch.setattr(rollout_collection, "run_status_lock", settle_before_the_lock)
+
+    rollout_collection._refresh_shard_status_aggregation([str(output)], None)
+
+    member = json.loads(status.read_text())["members"]["agent"]
+    assert (member["completed_rollout_count"], member["failures_by_class"]) == (3, {})
+    assert member["aggregation_status"] == "error"
 
 
 def test_a_recount_contending_with_an_aggregation_keeps_both_writes(tmp_path, monkeypatch) -> None:

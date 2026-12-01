@@ -3155,7 +3155,8 @@ def _refresh_shard_status_aggregation(
         # Run status is best-effort: a shard whose status cannot be read or written is logged and skipped, never a
         # reason to fail the aggregation or hide its own error.
         try:
-            if orjson.loads(status_fpath.read_bytes()).get("tracking") != "enabled":
+            scanned_over = status_fpath.read_bytes()
+            if orjson.loads(scanned_over).get("tracking") != "enabled":
                 continue
             progress = None
             store = RolloutStore.read(Path(path), import_legacy=False)
@@ -3174,11 +3175,13 @@ def _refresh_shard_status_aggregation(
                 )
             # A recount after a re-judge rewrites the counts under the same lock; the scan above stays outside it.
             with run_status_lock(status_fpath):
-                status = orjson.loads(status_fpath.read_bytes())
+                current = status_fpath.read_bytes()
+                status = orjson.loads(current)
                 members = status.get("members")
                 if status.get("tracking") != "enabled" or not isinstance(members, dict):
                     continue
-                if progress is not None:
+                # A status rewritten during the scan may count rows the scan missed, so it keeps its counts.
+                if progress is not None and current == scanned_over:
                     status.update(progress)
                     members = status["members"]
                 for agent, member in members.items():
