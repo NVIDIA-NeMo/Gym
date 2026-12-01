@@ -1969,12 +1969,13 @@ the check."""
         message = (
             f"--agent loaded {selected}, but these tasks would still run on another agent:\n{listing}\n\n"
             + (f"{profile_advice}\n\n" if profile_advice else "")
-            + "--agent puts the selected agent in place of the workload's only when its config leaves "
-            "`resources_server.name` unset (`???`) or it is a LangGraph agent. Session agents set "
-            "`resources_server: null`, so they run only where the workload config binds them. Drop --agent to run "
-            "the configured agent, or run a config that binds the selected one: `gym list benchmarks` lists the "
-            "benchmark configs that ship, and 'Swap the agent or the benchmark' in the Integrate Existing Agents guide "
-            "shows how to write one."
+            + "An agent can be put in place of a benchmark's agent by name when it is a plain agent (its config "
+            "leaves `resources_server.name` unset, `???`), a LangGraph agent, or an agent that ships a benchmark "
+            "profile (`configs/profiles/benchmark.yaml`)."
+            + ("" if profile_advice else " The selected agent is none of these, so nothing in this run would use it.")
+            + " Drop --agent to run the benchmark's own agent, or run a config that pairs the two: `gym list "
+            "benchmarks` lists the benchmark configs that ship, and 'Swap the agent or the benchmark' in the "
+            "Integrate Existing Agents guide shows how to write one."
         )
         if rebinds:
             message += (
