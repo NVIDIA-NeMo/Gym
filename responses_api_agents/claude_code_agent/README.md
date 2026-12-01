@@ -358,12 +358,15 @@ release; the owner must destroy that sandbox and leave the activation ungraded.
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
 `model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
-request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status,
-and the cause is `model_transport_error`.
-Claude Code 2.1.312 ends the turn at once for the status 400, 413 or 422. It repeats a request up to ten times
-after the status 401, 429, 500 or 503 and after a refused connection, which takes about three minutes, and then
-ends the turn. An activation that failed for another reason states no cause, and the Environment Server verifies
-it.
+request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
+the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
+ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
+wait, each time without one or more of its beta features, and it ends the turn when the last of these requests is
+refused. With the agent's default settings it sends three requests in all, and six with `bare: false`. After the status
+401, 429, 500 or 503 it repeats the request ten times, and after a refused connection it states ten retries, unless
+`CLAUDE_CODE_MAX_RETRIES` in `extra_env` sets another number. In both cases the wait before each retry grows from about
+half a second to between 30 and 40 seconds, and the turn ends after about three minutes. An activation that failed for
+another reason states no cause, and the Environment Server verifies it.
 
 A turn that Claude Code ended because the model's replies stopped at the per-call output cap is not a failed model
 request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
