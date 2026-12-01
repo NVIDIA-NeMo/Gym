@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import copy
-import json
 from itertools import count
 from pathlib import Path
 
@@ -18,7 +17,7 @@ from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 def test_cache_is_independent_of_grader_and_preserves_offline_agent(tmp_path, monkeypatch, grader):
     root = Path(__file__).resolve().parents[3]
     monkeypatch.setenv("GYM_WEB_CACHE_ROOT", str(tmp_path))
-    monkeypatch.setenv("EXA_API_KEY", "server-only-test-key")
+    monkeypatch.setenv("EXA_API_KEY", "test-exa-key")
     monkeypatch.setattr("nemo_gym.config.global_config.gethostbyname", lambda _: "192.0.2.20")
     ports = count(12000)
     monkeypatch.setattr("nemo_gym.config.global_config._find_open_port_using_range", lambda **_: next(ports))
@@ -39,6 +38,7 @@ def test_cache_is_independent_of_grader_and_preserves_offline_agent(tmp_path, mo
     web_agent["opencode_config"]["permission"] = {"websearch": "allow", "webfetch": "allow"}
     web_agent["sandbox_config"]["env"].update(
         {
+            "EXA_API_KEY": "${opencode_web_cache_env.EXA_API_KEY}",
             "OPENCODE_ENABLE_EXA": "${opencode_web_cache_env.OPENCODE_ENABLE_EXA}",
             "NEMO_GYM_EXA_BASE_URL": "${opencode_web_cache_env.NEMO_GYM_EXA_BASE_URL}",
         }
@@ -55,6 +55,11 @@ def test_cache_is_independent_of_grader_and_preserves_offline_agent(tmp_path, mo
             str(root / "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"),
             str(root / "resources_servers/opencode_search/configs/web_tools_cache.yaml"),
         ],
+        "opencode_web_cache_plugin": (
+            root / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js"
+        )
+        .read_text()
+        .replace("${", r"\${"),
         "web_tools_cache_sandbox_image": "test-image",
         "policy_model_name": "test-model",
         "policy_base_url": "http://localhost:9999/v1",
@@ -89,10 +94,13 @@ def test_cache_is_independent_of_grader_and_preserves_offline_agent(tmp_path, mo
         assert (
             resolved[name + "_environment"]["environment_servers"]["single_agent_turn"]["resources_server"] == binding
         )
-        assert "server-only-test-key" not in json.dumps(agent)
     assert web["sandbox_config"]["env"]["KEEP_ENV"] == "kept"
     assert web["sandbox_config"]["files"]["/work/keep.txt"] == "kept"
     assert all(path in web["sandbox_config"]["files"] for path in web["plugins"])
+    assert (
+        web["sandbox_config"]["files"]["/opt/nemo-gym/opencode-web-cache.mjs"]
+        == (root / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js").read_text()
+    )
     assert all("web-filter" not in path for path in web["sandbox_config"]["files"])
     assert offline["network_access"] == "model_only"
     assert offline["plugins"] == []
@@ -101,5 +109,6 @@ def test_cache_is_independent_of_grader_and_preserves_offline_agent(tmp_path, mo
     cache = resolved["web_cache"]["resources_servers"]["opencode_search"]
     assert cache["host"] == "192.0.2.20"
     assert web["sandbox_config"]["env"]["NEMO_GYM_EXA_BASE_URL"] == f"http://{cache['host']}:{cache['port']}/mcp"
-    assert cache["exa_api_key"] == "server-only-test-key"
+    assert web["sandbox_config"]["env"]["EXA_API_KEY"] == "test-exa-key"
+    assert "EXA_API_KEY" not in offline["sandbox_config"]["env"]
     assert resolved["grader"]["resources_servers"][grader]["host"] == "127.0.0.1"

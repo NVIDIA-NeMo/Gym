@@ -16,6 +16,7 @@ visual_agent:
       - /opt/nemo-gym/opencode-web-cache.mjs
       sandbox_config:
         env:
+          EXA_API_KEY: ${opencode_web_cache_env.EXA_API_KEY}
           OPENCODE_ENABLE_EXA: ${opencode_web_cache_env.OPENCODE_ENABLE_EXA}
           NEMO_GYM_EXA_BASE_URL: ${opencode_web_cache_env.NEMO_GYM_EXA_BASE_URL}
           NEMO_GYM_CONTAMINATION_GUARD: "0"

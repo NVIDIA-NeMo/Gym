@@ -261,9 +261,7 @@ async function exaMcpCall(toolName, args, timeoutMs, signal, label) {
       signal: d.signal,
     });
     if (!res.ok) {
-      const error = new Error("exa mcp " + toolName + " failed: " + res.status + " " + (await res.text()).slice(0, 300));
-      error.httpStatus = res.status;
-      throw error;
+      throw new Error("exa mcp " + toolName + " failed: " + res.status + " " + (await res.text()).slice(0, 300));
     }
     const text = parseMcpBody(await res.text());
     // One greppable line per call, same purpose as the fork's [exa-rest]: proves from the run log
@@ -425,14 +423,7 @@ const BASH_DEFAULT_TIMEOUT_MS = 60_000;
 const BASH_MAX_TIMEOUT_MS = 10 * 60 * 1_000; // stock MAX_TIMEOUT_MS
 const BASH_MAX_CAPTURE = 1024 * 1024; // stock MAX_CAPTURE_BYTES
 
-export default async function nemoGymWebGuard({ $, strictTools = false }) {
-  function raiseToolFailure(error) {
-    if (error.httpStatus) {
-      // Native-shaped failures retain the existing training 429 handling.
-      throw new Error("StatusCode: non 2xx status code (" + error.httpStatus + " POST https://mcp.exa.ai/mcp)");
-    }
-    throw error;
-  }
+export default async function nemoGymWebGuard({ $ }) {
   process.stderr.write(
     PLUGIN +
       " web_guard version=2 contamination=" +
@@ -449,7 +440,7 @@ export default async function nemoGymWebGuard({ $, strictTools = false }) {
   const bashGuard = guardEnabled() && process.env.NEMO_GYM_BASH_GUARD !== "0";
   process.stderr.write(PLUGIN + " bash_guard=" + (bashGuard ? "on" : "off") + "\n");
 
-  const hooks = {
+  return {
     tool: {
       websearch: {
         // Description and argument surface copied from the fork (tool/websearch.txt and
@@ -521,7 +512,6 @@ export default async function nemoGymWebGuard({ $, strictTools = false }) {
             }
           } catch (e) {
             // Surfaced to the model as an ordinary tool failure rather than a crash.
-            if (strictTools) raiseToolFailure(e);
             return "Search failed: " + (e && e.message ? e.message : String(e));
           }
           const filtered = raw ? filterSearchOutput(raw, "websearch") : undefined;
@@ -657,7 +647,6 @@ export default async function nemoGymWebGuard({ $, strictTools = false }) {
             raw = await exaMcpFetch(args.url, undefined, timeoutMs, ctx.abort);
           } catch (e) {
             // Surfaced to the model as an ordinary tool failure rather than a crash.
-            if (strictTools) raiseToolFailure(e);
             return "Fetch failed: " + (e && e.message ? e.message : String(e));
           }
           if (!raw || !raw.trim()) return EMPTY_RESULT;
@@ -669,25 +658,4 @@ export default async function nemoGymWebGuard({ $, strictTools = false }) {
       },
     },
   };
-  if (strictTools) {
-    // Optional stock OpenCode pairing: permissions, optional arguments and failed-tool evidence.
-    hooks["tool.definition"] = async (input, output) => {
-      if (input.toolID === "websearch" || input.toolID === "webfetch") {
-        output.jsonSchema = {...output.jsonSchema, required: [input.toolID === "websearch" ? "query" : "url"]};
-      }
-    };
-    hooks.tool.webfetch.description = "Retrieve a public webpage through Exa and return extracted Markdown. " +
-      "This does not download files or images, or access URLs local to the sandbox.";
-    hooks.tool.webfetch.args.format = {type: "string", enum: ["markdown"], description: "Exa returns Markdown (default)."};
-    for (const name of ["websearch", "webfetch"]) {
-      const execute = hooks.tool[name].execute;
-      hooks.tool[name].execute = async (args, ctx) => {
-        await ctx.ask?.({permission: name, patterns: [name === "websearch" ? args.query : args.url],
-                        always: ["*"], metadata: {provider: "exa"}});
-        const output = await execute(args, ctx);
-        return {title: name === "websearch" ? args.query : args.url, metadata: {provider: "exa"}, output};
-      };
-    }
-  }
-  return hooks;
 }

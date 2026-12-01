@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import json
 from itertools import count
 
 import pytest
@@ -39,6 +38,11 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
             initial_global_config_dict=OmegaConf.create(
                 {
                     "config_paths": paths,
+                    "opencode_web_cache_plugin": (
+                        root / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js"
+                    )
+                    .read_text()
+                    .replace("${", r"\${"),
                     "policy_model_name": "test-model",
                     "policy_base_url": "http://localhost:9999/v1",
                     "policy_api_key": "test",
@@ -72,13 +76,16 @@ def test_cache_overlay_keeps_filter_and_training_settings(tmp_path, monkeypatch,
         "/opt/nemo-gym/opencode-web-cache.mjs",
     ]
     assert all(p in agent["sandbox_config"]["files"] for p in agent["plugins"])
+    assert (
+        agent["sandbox_config"]["files"]["/opt/nemo-gym/opencode-web-cache.mjs"]
+        == (root / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js").read_text()
+    )
     assert "/opt/nemo-gym/web-filter.json" in agent["sandbox_config"]["files"]
     assert (
         agent["sandbox_config"]["env"]["NEMO_GYM_EXA_BASE_URL"] == f"http://{resource['host']}:{resource['port']}/mcp"
     )
     assert "AGENTX_WEBFETCH_CACHE_URL" not in agent["sandbox_config"]["env"]
-    assert "test-secret" not in json.dumps(agent)
-    assert resource["exa_api_key"] == "test-secret"
+    assert agent["sandbox_config"]["env"]["EXA_API_KEY"] == "test-secret"
     assert verifier["entrypoint"] == ("agentx_tool_rewards.py" if preset == "training" else "agentx.py")
     assert agent["opencode_config"]["permission"]["websearch"] == "allow"
 
@@ -100,8 +107,6 @@ def test_existing_web_tools_plugin_and_agentx_filter(tmp_path, monkeypatch):
         "files"
     ].items():
         (tmp_path / Path(path).name).write_text(content)
-    cache = yaml.safe_load((root / "resources_servers/opencode_search/configs/web_tools_cache.yaml").read_text())
-    (tmp_path / "opencode-web-cache.mjs").write_text(cache["opencode_web_cache_plugin"])
     (tmp_path / "web-tools.mjs").write_text(
         (root / "responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js").read_text()
     )
