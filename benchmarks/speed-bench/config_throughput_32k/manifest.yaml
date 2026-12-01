@@ -10,10 +10,21 @@ domain: other
 description: SPEED-Bench throughput_32k speculative-decoding workload. Prepared multi-turn
   prompts measure acceptance length and acceptance rate from model-server counters;
   reward is a constant zero placeholder, not a correctness score.
-modality: text
+modality:
+- text
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- gwarmstrong
+- YoavMiron
+capabilities: []
+domains:
+- artificial_intelligence
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
@@ -32,4 +43,8 @@ datasets:
 model_server: policy_model
 canonical_split: test
 prompt_source: prepared
+adopted_from:
+  source: https://github.com/NVIDIA-NeMo/Skills
+  ref: bcf059af55c20a89f797724598f9908d126153e6  # pragma: allowlist secret
+  reconciled: '2026-11-04'
 lifecycle: active

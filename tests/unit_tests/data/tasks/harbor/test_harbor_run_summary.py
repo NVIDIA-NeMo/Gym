@@ -124,9 +124,10 @@ def test_summary_points_at_every_file_by_relative_path_and_reports_what_is_missi
     )
     # What the data processor and the collector leave beside the rows and under `<stem>/preprocessed_datasets/`.
     rows_path = Path(prepared.rows_path)
-    rows_path.with_name("tasks_prepare.jsonl").write_text("")
+    rows_path.with_name("tasks_prepare.jsonl").write_text("stale source-adjacent artifact")
     rows_path.with_name("tasks_metrics.json").write_text("{}")
     _logs_dir(prepared.output_dir, "rollouts/preprocessed_datasets", "validation.jsonl", "validation_metrics.json")
+    _logs_dir(prepared.output_dir, "rollouts/preprocessed_datasets/prepared/validation", "tasks_prepare.jsonl")
     health_reports(prepared.output_dir, "rollouts.jsonl", verdicts=False)
     expected = [_selected(name, index) for index, name in enumerate("abcd")]
     path = write_run_summary(
@@ -167,7 +168,7 @@ def test_summary_points_at_every_file_by_relative_path_and_reports_what_is_missi
         "quality_summary": "quality_summary.json",
         "rollout_verdicts": None,
         "rows": "tasks.jsonl",
-        "rows_prepare": "tasks_prepare.jsonl",
+        "rows_prepare": "rollouts/preprocessed_datasets/prepared/validation/tasks_prepare.jsonl",
         "rows_metrics": "tasks_metrics.json",
         "preprocessed_datasets": "rollouts/preprocessed_datasets",
         "collector_input": "rollouts/preprocessed_datasets/validation.jsonl",
@@ -239,6 +240,7 @@ def test_summary_points_at_every_file_by_relative_path_and_reports_what_is_missi
 
 def test_summary_without_expected_rows_or_rollouts_still_describes_the_run(tmp_path, prepared):
     rollouts = tmp_path / "elsewhere" / "custom.jsonl"
+    Path(prepared.rows_path).with_name("tasks_prepare.jsonl").write_text("stale")
     summary = build_run_summary(
         rollouts,
         command="gym eval run",
@@ -249,6 +251,7 @@ def test_summary_without_expected_rows_or_rollouts_still_describes_the_run(tmp_p
         expected=None,
     )
     assert summary["files"]["rollouts"] is None and summary["tasks"] == []
+    assert summary["files"]["rows_prepare"] is None
     assert summary["counts"] == {"selected": 0, "results": 0, "masked": 0, "failed": 0, "missing": 0}
     # `task_source` is known before dispatch (the run config declares it); only the rows' echo needs rows.
     assert summary["task_source"] == "ds" and summary["rows_task_source"] is None
@@ -573,10 +576,14 @@ def test_validate_writes_the_summary_beside_the_rollouts_even_when_collection_fa
             raise RuntimeError("None of the 1 dispatched rollouts produced a result")
         logs = _logs_dir(output_dir / "verifier", "session-live", "reward.txt", "test-stdout.txt")
         write_jsonl(rollouts, [result(verifier_logs_dir=str(logs), verifier_mode="shared", task_source="x")])
-        # The data processor's files: beside the rows and in the collator's folder, named after the split, which
+        # The data processor's files in the run-owned collator folder, named after the split, which
         # M37 takes from the dataset's [gym] type (benchmark for a dataset that declares none).
-        (output_dir / "tasks_harbor_oracle_agent_prepare.jsonl").write_text("")
         _logs_dir(rollouts.with_suffix(""), "preprocessed_datasets", "benchmark.jsonl", "benchmark_metrics.json")
+        _logs_dir(
+            rollouts.with_suffix(""),
+            "preprocessed_datasets/prepared/benchmark",
+            "tasks_harbor_oracle_agent_prepare.jsonl",
+        )
 
     monkeypatch.setattr(main_module, "dispatch", collect)
     with pytest.raises(RuntimeError, match="produced a result"):
@@ -596,7 +603,9 @@ def test_validate_writes_the_summary_beside_the_rollouts_even_when_collection_fa
     assert summary["files"]["rollouts"] == "rollouts.jsonl"
     assert summary["files"]["run_config"] == "run_config_harbor_oracle_agent.yaml"
     assert summary["files"]["rows"] == "tasks_harbor_oracle_agent.jsonl"
-    assert summary["files"]["rows_prepare"] == "tasks_harbor_oracle_agent_prepare.jsonl"
+    assert summary["files"]["rows_prepare"] == (
+        "rollouts/preprocessed_datasets/prepared/benchmark/tasks_harbor_oracle_agent_prepare.jsonl"
+    )
     assert summary["files"]["rows_metrics"] is None
     assert summary["files"]["collector_input"] == "rollouts/preprocessed_datasets/benchmark.jsonl"
     assert summary["files"]["collector_input_metrics"] == "rollouts/preprocessed_datasets/benchmark_metrics.json"
@@ -616,7 +625,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
     only once its servers are up. One that dies before that (servers that fail to start) must not pass the files
     an earlier run left under those names off as its own; a resumed run's cached rows are its own; a fresh start
     that reaches the collector rewrites the files and owns them."""
-    from nemo_gym.cli.eval import RunHelper
+    from nemo_gym.cli.eval import ServerSupervisor
 
     write_task(tmp_path / "ds" / "a")
     output_dir = tmp_path / "results" / "harbor" / "validation" / "ds"
@@ -649,7 +658,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
         raise RuntimeError("environment server failed to start")
 
     # Resumed (the fixture's default): the servers fail to start, and the cached rows are still this run's.
-    monkeypatch.setattr(RunHelper, "start", failing_start)
+    monkeypatch.setattr(ServerSupervisor, "start", failing_start)
     with pytest.raises(RuntimeError, match="failed to start"):
         oracle_collection.invoke()
     resumed = json.loads(summary_path.read_text())
@@ -682,7 +691,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
     assert {path: path.read_bytes() for path in earlier} == earlier
 
     # A fresh start that reaches the collector: it clears and rewrites the files, which are then this run's.
-    monkeypatch.setattr(RunHelper, "start", lambda *args: None)
+    monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
     monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
     validation_cli("+disable_aggregation=true", "+resume_from_cache=false")
     assert len(oracle_collection.dispatched) == 2
@@ -707,7 +716,7 @@ def test_a_resumed_run_that_fails_at_startup_does_not_link_another_stems_newer_r
     """Review (round 38): reports for `rollouts.jsonl`, then for `second.jsonl` in the same folder; resuming the
     first and failing during server startup (before the collector's `_remove_health_reports`) must not link the
     second run's newer reports as the first's."""
-    from nemo_gym.cli.eval import RunHelper
+    from nemo_gym.cli.eval import ServerSupervisor
 
     write_task(tmp_path / "ds" / "a")
     output_dir = tmp_path / "results" / "harbor" / "validation" / "ds"
@@ -724,7 +733,7 @@ def test_a_resumed_run_that_fails_at_startup_does_not_link_another_stems_newer_r
     def failing_start(*args):
         raise RuntimeError("environment server failed to start")
 
-    monkeypatch.setattr(RunHelper, "start", failing_start)
+    monkeypatch.setattr(ServerSupervisor, "start", failing_start)
     with pytest.raises(RuntimeError, match="failed to start"):
         oracle_collection.invoke()
     resumed = json.loads(run_summary_path_for(first).read_text())
@@ -894,6 +903,48 @@ def test_eval_run_writes_the_summary_for_a_model_run(tmp_path, monkeypatch, caps
     assert "Run summary written to" in capsys.readouterr().out
     # A fresh run (no cache to check) reads its selected rows once, for the summary, after the collector ran.
     assert order == ["dispatch", "rows"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "hinted"), [("opencode_agent", True), ("miniswe_sandboxed_agent", False)], ids=["has-limit", "no-limit"]
+)
+def test_eval_run_names_the_output_limit_flag_when_the_endpoint_refused_the_limit(
+    tmp_path, monkeypatch, capsys, agent, hinted
+):
+    """A rollout the endpoint refused because the harness asked for more output tokens than the model allows ends
+    `model_request_rejected`, ungraded; the run names the flag that lowers the limit, for a harness that has one."""
+    write_task(tmp_path / "ds" / "a")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
+
+    def collect(target, tokens):
+        from nemo_gym.config.global_config import get_global_config_dict
+
+        rollouts = Path(get_global_config_dict().output_jsonl_fpath)
+        write_jsonl(rollouts, [])
+        # The failure row a harbor run saved for OpenCode's refused first request (a real run's message).
+        refused = result(
+            _ng_failure_class="model_request_rejected",
+            _ng_failure_legacy_class="environment_server_failed",
+            failure_kind="model_request_rejected",
+            _ng_failure_stage="agent",
+            _ng_failure_message="HTTP 400: litellm.BadRequestError: AzureException BadRequestError - max_tokens is "
+            "too large: 131072. This model supports at most 32768 completion tokens, whereas you provided 131072.",
+        )
+        write_jsonl(failures_path_for(rollouts), [{k: v for k, v in refused.items() if k != "reward"}])
+
+    monkeypatch.setattr(main_module, "dispatch", collect)
+    argv = ["gym", "eval", "run", str(tmp_path / "ds"), "--agent", agent, "--model-type", "vllm_model"]
+    argv += ["+policy_model_name=test-model", "+policy_base_url=http://localhost:1", "+policy_api_key=none"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main_module.main()
+
+    summary = json.loads((tmp_path / "results/harbor/ds/rollouts_run_summary.json").read_text())
+    (entry,) = summary["tasks"]
+    assert (entry["status"], entry["failure_kind"]) == ("failed", "model_request_rejected")
+    out = capsys.readouterr().out
+    assert ("Run again with a lower limit: --max-output-tokens <n>." in out) is hinted
+    assert "Run summary written to" in out
 
 
 def test_eval_run_reads_the_selected_rows_inside_the_summary_guard(tmp_path, monkeypatch, capfd):

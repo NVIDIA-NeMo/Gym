@@ -120,6 +120,44 @@ class TestSanity:
             _config(model_context_window=40960, model_auto_compact_token_limit=36865)
         assert _config(model_context_window=40960, model_auto_compact_token_limit=36864).model_context_window == 40960
 
+    def test_model_catalog_path_must_be_absolute(self) -> None:
+        # Codex resolves a relative path against its per-run CODEX_HOME, which no caller can name.
+        with pytest.raises(ValidationError, match="model_catalog_json"):
+            _config(model_catalog_json="catalog.json")
+
+    @pytest.mark.parametrize(
+        "codex_version, enabled",
+        [("0.144.4", False), ("0.144.4", True), ("0.99.0", False)],
+        ids=["false", "true", "older-version"],
+    )
+    def test_agents_enabled_is_refused_up_to_the_codex_version_that_rejects_the_key(
+        self, codex_version: str, enabled: bool
+    ) -> None:
+        # Codex 0.144.4 stops on the key with a configuration error, which fails the activation with HTTP 502.
+        # 0.99.0 is the older version only when the numbers are compared and not the strings.
+        with pytest.raises(ValidationError) as refusal:
+            _config(codex_version=codex_version, agents_enabled=enabled)
+        assert (
+            f"Codex {codex_version} does not support `agents_enabled`. "
+            "Use a compatible version (verified with 0.163.0) or omit the setting."
+        ) in str(refusal.value)
+
+    @pytest.mark.parametrize(
+        "codex_version, enabled",
+        [
+            ("0.144.4", None),
+            ("0.163.0", False),
+            ("0.163.0", True),
+            ("0.145.0", False),
+            ("0.144.10", False),
+            ("latest", False),
+        ],
+        ids=["unset", "verified-false", "verified-true", "unverified-version", "later-patch", "no-exact-version"],
+    )
+    def test_agents_enabled_is_accepted_otherwise(self, codex_version: str, enabled: bool | None) -> None:
+        # An unset switch writes no key. A version after 0.144.4 or a tag is not known to reject the key.
+        assert _config(codex_version=codex_version, agents_enabled=enabled).agents_enabled is enabled
+
     @pytest.mark.parametrize(
         "settings",
         [{}, {"model_context_window": 40960}, {"model_auto_compact_token_limit": 32768}],
@@ -420,6 +458,20 @@ class TestRunTimeout:
         assert result.agent_timed_out is True
         assert result.reward == 0.5
         assert "_ng_agent_timed_out" not in verify_body["response"]
+
+    @pytest.mark.parametrize(
+        ("details", "expected_cached", "expected_reasoning"),
+        [({"cached_input_tokens": 4, "reasoning_output_tokens": 2}, 4, 2), ({}, None, None)],
+    )
+    def test_response_usage_keeps_unreported_details_unknown(
+        self, details, expected_cached, expected_reasoning
+    ) -> None:
+        stdout = _event("turn.completed", usage={"input_tokens": 7, "output_tokens": 3, **details})
+        _, verify_body = self._run(stdout)
+
+        usage = verify_body["response"]["usage"]
+        assert usage["input_tokens_details"]["cached_tokens"] == expected_cached
+        assert usage["output_tokens_details"]["reasoning_tokens"] == expected_reasoning
 
     def test_observations_reach_rollout_without_stdout_events(self) -> None:
         observations = AgentObservationBundle(source="codex")
@@ -790,12 +842,13 @@ class TestParseExecJsonl:
         assert items == []
         assert usage["input_tokens"] == 0
         assert usage["output_tokens"] == 0
-        assert usage["cached_input_tokens"] == usage["reasoning_tokens"] == 0
+        assert usage["cached_input_tokens"] is usage["reasoning_tokens"] is None
 
     @pytest.mark.parametrize("details", [{}, {"cached_input_tokens": 0, "reasoning_output_tokens": 0}])
-    def test_legacy_optional_usage_defaults_are_unchanged(self, details) -> None:
+    def test_unmeasured_usage_details_are_unknown(self, details) -> None:
+        # Codex writes zero for a cache or reasoning counter the backend did not report.
         _, usage = parse_exec_jsonl(_event("turn.completed", usage={"input_tokens": 7, "output_tokens": 3, **details}))
-        assert usage["cached_input_tokens"] == usage["reasoning_tokens"] == 0
+        assert usage["cached_input_tokens"] is usage["reasoning_tokens"] is None
         assert usage["input_tokens"] == 7 and usage["output_tokens"] == 3
 
     def test_agent_message(self) -> None:

@@ -30,7 +30,8 @@ requirements still apply to APIs the implementation uses.
    through callers and transport to collection/persistence and relevant health readers. Look for
    lost events, rewritten stages, replaced causes or IDs, missing omission flags and saved decisions
    being chosen again. Forward an existing event unchanged; use `raise ... from` for a distinct
-   failure at the caller's boundary.
+   failure at the caller's boundary. Where code swallows a failure and still returns a normal result,
+   record it with `observe_scored_despite_failure` as described on the page.
 4. **Demonstrate the affected behavior.** Select relevant checks from the page's suggested validation:
    a configuration override, retry then success, forwarding/save-reload, or exhaustion/cleanup.
    Prefer existing helpers and core tests over duplicating their implementation in each adapter.

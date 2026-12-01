@@ -32,6 +32,7 @@ from nemo_gym.agents import (
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -264,12 +265,29 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "recorded in the trajectory, so it is off by default to keep rollouts unsteered; the GDPVal "
         "benchmark config opts in.",
     )
+    context_overflow_recovery: bool = Field(
+        default=False,
+        description="When the model server rejects a request with HTTP 400 or 413 and the structured error "
+        "code `context_length_exceeded`, let Stirrup drop the latest completed turn and send the request "
+        "again instead of ending the episode on the rejection. A dropped turn no longer counts against "
+        "`agent_max_turns`, so only `sandbox_runner_timeout_seconds` bounds repeated recovery. It changes "
+        "which turns a rollout keeps, so it is off by default; a benchmark config opts in. Pair it with the "
+        "model server settings the README lists, so that the code means the prompt alone fills the window.",
+    )
     min_compaction_summary_words: int = Field(
         default=1,
         ge=1,
         description="Minimum whitespace-delimited word count accepted from context compaction. "
         "The generic default rejects only empty output; long-horizon benchmarks can require a "
         "more complete summary.",
+    )
+    context_summarization_cutoff: float | None = Field(
+        default=0.7,
+        gt=0,
+        le=1,
+        description="Fraction of the context window (above 0, at most 1) at which Stirrup replaces the history with a "
+        "summary (Stirrup's own default, 0.7). None never summarizes: training on recorded tokens needs one unbroken "
+        "history, so an episode at the context limit ends there.",
     )
     finish_tool_names: Optional[List[str]] = Field(
         default=None,
@@ -363,6 +381,11 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             raise
         return state
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        # A rollout stop (POST /rollouts/{rollout_id}/stop) ends the runner under its supervisor, as at the deadline;
+        # the runner reports the run so far, with the turn that was running.
+        return state.session if isinstance(state, StirrupSessionState) else None
+
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, StirrupSessionState):
             raise TypeError("Expected Stirrup session state")
@@ -413,6 +436,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "stop_request_path": state.session.stop_request_path,
             "max_turns": self.config.agent_max_turns,
             "min_compaction_summary_words": self.config.min_compaction_summary_words,
+            "context_summarization_cutoff": self.config.context_summarization_cutoff,
             "client": {
                 "model": model_name,
                 # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
@@ -429,6 +453,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 "min_completion_tokens": self.config.min_completion_tokens,
                 "prompt_estimator_truncate_history_thinking": self.config.prompt_estimator_truncate_history_thinking,
                 "truncation_recovery": self.config.truncation_recovery,
+                "context_overflow_recovery": self.config.context_overflow_recovery,
             },
         }
         # A task row's own budget shortens the run; it never extends the configured one.
@@ -440,13 +465,18 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 close_timeout=self.config.session_close_timeout_seconds,
             )
         except TimeoutError:
-            # The runner normally stops at the deadline and writes its partial report. If the supervisor overran
-            # too, the episode is still a timeout when that report is there, and an infrastructure failure when not.
+            # The runner normally stops at the deadline (or on a rollout stop, which ends it as at the deadline) and
+            # writes its partial report. If the supervisor overran too, the episode is still a timeout when that
+            # report is there, and an infrastructure failure when not.
             artifacts = state.session.artifacts
             if not (isinstance(artifacts, dict) and artifacts.get("stop_reason") == "wall_time"):
                 raise
             state.resources_cookies = artifacts["resources_cookies"]
             output = artifacts
+        stop_reason = output["stop_reason"]
+        if stop_reason == "wall_time" and state.session.expired:
+            # The supervisor ends a run a rollout stop asked for as at its deadline; ng_rollout_stop says so instead.
+            stop_reason = None
         usage = _usage(output["usages"])
         if usage is None and output.get("model_error") and not output["observations"]["model_response_ids"]:
             # The only request was rejected before any processing: a known zero. A request killed in flight may
@@ -464,25 +494,30 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             metadata={
                 "elapsed_seconds": str(output["elapsed_seconds"]),
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
-                **({"stop_reason": output["stop_reason"]} if output["stop_reason"] else {}),
+                **({"stop_reason": stop_reason} if stop_reason else {}),
+                # A stop after the finish tool accepted an answer whose acknowledgement the output lacks; graders must
+                # not score the episode as a no-answer.
+                **({"finish_accepted_unreported": "true"} if output.get("finish_accepted") else {}),
             },
             status=output["observations"]["status"],
             error={"code": "server_error", "message": output["model_error"]} if output.get("model_error") else None,
             usage=usage,
         )
-        return self.report_outcome(response, output)
+        # A run a rollout stop ended keeps its incomplete status (a stop once the task has ended: completed) and
+        # carries the stop's marker.
+        return self.report_rollout_stop(self.report_outcome(response, output), state.session)
 
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
         agent_session_id = self._agent_session_id_from_request(request)
         if agent_session_id is None:
-            raise HTTPException(409, "Stirrup runs only in agent sessions; use an environment server")
+            raise AgentSessionConflictError("Stirrup runs only in agent sessions; use an environment server")
         path_params = getattr(request, "path_params", None)
         rollout_id = path_params.get("rollout_id") if isinstance(path_params, Mapping) else None
         state = self._require_agent_session(agent_session_id)
         if state.request.episode_id.capture_key != rollout_id:
-            raise HTTPException(409, "Agent-session episode_id does not match the rollout route")
+            raise AgentSessionConflictError("Agent-session episode_id does not match the rollout route")
         if state.task is None:
             # No await until the task and its request binding are installed.
             state.activation_request = body.model_copy(deep=True)
@@ -493,7 +528,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
 
             state.task = asyncio.create_task(activate())
         elif body != state.activation_request:
-            raise HTTPException(409, "Stirrup sandbox sessions support one activation; retry the same request")
+            raise AgentSessionConflictError("Stirrup sandbox sessions support one activation; retry the same request")
         # Session close owns cancellation; a disconnected waiter must not cancel the activation.
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 
