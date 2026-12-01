@@ -22,16 +22,17 @@ import math
 import numbers
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any
 
 
 _MISSING = object()
-_ATTRIBUTES: List[Tuple[ModuleType, str, object]] = []
-_PACKAGE_PATHS: List[Tuple[ModuleType, List[str]]] = []
-_SYS_PATH_ENTRIES: List[str] = []
-_MODULE_NAMES: List[str] = []
+_ATTRIBUTES: list[tuple[ModuleType, str, object]] = []
+_PACKAGE_PATHS: list[tuple[ModuleType, list[str]]] = []
+_SYS_PATH_ENTRIES: list[str] = []
+_MODULE_NAMES: list[str] = []
 
 
 def install_run_command_compat() -> None:
@@ -48,7 +49,7 @@ def install_run_command_compat() -> None:
     if callable(getattr(PythonController, "run_command", None)):
         return
 
-    def run_command(self: Any, command: str | list[str], shell: bool = False, timeout: int = 120) -> Dict[str, Any]:
+    def run_command(self: Any, command: str | list[str], shell: bool = False, timeout: int = 120) -> dict[str, Any]:
         payload = {"command": command, "shell": shell}
         last_error = "unknown error"
         retry_times = max(1, int(getattr(self, "retry_times", 3)))
@@ -74,7 +75,7 @@ def install_run_command_compat() -> None:
     PythonController.run_command = run_command
 
 
-def _load_module(path: Path, package: ModuleType, task_id: str) -> List[str]:
+def _load_module(path: Path, package: ModuleType, task_id: str) -> list[str]:
     module_name = f"{package.__name__}._rlvr_{hashlib.sha256(str(path).encode()).hexdigest()[:16]}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
@@ -94,7 +95,7 @@ def _load_module(path: Path, package: ModuleType, task_id: str) -> List[str]:
     return exported
 
 
-def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> List[str]:
+def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> list[str]:
     """Install one task's frozen evaluators; the caller clears them in its task-level finally."""
 
     task_id = task_config.get("id")
@@ -104,6 +105,8 @@ def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> Lis
     task_root = (functions_root / task_id).resolve()
     if not task_root.is_relative_to(functions_root):
         raise ValueError(f"frozen evaluator path escapes its root: {task_root}")
+    if not functions_root.is_dir():
+        raise FileNotFoundError(f"frozen_evaluator_root is not a directory: {functions_root}")
     if not task_root.is_dir():
         return []
 
@@ -112,7 +115,7 @@ def register_frozen_evaluators(task_config: Mapping[str, Any], root: str) -> Lis
     install_run_command_compat()
     packages = {"getters": getters, "metrics": metrics}
     modules_before = set(sys.modules)
-    loaded: List[str] = []
+    loaded: list[str] = []
     try:
         for role, package in packages.items():
             role_root = task_root / role
@@ -163,8 +166,20 @@ def clear_frozen_evaluators() -> None:
     for entry in _SYS_PATH_ENTRIES:
         if entry in sys.path:
             sys.path.remove(entry)
-    for name in _MODULE_NAMES:
-        sys.modules.pop(name, None)
+    for name, module in list(sys.modules.items()) if _SYS_PATH_ENTRIES else ():
+        try:
+            module_file = getattr(module, "__file__", None)
+        except Exception:  # noqa: BLE001 - lazy loaders may raise on attribute access
+            continue
+        if name in _MODULE_NAMES or (
+            isinstance(module_file, str)
+            and any(Path(module_file).is_relative_to(entry) for entry in _SYS_PATH_ENTRIES)
+        ):
+            del sys.modules[name]
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None and getattr(parent, child, None) is module:
+                delattr(parent, child)
     _ATTRIBUTES.clear()
     _PACKAGE_PATHS.clear()
     _SYS_PATH_ENTRIES.clear()

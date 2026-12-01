@@ -7,7 +7,7 @@ import hashlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any
 
 import pytest
 
@@ -52,7 +52,7 @@ def _sha256(path: Path) -> str:
 
 
 @pytest.fixture
-def harness(tmp_path: Path) -> Dict[str, Any]:
+def harness(tmp_path: Path) -> dict[str, Any]:
     for name in ("_nemo_gym_canonical_nemotron_agent", "_nemo_gym_canonical_execution_feedback"):
         sys.modules.pop(name, None)
     agent_path = tmp_path / "mm_agents" / "nvidia" / "nemotron_agent.py"
@@ -69,7 +69,7 @@ def harness(tmp_path: Path) -> Dict[str, Any]:
     }
 
 
-def _options(harness: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
+def _options(harness: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     return {
         "canonical_harness": harness,
         "assistant_history_replay": "raw_full",
@@ -83,11 +83,11 @@ def _options(harness: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
     }
 
 
-def _agent(harness: Dict[str, Any], **overrides: Any) -> CanonicalNemotronAgent:
+def _agent(harness: dict[str, Any], **overrides: Any) -> CanonicalNemotronAgent:
     return CanonicalNemotronAgent(model="policy", max_steps=30, client_password="pw", **_options(harness, **overrides))
 
 
-def _reply(content: str) -> Dict[str, Any]:
+def _reply(content: str) -> dict[str, Any]:
     return {
         "content": content,
         "reasoning_content": "Reason",
@@ -96,10 +96,10 @@ def _reply(content: str) -> Dict[str, Any]:
     }
 
 
-def _run_turns(agent: CanonicalNemotronAgent, count: int) -> List[Dict[str, Any]]:
-    payloads: List[Dict[str, Any]] = []
+def _run_turns(agent: CanonicalNemotronAgent, count: int) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
 
-    def call_llm(payload: Dict[str, Any], _model: str) -> Dict[str, Any]:
+    def call_llm(payload: dict[str, Any], _model: str) -> dict[str, Any]:
         payloads.append(payload)
         return _reply(f"## Action:\nClick {len(payloads)}.")
 
@@ -145,17 +145,17 @@ def test_k_s_window_never_exceeds_k_plus_s_images() -> None:
         ({"omission_marker": ""}, "omission_marker"),
     ],
 )
-def test_harness_options_are_validated(harness: Dict[str, Any], overrides: Dict[str, Any], match: str) -> None:
+def test_harness_options_are_validated(harness: dict[str, Any], overrides: dict[str, Any], match: str) -> None:
     with pytest.raises(ValueError, match=match):
         normalize_canonical_harness({**harness, **overrides})
 
 
-def test_feedback_pin_is_optional_without_feedback(harness: Dict[str, Any]) -> None:
+def test_feedback_pin_is_optional_without_feedback(harness: dict[str, Any]) -> None:
     normalized = normalize_canonical_harness({**harness, "execution_feedback": False, "feedback_sha256": None})
     assert "feedback_sha256" not in normalized
 
 
-def test_contract_records_the_pins_and_window_but_not_the_path(harness: Dict[str, Any]) -> None:
+def test_contract_records_the_pins_and_window_but_not_the_path(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
     expected = normalize_nemotron_agent_options(_options(harness))
 
@@ -170,7 +170,7 @@ def test_contract_records_the_pins_and_window_but_not_the_path(harness: Dict[str
     }
 
 
-def test_a_changed_harness_file_is_rejected(harness: Dict[str, Any]) -> None:
+def test_a_changed_harness_file_is_rejected(harness: dict[str, Any]) -> None:
     with pytest.raises(RuntimeError, match="digest mismatch"):
         _agent({**harness, "agent_sha256": "0" * 64})
 
@@ -184,13 +184,13 @@ def test_a_changed_harness_file_is_rejected(harness: Dict[str, Any]) -> None:
     ],
 )
 def test_incompatible_base_options_are_rejected(
-    harness: Dict[str, Any], overrides: Dict[str, Any], match: str
+    harness: dict[str, Any], overrides: dict[str, Any], match: str
 ) -> None:
     with pytest.raises(ValueError, match=match):
         _agent(harness, **overrides)
 
 
-def test_first_turn_uses_the_harness_prompt_and_task_layout(harness: Dict[str, Any]) -> None:
+def test_first_turn_uses_the_harness_prompt_and_task_layout(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
     payloads = _run_turns(agent, 1)
 
@@ -210,11 +210,11 @@ def test_first_turn_uses_the_harness_prompt_and_task_layout(harness: Dict[str, A
     assert (screen_size, coordinate_type, thinking) == ((1920, 1080), "relative", True)
 
 
-def test_later_turns_wrap_the_screenshot_with_the_previous_step_feedback(harness: Dict[str, Any]) -> None:
+def test_later_turns_wrap_the_screenshot_with_the_previous_step_feedback(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
-    payloads: List[Dict[str, Any]] = []
+    payloads: list[dict[str, Any]] = []
 
-    def call_llm(payload: Dict[str, Any], _model: str) -> Dict[str, Any]:
+    def call_llm(payload: dict[str, Any], _model: str) -> dict[str, Any]:
         payloads.append(payload)
         return _reply("## Action:\nClick.")
 
@@ -238,7 +238,7 @@ def test_later_turns_wrap_the_screenshot_with_the_previous_step_feedback(harness
     assert third[5]["content"][0] == {"type": "text", "text": canonical_agent._UNKNOWN_RESULT_PREFIX}
 
 
-def test_feedback_names_the_command_the_model_wrote(harness: Dict[str, Any]) -> None:
+def test_feedback_names_the_command_the_model_wrote(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
     payloads = _run_turns(agent, 1)
     agent.record_execution_result("pyautogui.click(10, 20)  # rewritten by DesktopEnv", {"returncode": 0})
@@ -252,14 +252,14 @@ def test_feedback_names_the_command_the_model_wrote(harness: Dict[str, Any]) -> 
     assert payloads[1]["messages"][3]["content"][0]["text"] == f"Computer observation:\n{feedback}\n<tool_response>\n"
 
 
-def test_without_feedback_every_later_turn_reports_an_unknown_result(harness: Dict[str, Any]) -> None:
+def test_without_feedback_every_later_turn_reports_an_unknown_result(harness: dict[str, Any]) -> None:
     agent = _agent({**harness, "execution_feedback": False})
     agent.record_execution_result("pyautogui.click(10, 20)", {"returncode": 0})
     payloads = _run_turns(agent, 2)
     assert payloads[1]["messages"][3]["content"][0]["text"] == canonical_agent._UNKNOWN_RESULT_PREFIX
 
 
-def test_dropped_screenshots_become_the_omission_marker_in_place(harness: Dict[str, Any]) -> None:
+def test_dropped_screenshots_become_the_omission_marker_in_place(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
     payloads = _run_turns(agent, 9)
 
@@ -275,7 +275,7 @@ def test_dropped_screenshots_become_the_omission_marker_in_place(harness: Dict[s
     assert [m["role"] for m in ninth].count("assistant") == 8
 
 
-def test_an_unparseable_reply_executes_fail(harness: Dict[str, Any]) -> None:
+def test_an_unparseable_reply_executes_fail(harness: dict[str, Any]) -> None:
     agent = _agent(harness)
     agent.call_llm = lambda _payload, _model: _reply("no action here")  # type: ignore[method-assign]
     agent._parser = lambda *_args, **_kwargs: ("", [], {})
@@ -287,7 +287,7 @@ def test_an_unparseable_reply_executes_fail(harness: Dict[str, Any]) -> None:
 
 
 def test_runner_reports_each_execute_reply_to_the_agent() -> None:
-    recorded: List[tuple[str, Any]] = []
+    recorded: list[tuple[str, Any]] = []
     controller = SimpleNamespace(execute_python_command=lambda command: {"returncode": 0, "command": command})
 
     osworld_client._report_execution_results(controller, lambda command, result: recorded.append((command, result)))

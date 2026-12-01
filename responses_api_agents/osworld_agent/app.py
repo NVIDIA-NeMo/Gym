@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional
 
 import ray
 from fastapi import Body
-from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
@@ -353,11 +353,11 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
     # 8006 for the OSWorld Docker image, 6901 for AgentENV's osworld-slim.
     sandbox_vnc_guest_port: int | None = Field(default=None, ge=1, le=65535)
     # Run each prompt group's task setup once and snapshot the guest; every rollout
-    # the group dispatched together (``_ng_active_generation_indices``) starts its own
+    # the group dispatched together (``_ng_group_rollout_indices``) starts its own
     # guest from that snapshot, so all of them start from the same desktop state. Needs
     # a sandbox provider whose snapshots keep running processes (the e2b provider on
-    # AgentENV). Rows without group identity, and rows re-sent after their group
-    # closed, get an ordinary fresh guest.
+    # AgentENV) and ``num_workers=1``. Rows without group identity, and rows re-sent
+    # after their group closed, get an ordinary fresh guest.
     fork_rollout_groups: bool = False
     # Seconds after a group's snapshot is ready that its unclaimed rollouts are given
     # up on; the snapshot is deleted once the rollouts that started from it finish.
@@ -367,11 +367,11 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
     # Weighted ``sandbox_spec.image`` choices (for example AgentENV templates),
     # drawn per rollout; rollouts started from a group's snapshot share the draw
     # of the rollout that prepared it. Empty keeps ``sandbox_spec.image``.
-    sandbox_image_weights: Dict[str, float] = Field(default_factory=dict)
+    sandbox_image_weights: dict[str, float] = Field(default_factory=dict)
     # Root of an RLVR task snapshot's per-task evaluator modules
     # (``<root>/<task_id>/{getters,metrics}/*.py``); they replace same-named built-in
     # evaluators for their task. Tasks with ``metadata.binary_final_reward`` then score 1 or 0.
-    frozen_evaluator_root: Optional[str] = None
+    frozen_evaluator_root: str | None = None
     headless: bool = True
     screen_width: int = 1920
     screen_height: int = 1080
@@ -448,7 +448,7 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
 
     @field_validator("sandbox_image_weights")
     @classmethod
-    def validate_sandbox_image_weights(cls, value: Dict[str, float]) -> Dict[str, float]:
+    def validate_sandbox_image_weights(cls, value: dict[str, float]) -> dict[str, float]:
         for image, weight in value.items():
             if not image.strip():
                 raise ValueError("sandbox_image_weights keys must be non-empty")
@@ -1321,7 +1321,7 @@ def _run_osworld_task_remote(task_config: Dict[str, Any], runner_kwargs: Dict[st
 
 
 @ray.remote(num_cpus=1)
-def _prepare_osworld_snapshot_remote(task_config: Dict[str, Any], prepare_kwargs: Dict[str, Any]) -> str:
+def _prepare_osworld_snapshot_remote(task_config: dict[str, Any], prepare_kwargs: dict[str, Any]) -> str:
     """Ray entrypoint: run one task setup and snapshot its guest."""
     from responses_api_agents.osworld_agent.client import prepare_osworld_snapshot  # noqa: PLC0415
 
@@ -1332,8 +1332,14 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
     ray_enabled = True
     config: OSWorldAgentConfig
     sem: Optional[Semaphore] = None
-    fork_groups: Optional[ForkGroupRegistry] = None
+    fork_groups: ForkGroupRegistry | None = None
+    _warned_missing_fork_group: bool = PrivateAttr(default=False)
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    def multiple_workers_unsupported_reason(self) -> str | None:
+        if self.config.fork_rollout_groups:
+            return "fork_rollout_groups coordinates snapshots in process-local memory"
+        return None
 
     def model_post_init(self, __context: Any) -> None:
         all_agent_kwargs = [self.config.agent_kwargs, *self.config.agent_kwargs_by_rollout_purpose.values()]
@@ -1453,10 +1459,10 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
     async def _claim_group_snapshot(
         self,
         claim: ForkClaim,
-        task_config: Dict[str, Any],
-        runner_kwargs: Dict[str, Any],
-        ray_task_options: Dict[str, Any],
-    ) -> Optional[str]:
+        task_config: dict[str, Any],
+        runner_kwargs: dict[str, Any],
+        ray_task_options: dict[str, Any],
+    ) -> str | None:
         """Return the snapshot of this rollout's group, or None for a fresh guest."""
         provider_config = runner_kwargs["sandbox_provider_config"]
         prepare_kwargs = {
@@ -1764,17 +1770,23 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
             # runtime environment. Forward the server instance name and
             # diagnostic paths explicitly.
             rollout_env = {name: os.environ[name] for name in _ROLLOUT_CHILD_ENV_VARS if os.environ.get(name)}
-            runtime_env: Dict[str, Any] = {"py_executable": sys.executable}
+            runtime_env: dict[str, Any] = {"py_executable": sys.executable}
             if rollout_env:
                 runtime_env["env_vars"] = rollout_env
-            ray_task_options: Dict[str, Any] = {"runtime_env": runtime_env}
+            ray_task_options: dict[str, Any] = {"runtime_env": runtime_env}
             if self.config.ray_task_resources:
                 ray_task_options["resources"] = dict(self.config.ray_task_resources)
 
-            group_claim: Optional[ForkClaim] = None
+            group_claim: ForkClaim | None = None
             if self.fork_groups is not None:
                 try:
                     group_claim = fork_claim_from_request(extra, str(task_config.get("id") or ""))
+                    if group_claim is None and not self._warned_missing_fork_group:
+                        self._warned_missing_fork_group = True
+                        LOG.warning(
+                            "OSWorld fork_rollout_groups is enabled, but request has no _ng_group_id / "
+                            "_ng_group_rollout_indices; falling back to a fresh guest (logged once)"
+                        )
                     snapshot_id = (
                         await self._claim_group_snapshot(group_claim, task_config, runner_kwargs, ray_task_options)
                         if group_claim is not None
@@ -1813,17 +1825,17 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
     async def _run_rollout(
         self,
         body: OSWorldRunRequest,
-        task_config: Dict[str, Any],
-        runner_kwargs: Dict[str, Any],
-        ray_task_options: Dict[str, Any],
+        task_config: dict[str, Any],
+        runner_kwargs: dict[str, Any],
+        ray_task_options: dict[str, Any],
         *,
         requires_proxy: bool,
         enable_proxy: bool,
-        proxy_config_file: Optional[str],
+        proxy_config_file: str | None,
         policy_model_name: str,
         temperature: float,
-        top_p: Optional[float],
-        max_tokens: Optional[int],
+        top_p: float | None,
+        max_tokens: int | None,
     ) -> OSWorldVerifyResponse:
         """Run one rollout in a Ray task, bounded by ``task_timeout``."""
         future = None
@@ -1834,7 +1846,7 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
             # to leave ``ray.get`` waiting indefinitely.  Keep the child-side
             # cooperative checks, but also bound the complete attempt here so
             # VM setup failures cannot stall a benchmark or an RL batch.
-            result_dict: Dict[str, Any] = await asyncio.to_thread(
+            result_dict: dict[str, Any] = await asyncio.to_thread(
                 ray.get,
                 future,
                 timeout=float(self.config.task_timeout),

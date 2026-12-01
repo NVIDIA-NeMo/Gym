@@ -129,6 +129,49 @@ def test_same_named_helpers_do_not_leak_between_tasks(fake_desktop_env, tmp_path
     assert metrics.check_rows(7, None) == 1.0
 
 
+def test_relative_and_late_helpers_do_not_leak_between_tasks(fake_desktop_env, tmp_path):
+    _, metrics, _ = fake_desktop_env
+    evaluator_code = (
+        "from . import rows_rel\n"
+        "def check_rows(result, expected):\n"
+        "    import rows_late\n"
+        "    return float(result == rows_rel.base() + rows_late.offset())\n"
+    )
+    write_task(
+        tmp_path,
+        "task-a",
+        {
+            "metrics/rows.py": evaluator_code,
+            "metrics/rows_rel.py": "def base():\n    return 2\n",
+            "metrics/rows_late.py": "def offset():\n    return 1\n",
+        },
+    )
+    write_task(
+        tmp_path,
+        "task-b",
+        {
+            "metrics/rows.py": evaluator_code,
+            "metrics/rows_rel.py": "def base():\n    return 5\n",
+            "metrics/rows_late.py": "def offset():\n    return 2\n",
+        },
+    )
+
+    register_frozen_evaluators({"id": "task-a"}, str(tmp_path))
+    assert metrics.check_rows(3, None) == 1.0
+    clear_frozen_evaluators()
+    assert not hasattr(metrics, "rows_rel")
+    register_frozen_evaluators({"id": "task-b"}, str(tmp_path))
+
+    assert metrics.check_rows(3, None) == 0.0
+    assert metrics.check_rows(7, None) == 1.0
+
+
+def test_missing_frozen_evaluator_root_raises(fake_desktop_env, tmp_path):
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError, match="frozen_evaluator_root is not a directory"):
+        register_frozen_evaluators({"id": "task-a"}, str(missing))
+
+
 def test_task_without_frozen_modules_is_untouched(fake_desktop_env, tmp_path):
     getters, _, _ = fake_desktop_env
 

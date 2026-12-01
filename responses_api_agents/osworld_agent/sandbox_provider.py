@@ -93,12 +93,12 @@ _SAVE_CONFIG_SCRIPT = (
     "export DISPLAY=:0; "
     "XCU=$HOME/.config/libreoffice/4/user/registrymodifications.xcu; "
     'mkdir -p "$(dirname "$XCU")"; '
-    "[ -f \"$XCU\" ] || printf '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n"
-    "<oor:items xmlns:oor=\"http://openoffice.org/2001/registry\">\\n</oor:items>\\n' > \"$XCU\"; "
+    '[ -f "$XCU" ] || printf \'<?xml version="1.0" encoding="UTF-8"?>\\n'
+    '<oor:items xmlns:oor="http://openoffice.org/2001/registry">\\n</oor:items>\\n\' > "$XCU"; '
     'grep -q WarnAlienFormat "$XCU" || sed -i '
     '\'s#</oor:items>#<item oor:path="/org.openoffice.Office.Common/Save/Document">'
     '<prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>'
-    "</oor:items>#' \"$XCU\"; "
+    '</oor:items>#\' "$XCU"; '
     "pkill -x soffice.bin 2>/dev/null; pkill -f 'oosplash' 2>/dev/null; echo SAVE_CONFIG_DONE"
 )
 

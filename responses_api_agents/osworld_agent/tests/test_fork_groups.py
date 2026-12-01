@@ -54,6 +54,19 @@ def test_claim_from_request_builds_the_group_key() -> None:
     assert claim == ForkClaim(key="g1:2:task", active_indices=(0, 1, 2), rollout_index=1)
 
 
+def test_claim_from_request_accepts_canonical_group_rollout_indices_key() -> None:
+    claim = fork_claim_from_request(
+        {
+            "_ng_group_id": "g1",
+            "_ng_group_attempt": 1,
+            "_ng_rollout_index": 2,
+            "_ng_group_rollout_indices": [0, 2, 3],
+        },
+        "task",
+    )
+    assert claim == ForkClaim(key="g1:1:task", active_indices=(0, 2, 3), rollout_index=2)
+
+
 @pytest.mark.parametrize("missing", ["_ng_group_id", "_ng_active_generation_indices"])
 def test_claim_from_request_without_group_identity_is_none(missing: str) -> None:
     extra = _extra()
@@ -239,6 +252,31 @@ async def test_a_group_whose_every_claimant_was_cancelled_still_deletes_its_snap
     snapshots.gate.set()
     await asyncio.sleep(0.05)
     assert snapshots.released == ["s1"]
+
+
+async def test_a_cancel_during_the_delete_still_deletes_the_snapshot() -> None:
+    registry = ForkGroupRegistry(claim_timeout_s=60)
+    deleting, deleted = asyncio.Event(), asyncio.Event()
+    released: list[str] = []
+
+    async def prepare() -> str:
+        return "s1"
+
+    async def release(snapshot_id: str) -> None:
+        deleting.set()
+        await deleted.wait()
+        released.append(snapshot_id)
+
+    await registry.claim(_claim(0, active=(0,)), prepare=prepare, release=release)
+    finishing = asyncio.create_task(registry.finish(_claim(0, active=(0,))))
+    await deleting.wait()
+    finishing.cancel()
+    deleted.set()
+    with pytest.raises(asyncio.CancelledError):
+        await finishing
+    await asyncio.sleep(0)
+
+    assert released == ["s1"]
 
 
 async def test_a_failed_delete_is_logged_not_raised(caplog: pytest.LogCaptureFixture) -> None:

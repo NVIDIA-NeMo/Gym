@@ -3,7 +3,7 @@
 #
 # Against osworld_nemo_rl_agentenv.yaml this profile:
 #  - drives the policy with a pinned canonical harness (canonical_agent.py):
-#    RFC0015 observations, execution feedback and the K8/S3 screenshot window;
+#    structured observations with execution feedback and the K8/S3 screenshot window;
 #  - runs each prompt group's task setup once and forks one guest per rollout;
 #  - samples the AgentENV template per prompt group from AGENTENV_TEMPLATE_WEIGHTS;
 #  - judges RLVR snapshot tasks with their frozen evaluators (frozen_evaluators.py).

@@ -7,10 +7,24 @@ setup and is snapshotted, memory and running processes included. Every rollout t
 group dispatched together then starts its own guest from that snapshot, so all of
 them start from the same desktop state.
 
+Callers identify a group on each ``/run`` request with:
+
+- ``_ng_group_id`` (:data:`GROUP_ID_KEY`): non-empty string identifying the prompt group.
+- ``_ng_group_rollout_indices`` (:data:`GROUP_ROLLOUT_INDICES_KEY`): non-empty list of
+  unique non-negative rollout indices dispatched together in this group attempt
+  (``_ng_active_generation_indices`` is also accepted for backward compatibility).
+- ``_ng_rollout_index`` (:data:`ROLLOUT_INDEX_KEY`): this rollout's index in that list.
+- ``_ng_group_attempt`` (:data:`GROUP_ATTEMPT_KEY`, optional, default ``0``): non-negative
+  retry attempt counter so a retried group prepares a fresh snapshot.
+
 The snapshot is deleted once the group is closed and every rollout that started from
 it has finished. A group closes when all of its rollouts have claimed the snapshot,
 or ``claim_timeout_s`` after the snapshot is ready, whichever comes first; a rollout
 that arrives after that starts from a fresh guest.
+
+Note that :class:`ForkGroupRegistry` coordinates groups in process-local memory and
+therefore requires ``num_workers=1`` (enforced by
+``OSWorldAgent.multiple_workers_unsupported_reason``).
 """
 
 from __future__ import annotations
@@ -18,11 +32,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Set, Tuple
+from typing import Any
 
 
 LOG = logging.getLogger(__name__)
+
+GROUP_ID_KEY = "_ng_group_id"
+GROUP_ATTEMPT_KEY = "_ng_group_attempt"
+ROLLOUT_INDEX_KEY = "_ng_rollout_index"
+GROUP_ROLLOUT_INDICES_KEY = "_ng_group_rollout_indices"
+_LEGACY_ACTIVE_GENERATION_INDICES_KEY = "_ng_active_generation_indices"
 
 Prepare = Callable[[], Awaitable[str]]
 Release = Callable[[str], Awaitable[None]]
@@ -35,7 +56,7 @@ _MAX_CONSUMED_KEYS = 100_000
 @dataclass(frozen=True)
 class ForkClaim:
     key: str
-    active_indices: Tuple[int, ...]
+    active_indices: tuple[int, ...]
     rollout_index: int
 
 
@@ -43,49 +64,60 @@ def _non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _succeeded(task: "asyncio.Task[Any]") -> bool:
+def _succeeded(task: asyncio.Task[Any]) -> bool:
     return task.done() and not task.cancelled() and task.exception() is None
 
 
-def fork_claim_from_request(request_extra: Mapping[str, Any], task_id: str) -> Optional[ForkClaim]:
-    """Read the group identity the trainer stamps on each row; None when the row has none."""
-    group_id = request_extra.get("_ng_group_id")
-    active = request_extra.get("_ng_active_generation_indices")
+def fork_claim_from_request(request_extra: Mapping[str, Any], task_id: str) -> ForkClaim | None:
+    """Read the group identity stamped on each row; None when the row has none."""
+    group_id = request_extra.get(GROUP_ID_KEY)
+    if GROUP_ROLLOUT_INDICES_KEY in request_extra:
+        indices_key = GROUP_ROLLOUT_INDICES_KEY
+        active = request_extra.get(GROUP_ROLLOUT_INDICES_KEY)
+    else:
+        indices_key = _LEGACY_ACTIVE_GENERATION_INDICES_KEY
+        active = request_extra.get(_LEGACY_ACTIVE_GENERATION_INDICES_KEY)
     if not group_id or active is None:
         return None
-    attempt = request_extra.get("_ng_group_attempt", 0)
-    rollout_index = request_extra.get("_ng_rollout_index")
+    attempt = request_extra.get(GROUP_ATTEMPT_KEY, 0)
+    rollout_index = request_extra.get(ROLLOUT_INDEX_KEY)
     if not isinstance(group_id, str) or not _non_negative_int(attempt) or not _non_negative_int(rollout_index):
-        raise ValueError("fork_rollout_groups needs a string _ng_group_id and non-negative attempt and rollout index")
+        raise ValueError(
+            f"fork_rollout_groups needs a string {GROUP_ID_KEY} and non-negative attempt and rollout index"
+        )
     if not isinstance(active, list) or not active or not all(_non_negative_int(index) for index in active):
-        raise ValueError("_ng_active_generation_indices must be a non-empty list of non-negative integers")
+        raise ValueError(f"{indices_key} must be a non-empty list of non-negative integers")
     active_indices = tuple(sorted(set(active)))
     if len(active_indices) != len(active) or rollout_index not in active_indices:
-        raise ValueError("_ng_active_generation_indices must be unique and contain _ng_rollout_index")
+        raise ValueError(f"{indices_key} must be unique and contain {ROLLOUT_INDEX_KEY}")
     return ForkClaim(f"{group_id}:{attempt}:{task_id}", active_indices, rollout_index)
 
 
 @dataclass
 class _Group:
-    active_indices: Tuple[int, ...]
-    preparation: "asyncio.Task[str]"
+    active_indices: tuple[int, ...]
+    preparation: asyncio.Task[str]
     release: Release
-    claimed: Set[int] = field(default_factory=set)
+    claimed: set[int] = field(default_factory=set)
     running: int = 0
     closed: bool = False
-    expiry: Optional["asyncio.Task[None]"] = None
+    expiry: asyncio.Task[None] | None = None
 
 
 class ForkGroupRegistry:
-    """Prepare each group's snapshot once and delete it after the group's last rollout."""
+    """Prepare each group's snapshot once and delete it after the group's last rollout.
+
+    State is held in process-local memory, so servers using this registry must run
+    with ``num_workers=1``.
+    """
 
     def __init__(self, *, claim_timeout_s: float) -> None:
         self._claim_timeout_s = claim_timeout_s
-        self._groups: Dict[str, _Group] = {}
-        self._consumed: "OrderedDict[str, None]" = OrderedDict()
+        self._groups: dict[str, _Group] = {}
+        self._consumed: OrderedDict[str, None] = OrderedDict()
         self._lock = asyncio.Lock()
 
-    async def claim(self, claim: ForkClaim, *, prepare: Prepare, release: Release) -> Optional[str]:
+    async def claim(self, claim: ForkClaim, *, prepare: Prepare, release: Release) -> str | None:
         """Return the snapshot this rollout starts from, or None when it should start a fresh guest.
 
         ``prepare()`` runs once per group and returns a ready snapshot id; ``release`` deletes
@@ -143,7 +175,7 @@ class ForkGroupRegistry:
                 return
             group.running -= 1
             snapshot_id = self._take_releasable(claim.key, group)
-        await self._release(claim.key, group, snapshot_id)
+        await asyncio.shield(self._release(claim.key, group, snapshot_id))
 
     def _close(self, key: str, group: _Group) -> None:
         group.closed = True
@@ -153,14 +185,14 @@ class ForkGroupRegistry:
         if group.expiry is not None and group.expiry is not asyncio.current_task():
             group.expiry.cancel()
 
-    def _take_releasable(self, key: str, group: _Group) -> Optional[str]:
+    def _take_releasable(self, key: str, group: _Group) -> str | None:
         """Drop a closed group nobody runs from any more and return its snapshot id."""
         if not group.closed or group.running > 0 or self._groups.get(key) is not group:
             return None
         self._groups.pop(key)
         return group.preparation.result()
 
-    async def _release(self, key: str, group: _Group, snapshot_id: Optional[str]) -> None:
+    async def _release(self, key: str, group: _Group, snapshot_id: str | None) -> None:
         if snapshot_id is None:
             return
         try:

@@ -413,23 +413,19 @@ _HTTP_SERVER_PKILL_PATTERN = re.compile(
 _THUNDERBIRD_PKILL_REPLACEMENTS = (
     (
         "pkill -TERM -f thunderbird || true",
-        "for name in thunderbird thunderbird-bin thunderbird-esr; "
-        'do pkill -TERM -x "$name" || true; done',
+        'for name in thunderbird thunderbird-bin thunderbird-esr; do pkill -TERM -x "$name" || true; done',
     ),
     (
         "pkill -f thunderbird || true",
-        "for name in thunderbird thunderbird-bin thunderbird-esr; "
-        'do pkill -x "$name" || true; done',
+        'for name in thunderbird thunderbird-bin thunderbird-esr; do pkill -x "$name" || true; done',
     ),
     (
         "pkill -TERM -f thunderbird",
-        "for name in thunderbird thunderbird-bin thunderbird-esr; "
-        'do pkill -TERM -x "$name" || true; done',
+        'for name in thunderbird thunderbird-bin thunderbird-esr; do pkill -TERM -x "$name" || true; done',
     ),
     (
         "pkill -f thunderbird",
-        "for name in thunderbird thunderbird-bin thunderbird-esr; "
-        'do pkill -x "$name" || true; done',
+        'for name in thunderbird thunderbird-bin thunderbird-esr; do pkill -x "$name" || true; done',
     ),
 )
 
@@ -466,8 +462,8 @@ def _guard_http_server_pkill(match: re.Match[str]) -> str:
 
 def _escape_invalid_python_string_newlines(source: str) -> str:
     """Escape literal newlines inside non-triple-quoted Python strings."""
-    output: List[str] = []
-    quote: Optional[str] = None
+    output: list[str] = []
+    quote: str | None = None
     triple_quoted = False
     in_comment = False
     index = 0
@@ -554,9 +550,7 @@ def _sanitize_setup_task_config(value: Any) -> Any:
         sanitized = _HTTP_SERVER_PKILL_PATTERN.sub(_guard_http_server_pkill, sanitized)
         sanitized = sanitized.replace(
             "killall gnome-terminal-server",
-            "nohup setsid /bin/sh -c "
-            "'sleep 0.5; pkill -x gnome-terminal-server 2>/dev/null || true' "
-            ">/dev/null 2>&1 </dev/null &",
+            "if command -v killall >/dev/null; then killall gnome-terminal-server; else pkill -x gnome-terminal-; fi",
         )
         return _PKILL_F_PATTERN.sub(_guard_pkill_f_self_match, sanitized)
     return value
@@ -1898,7 +1892,7 @@ def _report_execution_results(controller: Any, record: Callable[[str, Any], None
     controller.execute_python_command = _execute_and_record
 
 
-def _reset_snapshot_env(env: Any, task_config: Dict[str, Any]) -> None:
+def _reset_snapshot_env(env: Any, task_config: dict[str, Any]) -> None:
     """``DesktopEnv.reset`` for a guest started from a snapshot taken after the task setup: bind the task, skip the setup."""
     env._traj_no += 1  # noqa: SLF001
     env._step_no = 0  # noqa: SLF001
@@ -1910,24 +1904,24 @@ def _reset_snapshot_env(env: Any, task_config: Dict[str, Any]) -> None:
 
 
 def prepare_osworld_snapshot(
-    task_config: Dict[str, Any],
+    task_config: dict[str, Any],
     *,
     snapshot_name: str,
-    sandbox_provider_config: Dict[str, Any],
-    sandbox_spec: Dict[str, Any],
-    vm_path: Optional[str] = None,
+    sandbox_provider_config: dict[str, Any],
+    sandbox_spec: dict[str, Any],
+    vm_path: str | None = None,
     sandbox_require_kvm: bool = True,
     sandbox_ready_timeout_s: float = 600.0,
     sandbox_ready_poll_s: float = 2.0,
-    sandbox_vnc_guest_port: Optional[int] = None,
+    sandbox_vnc_guest_port: int | None = None,
     screen_size: tuple = (1920, 1080),
     headless: bool = True,
     client_password: str = "password",
     enable_proxy: bool = False,
     cache_dir: str = "cache",
-    setup_cache_dir: Optional[str] = None,
+    setup_cache_dir: str | None = None,
     post_setup_settle_s: float = 0.0,
-    frozen_evaluator_root: Optional[str] = None,
+    frozen_evaluator_root: str | None = None,
 ) -> str:
     """Run a task's setup once in a fresh guest and snapshot it.
 
@@ -1936,7 +1930,7 @@ def prepare_osworld_snapshot(
     """
     _patch_chrome_setup_cdp_lifecycle()
     env_cls = load_attr(SANDBOX_DESKTOP_ENV_CLASS)
-    env_kwargs: Dict[str, Any] = {
+    env_kwargs: dict[str, Any] = {
         "provider_name": "docker",
         "action_space": "pyautogui",
         "screen_size": screen_size,
@@ -1968,7 +1962,10 @@ def prepare_osworld_snapshot(
     finally:
         clear_task_plugins()
         clear_frozen_evaluators()
-        env.close()
+        try:
+            env.close()
+        except Exception:  # noqa: BLE001 - keep the already-taken snapshot id if guest teardown fails
+            LOG.exception("env.close() raised")
 
 
 def run_osworld_task(
@@ -1999,10 +1996,10 @@ def run_osworld_task(
     # default: 8006 for the OSWorld Docker image, 6901 for AgentENV's osworld-slim.
     sandbox_vnc_guest_port: Optional[int] = None,
     sandbox_ready_poll_s: float = 2.0,
-    # A guest from ``prepare_osworld_fork``: attach to it and skip the task setup it already ran.
-    sandbox_snapshot_id: Optional[str] = None,
+    # A guest from ``prepare_osworld_snapshot``: attach to it and skip the task setup it already ran.
+    sandbox_snapshot_id: str | None = None,
     # Root of an RLVR snapshot's per-task evaluator modules; see frozen_evaluators.py.
-    frozen_evaluator_root: Optional[str] = None,
+    frozen_evaluator_root: str | None = None,
     max_steps: int = 15,
     max_trajectory_length: int = 3,
     sleep_after_execution: float = 0.5,

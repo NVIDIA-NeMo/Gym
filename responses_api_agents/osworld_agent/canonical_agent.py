@@ -7,7 +7,7 @@ prompts and response parser) and, for execution feedback,
 ``desktop_env/execution_feedback.py``. Both files are loaded by path and checked
 against sha256 pins, so a run names exactly the prompt and parser it trained with.
 
-Observations use the RFC0015 layout: the first turn is ``Task: <instruction>`` and the
+Observations use a structured turn layout: the first turn is ``Task: <instruction>`` and the
 screenshot; later turns wrap the screenshot in ``<tool_response>`` after the rendered
 execution feedback of the previous step. Every served assistant output is replayed;
 screenshots follow the K/S window: the first image is pinned, and once there are more
@@ -35,8 +35,9 @@ import importlib.util
 import logging
 import sys
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Mapping
+from typing import Any
 
 from responses_api_agents.osworld_agent.adapter_agents import (
     NemotronV3NanoOmniAgent,
@@ -66,7 +67,7 @@ _HARNESS_KEYS = frozenset(
 _SHA256_HEX_LENGTH = 64
 
 
-def normalize_canonical_harness(options: Mapping[str, Any]) -> Dict[str, Any]:
+def normalize_canonical_harness(options: Mapping[str, Any]) -> dict[str, Any]:
     """Validate ``canonical_harness`` and return its contract form.
 
     The root path is deployment-specific and stays out of the contract; the pins
@@ -178,11 +179,11 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
         super().reset(_logger, **_kwargs)
         # Feedback text shown in each turn's observation, and the execution results
         # recorded since the last observation was rendered.
-        self.turn_feedback: List[str] = [""]
-        self._pending_results: List[Any] = []
-        self._model_commands: Deque[str] = deque()
+        self.turn_feedback: list[str] = [""]
+        self._pending_results: list[Any] = []
+        self._model_commands: deque[str] = deque()
 
-    def predict(self, instruction: str, obs: Dict[str, Any], **kwargs: Any) -> tuple[str, List[str], Dict[str, Any]]:
+    def predict(self, instruction: str, obs: dict[str, Any], **kwargs: Any) -> tuple[str, list[str], dict[str, Any]]:
         response, actions, info = super().predict(instruction, obs, **kwargs)
         self._model_commands = deque(
             action for action in actions if isinstance(action, str) and action not in _SPECIAL_ACTIONS
@@ -200,7 +201,7 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
                 self._feedback.normalize_execution_result(result, model_command=model_command)
             )
 
-    def _legacy_parse(self, response: Any) -> tuple[str, List[str], Dict[str, Any]]:
+    def _legacy_parse(self, response: Any) -> tuple[str, list[str], dict[str, Any]]:
         raw_content = response.get("raw_content") if isinstance(response, Mapping) else None
         if isinstance(raw_content, str) and raw_content.startswith("<think>") and "</think>" in raw_content:
             reasoning, _, content = raw_content[len("<think>") :].partition("</think>")
@@ -220,8 +221,8 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
             self.turn_feedback.append(text)
         return self.turn_feedback[turn]
 
-    def _observation(self, turn: int, screenshot: bytes, instruction: str, *, keep_image: bool) -> Dict[str, Any]:
-        image: Dict[str, Any] = (
+    def _observation(self, turn: int, screenshot: bytes, instruction: str, *, keep_image: bool) -> dict[str, Any]:
+        image: dict[str, Any] = (
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image(screenshot)}"}}
             if keep_image
             else {"type": "text", "text": self.omission_marker}
@@ -238,15 +239,15 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
     def _messages(
         self,
         instruction: str,
-        obs: Dict[str, Any],
+        obs: dict[str, Any],
         *,
         max_images: int | None = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         if max_images is not None:
             raise ValueError("CanonicalNemotronAgent does not shrink its K/S window")
         turn = len(self.actions)
         retained = retained_image_indices(turn + 1, block_k=self.block_k, boundary_s=self.boundary_s)
-        messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         for index in range(turn):
             messages.append(
                 self._observation(
@@ -259,7 +260,7 @@ class CanonicalNemotronAgent(NemotronV3NanoOmniAgent):
         previous_count = int(self.snapshot_window.get("prompt_snapshot_count") or 0)
         compacted = previous_count > 0 and len(retained) < previous_count + 1
         epoch = int(self.snapshot_window.get("history_policy_compaction_epoch") or 0)
-        intervals: List[List[int]] = []
+        intervals: list[list[int]] = []
         for index in sorted(retained):
             if intervals and intervals[-1][1] == index:
                 intervals[-1][1] = index + 1

@@ -1743,7 +1743,7 @@ def test_sanitize_setup_task_config_avoids_pkill_self_match_without_mutation() -
     assert sanitized["evaluator"]["postconfig"][0]["parameters"]["command"] == [
         "/bin/bash",
         "-c",
-        "nohup setsid /bin/sh -c 'sleep 0.5; pkill -x gnome-terminal-server 2>/dev/null || true' >/dev/null 2>&1 </dev/null &",
+        "if command -v killall >/dev/null; then killall gnome-terminal-server; else pkill -x gnome-terminal-; fi",
     ]
 
 
@@ -2793,7 +2793,7 @@ def test_rollout_timeout_counts_the_agent_loop_and_masks_the_rollout(monkeypatch
 class FakeSnapshotController(FakeController):
     def __init__(self) -> None:
         super().__init__()
-        self.cache_dirs: List[str] = []
+        self.cache_dirs: list[str] = []
 
     def reset_cache_dir(self, cache_dir: str) -> None:
         self.cache_dirs.append(cache_dir)
@@ -2802,7 +2802,7 @@ class FakeSnapshotController(FakeController):
 class FakeSnapshotEnv(FakeEnv):
     """A DesktopEnv whose guest can be snapshotted, with the state ``_reset_snapshot_env`` binds."""
 
-    snapshots: List[str] = []
+    snapshots: list[str] = []
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -2813,15 +2813,15 @@ class FakeSnapshotEnv(FakeEnv):
         self.action_history = ["stale"]
         self.enable_proxy = kwargs.get("enable_proxy", False)
         self.cache_dir = kwargs.get("cache_dir", "cache")
-        self.config: List[Any] = []
-        self.resets: List[Dict[str, Any]] = []
+        self.config: list[Any] = []
+        self.resets: list[dict[str, Any]] = []
         self.provider = SimpleNamespace(snapshot=self._snapshot)
 
-    def reset(self, task_config: Dict[str, Any]) -> Dict[str, Any]:
+    def reset(self, task_config: dict[str, Any]) -> dict[str, Any]:
         self.resets.append(task_config)
         return super().reset(task_config)
 
-    def _set_task_info(self, task_config: Dict[str, Any]) -> None:
+    def _set_task_info(self, task_config: dict[str, Any]) -> None:
         self.task_config = task_config
         self.config = task_config.get("config", [])
 
@@ -2875,7 +2875,7 @@ def test_a_snapshot_id_requires_a_sandbox_provider(monkeypatch) -> None:
 def test_prepare_snapshot_runs_setup_once_settles_snapshots_and_stops_the_guest(monkeypatch) -> None:
     FakeEnv.instances.clear()
     FakeSnapshotEnv.snapshots.clear()
-    sleeps: List[float] = []
+    sleeps: list[float] = []
     monkeypatch.setattr(
         osworld_client,
         "load_attr",
@@ -2904,10 +2904,36 @@ def test_prepare_snapshot_runs_setup_once_settles_snapshots_and_stops_the_guest(
     assert env.closed is True
 
 
-def _spy_frozen_evaluators(monkeypatch) -> List[tuple]:
-    calls: List[tuple] = []
+def test_prepare_snapshot_returns_snapshot_id_when_close_raises(monkeypatch) -> None:
+    class FailingCloseSnapshotEnv(FakeSnapshotEnv):
+        def close(self) -> None:
+            raise RuntimeError("close timed out")
 
-    def register(task_config: Dict[str, Any], root: str) -> List[str]:
+    FakeEnv.instances.clear()
+    FakeSnapshotEnv.snapshots.clear()
+    monkeypatch.setattr(
+        osworld_client,
+        "load_attr",
+        lambda path: (
+            FailingCloseSnapshotEnv if path == osworld_client.SANDBOX_DESKTOP_ENV_CLASS else pytest.fail(path)
+        ),
+    )
+    monkeypatch.setattr(osworld_client, "_patch_chrome_setup_cdp_lifecycle", lambda: None)
+
+    snapshot_id = osworld_client.prepare_osworld_snapshot(
+        {"id": "task-snapshot", "instruction": "Finish the task.", "config": [{"type": "launch"}]},
+        snapshot_name="osworld-group-close-fail",
+        sandbox_provider_config={"e2b": {}},
+        sandbox_spec={"image": "osworld-slim"},
+    )
+
+    assert snapshot_id == "id-osworld-group-close-fail"
+
+
+def _spy_frozen_evaluators(monkeypatch) -> list[tuple[Any, ...]]:
+    calls: list[tuple[Any, ...]] = []
+
+    def register(task_config: dict[str, Any], root: str) -> list[str]:
         resets = len(getattr(FakeEnv.instances[-1], "resets", [])) if FakeEnv.instances else 0
         calls.append(("register", task_config["id"], root, resets))
         return ["metrics:check_rows"]
@@ -2977,7 +3003,7 @@ def test_prepare_snapshot_stops_the_guest_when_setup_fails(monkeypatch) -> None:
     FakeEnv.instances.clear()
 
     class FailingSetupEnv(FakeSnapshotEnv):
-        def reset(self, task_config: Dict[str, Any]) -> Dict[str, Any]:
+        def reset(self, task_config: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("setup failed")
 
     monkeypatch.setattr(osworld_client, "load_attr", lambda _path: FailingSetupEnv)

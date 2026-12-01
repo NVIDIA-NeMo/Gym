@@ -2631,7 +2631,7 @@ def test_a_sandbox_start_failure_keeps_its_own_fields_beside_the_generic_typing(
     assert (row["failure_kind"], row["sandbox_provider"]) == ("infrastructure_error", "docker")
 
 
-def _fork_request(rollout_index: int, *, active: Optional[List[int]] = None, **extra: Any) -> OSWorldRunRequest:
+def _fork_request(rollout_index: int, *, active: list[int] | None = None, **extra: Any) -> OSWorldRunRequest:
     return OSWorldRunRequest.model_validate(
         {
             **make_run_request(osworld_task=DEFAULT_OSWORLD_TASK).model_dump(),
@@ -2649,8 +2649,24 @@ class TestForkRolloutGroups:
         with pytest.raises(ValueError, match="fork_rollout_groups requires sandbox_provider"):
             OSWorldAgent(config=make_config(fork_rollout_groups=True), server_client=MagicMock(spec=ServerClient))
 
+    def test_fork_refuses_multiple_workers(self) -> None:
+        from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
+
+        agent = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True, num_workers=2),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        with pytest.raises(ValueError, match="needs num_workers=1: fork_rollout_groups"):
+            refuse_unsupported_num_workers(agent)
+
+        single_worker = OSWorldAgent(
+            config=make_config(sandbox_provider="osworld_sandbox", fork_rollout_groups=True, num_workers=1),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        refuse_unsupported_num_workers(single_worker)
+
     @pytest.mark.parametrize("weights", [{"a": 0.0}, {"a": -1.0}, {"a": float("inf")}, {" ": 1.0}])
-    def test_image_weights_must_be_positive(self, weights: Dict[str, float]) -> None:
+    def test_image_weights_must_be_positive(self, weights: dict[str, float]) -> None:
         with pytest.raises(ValueError, match="sandbox_image_weights"):
             make_config(sandbox_image_weights=weights)
 
@@ -2717,7 +2733,7 @@ class TestForkRolloutGroups:
     @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_rows_without_group_identity_start_fresh(
-        self, mock_to_thread, mock_run_remote, mock_prepare_remote, mock_get_first_server_config_dict
+        self, mock_to_thread, mock_run_remote, mock_prepare_remote, mock_get_first_server_config_dict, caplog
     ) -> None:
         mock_run_remote.options.return_value.remote.return_value = MagicMock()
         mock_to_thread.return_value = DEFAULT_RUN_RESULT
@@ -2726,10 +2742,14 @@ class TestForkRolloutGroups:
             server_client=make_server_client(mock_get_first_server_config_dict, osworld_sandbox={"e2b": {}}),
         )
 
-        await agent.run(make_run_request(osworld_task=DEFAULT_OSWORLD_TASK))
+        with caplog.at_level("WARNING", logger="nemo_gym.osworld_agent"):
+            await agent.run(make_run_request(osworld_task=DEFAULT_OSWORLD_TASK))
+            await agent.run(make_run_request(osworld_task=DEFAULT_OSWORLD_TASK))
 
         mock_prepare_remote.options.return_value.remote.assert_not_called()
         assert "sandbox_snapshot_id" not in mock_run_remote.options.return_value.remote.call_args.args[1]
+        warnings = [r for r in caplog.records if "_ng_group_rollout_indices" in r.message]
+        assert len(warnings) == 1
 
     @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
     @patch("responses_api_agents.osworld_agent.app._prepare_osworld_snapshot_remote")
