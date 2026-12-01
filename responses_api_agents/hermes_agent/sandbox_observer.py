@@ -214,6 +214,17 @@ class SandboxHermesObserver:
                     **(api_kwargs.get("metadata") or {}),
                     "ng_capture_parent_resolution": "source_history",
                 }
+                extra_body = api_kwargs.get("extra_body")
+                if extra_body is not None and "metadata" in extra_body:
+                    # The SDK lets extra_body shadow top-level metadata. Preserve that precedence
+                    # and every original value, adding only the capture requirement to both carriers.
+                    api_kwargs["extra_body"] = {
+                        **extra_body,
+                        "metadata": {
+                            **(extra_body["metadata"] or {}),
+                            "ng_capture_parent_resolution": "source_history",
+                        },
+                    }
                 api_kwargs["extra_headers"] = {
                     **(api_kwargs.get("extra_headers") or {}),
                     "x-session-id": invocation_id,

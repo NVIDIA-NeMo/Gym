@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -166,8 +167,6 @@ def test_export_keeps_turns_after_hermes_merges_the_summary_into_the_next_messag
 
 @pytest.mark.parametrize("usage", [True, False])
 def test_summary_calls_keep_invocation_identity_and_usage(monkeypatch, usage):
-    from types import SimpleNamespace
-
     from openai.types.chat import ChatCompletion
 
     from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
@@ -265,3 +264,41 @@ def test_compression_requires_source_history_without_changing_inference_kwargs()
     assert extra_body == {"metadata": {"trace_id": "summary"}, "other_setting": 17}
     compressor.call_llm(task="other", messages=messages)
     assert received[-1] == {"task": "other", "messages": messages}
+
+
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("extra_metadata", [None, {"trace_id": "extra", "other": "preserved"}])
+def test_model_requirement_preserves_extra_body_metadata_precedence(child, extra_metadata):
+    class RecordingAgent(_Agent):
+        def _interruptible_api_call(self, api_kwargs):
+            self.received = api_kwargs
+            return {"id": "response"}
+
+    parent = RecordingAgent()
+    SandboxHermesObserver().instrument(parent)
+    caller = parent
+    if child:
+        caller = RecordingAgent()
+        parent._active_children.append(caller)
+    kwargs = {
+        "messages": [{"role": "user", "content": "task"}],
+        "tools": [{"type": "function", "function": {"name": "terminal"}}],
+        "temperature": 0.3,
+        "metadata": {"trace_id": "top", "chat_template_kwargs": '{"setting": true}'},
+        "extra_body": {"metadata": extra_metadata, "other_setting": 17},
+    }
+    before = deepcopy(kwargs)
+    caller._interruptible_api_call(kwargs)
+    received = caller.received
+    assert kwargs == before
+    assert received["metadata"] == {**kwargs["metadata"], "ng_capture_parent_resolution": "source_history"}
+    assert received["extra_body"] == {
+        **kwargs["extra_body"],
+        "metadata": {**(extra_metadata or {}), "ng_capture_parent_resolution": "source_history"},
+    }
+    # Match the SDK's top-level extra_body merge; top-level-only keys must not leak into its override.
+    merged = {**received, **received["extra_body"]}
+    assert merged["metadata"] == {**(extra_metadata or {}), "ng_capture_parent_resolution": "source_history"}
+    assert {key: merged[key] for key in ("messages", "tools", "temperature")} == {
+        key: kwargs[key] for key in ("messages", "tools", "temperature")
+    }
