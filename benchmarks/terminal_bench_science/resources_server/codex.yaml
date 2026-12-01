@@ -5,9 +5,9 @@
 # its pinned CLI there and runs it, and single_agent_turn_legacy seeds both, closes Codex before
 # grading, then closes Resources. Grading, partial credit, artifacts, and EFS logs are unchanged
 # from the mini-SWE profile. Rows carry the official instruction as their prompt
-# (prepare_codex.py). See README.md, "Codex in the task sandbox".
+# (../prepare_codex.py). See ../README.md, "Codex in the task sandbox".
 config_paths:
-  - benchmarks/terminal_bench_science/resources.yaml
+  - benchmarks/terminal_bench_science/resources_server/resources.yaml
   - responses_api_agents/codex_agent/configs/codex_agent.yaml
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 

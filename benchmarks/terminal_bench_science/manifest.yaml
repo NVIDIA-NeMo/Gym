@@ -7,8 +7,8 @@ domain: coding
 description: The pinned 70-task Terminal-Bench-Science v0.1 dataset in its Harbor task folders,
   run through the Harbor environment server with separate no-network official verification.
   Three Compose tasks are unsupported on this route and must be excluded (--exclude-tasks),
-  and two tasks whose working directory is / are refused at seed. The terminal_bench_science/miniswe_legacy_agent
-  run preset covers every task.
+  and two tasks whose working directory is / are refused at seed. terminal_bench_science/resources_server covers
+  every task and is scored separately.
 modality:
 - text
 licensing: Apache-2.0

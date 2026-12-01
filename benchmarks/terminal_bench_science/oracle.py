@@ -55,7 +55,9 @@ def resources_server(args: argparse.Namespace) -> TerminalBench4ResourcesServer:
         "tbsci_concurrency": args.concurrency,
         "tbsci_split_sandbox_endpoints": args.split_sandbox_endpoints,
     }
-    config = OmegaConf.merge(OmegaConf.load(preparation.BENCHMARK_DIR / "resources.yaml"), overrides)
+    config = OmegaConf.merge(
+        OmegaConf.load(preparation.BENCHMARK_DIR / "resources_server" / "resources.yaml"), overrides
+    )
     resources = config.terminal_bench_science.resources_servers.terminal_bench_4
     resources.task_download_dir = str(args.task_cache) if args.task_cache else None
     if args.local_docker:

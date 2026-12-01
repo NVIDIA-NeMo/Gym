@@ -52,9 +52,16 @@ async def test_preparation_shares_placement_with_verifier_and_logs_helper(tmp_pa
     assert session.verifier_environment.build_spec().metadata[PLACEMENT_GROUP_KEY] == group
 
 
+# The resources config each benchmark profile ships, under benchmarks/.
+PROFILE_RESOURCES = {
+    "terminal_bench_4": "terminal_bench_4/resources.yaml",
+    "terminal_bench_science": "terminal_bench_science/resources_server/resources.yaml",
+}
+
+
 def profile_compose_overrides(benchmark):
     """The ``compose_service_overrides`` that a benchmark profile ships."""
-    resources = yaml.safe_load((REPOSITORY / "benchmarks" / benchmark / "resources.yaml").read_text())
+    resources = yaml.safe_load((REPOSITORY / "benchmarks" / PROFILE_RESOURCES[benchmark]).read_text())
     return resources[benchmark]["resources_servers"]["terminal_bench_4"]["environment"]["compose_service_overrides"]
 
 

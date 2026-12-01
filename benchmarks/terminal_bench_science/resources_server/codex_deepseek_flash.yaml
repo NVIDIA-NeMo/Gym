@@ -7,14 +7,14 @@
 # Load this file as a run config, without --model-type:
 #
 #   export POLICY_API_KEY=...  # the server's key (any string if it has no auth)
-#   gym eval run --config benchmarks/terminal_bench_science/codex_deepseek_flash.yaml \
+#   gym eval run --config benchmarks/terminal_bench_science/resources_server/codex_deepseek_flash.yaml \
 #     --split benchmark --model-url http://SERVER_HOST:PORT/v1 --output OUT/rollouts.jsonl \
 #     --concurrency 8 ++default_host=GYM_HOST_IP
 #
 # --model-url is the chat-completions server's base URL, including /v1. ++tbsci_model_api_key_env=NAME
-# reads the key from another variable. See README.md, "Codex with DeepSeek V4.1 Flash".
+# reads the key from another variable. See ../README.md, "Codex with DeepSeek V4.1 Flash".
 config_paths:
-  - benchmarks/terminal_bench_science/codex.yaml
+  - benchmarks/terminal_bench_science/resources_server/codex.yaml
   - responses_api_models/vllm_model/configs/vllm_model.yaml
 
 # The server's served name (--model overrides it). Codex itself sees tbsci_codex_model.

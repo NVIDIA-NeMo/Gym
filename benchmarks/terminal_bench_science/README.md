@@ -13,8 +13,10 @@ artifacts.
 [`environment_servers/harbor`](../../environment_servers/harbor/README.md) environment server,
 through the committed entry
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md),
-as Terminal-Bench 4's mini-SWE preset does. The Codex presets and the deprecated `/run` preset
-(`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
+as Terminal-Bench 4's mini-SWE preset does. `terminal_bench_science/resources_server`
+(`resources_server/codex.yaml`), its other Codex preset and its deprecated `/run` preset
+(`miniswe_legacy_agent`), all in `resources_server/`, reuse the pinned
+Harbor-package runtime in
 [`resources_servers/terminal_bench_4`](../../resources_servers/terminal_bench_4/README.md); only
 the dataset pin, the task images and the run directories differ from Terminal-Bench 4. The
 sections from [Dataset pin](#dataset-pin) through [Compose tasks](#compose-tasks) describe that
@@ -31,9 +33,10 @@ working directory is `/`. These skips and failures have no reward and are exclud
 default `mean/reward`: at most 65 tasks can return rewards, even if every other task succeeds
 in setup. This is an upper bound, not validated coverage; the two remaining Compose tasks
 are untested. The unadjusted mean is not a full 70-task leaderboard score. For full task
-coverage, use the `terminal_bench_science/miniswe_legacy_agent` run preset, which runs every task
-over the resources server's `/run` relay. Harbor-path and relay scores are separate
-measurements: they differ in coverage and in how a verifier timeout is scored
+coverage, use `terminal_bench_science/resources_server`, which runs every task on the resources
+server. Harbor-path and resources-server scores are separate measurements, so each route has its
+own catalog entry: they differ in coverage and in how a verifier timeout is scored, and the
+`/run` relay preset also scores a killed runner as zero without verification
 ([Scoring](#scoring)).
 
 A run is comparable with the [public leaderboard](https://www.terminal-bench-science.ai/) when
@@ -174,7 +177,7 @@ The longest verifiers are `linked-cell-suppression` (12000 seconds) and `leaky-b
 The verifier sandbox denies all egress. Some verifier settings deliberately differ from the
 packages; see [Deviations from the packages](#deviations-from-the-packages).
 
-`resources.yaml` keeps the Terminal-Bench 4 deployment settings:
+`resources_server/resources.yaml` keeps the Terminal-Bench 4 deployment settings:
 
 - OpenSandbox credentials, set with `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY`, or
   `++tbsci_split_sandbox_endpoints=true` with the split CPU/GPU variables.
@@ -193,7 +196,7 @@ trial creates carries it: agent, verifier, Compose services and the EFS log help
 ### Deviations from the packages
 
 Gym reads every pinned `task.toml` unchanged. The settings below differ from what a package
-declares, or from what Harbor does with it on Docker. Each is set in `resources.yaml` and
+declares, or from what Harbor does with it on Docker. Each is set in `resources_server/resources.yaml` and
 reported: an applied verifier timeout is recorded in the trial's diagnostics as
 `verifier_timeout_override`.
 
@@ -390,12 +393,13 @@ How the profile runs:
   contains its session directory under `/tmp`, so these two tasks are refused at seed. Each is
   recorded once in `rollouts_failures.jsonl` as a terminal failure with no reward, so it is left
   out of `mean/reward`; their reference solutions pass on this path. Count them as fails when you
-  compare with the leaderboard, or run them with `terminal_bench_science/codex` or the `/run`
-  profile.
+  compare with the leaderboard, or run them on `terminal_bench_science/resources_server` (Codex
+  or the `/run` profile).
 
 ### `/run` profile
 
-`terminal_bench_science/miniswe_legacy_agent` (`miniswe_legacy_agent.yaml`) is deprecated. It keeps
+`terminal_bench_science/miniswe_legacy_agent` (`resources_server/miniswe_legacy_agent.yaml`), a run preset of
+`terminal_bench_science/resources_server`, is deprecated. It keeps
 the previous profile unchanged: [`miniswe_sandboxed_agent`](../../responses_api_agents/miniswe_sandboxed_agent/README.md)
 over the `legacy_agent` `/run` relay of the resources server, on identity rows (`prepare.py`,
 `data/benchmark.jsonl`), with the instruction delivered by the resources seed. It installs
@@ -409,7 +413,7 @@ compare their scores as the same measurement. `data/example.jsonl` and
 
 ### Codex in the task sandbox
 
-`terminal_bench_science/codex` (`codex.yaml`) runs the Codex CLI inside each task sandbox
+`terminal_bench_science/resources_server` (`resources_server/codex.yaml`) runs the Codex CLI inside each task sandbox
 through [`codex_agent`](../../responses_api_agents/codex_agent/README.md), composed with the
 resources server and `single_agent_turn_legacy`, which seeds both, closes Codex before grading,
 then closes the resources session. The resources server lends the task sandbox through
@@ -444,13 +448,13 @@ needs `pathspec`, which Gym's own environment leaves out, so the script runs its
 resources server's environment, setting that up first as `gym env start` would:
 
 ```sh
-gym eval prepare --benchmark terminal_bench_science/codex \
+gym eval prepare --benchmark terminal_bench_science/resources_server \
   '+prepare_script_args.task_names=[mri-harmonization,eeg-erp-recovery]'
 ```
 
 ### Codex with DeepSeek V4.1 Flash
 
-`codex_deepseek_flash.yaml` is the run config for the leaderboard's DeepSeek V4.1 Flash / Codex /
+`resources_server/codex_deepseek_flash.yaml` is the run config for the leaderboard's DeepSeek V4.1 Flash / Codex /
 effort max row with a self-hosted model: Codex `0.154.0` with no model catalog, effort `max` and
 the full 8-hour budget. Sampling and output limits belong to the chat-completions server; Codex
 sends none.
@@ -485,7 +489,7 @@ file with `--config` and no `--model-type`:
 
 ```sh
 export POLICY_API_KEY=...  # any string if the server has no auth
-gym eval run --config benchmarks/terminal_bench_science/codex_deepseek_flash.yaml \
+gym eval run --config benchmarks/terminal_bench_science/resources_server/codex_deepseek_flash.yaml \
   --split benchmark --model-url http://SERVER_HOST:PORT/v1 \
   --output results/tbsci-deepseek/rollouts.jsonl --concurrency 8 ++default_host=GYM_HOST_IP
 ```
@@ -572,8 +576,9 @@ gym eval run --benchmark terminal_bench_science/miniswe_legacy_agent --split ben
   '++tbsci_verifier_image="REGISTRY/tbsci/{task}:tests-{digest}"'
 ```
 
-`gym eval prepare` writes the `/run` profile's identity rows with `prepare.py`. For Codex, use
-`--benchmark terminal_bench_science/codex` in both commands; its rows come from
+`gym eval prepare` writes the `/run` profile's identity rows with `prepare.py`. For Codex, the
+entry's default config, use `--benchmark terminal_bench_science/resources_server` in both
+commands; its rows come from
 `prepare_codex.py`, which runs itself in the resources server's environment when Gym's lacks
 `pathspec` (see [Codex in the task sandbox](#codex-in-the-task-sandbox)).
 

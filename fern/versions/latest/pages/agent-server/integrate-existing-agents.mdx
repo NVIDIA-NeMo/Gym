@@ -313,19 +313,19 @@ For where the harness runs and who cleans up, including borrowed and agent-owned
 
 ### Run Codex on Terminal-Bench-Science
 
-[Terminal-Bench-Science v0.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_science/README.md) ships a ready-made Codex profile, `terminal_bench_science/codex`, so you do not write the four files above. Unlike the Terminal Bench 2.1 adapters, its Resources Server is `terminal_bench_4`: it provisions each pinned task, lends the task sandbox to `codex_agent`, and grades in a separate offline verifier sandbox. The profile composes `single_agent_turn_legacy`, so it reads flat rows rather than a taskset. The profile is for evaluation. Training capture on this path is off by default (`token_id_capture`), as for other Codex runs.
+[Terminal-Bench-Science v0.1](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_science/README.md) ships a ready-made Codex profile, `terminal_bench_science/resources_server` (`resources_server/codex.yaml`), so you do not write the four files above. Unlike the Terminal Bench 2.1 adapters, its Resources Server is `terminal_bench_4`: it provisions each pinned task, lends the task sandbox to `codex_agent`, and grades in a separate offline verifier sandbox. The profile composes `single_agent_turn_legacy`, so it reads flat rows rather than a taskset. The profile is for evaluation. Training capture on this path is off by default (`token_id_capture`), as for other Codex runs.
 
 Before you run it:
 
 - **Build the task images.** Upstream publishes none. Build each task's agent and verifier image, push them to a registry that your sandbox deployment can pull from, and pass them as a `tbsci_task_images` map or as `tbsci_agent_image` and `tbsci_verifier_image` templates. See [Images](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_science/README.md#images).
-- **Prepare the rows.** Each row carries the task's official instruction, read from the pinned package after its hashes are checked. The check needs `pathspec`, which Gym's own environment leaves out, so `gym eval prepare --benchmark terminal_bench_science/codex` runs it in the Resources Server's environment and sets that environment up first if needed, as [the README shows](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_science/README.md#codex-in-the-task-sandbox).
+- **Prepare the rows.** Each row carries the task's official instruction, read from the pinned package after its hashes are checked. The check needs `pathspec`, which Gym's own environment leaves out, so `gym eval prepare --benchmark terminal_bench_science/resources_server` runs it in the Resources Server's environment and sets that environment up first if needed, as [the README shows](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/terminal_bench_science/README.md#codex-in-the-task-sandbox).
 - **Bind Gym to a reachable address.** Codex calls Gym's model server from inside the task sandbox, so pass `++default_host` with an address that the sandboxes can reach, as with `GYM_HOST` above.
 
-`codex_deepseek_flash.yaml` is the run configuration for the leaderboard's DeepSeek V4.1 Flash row, served by your own chat-completions server. Pass your images in a second `--config` file, here `tbsci-images.yaml`, that sets `tbsci_task_images`:
+`resources_server/codex_deepseek_flash.yaml` is the run configuration for the leaderboard's DeepSeek V4.1 Flash row, served by your own chat-completions server. Pass your images in a second `--config` file, here `tbsci-images.yaml`, that sets `tbsci_task_images`:
 
 ```bash
 export POLICY_API_KEY=...  # any string if the server has no auth
-gym eval run --config benchmarks/terminal_bench_science/codex_deepseek_flash.yaml \
+gym eval run --config benchmarks/terminal_bench_science/resources_server/codex_deepseek_flash.yaml \
   --config tbsci-images.yaml \
   --split benchmark --model-url http://SERVER_HOST:PORT/v1 \
   --output results/tbsci-deepseek/rollouts.jsonl --concurrency 8 \

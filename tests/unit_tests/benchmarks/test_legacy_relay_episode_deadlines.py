@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[3]
 UNBOUNDED_RELAYS = [
     # mini-SWE's own budget is 8 hours (`agent_timeout_sec`).
     (
-        "benchmarks/terminal_bench_science/miniswe_legacy_agent.yaml",
+        "benchmarks/terminal_bench_science/resources_server/miniswe_legacy_agent.yaml",
         "terminal_bench_science_miniswe_environment_server",
     ),
     ("benchmarks/terminal_bench_4/miniswe_legacy_agent.yaml", "terminal_bench_4_miniswe_environment_server"),

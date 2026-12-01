@@ -147,8 +147,8 @@ def test_example_rows_are_prepared_single_container_tasks_from_every_domain():
 
 def benchmark_config(**overrides):
     config = OmegaConf.merge(
-        OmegaConf.load(BENCHMARK_DIR / "resources.yaml"),
-        OmegaConf.load(BENCHMARK_DIR / "miniswe_legacy_agent.yaml"),
+        OmegaConf.load(BENCHMARK_DIR / "resources_server" / "resources.yaml"),
+        OmegaConf.load(BENCHMARK_DIR / "resources_server" / "miniswe_legacy_agent.yaml"),
         overrides,
     )
     del config["config_paths"]
@@ -928,7 +928,7 @@ def test_codex_rows_hand_off_only_once_and_only_without_pathspec(monkeypatch):
 
 
 def test_codex_profile_composes_borrowing_resources_codex_and_the_environment_server():
-    config = OmegaConf.load(BENCHMARK_DIR / "codex.yaml")
+    config = OmegaConf.load(BENCHMARK_DIR / "resources_server" / "codex.yaml")
     resources = config.terminal_bench_science_codex_resources_server.resources_servers.terminal_bench_4
     agent = config.terminal_bench_science_codex_agent.responses_api_agents.codex_agent
     environment = config.terminal_bench_science_codex.environment_servers.single_agent_turn_legacy
@@ -963,13 +963,13 @@ CODEX_VLLM_MODEL_OPTIONS = {
 
 
 def test_codex_deepseek_flash_config_matches_the_reference_codex_launch(monkeypatch):
-    run_config = OmegaConf.load(BENCHMARK_DIR / "codex_deepseek_flash.yaml")
+    run_config = OmegaConf.load(BENCHMARK_DIR / "resources_server" / "codex_deepseek_flash.yaml")
     assert list(run_config.config_paths) == [
-        "benchmarks/terminal_bench_science/codex.yaml",
+        "benchmarks/terminal_bench_science/resources_server/codex.yaml",
         "responses_api_models/vllm_model/configs/vllm_model.yaml",
     ]
     # A run config's own values win over the files it loads.
-    config = OmegaConf.merge(OmegaConf.load(BENCHMARK_DIR / "codex.yaml"), run_config)
+    config = OmegaConf.merge(OmegaConf.load(BENCHMARK_DIR / "resources_server" / "codex.yaml"), run_config)
     agent = OmegaConf.to_container(config.terminal_bench_science_codex_agent.responses_api_agents.codex_agent)
     resolved = OmegaConf.to_container(
         config.terminal_bench_science_codex_agent.responses_api_agents.codex_agent, resolve=True
@@ -986,7 +986,7 @@ def test_codex_deepseek_flash_config_matches_the_reference_codex_launch(monkeypa
     # Codex's own feature defaults, as a plain `codex exec` launch has them.
     assert agent["features"] == {"multi_agent": None, "code_mode": None}
     # vllm_model is the policy model server and turns Codex's requests into chat completions.
-    loaded = _load_run_config(BENCHMARK_DIR / "codex_deepseek_flash.yaml")
+    loaded = _load_run_config(BENCHMARK_DIR / "resources_server" / "codex_deepseek_flash.yaml")
     assert list(loaded.policy_model.responses_api_models) == ["vllm_model"]
     model = OmegaConf.to_container(loaded.policy_model.responses_api_models.vllm_model)
     assert (model["base_url"], model["model"]) == ("${policy_base_url}", "${policy_model_name}")
@@ -1009,7 +1009,7 @@ def _load_run_config(path: Path):
 
 
 def test_codex_profile_passes_codex_provider_retries_through():
-    config = _load_run_config(BENCHMARK_DIR / "codex.yaml")
+    config = _load_run_config(BENCHMARK_DIR / "resources_server" / "codex.yaml")
     path = "terminal_bench_science_codex_agent.responses_api_agents.codex_agent"
     keys = ("request_max_retries", "stream_max_retries", "stream_idle_timeout_ms")
     # Codex's own retry defaults and the CLI's 300-second idle timer, as in the reference runs.
