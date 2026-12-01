@@ -1686,6 +1686,16 @@ class TestAgentStage:
         assert response.failure is None, response.failure
         assert server.server_client.release_calls() == []
 
+    def test_a_policy_model_server_needs_one_worker(self, tmp_path, monkeypatch):
+        """A failed release is kept in one worker's memory, where a redelivery to another worker cannot see it."""
+        server, _, _, _ = make_server(tmp_path, monkeypatch, policy_model_server=POLICY_MODEL_SERVER)
+        without_release, _, _, _ = make_server(tmp_path, monkeypatch)
+
+        reason = server.multiple_workers_unsupported_reason()
+
+        assert reason is not None and "policy_model_server" in reason
+        assert without_release.multiple_workers_unsupported_reason() is None
+
     async def test_failed_episode_still_releases_the_policy_model_session(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch, policy_model_server=POLICY_MODEL_SERVER)
         server.server_client.fail_path = "/ng-rollout/r1/v1/responses"

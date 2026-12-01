@@ -598,6 +598,14 @@ class HarborEnvironmentServer(
             artifacts = results_root / (artifacts if artifacts is not None else "harbor/verifier")
         self._artifacts_dir = artifacts.resolve()
 
+    def multiple_workers_unsupported_reason(self) -> str | None:
+        reason = super().multiple_workers_unsupported_reason()
+        if reason is not None or self.config.policy_model_server is None:
+            return reason
+        # A redelivered episode key may reach another worker, which cannot see this worker's failed release of the
+        # same key; that release, retried later, would end the live run's endpoint binding.
+        return "policy_model_server keeps each episode's pending endpoint-binding release in one worker's memory"
+
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
         parent_lifespan = app.router.lifespan_context

@@ -89,6 +89,7 @@ under "Harbor image builds". The job-level `compose_overlay` and `compose_variab
 then releases its endpoint binding there, which `endpoint_selection: least_sessions` needs to balance rollouts across vLLM
 replicas (see "Balance rollouts by active sessions" in
 [`fern/versions/latest/pages/model-server/vllm.mdx`](../../fern/versions/latest/pages/model-server/vllm.mdx)).
+Setting it requires `num_workers: 1` on the Harbor server.
 
 ## Test it
 
