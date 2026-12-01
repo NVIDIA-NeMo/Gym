@@ -13,6 +13,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,10 +25,10 @@ from nemo_gym.server_runtime.attempt_sandbox import SandboxGroupSidecar, Sandbox
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_HOST_READY_PATH,
     ToolSidecarConfig,
-    tool_host_on_loopback,
+    ToolSidecarGrantError,
+    _reachable,
+    tool_sidecar_address,
     tool_sidecar_config_of,
-    tool_sidecar_reachable,
-    tool_sidecar_to_grant,
 )
 
 
@@ -96,8 +97,15 @@ def test_the_seed_declares_the_tool_sidecar_with_its_tools_port_as_the_one_port_
         ("http://localhost:8000", True),
     ],
 )
-def test_a_tool_host_on_the_agent_containers_own_loopback_is_recognized(url: str, on_loopback: bool) -> None:
-    assert tool_host_on_loopback(url) is on_loopback
+async def test_a_tool_host_on_the_agent_containers_own_loopback_is_never_granted(url: str, on_loopback: bool) -> None:
+    # The tool host answers its seed and state routes to loopback callers, which code in such an agent container is.
+    shell = _LocalShell(exit_code=0)
+    if on_loopback:
+        with pytest.raises(ToolSidecarGrantError, match="on its own loopback"):
+            await tool_sidecar_address(_group(_TOOLS), _AttemptGroup(shell, url), **_GRANT)
+        assert shell.commands == []
+    else:
+        assert await tool_sidecar_address(_group(_TOOLS), _AttemptGroup(shell, url), **_GRANT) == url
 
 
 def test_a_provider_that_runs_no_sidecar_or_cannot_close_its_egress_is_refused() -> None:
@@ -168,7 +176,7 @@ def tool_host_port() -> Any:
 async def test_the_probe_passes_once_the_tool_host_answers_from_the_agent_container(tool_host_port: int) -> None:
     shell = _LocalShell()
 
-    assert await tool_sidecar_reachable(shell, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
+    assert await _reachable(shell, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
     assert f"http://127.0.0.1:{tool_host_port}/_tool_sidecar/ready" in shell.commands[0]
 
 
@@ -179,13 +187,13 @@ async def test_a_tool_host_the_agent_container_cannot_reach_fails_the_probe() ->
         closed = probe.getsockname()[1]
 
     with pytest.raises(RuntimeError, match=f"cannot reach the tool sidecar at 127.0.0.1:{closed}"):
-        await tool_sidecar_reachable(_LocalShell(), "127.0.0.1", closed)  # type: ignore[arg-type]
+        await _reachable(_LocalShell(), "127.0.0.1", closed)  # type: ignore[arg-type]
 
 
 async def test_an_agent_image_without_python3_or_bash_is_not_checked_and_an_exec_error_fails() -> None:
-    assert await tool_sidecar_reachable(_LocalShell(exit_code=127), "tools", 8000) is False  # type: ignore[arg-type]
+    assert await _reachable(_LocalShell(exit_code=127), "tools", 8000) is False  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="tools:8000: timeout"):
-        await tool_sidecar_reachable(_LocalShell(error_type="timeout"), "tools", 8000)  # type: ignore[arg-type]
+        await _reachable(_LocalShell(error_type="timeout"), "tools", 8000)  # type: ignore[arg-type]
 
 
 class _UnconnectedGroups(_SidecarProvider):
@@ -234,12 +242,12 @@ async def test_the_agent_container_reaches_the_tool_host_with_python_and_ignores
 ) -> None:
     container = _AgentContainer(tmp_path / "bin", {"python3": sys.executable})
 
-    assert await tool_sidecar_reachable(container, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
+    assert await _reachable(container, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
     closed = _closed_port()
     with pytest.raises(
         RuntimeError, match=f"(?s)cannot reach the tool sidecar at 127.0.0.1:{closed}: .*Connection refused"
     ):
-        await tool_sidecar_reachable(container, "127.0.0.1", closed)  # type: ignore[arg-type]
+        await _reachable(container, "127.0.0.1", closed)  # type: ignore[arg-type]
 
 
 @needs_bash
@@ -248,28 +256,49 @@ async def test_an_agent_container_with_only_bash_checks_that_the_tool_hosts_port
 ) -> None:
     container = _AgentContainer(tmp_path / "bin", {"bash": "/bin/bash"})
 
-    assert await tool_sidecar_reachable(container, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
+    assert await _reachable(container, "127.0.0.1", tool_host_port) is True  # type: ignore[arg-type]
     closed = _closed_port()
     with pytest.raises(RuntimeError, match=f"cannot reach the tool sidecar at 127.0.0.1:{closed}"):
-        await tool_sidecar_reachable(container, "127.0.0.1", closed)  # type: ignore[arg-type]
+        await _reachable(container, "127.0.0.1", closed)  # type: ignore[arg-type]
 
 
 def _group(*sidecars: SandboxGroupSidecar) -> SandboxGroupSpec:
     return SandboxGroupSpec(sidecars=list(sidecars), prepare=True)
 
 
+class _AttemptGroup:
+    """The attempt's group as the grant sees it: the provider's address for the tool sidecar, and an agent container
+    that runs ``shell``'s commands."""
+
+    def __init__(self, shell: Any, url: str) -> None:
+        self._shell = shell
+        self._url = url
+
+    def sidecar(self, name: str) -> Any:
+        return SimpleNamespace(url=lambda port: self._url)
+
+    async def exec(self, command: str, *, cwd: str, timeout_s: float) -> SandboxExecResult:
+        return await self._shell.exec(command, cwd=cwd, timeout_s=timeout_s)
+
+
 _TOOLS = ToolSidecarConfig(image="python:3.13-slim").group_sidecar()
 
 
-_GRANT = {"resources_server": "ledger", "configured": True, "lent_to_agent": True, "transports": ["direct_http"]}
+_GRANT = {"resources_server": "ledger", "configured": True, "transports": ["direct_http"]}
 
 
-def test_the_agent_is_granted_the_one_sidecar_that_serves_tools() -> None:
+async def test_the_agent_is_granted_the_one_sidecar_that_serves_tools_once_it_answers() -> None:
     other = SandboxGroupSidecar(name="db", image="postgres:17")
-    assert tool_sidecar_to_grant(_group(other, _TOOLS), **_GRANT) == _TOOLS
+    shell = _LocalShell(exit_code=0)
+
+    granted = await tool_sidecar_address(_group(other, _TOOLS), _AttemptGroup(shell, "http://tools:8000"), **_GRANT)
+
+    assert granted == "http://tools:8000"
+    # The probe ran from the agent container, against the tools port.
+    assert "http://tools:8000/_tool_sidecar/ready" in shell.commands[0]
     # A Resources Server whose tools run in process declares no tool sidecar, and nothing is granted.
-    assert tool_sidecar_to_grant(_group(other), **_GRANT | {"configured": False}) is None
-    assert tool_sidecar_to_grant(None, **_GRANT | {"configured": False}) is None
+    assert await tool_sidecar_address(_group(other), None, **_GRANT | {"configured": False}) is None
+    assert await tool_sidecar_address(None, None, **_GRANT | {"configured": False}) is None
 
 
 @pytest.mark.parametrize(
@@ -281,12 +310,22 @@ def test_the_agent_is_granted_the_one_sidecar_that_serves_tools() -> None:
             {},
             "'ledger' declared 2 tool sidecars; an agent is granted one direct_http address",
         ),
-        (_group(_TOOLS), {"lent_to_agent": False}, "of an attempt sandbox group the agent does not borrow"),
         (_group(_TOOLS), {"transports": ["mcp"]}, "which this server grants over direct_http only"),
     ],
 )
-def test_a_tool_sidecar_that_cannot_be_granted_is_refused_with_why(
+async def test_a_tool_sidecar_that_cannot_be_granted_is_refused_with_why(
     group: SandboxGroupSpec | None, overrides: dict[str, Any], reason: str
 ) -> None:
-    with pytest.raises(ValueError, match=re.escape(reason)):
-        tool_sidecar_to_grant(group, **_GRANT | overrides)
+    with pytest.raises(ToolSidecarGrantError, match=re.escape(reason)):
+        await tool_sidecar_address(group, None, **_GRANT | overrides)
+
+
+async def test_an_agent_image_that_cannot_probe_is_refused_and_a_group_that_is_gone_is_retried() -> None:
+    # No retry gives the image python3 or bash, so the attempt fails for good.
+    with pytest.raises(ToolSidecarGrantError, match="neither python3 nor bash"):
+        await tool_sidecar_address(
+            _group(_TOOLS), _AttemptGroup(_LocalShell(exit_code=127), "http://tools:8000"), **_GRANT
+        )
+    # A group that stopped under the attempt is an infrastructure failure.
+    with pytest.raises(RuntimeError, match="sandbox group is gone"):
+        await tool_sidecar_address(_group(_TOOLS), None, **_GRANT)

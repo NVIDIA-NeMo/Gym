@@ -321,9 +321,8 @@ def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(monkeypatch):
     with TestClient(sidecar_tool.setup_webserver()) as sidecar, TestClient(host_server.setup_webserver()) as host:
         _post_seed(sidecar, sidecar_seed)
         seeded = _post_seed(host, _seed()).json()
-        # The seed declares the tool sidecar in the attempt's group, and the host runs no tool itself.
+        # The seed declares the tool sidecar in the attempt's group.
         assert seeded["sandbox_group"]["sidecars"][0]["name"] == "tools"
-        assert host.post("/api_search", json={"query": "salesforce"}).status_code == 409
         # The tool host signs sessions with the host's key, so the agent's calls carry the host's cookie.
         sidecar.cookies.clear()
         sidecar.cookies.update(dict(host.cookies))

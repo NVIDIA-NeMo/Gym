@@ -24,7 +24,6 @@ from typing import Any, ClassVar
 
 import aiohttp
 import pytest
-from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 from pydantic import ValidationError
@@ -343,8 +342,6 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
         }
         assert seeded["sandbox_group"]["prepare"] is True
         cookies = dict(host.cookies)
-        # No tool call falls back to the Resources host.
-        assert host.post("/pay", json={"value": 1}).status_code == 409
 
         await server.prepare_sandbox(_prepare())
 
@@ -634,17 +631,6 @@ async def test_tools_that_keep_no_state_import_nothing(simulated: SimpleNamespac
     assert await server.import_tool_state(SESSION, {"ignored": True}) is None
 
 
-async def test_a_server_whose_tools_run_in_process_has_no_state_to_import() -> None:
-    server = _server(_config().model_copy(update={"tool_sidecar": None}))
-
-    with pytest.raises(HTTPException) as refused:
-        await server.import_tool_sidecar_state(
-            _import_request(),  # type: ignore[arg-type]
-            ToolSidecarImportStateRequest(sandbox_access=_access()),
-        )
-    assert refused.value.status_code == 404
-
-
 def test_the_tool_hosts_runtime_holds_gyms_packages_and_the_servers_own() -> None:
     class _WithExtras(LedgerResourcesServer):
         tool_sidecar_requirements: ClassVar[tuple[str, ...]] = ("regex",)
@@ -786,29 +772,6 @@ async def test_a_closed_session_is_forgotten_by_the_verify_guard(scripted_tool_h
         )
         assert closed.status_code == 200, closed.text
     assert collected == set()
-
-
-class _LedgerWithALookup(LedgerResourcesServer):
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        app.get("/lookup")(self.lookup)
-        return app
-
-    async def lookup(self) -> dict[str, str]:
-        return {"found": "in process"}
-
-
-def test_no_tool_route_answers_on_the_resources_host_whatever_its_method() -> None:
-    server = _LedgerWithALookup(config=_config(), server_client=_server(_config()).server_client)
-    app = server.setup_webserver()
-    # As run_webserver does: the health routes are added after the server's own.
-    server.setup_liveness(app)
-    with TestClient(app) as host:
-        assert host.get("/lookup").status_code == 409
-        # The base's own routes, and the health checks a probe calls, still answer.
-        assert host.get("/reverify_mode").status_code == 200
-        for path in ("/", "/health", "/healthz", "/livez", "/readyz"):
-            assert host.get(path).status_code == 200, path
 
 
 class _StatefulWithoutStateHooks(ToolSidecarResources, SimpleResourcesServer):

@@ -8,7 +8,6 @@ import functools
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Literal
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from aiohttp import ClientConnectorError, ClientResponseError, ConnectionTimeoutError
@@ -83,6 +82,7 @@ from nemo_gym.server_runtime import (
     StepType,
     ToolAccess,
     ToolSidecarConfig,
+    ToolSidecarGrantError,
     ToolSidecarImportStateRequest,
     dependency_failure,
     handled_episode_failure,
@@ -90,10 +90,8 @@ from nemo_gym.server_runtime import (
     seed_rebinds_tool_accesses,
     seed_restarts,
     seed_verify_step_type,
-    tool_host_on_loopback,
+    tool_sidecar_address,
     tool_sidecar_config_of,
-    tool_sidecar_reachable,
-    tool_sidecar_to_grant,
 )
 from nemo_gym.trajectory import (
     NG_AGENT_OBSERVATIONS_KEY,
@@ -646,57 +644,24 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _grant_tool_sidecar(self, handles: "SessionHandles", seed: ResourcesSeedSessionResponse) -> None:
         """Grant the agent the Resources Server's tools in the sidecar its seed declared with a ``tools_port``, once
-        the agent container reaches the tool host there.
+        the agent container reaches the tool host there (``tool_sidecar_address``).
 
-        A Resources Server configured with a ``tool_sidecar`` whose seed declares none, or a tool sidecar the agent
-        does not borrow the group of, fails the attempt for good; a tool host the agent container cannot reach fails
-        it as an infrastructure failure. No tool call falls back to the Resources host.
+        A tool sidecar no retry can grant fails the attempt for good; a tool host the agent container cannot reach
+        fails it as an infrastructure failure. No tool call falls back to the Resources host.
         """
-        lent_to_agent = handles.attempt_sandbox is not None and handles.attempt_sandbox.lend_to_agent
+        attempt = handles.attempt_sandbox
         try:
-            sidecar = tool_sidecar_to_grant(
+            handles.tool_sidecar_url = await tool_sidecar_address(
                 seed.sandbox_group,
+                self.sandboxes.get(attempt.key) if attempt is not None else None,
                 resources_server=self.config.resources_server.name,
                 configured=self.tool_sidecar is not None,
-                lent_to_agent=lent_to_agent,
                 transports=self.config.resources_tool_transports,
             )
-        except ValueError as refusal:
+        except ToolSidecarGrantError as refusal:
             raise self._failure(stage="seed", failure_reason=str(refusal), terminal=True) from refusal
-        if sidecar is None:
-            return
-        try:
-            sandbox = self.sandboxes.get(handles.attempt_sandbox.key)
-            if sandbox is None:
-                raise RuntimeError("the attempt's sandbox group is gone before its tool sidecar was checked")
-            # The address the agent container reaches the tool port at, as the provider gives it.
-            url = sandbox.sidecar(sidecar.name).url(sidecar.tools_port)
         except Exception as error:
             raise dependency_failure(error, stage="seed", terminal=False, name_error_type=True) from error
-        if tool_host_on_loopback(url):
-            raise self._failure(
-                stage="seed",
-                failure_reason=(
-                    f"the agent container reaches the tool sidecar {sidecar.name!r} on its own loopback ({url}), so "
-                    "code in it could seed the tool host and read its state; the provider must give each sidecar "
-                    "its own address"
-                ),
-                terminal=True,
-            )
-        try:
-            checked = await tool_sidecar_reachable(sandbox, urlsplit(url).hostname or "", sidecar.tools_port)
-        except Exception as error:
-            raise dependency_failure(error, stage="seed", terminal=False, name_error_type=True) from error
-        if not checked:
-            raise self._failure(
-                stage="seed",
-                failure_reason=(
-                    f"the agent container has neither python3 nor bash to check that it reaches the tool sidecar at "
-                    f"{url}; the agent is granted no tools it was not checked to reach"
-                ),
-                terminal=True,
-            )
-        handles.tool_sidecar_url = url
 
     async def _import_tool_sidecar_state(self, handles: "SessionHandles", access: SandboxAccess) -> None:
         """Have the Resources Server copy the session's tool state out of the sidecar, before ``/verify`` grades it."""

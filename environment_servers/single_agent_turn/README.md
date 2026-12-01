@@ -121,8 +121,8 @@ that runs sidecars; startup refuses anything else. Since the tools run in the gr
 good; a tool host that does not start, cannot be reached from the agent container, or whose state cannot be copied
 fails it as a retryable infrastructure failure. No tool call falls back to the Resources host.
 
-The Resources Server refuses every tool call itself (HTTP 409), and the tool host answers its seed and state routes
-only from inside the sidecar. Code in the agent container can still reach the sidecar's other ports, such as the
+The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
+inside the sidecar. Code in the agent container can still reach the sidecar's other ports, such as the
 provider's exec daemon on OpenSandbox, so a tool sidecar holds no secret: a config that would copy a credential there is
 refused, and a server keeps what only grading reads out of the tool host's seed (`tool_host_task_data`). For the same
 reason, until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an
