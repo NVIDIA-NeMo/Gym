@@ -293,12 +293,12 @@ def _replay_refusal(
         has_unclassified_execution_failure,
         is_infrastructure_agent_timeout,
         keeps_partial_response,
-        retries_verifier_deadline,
+        retries_verifier_timeout,
     )
 
     # An agent timeout whose window held a server-side fault kept no answer or grade of the model's: it runs again.
     infrastructure = is_infrastructure_agent_timeout(row, classification=classification)
-    verifier_retry = retries_verifier_deadline(row)
+    verifier_retry = retries_verifier_timeout(row)
     if (
         not infrastructure
         and not verifier_retry

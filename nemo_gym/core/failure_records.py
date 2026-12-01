@@ -34,7 +34,7 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nemo_gym.core.failure_kinds import FailureStage, require_failure_kind, validate_failure_kind
+from nemo_gym.core.failure_kinds import VERIFIER_TIMEOUT, FailureStage, require_failure_kind, validate_failure_kind
 
 
 class FailureBoundary(StrEnum):
@@ -147,6 +147,16 @@ class FailureEvent(BaseModel):
     details: FailureDetails | None = None
     foreign_error: SdkErrorDetails | None = None
     cause_id: str | None = Field(default=None, max_length=128)
+
+    @property
+    def is_verifier_timeout(self) -> bool:
+        """A verifier's own timeout signal. An episode failure forwarding it is a separate event."""
+        return (
+            self.failure_kind == VERIFIER_TIMEOUT
+            and self.stage == "verification"
+            and self.operation == "verify"
+            and self.boundary in (FailureBoundary.ENVIRONMENT, FailureBoundary.RESOURCES_SERVER)
+        )
 
     @field_validator("details", mode="before")
     @classmethod

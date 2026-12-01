@@ -95,9 +95,10 @@ def section(*rows: dict) -> dict:
 
 class TestEvidence:
     def test_shared_verifier_deadline_counts_once_across_rows_and_retries(self) -> None:
-        kind = "deepswe:test_deadline"
+        kind = "verifier_timeout"
         observed = {
             "event_id": "first",
+            "deadline": {"enforcer": "test", "limit": "verifier_timeout_s", "evidence": "internal"},
             "boundary": "resources_server",
             "operation": "verify",
             "stage": "verification",

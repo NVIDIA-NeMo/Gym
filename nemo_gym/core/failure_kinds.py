@@ -113,6 +113,8 @@ ENVIRONMENT_PROTOCOL_VIOLATION = "environment_protocol_violation"
 JUDGE_FAILED = "judge_failed"
 JUDGE_UNPARSEABLE = "judge_unparseable"
 VERIFIER_ERROR = "verifier_error"
+# The verification boundary confirmed expiry of its own deadline.
+VERIFIER_TIMEOUT = "verifier_timeout"
 # Verification was skipped by configuration (a smoke mode): a masked result of this kind is complete and is never
 # re-judged or rerun; the run is UNVERIFIED by construction.
 JUDGE_SKIPPED = "judge_skipped"
@@ -244,6 +246,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         JUDGE_FAILED,
         JUDGE_UNPARSEABLE,
         VERIFIER_ERROR,
+        VERIFIER_TIMEOUT,
         JUDGE_SKIPPED,
         *PROVIDER_FAILURE_KINDS,
         SESSION_LOST,

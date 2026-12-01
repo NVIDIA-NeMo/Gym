@@ -1042,7 +1042,7 @@ def test_review_same_eligible_failure_retries_or_stops_ungraded_by_configuration
 @pytest.mark.parametrize("kind_field", ["failure_kind", "_ng_failure_kind"])
 @pytest.mark.parametrize("action,expected", [("retry", RecoveryAction.RESUBMIT), ("fail", RecoveryAction.STOP)])
 def test_replay_of_a_partial_answer_requires_verifier_deadline_retry(tmp_path, kind_field, action, expected):
-    kind = "deepswe:test_deadline"
+    kind = "verifier_timeout"
     event = {
         "event_id": "deadline",
         "boundary": "resources_server",

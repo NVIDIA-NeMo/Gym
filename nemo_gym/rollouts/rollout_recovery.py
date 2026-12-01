@@ -75,7 +75,7 @@ from nemo_gym.utils.path_utils import (
 )
 
 
-def retries_verifier_deadline(row: Mapping[str, Any]) -> bool:
+def retries_verifier_timeout(row: Mapping[str, Any]) -> bool:
     """An explicit retry decision for an ungraded deadline in the selected failure chain."""
     if (
         row.get("failure_outcome_action") != "retry"
@@ -89,7 +89,7 @@ def retries_verifier_deadline(row: Mapping[str, Any]) -> bool:
     selected = report.failure_id
     while selected is not None:
         event = report.events[selected]
-        if event.stage == "verification" and event.boundary == "resources_server" and event.deadline is not None:
+        if event.is_verifier_timeout:
             return event.failure_kind == (row.get("failure_kind") or row.get("_ng_failure_kind"))
         selected = event.cause_id
     return False

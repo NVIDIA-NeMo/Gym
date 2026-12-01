@@ -22,6 +22,7 @@ from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
     SESSION_LOST,
     VERIFIER_ERROR,
+    VERIFIER_TIMEOUT,
     EpisodeId,
     FailureBoundary,
     FailureClass,
@@ -44,7 +45,6 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from resources_servers.deepswe.app import (
-    TEST_DEADLINE,
     DeepSWEResourcesServer,
     DeepSWEResourcesServerConfig,
     DeepSWESeedSessionRequest,
@@ -1330,12 +1330,12 @@ def _assert_deadline_observed(response: DeepSWEVerifyResponse, log, server: Deep
     """The same deadline evidence is recorded whichever action the policy selects."""
     limit = server._task_store.get("example-task").config.verifier.timeout_sec
     assert response.reward == 0.0
-    assert response.failure_kind == TEST_DEADLINE
+    assert response.failure_kind == VERIFIER_TIMEOUT
     assert response.failure_reason == f"Tests did not finish within {limit:g}s on the model's patch"
     assert response.verifier_timeout_s == limit
     assert response.verification_attempts == 1 and response.inconclusive_attempts == []
     assert [(event.failure_kind, event.stage) for event in log.report.events.values()] == [
-        (TEST_DEADLINE, "verification")
+        (VERIFIER_TIMEOUT, "verification")
     ]
 
 
@@ -1356,7 +1356,7 @@ async def test_a_model_patch_that_hangs_the_tests_is_a_counted_zero_by_default(
     # from its JSON, as the collection does: these are the facts the accounting counts as a scored zero.
     row = json.loads(response.model_dump_json())
     assert is_policy_counted_zero(row) and applied_failure_class(row) == FailureClass.MODEL
-    assert row["failure_kind"] == TEST_DEADLINE and row["evaluation_completed"] is True
+    assert row["failure_kind"] == VERIFIER_TIMEOUT and row["evaluation_completed"] is True
     assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "model")
     assert row["mask_sample"] is False and row["reward"] == 0.0 and row.get("_ng_failure_class") is None
 
@@ -1391,9 +1391,9 @@ async def test_an_explicit_fail_for_the_stage_leaves_a_test_deadline_ungraded(
     [
         ({"default_action": "retry"}, "count_as_zero"),  # the shared default; a deadline is never run again
         ({"by_failure_class": {"model": "retry"}}, "count_as_zero"),
-        ({"default_action": "fail", "by_failure_kind": {TEST_DEADLINE: "count_as_zero"}}, "count_as_zero"),
-        ({"by_failure_kind": {TEST_DEADLINE: "fail"}}, "fail"),
-        ({"default_action": "retry", "by_failure_kind": {TEST_DEADLINE: "fail"}}, "fail"),
+        ({"default_action": "fail", "by_failure_kind": {VERIFIER_TIMEOUT: "count_as_zero"}}, "count_as_zero"),
+        ({"by_failure_kind": {VERIFIER_TIMEOUT: "fail"}}, "fail"),
+        ({"default_action": "retry", "by_failure_kind": {VERIFIER_TIMEOUT: "fail"}}, "fail"),
     ],
     ids=["default-retry", "model-class-retry", "kind-rule-beats-fail", "kind-rule-fail", "kind-rule-beats-retry"],
 )
@@ -1413,7 +1413,7 @@ async def test_the_deadlines_own_rule_and_an_explicit_fail_decide_over_the_bound
 async def test_deadline_retry_uses_the_same_patch_and_preserves_every_attempt(task_assets, monkeypatch, recovers):
     deadline = VerifierResult(evaluation_completed=True, reward=0, verifier_timeout_s=1, verifier_exit_code=124)
     second = VerifierResult(evaluation_completed=True, reward=1) if recovers else deadline
-    policy = _config(task_assets, verification_policy={"by_failure_kind": {TEST_DEADLINE: "retry"}}).outcome_policy
+    policy = _config(task_assets, verification_policy={"by_failure_kind": {VERIFIER_TIMEOUT: "retry"}}).outcome_policy
     server, sandboxes = _rollout_server(
         task_assets,
         monkeypatch,
@@ -1445,7 +1445,7 @@ def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(ta
     built = DeepSWEResourcesServerConfig(**config)
 
     decision = choose_stage_outcome(
-        failure_kind=TEST_DEADLINE, http_status=None, stage="verification", config=built.outcome_policy
+        failure_kind=VERIFIER_TIMEOUT, http_status=None, stage="verification", config=built.outcome_policy
     )
     assert (decision.action, decision.attribution) == (OutcomeAction.COUNT_AS_ZERO, FailureClass.MODEL)
     # The stage's other rules keep the shared defaults for inconclusive attempts.
@@ -1458,7 +1458,7 @@ def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(ta
 @pytest.mark.parametrize(
     "policy,message",
     [
-        ({"by_failure_kind": {TEST_DEADLINE: "verify"}}, "supports only count_as_zero, fail, retry"),
+        ({"by_failure_kind": {VERIFIER_TIMEOUT: "verify"}}, "supports only count_as_zero, fail, retry"),
         ({"by_failure_kind": {"verifier_error": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"by_failure_class": {"model": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"default_action": "count_as_zero"}, "verification policy supports only fail, retry"),
@@ -1471,11 +1471,11 @@ def test_a_verification_policy_rejects_unsupported_actions(task_assets: Path, po
 
 def test_the_deadline_is_classified_as_the_models_and_a_classification_override_keeps_that(task_assets: Path) -> None:
     kinds = _config(task_assets).outcome_policy.classification.by_stage["verification"].by_failure_kind
-    assert kinds == {TEST_DEADLINE: FailureClass.MODEL}
+    assert kinds == {VERIFIER_TIMEOUT: FailureClass.MODEL}
     other = _config(
         task_assets, classification={"by_stage": {"verification": {"by_failure_kind": {"custom:kind": "model"}}}}
     ).outcome_policy.classification.by_stage["verification"]
-    assert other.by_failure_kind == {TEST_DEADLINE: FailureClass.MODEL, "custom:kind": FailureClass.MODEL}
+    assert other.by_failure_kind == {VERIFIER_TIMEOUT: FailureClass.MODEL, "custom:kind": FailureClass.MODEL}
 
 
 @pytest.mark.parametrize("status", [(1, None), (124, "timeout"), (2, None)])

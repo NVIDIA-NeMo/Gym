@@ -14,7 +14,7 @@ from uuid import uuid4
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, field_validator
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -55,6 +55,8 @@ from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
+    VERIFIER_TIMEOUT,
+    DeadlineDetails,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
@@ -63,7 +65,10 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NgFailureEvent,
     RequestFailureLog,
+    StageOutcomePolicyConfig,
     accumulate_response_usage,
+    choose_stage_outcome,
+    failure_report_for,
     model_sampling_path_segment,
     observe_scored_despite_failure,
     rebuild_failure,
@@ -167,6 +172,10 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
+    verifier_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    verifier_retries: int = Field(default=1, ge=0)
+    outcome_policy: StageOutcomePolicyConfig = Field(default_factory=StageOutcomePolicyConfig)
+
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
     # Resources servers, such as a search server, whose MCP tools every episode grants the agent besides its own
     # Resources server's. Unset, the bound agent's own `tool_servers`, so an agent moved off the legacy_agent relay
@@ -202,6 +211,18 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
             "through one tool's call"
         ),
     )
+
+    @field_validator("outcome_policy")
+    @classmethod
+    def validate_verifier_timeout_action(cls, policy: StageOutcomePolicyConfig) -> StageOutcomePolicyConfig:
+        if (
+            choose_stage_outcome(
+                failure_kind=VERIFIER_TIMEOUT, http_status=None, stage="verification", config=policy
+            ).action
+            == OutcomeAction.VERIFY
+        ):
+            raise ValueError("verifier_timeout supports retry, fail or count_as_zero")
+        return policy
 
 
 class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequest, SingleAgentTurnResponse]):
@@ -601,7 +622,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         )
         return SingleAgentTurnResponse(
             episode_id=request.episode_id,
-            failure_report=final_zero_report,
+            failure_report=final_zero_report or verification.failure_report,
             task_id=request.task.task_id,
             result=verification.model_copy(
                 update={NG_AGENT_OBSERVATIONS_KEY: observations, NG_TRAJECTORY_KEY: trajectory}
@@ -1145,79 +1166,132 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         observations: AgentObservationBundle | None,
         trajectory: TrajectoryRecord | None = None,
     ) -> SingleAgentTurnResult:
-        verifier_invocations = None
-        try:
-            verify_http_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/verify",
-                # The session cookie identifies the episode.
-                json=self._verify_body(request, agent_response)
-                | verification_failure_fields(agent_response)
-                | (
-                    {"ng_trajectory": trajectory.model_dump(mode="json")}
-                    if self.config.forward_agent_evidence and trajectory is not None
-                    else {}
-                )
-                | (
-                    {"ng_agent_observations": observations.model_dump(mode="json")}
-                    if self.config.forward_agent_evidence and observations is not None
-                    else {}
-                ),
-                cookies=handles.resources_cookies,
-                # Final cleanup closes the session, so the Resources Server keeps tracking it until then.
-                headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"},
-            )
-            # Read returned evidence before raising on an HTTP failure. A non-JSON
-            # error body still follows the original HTTP-error handling path.
-            try:
-                payload = await get_response_json(verify_http_response)
-                if isinstance(payload, dict) and payload.get(NG_VERIFIER_INVOCATIONS_KEY):
-                    verifier_invocations = [
-                        VerifierInvocation.model_validate(value) for value in payload[NG_VERIFIER_INVOCATIONS_KEY]
-                    ]
-            except (ValueError, TypeError):
-                await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
-                raise
-            await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
-            result = SingleAgentTurnResult.model_validate(payload)
-        except Exception as error:
-            raise dependency_failure(
-                error,
+        retries = self.config.verifier_retries if handles.resources_verify_step_type == "replay" else 0
+        history = RequestFailureLog()
+        while True:
+            result = await self._request_verification(request, handles, agent_response, observations, trajectory)
+            report = result.failure_report or FailureReport()
+            if history.report.events or history.report.omitted:
+                report = report.merged(history.report)
+                result = result.model_copy(update={"failure_report": report})
+            cause = rebuild_failure(report)
+            if cause is None or not cause.event.is_verifier_timeout:
+                return result
+            if (log := RequestFailureLog.current()) is not None:
+                log.add(report)
+            decision = choose_stage_outcome(
+                failure_kind=VERIFIER_TIMEOUT,
+                http_status=None,
                 stage="verification",
+                config=self.config.outcome_policy,
+            )
+            if decision.action == OutcomeAction.RETRY and retries:
+                history.add(report)
+                retries -= 1
+                continue
+            if decision.action == OutcomeAction.COUNT_AS_ZERO:
+                return result.with_timeout_zero(decision)
+            failure = self._failure(
+                stage="verification",
+                failure_kind=VERIFIER_TIMEOUT,
+                failure_reason=cause.failure_reason,
+                terminal=decision.action == OutcomeAction.FAIL,
                 partial_response=agent_response,
                 agent_observations=observations,
                 trajectory=trajectory,
-                verifier_invocations=verifier_invocations,
-            ) from error
+                verifier_invocations=result.ng_verifier_invocations,
+            )
+            failure.episode_evidence.update(
+                failure_outcome_action=decision.action,
+                failure_outcome_attribution=decision.attribution,
+            )
+            raise failure from cause
 
-        # A verifier may exhaust its own retries and ask collection to run a fresh episode.
-        # Require its applied decision and selected verification failure before routing the episode.
-        if (
-            result.failure_outcome_action == OutcomeAction.RETRY
-            and result.mask_sample
-            and payload.get("evaluation_completed") is False
-        ):
-            cause = rebuild_failure(FailureReportRow.report(payload))
-            if (
-                cause
-                and cause.boundary == FailureBoundary.RESOURCES_SERVER
-                and cause.deadline is not None
-                and cause.stage == "verification"
-                and cause.failure_kind == result.failure_kind
-            ):
-                failure = self._failure(
+    async def _request_verification(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        agent_response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        trajectory: TrajectoryRecord | None,
+    ) -> SingleAgentTurnResult:
+        verifier_invocations = None
+        limit = self.config.verifier_timeout_seconds
+        timer = asyncio.timeout(limit)
+        try:
+            async with timer:
+                verify_http_response = await self.server_client.post(
+                    server_name=self.config.resources_server.name,
+                    url_path="/verify",
+                    # The session cookie identifies the episode.
+                    json=self._verify_body(request, agent_response)
+                    | verification_failure_fields(agent_response)
+                    | (
+                        {"ng_trajectory": trajectory.model_dump(mode="json")}
+                        if self.config.forward_agent_evidence and trajectory is not None
+                        else {}
+                    )
+                    | (
+                        {"ng_agent_observations": observations.model_dump(mode="json")}
+                        if self.config.forward_agent_evidence and observations is not None
+                        else {}
+                    ),
+                    cookies=handles.resources_cookies,
+                    # Final cleanup closes the session, so the Resources Server keeps tracking it until then.
+                    headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"},
+                )
+                # Read returned evidence before raising on an HTTP failure. A non-JSON
+                # error body still follows the original HTTP-error handling path.
+                try:
+                    payload = await get_response_json(verify_http_response)
+                    if isinstance(payload, dict) and payload.get(NG_VERIFIER_INVOCATIONS_KEY):
+                        verifier_invocations = [
+                            VerifierInvocation.model_validate(value) for value in payload[NG_VERIFIER_INVOCATIONS_KEY]
+                        ]
+                except (ValueError, TypeError):
+                    await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
+                    raise
+                await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
+                return SingleAgentTurnResult.model_validate(payload)
+        except Exception as error:
+            if isinstance(error, TimeoutError) and timer.expired():
+                cause = NgFailureEvent(
+                    boundary=FailureBoundary.ENVIRONMENT,
                     stage="verification",
-                    failure_kind=cause.failure_kind,
-                    failure_reason=cause.failure_reason,
-                    terminal=False,
+                    operation="verify",
+                    failure_kind=VERIFIER_TIMEOUT,
+                    failure_reason=f"Verification exceeded the environment server limit of {limit:g}s",
+                    deadline=DeadlineDetails(
+                        limit="verifier_timeout_seconds",
+                        enforcer=self.config.name,
+                        evidence="internal",
+                        configured_s=limit,
+                    ),
+                )
+            elif isinstance(error, NgFailureEvent) and error.event.is_verifier_timeout:
+                cause = error
+            else:
+                raise dependency_failure(
+                    error,
+                    stage="verification",
                     partial_response=agent_response,
                     agent_observations=observations,
                     trajectory=trajectory,
                     verifier_invocations=verifier_invocations,
-                )
-                failure.episode_evidence["failure_outcome_action"] = "retry"
-                raise failure from cause
-        return result
+                ) from error
+            return SingleAgentTurnResult.model_validate(
+                self._verify_body(request, agent_response)
+                | {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "failure_kind": VERIFIER_TIMEOUT,
+                    "failure_reason": cause.failure_reason,
+                    "failure_report": failure_report_for(cause),
+                    "failure_outcome_action": None,
+                    "failure_outcome_attribution": None,
+                    "ng_verifier_invocations": verifier_invocations or [],
+                }
+            )
 
     @staticmethod
     def _verify_body(request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:

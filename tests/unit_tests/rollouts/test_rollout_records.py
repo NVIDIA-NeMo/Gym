@@ -187,7 +187,7 @@ def test_a_counted_zero_that_carries_its_failure_facts_is_still_a_scored_zero_in
     exactly as one that carries only the decision: a reward 0 in the successful set, never masked or retried."""
     output, manifest, rows = run
     deadline_row = {
-        "failure_kind": "deepswe:test_deadline",
+        "failure_kind": "verifier_timeout",
         "failure_reason": "Tests did not finish within 600s on the model's patch",
         "failure_outcome_action": "count_as_zero",
         "failure_outcome_attribution": "model",
@@ -206,7 +206,7 @@ def test_a_counted_zero_that_carries_its_failure_facts_is_still_a_scored_zero_in
     report = recovered.coverage()
     assert (report["successful"], report["failed"], report["masked"], report["failed_final"]) == (5, 0, 0, 0)
     assert (report["final_zeros"], report["counted_zeros_in_successful"]) == (0, 1)
-    assert report["counted_zero_kinds"] == {"deepswe:test_deadline": 1}
+    assert report["counted_zero_kinds"] == {"verifier_timeout": 1}
     assert recovered.pending(3) == [] and len(recovered.selected("success")) == 5
     assert report["complete"] and report["completion_fraction"] == 1.0
 

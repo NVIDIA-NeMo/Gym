@@ -26,7 +26,7 @@ from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
 
 CHECK_REGISTRY: tuple[CheckSpec, ...] = (
     CheckSpec(
-        id="rollout_verifier_deadline_exhausted",
+        id="rollout_verifier_timeout_exhausted",
         evaluation_scope=CheckScope.ROLLOUT,
         subject=CheckSubject.ROLLOUT,
         reads=frozenset({CheckInput.RUN_ACCOUNTING}),

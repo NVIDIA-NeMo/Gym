@@ -285,15 +285,8 @@ def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list
         selected = report.events[selected].cause_id
     for event in report.events.values():
         deadline = event.deadline
-        if deadline is None and (
-            event.failure_kind == "deepswe:test_deadline"
-            and event.boundary == "resources_server"
-            and event.stage == "verification"
-            and event.operation == "verify"
-        ):
-            # Keep this mapping while health supports rows written before DeadlineDetails. DeepSWE already
-            # confirmed the in-sandbox deadline at the producer in those runs.
-            deadline = DeadlineDetails(limit="verifier_timeout_s", enforcer="deepswe", evidence="internal")
+        if deadline is None and event.is_verifier_timeout:
+            deadline = DeadlineDetails(enforcer=event.boundary.value, evidence="internal")
         if deadline is None:
             continue
         observed = TimeoutEvent(event_id=event.event_id, **deadline.model_dump())

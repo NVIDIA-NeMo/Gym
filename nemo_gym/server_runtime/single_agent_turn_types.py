@@ -9,7 +9,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse
-from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.failure_kinds import VERIFIER_TIMEOUT, FailureClass
+from nemo_gym.core.failure_records import EpisodeFailure, FailureReport
+from nemo_gym.core.failure_transport import FailureReportRow
+from nemo_gym.core.outcome_policy import OutcomeDecision
 from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME, AgentContext
 from nemo_gym.server_runtime.base_resources_server import BaseVerifyResponse
@@ -98,16 +101,44 @@ class SingleAgentTurnResult(BaseVerifyResponse):
 
     model_config = ConfigDict(extra="allow")
 
+    failure_report: FailureReport | None = Field(default=None, exclude_if=lambda value: value is None)
     ng_agent_observations: AgentObservationBundle | None = None
     # The harness's own turns from its session close. Rollout collection takes them over rebuilding turns from
     # the captured model calls; absent, the key stays out of the result as before.
     ng_trajectory: TrajectoryRecord | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    def with_timeout_zero(self, decision: OutcomeDecision) -> "SingleAgentTurnResult":
+        # The resources server can supply failure-sidecar fields for direct callers. Collection owns those
+        # fields on an episode row. The episode forwards the selected failure report beside this graded result.
+        fields = self.model_dump(
+            exclude={
+                *FailureReportRow.KEYS,
+                "_ng_failure_class",
+                "_ng_failure_stage",
+                "_ng_failure_terminal",
+                "_ng_failure_counts_as_zero",
+            }
+        )
+        return type(self).model_validate(
+            fields
+            | {
+                "reward": 0.0,
+                "mask_sample": False,
+                "evaluation_completed": True,
+                "failure_kind": VERIFIER_TIMEOUT,
+                "failure_outcome_action": decision.action,
+                "failure_outcome_attribution": decision.attribution,
+            }
+        )
+
 
 class SingleAgentTurnFailure(EpisodeFailure):
     """Extend the shared failure with any usable agent response and agent evidence for diagnostics."""
 
-    failure_outcome_action: Literal["retry"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    failure_outcome_attribution: FailureClass | None = Field(default=None, exclude_if=lambda value: value is None)
+    failure_outcome_action: Literal["retry", "fail"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     partial_response: NeMoGymResponse | None = None
     agent_observations: AgentObservationBundle | None = None
     # The harness's own turns from its session close, when the run failed after taking some: rollout collection

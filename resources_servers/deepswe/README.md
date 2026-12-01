@@ -35,11 +35,11 @@ malformed verdict, a provider timeout and a conclusive result are not run again,
 script stays an inconclusive, masked result after the bound as before.
 
 Tests that GNU `timeout` stops at the task's limit (`verifier.timeout_sec`) inside the verifier sandbox on the model's
-patch are a confirmed deadline: the failure kind `deepswe:test_deadline`, classified as the model's, at the
+patch are a confirmed deadline: the failure kind `verifier_timeout`, classified as the model's, at the
 `verification` stage. This server's default for that kind is `count_as_zero`, so the patch scores 0
 (`verifier_timeout_s` records the limit). The default gives way to what the deployment writes: an explicit
 `outcome_policy.by_stage.verification.default_action: fail` (or `by_failure_class.model: fail`) leaves the deadline
-ungraded and masked. Setting `by_failure_kind: {"deepswe:test_deadline": "retry"}` in the verification policy
+ungraded and masked. Setting `by_failure_kind: {"verifier_timeout": "retry"}` in the verification policy
 retests the same collected patch on a fresh sandbox within the verifier attempt budget. If every attempt reaches
 the deadline, collection can run a fresh episode within its own rollout budget. Each deadline remains observable.
 An explicit kind rule can also select `count_as_zero` or `fail`. A `retry` as the stage's default

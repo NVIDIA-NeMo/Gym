@@ -57,7 +57,7 @@ from nemo_gym.rollouts.health.checks import (
     _transcript_tokens,
     normalize_ignored_checks,
 )
-from nemo_gym.rollouts.health.timeouts import classify_timeout, read_rollout_timing, summarize_timeouts
+from nemo_gym.rollouts.health.timeouts import read_rollout_timing, summarize_timeouts
 from nemo_gym.rollouts.health.types import (
     CALL_BINDING_INPUTS,
     ROLLOUT_ID_KEY,
@@ -78,7 +78,7 @@ from nemo_gym.rollouts.health.types import (
     _WorkerInput,
 )
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, resolve_rollout_path
-from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for
+from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for, retries_verifier_timeout
 from nemo_gym.rollouts.rollout_store import RolloutStore, logical_rollout_id
 from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
@@ -1127,7 +1127,7 @@ def run_health_checks(
     summary = _reduce(digests, ignored)
     run = summary["run"]
     artifacts = run["artifacts"]
-    deadline_check = "rollout_verifier_deadline_exhausted"
+    deadline_check = "rollout_verifier_timeout_exhausted"
     deadline_coverage = artifacts["coverage"][deadline_check]
     failed_rows = []
     for source_index, path in enumerate(paths):
@@ -1141,7 +1141,7 @@ def run_health_checks(
                 deadline_coverage["ignored"] += 1
                 continue
             deadline_coverage["evaluated"] += 1
-            if history.retry_budget_exhausted(row) and classify_timeout(row):
+            if history.retry_budget_exhausted(row) and retries_verifier_timeout(row):
                 rollout_id = logical_rollout_id(row)
                 task, rollout = row.get(TASK_INDEX_KEY, rollout_id), row.get(ROLLOUT_INDEX_KEY, 0)
                 finding = Finding(

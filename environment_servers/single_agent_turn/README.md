@@ -10,6 +10,34 @@ Other interaction patterns should define their own task input, episode result, a
 
 `/verify` receives the Resources Server's own flat verify body, the same one an Agent's `/run` sends: the task's `task_data` fields, `responses_create_params`, and the agent's `response`. The request carries the Resources session cookie from seeding, which identifies the episode, so an existing Resources Server verifies these episodes without changes. The verify response becomes the episode result, with the agent's session observations added as `ng_agent_observations`.
 
+### Verifier timeouts
+
+`verifier_timeout_seconds` sets a wall-clock limit on each complete `/verify` call for any bound resources server.
+The limit is disabled by default. When it expires, the environment records `verifier_timeout` at the verification
+stage. A resources server can also report its own confirmed timeout by selecting its `verifier_timeout` event
+(operation `verify`, stage `verification`) in its `failure_report`. Observations from a recovered attempt do not
+select a timeout. Transport, provider and episode deadlines keep their own causes.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    verifier_timeout_seconds: 120
+    verifier_retries: 1
+    outcome_policy:
+      by_stage:
+        verification:
+          by_failure_kind:
+            verifier_timeout: retry
+```
+
+With `retry`, the environment retries the same answer up to `verifier_retries` additional times (default one)
+when the resources server declares verification replayable at session seed. Other verifiers proceed directly
+to a fresh rollout attempt. Collection uses its existing rollout attempt budget. An exhausted timeout gets
+one unhealthy verdict. Each firing remains visible even when a later attempt succeeds.
+
+Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment applies the same verification policy (default `retry`)
+whether its own timer fires or the resources server reports the selected timeout.
+
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
 
 ```yaml

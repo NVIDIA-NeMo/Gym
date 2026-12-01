@@ -62,7 +62,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     masked_kept_answer_kind,
     matches_failure_class,
     observed_elapsed,
-    retries_verifier_deadline,
+    retries_verifier_timeout,
     saved_failure_classification,
 )
 from nemo_gym.utils.path_utils import failures_path_for, resubmit_offset_path_for
@@ -747,7 +747,7 @@ class RolloutRecords:
             # replace it. Not when a server-side fault cut the agent's window short: that answer is not its result.
             saved_answer=failure_class is not None
             and not infrastructure
-            and not retries_verifier_deadline(row)
+            and not retries_verifier_timeout(row)
             and (_holds_saved_answer(row) or has_recorded_grade(row) or keeps_partial_response(row)),
             masked_infrastructure=masked_infrastructure,
             rerun_approved=rerun_approved,

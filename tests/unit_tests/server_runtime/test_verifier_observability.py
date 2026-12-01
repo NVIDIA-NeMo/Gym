@@ -414,6 +414,32 @@ def _verifier_cause_chain():
 
 
 @pytest.mark.asyncio
+async def test_verifier_timeout_keeps_the_producer_event_over_http():
+    from nemo_gym.core.failure_kinds import VERIFIER_TIMEOUT
+    from nemo_gym.core.failure_transport import FailureHeader
+    from nemo_gym.core.typed_exceptions import NgFailureEvent
+
+    timeout = NgFailureEvent(
+        boundary="resources_server",
+        stage="verification",
+        operation="verify",
+        failure_reason="grader expired",
+        failure_kind=VERIFIER_TIMEOUT,
+    )
+
+    async def verify():
+        raise timeout
+
+    with rollout_context("timed-out"):
+        response = await observe_verifier(verify, enabled=True)()
+    report = FailureHeader.decode(response.headers)
+    assert report.failure_id == timeout.event_id
+    assert list(report.events) == [timeout.event_id]
+    [invocation] = json.loads(response.body)["ng_verifier_invocations"]
+    assert (invocation["status"], invocation["failure_kind"]) == ("incomplete", VERIFIER_TIMEOUT)
+
+
+@pytest.mark.asyncio
 async def test_a_verify_failure_returned_as_500_keeps_its_selected_failure_and_causes():
     from nemo_gym.core.failure_transport import FailureHeader
 

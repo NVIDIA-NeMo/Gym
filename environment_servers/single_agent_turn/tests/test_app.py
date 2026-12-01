@@ -50,6 +50,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    RequestFailureLog,
     TaskId,
     encode_model_sampling,
 )
@@ -2204,12 +2205,81 @@ async def test_unvalidated_seed_observations_do_not_enter_session_handles(
     assert handles.observation is None
 
 
+@pytest.mark.parametrize("action", ["retry", "fail", "count_as_zero"])
+async def test_environment_verifier_timeout_applies_to_any_resources_server(action):
+    environment, client = _environment_server()
+    environment.config = SingleAgentTurnEnvironmentServerConfig.model_validate(
+        environment.config.model_dump()
+        | {
+            "verifier_timeout_seconds": 0.01,
+            "verifier_retries": 2,
+            "outcome_policy": {"by_stage": {"verification": {"by_failure_kind": {"verifier_timeout": action}}}},
+        }
+    )
+    client.slow_path = "/verify"
+    with RequestFailureLog.capture() as log:
+        episode = await environment.run_request(_request())
+    [origin] = [e for e in log.report.events.values() if e.deadline]
+    assert origin.failure_kind == "verifier_timeout" and origin.boundary == "environment"
+    assert origin.deadline.configured_s == 0.01
+    assert sum(path == "/verify" for _, path, _ in client.calls) == 1  # seed did not promise replay
+    if action == "count_as_zero":
+        assert episode.result.reward == 0 and not episode.result.mask_sample
+        assert episode.failure_report.failure_id == origin.event_id
+    else:
+        assert episode.failure.failure_outcome_action == action
+        assert episode.failure.terminal is (action == "fail")
+        assert episode.failure.partial_response.id == "response"
+        assert origin.event_id in episode.failure_report.events
+
+
+async def test_replayable_verification_retries_the_same_answer_and_keeps_the_first_timeout(monkeypatch):
+    from nemo_gym.rollouts import read_rollout_timing, summarize_timeouts
+    from nemo_gym.rollouts.rollout_collection import _episode_record
+
+    environment, client = _environment_server()
+    environment.config.verifier_retries = 1
+    environment.config.verifier_timeout_seconds = 0.01
+    client.responses[0].headers["x-ng-checkpoint-verify"] = "replay"
+    original_post = type(client).post
+    bodies = []
+
+    async def post(self, server_name, url_path, **kwargs):
+        if url_path == "/verify":
+            bodies.append(kwargs["json"])
+            if len(bodies) == 1:
+                await asyncio.sleep(10)
+        return await original_post(self, server_name, url_path, **kwargs)
+
+    monkeypatch.setattr(type(client), "post", post)
+    with RequestFailureLog.capture() as log:
+        episode = await environment.run_request(_request())
+    assert len(bodies) == 2 and bodies[0]["response"] == bodies[1]["response"]
+    assert episode.result.reward == 1 and episode.failure is None
+    [origin] = [e for e in log.report.events.values() if e.deadline]
+    assert origin.failure_kind == "verifier_timeout"
+    assert episode.failure_report.failure_id is None
+    row = _episode_record(episode.model_dump(mode="json"))
+    assert origin.event_id in row["_ng_failure_events"]
+    summary = summarize_timeouts([read_rollout_timing(row)])
+    assert (summary.observed_events, summary.timed_out) == (1, 0)
+
+
+async def test_a_transport_timeout_before_the_verification_deadline_keeps_its_own_cause():
+    environment, client = _environment_server()
+    environment.config.verifier_timeout_seconds = 10
+    client.fail_path = "/verify"
+    episode = await environment.run_request(_request())
+    assert episode.failure.stage == "verification"
+    assert all(e.failure_kind != "verifier_timeout" for e in episode.failure_report.events.values())
+
+
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
     from nemo_gym.core import DeadlineDetails, FailureReportRow, failure_report_for
     from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
 
     environment, client = _environment_server()
-    kind = "deepswe:test_deadline"
+    kind = "verifier_timeout"
     event = NgFailureEvent(
         boundary="resources_server",
         stage="verification",
@@ -2224,11 +2294,13 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
             "responses_create_params": {"input": "task"},
             "response": _agent_response().model_dump(mode="json"),
             "reward": 0.0,
-            "mask_sample": True,
-            "evaluation_completed": False,
+            "mask_sample": False,
+            "evaluation_completed": True,
             "failure_kind": kind,
-            "failure_outcome_action": "retry",
+            "failure_outcome_action": "count_as_zero",
+            "failure_outcome_attribution": "model",
             **FailureReportRow.fields(report),
+            "failure_report": report.model_dump(mode="json"),
         }
     )
     episode = await environment.run_request(_request())
@@ -2256,14 +2328,14 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
                 assert store.pending(2) == []
                 [digest] = health.rollouts
                 assert digest.verdict == "unhealthy"
-                assert [f.check for f in digest.findings] == ["rollout_verifier_deadline_exhausted"]
+                assert [f.check for f in digest.findings] == ["rollout_verifier_timeout_exhausted"]
                 assert digest.unobserved == []
                 run = health.summary["run"]
                 assert run["verdicts"]["unhealthy"] == 1
                 assert run["artifacts"]["scored"] == run["artifacts"]["records"] == 0
                 assert run["stats"]["responses"]["rollouts"] == 0
                 assert run["artifacts"]["coverage"]["record_unreadable"]["evaluated"] == 0
-                ignored = run_health_checks(output, workers=1, ignored_checks=["rollout_verifier_deadline_exhausted"])
+                ignored = run_health_checks(output, workers=1, ignored_checks=["rollout_verifier_timeout_exhausted"])
                 assert ignored.rollouts == []
 
 
