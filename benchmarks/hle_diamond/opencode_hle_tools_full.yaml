@@ -37,9 +37,9 @@
 #   The web_tools seed reads the row's `question` field (resources_servers/hle_web_tools/app.py, extract_question),
 #   which the full set carries like the text set.
 #
-# Unlike opencode_hle_tools.yaml and opencode_search.yaml, this file declares a dataset, so it is discovered by
-# `gym list benchmarks` (nemo_gym/environment/benchmarks.py lists every config with exactly one `type: benchmark`
-# dataset) as hle_diamond/opencode_hle_tools_full, like opencode_full.yaml; `--benchmark` selects it either way.
+# The dataset is filed under the taskset hle_diamond/with_tools, whose manifest (with_tools/manifest.yaml) points
+# here, so `gym list benchmarks` lists this file under that name; `--benchmark hle_diamond/opencode_hle_tools_full`
+# selects it too.
 # sandbox_docker_local.yaml overrides the agent by name, so it composes with this preset exactly as with
 # opencode_hle_tools: refused unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported, and
 # such a run is comparison infrastructure only. Prepare the set with
@@ -53,7 +53,7 @@ hle_diamond_opencode_reference_agent:
       datasets:
       - name: hle_diamond_opencode_full
         type: benchmark
-        taskset: hle_diamond
+        taskset: hle_diamond/with_tools
         jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl
         prompt_config: null
         prepare_script: benchmarks/hle_diamond/prepare_opencode_legacy.py
