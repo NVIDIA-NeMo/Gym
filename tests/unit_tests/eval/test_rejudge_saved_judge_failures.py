@@ -526,6 +526,33 @@ async def test_a_regrade_that_answered_is_settled_when_a_later_one_disconnects(t
     assert decision.action == RecoveryAction.REVERIFY, decision.reason
 
 
+async def test_a_failed_pass_names_the_environment_server_of_each_regrade_it_saved(tmp_path, monkeypatch):
+    import asyncio
+
+    from aiohttp import ServerDisconnectedError
+
+    from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper
+
+    output, failures = _run(
+        tmp_path, judge_failures=2, failure_fields=lambda index: {"_ng_environment_server": f"server_{index}"}
+    )
+    answered, _ = (logical_rollout_id(failure) for failure in failures)
+
+    async def reply(task, json):
+        if task == 1:
+            await asyncio.sleep(0.05)  # the first re-grade has answered by then
+            raise ServerDisconnectedError()
+        return json | {"reward": 1.0}
+
+    _verifier(monkeypatch, reply)
+    helper = RolloutReverificationHelper()
+    with pytest.raises(ServerDisconnectedError):
+        await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output, helper=helper)
+
+    # The saved re-grade keeps its failure's environment server; the lost one is not named.
+    assert helper.settled_environment_servers == {answered: "server_0"}
+
+
 async def test_a_failed_pass_records_what_it_settled_and_is_not_counted_as_settling_nothing(tmp_path, monkeypatch):
     import asyncio
 

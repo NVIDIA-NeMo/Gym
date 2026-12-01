@@ -961,13 +961,12 @@ def _rejudge_saved_judge_failures(
     (always False without ``complete_only``). Recomputed metrics also refresh the per-agent completion files written
     during collection; when they cannot be refreshed, the files are removed rather than left with the old scores.
     """
-    from nemo_gym.eval.rollout_reverification import rejudge_saved_judge_failures
+    from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper, rejudge_saved_judge_failures
     from nemo_gym.rollouts.rollout_collection import (
         RolloutAggregationConfig,
         RolloutAggregationHelper,
         _credentials_rejected_stop,
         _quota_exhausted_stop,
-        selected_outcomes,
     )
     from nemo_gym.rollouts.rollout_store import RolloutStore
 
@@ -978,18 +977,12 @@ def _rejudge_saved_judge_failures(
         run_config = dict(global_config_dict)
     scored = 0
     raised = False
-    # Record each rollout's selected outcome before the pass, so a strict run that stays incomplete removes only the
-    # completion files of the outcomes the pass saved. If they cannot be read, every file is removed.
-    try:
-        selected_before: dict[str, Any] | None = selected_outcomes(output)
-    except Exception as error:  # not fatal: the pass reads the same Store and reports the failure itself
-        print(
-            f"The saved outcomes could not be read before the re-judgment: {type(error).__name__}: {error}", flush=True
-        )
-        selected_before = None
+    # Names the environment servers of the outcomes the pass saved, also when it raises, so a strict run that stays
+    # incomplete removes only their completion files.
+    helper = RolloutReverificationHelper()
     before = _saved_artifact_state(output)
     try:
-        scored = asyncio.run(rejudge_saved_judge_failures(run_config, output))
+        scored = asyncio.run(rejudge_saved_judge_failures(run_config, output, helper=helper))
     except Exception as error:  # an optional pass after the run is saved; recovery still sees the failures
         raised = True
         print(f"Saved judge failures were not re-judged: {type(error).__name__}: {error}", flush=True)
@@ -1009,7 +1002,7 @@ def _rejudge_saved_judge_failures(
         # Rejudging may produce the first scored row. Decide from the opt-in and settled state, not whether
         # collection had enough scored rows to write an aggregate. The completion files of the outcomes the pass
         # saved now hold stale scores, so they are removed; the other files still match.
-        _remove_regraded_completion_files(output, selected_before)
+        _remove_regraded_completion_files(output, helper.settled_environment_servers)
         allow_incomplete = False
         if collection_config.allow_incomplete_aggregate:
             try:
@@ -1064,19 +1057,23 @@ def _refresh_completion_files(output: Path, run_config: Mapping[str, Any]) -> No
         _remove_completion_files(output)
 
 
-def _remove_regraded_completion_files(output: Path, selected_before: Mapping[str, Any] | None) -> None:
-    """Remove the completion files of the environment servers whose outcomes the re-judge pass saved. If the outcomes
-    or their environment servers cannot be read, remove every file rather than risk keeping one with stale scores."""
+def _remove_regraded_completion_files(output: Path, settled_environment_servers: Mapping[str, str | None]) -> None:
+    """Remove the completion files of the environment servers whose outcomes the re-judge pass saved (by rollout,
+    ``RolloutReverificationHelper.settled_environment_servers``). If an outcome names no environment server, or the
+    files cannot be read, remove every file rather than risk keeping one with stale scores."""
     from nemo_gym.rollouts.rollout_collection import remove_agent_complete_files
 
-    if selected_before is None:
+    servers = set(settled_environment_servers.values())
+    if not all(isinstance(server, str) for server in servers):
+        print("A re-judged outcome names no environment server; all completion files are removed.", flush=True)
         _remove_completion_files(output)
         return
     try:
-        remove_agent_complete_files(output, selected_before)
-    except Exception as error:  # without the environment servers, any file may be stale, so none is kept
+        remove_agent_complete_files(output, servers)
+    except Exception as error:  # a file that cannot be read may be a re-judged server's, so none is kept
         print(
-            f"The re-judged environment servers could not be identified ({type(error).__name__}: {error}); "
+            f"The completion files of the re-judged environment servers could not be told apart "
+            f"({type(error).__name__}: {error}); "
             "all completion files are removed.",
             flush=True,
         )
