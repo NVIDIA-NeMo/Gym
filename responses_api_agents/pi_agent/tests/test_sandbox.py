@@ -35,9 +35,11 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    ROLLOUT_STOP_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    RolloutStopRequest,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
@@ -300,6 +302,40 @@ def activate_over_http(sandbox, client, items) -> dict:
 
 def staged_attachments(sandbox, payload) -> list[bytes]:
     return [sandbox.files[arg[1:]] for arg in payload["command"] if arg.startswith("@")]
+
+
+def test_gzip_rejects_local_execution_before_calling_resources(setup):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = True
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/responses", json={"input": "task"})
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"]
+            == "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+
+        run = client.post("/run", json={"responses_create_params": {"input": "task"}})
+        assert run.status_code == 422
+        assert (
+            run.json()["detail"]
+            == "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+    agent.server_client.post.assert_not_called()
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gzip_enabled", [False, True])
+def test_gzip_helpers_and_extension_are_staged_only_when_enabled(setup, gzip_enabled):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = gzip_enabled
+    with TestClient(agent.setup_webserver()) as client:
+        payload = activate_over_http(sandbox, client, [{"role": "user", "content": "Fix the code"}])
+
+    directory = sandbox.directory
+    assert (f"{directory}/request_gzip.mjs" in sandbox.files) is gzip_enabled
+    assert (f"{directory}/request_gzip_extension.mjs" in sandbox.files) is gzip_enabled
+    assert (f"{directory}/request_gzip_extension.mjs" in payload["command"]) is gzip_enabled
 
 
 def test_session_attaches_prompt_images_and_declares_image_input(setup):
@@ -1136,6 +1172,32 @@ async def test_timeout_reports_wall_time_for_a_run_that_was_still_working(setup,
     response = await task
     assert (response.status, response.metadata.get("stop_reason")) == ("incomplete", stop_reason)
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
+async def test_a_run_stopped_once_its_task_has_ended_answers_as_completed(setup):
+    """POST /rollouts/{rollout_id}/stop with completed (the environment server's stop at the task's end) writes the
+    marker the supervisor watches; the run it ends answers as completed and marked, not as a wall-time timeout."""
+    agent, sandbox = setup
+    sandbox.blocked = True
+    sandbox.uploads_independent_of_execs = True
+    sandbox.events = deadline_events("stop-with-tool-call")
+    request, session_id, task = await activate(agent, sandbox, seed_with_tools(mcp_grant("resources")))
+    rollout_id = seed().episode_id.capture_key
+
+    stop = await agent.stop_rollout(rollout_id, RolloutStopRequest(reason="task_ended", completed=True))
+
+    assert stop.stopped
+    assert f"{sandbox.directory}/expire.request" in sandbox.files  # the marker the supervisor watches
+    sandbox.result["timed_out"] = True  # the supervisor ended the harness as at its deadline
+    sandbox.exited.set()
+    response = await task
+    assert (response.status, response.incomplete_details) == ("completed", None)
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "task_ended", "completed": True}
+    assert "stop_reason" not in response.metadata
+    close = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert [record.status for record in close.agent_observations.records if record.kind == "agent_invocation"] == [
+        "completed"
+    ]
 
 
 @pytest.mark.parametrize("deadline,captured", [(True, True), (False, True), (True, False)])
@@ -2080,9 +2142,13 @@ async def test_close_confirms_cleanup_before_provider_cancellation(local_session
     processes = []
     try:
         async with asyncio.timeout(5):
-            while not processes_path.exists():
-                await asyncio.sleep(0.01)
-        processes = json.loads(processes_path.read_text())
+            # The child creates the file before it writes the PIDs, so wait for the whole list.
+            while True:
+                try:
+                    processes = json.loads(processes_path.read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    await asyncio.sleep(0.01)
         processes.append(json.loads((Path(state.session.session_dir) / "runtime.json").read_text())["pid"])
         await state.close(3)
         assert state.session.closed and state.session.cleanup["cleanup_confirmed"] is True

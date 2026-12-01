@@ -103,7 +103,8 @@ session, and then calls `/verify`. The agent's side of that contract:
   Environment Server you swap this agent into with `--agent-type`.
 - **Task sandbox.** Seed refuses `sandbox_access` with HTTP 422: the graph runs in the agent server, its files
   live in graph state, and it has no `execute` tool. Use the [builtin profile](#sandboxed-execution-tool_profile-builtin)
-  for a benchmark that lends its task sandbox.
+  for a benchmark that lends its task sandbox. When the environment server has an attempt sandbox provider,
+  it lends a group even on tasks without declared tools because the search graph has its own Tavily tool.
 - **Activation** runs the graph once per session. An identical retry joins that run, and a different request or
   a request for another rollout answers 409. A client that disconnects does not cancel the run.
 - **Output budget.** Both profiles reject a non-null request `max_output_tokens` with HTTP 422 before starting or

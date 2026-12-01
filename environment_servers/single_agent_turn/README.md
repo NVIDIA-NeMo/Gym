@@ -51,13 +51,48 @@ environment_servers:
 
 When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and mini-SWE as `mcp__<name>__<tool>`, OpenCode as `<name>_<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming, which that harness's agent refuses: the OpenCode agent refuses `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`.
 
+### Driving the agent one step at a time
+
+By default the agent runs its own loop in the episode's one activation. Set `max_episode_steps` to drive it one step per activation instead (one model call and the tool calls it makes), up to that many steps in the episode, and `end_on_task_state` to end the episode once the Resources Server reports that the task ended. This suits a Resources Server whose task ends through its state, such as a task row that several operations can close, rather than through one tool's call:
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    resources_tool_transports: [direct_http]
+    max_episode_steps: 50
+    end_on_task_state: true
+```
+
+Each activation sends the whole conversation, with every step before it, numbers the step in `x-ng-agent-activation`, and carries the episode's step limit in the `x-ng-agent-episode-step-limit` header. The agent then takes one step, whatever its own step limit, records one invocation for the episode, as its own loop would, and counts a step as incomplete only at the episode's limit. The simple agent also keeps the model server's cookies from step to step, so the episode keeps one model server session. The episode ends after the first step in which the model called no tool or that did not complete (a reply without a status counts as completed), and with `end_on_task_state` after the step that ended the task: between steps, though not after the last, the server reads `GET /task_state` on the episode's Resources session, which answers `ResourcesTaskState` (`{"task_ended": ...}`). A 404 whose body names `failure_kind: session_lost` (`ResourcesSessionLostError`) counts as the task's end: the episode goes on to `/verify`, where the lost session gets a masked sample, as when a tool call finds the session gone. Any other failed read fails the episode. The reply carries every step's output and their summed usage, as one activation's would, and each step's failure report is kept. When every step called a tool and the episode ran out of steps, only the reply's metadata says so (`ng_termination_reason: max_episode_steps`): its status stays the last step's. A failure after a step completed keeps the steps before it as the failure's `partial_response`.
+
+The agent must be of a type that takes one step per such activation, listed in `STEP_DRIVEN_AGENT_TYPES` (`nemo_gym.config`; today the simple agent), since keeping an agent session is not enough, and it must run the tools it calls. The server checks that at startup, since a step taken after the task ended, within one activation, would count. A Resources Server whose pairing needs this agent can set `allowed_agents`, so that `gym env resolve` refuses another `--agent-type` template composed in place of its agent before anything starts. `single_agent_turn_legacy` takes these settings too, for flat rows as well as episode requests. The step loop records no checkpoint boundary between steps, so its episodes take part in checkpoints as restarts.
+
+### Stopping an agent's own loop when its task ends
+
+An agent that runs its own loop, such as a harness in a sandbox, cannot be stopped between steps. With `end_on_task_state` and no `max_episode_steps`, the server watches the episode's Resources session while the agent runs, and stops the run once the task has ended:
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    resources_tool_transports: [mcp]
+    end_on_task_state: true
+```
+
+Before the agent runs, the server reads `GET /task_state?watch=true`, and from then on the Resources Server holds its answer to the call that ends the task. If that first read already says the task has ended, or that the session is lost, the agent does not run: the episode goes on to verification with a reply that has no output (`ng_termination_reason: task_ended_before_run`). While the agent runs, the server reads the state again, each read waiting up to 30 s for the end (`wait_s`). Watch requests use a separate connection pool so active runs cannot stall them and they leave control connections available for stop and release. Once the task has ended, it stops the run with `POST /rollouts/{rollout_id}/stop` and `{"reason": "task_ended", "completed": true}`, allows up to 120 s in total for the stop request and activation to answer, and only then releases the held call (`POST /task_state/release`). The stop and the release go over the reserved control connection pool, so they never wait for a connection that a running activation holds. The harness never reads that call's answer while its run could go on, so no model call follows the call that ended the task. The stopped run answers as completed, and its metadata's `ng_rollout_stop` says `"completed": true`. If the activation still runs when the 120 s end, the server logs a warning, releases the call, and the reply's metadata says `ng_task_end_stop: unconfirmed`, because the run may have gone on. A run that ends first is not stopped. A lost session (404 naming `failure_kind: session_lost`) counts as the task's end; any other failed read, or a failed stop, fails the episode.
+
+The agent must be of a type whose run `POST /rollouts/{rollout_id}/stop` can end in flight, listed in `ROLLOUT_STOP_AGENT_TYPES` (`nemo_gym.config`); the server checks that at startup. The stop writes a marker the harness's supervisor watches, so the sandbox provider must let an upload run while the harness's command does (`uploads_independent_of_execs`): Docker, bwrap and the local provider do, and OpenSandbox does with `operations.background_exec: true`, which Gym's OpenSandbox config sets. On Apptainer, Daytona, E2B, ECS Fargate, Enroot and OpenShell, and on OpenSandbox in foreground mode, the stop answers HTTP 501 and the episode fails, without a retry, since every attempt would fail the same way.
+
 With partial-rollout checkpointing on, the agent of an episode that grants `mcp` access or any tool server holds an MCP session token that names the episode's attempt, and the Resources Server refuses that token once a restore replaces the attempt. An episode that grants any tool server restarts from its input after a crash instead of continuing from a checkpoint. One that grants only `mcp` access continues from a checkpoint only if its agent borrows the sandbox the Resources seed lent (`sandbox_access`) and re-binds restored sessions to new tool grants (`rebinds_tool_accesses`, as the OpenCode agent does). Otherwise it restarts from its input.
 
 A restore rebuilds a borrowed sandbox under a new ID. When the replacement attempt continues an episode whose agent had not closed yet, it first seeds the Resources and agent sessions again: the Resources Server returns the restored sandbox, and the agent re-binds its restored session to that sandbox and to the replacement attempt's tool grants, such as a new MCP session token. Seeding again is idempotent, so a checkpoint does not wait for it, and a crash during it seeds again after the next restore. An episode without a borrowed sandbox seeds nothing again.
 
+The server supports `num_workers > 1`. Episode state and cleanup remain local to the worker handling that request. `max_concurrent_episodes` and queue admission are also enforced independently by each worker, so the deployment-wide concurrency limit is approximately `num_workers * max_concurrent_episodes`.
+
 ## A sandbox for each attempt
 
-This server can own the sandbox groups of each attempt: it starts them, lends them to the agent and to the verifier, and stops them, so a harness that runs its loop in a sandbox, such as Simple Agent, never runs on a host. The Resources Server and the agent only borrow them. The lifecycle is the base `BaseEnvironmentServer`'s, configured through `AttemptSandboxEnvironmentServerConfig`. Set `sandbox_provider` to a named sandbox provider block and `sandbox_config` to the groups' settings; set both or neither. They say how a group starts, not whether: where the agent and the verifier run is fixed per task (see below). Unset, this server starts no sandbox and the agent runs where it ran before; an attempt whose Resources Server declares a group or a `verifier_mode` other than `none` fails for good.
+The Environment Server starts, lends and stops the sandbox groups an attempt needs. To configure it, set both `sandbox_provider` (a named provider block) and `sandbox_config` (the group settings). The agent borrows a group when the task has tools or sidecars, or when the agent needs a sandbox for its own loop. With no tools or sidecars, Simple Agent runs in the Agent Server process and calls only the model server, even when a provider is configured. The Resources Server chooses where its verifier runs through `verifier_mode`.
+
+Without a configured provider, the agent runs as before and may borrow a sandbox lent by the Resources Server. A Resources Server declaration that requires the Environment Server to start a group fails at seed. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
 
 ```yaml
 environment_servers:
@@ -66,7 +101,7 @@ environment_servers:
     sandbox_config:
       image: python:3.13-slim
       workdir: /workspace
-      ttl_s: 25200  # above the episode timeout plus the cleanup timeout
+      ttl_s: 25200  # allow for the episode, cleanup and checkpoint pauses
       network: model_only
       model_server: policy_model  # the agent's model server
 ```
@@ -79,15 +114,17 @@ An attempt whose agent borrows a group then runs like this:
 | Step | What happens |
 |------|--------------|
 | Seed | After the Resources and tool server seeds, the server starts the sandbox through its `OwnedSandboxes` with the typed network rule, then seeds the agent with operate-scope `sandbox_access` to it. A Resources seed that lends a sandbox of its own fails the attempt (not retried): one attempt has one sandbox owner. |
-| Agent turn | The agent borrows the sandbox and runs its turn in it. `model_only` lets the sandbox reach the model server's host and no other host. |
-| Verify | After the agent closes, `/verify` runs where the Resources Server's `verifier_mode` says (see below). When it is lent a group, it receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to it. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
-| Cleanup | The server stops every group once nothing borrows it, and again on every path in the episode's cleanup. `ttl_s` reclaims one it could not stop. |
+| Agent turn | A sandbox-capable harness such as Simple Agent runs its turn in the borrowed group. `model_only` lets the sandbox reach the model server's host and no other host. |
+| Verify | After the agent closes, `/verify` runs where the Resources Server's `verifier_mode` says. When it is lent a group, it receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to it. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
+| Cleanup | The server stops every group after its last borrower and retries failed stops during episode cleanup. Providers that enforce `ttl_s` also reclaim groups left running after a crash. |
 
-`sandbox_config` must name a network rule (`network`) and a lifetime (`ttl_s`), so no attempt starts with the provider's default egress or outlives a crashed server; `ttl_s` must exceed `default_episode_timeout_seconds` plus `cleanup_timeout_seconds`. A rule allows each named server's whole host, so `model_only` also reaches other servers on the model server's node. An episode that grants tools (`resources_tool_transports` or `tool_servers`) needs `network: model_and_tools` with those servers in `sandbox_config.tool_servers`, since a harness in the sandbox calls them from there.
+`sandbox_config` requires a network rule (`network`) and a positive, finite lifetime in seconds (`ttl_s`). With an episode timeout configured, `ttl_s` must exceed `default_episode_timeout_seconds` plus `cleanup_timeout_seconds`. Allow extra time for checkpoint pauses, because the provider's clock keeps running while the episode deadline is paused. With no episode deadline, size the lifetime for the longest expected run, including cleanup. Enroot, Apptainer, bwrap and OpenShell ignore `ttl_s` and log a warning at sandbox creation. If the Environment Server crashes, clean up any groups it left on those providers.
 
-At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. There is no host fallback: if the sandbox cannot start, or cannot be lent to the verifier, the attempt fails as a retryable infrastructure failure and records no reward. The agent must run in the sandbox it is lent: an agent that would run elsewhere refuses the seed. Simple Agent runs its loop in any sandbox it is lent. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
+A network rule allows each named server's whole host, so `model_only` also reaches other servers on the model server's node. An episode that grants tools (`resources_tool_transports` or `tool_servers`) needs `network: model_and_tools` with those servers in `sandbox_config.tool_servers`, since a harness in the sandbox calls them from there.
 
-Grading runs with the network rule the sandbox started with, and anything the agent left running keeps running until the sandbox stops: providers cannot change a running sandbox's egress yet.
+At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. There is no host fallback: if the sandbox cannot start, or cannot be lent to the verifier, the attempt fails as a retryable infrastructure failure and records no reward. Choose a harness that runs its loop in the borrowed group when the task requires that placement. Simple Agent accepts a lent sandbox when it can reach the model and its granted tools. A subclass using Simple Agent’s seed must explicitly opt in to the standard loop. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
+
+A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
 
 ### What the Resources Server declares
 
@@ -96,41 +133,7 @@ At seed, the Resources Server may declare what the group holds, as `sandbox_grou
 | Hook on the Resources Server | Declares |
 |------|------|
 | `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`, not yet set here) refuses such a sidecar. Sidecars need a provider that starts them and applies those rules. |
-| `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs (see below); the class attribute, left at `"none"`, keeps it in the Resources Server with no sandbox. |
+| `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs: `shared` borrows the agent's group, `separate` a fresh group with `no_network`. Left at `"none"`, it runs in the Resources Server with no sandbox. |
 | `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent or the verifier borrows it. |
 
 A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. An episode that holds a group this server starts is a restart: no checkpoint exports it, and the declared files and environment variables never reach a checkpoint.
-
-### Where it runs
-
-There is no switch. Where the agent and the verifier run is fixed per task, and each borrows only what this server lends. A benchmark's README states its placement in a short table with these columns and words, and links here for the rules:
-
-| Agent | Verifier | Why |
-|------|------|------|
-| Agent Server process | `none` | No tools at all, so the agent's loop only calls the model server (Simple Agent); the verifier only reads the answer (rules, a judge call). |
-| Agent Server process | `separate` | No tools at all, as above; the verifier runs model output (unit tests, an evaluating parser such as SymPy's) in a group of its own. |
-| attempt group | `none` | The task has tools or sidecars, or the agent needs a container; the verifier only reads the answer. |
-| attempt group | `shared` | The verifier inspects what the agent left in its group. |
-| attempt group | `separate` | The verifier runs model output but must not see the agent's files. |
-
-The agent's side is derived:
-
-| The task | The agent | The agent |
-|------|------|------|
-| has tools (HTTP or MCP, declared or granted) or sidecars | any | borrows a group started at seed |
-| has no tools | cannot run its loop without a sandbox (a CLI harness, or an agent server that does not say) | borrows a group started at seed |
-| has no tools | only calls the model server when lent nothing (Simple Agent) | is lent nothing and runs in the Agent Server process |
-
-The agent says which it is on `GET /v1/agent_sessions/capabilities` (`runs_loop_without_sandbox`, set by the agent class; DeepAgents answers by tool profile, since its `builtin` profile runs in a sandbox), which this server asks once per process, only for a task without tools. An agent server without the route is lent a group, so an undeclared agent fails closed.
-
-The verifier's side is declared by the Resources Server at seed, as `verifier_mode` next to its `sandbox_group` (the class's `verifier_mode`; Harbor's words). It is fixed in the Resources Server's code; no pairing config changes it:
-
-| `verifier_mode` | `/verify` |
-|------|------|
-| `none` (the default) | runs in the Resources Server and is lent nothing. For a verifier that executes nothing and calls no tools: rules, a judge call. A verifier that hands model output to an evaluating parser, as math-verify does with SymPy, does not qualify. |
-| `shared` | borrows the agent's group after the agent closes. Refused at seed when the agent borrows no group. |
-| `separate` | borrows a fresh group of its own, started right before `/verify` from the declared image (or `sandbox_config.image`) with `no_network`, after the agent's group, if any, has stopped. The verifier gets the response, not the agent's files; carrying files over is not supported yet. The provider must apply `no_network`: Docker and OpenSandbox do, Enroot does not. |
-
-Every group stops once `/verify` replies, and again in the episode's cleanup if that stop failed. These are refused at seed for good (a terminal seed failure), since every attempt would fail alike, before the agent's turn: a group needed but no `sandbox_provider` set; `shared` without an agent group; `separate` on a provider without `no_network`; a group with no image or working directory; sidecars on a provider that cannot start them. A group that cannot start fails the attempt as a retryable infrastructure failure, with the agent's response kept as evidence, and records no reward.
-
-The server supports `num_workers > 1`. Episode state and cleanup remain local to the worker handling that request. `max_concurrent_episodes` and queue admission are also enforced independently by each worker, so the deployment-wide concurrency limit is approximately `num_workers * max_concurrent_episodes`.

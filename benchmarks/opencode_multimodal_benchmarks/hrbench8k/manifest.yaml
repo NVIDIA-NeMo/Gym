@@ -7,10 +7,26 @@ kind: benchmark
 integration_profile: custom-gym-verifier
 domain: agent
 description: High-resolution multiple-choice questions with cycle-averaged accuracy.
-modality: image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- katerynaCh
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
+primary_metric: accuracy
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -29,3 +45,7 @@ datasets:
 model_server: policy_model
 canonical_split: test
 prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/DreamMr/HR-Bench
+  ref: 83b9013d6293b85dc507e87199ca52517536939c  # pragma: allowlist secret
+  reconciled: '2026-11-13'
