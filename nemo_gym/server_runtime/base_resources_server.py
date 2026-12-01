@@ -17,11 +17,12 @@ import logging
 import re
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from inspect import iscoroutinefunction
+from functools import wraps
+from inspect import isawaitable, iscoroutinefunction
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Optional, TypedDict, TypeVar, get_args
 
@@ -464,6 +465,35 @@ class ResourcesCloseSessionResponse(BaseModel):
     resources_session_id: str
 
 
+# A resources server whose task ends through its state, rather than through one tool's call, answers this route for
+# an episode's resources session (its session cookie) with ResourcesTaskState. single_agent_turn's step loop
+# (end_on_task_state) reads it between steps and ends the episode once the task has ended.
+#
+# An agent that runs its own loop cannot be stopped between steps, so single_agent_turn (end_on_task_state without
+# max_episode_steps) watches the session instead: a read with ``watch=true`` says the caller stops the session's run
+# once its task ends, and the server then answers the call that ends the task only after the caller releases it
+# (RESOURCES_TASK_STATE_RELEASE_PATH), so no model call can follow that call. ``wait_s`` makes a read wait up to that
+# many seconds for the task to end.
+RESOURCES_TASK_STATE_PATH = "/task_state"
+# The watching environment server posts here, with the session cookie, once the session's run has stopped or it stops
+# watching: the server answers the call that ended the task, if one waits, and holds none of the session's calls again.
+RESOURCES_TASK_STATE_RELEASE_PATH = "/task_state/release"
+
+
+class ResourcesTaskState(BaseModel):
+    """``GET /task_state``: whether the resources session's task has ended. A server may add fields of its own."""
+
+    model_config = ConfigDict(extra="allow")
+
+    task_ended: bool
+
+
+class ResourcesTaskStateRelease(BaseModel):
+    """``POST /task_state/release``: whether a call that ended the session's task was waiting to be answered."""
+
+    released: bool
+
+
 class ResourcesSeedRejectedError(HTTPException, ValueError):
     """Refuse a seed whose input no retry can fix, such as ``task_data`` that fails validation.
 
@@ -710,10 +740,12 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
     # as openai or anthropic). Its verifier then saves no grading record of its own, so its trials are observed only
     # through a recorded grading operation or a saved grading artifact.
     grading_may_use_uninstrumented_model: ClassVar[bool] = False
-    # Where this server's /verify runs, which its seed reply declares (VerifierMode): "none", in this server with no
-    # sandbox, for a verifier that executes nothing (rules, a judge call); "shared", in the group the agent borrowed;
-    # "separate", in a fresh group with no network. A verifier that runs model output, or hands it to an evaluating
-    # parser such as SymPy's, declares "shared" or "separate".
+    # Where this server's /verify runs, which its seed reply carries (VerifierMode). Fresh first, shared last:
+    # "none", in this server with no sandbox, only for a verifier that executes nothing (rules, a judge call);
+    # "separate", the choice for any verifier that executes something (unit tests, an evaluating parser such as
+    # SymPy's), in a fresh group with no network that gets the response, not the agent's files; "shared", the last
+    # resort, in the group the agent borrowed, only when a check must run a command in the environment the agent
+    # configured, which the agent can change before grading.
     verifier_mode: ClassVar[VerifierMode] = "none"
     _checkpoint: Optional[ResourcesParticipant] = PrivateAttr(default=None)
     _mcp_token_serializer: Any = PrivateAttr(default=None)
@@ -999,7 +1031,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
             app.post("/seed_session", name="seed_session")(seed_endpoint)
         else:
-            app.post("/seed_session")(self.seed_session)
+            app.post("/seed_session")(self._seed_endpoint_with_verifier_mode())
         app.post("/close_session")(self.close_resources_session)
         if self._prepares_sandbox():
             app.post(PREPARE_SANDBOX_PATH)(self._prepare_sandbox_endpoint)
@@ -1008,7 +1040,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         app.post("/verify")(
             traced_verify_endpoint(
                 observe_verifier(
-                    judge_failsafe(self.verify),
+                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
                     enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
                     verifier_name=self.config.name,
                     uninstrumented_models=self.grading_may_use_uninstrumented_model,
@@ -1016,6 +1048,10 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
                 static_attributes={"nemo.gym.server.name": self.config.name},
             )
         )
+
+    def judge_failure_placeholder_reward(self) -> float:
+        """The placeholder reward on a row judge_failsafe masks after a judge failure; 0.0 unless overridden."""
+        return 0.0
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
@@ -1224,12 +1260,34 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
         The inherited ``seed_session`` puts them on its reply. A server that overrides ``seed_session`` and builds its
         own reply passes them on: ``ResourcesSeedSessionResponse(..., **self.sandbox_declaration(body))``; one that
-        does not declares no group, and its verifier runs with no sandbox.
+        does not declares no group, though its reply still carries the class's ``verifier_mode`` (see
+        ``_seed_endpoint_with_verifier_mode``).
         """
         group = self.sandbox_group(body)
         if self._prepares_sandbox():
             group = (group or SandboxGroupSpec()).model_copy(update={"prepare": True})
         return {"sandbox_group": group, "verifier_mode": self.verifier_mode}
+
+    def _seed_endpoint_with_verifier_mode(self) -> Callable[..., Any]:
+        """The overridden ``seed_session`` as ``/seed_session`` serves it: a typed seed's reply that sets no
+        ``verifier_mode`` carries the class's, so an override that builds its own reply fails closed instead of
+        running a sandboxed verifier with no sandbox. A reply that sets one explicitly is served as it is."""
+        seed_session = self.seed_session
+        if self.verifier_mode == "none":
+            return seed_session
+
+        @wraps(seed_session)
+        async def seed_endpoint(*args: Any, **kwargs: Any) -> Any:
+            reply = seed_session(*args, **kwargs)
+            if isawaitable(reply):
+                reply = await reply
+            if isinstance(reply, ResourcesSeedSessionResponse) and "verifier_mode" not in reply.model_fields_set:
+                return reply.model_copy(update={"verifier_mode": self.verifier_mode})
+            if isinstance(reply, dict) and "resources_session_id" in reply and "verifier_mode" not in reply:
+                return {**reply, "verifier_mode": self.verifier_mode}
+            return reply
+
+        return seed_endpoint
 
     async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
         """Prepare the task in the attempt's sandbox group, which the Environment Server started from this seed's
