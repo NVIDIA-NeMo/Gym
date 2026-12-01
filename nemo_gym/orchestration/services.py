@@ -55,12 +55,16 @@ from nemo_gym.orchestration.executors.script_templates import (
     render_write_file_from_base64,
 )
 from nemo_gym.orchestration.plan import (
+    CollectorRef,
     HealthTarget,
     LaunchSpec,
+    MetricsEndpoint,
     Plan,
     PlannedComponent,
     Process,
+    RequestIdSource,
     ResourceRequest,
+    TraceInjection,
 )
 from nemo_gym.orchestration.service_refs import (
     PLACEHOLDER_KEY,
@@ -160,10 +164,20 @@ class BaseServiceConfig(HostEnvRefs, StrictModel):
         """What this service needs from the allocation, from its own settings only. No GPUs unless it says so."""
         return ResourceRequest(pool=self.node_pool)
 
-    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+    def metrics_endpoint(self) -> MetricsEndpoint | None:
+        """Where the collector scrapes this component's Prometheus metrics; none by default."""
+        return None
+
+    def trace_injection(self, collector: CollectorRef, identity: str) -> TraceInjection | None:
+        """What this component needs to push its traces to `collector`, with `identity` as its display name; none
+        for a service that does not trace."""
+        return None
+
+    def launch(self, planned: PlannedComponent, plan: Plan, trace: TraceInjection | None = None) -> list[LaunchSpec]:
         """How to start this component, from its own settings and its slice of the plan: one spec per step.
 
-        `plan` is for a front that must read its components' slices.
+        `plan` is for a front that must read its components' slices, and `trace` is what `trace_injection()` returned
+        when the job traces.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot be launched")
 
@@ -270,7 +284,7 @@ class HAProxyFrontService(BaseServiceConfig):
     balance: str
     timeout_seconds: int
 
-    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+    def launch(self, planned: PlannedComponent, plan: Plan, trace: TraceInjection | None = None) -> list[LaunchSpec]:
         parent = planned.path.rsplit("/", 1)[0]
         servers = [
             f"server copy{i} ${{gym_nodes[{copy.nodes[0]}]}}:{copy.ports['port']} check"
@@ -413,7 +427,26 @@ class VllmServiceConfig(BaseModelServiceConfig):
         """Shell statements a prefill/decode tier needs before `vllm serve`; none for a plain service."""
         return ""
 
-    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+    def metrics_endpoint(self) -> MetricsEndpoint | None:
+        # vLLM serves `/metrics` on its API port without a flag.
+        return MetricsEndpoint()
+
+    def trace_injection(self, collector: CollectorRef, identity: str) -> TraceInjection | None:
+        return TraceInjection(
+            extra_args=f"--otlp-traces-endpoint http://{collector.host}:{collector.port}/v1/traces",
+            # vLLM picks the exporter by this variable and defaults to gRPC, so it has to match the HTTP endpoint. It
+            # sets no `service.name` of its own: the collector copies this one into `service.name.override`.
+            env={"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf", "OTEL_SERVICE_NAME": identity},
+            # vLLM records Gym's `X-Request-Id: <rollout id>-<8 hex>` as `gen_ai.request.id` (prefixed `chatcmpl-`) on
+            # its `llm_request` span, the only place the engine span names its rollout.
+            request_id=RequestIdSource(
+                span_name="llm_request",
+                attribute="gen_ai.request.id",
+                pattern="^(?:chatcmpl-)?(.+)-[0-9a-f]{8}$",
+            ),
+        )
+
+    def launch(self, planned: PlannedComponent, plan: Plan, trace: TraceInjection | None = None) -> list[LaunchSpec]:
         """One process on the nodes the plan gave it.
 
         The command depends on the shape of the deployment: a gateway that creates the instances and routes to
@@ -434,7 +467,8 @@ class VllmServiceConfig(BaseModelServiceConfig):
             if planned.pool is not None or planned.nodes[0] != 0
             else '"$HEAD_NODE_IP"'
         )
-        env = dict(self.env)
+        extra_args = f"{self.extra_args} {trace.extra_args}".strip() if trace is not None else self.extra_args
+        env = {**(trace.env if trace is not None else {}), **self.env}
         if (
             planned.gpus is not None
             and planned.gpus_per_node is not None
@@ -456,8 +490,8 @@ class VllmServiceConfig(BaseModelServiceConfig):
             serve += f" --served-model-name {shlex.quote(self.served_model_name)}"
         if self.pipeline_parallel_size > 1:
             serve += f" --pipeline-parallel-size {self.pipeline_parallel_size}"
-        if self.extra_args:
-            serve += " " + self.extra_args
+        if extra_args:
+            serve += " " + extra_args
 
         if effective_ray_serve(self, command_nodes, gpus_per_node_values):
             # The gateway creates the instances and routes requests via ray.serve. Its source is embedded, so the
@@ -474,8 +508,8 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 gateway_args += " --trust-remote-code"
             if self.served_model_name:
                 gateway_args += f" --served-model-name {shlex.quote(self.served_model_name)}"
-            if self.extra_args:
-                gateway_args += f" --extra-args {shlex.quote(self.extra_args)}"
+            if extra_args:
+                gateway_args += f" --extra-args {shlex.quote(extra_args)}"
             write_gateway = render_write_file_from_base64(
                 _RAY_SERVE_GATEWAY_SOURCE_PATH.read_text(), "ray_serve_gateway.py"
             )
@@ -683,7 +717,11 @@ class VllmPDServiceConfig(BaseModelServiceConfig):
     def components(self, name: str) -> dict[str, VllmPDTierConfig]:
         return dict(self._tiers)
 
-    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+    def metrics_endpoint(self) -> MetricsEndpoint | None:
+        # Scraped as before; whether `vllm-router` serves `/metrics` is unverified.
+        return MetricsEndpoint()
+
+    def launch(self, planned: PlannedComponent, plan: Plan, trace: TraceInjection | None = None) -> list[LaunchSpec]:
         """The vllm-router in front of the two tiers.
 
         A tier is addressed through its front when it has one, through each of its copies when it has copies and no
@@ -748,7 +786,7 @@ class RayServiceConfig(BaseServiceConfig):
     # Raw extra flags appended verbatim to `ray start` on every node (e.g. fixed ports).
     extra_args: str = ""
 
-    def launch(self, planned: PlannedComponent, plan: Plan) -> list[LaunchSpec]:
+    def launch(self, planned: PlannedComponent, plan: Plan, trace: TraceInjection | None = None) -> list[LaunchSpec]:
         """The head beside the driver, then one step per spanned pool's other nodes, which join the head."""
         name = component_step_name(planned.path)
         head = planned.nodes[0]

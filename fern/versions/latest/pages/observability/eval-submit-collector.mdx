@@ -36,7 +36,7 @@ otel:
   gym_telemetry: true                 # Gym's own nemo-lens telemetry; needs driver.gym_install (see below)
   gym_span_groups: default,verify     # Gym span groups switched on in the job (add `sandbox` for sandboxed benchmarks)
   gym_logs: true                      # ship Gym's Python logging as OTel logs too
-  vllm_traces: false                  # one span per request from each vLLM service, joined to the rollout trace
+  traces: false                       # services that can trace push their spans (vLLM: one per request), joined to the rollout trace
   gpu_metrics_port: 9400              # dcgm-exporter on the node; null to skip
   node_metrics_port: 9100             # node_exporter on the node; null to skip
   local_node_metrics: [...]           # node_exporter metrics kept in the local metrics.jsonl (see below); null keeps all
@@ -81,17 +81,9 @@ After the driver exits, the script waits one scrape interval so the final counte
 signals the collector process (not its `srun`) on its node, waits for a clean shutdown, and exits with the
 driver's return code. Once the collector stops, its step appends the node-local jsonl to the job directory.
 
-With `vllm_traces: true`, each vLLM service whose API server runs on the collector's node is started
-with `--otlp-traces-endpoint http://localhost:4318/v1/traces`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf`
-(vLLM defaults to gRPC) and `OTEL_SERVICE_NAME=<component>/<service>`, so its spans carry the same
-display identity as its scraped metrics. A service's own `extra_args` and `env` are kept, and an
-explicit `OTEL_SERVICE_NAME` in the service's `env` wins. Only a service with a single API server on the
-collector's node is traced: headless data-parallel workers do not get the flag, and a service answering on
-another node or on several nodes (a tier pinned to a later pool, one server per pool node, Ray Serve
-replicas across nodes) is left untraced rather than pointed at a collector it cannot reach.
+With `traces: true`, every service that declares how it sends traces is asked to push its spans to the collector: a vLLM service (or copy, or prefill/decode tier) is started with `--otlp-traces-endpoint http://<collector host>:4318/v1/traces`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf` (vLLM defaults to gRPC) and `OTEL_SERVICE_NAME=<component>/<service>`, so its spans carry the same display identity as its scraped metrics. The collector host is the collector's node (`GYM_OTEL_COLLECTOR_HOST` in the job script), so a service on another node is traced too. A service's own `extra_args` and `env` are kept, and an explicit `OTEL_SERVICE_NAME` in the service's `env` wins. Headless data-parallel workers do not get the flag. `otel.vllm_traces` is the deprecated name of this switch (see [Migration](/orchestration/migration)).
 
-The collector also copies the rollout id out of each engine span's `gen_ai.request.id` (vLLM's
-`chatcmpl-<rollout id>-<8 hex>`) into `nemo.gym.rollout.id`, the attribute every other Gym span carries,
+Each traced service type also declares how its spans carry the rollout id (for vLLM: the `llm_request` span's `gen_ai.request.id`, `chatcmpl-<rollout id>-<8 hex>`), and the collector copies it into `nemo.gym.rollout.id`, the attribute every other Gym span carries,
 so engine spans group per rollout in any backend without a regex at query time. An engine request id
 that is not Gym's is left alone, and an id the span already carries is never overwritten.
 
@@ -99,9 +91,9 @@ that is not Gym's is left alone, and an id the span already carries is never ove
 
 | Source | How | Notes |
 | --- | --- | --- |
-| Model services (`type: vllm`, ...) | Prometheus scrape of `localhost:<port>/metrics` | `vllm:<name>` is renamed to `vllm_<name>` after parsing so histogram and counter types survive |
-| `dcgm-exporter`, `node_exporter` | Prometheus scrape on the node when the ports are set | per-GPU activity, memory and power; CPU, memory, network |
-| vLLM request spans (`vllm_traces: true`) | `vllm serve --otlp-traces-endpoint` to the collector's OTLP/HTTP port | one `llm_request` span per request with queue, prefill, decode and end-to-end time, time to first token and token counts; a child of the Gym model server's call, so it sits inside the rollout's trace. Needs the OpenTelemetry SDK in the vLLM image (the `vllm/vllm-openai` images have it); off by default because it roughly doubles a run's span volume |
+| Every component that declares a metrics endpoint (vLLM services, copies and tiers; not Ray or a front) | Prometheus scrape of `<host>:<port>/metrics`, the host and the assigned port from the plan (`localhost` on the collector's node) | labels `gym_service` (the step name) and `gym_component` (the component path);  `vllm:<name>` is renamed to `vllm_<name>` after parsing so histogram and counter types survive |
+| `dcgm-exporter`, `node_exporter` | Prometheus scrape on every node of the allocation when the ports are set (`GYM_NODE_<i>`) | per-GPU activity, memory and power; CPU, memory, network |
+| vLLM request spans (`traces: true`) | `vllm serve --otlp-traces-endpoint` to the collector's OTLP/HTTP port | one `llm_request` span per request with queue, prefill, decode and end-to-end time, time to first token and token counts; a child of the Gym model server's call, so it sits inside the rollout's trace. Needs the OpenTelemetry SDK in the vLLM image (the `vllm/vllm-openai` images have it); off by default because it roughly doubles a run's span volume |
 | Gym's servers (nemo-lens) | OTLP on `localhost:4317` (gRPC) and `:4318` (HTTP) | `gym.rollout.duration_ms`, `gym.verify.*`, FastAPI request metrics, one trace per rollout, log records with trace ids; see [Metrics](/main/observability/metrics) and [Span Groups](/main/observability/span-groups) |
 | Spans, as metrics | `span_metrics` connector | every span becomes a duration histogram and a call counter (`traces_span_metrics_*`) keyed by span name, producer and, for sandboxes, provider, so sandbox start/exec latency and error rates need no metric of their own. Remote export only: the local `traces.jsonl` holds the spans themselves |
 

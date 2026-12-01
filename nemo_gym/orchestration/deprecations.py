@@ -195,7 +195,33 @@ SERVER_PER_NODE = Deprecation(
     rewrite=_rewrite_server_per_node,
 )
 
-DEPRECATIONS = [POLICY_FIELDS, SERVER_PER_NODE]
+
+def _otel_traces_apply(raw: dict[str, Any]) -> bool:
+    otel = raw.get("otel")
+    return isinstance(otel, dict) and "vllm_traces" in otel
+
+
+def _rewrite_otel_traces(raw: dict[str, Any], saved_config: bool) -> tuple[dict[str, Any], str]:
+    """`otel.vllm_traces` is the plain `otel.traces` switch: every service that can trace does."""
+    otel = dict(raw["otel"])
+    value = otel.pop("vllm_traces")
+    if "traces" in otel:
+        raise ValueError("`otel` sets both `vllm_traces` and `traces`. Remove `vllm_traces`.")
+    otel["traces"] = value
+    return {**raw, "otel": otel}, (
+        f"`otel.vllm_traces` is deprecated and will be removed in {REMOVE_IN} (migration: {MIGRATION_PAGE}). "
+        f"It is treated as `otel.traces: {str(value).lower()}`."
+    )
+
+
+OTEL_TRACES = Deprecation(
+    name="otel_vllm_traces",
+    remove_in=REMOVE_IN,
+    applies=_otel_traces_apply,
+    rewrite=_rewrite_otel_traces,
+)
+
+DEPRECATIONS = [POLICY_FIELDS, SERVER_PER_NODE, OTEL_TRACES]
 
 
 def translate_deprecated(raw: dict[str, Any], *, saved_config: bool = False) -> tuple[dict[str, Any], list[str]]:
