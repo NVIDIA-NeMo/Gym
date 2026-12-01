@@ -759,6 +759,14 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             earned = sum(v.points for v in verdicts if v.satisfied)
             final_correct = grade.get("final_answer_correct") is True
             fraction = earned / possible if possible else 0.0
+            if not possible and self.config.reward_mode != "final_answer":
+                # A row without rubric points scores 0.0 as before; the weighted reward is meaningless for it.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason="The row has no rubric points, so its weighted reward is 0.0",
+                    stage="verification",
+                )
             reward = float(final_correct) if self.config.reward_mode == "final_answer" else fraction
             return BigFinanceVerifyResponse(
                 **body.model_dump(),

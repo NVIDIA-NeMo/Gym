@@ -503,3 +503,138 @@ class TestVerifyRecordsWhatItGradesDespiteAFailure:
 
         assert isinstance(raised.value, AgentRepositoryError) == is_agents
         server._stop_sandbox.assert_awaited_once_with(sandbox)
+
+
+class TestSeedAndRetriesRecordWhatTheyScoreDespite:
+    """Seeding goes on, and a verification that never completes is scored 0, as before. Each is recorded."""
+
+    @staticmethod
+    def _sandbox(**failing):
+        """A sandbox whose commands succeed unless their text contains a key of ``failing``."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        async def run(command, **kwargs):
+            for needle, (code, out, err) in failing.items():
+                if needle in command:
+                    return SimpleNamespace(return_code=code, error_type=None, stdout=out, stderr=err)
+            return SimpleNamespace(return_code=0, error_type=None, stdout="abc123\n", stderr="")
+
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(side_effect=run)
+        sandbox._handle.sandbox_id = "sb-1"
+        return sandbox
+
+    @staticmethod
+    def _server(monkeypatch, sandbox):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from nemo_gym.client import ServerClient
+        from resources_servers.denovo_swe.app import DeNovoSWEResourcesServer, DeNovoSWEResourcesServerConfig
+
+        config = DeNovoSWEResourcesServerConfig(
+            host="localhost",
+            port=0,
+            entrypoint="",
+            name="",
+            sandbox_provider="p",
+            sandbox_config={},
+            apply_anti_cheating=False,
+            inconclusive_verification_retries=1,
+        )
+        server = DeNovoSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server._create_sandbox = AsyncMock(return_value=sandbox)
+        server._stop_sandbox = AsyncMock()
+        return server
+
+    @staticmethod
+    def _request():
+        from starlette.requests import Request
+
+        from nemo_gym.client import SESSION_ID_KEY
+
+        return Request({"type": "http", "session": {SESSION_ID_KEY: "s1"}})
+
+    @staticmethod
+    def _seed_body():
+        from resources_servers.denovo_swe.app import DeNovoSWESeedSessionRequest
+
+        return DeNovoSWESeedSessionRequest.model_validate(
+            {
+                k: v
+                for k, v in TestVerifyResponseShape._body().items()
+                if k not in ("responses_create_params", "response")
+            }
+        )
+
+    @staticmethod
+    def _recorded(log):
+        return [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+
+    async def test_a_healthy_seed_records_nothing(self, monkeypatch) -> None:
+        from nemo_gym.core import RequestFailureLog
+
+        server = self._server(monkeypatch, self._sandbox())
+        with RequestFailureLog.capture() as log:
+            await server.seed_session(self._request(), self._seed_body())
+        assert server._session_id_to_base_commit["s1"] == "abc123"
+        assert self._recorded(log) == []
+
+    async def test_seed_failures_are_recorded_and_seeding_goes_on_as_before(self, monkeypatch) -> None:
+        from nemo_gym.core import RequestFailureLog
+
+        sandbox = self._sandbox(
+            **{
+                "nemo_gym_seed_prep.sh": (1, "", "wipe failed"),
+                "rev-parse --git-dir": (128, "", "not a repo"),
+                "git init": (1, "", "init failed"),
+                "rev-parse HEAD": (128, "", "no HEAD"),
+            }
+        )
+        server = self._server(monkeypatch, sandbox)
+        with RequestFailureLog.capture() as log:
+            response = await server.seed_session(self._request(), self._seed_body())
+
+        assert response.sandbox_handle == "sb-1"  # unchanged: seeding still returns the sandbox
+        assert server._session_id_to_base_commit["s1"] == ""  # unchanged: the empty base commit is stored
+        events = self._recorded(log)
+        assert len(events) == 3
+        assert {(e.boundary.value, e.failure_kind, e.stage) for e in events} == {
+            ("resources_server", "verifier_error", "seed")
+        }
+        reasons = " | ".join(e.failure_reason for e in events)
+        assert "wipe failed" in reasons and "init failed" in reasons and "no HEAD" in reasons
+
+    @pytest.mark.parametrize("completed, recorded", [(False, 1), (True, 0)])
+    async def test_verification_that_never_completes_is_scored_zero_and_recorded(
+        self, monkeypatch, completed, recorded
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from nemo_gym.core import RequestFailureLog
+        from resources_servers.denovo_swe import app as denovo_app
+        from resources_servers.denovo_swe.verification import VerificationResult
+
+        server = self._server(monkeypatch, self._sandbox())
+        server.config.is_verifying_golden_patch = True
+        result = VerificationResult(
+            completed=completed,
+            resolved=False,
+            patch_applied=False,
+            test_results={},
+            test_output="",
+            error="no report",
+        )
+        run_verification = AsyncMock(return_value=result)
+        monkeypatch.setattr(denovo_app, "run_verification", run_verification)
+
+        with RequestFailureLog.capture() as log:
+            response = await server.verify(self._request(), TestVerifyRecordsWhatItGradesDespiteAFailure._body())
+
+        assert response.reward == 0.0 and response.mask_sample is False  # unchanged
+        assert response.evaluation_completed is completed
+        assert run_verification.await_count == (2 if not completed else 1)  # the retry setting is unchanged
+        events = self._recorded(log)
+        assert len(events) == recorded
+        if recorded:
+            assert events[0].failure_kind == "verifier_error" and "after 2 attempt(s)" in events[0].failure_reason

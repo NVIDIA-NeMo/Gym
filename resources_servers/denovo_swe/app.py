@@ -217,6 +217,13 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
         )
         if result.return_code != 0:
             print(f"Failed to init git repo at {workdir}: {result.stdout}\n{result.stderr}", file=sys.stderr)
+            # Seeding goes on, as before, without a base commit to diff against; record it.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"git init failed at {workdir} while seeding: {result.stderr or result.stdout}",
+                stage="seed",
+            )
 
     async def _pristine_untracked_files(self, sandbox: AsyncSandbox, workdir: str) -> frozenset[str]:
         """List of files ``workdir`` holds untracked before the agent touches it."""
@@ -276,13 +283,29 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 f"(non-fatal, matching build_eval_script's own tolerance): {prep_result.stderr}",
                 file=sys.stderr,
             )
+            # The agent may still see the source it is meant to regenerate, so the task is not what it claims to be.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"seed prep (wipe and README) failed for {body.instance_id}: {prep_result.stderr}",
+                stage="seed",
+            )
 
         await self._ensure_git_repo(sandbox, body.workdir)
         if self.config.apply_anti_cheating:
             await apply_anti_cheat_setup(sandbox, body.workdir, body.instance_id, "denovo_swe")
 
         head_result = await sandbox.exec(f"git -C {shlex.quote(body.workdir)} rev-parse HEAD")
-        self._session_id_to_base_commit[session_id] = (head_result.stdout or "").strip()
+        base_commit = (head_result.stdout or "").strip()
+        if head_result.return_code != 0 or not base_commit:
+            # No base commit means the first verify cannot extract the agent's patch. Seeding goes on, as before.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"git rev-parse HEAD failed while seeding {body.instance_id}: {head_result.stderr or 'no output'}",
+                stage="seed",
+            )
+        self._session_id_to_base_commit[session_id] = base_commit
         self._session_id_to_pristine_untracked[session_id] = await self._pristine_untracked_files(
             sandbox, body.workdir
         )
@@ -377,6 +400,16 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                     f"retrying on a fresh sandbox ({attempt}/{attempts - 1})",
                     flush=True,
                 )
+
+        if not result.completed:
+            # Scored 0 as before. evaluation_completed=False says so on the row; the record makes it visible to a run
+            # check as well.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=f"Verification did not complete after {attempts} attempt(s): {result.error}",
+                stage="verification",
+            )
 
         return DeNovoSWEVerifyResponse.model_validate(
             body.model_dump()
