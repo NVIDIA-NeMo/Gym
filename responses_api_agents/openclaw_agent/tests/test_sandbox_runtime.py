@@ -23,7 +23,9 @@ from nemo_gym.agents import AgentSeedRejectedError, SandboxPlatform
 from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxSpec
 from responses_api_agents.openclaw_agent import sandbox_runtime
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
+    EXEC_TOOL_UNAVAILABLE,
     SANDBOX_NODE_VERSION,
+    ExecToolUnavailableError,
     sandbox_node_build,
     upload_openclaw_runtime,
     uploaded_runtime_dir,
@@ -653,6 +655,21 @@ async def test_only_a_sandbox_with_an_older_glibc_is_sent_the_newer_one(task, mo
 
 
 @pytest.mark.sandbox
+async def test_an_image_whose_helper_does_not_load_with_the_newer_glibc_either_is_named(task, monkeypatch) -> None:
+    """The installer's verdict on the image is raised apart from a failed installation, which may pass later."""
+    platform = SandboxPlatform("x86_64", "gnu", 31)
+    monkeypatch.setattr(sandbox_runtime, "probe_sandbox_platform", AsyncMock(return_value=platform))
+    # This patchelf changes nothing, so the helper does not load under the newer glibc either.
+    unchanged = _newer_glibc(task.root / "newer-glibc.tar.gz", patchelf="#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", AsyncMock(return_value=unchanged))
+
+    with pytest.raises(ExecToolUnavailableError, match=EXEC_TOOL_UNAVAILABLE):
+        await _upload(task)
+
+    assert not task.runtime.exists() and _leftovers(task) == []
+
+
+@pytest.mark.sandbox
 async def test_a_runtime_already_in_the_sandbox_is_kept_and_nothing_is_uploaded(task, monkeypatch) -> None:
     await _upload(task)
     (task.runtime / "session-file").write_text("in use")
@@ -878,9 +895,26 @@ def test_the_installer_never_publishes_a_node_whose_exec_helper_still_does_not_l
 
     done = _install(image, setup)
 
-    assert done.returncode != 0
+    # Exit 3 with this wording is the installer's verdict on the image, apart from a failed step.
+    assert done.returncode == 3, done.stderr
+    assert f"OpenClaw {VERSION} {EXEC_TOOL_UNAVAILABLE}" in done.stderr
     assert not image.runtime.exists()
     assert not setup.exists()
+
+
+def test_the_installer_reports_a_patched_node_that_does_not_start_as_a_failed_step(image) -> None:
+    setup = _setup(image, _fake_node(image))
+    # This patchelf leaves a Node.js that cannot be started at all.
+    _newer_glibc(
+        setup / "glibc.tar.gz",
+        patchelf='#!/bin/sh\nfor file; do :; done\nprintf "#!/bin/sh\\nexit 126\\n" > "$file"\n',
+    )
+
+    done = _install(image, setup)
+
+    assert done.returncode == 126, done.stderr
+    assert EXEC_TOOL_UNAVAILABLE not in done.stderr
+    assert not image.runtime.exists()
 
 
 def test_the_installer_keeps_openclaw_out_of_directories_the_task_names(image) -> None:

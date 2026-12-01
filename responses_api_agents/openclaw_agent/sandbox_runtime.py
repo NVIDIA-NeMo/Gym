@@ -84,6 +84,8 @@ _NODE_DOWNLOADS = "https://nodejs.org/dist"
 _NODE_MIN_GLIBC_MINOR = 28
 # `uname -m` spellings of the CPUs the Linux builds run on, and the name npm and nodejs.org use for each.
 _NPM_CPU = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+#: What the installers and the runtime check say of an image that cannot load the exec tool's process helper.
+EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
 # The newest glibc whose symbols the exec tool's compiled process helper (@openclaw/proc-safe) uses. A sandbox with
 # an older one is sent the newer glibc below, which the installer uses only when the helper does not load.
 _HELPER_GLIBC_MINOR = 34
@@ -142,6 +144,13 @@ def sandbox_node_build(platform: SandboxPlatform) -> str:
             f"sandbox has glibc 2.{platform.glibc_minor}"
         )
     return f"linux-{_NPM_CPU[platform.arch]}"
+
+
+class ExecToolUnavailableError(RuntimeError):
+    """The sandbox image cannot load the exec tool's process helper, with the newer glibc it was sent either.
+
+    Every attempt on the image ends the same way, unlike a download or an installation that failed.
+    """
 
 
 def _cache_dir() -> Path:
@@ -493,8 +502,10 @@ async def upload_openclaw_runtime(
     there. ``timeout_s`` bounds the whole installation, including a build that another seed started.
 
     Raises ``AgentSeedRejectedError`` when no pinned Node.js build runs on the sandbox's platform or the release
-    does not accept the pinned Node.js, ``RuntimeError`` when the host build, a download or the installation in the
-    sandbox fails or the host build outlasts its own deadline, and ``TimeoutError`` when ``timeout_s`` runs out.
+    does not accept the pinned Node.js, ``ExecToolUnavailableError`` when the exec tool's process helper does not
+    load in the sandbox with the newer glibc either, another ``RuntimeError`` when the host build, a download or
+    the installation in the sandbox fails or the host build outlasts its own deadline, and ``TimeoutError`` when
+    ``timeout_s`` runs out.
     """
     try:
         async with asyncio.timeout(timeout_s):
@@ -545,6 +556,9 @@ async def upload_openclaw_runtime(
                     await _discard(sandbox, setup)
     except TimeoutError as error:
         raise TimeoutError(f"Installing the uploaded OpenClaw runtime took longer than {timeout_s} s") from error
+    if result.error_type is None and result.return_code == 3 and EXEC_TOOL_UNAVAILABLE in (result.stderr or ""):
+        # The installer's own verdict on the image; nothing was published.
+        raise ExecToolUnavailableError((result.stderr or "").strip()[-2000:])
     if result.return_code != 0 or result.error_type is not None:
         raise RuntimeError(
             f"Installing the uploaded OpenClaw runtime failed with {result.error_type or result.return_code}: "

@@ -76,7 +76,15 @@ if [ -f "$setup_dir/glibc.tar.gz" ] && ! "$node" -e "$helper_loads" "$package"; 
   "$setup_dir/patchelf" --set-interpreter "$runtime_dir/glibc/$loader" "$node"
   # The interpreter is named where the runtime is published, which does not exist yet.
   start_node=("$fresh/glibc/$loader" --library-path "$fresh/glibc" "$node")
-  "${start_node[@]}" -e "$helper_loads" "$package"
+  # Exit 3 marks an image that cannot run the tool, as in install_openclaw_runtime.sh: every attempt on it ends the
+  # same way. Any other failure of the patched Node.js is reported as it is.
+  helper_status=0
+  "${start_node[@]}" -e "$helper_loads" "$package" || helper_status=$?
+  if [ "$helper_status" -eq 4 ]; then
+    echo "OpenClaw ${openclaw_version} cannot run its exec tool in this image: its compiled process helper does not load, with the newer glibc it was sent either." >&2
+    exit 3
+  fi
+  [ "$helper_status" -eq 0 ] || exit "$helper_status"
 fi
 # rename(2) never replaces a directory that has entries, so a runtime another seed published stays in place, whole,
 # and this one is discarded with SETUP_DIR. A published runtime is never replaced: a session may be running from it.

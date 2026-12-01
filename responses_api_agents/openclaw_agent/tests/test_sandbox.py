@@ -49,6 +49,7 @@ from responses_api_agents.openclaw_agent.app import (
     _runtime_matches,
     _unique_usage_messages,
 )
+from responses_api_agents.openclaw_agent.sandbox_runtime import ExecToolUnavailableError
 
 
 def seed(*, session_id: str | None = None) -> AgentSeedSessionRequest:
@@ -2230,8 +2231,18 @@ _HELPER_UNAVAILABLE = (
         # and an image whose glibc cannot load the exec tool's process helper, refuse the seed.
         (None, (0, "2026.6.11\n24.22.3\n>=26.1.0", ""), 422),
         (None, (4, "2026.6.11\n24.22.3\n>=22.19.0", _HELPER_UNAVAILABLE), 422),
+        # The installer in the sandbox found that the helper does not load with the newer glibc either: the same
+        # refusal, not a failed installation that another attempt might pass.
+        (ExecToolUnavailableError(_HELPER_UNAVAILABLE), None, 422),
     ],
-    ids=["published", "failed", "unsupported_platform", "unsupported_engine", "exec_helper_unavailable"],
+    ids=[
+        "published",
+        "failed",
+        "unsupported_platform",
+        "unsupported_engine",
+        "exec_helper_unavailable",
+        "exec_helper_unavailable_at_install",
+    ],
 )
 def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_sandbox(setup, failure, probe, status):
     agent, sandbox = setup
@@ -2276,9 +2287,11 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         sandbox.stop.assert_awaited_once()
     reported = FailureHeader.decode(created.headers)
     kinds = [event.failure_kind for event in reported.events.values()] if reported is not None else []
-    if probe is not None and probe[0] == 4:
+    if isinstance(failure, ExecToolUnavailableError) or (probe is not None and probe[0] == 4):
         assert "cannot run its exec tool in this image" in created.json()["detail"]
         assert kinds == ["agent_runtime_unsupported"]
+        (event,) = reported.events.values()
+        assert (event.boundary, event.stage, event.operation) == ("harness", "seed", "openclaw.setup")
     else:
         # Another refusal, such as a Node.js outside the release's range, names no harness kind.
         assert "agent_runtime_unsupported" not in kinds

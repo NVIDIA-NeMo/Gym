@@ -117,7 +117,12 @@ from responses_api_agents.openclaw_agent.observability import (
     reconcile_openclaw_calls,
 )
 from responses_api_agents.openclaw_agent.sandbox import _SANDBOX_PATH_CHECK, OpenClawSandboxSession
-from responses_api_agents.openclaw_agent.sandbox_runtime import upload_openclaw_runtime, uploaded_runtime_dir
+from responses_api_agents.openclaw_agent.sandbox_runtime import (
+    EXEC_TOOL_UNAVAILABLE,
+    ExecToolUnavailableError,
+    upload_openclaw_runtime,
+    uploaded_runtime_dir,
+)
 from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
     ensure_openclaw,
@@ -599,7 +604,6 @@ _EXEC_HELPER_CHECK = (
     'try { p=r.resolve("@openclaw/proc-safe/reaper") } catch { process.exit(0) } '
     'import(require("url").pathToFileURL(p).href).then((m)=>process.exit(m.isSupported()?0:4))'
 )
-_EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
 
 
 def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedError:
@@ -612,7 +616,7 @@ def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedE
         boundary="harness",
         failure_kind=AGENT_RUNTIME_UNSUPPORTED,
         failure_reason=(
-            f"OpenClaw {openclaw_version} {_EXEC_TOOL_UNAVAILABLE}: its compiled process helper does not load "
+            f"OpenClaw {openclaw_version} {EXEC_TOOL_UNAVAILABLE}: its compiled process helper does not load "
             "(it needs glibc 2.33 or newer, or musl)."
         ),
         operation="openclaw.setup",
@@ -936,12 +940,19 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             prepared_directory = True
             if self.config.sandbox_runtime_upload:
                 # Needs no network, root or package manager in the sandbox; a runtime already there is kept.
-                await upload_openclaw_runtime(
-                    sandbox,
-                    runtime_dir=runtime,
-                    openclaw_version=self.config.openclaw_version,
-                    timeout_s=self.config.sandbox_install_timeout_seconds,
-                )
+                try:
+                    await upload_openclaw_runtime(
+                        sandbox,
+                        runtime_dir=runtime,
+                        openclaw_version=self.config.openclaw_version,
+                        timeout_s=self.config.sandbox_install_timeout_seconds,
+                    )
+                except ExecToolUnavailableError as error:
+                    # The installer found the same as the check below does for a published runtime.
+                    raise _exec_tool_refusal(
+                        self.config.openclaw_version,
+                        f"OpenClaw {self.config.openclaw_version} cannot run in this task image: {error}",
+                    )
             if self.config.sandbox_runtime_dir or self.config.sandbox_runtime_upload:
                 # Probe the CLI with a private home, then verify the package version, its Node engine range and that
                 # the exec tool's compiled process helper loads.
@@ -949,7 +960,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 package = shlex.quote(runtime + "/openclaw/node_modules/openclaw/package.json")
                 version_home = f"{directory}/openclaw-version-home"
                 unavailable = shlex.quote(
-                    f"OpenClaw {self.config.openclaw_version} {_EXEC_TOOL_UNAVAILABLE}: its compiled process helper "
+                    f"OpenClaw {self.config.openclaw_version} {EXEC_TOOL_UNAVAILABLE}: its compiled process helper "
                     "does not load (it needs glibc 2.33 or newer, or musl)."
                 )
                 checked = await sandbox.exec(
@@ -977,7 +988,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         f"OpenClaw runtime in {runtime} does not run openclaw_version {self.config.openclaw_version} "
                         f"(exit {checked.return_code}): {details}"
                     )
-                    if checked.return_code == 4 and _EXEC_TOOL_UNAVAILABLE in (checked.stderr or ""):
+                    if checked.return_code == 4 and EXEC_TOOL_UNAVAILABLE in (checked.stderr or ""):
                         raise _exec_tool_refusal(self.config.openclaw_version, detail)
                     raise AgentSeedRejectedError(detail)
             else:
@@ -991,7 +1002,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     cwd=workdir,
                     timeout_s=self.config.sandbox_install_timeout_seconds,
                 )
-                unavailable = _EXEC_TOOL_UNAVAILABLE in (installed.stderr or "")
+                unavailable = EXEC_TOOL_UNAVAILABLE in (installed.stderr or "")
                 if installed.return_code == 3 and not installed.error_type and unavailable:
                     # The image cannot load OpenClaw's compiled process helper; every attempt fails the same way.
                     raise _exec_tool_refusal(
