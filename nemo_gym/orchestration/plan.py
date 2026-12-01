@@ -53,6 +53,8 @@ class PlannedComponent(BaseModel):
     service: str
     # Its key in the parent's `components()`, or "router" for the front of a composite; None for a plain service.
     component: str | None = None
+    # The index of this copy, for a copy of a service that runs as several; None for every other component.
+    copy: int | None = None
     # Allocation node indexes. Several for a service that spans nodes.
     nodes: list[int]
     # Total GPUs requested, from `resource_request()`.
@@ -108,8 +110,6 @@ class HealthTarget(BaseModel):
     timeout_seconds: int
     # Index of the process whose first node answers.
     serving_process: int = 0
-    # Also probe every node of the serving process, not only the first: one server per node.
-    every_node: bool = False
 
 
 class LaunchSpec(BaseModel):

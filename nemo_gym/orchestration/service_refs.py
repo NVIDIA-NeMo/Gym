@@ -21,7 +21,7 @@ the config and substitutes them.
 
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,21 +59,26 @@ class ServiceAccessors:
     so it is an OmegaConf reference to a driver env var and `host_deferred` is set."""
 
     url: str | list[str]
-    host: str
-    port: str
+    # None for a service with no front: no single value exists, and `url` lists one address per copy.
+    host: str | None
+    port: str | None
     model: str
     api_key: str = PLACEHOLDER_KEY
-    host_deferred: bool = False
+    # The component paths whose hosts these values read from driver env vars.
+    host_paths: tuple[str, ...] = ()
 
 
-def resolve_service_refs(run: dict[str, Any], services: Mapping[str, Any]) -> tuple[dict[str, Any], set[str]]:
+def resolve_service_refs(
+    run: dict[str, Any], services: Mapping[str, Any], plan: Callable[[], Any] | None = None
+) -> tuple[dict[str, Any], set[str]]:
     """`run` with its `service:` references resolved, and the services whose deferred host it used.
 
     The result is a new dict: the input may be shared with the caller, who may keep it as a record of
-    what was submitted. `services` maps names to configs; those that serve a model have `accessors(name)`.
+    what was submitted. `services` maps names to configs; those that serve a model have `accessors(name, plan)`.
+    `plan` returns the job's plan when a service needs where its components run.
     """
     deferred: set[str] = set()
-    return _resolve(run, services, deferred, parent=None), deferred
+    return _resolve(run, services, deferred, None, plan), deferred
 
 
 def check_host_var_collisions(deferred: set[str]) -> None:
@@ -90,22 +95,31 @@ def check_host_var_collisions(deferred: set[str]) -> None:
 
 
 def _resolve(
-    run: dict[str, Any], services: Mapping[str, Any], deferred: set[str], parent: str | None
+    run: dict[str, Any],
+    services: Mapping[str, Any],
+    deferred: set[str],
+    parent: str | None,
+    plan: Callable[[], Any] | None,
 ) -> dict[str, Any]:
     resolved: dict[str, Any] = {}
     for key, value in run.items():
         if isinstance(value, dict):
-            resolved[key] = _resolve(value, services, deferred, parent=key)
+            resolved[key] = _resolve(value, services, deferred, key, plan)
         elif isinstance(value, str) and value.startswith(SERVICE_REF_PREFIX):
             name, _, field = value[len(SERVICE_REF_PREFIX) :].partition(".")
-            accessors = _accessors(name, services)
-            if accessors.host_deferred:
-                deferred.add(name)
+            accessors = _accessors(name, services, plan)
+            deferred.update(accessors.host_paths)
             if field:
                 if field not in SERVICE_FIELDS:
                     raise ValueError(f"'{value}': unknown field '{field}' (one of {', '.join(SERVICE_FIELDS)}).")
                 if field == "url" and parent is not None:
                     _check_url_count(value, parent, key, accessors.url)
+                if getattr(accessors, field) is None:
+                    raise ValueError(
+                        f"'{value}': '{name}' has no front, so it has no single {field}: it exposes "
+                        f"{len(accessors.url)} URLs. Reference `{SERVICE_REF_PREFIX}{name}.url`, or give the service "
+                        "a front."
+                    )
                 resolved[key] = getattr(accessors, field)
             elif key in SERVER_TYPE_FIELDS:
                 url_field, model_field, key_field = SERVER_TYPE_FIELDS[key]
@@ -122,7 +136,7 @@ def _resolve(
 
 
 def _check_url_count(reference: str, server_type: str, url_field: str, url: str | list[str]) -> None:
-    """One address fits any field. Several (a `server_per_node` service) need a field that takes a list: a pair known
+    """One address fits any field. Several (a service with copies and no front) need a field that takes a list: a pair known
     not to is an error, and an unknown pair passes through with a warning, since a mismatch then fails when Gym starts."""
     if isinstance(url, str) or len(url) < 2:
         return
@@ -140,10 +154,10 @@ def _check_url_count(reference: str, server_type: str, url_field: str, url: str 
         )
 
 
-def _accessors(name: str, services: Mapping[str, Any]) -> ServiceAccessors:
+def _accessors(name: str, services: Mapping[str, Any], plan: Callable[[], Any] | None) -> ServiceAccessors:
     if name not in services:
         raise ValueError(f"'{SERVICE_REF_PREFIX}{name}' does not match any service ({', '.join(sorted(services))}).")
     service = services[name]
     if not hasattr(service, "accessors"):
         raise ValueError(f"'{SERVICE_REF_PREFIX}{name}' is a {service.type} service, which does not serve a model.")
-    return service.accessors(name)
+    return service.accessors(name, plan)

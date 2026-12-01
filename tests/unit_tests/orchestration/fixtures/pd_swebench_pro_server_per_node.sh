@@ -10,8 +10,16 @@
 # Plan (node indexes of the allocation):
 #   pool prefill: nodes 0-3
 #   pool decode: nodes 4-9
-#   policy/prefill: nodes 0-3  gpus 0-3  ports port=8001 nixl_side_channel_port=5600
-#   policy/decode: nodes 4-9  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/prefill/0: nodes 0  gpus 0-3  ports port=8001 nixl_side_channel_port=5600
+#   policy/prefill/1: nodes 1  gpus 0-3  ports port=8001 nixl_side_channel_port=5600
+#   policy/prefill/2: nodes 2  gpus 0-3  ports port=8001 nixl_side_channel_port=5600
+#   policy/prefill/3: nodes 3  gpus 0-3  ports port=8001 nixl_side_channel_port=5600
+#   policy/decode/0: nodes 4  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/decode/1: nodes 5  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/decode/2: nodes 6  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/decode/3: nodes 7  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/decode/4: nodes 8  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
+#   policy/decode/5: nodes 9  gpus 0-3  ports port=8002 nixl_side_channel_port=5601
 #   policy: nodes 0  ports port=8000
 #   driver: nodes 0
 #   otel_collector: nodes 0
@@ -38,18 +46,42 @@ export GYM_NODE_6="${gym_nodes[6]}"
 export GYM_NODE_7="${gym_nodes[7]}"
 export GYM_NODE_8="${gym_nodes[8]}"
 export GYM_NODE_9="${gym_nodes[9]}"
-export GYM_SERVICE_POLICY_PREFILL_HOST="${gym_nodes[0]}"
-export GYM_SERVICE_POLICY_PREFILL_PORT=8001
-export GYM_SERVICE_POLICY_DECODE_HOST="${gym_nodes[4]}"
-export GYM_SERVICE_POLICY_DECODE_PORT=8002
+export GYM_SERVICE_POLICY_PREFILL_0_HOST="${gym_nodes[0]}"
+export GYM_SERVICE_POLICY_PREFILL_0_PORT=8001
+export GYM_SERVICE_POLICY_PREFILL_1_HOST="${gym_nodes[1]}"
+export GYM_SERVICE_POLICY_PREFILL_1_PORT=8001
+export GYM_SERVICE_POLICY_PREFILL_2_HOST="${gym_nodes[2]}"
+export GYM_SERVICE_POLICY_PREFILL_2_PORT=8001
+export GYM_SERVICE_POLICY_PREFILL_3_HOST="${gym_nodes[3]}"
+export GYM_SERVICE_POLICY_PREFILL_3_PORT=8001
+export GYM_SERVICE_POLICY_DECODE_0_HOST="${gym_nodes[4]}"
+export GYM_SERVICE_POLICY_DECODE_0_PORT=8002
+export GYM_SERVICE_POLICY_DECODE_1_HOST="${gym_nodes[5]}"
+export GYM_SERVICE_POLICY_DECODE_1_PORT=8002
+export GYM_SERVICE_POLICY_DECODE_2_HOST="${gym_nodes[6]}"
+export GYM_SERVICE_POLICY_DECODE_2_PORT=8002
+export GYM_SERVICE_POLICY_DECODE_3_HOST="${gym_nodes[7]}"
+export GYM_SERVICE_POLICY_DECODE_3_PORT=8002
+export GYM_SERVICE_POLICY_DECODE_4_HOST="${gym_nodes[8]}"
+export GYM_SERVICE_POLICY_DECODE_4_PORT=8002
+export GYM_SERVICE_POLICY_DECODE_5_HOST="${gym_nodes[9]}"
+export GYM_SERVICE_POLICY_DECODE_5_PORT=8002
 export GYM_SERVICE_POLICY_HOST="${gym_nodes[0]}"
 export GYM_SERVICE_POLICY_PORT=8000
 export GYM_OTEL_COLLECTOR_HOST="${gym_nodes[0]}"
 echo "[gym] topology"
 echo "[gym]   pool prefill: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}"
 echo "[gym]   pool decode: nodes ${gym_nodes[4]} ${gym_nodes[5]} ${gym_nodes[6]} ${gym_nodes[7]} ${gym_nodes[8]} ${gym_nodes[9]}"
-echo "[gym]   policy/prefill: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}  gpus 0-3  ports port=8001 nixl_side_channel_port=5600"
-echo "[gym]   policy/decode: nodes ${gym_nodes[4]} ${gym_nodes[5]} ${gym_nodes[6]} ${gym_nodes[7]} ${gym_nodes[8]} ${gym_nodes[9]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/prefill/0: nodes ${gym_nodes[0]}  gpus 0-3  ports port=8001 nixl_side_channel_port=5600"
+echo "[gym]   policy/prefill/1: nodes ${gym_nodes[1]}  gpus 0-3  ports port=8001 nixl_side_channel_port=5600"
+echo "[gym]   policy/prefill/2: nodes ${gym_nodes[2]}  gpus 0-3  ports port=8001 nixl_side_channel_port=5600"
+echo "[gym]   policy/prefill/3: nodes ${gym_nodes[3]}  gpus 0-3  ports port=8001 nixl_side_channel_port=5600"
+echo "[gym]   policy/decode/0: nodes ${gym_nodes[4]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/decode/1: nodes ${gym_nodes[5]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/decode/2: nodes ${gym_nodes[6]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/decode/3: nodes ${gym_nodes[7]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/decode/4: nodes ${gym_nodes[8]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
+echo "[gym]   policy/decode/5: nodes ${gym_nodes[9]}  gpus 0-3  ports port=8002 nixl_side_channel_port=5601"
 echo "[gym]   policy: nodes ${gym_nodes[0]}  ports port=8000"
 echo "[gym]   driver: nodes ${gym_nodes[0]}"
 echo "[gym]   otel_collector: nodes ${gym_nodes[0]}"
@@ -60,18 +92,71 @@ export GYM_POOL_DECODE_NODES="$(IFS=,; echo "${gym_nodes[*]:4:6}")"
 env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=acct --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/swebench_pro/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/swebench_pro/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
 OTEL_COLLECTOR_PID=$!
 
-# service: policy-prefill
-srun --overlap --nodelist="${GYM_POOL_PREFILL_NODES}" --nodes=4 --ntasks=4 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+# service: policy-prefill-0
+srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-0-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
 export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
 exec vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'' &
-POLICY_PREFILL_PID=$!
+POLICY_PREFILL_0_PID=$!
 
-# service: policy-decode
-env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${GYM_POOL_DECODE_NODES}" --nodes=6 --ntasks=6 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+# service: policy-prefill-1
+srun --overlap --nodelist="${gym_nodes[1]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-1-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+exec vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_PREFILL_1_PID=$!
+
+# service: policy-prefill-2
+srun --overlap --nodelist="${gym_nodes[2]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-2-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+exec vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_PREFILL_2_PID=$!
+
+# service: policy-prefill-3
+srun --overlap --nodelist="${gym_nodes[3]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-prefill-3-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+exec vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_PREFILL_3_PID=$!
+
+# service: policy-decode-0
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[4]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-0-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
 export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
 export NCCL_DEBUG=WARN
 exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
-POLICY_DECODE_PID=$!
+POLICY_DECODE_0_PID=$!
+
+# service: policy-decode-1
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[5]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-1-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
+export NCCL_DEBUG=WARN
+exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_DECODE_1_PID=$!
+
+# service: policy-decode-2
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[6]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-2-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
+export NCCL_DEBUG=WARN
+exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_DECODE_2_PID=$!
+
+# service: policy-decode-3
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[7]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-3-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
+export NCCL_DEBUG=WARN
+exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_DECODE_3_PID=$!
+
+# service: policy-decode-4
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[8]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-4-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
+export NCCL_DEBUG=WARN
+exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_DECODE_4_PID=$!
+
+# service: policy-decode-5
+env UCX_TLS=rc,cuda_copy srun --overlap --nodelist="${gym_nodes[9]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-decode-5-$SLURM_JOB_ID.log bash -c 'export VLLM_NIXL_SIDE_CHANNEL_HOST=$(hostname)
+export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
+export NCCL_DEBUG=WARN
+exec vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'' &
+POLICY_DECODE_5_PID=$!
 
 # service: policy
 srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --no-container-mount-home --container-image=vllm:img --kill-on-bad-exit=1 --wait=1 --account=acct --output=logs/policy-$SLURM_JOB_ID.log vllm-router --prefill-policy cache_aware --decode-policy cache_aware --vllm-pd-disaggregation --prefill "http://${gym_nodes[0]}:8001" --prefill "http://${gym_nodes[1]}:8001" --prefill "http://${gym_nodes[2]}:8001" --prefill "http://${gym_nodes[3]}:8001" --decode "http://${gym_nodes[4]}:8002" --decode "http://${gym_nodes[5]}:8002" --decode "http://${gym_nodes[6]}:8002" --decode "http://${gym_nodes[7]}:8002" --decode "http://${gym_nodes[8]}:8002" --decode "http://${gym_nodes[9]}:8002" --host 0.0.0.0 --port 8000 --intra-node-data-parallel-size 1 --request-timeout-secs 86400 --log-level error &
@@ -98,44 +183,212 @@ if [ $OTEL_COLLECTOR_READY -eq 0 ]; then
 fi
 
 
-# Wait for policy-prefill (try multiple health endpoints)
-echo "Waiting for policy-prefill at http://localhost:8001..."
-POLICY_PREFILL_READY=0
+# Wait for policy-prefill-0 (try multiple health endpoints)
+echo "Waiting for policy-prefill-0 at http://localhost:8001..."
+POLICY_PREFILL_0_READY=0
 for _i in $(seq 1 12); do
     if curl -sf "http://localhost:8001/health" > /dev/null 2>&1; then
-        echo "  policy-prefill ready."
-        POLICY_PREFILL_READY=1
+        echo "  policy-prefill-0 ready."
+        POLICY_PREFILL_0_READY=1
         break
     fi
-    if [ -n "${POLICY_PREFILL_PID:-}" ] && ! kill -0 $POLICY_PREFILL_PID 2>/dev/null; then
-        echo "  policy-prefill died during startup."
+    if [ -n "${POLICY_PREFILL_0_PID:-}" ] && ! kill -0 $POLICY_PREFILL_0_PID 2>/dev/null; then
+        echo "  policy-prefill-0 died during startup."
         exit 1
     fi
     sleep 5
 done
-if [ $POLICY_PREFILL_READY -eq 0 ]; then
-    echo "ERROR: policy-prefill did not become healthy after 12 attempts."
+if [ $POLICY_PREFILL_0_READY -eq 0 ]; then
+    echo "ERROR: policy-prefill-0 did not become healthy after 12 attempts."
     exit 1
 fi
 
 
-# Wait for policy-decode (try multiple health endpoints)
-echo "Waiting for policy-decode at http://${gym_nodes[4]}:8002..."
-POLICY_DECODE_READY=0
+# Wait for policy-prefill-1 (try multiple health endpoints)
+echo "Waiting for policy-prefill-1 at http://${gym_nodes[1]}:8001..."
+POLICY_PREFILL_1_READY=0
 for _i in $(seq 1 12); do
-    if curl -sf "http://${gym_nodes[4]}:8002/health" > /dev/null 2>&1; then
-        echo "  policy-decode ready."
-        POLICY_DECODE_READY=1
+    if curl -sf "http://${gym_nodes[1]}:8001/health" > /dev/null 2>&1; then
+        echo "  policy-prefill-1 ready."
+        POLICY_PREFILL_1_READY=1
         break
     fi
-    if [ -n "${POLICY_DECODE_PID:-}" ] && ! kill -0 $POLICY_DECODE_PID 2>/dev/null; then
-        echo "  policy-decode died during startup."
+    if [ -n "${POLICY_PREFILL_1_PID:-}" ] && ! kill -0 $POLICY_PREFILL_1_PID 2>/dev/null; then
+        echo "  policy-prefill-1 died during startup."
         exit 1
     fi
     sleep 5
 done
-if [ $POLICY_DECODE_READY -eq 0 ]; then
-    echo "ERROR: policy-decode did not become healthy after 12 attempts."
+if [ $POLICY_PREFILL_1_READY -eq 0 ]; then
+    echo "ERROR: policy-prefill-1 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-prefill-2 (try multiple health endpoints)
+echo "Waiting for policy-prefill-2 at http://${gym_nodes[2]}:8001..."
+POLICY_PREFILL_2_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[2]}:8001/health" > /dev/null 2>&1; then
+        echo "  policy-prefill-2 ready."
+        POLICY_PREFILL_2_READY=1
+        break
+    fi
+    if [ -n "${POLICY_PREFILL_2_PID:-}" ] && ! kill -0 $POLICY_PREFILL_2_PID 2>/dev/null; then
+        echo "  policy-prefill-2 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_PREFILL_2_READY -eq 0 ]; then
+    echo "ERROR: policy-prefill-2 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-prefill-3 (try multiple health endpoints)
+echo "Waiting for policy-prefill-3 at http://${gym_nodes[3]}:8001..."
+POLICY_PREFILL_3_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[3]}:8001/health" > /dev/null 2>&1; then
+        echo "  policy-prefill-3 ready."
+        POLICY_PREFILL_3_READY=1
+        break
+    fi
+    if [ -n "${POLICY_PREFILL_3_PID:-}" ] && ! kill -0 $POLICY_PREFILL_3_PID 2>/dev/null; then
+        echo "  policy-prefill-3 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_PREFILL_3_READY -eq 0 ]; then
+    echo "ERROR: policy-prefill-3 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-0 (try multiple health endpoints)
+echo "Waiting for policy-decode-0 at http://${gym_nodes[4]}:8002..."
+POLICY_DECODE_0_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[4]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-0 ready."
+        POLICY_DECODE_0_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_0_PID:-}" ] && ! kill -0 $POLICY_DECODE_0_PID 2>/dev/null; then
+        echo "  policy-decode-0 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_0_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-0 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-1 (try multiple health endpoints)
+echo "Waiting for policy-decode-1 at http://${gym_nodes[5]}:8002..."
+POLICY_DECODE_1_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[5]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-1 ready."
+        POLICY_DECODE_1_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_1_PID:-}" ] && ! kill -0 $POLICY_DECODE_1_PID 2>/dev/null; then
+        echo "  policy-decode-1 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_1_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-1 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-2 (try multiple health endpoints)
+echo "Waiting for policy-decode-2 at http://${gym_nodes[6]}:8002..."
+POLICY_DECODE_2_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[6]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-2 ready."
+        POLICY_DECODE_2_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_2_PID:-}" ] && ! kill -0 $POLICY_DECODE_2_PID 2>/dev/null; then
+        echo "  policy-decode-2 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_2_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-2 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-3 (try multiple health endpoints)
+echo "Waiting for policy-decode-3 at http://${gym_nodes[7]}:8002..."
+POLICY_DECODE_3_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[7]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-3 ready."
+        POLICY_DECODE_3_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_3_PID:-}" ] && ! kill -0 $POLICY_DECODE_3_PID 2>/dev/null; then
+        echo "  policy-decode-3 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_3_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-3 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-4 (try multiple health endpoints)
+echo "Waiting for policy-decode-4 at http://${gym_nodes[8]}:8002..."
+POLICY_DECODE_4_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[8]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-4 ready."
+        POLICY_DECODE_4_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_4_PID:-}" ] && ! kill -0 $POLICY_DECODE_4_PID 2>/dev/null; then
+        echo "  policy-decode-4 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_4_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-4 did not become healthy after 12 attempts."
+    exit 1
+fi
+
+
+# Wait for policy-decode-5 (try multiple health endpoints)
+echo "Waiting for policy-decode-5 at http://${gym_nodes[9]}:8002..."
+POLICY_DECODE_5_READY=0
+for _i in $(seq 1 12); do
+    if curl -sf "http://${gym_nodes[9]}:8002/health" > /dev/null 2>&1; then
+        echo "  policy-decode-5 ready."
+        POLICY_DECODE_5_READY=1
+        break
+    fi
+    if [ -n "${POLICY_DECODE_5_PID:-}" ] && ! kill -0 $POLICY_DECODE_5_PID 2>/dev/null; then
+        echo "  policy-decode-5 died during startup."
+        exit 1
+    fi
+    sleep 5
+done
+if [ $POLICY_DECODE_5_READY -eq 0 ]; then
+    echo "ERROR: policy-decode-5 did not become healthy after 12 attempts."
     exit 1
 fi
 
@@ -197,8 +450,16 @@ _gym_service_exited() {
 }
 _gym_run_driver() {
     while kill -0 "$_gym_driver_pid" 2>/dev/null; do
-        kill -0 $POLICY_PREFILL_PID 2>/dev/null || { _gym_service_exited policy-prefill $POLICY_PREFILL_PID; return; }
-        kill -0 $POLICY_DECODE_PID 2>/dev/null || { _gym_service_exited policy-decode $POLICY_DECODE_PID; return; }
+        kill -0 $POLICY_PREFILL_0_PID 2>/dev/null || { _gym_service_exited policy-prefill-0 $POLICY_PREFILL_0_PID; return; }
+        kill -0 $POLICY_PREFILL_1_PID 2>/dev/null || { _gym_service_exited policy-prefill-1 $POLICY_PREFILL_1_PID; return; }
+        kill -0 $POLICY_PREFILL_2_PID 2>/dev/null || { _gym_service_exited policy-prefill-2 $POLICY_PREFILL_2_PID; return; }
+        kill -0 $POLICY_PREFILL_3_PID 2>/dev/null || { _gym_service_exited policy-prefill-3 $POLICY_PREFILL_3_PID; return; }
+        kill -0 $POLICY_DECODE_0_PID 2>/dev/null || { _gym_service_exited policy-decode-0 $POLICY_DECODE_0_PID; return; }
+        kill -0 $POLICY_DECODE_1_PID 2>/dev/null || { _gym_service_exited policy-decode-1 $POLICY_DECODE_1_PID; return; }
+        kill -0 $POLICY_DECODE_2_PID 2>/dev/null || { _gym_service_exited policy-decode-2 $POLICY_DECODE_2_PID; return; }
+        kill -0 $POLICY_DECODE_3_PID 2>/dev/null || { _gym_service_exited policy-decode-3 $POLICY_DECODE_3_PID; return; }
+        kill -0 $POLICY_DECODE_4_PID 2>/dev/null || { _gym_service_exited policy-decode-4 $POLICY_DECODE_4_PID; return; }
+        kill -0 $POLICY_DECODE_5_PID 2>/dev/null || { _gym_service_exited policy-decode-5 $POLICY_DECODE_5_PID; return; }
         kill -0 $POLICY_PID 2>/dev/null || { _gym_service_exited policy $POLICY_PID; return; }
         sleep 5
     done

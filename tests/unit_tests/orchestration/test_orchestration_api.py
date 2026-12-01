@@ -304,13 +304,14 @@ def test_a_saved_command_benchmark_keeps_its_policy_variables():
     assert _gsm8k(reloaded).policy_service == "svc"
 
 
-def test_a_server_per_node_service_is_the_implicit_policy_through_vllm_model():
+def test_a_service_with_copies_and_no_front_is_the_implicit_policy_through_vllm_model():
     pools = {
         "cluster": {**POOLS["cluster"], "node_pools": {"main": {"partition": "p", "nodes": 2, "gpus_per_node": 8}}}
     }
-    service = {**SERVICE, "node_pool": "main", "server_per_node": True}
+    service = {**SERVICE, "node_pool": "main", "route": {"copies": 2, "front": "none"}}
     benchmark = _gsm8k(SubmitConfig.model_validate(_config(compute=pools, services={"svc": service})))
-    urls = [f"http://${{oc.env:GYM_POOL_MAIN_NODE_{i}}}:8000/v1" for i in range(2)]
+    # Two small copies share a node, so the plan gives the second one the next free port.
+    urls = [f"http://${{oc.env:GYM_SERVICE_SVC_{i}_HOST}}:{8000 + i}/v1" for i in range(2)]
     assert benchmark.policy_model_type == "vllm_model"
     assert benchmark.run["policy_model"]["responses_api_models"]["vllm_model"]["base_url"] == urls
     assert benchmark.run["policy_base_url"] == urls
@@ -439,16 +440,14 @@ def test_multi_node_dp_evenly_divisible_accepted():
 
 
 def test_multi_node_dp_uneven_split_raises():
-    from nemo_gym.orchestration.planner import plan_slurm
-
-    config = SubmitConfig.model_validate(
-        _config(
-            services={"svc": {**SERVICE, "tensor_parallel_size": 2, "number_of_instances": 3}},
-            compute=COMPUTE_MULTI_NODE,
+    # The implicit policy resolves its reference, which plans the job: the planner refuses the uneven split.
+    with pytest.raises(ValidationError, match="evenly divisible"):
+        SubmitConfig.model_validate(
+            _config(
+                services={"svc": {**SERVICE, "tensor_parallel_size": 2, "number_of_instances": 3}},
+                compute=COMPUTE_MULTI_NODE,
+            )
         )
-    )
-    with pytest.raises(ValueError, match="evenly divisible"):
-        plan_slurm(config, config.compute["cluster"])
 
 
 def test_a_data_parallel_service_that_fits_one_node_needs_no_even_split():
@@ -857,19 +856,22 @@ def test_a_saved_config_still_defers_the_hosts_its_resolved_references_use():
     assert resumed.deferred_host_services == ["svc"]
 
 
-def test_a_server_per_node_service_references_every_nodes_url():
+def test_a_service_with_copies_and_no_front_exposes_one_url_per_copy_and_no_single_host():
     pools = {
         "cluster": {
             **POOLS["cluster"],
             "node_pools": {"main": {"partition": "p", "nodes": 3, "gpus_per_node": 8}},
         }
     }
-    service = {**SERVICE, "node_pool": "main", "server_per_node": True}
-    cfg = _run(urls="service:svc.url", host="service:svc.host")
+    service = {**SERVICE, "node_pool": "main", "tensor_parallel_size": 8, "route": {"copies": 3, "front": "none"}}
+    cfg = _run(urls="service:svc.url", policy_model={})
     config = SubmitConfig.model_validate({**cfg, "compute": pools, "services": {"svc": service}})
     run = config.driver.benchmarks["gsm8k"].run
-    assert run["urls"] == [f"http://${{oc.env:GYM_POOL_MAIN_NODE_{i}}}:8000/v1" for i in range(3)]
-    assert run["host"] == "${oc.env:GYM_SERVICE_SVC_HOST}"
+    assert run["urls"] == [f"http://${{oc.env:GYM_SERVICE_SVC_{i}_HOST}}:8000/v1" for i in range(3)]
+    assert config.deferred_host_services == ["svc/0", "svc/1", "svc/2"]
+    cfg = _run(host="service:svc.host", policy_model={})
+    with pytest.raises(ValidationError, match="'svc' has no front, so it has no single host: it exposes 3 URLs"):
+        SubmitConfig.model_validate({**cfg, "compute": pools, "services": {"svc": service}})
 
 
 _THREE_NODES = {
@@ -878,7 +880,12 @@ _THREE_NODES = {
         "node_pools": {"main": {"partition": "p", "nodes": 3, "gpus_per_node": 8}},
     }
 }
-_PER_NODE_SERVICE = {**SERVICE, "node_pool": "main", "server_per_node": True}
+_PER_NODE_SERVICE = {
+    **SERVICE,
+    "node_pool": "main",
+    "tensor_parallel_size": 8,
+    "route": {"copies": 3, "front": "none"},
+}
 
 
 def _per_node_config(**run):
@@ -1030,7 +1037,7 @@ def test_a_deployed_model_service_describes_its_own_fields():
         "8000",
         "alias",
     )
-    assert not accessors.host_deferred
+    assert accessors.host_paths == ()
 
 
 def test_a_pinned_service_defers_its_host_to_the_name_derived_variable():
@@ -1040,7 +1047,7 @@ def test_a_pinned_service_defers_its_host_to_the_name_derived_variable():
     accessors = config.services["my-judge"].accessors("my-judge")
     assert accessors.host == "${oc.env:GYM_SERVICE_MY_JUDGE_HOST}"
     assert accessors.url == "http://${oc.env:GYM_SERVICE_MY_JUDGE_HOST}:8000/v1"
-    assert accessors.host_deferred
+    assert accessors.host_paths == ("my-judge",)
 
 
 def test_a_declarative_service_describes_its_own_fields():
@@ -1052,7 +1059,7 @@ def test_a_declarative_service_describes_its_own_fields():
         "8443",
         "gpt-4o",
     )
-    assert not accessors.host_deferred
+    assert accessors.host_paths == ()
 
 
 # --- GYM_POOL_* variables and declarative api_key -------------------------------------------------------------
@@ -1076,7 +1083,7 @@ def test_a_reference_to_a_pool_variable_is_rejected_with_the_service_replacement
         SubmitConfig.model_validate(_config(compute=POOLS, services=services, driver=driver))
 
 
-def test_the_pool_urls_gym_writes_for_a_server_per_node_policy_are_not_rejected():
+def test_a_config_with_copies_validates_again_unchanged():
     pools = {
         "cluster": {
             "type": "slurm",
@@ -1085,7 +1092,7 @@ def test_the_pool_urls_gym_writes_for_a_server_per_node_policy_are_not_rejected(
             "node_pools": {"gpu": {"partition": "p", "nodes": 2, "gpus_per_node": 4}},
         }
     }
-    service = {**SERVICE, "node_pool": "gpu", "server_per_node": True, "tensor_parallel_size": 4}
+    service = {**SERVICE, "node_pool": "gpu", "tensor_parallel_size": 4, "route": {"copies": 2, "front": "none"}}
     driver = _policy_driver(run={"policy_model": {"responses_api_models": {"vllm_model": "service:svc"}}})
     config = SubmitConfig.model_validate(_config(compute=pools, services={"svc": service}, driver=driver))
     again = SubmitConfig.model_validate(config.model_dump(mode="json"))
