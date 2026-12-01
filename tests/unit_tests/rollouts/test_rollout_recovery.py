@@ -1374,7 +1374,7 @@ async def test_structured_failure_preserves_native_metadata_and_transport_uncert
 
 
 @pytest.mark.parametrize("field", ["policy_base_url", "policy_api_key"])
-def test_shipped_agent_runtime_references_do_not_change_identity(tmp_path, field):
+def test_shipped_agent_runtime_references_do_not_change_identity(tmp_path: Path, field: str) -> None:
     servers = OmegaConf.to_container(
         OmegaConf.load(
             Path(__file__).parents[3] / "responses_api_agents/anyterminal_agent/configs/anyterminal_claude_code.yaml"
@@ -1382,6 +1382,9 @@ def test_shipped_agent_runtime_references_do_not_change_identity(tmp_path, field
         resolve=False,
     )
     servers.update(policy_model_name="model", policy_api_key="key-a", policy_base_url="http://a/v1")
+    servers["policy_model"] = {
+        "responses_api_models": {"vllm_model": {"model": "${policy_model_name}", "api_key": "${policy_api_key}"}}
+    }
     rows = [failing_row() | {"agent_ref": {"name": "anyterminal_claude_code"}}]
     source = tmp_path / "tasks.jsonl"
     source.write_text(json.dumps(rows[0]) + "\n")
@@ -1397,6 +1400,39 @@ def test_shipped_agent_runtime_references_do_not_change_identity(tmp_path, field
     settings = servers["anyterminal_claude_code"]["responses_api_agents"]["anyterminal_agent"]["agent_kwargs"]
     settings["max_turns"] = 10
     assert RunManifest.create(source, rows, {}, servers).config_digest != before.config_digest
+
+
+@pytest.mark.parametrize("field", ["policy_base_url", "policy_api_key"])
+def test_nested_agent_runtime_references_do_not_change_identity(tmp_path: Path, field: str) -> None:
+    servers = {
+        "policy_model_name": "model",
+        "policy_api_key": "fake-policy-key-a",  # pragma: allowlist secret
+        "policy_base_url": "http://a/v1",
+        "agent": {
+            "responses_api_agents": {
+                "anyterminal_agent": {
+                    "agent_kwargs": {
+                        "model": "${policy_model_name}",
+                        "anthropic_api_key": "${policy_api_key}",
+                        "anthropic_base_url": "${policy_base_url}",
+                        "max_turns": 5,
+                    }
+                }
+            }
+        },
+    }
+    rows = [failing_row() | {"agent_ref": {"name": "agent"}}]
+    source = tmp_path / "tasks.jsonl"
+    source.write_text(json.dumps(rows[0]) + "\n")
+    before = RunManifest.create(source, rows, {}, servers)
+    assert RunManifest.create(source, rows, {}, servers | {field: "changed-runtime-value"}).matches_config(
+        before.config_digest
+    )
+    assert not RunManifest.create(source, rows, {}, servers | {"policy_model_name": "another-model"}).matches_config(
+        before.config_digest
+    )
+    servers["agent"]["responses_api_agents"]["anyterminal_agent"]["agent_kwargs"]["max_turns"] = 10
+    assert not RunManifest.create(source, rows, {}, servers).matches_config(before.config_digest)
 
 
 @pytest.mark.parametrize("alias", [False, True])
