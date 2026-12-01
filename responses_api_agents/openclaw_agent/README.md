@@ -228,8 +228,13 @@ when running as root; otherwise preinstall Bash. Existing tools are preserved. N
 `/tmp/nemo-gym-openclaw-node-24.22.3-<version>`. Node archives are checked against upstream SHA-256
 sums; the installed package version is verified before caching and when reusing a cached runtime.
 OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build needs glibc 2.33 or
-newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. The installer checks that the helper
-loads, and session setup refuses an image where it does not with HTTP 422 instead of letting every `exec` call fail.
+newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. For an image with an older glibc, such
+as Debian 11 or Ubuntu 20.04, both installers put Debian 12's glibc 2.36 beside the runtime and point OpenClaw's
+Node.js alone at it with patchelf; both downloads are pinned by SHA-256. The image's own libraries, and the commands
+the agent runs, stay as they are. The in-sandbox installer needs `dpkg-deb` to unpack that glibc; with
+`sandbox_runtime_upload` the host prepares it and the sandbox needs nothing more. Where the helper still does not
+load, such as an image without `dpkg-deb` or a preinstalled `sandbox_runtime_dir`, session setup refuses the image
+with HTTP 422 instead of letting every `exec` call fail.
 The refusal's failure report carries a harness failure of kind `agent_runtime_unsupported` (stage `seed`, operation
 `openclaw.setup`), so a reader of the failed rollout can tell this case from other refused seeds.
 A version-scoped `flock` serializes runtime installation and cache validation across session setup
