@@ -1118,7 +1118,7 @@ async def _enrich_run_result(
             "reference" if kept == "none" and trajectory_schema_version == "2.0" and not redacted else kept
         )
         # Off the event loop: the merge reads the capture and waits on the claims file's lock.
-        await asyncio.to_thread(merge_model_call_capture_into_record, result, capture_dirs, payloads=read)
+        await asyncio.to_thread(merge_model_call_capture_into_record, result, capture_dirs, model_call_payloads=read)
         capture = result.get("ng_model_call_capture")
         safe_to_delete = quiesced and kept == "inline" and isinstance(capture, dict) and not capture.get("gaps")
 

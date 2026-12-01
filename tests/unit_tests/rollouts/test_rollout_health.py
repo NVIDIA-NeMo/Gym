@@ -2300,19 +2300,70 @@ def test_a_referenced_request_of_another_conversation_still_flags_the_overflow(t
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
 
 
-@pytest.mark.parametrize("captures", ["not given", "deleted"])
-def test_an_unreadable_referenced_request_leaves_its_check_unobserved(tmp_path: Path, captures: str) -> None:
+@pytest.mark.parametrize("captures", ["not given", "deleted", "not readable"])
+def test_an_unreadable_referenced_request_leaves_its_check_unobserved(
+    tmp_path: Path, captures: str, monkeypatch
+) -> None:
     """Without the capture the conversations cannot be compared: the check says nothing rather than guess."""
     rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
     capture_dirs = [] if captures == "not given" else [tmp_path / "model-calls"]
     if captures == "deleted":
         (tmp_path / "model-calls" / "0-0.capture.jsonl").unlink()
+    if captures == "not readable":
+        from nemo_gym.models.model_call_capture import CaptureStore
+
+        def unreadable(*_args, **_kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(CaptureStore, "iter_available", unreadable)
 
     [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=capture_dirs).rollouts
 
     assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
     assert "rollout_ended_on_failed_model_call" in digest.unobserved
     assert "check_execution_error" not in {finding.check for finding in digest.findings}
+    # As without request payloads: the last call failed, and nothing shows it was answered in its conversation.
+    assert digest.ended_on_error is True
+
+
+def test_a_referenced_line_that_now_holds_another_call_leaves_the_check_unobserved(tmp_path: Path) -> None:
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    store = CaptureStore(tmp_path / "model-calls", capture_format="delta")
+    store.delete("0-0")
+    for call_id in ("other-0", "other-1"):
+        store.record("0-0", {"model_call_id": call_id, "request": {"instructions": "You are an agent.", "input": []}})
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+
+
+def test_a_referenced_rollout_that_recovered_from_a_failure_needs_no_capture(tmp_path: Path) -> None:
+    """Only an overflow compares conversations: a chain that ended on success is judged without reading requests."""
+    failed = _call(model_call_id="first", started_at=1.0, model_ref=_POLICY_REF, **FAILED_ATTEMPTS["http_500"])
+    answered = _call(model_call_id="last", call_index=1, started_at=2.0, model_ref=_POLICY_REF)
+    stored = _owned_attempts(failed, answered)
+    stored["ng_trajectory"]["model_calls"] = [
+        {
+            **_trajectory_call(call),
+            "request": None,
+            "payload_ref": {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": call["model_call_id"],
+            },
+        }
+        for index, call in enumerate((failed, answered))
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is False
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])

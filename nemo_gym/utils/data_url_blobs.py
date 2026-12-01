@@ -84,27 +84,33 @@ def extract_data_urls(
 
 
 def write_blob(directory: Path, digest: str, text: str) -> bool:
-    """Write a blob once, atomically and durably, so a reference written after it never names a partial file.
+    """Write a blob once and atomically; returns whether this call wrote it (``False`` when it was already there).
 
-    Returns whether this call wrote it (``False`` when it was already there).
+    The blob's data is fsynced here. Its name is durable once the caller runs ``fsync_directory(directory)``, which
+    it does once for all the blobs it wrote, before writing a reference to any of them, so a reference never names
+    a partial or missing file.
     """
     target = directory / digest
     if target.exists():
         return False
-    if not directory.is_dir():
+    temporary = directory / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        handle = temporary.open("wb")
+    except FileNotFoundError:
+        # The directory's first blob: create it, durably, only then.
         directory.mkdir(parents=True, exist_ok=True)
         fsync_directory(directory.parent.parent)
         fsync_directory(directory.parent)
-    temporary = directory / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
+        handle = temporary.open("wb")
     try:
-        with temporary.open("wb") as handle:
+        with handle:
             handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
-    fsync_directory(directory)
+        raise
     return True
 
 

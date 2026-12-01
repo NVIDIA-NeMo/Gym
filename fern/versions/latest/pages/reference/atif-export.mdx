@@ -15,6 +15,10 @@ structure, tool correlation, or provider completion evidence would require dropp
 boundary means an accepted conversion is complete for the supported source profile; it does not claim that the original
 agent harness observed every action outside Gym.
 
+Rows collected with `model_call_payloads: reference` name each turn's question by its capture line instead of copying
+it, and export refuses them. Restore their `ng_trajectory` first with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, model_call_capture_dir)`.
+
 Responses message `phase` values such as `commentary` and `final_answer` are rejected because ATIF v1.7 has no equivalent
 field. Namespaced Responses function calls are also rejected because the standard ATIF tool-call fields cannot retain the
 separate namespace identity. A missing or null phase or namespace is accepted because it carries no additional source meaning.

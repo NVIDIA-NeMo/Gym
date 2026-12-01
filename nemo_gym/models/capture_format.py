@@ -30,12 +30,13 @@ blob is read once, so a fully read rollout holds about its unique content rather
 """
 
 import hashlib
+import logging
 import os
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import orjson
 
@@ -43,13 +44,17 @@ from nemo_gym.utils.data_url_blobs import (
     BLOB_MIN_CHARS,  # noqa: F401  (part of this module's interface)
     SHA256_HEX_PATTERN,
     extract_data_urls,
+    fsync_directory,
     write_blob,
 )
 
 
+logger = logging.getLogger(__name__)
+
 CaptureFormat = Literal["full", "delta"]
 
 CAPTURE_FORMAT_KEY = "capture_format"
+# Starts at 2: captures written by this format before it was upstreamed already carry it, and stay readable.
 DELTA_FORMAT_VERSION = 2
 BLOB_DIR_NAME = "blobs"
 # The request fields that hold a conversation's history, by dialect: Responses, then Chat and Messages.
@@ -59,7 +64,8 @@ HISTORY_KEYS = ("input", "messages")
 # judges, user simulators), so the base is the best prefix match among these, not just the last call.
 _RECENT_CALLS_PER_ROLLOUT = 6
 # Rollouts whose recent calls a writer remembers. Past this the least recently written rollout is forgotten,
-# and its next call is stored in full.
+# and its next call is stored in full: a model-server process serving more rollouts at once stores every line in
+# full. A forgotten rollout that writes again is logged once per writer.
 _RECENT_ROLLOUTS = 1024
 _DIGEST_SIZE = 16
 # Request fields other than the history are inherited from the base when equal and at least this long.
@@ -70,7 +76,7 @@ class CaptureDecodeError(ValueError):
     """A capture line names a base call, blob or format this reader cannot resolve."""
 
 
-def history_key(request: Any) -> Optional[str]:
+def history_key(request: Any) -> str | None:
     """The request field holding the conversation history, when it is a list."""
     if not isinstance(request, dict):
         return None
@@ -116,7 +122,7 @@ class PreparedExchange:
     """Digests of one exchange's request, computed before the file lock is taken."""
 
     exchange: dict[str, Any]
-    history_key: Optional[str] = None
+    history_key: str | None = None
     item_digests: bytes = b""
     value_digests: dict[str, bytes] = field(default_factory=dict)
 
@@ -133,6 +139,9 @@ class DeltaCaptureWriter:
         self._blob_root = blob_root
         self._lock = threading.Lock()
         self._recent: OrderedDict[str, deque[_WrittenCall]] = OrderedDict()
+        # Recently forgotten rollouts, to notice when one is still active; bounded like ``_recent``.
+        self._forgotten: OrderedDict[str, None] = OrderedDict()
+        self._warned_forgotten = False
 
     def prepare(self, exchange: dict[str, Any]) -> PreparedExchange:
         """Hash the request's history items and large fields; the costly part, done outside the file lock."""
@@ -172,8 +181,10 @@ class DeltaCaptureWriter:
         line = extract_data_urls(line, [], blobs)
         if blobs:
             directory = self._blob_root / rollout_id
-            for _, digest, text in blobs:
-                write_blob(directory, digest, text)
+            written = [write_blob(directory, digest, text) for _, digest, text in blobs]
+            if any(written):
+                # One directory fsync makes every new blob of the line durable before the line names them.
+                fsync_directory(directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
         return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
@@ -191,13 +202,28 @@ class DeltaCaptureWriter:
             value_digests=prepared.value_digests,
         )
         with self._lock:
-            recent = self._recent.pop(rollout_id, None) or deque(maxlen=_RECENT_CALLS_PER_ROLLOUT)
+            recent = self._recent.pop(rollout_id, None)
+            if recent is None:
+                recent = deque(maxlen=_RECENT_CALLS_PER_ROLLOUT)
+                was_forgotten = rollout_id in self._forgotten
+                self._forgotten.pop(rollout_id, None)
+                if was_forgotten and not self._warned_forgotten:
+                    self._warned_forgotten = True
+                    logger.warning(
+                        "The delta capture writer forgot rollout %s while it was still writing: this process writes "
+                        "more than %d rollouts at once, so such rollouts' lines are stored in full.",
+                        rollout_id,
+                        _RECENT_ROLLOUTS,
+                    )
             recent.append(written)
             self._recent[rollout_id] = recent
             while len(self._recent) > _RECENT_ROLLOUTS:
-                self._recent.popitem(last=False)
+                forgotten, _ = self._recent.popitem(last=False)
+                self._forgotten[forgotten] = None
+                if len(self._forgotten) > _RECENT_ROLLOUTS:
+                    self._forgotten.popitem(last=False)
 
-    def _choose_base(self, rollout_id: str, prepared: PreparedExchange, fd: int) -> tuple[Optional[_WrittenCall], int]:
+    def _choose_base(self, rollout_id: str, prepared: PreparedExchange, fd: int) -> tuple[_WrittenCall | None, int]:
         if prepared.history_key is None:
             return None, 0
         with self._lock:
@@ -305,7 +331,7 @@ class CaptureReader:
                     continue
                 shared = 0
                 for left, right in zip(items, previous):
-                    if left is not right and left != right:
+                    if left is not right and not _same_json(left, right):
                         break
                     shared += 1
                 if shared > best_shared:
@@ -322,15 +348,36 @@ class CaptureReader:
             raise CaptureDecodeError(f"malformed blob digest {digest!r}")
         text = self._blobs.get(digest)
         if text is None:
+            path = self._blob_dir / digest
             try:
-                text = (self._blob_dir / digest).read_bytes().decode("utf-8")
+                try:
+                    data = path.read_bytes()
+                except FileNotFoundError:
+                    raise
+                except OSError as error:
+                    # A transient error (a stale handle, a busy mount) would cost every later line of the chain.
+                    logger.warning("Reading capture blob %s failed (%s); retrying once.", path, error)
+                    data = path.read_bytes()
+                text = data.decode("utf-8")
             except (OSError, UnicodeDecodeError) as error:
                 raise CaptureDecodeError(f"blob {digest} is unreadable: {error}") from error
             self._blobs[digest] = text
         return text
 
 
-def _metadata_view(line: dict[str, Any], *, drop: set[Optional[str]]) -> dict[str, Any]:
+def _same_json(left: Any, right: Any) -> bool:
+    """Whether two parsed JSON values serialize the same: Python's ``==`` also equates ``1``, ``1.0`` and ``true``
+    and ignores key order, so sharing on it alone could return an item the line does not hold."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return list(left) == list(right) and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _metadata_view(line: dict[str, Any], *, drop: set[str | None]) -> dict[str, Any]:
     """The line without its request payload: the request keeps only its small fields, whatever the format."""
     line.pop("request_raw", None)
     request = line.get("request")
