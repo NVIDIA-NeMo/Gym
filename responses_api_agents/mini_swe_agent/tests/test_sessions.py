@@ -1233,7 +1233,9 @@ async def test_a_network_policy_the_provider_cannot_enforce_closes_the_provider(
 
 
 async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent, sandbox, monkeypatch):
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     events = []
     sandbox.box.disconnect = AsyncMock(side_effect=lambda **kwargs: events.append("disconnect"))
     sidecar = SimpleNamespace(
@@ -1259,7 +1261,9 @@ async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent
 
 @pytest.mark.parametrize("skip_capture", [False, True])
 async def test_sidecar_rejects_training_token_capture_before_seed(agent, sandbox, skip_capture):
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     from nemo_gym.core import skip_token_capture_context
 
     agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
@@ -1269,7 +1273,9 @@ async def test_sidecar_rejects_training_token_capture_before_seed(agent, sandbox
 
 
 async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(agent, sandbox, monkeypatch):
-    agent.config.model_sidecar = ModelSidecarConfig(image="test/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     sandbox.box.disconnect = AsyncMock()
     sidecar = ModelSidecar(
         "http://gym-model:19001",

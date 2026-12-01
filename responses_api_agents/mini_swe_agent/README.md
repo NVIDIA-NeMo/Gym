@@ -110,10 +110,10 @@ sidecars and let the task reach the declared model port (19001 by default). Allo
 the provider's network controls. For providers with one network policy per sandbox, configure that policy on the
 owning task sandbox, where it also applies to the sidecar.
 
-Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. Set
-`upstream_base_url` for a separate, network-authorized endpoint that the sidecar can reach without the host's API
-key or default headers. With this option unset, the sidecar uses the endpoint and credentials from the resolved
-model config. Mini-SWE uses the provider's task-local address and waits for the model listener before activation.
+Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar, with two changes.
+The sidecar calls `upstream_base_url`, a required endpoint that the sandbox reaches through network authorization,
+and it never receives the host's API key or default headers, because task code can read the sidecar's files and
+environment. Mini-SWE uses the provider's task-local address and waits for the model listener before activation.
 
 ### Installation
 

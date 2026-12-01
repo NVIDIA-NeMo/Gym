@@ -18,6 +18,7 @@ import psutil
 import pytest
 from aiohttp import web
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.agents.utils import model_sidecar
 from nemo_gym.agents.utils.model_sidecar import (
@@ -48,7 +49,7 @@ def test_resolved_sampling_is_preserved():
         "endpoint_connection_retries": 4,
     }
     source = {"policy_model": {"responses_api_models": {"vllm_model": model}}, "agent": {"unused": True}}
-    config = ModelSidecarConfig(image="local-only")
+    config = ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1")
     result = model_only_config(source, config)
     assert set(result) == {"head_server", "policy_model"}
     actual = result["policy_model"]["responses_api_models"]["vllm_model"]
@@ -92,11 +93,17 @@ def test_task_endpoint_replaces_framework_auth_without_replacing_sampling():
     assert resolved.policy_model.responses_api_models.vllm_model.api_key == "synthetic-framework-key"
 
 
+def test_a_sidecar_without_its_own_upstream_route_is_refused_before_anything_is_staged():
+    # Task code can read the sidecar, so the host's endpoint, key and headers are never the default.
+    with pytest.raises(ValidationError, match="upstream_base_url"):
+        ModelSidecarConfig(image="test/gym:sidecar")
+
+
 def test_reject_unresolved_config():
     with pytest.raises(ValueError, match="resolved"):
         model_only_config(
             {"policy_model": {"responses_api_models": {"vllm_model": {"model": "${name}"}}}},
-            ModelSidecarConfig(image="local-only"),
+            ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1"),
         )
 
 
@@ -191,6 +198,8 @@ class LocalSidecarSandbox:
 def _local_config(tmp_path, unused_tcp_port_factory, *, start_timeout_s=12, max_lifetime_s=120):
     return ModelSidecarConfig(
         image="preinstalled-test-image",
+        # Only the tests that call the model point this at their fake upstream.
+        upstream_base_url="http://127.0.0.1:1/v1",
         python=sys.executable,
         remote_dir=str(tmp_path / "runtime"),
         port=unused_tcp_port_factory(),
@@ -301,11 +310,13 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     model = {
         "base_url": "http://127.0.0.1:1/v1",
         "model": "fake",
+        "api_key": "fake-test-secret",
         "return_token_id_information": False,
         "uses_reasoning_parser": False,
     }
-    if failure != "invalid-config":
-        model["api_key"] = "fake-test-secret"
+    if failure == "invalid-config":
+        # The sidecar sets its own key, so the server refuses a model without a name instead.
+        del model["model"]
     task = asyncio.create_task(
         start_model_sidecar(
             sandbox,

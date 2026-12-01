@@ -3112,7 +3112,9 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
     agent, sandbox = setup
     agent.config.model_server.name = "policy_model"
     agent.config.opencode_version = version
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     order = []
     sandbox.disconnect.side_effect = lambda **kwargs: order.append("disconnect")
     sidecar = SimpleNamespace(
@@ -3149,7 +3151,9 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
 async def test_model_sidecar_failed_seed_releases_borrowed_sandbox(setup, monkeypatch):
     agent, sandbox = setup
     agent.config.model_server.name = "policy_model"
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     bootstrap = AsyncMock(side_effect=ModelSidecarError("listener failed"))
     monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", bootstrap)
     with pytest.raises(ModelSidecarError, match="listener failed"):
@@ -3161,7 +3165,9 @@ async def test_model_sidecar_failed_seed_releases_borrowed_sandbox(setup, monkey
 
 async def test_model_sidecar_requires_borrowed_sandbox(setup):
     agent, sandbox = setup
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     with pytest.raises(AgentSeedRejectedError, match="borrowed task sandbox"):
         await agent._seed_agent_session_state(seed().model_copy(update={"sandbox_access": None}))
     sandbox.exec.assert_not_awaited()
@@ -3177,14 +3183,16 @@ def test_model_sidecar_requires_policy_model(model):
             entrypoint="app.py",
             num_workers=1,
             model_server=model,
-            model_sidecar={"image": "example/gym:sidecar"},
+            model_sidecar={"image": "example/gym:sidecar", "upstream_base_url": "https://inference.invalid/v1"},
         )
 
 
 async def test_model_sidecar_uses_episode_restart_at_checkpoints(setup, monkeypatch):
     agent, sandbox = setup
     agent.config.model_server.name = "policy_model"
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     agent._checkpoint_participant = AgentSessionParticipant(agent)
     sidecar = SimpleNamespace(base_url="http://gym-model:19001/v1", shutdown=AsyncMock())
     monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
@@ -3201,7 +3209,9 @@ async def test_model_sidecar_uses_episode_restart_at_checkpoints(setup, monkeypa
 
 async def test_model_sidecar_rejects_unseeded_local_calls(setup):
     agent, sandbox = setup
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     with pytest.raises(AgentSeedRejectedError, match="borrowed task sandbox session"):
         await agent.responses(
             Request({"type": "http", "session": {}}), NeMoGymResponseCreateParamsNonStreaming(input=[])
@@ -3212,7 +3222,9 @@ async def test_model_sidecar_rejects_unseeded_local_calls(setup):
 @pytest.mark.parametrize("skip_capture", [False, True])
 async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_capture):
     agent, sandbox = setup
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     from nemo_gym.core import skip_token_capture_context
 
     agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
@@ -3224,7 +3236,9 @@ async def test_sidecar_rejects_training_token_capture_before_seed(setup, skip_ca
 async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(setup, monkeypatch):
     agent, sandbox = setup
     agent.config.model_server.name = "policy_model"
-    agent.config.model_sidecar = ModelSidecarConfig(image="example/gym:sidecar")
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
     sidecar = ModelSidecar(
         "http://gym-model:19001",
         19000,

@@ -805,7 +805,8 @@ activation took over where it was also has `resumed_in_place: true`.
 For a borrowed task sandbox, `model_sidecar` starts the same model-server helper as mini-SWE. Set the agent's
 `model_server.name` to `policy_model` and provide a `model_sidecar` image containing Gym and the resolved vLLM
 model server's dependencies. The helper stages only the resolved policy model configuration, preserving its
-sampling, conversion and failure policy. `upstream_base_url` optionally selects a separately authorized task route.
+sampling, conversion and failure policy. The required `upstream_base_url` is the task's own network-authorized route
+to the model, and the host's API key and default headers never reach the helper.
 OpenCode 1 and OpenCode 2 use the sidecar URL, including the episode's rollout prefix. Session close shuts down
 the helper before releasing the borrowed sandbox connection.
 
