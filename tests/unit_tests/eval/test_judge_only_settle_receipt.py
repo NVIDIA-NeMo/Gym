@@ -349,15 +349,17 @@ def test_a_recount_contending_with_an_aggregation_keeps_both_writes(tmp_path, mo
 
 
 @pytest.mark.parametrize("recount_fails", [False, True], ids=["recount", "failed-recount"])
-def test_a_recount_stops_waiting_for_a_stalled_writer_and_disables_the_status(
+def test_a_recount_stops_waiting_for_a_stalled_writer_and_leaves_the_status_to_it(
     tmp_path, monkeypatch, recount_fails
 ) -> None:
     """The re-judge recounts while it still holds the run lock, so a writer that stalls holding the status lock costs
-    it a bounded wait; the counts it could not write are outdated by the re-judge, so the status is disabled."""
+    it a bounded wait. The recount then writes nothing, not even a disabled marker: the stalled writer would put its
+    own copy back over it, and the next aggregation recounts the status from the Store."""
     output, _ = _run_with_judge_failures(tmp_path, judge_failures=1)
     status = batch_status_path_for(output)
     status.write_text('{"schema_version": "1", "tracking": "enabled", "members": {}}')
     refresh_run_status(output)
+    before = status.read_bytes()
     monkeypatch.setattr(batch_status, "RUN_STATUS_LOCK_TIMEOUT_SECONDS", 0.3)
     if recount_fails:
         monkeypatch.setattr(RolloutStore, "read", classmethod(lambda cls, *args, **kwargs: None))
@@ -367,10 +369,11 @@ def test_a_recount_stops_waiting_for_a_stalled_writer_and_disables_the_status(
         recounting.start()
         recounting.join(timeout=10)
         stalled = recounting.is_alive()
+        after = status.read_bytes()
     recounting.join(timeout=10)
 
     assert not stalled
-    assert json.loads(status.read_text())["tracking"] == "disabled"
+    assert after == before
 
 
 def test_a_job_refused_the_run_never_writes_its_run_status(tmp_path, verifier, aggregation) -> None:  # noqa: F811

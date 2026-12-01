@@ -3090,7 +3090,8 @@ def refresh_run_status(output_fpath: Path) -> None:
     saved rows after that. The counts are rebuilt as collection seeds them on resume, from the Store's selected
     attempts, and each member keeps the aggregation status the run's aggregation recorded. A run that kept no status,
     or whose status is disabled, is left alone. Best-effort like the status itself: a recount that fails disables the
-    status rather than leave its old counts, as does one that waited too long for the status lock.
+    status rather than leave its old counts. One that waits too long for the status lock writes nothing: the stalled
+    holder would write over anything written without the lock, and the next aggregation recounts the status anyway.
     """
     status_fpath = batch_status_path_for(output_fpath)
     try:
@@ -3119,9 +3120,8 @@ def refresh_run_status(output_fpath: Path) -> None:
             _disable_recounted_run_status(
                 status_fpath, RuntimeError(f"{output_fpath} lost the files its status counts.")
             )
-    except RunStatusLockTimeout as error:
-        # The lock's holder stalled, so waiting again to disable would only stall the caller twice.
-        disable_run_status(status_fpath, error)
+    except RunStatusLockTimeout:
+        _skip_run_status_held_by_a_stalled_writer(status_fpath)
     except Exception as error:
         _disable_recounted_run_status(status_fpath, error)
 
@@ -3132,9 +3132,18 @@ def _disable_recounted_run_status(status_fpath: Path, error: Exception) -> None:
     try:
         with run_status_lock(status_fpath):
             disable_run_status(status_fpath, error)
-    except (OSError, RunStatusLockTimeout):
-        # A disabled marker written without the lock still beats counts known to be stale.
+    except RunStatusLockTimeout:
+        _skip_run_status_held_by_a_stalled_writer(status_fpath)
+    except OSError:
+        # Without its lock file no aggregation can rewrite the status either.
         disable_run_status(status_fpath, error)
+
+
+def _skip_run_status_held_by_a_stalled_writer(status_fpath: Path) -> None:
+    logger.warning(
+        f"Left the run status at {status_fpath} as it was: another writer held its lock too long. "
+        f"`gym eval aggregate` recounts it from the saved rows."
+    )
 
 
 def _refresh_shard_status_aggregation(
