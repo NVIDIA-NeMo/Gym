@@ -79,7 +79,6 @@ from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_CLOSE_FOLLOWS_HEADER, StepType
 from nemo_gym.server_runtime.attempt_sandbox import (
     PREPARE_SANDBOX_PATH,
-    VERIFIER_MODES,
     ResourcesPrepareSandboxRequest,
     ResourcesPrepareSandboxResponse,
     SandboxGroupSpec,
@@ -412,21 +411,13 @@ class ResourcesSeedSessionResponse(BaseModel):
     # What the attempt's sandbox group holds; the Environment Server starts it. A seed declares a group or lends a
     # sandbox (sandbox_access), never both.
     sandbox_group: SandboxGroupSpec | None = None
-    # Where /verify runs unless the Environment Server's verifier.mode says otherwise (VerifierMode); "none", the
-    # default, keeps it in the Resources Server with no sandbox.
+    # Where /verify runs (VerifierMode); "none", the default, keeps it in the Resources Server with no sandbox.
     verifier_mode: VerifierMode = "none"
-    # Every verifier mode this server's /verify can run in; unset, only verifier_mode.
-    supported_verifier_modes: list[VerifierMode] | None = None
 
     @model_validator(mode="after")
     def _lend_or_declare(self) -> "ResourcesSeedSessionResponse":
         if self.sandbox_access is not None and self.sandbox_group is not None:
             raise ValueError("a seed reply lends a sandbox (sandbox_access) or declares one (sandbox_group), not both")
-        if self.supported_verifier_modes is not None and self.verifier_mode not in self.supported_verifier_modes:
-            raise ValueError(
-                f"verifier_mode {self.verifier_mode!r} is not among supported_verifier_modes "
-                f"{self.supported_verifier_modes}"
-            )
         return self
 
     # A return annotation would replace the model's serialization schema with that container schema.
@@ -440,8 +431,6 @@ class ResourcesSeedSessionResponse(BaseModel):
             result.pop("sandbox_group", None)
         if self.verifier_mode == "none":
             result.pop("verifier_mode", None)
-        if self.supported_verifier_modes is None:
-            result.pop("supported_verifier_modes", None)
         return result
 
 
@@ -473,6 +462,35 @@ class ResourcesCloseSessionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resources_session_id: str
+
+
+# A resources server whose task ends through its state, rather than through one tool's call, answers this route for
+# an episode's resources session (its session cookie) with ResourcesTaskState. single_agent_turn's step loop
+# (end_on_task_state) reads it between steps and ends the episode once the task has ended.
+#
+# An agent that runs its own loop cannot be stopped between steps, so single_agent_turn (end_on_task_state without
+# max_episode_steps) watches the session instead: a read with ``watch=true`` says the caller stops the session's run
+# once its task ends, and the server then answers the call that ends the task only after the caller releases it
+# (RESOURCES_TASK_STATE_RELEASE_PATH), so no model call can follow that call. ``wait_s`` makes a read wait up to that
+# many seconds for the task to end.
+RESOURCES_TASK_STATE_PATH = "/task_state"
+# The watching environment server posts here, with the session cookie, once the session's run has stopped or it stops
+# watching: the server answers the call that ended the task, if one waits, and holds none of the session's calls again.
+RESOURCES_TASK_STATE_RELEASE_PATH = "/task_state/release"
+
+
+class ResourcesTaskState(BaseModel):
+    """``GET /task_state``: whether the resources session's task has ended. A server may add fields of its own."""
+
+    model_config = ConfigDict(extra="allow")
+
+    task_ended: bool
+
+
+class ResourcesTaskStateRelease(BaseModel):
+    """``POST /task_state/release``: whether a call that ended the session's task was waiting to be answered."""
+
+    released: bool
 
 
 class ResourcesSeedRejectedError(HTTPException, ValueError):
@@ -721,27 +739,17 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
     # as openai or anthropic). Its verifier then saves no grading record of its own, so its trials are observed only
     # through a recorded grading operation or a saved grading artifact.
     grading_may_use_uninstrumented_model: ClassVar[bool] = False
-    # Where this server's /verify runs unless the Environment Server's verifier.mode says otherwise, which its seed
-    # reply declares (VerifierMode): "none", in this server with no sandbox, for a verifier that executes nothing
-    # (rules, a judge call); "shared", in the group the agent borrowed; "separate", in a fresh group with no network.
-    # A verifier that runs model output, or hands it to an evaluating parser such as SymPy's, declares "shared" or
-    # "separate".
+    # Where this server's /verify runs, which its seed reply declares (VerifierMode): "none", in this server with no
+    # sandbox, for a verifier that executes nothing (rules, a judge call); "shared", in the group the agent borrowed;
+    # "separate", in a fresh group with no network. A verifier that runs model output, or hands it to an evaluating
+    # parser such as SymPy's, declares "shared" or "separate".
     verifier_mode: ClassVar[VerifierMode] = "none"
-    # Every mode this server's /verify can run in, verifier_mode among them; None, only verifier_mode. A configured
-    # verifier.mode outside them is refused at seed. A /verify that grades in a sandbox when it is lent one
-    # (NG_SANDBOX_ACCESS_KEY) and in this process otherwise supports "none" too.
-    supported_verifier_modes: ClassVar[frozenset[VerifierMode] | None] = None
     _checkpoint: Optional[ResourcesParticipant] = PrivateAttr(default=None)
     _mcp_token_serializer: Any = PrivateAttr(default=None)
     routes_sessions_to_owner = True
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        if cls.supported_verifier_modes is not None and cls.verifier_mode not in cls.supported_verifier_modes:
-            raise TypeError(
-                f"{cls.__name__}.verifier_mode {cls.verifier_mode!r} is not among its supported_verifier_modes "
-                f"{sorted(cls.supported_verifier_modes)}"
-            )
         hooks = ("has_session_state", "initialize_session_state", "release_session_state")
         implemented = [name for name in hooks if getattr(cls, name) is not getattr(SimpleResourcesServer, name)]
         if not implemented:
@@ -1241,7 +1249,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
     def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
         """The seed reply's sandbox fields: ``sandbox_group``'s declaration, with ``prepare`` set when the class
-        overrides ``prepare_sandbox``, and the class's ``verifier_mode`` and ``supported_verifier_modes``.
+        overrides ``prepare_sandbox``, and the class's ``verifier_mode``.
 
         The inherited ``seed_session`` puts them on its reply. A server that overrides ``seed_session`` and builds its
         own reply passes them on: ``ResourcesSeedSessionResponse(..., **self.sandbox_declaration(body))``; one that
@@ -1250,17 +1258,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         group = self.sandbox_group(body)
         if self._prepares_sandbox():
             group = (group or SandboxGroupSpec()).model_copy(update={"prepare": True})
-        supported = self.supported_verifier_modes
-        return {
-            "sandbox_group": group,
-            "verifier_mode": self.verifier_mode,
-            # Left off the wire when it is just verifier_mode, which the Environment Server assumes when it is unset.
-            "supported_verifier_modes": (
-                None
-                if supported is None or supported == {self.verifier_mode}
-                else [mode for mode in VERIFIER_MODES if mode in supported]
-            ),
-        }
+        return {"sandbox_group": group, "verifier_mode": self.verifier_mode}
 
     async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
         """Prepare the task in the attempt's sandbox group, which the Environment Server started from this seed's

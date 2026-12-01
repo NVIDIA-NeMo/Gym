@@ -10,6 +10,9 @@ with the Resources session's cookies, which the tool host reads as its own, and 
 reaches it.
 After the agent closes and before ``/verify``, it asks the Resources Server to copy the session's tool state out of
 the sidecar (``/tool_sidecar/import_state``), then stops the group. No tool call of the agent reaches the Resources host.
+
+This module is what the Environment Server needs; the Resources Server's side, and the three roles an attempt's
+Resources Server, tool host and verifier play, are in ``nemo_gym.environment.tool_sidecar``.
 """
 
 import ipaddress
@@ -129,69 +132,81 @@ def tool_sidecar_config_of(resources_config: Mapping[str, Any]) -> ToolSidecarCo
     )
 
 
-def tool_sidecar_to_grant(
+class ToolSidecarGrantError(ValueError):
+    """A tool sidecar no retry can grant the agent: the attempt fails for good."""
+
+
+async def tool_sidecar_address(
     group: SandboxGroupSpec | None,
+    sandbox: AsyncSandbox | None,
     *,
     resources_server: str,
     configured: bool,
-    lent_to_agent: bool,
     transports: Sequence[str],
-) -> SandboxGroupSidecar | None:
-    """The sidecar of the seed's group whose tools the Environment Server grants the agent; None when the Resources
-    Server serves its tools in its own process.
+) -> str | None:
+    """The address at which the agent container reaches the tool host in the seed's tool sidecar, once checked; None
+    when the Resources Server serves its tools in its own process.
+
+    The address is the provider's for the sidecar's tools port (``AsyncSandbox.sidecar(name).url(port)``,
+    ``http://<name>:<port>`` on OpenSandbox). It is probed from the agent container as the agent's tool calls will
+    reach it: with ``python3``, a request for the tool host's ready route that ignores any proxy the container's
+    environment names; with only ``bash``, a connection to its port.
 
     Args:
         group: The group the Resources Server's seed declared.
+        sandbox: The attempt's group the agent borrows, the probe's agent container.
         resources_server: The Resources Server's name, for the refusal.
         configured: Whether the Resources Server's config sets ``tool_sidecar``.
-        lent_to_agent: Whether the agent borrows the attempt's group.
         transports: The Environment Server's ``resources_tool_transports``.
 
     Raises:
-        ValueError: Naming why the tools cannot be granted, which no retry changes: a configured tool sidecar the seed
-            does not declare, more than one, a group the agent does not borrow, or a grant other than direct_http.
+        ToolSidecarGrantError: For what no retry changes: a configured tool sidecar the seed does not declare, more than
+            one, a grant other than direct_http, an address on the agent container's own loopback (the tool host
+            answers its seed and state routes to loopback callers), or an agent image with neither ``python3`` nor
+            ``bash`` to probe with.
+        RuntimeError: If the group is gone or the agent container cannot reach the tool host.
     """
     serving = [sidecar for sidecar in (group.sidecars if group is not None else []) if sidecar.tools_port]
     name = repr(resources_server)
     if not serving:
         if configured:
-            raise ValueError(
+            raise ToolSidecarGrantError(
                 f"{name} serves its tools from a sidecar, but its seed declared no sidecar that serves them"
             )
         return None
     if len(serving) > 1:
-        raise ValueError(f"{name} declared {len(serving)} tool sidecars; an agent is granted one direct_http address")
-    if not lent_to_agent:
-        raise ValueError(
-            f"{name} serves its tools from a sidecar of an attempt sandbox group the agent does not borrow"
+        raise ToolSidecarGrantError(
+            f"{name} declared {len(serving)} tool sidecars; an agent is granted one direct_http address"
         )
     if "direct_http" not in transports:
-        raise ValueError(f"{name} serves its tools from a sidecar, which this server grants over direct_http only")
-    return serving[0]
-
-
-def tool_host_on_loopback(url: str) -> bool:
-    """Whether the agent container reaches the tool host at ``url`` on its own loopback.
-
-    The tool host answers its seed and state routes to loopback callers only, as the Resources Server calls them from
-    inside the sidecar. Where a provider's sidecars share the agent container's loopback, code in the agent container
-    would pass that check, so such a tool host is never granted.
-    """
+        raise ToolSidecarGrantError(
+            f"{name} serves its tools from a sidecar, which this server grants over direct_http only"
+        )
+    [sidecar] = serving
+    port = int(sidecar.tools_port)
+    if sandbox is None:
+        raise RuntimeError("the attempt's sandbox group is gone before its tool sidecar was checked")
+    url = sandbox.sidecar(sidecar.name).url(port)
     host = urlsplit(url).hostname or ""
-    if host == "localhost":
-        return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        on_loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
     except ValueError:
-        return False
+        on_loopback = False
+    if on_loopback:
+        raise ToolSidecarGrantError(
+            f"the agent container reaches the tool sidecar {sidecar.name!r} on its own loopback ({url}), so code in it "
+            "could seed the tool host and read its state; the provider must give each sidecar its own address"
+        )
+    if not await _reachable(sandbox, host, port):
+        raise ToolSidecarGrantError(
+            f"the agent container has neither python3 nor bash to check that it reaches the tool sidecar at {url}; "
+            "the agent is granted no tools it was not checked to reach"
+        )
+    return url
 
 
-async def tool_sidecar_reachable(sandbox: AsyncSandbox, host: str, port: int) -> bool:
-    """Probe the tool host from the agent container, as the agent's tool calls will reach it.
-
-    With ``python3`` the probe asks the tool host whether it is ready, without any proxy the container's environment
-    names; with only ``bash`` it opens a connection to its port. Returns False when the image has neither, so the reach
-    was not checked.
+async def _reachable(sandbox: AsyncSandbox, host: str, port: int) -> bool:
+    """Probe the tool host from the agent container: False when the image has neither ``python3`` nor ``bash``.
 
     Raises:
         RuntimeError: If the agent container cannot reach the tool host.

@@ -50,16 +50,6 @@ dispatch adds is the git pin: `pyproject.toml` pins verifiers at the same revisi
 uv constraint, override and exclude lists. Calling upstream's tools directly, with those `api_fetch` overrides carried
 here, would let the pin relax to upstream's range.
 
-## Where it runs
-
-With the tool sidecar (`configs/automationbench_tool_sidecar.yaml`, which sets `verifier.mode: none`):
-
-| Agent | Verifier | Why |
-|------|------|------|
-| attempt group | `none` | The task's tools run in a sidecar of the group; the verifier only reads the world copied out of the sidecar. |
-
-The rules are in the [single-agent-turn Environment Server's README](../../environment_servers/single_agent_turn/README.md#where-it-runs).
-
 ## Licensing information
 
 Code: Apache 2.0
