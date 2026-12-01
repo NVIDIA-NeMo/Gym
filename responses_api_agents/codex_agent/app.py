@@ -115,7 +115,14 @@ LOG = logging.getLogger(__name__)
 _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
 _PROVIDER_ERROR = "provider_error"
-_OUTPUT_LIMIT_ERROR = "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens"
+# Codex's final error when a model response ends at its output-token limit (the output cap), a gradable outcome.
+# Codex 0.144.4 and 0.154.0 retry such a response as a stream disconnect and report the first text; Codex 0.163.0
+# does not retry it and reports the second. An error is the output cap only if it equals one of them in full, so
+# a stream disconnect with another cause after the prefix, such as a transport failure, is never taken for it.
+_OUTPUT_LIMIT_ERRORS = (
+    "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens",
+    "Incomplete response returned, reason: max_output_tokens",
+)
 # Characters of Codex stderr kept in the error of an activation that never started a turn.
 _STDERR_TAIL_CHARS = 2000
 # Codex 0.144.4 rejects MCP server names with other characters.
@@ -131,6 +138,14 @@ _AGENTS_ENABLED_VERIFIED_WITH = "0.163.0"
 _COMPACTION_ADVISORY = (
     "Heads up: Long threads and multiple compactions can cause the model to be less accurate. "
     "Start a new thread when possible to keep threads small and targeted."
+)
+# Codex 0.168.0 to 0.172.0 print this notice for the `multi_agent` key of the [features] table, which the default
+# `features` setting writes. The notice states that the key keeps its effect, so it is a warning. The comparison
+# is with the whole text: a notice with another text, such as one for an ignored key, stays an error.
+_MULTI_AGENT_DEPRECATION = (
+    "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` "
+    "disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` "
+    "is enabled."
 )
 _ENDPOINT_ERROR_STATUSES = (429, 500, 502, 503, 504)
 # Transport and service failures of the model endpoint in Codex's explicit error events, matched
@@ -627,6 +642,7 @@ _TOOL_HOST_DETAIL_CHARS = 4000
 
 
 class CodexAgentConfig(BaseResponsesAPIAgentConfig):
+    gzip_requests_enabled: bool = False
     resources_server: Optional[ResourcesServerRef] = None
     # When model_server is set, the Codex model provider's base_url is resolved from the Gym model
     # server's URL (every Gym model server speaks the streaming Responses dialect on /v1/responses).
@@ -1218,6 +1234,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             "directory": state.session.session_dir,
             "command": command,
             "model_base_url": base_url,
+            "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "invocation_id": invocation_id,
             "timeout": timeout,
             "prompt": prompt,
@@ -1276,6 +1293,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             event.get("type") for _, event in events if event.get("type") in ("turn.completed", "turn.failed")
         ]
         parse_events = []
+        deprecation_warnings = []
         startup_warnings = []
         compaction_warnings = []
         started = False
@@ -1300,6 +1318,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 if message == _COMPACTION_ADVISORY:
                     compaction_warnings.append(message)
                     continue
+                if not started and message == _MULTI_AGENT_DEPRECATION:
+                    deprecation_warnings.append(message)
+                    continue
                 if (
                     not started
                     and message.startswith("Model metadata for `")
@@ -1319,7 +1340,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         errors = usage.get("errors") or []
         output_limited = (
             bool(errors)
-            and all(message == _OUTPUT_LIMIT_ERROR for message in errors)
+            and all(message in _OUTPUT_LIMIT_ERRORS for message in errors)
             and cleanup is not None
             and not cleanup["error"]
             and failure is None
@@ -1333,7 +1354,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         terminal_error = None if output_limited else _terminal_model_error(events, cleanup, failure, errors)
         reported_model_error = terminal_error is not None
         if not ((successful_exit and not errors) or gradable_limit or reported_model_error):
-            errors = [*startup_warnings, *compaction_warnings, *errors]
+            errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
+            deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
         if errors and not output_limited:
@@ -1403,6 +1425,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             conversation.insert(0, NeMoGymEasyInputMessage(role="system", content=system))
         gaps = [
             ObservationGap(code="subagent_hierarchy_unavailable"),
+            *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),
             *(
@@ -1475,6 +1498,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 status=invocation_status,
                 error_type=invocation_error,
                 gaps=gaps,
+                # One Codex process writes this session's records on one sandbox clock.
+                clock_domain=f"codex-wall:{uuid4().hex}",
+                agent_instance=f"codex-agent:{uuid4().hex}",
+                observation_schema_version="2.0",
             )
             state.observations = associate_codex_compaction_calls(
                 state.observations, state.model_attempts or [], model_ref=self.config.model_server
@@ -1921,7 +1948,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
             observations = None
             if rollout_id is not None:
                 observations = read_codex_observations(
-                    codex_home, rollout_id, returncode=proc.returncode, timed_out=timed_out
+                    codex_home,
+                    rollout_id,
+                    returncode=proc.returncode,
+                    timed_out=timed_out,
+                    # This fresh CODEX_HOME is written by one local Codex process.
+                    clock_domain=f"codex-wall:{uuid4().hex}",
+                    agent_instance=f"codex-agent:{uuid4().hex}",
+                    observation_schema_version="2.0",
                 )
             return stdout.decode(errors="replace"), model, observations, timed_out
         finally:
@@ -2003,6 +2037,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         skills_path: Optional[str] = None,
         rollout_id: Optional[str] = None,
     ) -> NeMoGymResponse:
+        if self.config.gzip_requests_enabled:
+            raise HTTPException(
+                422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -2105,6 +2143,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
     async def run(self, request: Request, body: CodexAgentRunRequest) -> CodexAgentVerifyResponse:
         if self._session_marker(request) is not None:
             raise AgentSessionConflictError("Use the agent session responses and close routes")
+        if self.config.gzip_requests_enabled:
+            raise HTTPException(
+                422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
         if self.config.resources_server is None:
             raise HTTPException(422, "Legacy /run requires resources_server")
         async with self.sem:
