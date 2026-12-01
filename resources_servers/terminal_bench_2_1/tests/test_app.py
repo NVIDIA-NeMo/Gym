@@ -135,7 +135,16 @@ class TestApp:
             call("bash /tests/test.sh", timeout_s=timeout),
         ]
 
-    async def test_create_sandbox_uses_start_with_setup(self, monkeypatch, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("config", "expected_image"),
+        [
+            ({}, "terminal-bench/test-task:latest"),
+            ({"image_rewrites": [{"from": "terminal-bench/", "to": "mirror/tb/"}]}, "mirror/tb/test-task:latest"),
+        ],
+    )
+    async def test_create_sandbox_uses_start_with_setup(
+        self, monkeypatch, tmp_path: Path, config, expected_image
+    ) -> None:
         sandbox = AsyncMock()
         sandbox.start_with_setup = AsyncMock(return_value=sandbox)
         monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
@@ -145,7 +154,7 @@ class TestApp:
         server = TerminalBench21ResourcesServer(
             config=TerminalBench21ResourcesServerConfig(
                 sandbox_provider="test",
-                sandbox_config={},
+                sandbox_config=config,
                 evaluation_timeout=30,
                 host="",
                 port=0,
@@ -166,7 +175,7 @@ class TestApp:
         assert result is sandbox
         sandbox.start_with_setup.assert_awaited_once()
         spec, setup = sandbox.start_with_setup.call_args.args
-        assert spec is not None
+        assert spec.image == expected_image
         sandbox.exec.return_value = MagicMock(return_code=0)
         await setup(sandbox)
         assert sandbox.exec.await_count == 2
