@@ -4,7 +4,7 @@
 # Vendored unchanged from the Model Factory forge repository:
 #   pyforge/data-workspace/eval-common/poolside/eval_common/harbor/allow_lists/sweep_lite.yaml.yaml
 #   revision 2fa91fb7e288eabff4cfed39bfc85324ead7b086 (main, 2026-11-30)
-# Format and semantics: nemo_gym/utils/egress_allow_list.py. Original header follows.
+# Format and semantics: nemo_gym/utils/network_policy.py. Original header follows.
 #
 # Hosts each task reaches under `network: per_task_allow_list`, beyond internal_only: what its trials, passing or
 # failing, reached once the agent started, grading included. The expansive per-task lists of the 2026-11-30 egress

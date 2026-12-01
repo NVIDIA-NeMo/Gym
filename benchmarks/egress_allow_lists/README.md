@@ -2,7 +2,7 @@
 
 Per-task hosts that a benchmark's sandboxes may reach under the deny-all egress default. Each file is vendored
 unchanged from the Model Factory forge repository (revision in its header), so update it by copying the new file.
-The format and how a list becomes an egress policy are in `nemo_gym/utils/egress_allow_list.py`; the benchmarks that
+The format and how a list becomes an egress policy are in `nemo_gym/utils/network_policy.py`; the benchmarks that
 use a file set `egress_allow_list` (see the sandbox best-practices page).
 
 | File | Benchmark |

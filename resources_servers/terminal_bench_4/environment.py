@@ -34,7 +34,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
-from nemo_gym.utils import EgressAllowList, egress_allow_policy, load_egress_allow_list
+from nemo_gym.utils import load_egress_allow_list, task_egress_policy
 from resources_servers.terminal_bench_4.compose_config import merge_patch, prebuilt_compose, resolve_compose
 from resources_servers.terminal_bench_4.task import Settings, Task, resolve_env
 
@@ -43,7 +43,7 @@ ImageRole = Literal["agent", "verifier", "service"]
 
 
 @cache
-def _egress_allow_list(path: str) -> EgressAllowList:
+def _egress_allow_list(path: str) -> dict[str, Any]:
     return load_egress_allow_list(PARENT_DIR / path)
 
 
@@ -311,9 +311,12 @@ class Environment:
         elif settings.network_mode == "no-network":
             options["network_policy"] = {"defaultAction": "deny", "egress": []}
         elif config.egress_allow_list and "network_policy" not in options and "docker" not in self.provider_config:
-            allow_list = _egress_allow_list(config.egress_allow_list)
-            hosts = (allow_list.grading_hosts if self.verifier else allow_list.task_hosts)(self.task.name)
-            options["network_policy"] = egress_allow_policy(hosts, config.egress_extra_hosts)
+            options["network_policy"] = task_egress_policy(
+                _egress_allow_list(config.egress_allow_list),
+                self.task.name,
+                grading=self.verifier,
+                extra_hosts=config.egress_extra_hosts,
+            )
         resources = SandboxResources(
             cpu=settings.cpus,
             memory_mib=settings.memory_mb,

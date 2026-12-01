@@ -4,7 +4,7 @@
 # Vendored unchanged from the Model Factory forge repository:
 #   pyforge/data-workspace/eval-common/poolside/eval_common/harbor/allow_lists/programbench.yaml.yaml
 #   revision 2fa91fb7e288eabff4cfed39bfc85324ead7b086 (main, 2026-11-30)
-# Format and semantics: nemo_gym/utils/egress_allow_list.py. Original header follows.
+# Format and semantics: nemo_gym/utils/network_policy.py. Original header follows.
 #
 # Hosts each task's grading reaches under `grading_allow_list` or `per_phase_allow_list`, beyond internal_only: what
 # its verifier sandbox reached in oracle runs. The grading lists of the 2026-11-26 egress allow-list report (runs

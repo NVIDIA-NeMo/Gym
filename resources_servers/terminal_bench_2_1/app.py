@@ -58,7 +58,12 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.utils import bounded_text, egress_allow_policy, is_nemo_gym_fastapi_entrypoint, load_egress_allow_list
+from nemo_gym.utils import (
+    bounded_text,
+    is_nemo_gym_fastapi_entrypoint,
+    load_egress_allow_list,
+    task_egress_policy,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -436,8 +441,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         if self._egress_allow_list is not None and "network_policy" not in provider_options:
-            provider_options["network_policy"] = egress_allow_policy(
-                self._egress_allow_list.task_hosts(verify_request.task_name), self.config.egress_extra_hosts
+            provider_options["network_policy"] = task_egress_policy(
+                self._egress_allow_list, verify_request.task_name, extra_hosts=self.config.egress_extra_hosts
             )
 
         eval_sandbox_spec = SandboxSpec(

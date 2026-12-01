@@ -4,7 +4,11 @@
 
 import ipaddress
 from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
+
+import yaml
 
 
 def reachable_host(url: str) -> str:
@@ -38,3 +42,29 @@ def allowlist_policy(hosts: Iterable[str]) -> dict[str, object]:
     # The egress sidecar strips a query name's trailing dot, so a rule written with one would never match.
     targets = sorted({host.rstrip(".") for host in hosts})
     return {"defaultAction": "deny", "egress": [{"action": "allow", "target": target} for target in targets]}
+
+
+def load_egress_allow_list(path: str | Path) -> dict[str, Any]:
+    """Read a per-task egress allow-list file (``benchmarks/egress_allow_lists/``).
+
+    The file has ``all_tasks`` (hosts every task reaches), ``tasks`` (task name to hosts) and optionally ``grading``,
+    the same two keys for what a separate verifier reaches.
+    """
+    allow_list = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(allow_list, dict) or allow_list.get("version") != 1:
+        raise ValueError(f"{path} is not a version 1 egress allow-list")
+    return allow_list
+
+
+def task_egress_policy(
+    allow_list: dict[str, Any], task_name: str, *, grading: bool = False, extra_hosts: Iterable[str] = ()
+) -> dict[str, object]:
+    """The egress policy that limits ``task_name`` to its allow-list hosts and ``extra_hosts``.
+
+    ``.example.com`` opens ``example.com`` and its subdomains; other hosts, and ``extra_hosts``, are exact. Tasks are
+    keyed by the last segment of their name. ``grading`` selects the ``grading`` section when the file has one.
+    """
+    section = allow_list["grading"] if grading and "grading" in allow_list else allow_list
+    hosts = [*section.get("all_tasks", ()), *section.get("tasks", {}).get(task_name.rsplit("/", 1)[-1], ())]
+    targets = [t for host in hosts for t in ((host[1:], "*" + host) if host.startswith(".") else (host,))]
+    return allowlist_policy([*targets, *extra_hosts])
