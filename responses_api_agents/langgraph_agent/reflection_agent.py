@@ -87,9 +87,6 @@ class ReflectionState(TypedDict):
 
 
 class ReflectionAgent(LangGraphAgentAdapter):
-    # With no tools, the graph only calls the model server and runs nothing the model wrote,
-    # so a seed that lends no sandbox runs it in this process, as Simple Agent's loop.
-    runs_loop_without_sandbox = True
     config: ReflectionAgentConfig
 
     def build_graph(self):

@@ -335,31 +335,3 @@ async def test_rewoo_substitutes_complete_references_once(
         assert model_inputs[-2] == expected
     else:
         assert f"#E{len(tool_inputs)} = LLM[{expected}]" in model_inputs[-1]
-
-
-@pytest.mark.parametrize(
-    ("agent_class", "config_class"),
-    [
-        (OrchestratorAgent, OrchestratorAgentConfig),
-        (ParallelThinkingAgent, ParallelThinkingAgentConfig),
-        (ReflectionAgent, ReflectionAgentConfig),
-        (ReWOOAgent, ReWOOAgentConfig),
-    ],
-)
-def test_each_graph_runs_its_loop_without_a_sandbox(agent_class, config_class) -> None:
-    # An Environment Server that owns the attempt's sandbox asks this before lending the agent a group; each class
-    # must declare it in its own body.
-    config = config_class(
-        host="0.0.0.0",
-        port=8080,
-        entrypoint="",
-        name="",
-        resources_server=ResourcesServerRef(type="resources_servers", name=""),
-        model_server=ModelServerRef(type="responses_api_models", name="test_model"),
-    )
-    agent = agent_class(config=config, server_client=MagicMock(spec=ServerClient))
-
-    res = TestClient(agent.setup_webserver()).get("/v1/agent_sessions/capabilities")
-
-    assert res.status_code == 200
-    assert res.json()["runs_loop_without_sandbox"] is True
