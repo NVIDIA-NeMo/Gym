@@ -21,6 +21,7 @@ import time
 import traceback
 from asyncio import Semaphore
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, cast
 from uuid import uuid4
@@ -37,8 +38,13 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import TASK_INDEX_KEY_NAME, ModelServerRef, get_first_server_config_dict
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
+    restore_saved_failure_report,
+    with_saved_failure_report,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
@@ -398,7 +404,8 @@ def _default_response_object() -> dict[str, Any]:
         "truncation": "disabled",
         "usage": {
             "input_tokens": 0,
-            "input_tokens_details": {"cached_tokens": 0},
+            # Unknown unless a model response's usage replaces this placeholder.
+            "input_tokens_details": {"cached_tokens": None},
             "output_tokens": 0,
             "output_tokens_details": {"reasoning_tokens": 0},
             "total_tokens": 0,
@@ -561,7 +568,6 @@ def _run_mini_swe_v2(**params: Any) -> dict[str, Any]:
     model_config["model_name"] = params["model"]
     model_config.setdefault("cost_tracking", "ignore_errors")
     model_kwargs = model_config.setdefault("model_kwargs", {})
-    model_kwargs["api_key"] = params["api_key"]
     model_kwargs["base_url"] = params["base_url"]
     # Bounded retries for transient LLM-call failures (disconnects, resets):
     # without any retry a single failed call kills the whole rollout, while a
@@ -597,6 +603,9 @@ def _run_mini_swe_v2(**params: Any) -> dict[str, Any]:
         print(f"[EVAL]{instance_id} Environment created", flush=True)
 
         model = get_model(config=model_config)
+        # mini-swe-agent writes model_kwargs into every saved trajectory, so the
+        # policy key goes to litellm per call instead of through the model config.
+        model.query = partial(model.query, api_key=params["api_key"])
         agent = DefaultAgent(model, env, **agent_config)
 
         if params["run_golden"]:
@@ -859,7 +868,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():
                     with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "r") as f:
                         print(f"Skipping {instance_id} because it already exists")
-                        verify_response = MiniSWEAgentVerifyResponse.model_validate_json(f.read())
+                        # The events observed when it ran are restored, so a cached crash is still recorded.
+                        saved = restore_saved_failure_report(json.loads(f.read()))
+                        verify_response = MiniSWEAgentVerifyResponse.model_validate(saved)
                     return verify_response
 
             #### RUN MINI-SWE-AGENT #####
@@ -903,6 +914,13 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             except Exception as e:
                 error_info = {"error": str(e), "traceback": traceback.format_exc()}
                 print(f"Error running mini-swe-agent: {e}\n{error_info['traceback']}", flush=True)
+                # The reward stays 0; the rollout is recorded as scored despite the failed run.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=f"The mini-swe-agent run failed and the rollout was scored 0: {type(e).__name__}: {e}",
+                    stage="agent",
+                )
                 result = {"eval_report": error_info}
                 input_messages = []
                 response_output = []
@@ -931,7 +949,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             output_path.mkdir(parents=True, exist_ok=True)
 
             with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "w") as f:
-                json.dump(verify_response.model_dump(), f)
+                json.dump(with_saved_failure_report(verify_response.model_dump()), f)
 
             return verify_response
 

@@ -156,7 +156,9 @@ where `<full-sha>` is the full 40-character head SHA from `git rev-parse HEAD`
 it merely because a check is missing; do so only when the user explicitly asks
 and has the needed maintainer authority.
 
-The same mirror push runs `suggest-reviewers.yml`, which requests reviewers from
+When CI starts on the approved mirror, GitHub runs `suggest-reviewers.yml`
+from `main`. The workflow checks the mirror against the PR head. For revisions
+that delegate reviewer requests to the protected workflow, the default branch requests reviewers from
 the `# suggest:` lines in `.github/CODEOWNERS` (advisory, drafts skipped). If a
 PR has no suggested reviewers, check the `/ok to test` gate first.
 
