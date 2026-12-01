@@ -90,6 +90,7 @@ from nemo_gym.config.global_config import (
     SKILLS_REF_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
     allowed_agents_for,
     dataset_agent_pins,
     environment_server_agent_names,
@@ -1217,6 +1218,11 @@ def _stamp_collector_fields(completed: "_CompletedRollout", result: dict[str, An
         result[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
     if completed.environment_server_type is not None:
         result[NG_RESULT_TYPE_KEY] = completed.environment_server_type
+    # Every record of a dataset that declares a taskset names it: an episode request in task_id, a flat row in the
+    # stamp collation wrote.
+    taskset = _materialized_taskset(row) or row.get(TASKSET_STAMP_KEY_NAME)
+    if taskset is not None:
+        result[TASKSET_STAMP_KEY_NAME] = taskset
 
 
 @dataclass
@@ -3273,6 +3279,8 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
     # This metrics-only copy honors the explicit denominator policy. The original
     # answer, failure diagnostics, and training mask remain untouched in the sidecar.
     scored["mask_sample"] = False
+    if _matches_failure_class(row, {JUDGE_FAILED}):
+        scored["reward"] = 0.0
     scored.setdefault("reward", 0.0)
     return scored
 
@@ -4011,6 +4019,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
+    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4585,6 +4594,8 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
+        if self._on_deployment_config is not None:
+            self._on_deployment_config(identity_client.global_config_dict)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None
