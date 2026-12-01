@@ -20,7 +20,7 @@ The section is a report. It changes no row, reward, score or health verdict, and
 A rollout counts as timed out on one of two kinds of evidence:
 
 - ``typed``: a confirmed deadline in the selected failure chain or the failure that determined the grade.
-  Older rows can also carry a :class:`TimeoutEvent` in their ``timeouts`` list.
+  A row can also carry a :class:`TimeoutEvent` in its ``timeouts`` list, which some agents still write.
 - ``legacy``: a field that a Gym component writes today when its own deadline fires. Each one is listed in
   :data:`LEGACY_TIMEOUT_SIGNALS` together with the component that writes it.
 

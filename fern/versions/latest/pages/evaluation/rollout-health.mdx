@@ -377,8 +377,8 @@ A rollout counts as timed out on one of two kinds of evidence:
 1. `typed`: the selected failure or its cause in `_ng_failure_events` carries a confirmed deadline. A scored
    result can also name the failure kind that determined its grade. DeepSWE rows predating structured deadline
    details retain the confirmed `deepswe:test_deadline` verifier event. The Remote and Simple agents still write
-   `timeouts` lists. The reader accepts those lists and deduplicates both representations by origin event ID. A malformed entry in a `timeouts`
-   list counts in `invalid_events`. A typed record wins over a legacy signal.
+   `timeouts` lists. The reader accepts those lists and deduplicates both representations by origin event ID. A
+   malformed entry in a `timeouts` list counts in `invalid_events`. A typed record wins over a legacy signal.
 2. `legacy`: a field that a Gym component sets today when its own deadline fires. `by_limit` names it:
 
    | Signal | Set by |
@@ -444,8 +444,8 @@ A run stopped by SIGTERM gets a provisional summary: the run accounting in `run.
 
 ### `rollout_verdicts.jsonl`
 
-The per-rollout report contains one row for every non-empty input line and is sorted by `_ng_task_index` and
-`_ng_rollout_index`:
+The per-rollout report contains one row for every non-empty input line, plus one row for every selected failure that
+`rollout_verifier_deadline_exhausted` flags, and is sorted by `_ng_task_index` and `_ng_rollout_index`:
 
 ```json
 {

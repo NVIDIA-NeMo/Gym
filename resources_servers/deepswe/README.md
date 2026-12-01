@@ -31,8 +31,8 @@ values take final precedence.
 A verifier attempt that produces no verdict (no `reward.json`, or a verifier sandbox that could not be created or
 run) is run again on a fresh sandbox with the same collected patch, at most `inconclusive_verification_retries`
 (default 2) more times; the response records `verification_attempts` and the reason of each inconclusive attempt. A
-malformed verdict, a provider timeout and a conclusive result are not run again, and a patch that breaks the test script stays
-an inconclusive, masked result after the bound as before.
+malformed verdict, a provider timeout and a conclusive result are not run again, and a patch that breaks the test
+script stays an inconclusive, masked result after the bound as before.
 
 Tests that GNU `timeout` stops at the task's limit (`verifier.timeout_sec`) inside the verifier sandbox on the model's
 patch are a confirmed deadline: the failure kind `deepswe:test_deadline`, classified as the model's, at the

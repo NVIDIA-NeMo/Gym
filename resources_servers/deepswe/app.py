@@ -223,7 +223,8 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
                 deadline = kind_rules.pop(TEST_DEADLINE, None)
                 if deadline not in (None, OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL, OutcomeAction.RETRY):
                     raise ValueError(
-                        f"DeepSWE verification by_failure_kind.{TEST_DEADLINE} supports only count_as_zero, fail, retry"
+                        f"DeepSWE verification by_failure_kind.{TEST_DEADLINE} supports only "
+                        "count_as_zero, fail, retry"
                     )
             actions = {
                 rules.default_action,

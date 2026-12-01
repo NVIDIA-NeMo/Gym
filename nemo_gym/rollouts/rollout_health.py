@@ -1133,8 +1133,8 @@ def run_health_checks(
     for source_index, path in enumerate(paths):
         history = histories[path]
         for row in _last_failed_attempts(_landed_in(landed, source_index), [path], histories=histories):
-            # Legacy sidecars do not record a retry budget. Only the owning Store can confirm exhaustion.
             failed_rows.append(row)
+            # Legacy sidecars do not record a retry budget. Only the owning Store can confirm exhaustion.
             if history is None or row.get("_ng_failure_stage") != "verification":
                 continue
             if deadline_check in ignored:
