@@ -115,7 +115,17 @@ use_newer_glibc() {
 if [ -f "$runtime/ready" ]; then
   verify_version
   "$runtime/node/bin/node" "$runtime/openclaw/node_modules/openclaw/openclaw.mjs" --version
-  verify_exec_helper
+  # A runtime that was marked ready before a newer glibc was tried, as earlier versions of this installer did, is
+  # given one now, under the lock. One that has it already, or whose image lacks the tools to fetch it, is refused
+  # as it is; a runtime whose helper loads is left untouched.
+  if ! exec_helper_loads; then
+    if [ "$platform" != linux-x64-musl ] && [ ! -d "$runtime/glibc" ] &&
+      command -v curl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+      cd "$runtime"
+      use_newer_glibc
+    fi
+    verify_exec_helper
+  fi
   exit 0
 fi
 

@@ -354,16 +354,15 @@ _NEWER_GLIBC = {
 }
 
 
-@pytest.mark.parametrize("checksum_ok", [True, False])
-def test_old_glibc_gets_a_private_newer_one_that_is_checksum_gated(
-    sandbox: tuple[Path, dict[str, str]], checksum_ok: bool
-) -> None:
-    """An image whose glibc cannot load the exec helper gets a pinned newer glibc that only our Node.js uses."""
-    root, env = sandbox
+def _old_glibc_image(root: Path) -> tuple[Path, tuple[str, str, str, str, str]]:
+    """Stand-ins for an image whose glibc cannot load the exec helper until Node.js is pointed at a newer one.
+
+    Returns the runtime's ``node`` and this machine's ``_NEWER_GLIBC`` entry.
+    """
     machine = os.uname().machine
     if machine not in _NEWER_GLIBC:
         pytest.skip(f"no newer glibc is pinned for {machine}")
-    package_arch, libraries, loader, package_sha256, patchelf_sha256 = _NEWER_GLIBC[machine]
+    _, libraries, loader, _, _ = _NEWER_GLIBC[machine]
     (root / "bin/rm").symlink_to(shutil.which("rm"))
     # Stands in for patchelf: the exec helper loads once it has pointed node at the newer glibc's loader.
     patchelf = root / "patchelf-stand-in"
@@ -401,6 +400,16 @@ case "$1" in
 esac
 """)
     node.chmod(0o755)
+    return node, _NEWER_GLIBC[machine]
+
+
+@pytest.mark.parametrize("checksum_ok", [True, False])
+def test_old_glibc_gets_a_private_newer_one_that_is_checksum_gated(
+    sandbox: tuple[Path, dict[str, str]], checksum_ok: bool
+) -> None:
+    """An image whose glibc cannot load the exec helper gets a pinned newer glibc that only our Node.js uses."""
+    root, env = sandbox
+    node, (package_arch, libraries, loader, package_sha256, patchelf_sha256) = _old_glibc_image(root)
 
     result = run_installer(root, env | {"TEST_GLIBC_CHECKSUM_STATUS": "0" if checksum_ok else "1"})
 
@@ -424,6 +433,36 @@ esac
     assert not (runtime / "libc6.deb").exists() and not (runtime / "patchelf").exists()
     assert (runtime / "ready").exists()
     assert not (root / "packages.log").exists()
+
+
+def test_a_cached_runtime_whose_helper_does_not_load_gets_the_newer_glibc_once(
+    sandbox: tuple[Path, dict[str, str]],
+) -> None:
+    """A runtime marked ready before a newer glibc was tried, as earlier installers left it, is repaired in place."""
+    root, env = sandbox
+    node, (_, _, loader, _, _) = _old_glibc_image(root)
+    runtime = root / "runtime"
+    (runtime / "ready").write_text("2026.6.11")
+    env = env | {"TEST_GLIBC_CHECKSUM_STATUS": "0"}
+
+    result = run_installer(root, env)
+
+    assert result.returncode == 0, result.stderr
+    assert (root / "patchelf.log").read_text().splitlines() == [
+        f"--set-rpath {runtime}/glibc {node}",
+        f"--set-interpreter {runtime}/glibc/{loader} {node}",
+    ]
+    assert sorted(os.listdir(runtime / "glibc")) == sorted([loader, "libc.so.6"])
+    downloads = (root / "download.log").read_text()
+    # Only the newer glibc and patchelf: Node.js and OpenClaw are not installed again.
+    assert len(downloads.splitlines()) == 2 and "nodejs.org" not in downloads
+
+    # The repaired runtime is then a cached one whose helper loads: nothing more is downloaded or patched.
+    again = run_installer(root, env)
+
+    assert again.returncode == 0, again.stderr
+    assert (root / "download.log").read_text() == downloads
+    assert len((root / "patchelf.log").read_text().splitlines()) == 2
 
 
 def test_installer_pins_the_newer_glibc_the_uploaded_runtime_is_sent():
