@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     )
     from nemo_gym.models.token_capture.delivery import finalize_rollout_token_capture, retire_rollout_token_capture
     from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint
+    from nemo_gym.models.token_capture.harness_selection import select_hermes_sampled_calls
     from nemo_gym.models.token_capture.lineage import (
         FileLineageStore,
         IncrementalLineageStore,
@@ -215,6 +216,7 @@ _PUBLIC_API = {
     "run_builder": "builder",
     "run_conformance": "conformance",
     "set_token_sink": "sink",
+    "select_hermes_sampled_calls": "harness_selection",
     "stamp_continuation": "lineage",
     "stamp_lineage": "records",
     "token_capture_config": "config",

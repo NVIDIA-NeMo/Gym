@@ -182,10 +182,18 @@ At seed time the Agent Server stages a standalone Python interpreter, the upstre
 
 Sessions use MCP tool grants and reject other required grants. Each granted MCP server is added to that session's Hermes configuration, so the sandbox must reach it at the granted URL, usually the Resources Server's `/mcp` endpoint. An activation fails before its first model call when a required server does not connect. Hermes v0.23.2 exposes MCP tools as `mcp__<server>__<tool>`, the form Gym strips before verification. Built-in tool names can change between releases (for example, `todo` became `todo_list`). The session token in each grant is readable inside the sandbox and gives access only to that episode's tools.
 
-Hermes can repair a misspelled tool name for execution. Gym retains the model's original spelling in the
-assistant history and exported assistant turn, so replay still identifies the sampled call. The repaired
-name remains the one used to dispatch the tool.
-Names that violate API identifier syntax still follow Hermes's request sanitization.
+Hermes repairs tool names and normalizes tool-call IDs before execution and later model requests. Gym preserves
+that history. A sampled response and the history Hermes constructs from it are separate evidence: the worker
+artifact keeps the original response and token arrays in `result.sampled_responses`, while response metadata
+`hermes_sampled_responses` carries token-free provenance and the final transcript witness. Rewritten assistant rows
+do not carry the sampled response's token arrays.
+
+The strict `nemo_gym.models.token_capture.select_hermes_sampled_calls` selection policy validates that provenance
+against captured calls and the actual invocation conversations. It requires forest capture with `source_history`
+parent resolution. Each selected response remains a whole sampled response, including calls Hermes suppresses;
+the later repaired prompt starts a separate text root. The default returned-history policy deliberately rejects a
+rewritten response. Segment training cannot retain both the rewritten prompt and earlier sampled tokens with the
+current reassembler; these cases are unsupported and must not be presented as complete segment training.
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.
 

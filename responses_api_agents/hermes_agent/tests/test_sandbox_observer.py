@@ -239,3 +239,23 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     assert tool["timing_source"] == "executor"
     assert tool["completed_at"] == before_callback["completed_at"] and tool["duration_ms"] >= 0
     assert tool["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "order,expected", [([0, 1], [True, True, False]), ([1, 0], [True, False, False]), ([0], [True, False, False])]
+)
+def test_sample_contribution_requires_final_transcript_witness_in_order(order, expected):
+    messages = [{"role": "assistant", "content": text} for text in ("first", "second")]
+    agent = _Agent()
+    agent._gym_sampled_responses = [
+        {"response_id": "first", "history_messages": [messages[0]]},
+        {"response_id": "second", "history_messages": [messages[1]]},
+        {"response_id": "discarded-retry", "history_messages": []},
+    ]
+    observer = SandboxHermesObserver().instrument(agent)
+    observed = observer.finish(
+        {"messages": [{**messages[index], "generation_token_ids": [index]} for index in order], "completed": True},
+        None,
+    )
+    assert [sample["contributed_to_history"] for sample in observed["sampled_responses"]] == expected
+    assert all(sample["invocation_id"] == "root" for sample in observed["sampled_responses"])
