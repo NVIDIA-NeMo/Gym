@@ -1,0 +1,11 @@
+defaults: async-opensandbox.yaml
+policy:
+  max_total_sequence_length: 65536
+  generation:
+    max_new_tokens: 16384
+env:
+  nemo_gym:
+    policy_max_input_tokens: 65536
+    config_paths:
+    - ${oc.env:NEMO_GYM_ROOT}/responses_api_agents/saas_bench_agent/configs/saas_v11_grpo_opensandbox_legacy.yaml
+    - ${oc.env:NEMO_GYM_ROOT}/responses_api_models/vllm_model/configs/vllm_model_for_training.yaml

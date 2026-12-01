@@ -1,0 +1,3 @@
+config_paths:
+- responses_api_agents/saas_bench_agent/configs/saas_v11_grpo.yaml
+- benchmarks/saas_bench_v11/opensandbox-apps.yaml

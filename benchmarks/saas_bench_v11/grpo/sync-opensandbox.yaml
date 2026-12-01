@@ -1,0 +1,7 @@
+# Same synchronous GRPO algorithm, sampling and capture contract as sync.yaml.
+defaults: sync.yaml
+env:
+  nemo_gym:
+    config_paths:
+    - ${oc.env:NEMO_GYM_ROOT}/responses_api_agents/saas_bench_agent/configs/saas_v11_grpo_opensandbox.yaml
+    - ${oc.env:NEMO_GYM_ROOT}/responses_api_models/vllm_model/configs/vllm_model_for_training.yaml

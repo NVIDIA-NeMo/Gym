@@ -1,0 +1,5 @@
+config_paths:
+- benchmarks/saas_bench_v11/opensandbox.yaml
+saas_v11_token_profile: legacy
+saas_v11_context_tokens: 65536
+saas_v11_output_tokens: 16384
