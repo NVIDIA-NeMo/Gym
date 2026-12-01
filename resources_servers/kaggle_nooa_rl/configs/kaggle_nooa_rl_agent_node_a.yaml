@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# A second window-RL nooa_agent on another node. The same agent as kaggle_nooa_rl_agent in
+# kaggle_nooa_rl.yaml (a test checks it) apart from the reserved CPUs and its own episode
+# registry dir.
+kaggle_nooa_rl_agent_a:
+  responses_api_agents:
+    nooa_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      window_rl: true
+      # Its own dir: an agent server closes the unfinished episodes in its dir at startup.
+      episode_registry_dir: ???  # hidden from every sandbox
+      # Rollout caps = eval caps: NOOA stops at 400 iterations (and 12600 s = 3.5 h active
+      # time); the rest is room for model-call retries.
+      max_policy_calls: 440
+      # Backstop above NOOA's own 12600 s active-time limit plus startup and preflight.
+      window_episode_timeout_secs: 14400
+      nooa:
+        execution_mode: sandboxed
+        sandbox:
+          python: ???  # NOOA image interpreter, e.g. the image's nooa venv
+          isolate: true
+          landlock: true
+          preflight: true
+          gpu_queue_dir: null  # set to the GPU worker queue to enable self.gpu.run
+          hf_home: null
+          # The NOOA image's pre-staged torchvision weights (private writable copy in the sandbox).
+          extra_env:
+            TORCH_HOME: /home/logs/torch-cache
+            # Thread caps: without them every LightGBM/XGBoost/BLAS call starts one thread per
+            # node CPU, and 64 episodes put ~9 runnable threads on each CPU. joblib/loky
+            # (sklearn n_jobs=-1, LightGBM n_jobs=None) also follow the CPU pinning below.
+            OMP_NUM_THREADS: "2"
+            MKL_NUM_THREADS: "2"
+            OPENBLAS_NUM_THREADS: "2"
+            NUMEXPR_MAX_THREADS: "2"
+            VECLIB_MAXIMUM_THREADS: "2"
+            LOKY_MAX_CPU_COUNT: "2"
+          # reserved_cpus stay with the node's other processes.
+          cpu_pinning:
+            cpus_per_episode: 2
+            reserved_cpus: "0-35,120-127"
+            max_episodes_per_slot: 2
+            lock_dir: /dev/shm/nooa-cpu-slots
+          hide_paths: []
+          append_only_history: true
+          max_iterations: 400
+          max_retries: 30
+          max_tokens: 16384  # per model call; also caps the room clamp (gym_llm)
+          cell_timeout_secs: 2400
+          # Window RL command caps (not eval caps yet). A shell command stops at 1200 s. A GPU
+          # command gets 3600 s of run time from its start on the GPU, after up to 1800 s in the
+          # queue. The cell timeout is then derived (1800 + 3600 + 20 + 30 = 5450 s) and
+          # cell_timeout_secs is not used.
+          max_shell_secs: 1200
+          max_gpu_secs: 3600
+          max_gpu_queue_secs: 1800
+          time_limit_secs: 12600
+          validation_timeout_secs: 300
+          context_window: 114688
+          model_call_timeout_secs: 1800
+          model_call_retries: 2

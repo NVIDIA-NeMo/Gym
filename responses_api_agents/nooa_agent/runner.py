@@ -35,6 +35,7 @@ from responses_api_agents.nooa_agent.gym_llm import (
     GymModelClient,
     GymResponsesLLM,
     RolloutLLMState,
+    is_context_full_error,
 )
 from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig, validate_invocation
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
@@ -58,6 +59,13 @@ class NOOARunRequest:
     resource_cookies: dict[str, str] = field(default_factory=dict)
     task_id: str = "unknown"
     rollout_id: str = field(default_factory=lambda: uuid4().hex)
+    # Window RL: the WindowRecorder (windows.py) that closes windows around policy calls. Typed
+    # Any so SandboxInput can still validate a request; it is None outside window RL.
+    windows: Any = None
+    # Window RL: the resources server's /seed_session reply (the local sandbox reads the workspace from it).
+    seed: dict[str, Any] = field(default_factory=dict)
+    # Window RL in a local sandbox: the relay's resume state (a trusted path, hidden from the sandbox).
+    resume_state_path: str | None = None
 
 
 @dataclass(slots=True)
@@ -179,6 +187,7 @@ class InProcessNOOARunner:
             on_response=checkpoint,
             sampling_overrides=sampling_overrides,
             context_window=self._context_window,
+            windows=request.windows,
         )
         dispatcher = ResourceToolDispatcher(
             tool_access=request.tool_access,
@@ -216,6 +225,13 @@ class InProcessNOOARunner:
             failure = fatal_error
             termination_reason = None
             termination_error = None
+        if (
+            request.windows is not None
+            and termination_reason is NOOATerminationReason.MODEL_REJECTED
+            and is_context_full_error(state.fatal_error)
+        ):
+            # Window RL: a prompt that no longer fits ends the episode as a policy end; its file is graded.
+            termination_reason = NOOATerminationReason.CONTEXT_FULL
 
         episode, trajectory = trace.project(
             create_params=request.responses_create_params,

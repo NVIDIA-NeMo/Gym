@@ -28,6 +28,12 @@ from responses_api_agents.nooa_agent.invocation import (
     NOOAInvocationConfig as NOOAInvocationConfig,
 )
 from responses_api_agents.nooa_agent.invocation import (
+    NOOAOpenSandboxConfig as NOOAOpenSandboxConfig,
+)
+from responses_api_agents.nooa_agent.invocation import (
+    NOOASandboxConfig as NOOASandboxConfig,
+)
+from responses_api_agents.nooa_agent.invocation import (
     load_agent_class as load_agent_class,
 )
 from responses_api_agents.nooa_agent.invocation import (
@@ -80,6 +86,27 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
         description="Budget in seconds for each sandbox close phase and for joining the remaining activation.",
     )
 
+    # Window-level RL: /run takes `episode_id` and `after` and returns the next closed
+    # window (see README). Needs the resources server routes /seed_session, /submission_hash
+    # and /grade_submission.
+    window_rl: bool = False
+    # Window RL: the whole episode's budget in seconds (episode end reason `run_timeout`).
+    window_episode_timeout_secs: float = Field(default=2100, gt=0)
+    # Directory with one JSON file per window-RL episode; None keeps episodes in memory only.
+    episode_registry_dir: str | None = None
+    # Window reward = change in file value + window_level_weight * value of the new file
+    # (0: change only). The level part needs window_level_min_turns turns in the window and
+    # is paid for at most window_level_max_windows windows per episode (anti-farming).
+    # Carry-over: at the trainer job's last checkpoint (/end_all) a running episode is not ended
+    # but left paused; the next job's server restarts its worker from the saved NOOA snapshot
+    # and relay state, in the same workspace, when the trainer re-polls it. At most
+    # max_carry_overs times per episode; after that /end_all ends it as before (link_end).
+    carry_over_episodes: bool = False
+    max_carry_overs: int = Field(default=3, ge=0)
+    window_level_weight: float = Field(default=0.0, ge=0)
+    window_level_min_turns: int = Field(default=5, ge=1)
+    window_level_max_windows: int = Field(default=8, ge=0)
+
     @field_validator("runtime_wheelhouse")
     @classmethod
     def normalize_runtime_wheelhouse(cls, value: Path | None) -> Path | None:
@@ -91,6 +118,14 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
                 "runtime_wheelhouse must be an absolute path (or ~/path); relative server paths are ambiguous"
             )
         return expanded.resolve()
+
+    @model_validator(mode="after")
+    def validate_window_rl(self) -> NOOAAgentConfig:
+        if self.nooa.sandbox is not None and not self.window_rl:
+            raise ValueError("nooa.sandbox (a local sandbox) is used only with window_rl: true")
+        if self.window_rl and self.resources_server is None:
+            raise ValueError("window_rl needs a resources_server (it seeds, hashes and grades the episode)")
+        return self
 
     @model_validator(mode="after")
     def require_prepared_runtime(self) -> NOOAAgentConfig:

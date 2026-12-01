@@ -137,6 +137,36 @@ def test_sandboxed_execution_mode_is_reserved_for_a_future_runner() -> None:
     assert invocation_config(execution_mode="sandboxed").execution_mode == "sandboxed"
 
 
+def test_local_sandbox_block_replaces_the_agent_class() -> None:
+    sandboxed = NOOAInvocationConfig.model_validate(
+        {"execution_mode": "sandboxed", "sandbox": {"python": "/opt/nooa-venv/bin/python"}}
+    )
+    assert sandboxed.agent_class is None and sandboxed.sandbox.max_iterations == 220
+    assert sandboxed.sandbox.context_window == 131072 and sandboxed.sandbox.time_limit_secs == 12600
+    with pytest.raises(ValidationError, match="needs execution_mode: sandboxed"):
+        NOOAInvocationConfig.model_validate({"sandbox": {"python": "python3"}})
+    with pytest.raises(ValidationError, match="agent_class and invocation_adapter are required"):
+        NOOAInvocationConfig.model_validate({"execution_mode": "embedded"})
+    with pytest.raises(ValidationError, match="agent_class and invocation_adapter are required"):
+        NOOAInvocationConfig.model_validate({"execution_mode": "sandboxed"})
+
+
+def test_window_rl_needs_a_resources_server_and_owns_the_local_sandbox() -> None:
+    local = {"execution_mode": "sandboxed", "sandbox": {"python": "python3"}}
+    with pytest.raises(ValidationError, match="used only with window_rl"):
+        agent_config(nooa=local)
+    with pytest.raises(ValidationError, match="window_rl needs a resources_server"):
+        agent_config(nooa=local, window_rl=True, resources_server=None)
+    configured = agent_config(
+        nooa=local,
+        window_rl=True,
+        resources_server={"type": "resources_servers", "name": "kaggle_nooa_rl"},
+    )
+    assert (
+        configured.window_rl and configured.window_episode_timeout_secs == 2100 and not configured.carry_over_episodes
+    )
+
+
 def test_validate_invocation_returns_agent_and_adapter() -> None:
     agent_class, adapter = validate_invocation(invocation_config())
 
