@@ -11014,12 +11014,17 @@ class TestSeparateReasoningInChatReplies:
 
     def test_every_choice_carries_its_reasoning_under_the_same_key(self) -> None:
         # vLLM 0.16.0 and later name the field `reasoning`; the reply names it `reasoning_content` on each choice.
-        second = {**self._message(reasoning_key="reasoning"), "content": "Second answer."}
+        other_reasoning = "Plan: run the tests first."
+        second = {
+            **self._message(reasoning_key="reasoning"),
+            "content": "Second answer.",
+            "reasoning": other_reasoning,
+        }
         client, _ = self._client(
             self._message(reasoning_key="reasoning"), second, separate_reasoning_in_chat_replies=True
         )
         choices = client.post("/v1/chat/completions", json={**self.CHAT_REQUEST, "n": 2}).json()["choices"]
-        assert [choice["message"]["reasoning_content"] for choice in choices] == [self.REASONING, self.REASONING]
+        assert [choice["message"]["reasoning_content"] for choice in choices] == [self.REASONING, other_reasoning]
         assert [choice["message"]["content"] for choice in choices] == ["Reading it now.", "Second answer."]
         assert all("reasoning" not in choice["message"] for choice in choices)
 
