@@ -868,9 +868,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         """Plan the attempt's sandbox groups at seed (``plan_attempt_sandbox``) and start the agent's.
 
         Returns the plan, which the episode keeps for ``verifier_sandbox_access``, and the access this server lends.
-        Without a plan both are ``None``. The caller can still forward a Resources-owned sandbox. Checkpoints cannot
-        rebuild a group or export its files and environment variables. An episode with a plan therefore restarts
-        from its input after a crash. Register ``stop_attempt_sandbox`` with the plan's key in episode cleanup first.
+        Without a plan both are ``None``. The caller can still forward a Resources-owned sandbox.
+        This server deliberately marks episodes with a plan for restart before it starts the group. After a crash
+        they replay from input with a fresh group. Register ``stop_attempt_sandbox`` with the plan's key
+        in episode cleanup first.
+
+        SWE Resources Servers using ``CheckpointedSandboxSessionResourcesServer`` can export their task sandbox
+        through ``OwnedSandboxes`` and fork it on restore. Moving such a task to an Environment Server group gives
+        up that continuation until this lifecycle exports and restores its groups. A fork restores the main sandbox
+        with the saved spec's environment and starts each sidecar afresh from its image.
         """
         attempt = self.plan_attempt_sandbox(
             key=key,
