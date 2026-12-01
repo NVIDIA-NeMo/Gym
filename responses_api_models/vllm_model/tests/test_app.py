@@ -10993,6 +10993,25 @@ class TestSeparateReasoningInChatReplies:
             answer,
         )
 
+    @mark.parametrize("no_reasoning", [{}, {"reasoning_content": None}, {"reasoning_content": ""}])
+    def test_turn_without_reasoning_keeps_a_tag_pair_in_its_visible_text(self, no_reasoning: dict[str, Any]) -> None:
+        # The engine reported no reasoning, so the reply had none and the harness returns none.
+        answer = "<think>example</think> is how the template marks reasoning."
+        client, engine = self._client(
+            {"role": "assistant", "content": answer}, separate_reasoning_in_chat_replies=True
+        )
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert message["content"] == answer
+        assert not message.get("reasoning_content")
+
+        echoed = {"role": "assistant", "content": message["content"], **no_reasoning}
+        history = [*self.CHAT_REQUEST["messages"], echoed, {"role": "user", "content": "Go on."}]
+        assert client.post("/v1/chat/completions", json={"model": "served-model", "messages": history}).is_success
+        replayed = engine.create_chat_completion.await_args.kwargs["messages"][1]
+        assert replayed["content"] == answer
+        assert not replayed.get("reasoning_content")
+        assert not replayed.get("reasoning")
+
     def test_every_choice_carries_its_reasoning_under_the_same_key(self) -> None:
         # vLLM 0.16.0 and later name the field `reasoning`; the reply names it `reasoning_content` on each choice.
         second = {**self._message(reasoning_key="reasoning"), "content": "Second answer."}

@@ -1766,9 +1766,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
-                if reasoning and _serves_reasoning_apart(request):
-                    # The client received this reasoning apart from the visible text and returned both as it got
-                    # them, so a tag pair in `content` is part of the answer, not reasoning to lift out.
+                if _serves_reasoning_apart(request):
+                    # The client received the visible text apart from any reasoning and returned it as it got it,
+                    # so a tag pair in `content` is part of the answer, not reasoning to lift out. That holds
+                    # for a turn without reasoning too.
                     continue
 
                 if "content" not in message_dict:
