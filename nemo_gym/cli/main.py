@@ -1625,7 +1625,18 @@ COMMANDS = {
     "env resolve": Command(
         target="nemo_gym.cli.env:dump_config",
         summary="Resolve the final config from configs, flags, and overrides.",
-        flags=(CONFIG, SEARCH_DIR),
+        flags=(
+            CONFIG,
+            BENCHMARK,
+            ENVIRONMENT,
+            RESOURCES_SERVER_CONFIG,
+            MODEL_TYPE,
+            AGENT_SELECTOR,
+            AGENT_TYPE,
+            SANDBOX_SELECTOR,
+            ALLOW_UNSUPPORTED_PAIRING,
+            SEARCH_DIR,
+        ),
     ),
     "env schema": Command(
         target="nemo_gym.cli.env:show_schema",

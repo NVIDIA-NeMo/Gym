@@ -667,6 +667,13 @@ When an environment server block doesn't match its server's config class, `resol
 | Option | Description |
 | --- | --- |
 | `--config PATH` | Config file to load. Repeatable. |
+| `--benchmark NAME` | Load the named benchmark config (start its servers). |
+| `--environment NAME` | Load the named environment config. Repeatable. |
+| `--resources-server NAME` | Load the named resources server config. |
+| `--model-type NAME` | Load the named model-type config. |
+| `--agent NAME[/FLAVOR]` | Compose the environment with the named agent harness. Refer to [Swapping the agent](#swapping-the-agent). |
+| `--sandbox PROVIDER` | Sandbox provider (for example `opensandbox`, `docker`) for the sandboxes the selected agent creates. It replaces the provider in the `sandbox:` block that an `--agent` selection loads, as on [`gym eval run`](#gym-eval-run); a selection that loads no such block ignores the flag with a warning. |
+| `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--search-dir DIR` | Extra root directory to search for named components. Repeatable. |
 
 ```bash
