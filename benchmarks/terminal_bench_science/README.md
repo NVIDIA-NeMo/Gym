@@ -31,9 +31,10 @@ working directory is `/`. These skips and failures have no reward and are exclud
 default `mean/reward`: at most 65 tasks can return rewards, even if every other task succeeds
 in setup. This is an upper bound, not validated coverage; the two remaining Compose tasks
 are untested. The unadjusted mean is not a full 70-task leaderboard score. For full task
-coverage, use `terminal_bench_science/miniswe_legacy_agent` protocol `0.1.0`. Harbor-path and
-relay scores are separate measurements; the version change records the new adapter and its
-coverage limit.
+coverage, use the `terminal_bench_science/miniswe_legacy_agent` run preset, which runs every task
+over the resources server's `/run` relay. Harbor-path and relay scores are separate
+measurements: they differ in coverage and in how a verifier timeout is scored
+([Scoring](#scoring)).
 
 A run is comparable with the [public leaderboard](https://www.terminal-bench-science.ai/) when
 it keeps these fixed:

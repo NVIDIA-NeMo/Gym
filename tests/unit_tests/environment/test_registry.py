@@ -588,20 +588,56 @@ class TestRenamedCatalogNames:
         assert entry.name == "suite"
         assert "Catalog name `suite/opencode` is deprecated" in caplog.text
 
-    def test_a_renamed_name_the_catalog_still_lists_is_not_followed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize("kind", ["benchmark", None])
+    def test_an_old_name_whose_config_is_now_a_run_preset_is_unlisted_and_resolves_to_its_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str | None
     ) -> None:
-        # A run preset keeps its path name in the catalog, as an entry without a manifest.
+        # Without its manifest, the preset's path name would be listed as an entry with no manifest, and the commands
+        # that need the manifest (validate, test, publish, reward lookup) would stop at it.
         from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
 
-        _write_manifest(tmp_path, "benchmarks", "suite", _manifest("suite", "benchmark"))
+        manifest_path = _write_manifest(tmp_path, "benchmarks", "suite", _manifest("suite", "benchmark"))
         preset = tmp_path / "benchmarks" / "suite" / "hermes.yaml"
         preset.write_text("agent:\n  responses_api_agents:\n    a:\n      datasets:\n      - {type: benchmark}\n")
         monkeypatch.setattr(registry_module, "component_search_roots", lambda: [tmp_path])
         monkeypatch.setitem(RENAMED_CATALOG_NAMES, "suite/hermes", "suite")
 
+        assert [entry.name for entry in discover_environment_catalog()] == ["suite"]
         with caplog.at_level("WARNING"):
-            entry = resolve_catalog_entry("suite/hermes", "benchmark")
+            entry = resolve_catalog_entry("suite/hermes", kind)
 
-        assert (entry.name, entry.status, entry.config_path) == ("suite/hermes", "no-manifest", preset)
+        assert (entry.name, entry.manifest_path) == ("suite", manifest_path)
+        assert "Catalog name `suite/hermes` is deprecated: it was renamed to `suite`" in caplog.text
+
+    def test_an_environment_named_like_an_old_benchmark_name_is_listed_and_resolves_to_itself(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Every renamed name was a benchmark's, so an environment of that name is unaffected.
+        from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
+
+        _write_manifest(tmp_path, "benchmarks", "bird/lite", _manifest("bird/lite", "benchmark"))
+        environment_config = _make_env(tmp_path / "environments", "bird", _ENV_CONFIG.format(name="bird"))
+        monkeypatch.setattr(registry_module, "component_search_roots", lambda: [tmp_path])
+        monkeypatch.setitem(RENAMED_CATALOG_NAMES, "bird", "bird/lite")
+
+        assert {(entry.kind, entry.name) for entry in discover_environment_catalog()} == {
+            ("benchmark", "bird/lite"),
+            ("environment", "bird"),
+        }
+        with caplog.at_level("WARNING"):
+            entry = resolve_catalog_entry("bird", "environment")
+
+        assert (entry.kind, entry.config_path) == ("environment", environment_config)
         assert "deprecated" not in caplog.text
+
+    def test_an_old_benchmark_name_is_not_followed_for_an_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
+
+        _write_manifest(tmp_path, "environments", "suite", _manifest("suite", "environment"))
+        monkeypatch.setattr(registry_module, "component_search_roots", lambda: [tmp_path])
+        monkeypatch.setitem(RENAMED_CATALOG_NAMES, "suite/opencode", "suite")
+
+        with pytest.raises(RegistryError, match="Unknown catalog entry 'suite/opencode' with kind 'environment'"):
+            resolve_catalog_entry("suite/opencode", "environment")
