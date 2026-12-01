@@ -2074,6 +2074,25 @@ class TestAgentSelector:
         message = str(error.value)
         assert message.startswith("--agent loaded claude_code_agent (claude_code_agent), but these tasks")
         assert "Did you mean `--agent claude_code_agent/profiles/benchmark`?" in message
+        assert "The selected agent is none of these" not in message
+
+    @pytest.mark.parametrize(
+        ("agent", "reason"),
+        [
+            ("openhands_agent", "openhands_agent ships no benchmark profile"),
+            ("tau2", "The selected agent is none of these, so nothing in this run would use it."),
+        ],
+    )
+    def test_agent_that_cannot_be_swapped_in_by_name_is_refused_in_plain_words(
+        self, monkeypatch: MonkeyPatch, agent: str, reason: str
+    ) -> None:
+        """A sandboxed agent with no benchmark profile, and an agent that carries its own tasks."""
+        argv = ["env", "validate", "--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", agent]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv)
+        message = str(error.value)
+        assert reason in message
+        assert "Drop --agent to run the benchmark's own agent" in message
 
     @pytest.mark.parametrize(
         ("benchmark", "reason"),
