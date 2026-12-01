@@ -61,7 +61,12 @@ def bind_environment(config: dict, *, verify_image_hashes: bool = False) -> dict
     raw = Path(manifest["raw_images_dir"]).resolve(strict=True)
     # Environment only: do not import the evaluation wrapper profile, sampling,
     # compaction, verifier rewards, or endpoint/credential selection.
-    os.environ.update(SAAS_NRT_ENROOT="1", SAAS_ENROOT_IMAGE_DIR=str(images), SAAS_IMAGE_TAR_DIR=str(raw))
+    os.environ.update(
+        SAAS_NRT_ENROOT="1",
+        SAAS_ENROOT_IMAGE_DIR=str(images),
+        SAAS_IMAGE_TAR_DIR=str(raw),
+        SAAS_VERIFIER_ENVIRONMENT_MANIFEST=str(manifest_path),
+    )
     return {
         "benchmark_version": "v1.1",
         "source_root": str(root),

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run an unchanged native verifier with bounded judge-only HTTP resilience."""
+"""Run a pinned verifier with bounded judge transport and audited compatibility repairs."""
 
 import io
 import json
@@ -10,6 +10,7 @@ import runpy
 import socket
 import sys
 import urllib.request
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.response import addinfourl
 
@@ -109,7 +110,14 @@ def main() -> None:
     sys.argv = sys.argv[1:]
     sys.path.insert(0, os.path.dirname(os.path.abspath(target)))
     install_transport()
-    runpy.run_path(target, run_name="__main__")
+    from responses_api_agents.saas_bench_agent.verifier_compat import repaired_source
+
+    source = repaired_source(Path(target))
+    if source is None:
+        runpy.run_path(target, run_name="__main__")
+    else:
+        namespace = {"__name__": "__main__", "__file__": target, "__package__": None}
+        exec(compile(source, target, "exec"), namespace)
 
 
 if __name__ == "__main__":

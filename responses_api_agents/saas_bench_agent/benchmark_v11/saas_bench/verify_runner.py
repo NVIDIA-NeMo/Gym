@@ -367,7 +367,13 @@ def _parse_reference_output(stderr_text: str) -> dict:
             missing_form = detail == "exception: form not found" and any(
                 check["status"] == "FAIL" and check["detail"] == "form not found" for check in checks
             )
-            if status == "FAIL" and detail.lower().startswith("exception:") and not missing_form:
+            missing_table = detail == "exception: table 'Frontend Components' not found" and any(
+                check["status"] == "FAIL"
+                and check["label"] == "2. Table 'Frontend Components' exists"
+                and check["detail"] == "found 0 tables"
+                for check in checks
+            )
+            if status == "FAIL" and detail.lower().startswith("exception:") and not (missing_form or missing_table):
                 status = "ERROR"
             has_errors = has_errors or status == "ERROR"
             checks.append(
@@ -463,6 +469,7 @@ def _run_verify_once(
         return _save({"task_id": task_id, "status": "SKIP", "score": 0.0, "checks": [], "error": "no verify.py"})
 
     env = build_verify_env(task, slot_id, port_map, hostname)
+    env["SAAS_VERIFIER_COMPAT_EVIDENCE"] = str(Path(result_dir) / f"{task_id}{run_suffix}_verifier_compat.json")
 
     launcher = env.get("SAAS_VERIFIER_LAUNCHER")
     command = [sys.executable, launcher, verify_path] if launcher else [sys.executable, verify_path]

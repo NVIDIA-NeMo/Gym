@@ -32,7 +32,7 @@ def _fault(reason: str) -> None:
         _append(Path(path), {"failure_kind": "verifier_error", "reason": reason})
 
 
-def image_spec(reference: str) -> dict:
+def _image_spec(reference: str) -> dict:
     root = Path(os.environ["SAAS_ENROOT_IMAGE_DIR"]).resolve(strict=True)
     manifest = json.loads((root / "image-map.json").read_text())
     matches = [s for s in manifest["images"] if reference in [s["image_id"], *s["tags"]]]
@@ -40,6 +40,26 @@ def image_spec(reference: str) -> dict:
         raise ValueError("Verifier requested an image outside the pinned release")
     spec = dict(matches[0])
     image = (root / spec["sqsh"]).resolve(strict=True)
+    admitted = os.environ.get("SAAS_VERIFIER_ENVIRONMENT_MANIFEST")
+    if admitted:
+        import hashlib
+
+        binding = json.loads(Path(admitted).read_text())
+        if (
+            not root.samefile(binding["image_dir"])
+            or hashlib.sha256((root / "image-map.json").read_bytes()).hexdigest() != binding["image_map_sha256"]
+        ):
+            raise ValueError("Pristine image map differs from admitted environment")
+        stat = image.stat()
+        if (
+            not image.is_relative_to(root)
+            or stat.st_size != spec["bytes"]
+            or stat.st_mtime_ns != binding["image_mtime_ns"][spec["sqsh"]]
+        ):
+            raise ValueError("Pristine image changed after full checksum admission")
+        spec["allow_pristine_verification"] = spec["sqsh"] in binding["pristine_verifier_images"]
+        spec["resolved_sqsh"] = str(image)
+        return spec
     if not image.is_relative_to(root) and not image.is_relative_to(Path(manifest["immutable_release_root"]).resolve()):
         raise ValueError("Pinned image resolves outside approved immutable releases")
     stat = image.stat()
@@ -47,6 +67,15 @@ def image_spec(reference: str) -> dict:
         raise ValueError("Pinned image identity/permissions changed")
     spec["resolved_sqsh"] = str(image)
     return spec
+
+
+def image_spec(reference: str) -> dict:
+    """Keep image-admission faults observable even when a task catches exceptions."""
+    try:
+        return _image_spec(reference)
+    except (OSError, ValueError, KeyError):
+        _fault("pristine_image_admission_failed")
+        raise
 
 
 def container_image(container: str) -> str:

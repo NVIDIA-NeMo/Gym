@@ -43,3 +43,11 @@ This site uses the matching local GA HF weights and the framework's supported au
 A successful bounded v2 rollout has already returned an unmasked judged reward of 0.15 with five original actor-response witnesses and a matching terminal response ID. This establishes actor/capture/judge operation, not optimizer readiness. The final Gym observation collector records model calls but no structured turn entries; the NeMo-RL returned-history forest path still requires real learner-admission validation. Accept the training smoke only after two finite optimizer updates and policy refits, with per-rollout reward/mask/judge statistics and exact consumed inner capture IDs. Keep the full-batch admission guard.
 
 Private credentials are external file inputs; do not add their contents to YAML, archives or logs. The portable training and dataset handoffs remain [grpo-agent-handoff.md](grpo-agent-handoff.md) and [grpo-dataset-handoff.md](grpo-dataset-handoff.md). Runtime job state is authoritative; queued jobs and successful preparation are not completed training.
+
+## Three-task verifier recovery
+
+The full evaluation exposed an image metadata mismatch in the pristine code-server verification path (`software_005`, `software_040`). Fresh bundles explicitly admit the code-server image for isolated ground-truth reads; inspection checks the prepared environment's image-map hash, image size and captured modification time. Admission failures are recorded independently of task exception handling.
+
+`healthcare_045` ships a recursive exception formatter and raises infrastructure-style exceptions for missing task outputs. A compatibility repair applies only to its exact pinned SHA-256. It fixes the formatter and classifies confirmed missing forms/documents as failed criteria; SQL/HTTP faults remain verifier errors. The original verifier file stays unchanged, and each execution records the original and repaired source hashes. The software missing-table exception is gradeable only when its preceding existence check confirms absence. Goals, expected values, weights and score calculations are preserved.
+
+The three affected tasks run in fresh allocations with the same local Super GA and wrapper profile. Historical results and error evidence remain separate from these reruns.

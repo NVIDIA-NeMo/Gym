@@ -161,6 +161,9 @@ def prepare_bundle(
             "raw_images_dir": str(raw_images_dir),
             "image_map_sha256": sha256(image_dir / "image-map.json"),
             "image_mtime_ns": epochs,
+            "pristine_verifier_images": [
+                item["sqsh"] for item in images["images"] if item["sqsh"] == "code-server-bundle.sqsh"
+            ],
             "environment_sha256": pinned,
             "full_image_hashes_verified": True,
             "training_tasks_dir": training_tasks.name if training_tasks is not None else None,

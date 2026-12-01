@@ -146,7 +146,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/grpo_environment.py": {
-      "sha256": "c9caa2f13ec9d43f58b2aa40ecabcddc41b89340e01103682bf0cd330d4f78b9",
+      "sha256": "47d33266eca7e50d67327f1b51eef5b098f0cfbd133ab136265d1d5f518870e5",
       "source": "saas_bench/grpo_environment.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -792,7 +792,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/verifier_pristine.py": {
-      "sha256": "a01c0b5f2222d9232f668b517fe13054cf409387cad961d1350215c8f2828323",
+      "sha256": "8800bbd20b18f4d919495f825ab1d4603fdbf171d6ed5502ff1f7d2576550cde",
       "source": "first-publication:saas_bench/verifier_pristine.py",
       "origin": "nvidia_first_publication",
       "license": "Apache-2.0",
@@ -803,7 +803,7 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/verifier_pristine.py"
     },
     "saas_bench/verify_runner.py": {
-      "sha256": "1b6434676ed74fc1ab49c74a56c24643783305b1cbb10c29c4a75cd9246ed4ae",
+      "sha256": "0d873fa436757ad74cb44353f88806f90cd2d35177d3b18b1670bd0b56dad61a",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/verify_runner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
