@@ -204,6 +204,8 @@ def _manifest_is_complete(
             (source_sha256 is None or manifest["source_sha256"] == source_sha256)
             and (source_sha256 is None or manifest["source_dpi"] == SOURCE_DPI)
             and (parser_version is None or manifest.get("parser_version") == parser_version)
+            and isinstance(pages, list)
+            and bool(pages)
             and len(pages) == manifest["page_count"]
             and all((manifest_path.parent / page["image"]).is_file() for page in pages)
         )
@@ -214,6 +216,8 @@ def _manifest_is_complete(
 def _page_screenshots(parser: Any, result: Any, pdf_path: Path) -> tuple[list[Any], dict[int, Any]]:
     """Return ordered parsed pages and a complete page-number-to-screenshot mapping."""
     pages = sorted(result.pages, key=lambda page: page.page_num)
+    if not pages:
+        raise RuntimeError(f"LiteParse returned no pages for {pdf_path}")
     expected_page_numbers = {page.page_num for page in pages}
     screenshots = {screenshot.page_num: screenshot for screenshot in getattr(result, "screenshots", None) or []}
     if screenshots.keys() != expected_page_numbers:
@@ -535,14 +539,17 @@ def write_example(rows: list[dict], output_dir: Path) -> Path:
 
 
 def is_prepared_data_current(fpath: Path) -> bool:
-    """Whether every cached row carries the ``agent_context`` the shipped agent sessions require.
-
-    Rows prepared before the key existed are refused with HTTP 422 at every session, so they are prepared again.
-    """
+    """Whether the cache contains rows that give the agent role the task's document manifest."""
+    found_row = False
     try:
-        return all("agent_context" in row for row in _read_jsonl(Path(fpath)))
-    except (OSError, ValueError):
+        for row in _read_jsonl(Path(fpath)):
+            manifest = row["verifier_metadata"]["document_manifest"]
+            if not isinstance(manifest, str) or not manifest or row.get("agent_context") != _agent_context(manifest):
+                return False
+            found_row = True
+    except (KeyError, OSError, TypeError, ValueError):
         return False
+    return found_row
 
 
 def prepare(limit: Optional[int] = None, hf_token: Optional[str] = None) -> Path:

@@ -920,17 +920,26 @@ class TestPrepare:
         assert "agent_context" not in row
         assert SingleAgentTurnTaskInput.model_validate(row).agent_seed_context is None
 
-    def test_a_cached_file_without_agent_context_is_prepared_again(self, tmp_path: Path) -> None:
+    def test_cached_rows_must_give_the_agent_the_task_manifest(self, tmp_path: Path) -> None:
         current = build_gym_row(self._source_row("t1", "a.pdf"), "documents/t1/manifest.json", "media/pdfs/a.pdf")
-        stale = {key: value for key, value in current.items() if key != "agent_context"}
         cached = tmp_path / "gdp_pdf.jsonl"
+        assert not is_prepared_data_current(cached)
         cached.write_text(json.dumps(current) + "\n")
         assert is_prepared_data_current(cached)
-        cached.write_text(json.dumps(current) + "\n" + json.dumps(stale) + "\n")
+
+        for stale in (
+            {key: value for key, value in current.items() if key != "agent_context"},
+            current | {"agent_context": current["agent_context"]["agent"]},  # Old unkeyed format.
+            current | {"verifier_metadata": {"document_manifest": "documents/another-task/manifest.json"}},
+        ):
+            cached.write_text(json.dumps(current) + "\n" + json.dumps(stale) + "\n")
+            assert not is_prepared_data_current(cached)
+
+    @pytest.mark.parametrize("contents", ["", "\n", "not json\n", "null\n"])
+    def test_an_unreadable_or_empty_cache_is_prepared_again(self, tmp_path: Path, contents: str) -> None:
+        cached = tmp_path / "gdp_pdf.jsonl"
+        cached.write_text(contents)
         assert not is_prepared_data_current(cached)
-        cached.write_text("not json\n")
-        assert not is_prepared_data_current(cached)
-        assert not is_prepared_data_current(tmp_path / "missing.jsonl")
 
     def test_limit_truncates_the_task_list(self, monkeypatch, tmp_path: Path) -> None:
         downloaded: list = []

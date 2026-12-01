@@ -13,16 +13,10 @@ repeat, every model would redundantly repeat the same expensive OCR pass. This a
 the cached manifest and resizes the cached page PNGs for its DPI backoff, rather than
 re-rendering from the PDF.
 
-On `run()` the agent resolves the manifest against `documents_base_dir` and rewrites the first
-user message's content to:
-
-```
-[{"type": "input_text",  "text": "<prompt>"},
- {"type": "input_text",  "text": "<document_delivery>...compositing/coverage notice...</document_delivery>"}, # when needed
- {"type": "input_text",  "text": "<document>...extracted text...</document>"},   # include_text
- {"type": "input_image", "image_url": "data:image/png;base64,..."},              # one per page/batch
- ...]
-```
+Both an agent session and `run()` add the document to the first user message. For the prepared
+benchmark rows, the model receives the page images first, then one text block containing the question,
+any delivery notice, and the extracted text with page markers. A string input is treated as one user
+message. Other messages retain their original roles and order.
 
 This matches the published setup: parsed document text, with page images for models that accept
 vision input. A manifest's page image paths must stay inside the manifest's own directory (as `prepare.py`
@@ -68,6 +62,11 @@ problem, the agent reacts and retries:
   failure) is not a limit of the document: `run()` raises its typed model failure, so the row is
   masked and collection retries it within its budget, instead of scoring it 0.
 
+At the DPI floor, a context or payload rejection can fall back to text alone if the selected pages
+contain extracted text and `include_text` is enabled. For an image-only document the last image
+attempt determines the outcome. A session configured for text-only delivery refuses a scan with no
+extracted text at seed.
+
 When compositing is active, the agent adds a `document_delivery` notice to the model input stating
 how many labeled pages each image may contain. If the four-pages-per-image ceiling cannot fit every
 page within the endpoint's image cap, the notice also gives the last page covered by images and
@@ -88,7 +87,7 @@ as a `multimodal_history_redacted` gap on the trajectory.
 
 An attempt can end without a gradable answer when the input still does not fit after the backoff
 (a context, image-count or payload limit). It then scores 0 and carries a `failure_reason`.
-Evaluation should count that zero, so `mask_failed_attempts` is off by default. For training the
+Evaluation should count that zero, so `mask_failed_attempts` is off by default. With verification enabled for training, the
 zero says nothing about an answer, so set `mask_failed_attempts: true`: such attempts get
 `mask_sample: true` and a `failure_kind` (`model_context_limit` for a context limit,
 `model_request_error` for an image-count or payload limit), and the trainer leaves them out of the
@@ -125,7 +124,9 @@ and runs the same backoff:
 - The delivery record goes into the response's `document_delivery` metadata as a JSON string, with
   `pages_truncated` in it. gdp_pdf's `verify()` copies it to the row's `document_delivery` and its counts to
   `agent_adaptations`, so a session's row carries the fields a `/run` row does.
-- Verification and its failures belong to the Environment Server, including `skip_verification`.
+- With `skip_verification: true`, the Environment Server assigns `skip_verification_reward` even after a
+  terminal input rejection. The delivery record remains in response metadata. Copying it to the row and
+  applying the GDP.pdf training mask require verification.
 
 ## Text-only models
 

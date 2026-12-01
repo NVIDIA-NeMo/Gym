@@ -50,6 +50,7 @@ from nemo_gym.core import (
     SdkErrorDetails,
     TaskId,
 )
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
 from nemo_gym.server_runtime import AgentContext
 from responses_api_agents.gdp_pdf_agent import app as gdp_pdf_agent_app
 from responses_api_agents.gdp_pdf_agent.app import (
@@ -254,7 +255,9 @@ def _seed(document_manifest: str | None) -> dict:
     ).model_dump(mode="json")
 
 
-def _session_run(tmp_path: Path, replies, **overrides) -> tuple[dict, dict, list[dict]]:
+def _session_run(
+    tmp_path: Path, replies, *, question: dict | None = None, **overrides
+) -> tuple[dict, dict, list[dict]]:
     """Seed a session for a two-page document, run its one activation and close it.
 
     Returns the activation's response, the close's observations and the model requests the agent sent.
@@ -264,7 +267,8 @@ def _session_run(tmp_path: Path, replies, **overrides) -> tuple[dict, dict, list
     agent.server_client.post = AsyncMock(side_effect=replies)
     client = TestClient(agent.setup_webserver())
     assert client.post("/v1/agent_sessions", json=_seed(manifest)).status_code == 200
-    question = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "What is the cap?"}]}]}
+    if question is None:
+        question = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "What is the cap?"}]}]}
     response = client.post("/ng-rollout/rollout/v1/responses", json=question)
     assert response.status_code == 200
     close = client.post(
@@ -280,6 +284,39 @@ def _blocks(request: dict) -> list[str]:
 
 
 class TestAgentSessions:
+    def test_string_input_retains_the_question_and_document(self, tmp_path: Path) -> None:
+        response, _, [request] = _session_run(tmp_path, [_model_reply()], question={"input": "What is the cap?"})
+        assert response["status"] == "completed"
+        task_text = request["input"][0]["content"][-1]["text"]
+        assert "What is the cap?" in task_text and "Page 2 text." in task_text
+
+    def test_document_preserves_instructions_and_followup_messages(self, tmp_path: Path) -> None:
+        items = [
+            {"role": "developer", "content": "Answer in German."},
+            {"role": "user", "content": "What is the cap?"},
+            {"role": "assistant", "content": "I will check the document."},
+            {"role": "user", "content": "Please give the page number."},
+        ]
+        _, _, [request] = _session_run(tmp_path, [_model_reply()], question={"input": items})
+        messages = request["input"]
+        assert [item["role"] for item in messages] == [item["role"] for item in items]
+        assert [messages[i]["content"] for i in (0, 2, 3)] == [items[i]["content"] for i in (0, 2, 3)]
+        assert [block["type"] for block in messages[1]["content"]] == ["input_image", "input_image", "input_text"]
+        text = messages[1]["content"][-1]["text"]
+        assert "What is the cap?" in text and "Page 2 text." in text
+
+    def test_image_only_limit_stops_before_a_request_without_the_document(self, tmp_path: Path) -> None:
+        def policy(**kwargs):
+            if any(block["type"] == "input_image" for block in kwargs["json"].model_dump()["input"][0]["content"]):
+                return _model_error(413, "Payload Too Large")
+            return _model_reply()
+
+        response, _, requests = _session_run(tmp_path, policy, include_text=False, min_dpi=150)
+        assert len(requests) == 1
+        assert response["status"] == "failed" and response["output"] == []
+        delivery = json.loads(response["metadata"][DOCUMENT_DELIVERY_METADATA_KEY])
+        assert delivery["limit"] == "payload" and delivery["text_only_fallback"] is False
+
     def test_the_document_reaches_the_model_and_its_images_stay_out_of_the_observations(self, tmp_path: Path) -> None:
         response, observations, [request] = _session_run(tmp_path, [_model_reply()])
 
@@ -303,6 +340,59 @@ class TestAgentSessions:
         assert delivery["image_dpi"] == 120
         assert delivery["input_limit_rejections"] == 1
         assert [attempt["limit"] for attempt in delivery["rejected_attempts"]] == ["context"]
+
+    @pytest.mark.parametrize("fits_as_text", [True, False])
+    def test_text_only_fallback_redacts_preceding_image_requests(self, tmp_path: Path, fits_as_text: bool) -> None:
+        response, observations, requests = _session_run(
+            tmp_path,
+            [_model_error(413, "Too large"), _model_reply() if fits_as_text else _model_error(413, "Too large")],
+            min_dpi=150,
+            max_images=1,
+        )
+        assert [_blocks(req) for req in requests] == [["input_image", "input_text"], ["input_text"]]
+        assert "composites" in requests[0]["input"][0]["content"][-1]["text"]
+        assert "composites" not in requests[1]["input"][0]["content"][-1]["text"]
+        record = json.loads(response["metadata"][DOCUMENT_DELIVERY_METADATA_KEY])
+        assert (
+            record["page_count"],
+            record["image_count"],
+            record["image_pages_covered"],
+            record["image_pages_omitted"],
+        ) == (2, 0, 0, 2)
+        assert record["image_coverage_end_page"] is None
+        assert record["rejected_attempts"][0]["image_count"] == 1
+        assert response["status"] == ("completed" if fits_as_text else "failed")
+        assert [gap["code"] for gap in observations["gaps"]].count("multimodal_history_redacted") == 1
+
+    def test_model_transport_failure_keeps_image_requests_redacted_at_close(self, tmp_path: Path) -> None:
+        agent, manifest, _ = _image_agent(tmp_path, strip_images_from_output=True)
+        agent.server_client.global_config_dict = {"observability_enabled": True}
+        agent.server_client.post = AsyncMock(side_effect=ClientPayloadError("model response body lost"))
+        client = TestClient(agent.setup_webserver(), raise_server_exceptions=False)
+        assert client.post("/v1/agent_sessions", json=_seed(manifest)).status_code == 200
+        assert client.post("/ng-rollout/rollout/v1/responses", json={"input": "Read this."}).status_code >= 500
+        close = client.post(
+            "/v1/agent_sessions/close",
+            json=AgentCloseSessionRequest(agent_session_id="gdp-pdf-session", episode_id=_EPISODE).model_dump(
+                mode="json"
+            ),
+        )
+        assert close.status_code == 200
+        observations = close.json()["agent_observations"]
+        assert [gap["code"] for gap in observations["gaps"]].count("multimodal_history_redacted") == 1
+
+    def test_valid_document_seed_still_refuses_a_borrowed_sandbox(self, tmp_path: Path) -> None:
+        agent, manifest, _ = _image_agent(tmp_path)
+        agent.server_client.global_config_dict = {}
+        sandbox = SandboxAccess(
+            connection=DirectSandboxConnection(provider_config_ref="runtime", descriptor={}), workdir="/work"
+        )
+        client = TestClient(agent.setup_webserver())
+        response = client.post(
+            "/v1/agent_sessions", json={**_seed(manifest), "sandbox_access": sandbox.model_dump(mode="json")}
+        )
+        assert response.status_code == 422
+        assert "does not support sandbox access" in response.json()["detail"]
 
     def test_a_document_that_never_fits_is_an_unclassified_zero_attempt(self, tmp_path: Path) -> None:
         """As on /run, the Environment Server verifies the empty answer, which scores 0, instead of failing it."""
@@ -378,12 +468,25 @@ class TestAgentSessions:
         [
             ("{not json", "JSONDecodeError"),
             ("[]", "is not a JSON object"),
-            ('{"source_dpi": "high", "pages": []}', "invalid literal for int()"),
+            ("{}", "non-empty list of pages"),
+            ('{"pages": []}', "non-empty list of pages"),
+            ('{"pages": null}', "non-empty list of pages"),
+            ('{"source_dpi": "high", "pages": [{"page_number": 1}]}', "invalid literal for int()"),
             ('{"pages": [{"text": "no page number"}]}', "KeyError"),
             ('{"pages": [{"page_number": 1, "image": "../../outside.png"}]}', "names page image '../../outside.png'"),
             ('{"pages": [{"page_number": 1, "image": "/etc/hosts"}]}', "names page image '/etc/hosts'"),
         ],
-        ids=["not-json", "not-an-object", "bad-dpi", "no-page-number", "image-above", "image-absolute"],
+        ids=[
+            "not-json",
+            "not-an-object",
+            "no-pages",
+            "empty-pages",
+            "null-pages",
+            "bad-dpi",
+            "no-page-number",
+            "image-above",
+            "image-absolute",
+        ],
     )
     def test_a_malformed_manifest_refuses_the_seed(self, tmp_path: Path, manifest_text: str, detail: str) -> None:
         """Every retry would read the same file, so a 422 fails the episode once instead of a 500 retried."""
@@ -427,6 +530,54 @@ class TestAgentSessions:
         else:
             assert seeded.status_code == 422
             assert detail in seeded.json()["detail"]
+
+    def test_seed_requires_only_images_reachable_under_the_image_cap(self, tmp_path: Path) -> None:
+        agent, manifest, _ = _image_agent(tmp_path, max_images=1)
+        manifest_path = tmp_path / manifest
+        document = json.loads(manifest_path.read_text())
+        document["pages"].extend(
+            {"page_number": i, "text": f"Page {i} text.", "image": "missing.png" if i == 5 else "page_1.png"}
+            for i in range(3, 6)
+        )
+        manifest_path.write_text(json.dumps(document))
+        agent.server_client.global_config_dict = {}
+        agent.server_client.post = AsyncMock(side_effect=[_model_reply()])
+        client = TestClient(agent.setup_webserver())
+        assert client.post("/v1/agent_sessions", json=_seed(manifest)).status_code == 200
+        response = client.post("/v1/responses", json={"input": "Read all pages."})
+        assert response.status_code == 200
+        delivery = json.loads(response.json()["metadata"][DOCUMENT_DELIVERY_METADATA_KEY])
+        assert (delivery["image_pages_covered"], delivery["image_pages_omitted"]) == (4, 1)
+        content = agent.server_client.post.await_args.kwargs["json"].model_dump()["input"][0]["content"]
+        assert "Page 5 text." in content[-1]["text"]
+
+    def test_text_only_seed_rejects_image_only_pages(self, tmp_path: Path) -> None:
+        agent, manifest, _ = _image_agent(tmp_path, include_images=False)
+        path = tmp_path / manifest
+        document = json.loads(path.read_text())
+        for page in document["pages"]:
+            page["text"] = "  "
+        path.write_text(json.dumps(document))
+        agent.server_client.global_config_dict = {}
+        response = TestClient(agent.setup_webserver()).post("/v1/agent_sessions", json=_seed(manifest))
+        assert response.status_code == 422
+        assert "no extracted text for text-only delivery" in response.json()["detail"]
+
+    def test_transient_storage_error_checking_page_image_is_retryable(self, tmp_path: Path) -> None:
+        agent, manifest, _ = _image_agent(tmp_path)
+        agent.server_client.global_config_dict = {}
+        original_stat = Path.stat
+
+        def transient_stat(path, *args, **kwargs):
+            if path.name == "page_1.png":
+                raise OSError(errno.EIO, "Input/output error")
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", transient_stat):
+            response = TestClient(agent.setup_webserver(), raise_server_exceptions=False).post(
+                "/v1/agent_sessions", json=_seed(manifest)
+            )
+        assert response.status_code == 500
 
     def test_a_storage_error_reading_the_manifest_is_not_a_refusal(self, tmp_path: Path) -> None:
         """An I/O error on shared storage may pass, so the seed fails as a retryable error, not a terminal 422."""

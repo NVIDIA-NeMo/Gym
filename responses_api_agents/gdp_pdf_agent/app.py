@@ -50,11 +50,12 @@ import io
 import json
 import math
 import re
+import stat
 from dataclasses import dataclass, fields
 from http import HTTPStatus
 from pathlib import Path
 from time import time
-from typing import Any, Awaitable, Callable, Literal, Optional
+from typing import Any, Literal, Optional
 
 from aiohttp import ClientResponseError
 from fastapi import Request
@@ -80,7 +81,7 @@ from nemo_gym.core import (
     failure_kinds,
 )
 from nemo_gym.server_runtime import AgentContextArtifact
-from nemo_gym.trajectory import ObservationGap, TrajectoryRecord
+from nemo_gym.trajectory import AgentObservationBundle, ObservationGap, TrajectoryRecord
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.simple_agent.app import (
     SimpleAgent,
@@ -194,7 +195,7 @@ class DocumentDelivery:
             "output_truncation_regenerations": regenerations,
         }
 
-    def adapt(self, limit: str, image_cap: Optional[int], *, min_dpi: int) -> bool:
+    def adapt(self, limit: str, image_cap: Optional[int], *, min_dpi: int, has_document_text: bool = True) -> bool:
         """Reduce the delivery footprint after a rejected request. Returns False when nothing
         more can be reduced -- the caller should treat the request as a terminal failure."""
         self.attempts.append(self.record(limit))
@@ -209,8 +210,12 @@ class DocumentDelivery:
             # One last safety net: if pages still don't fit even at the DPI floor, drop images
             # entirely and retry text-only. Matches the reference provider's observed behavior
             # of sending long documents (e.g. 168-page 10-Ks) as pure text.
-            if not self.text_only_fallback:
+            if has_document_text and not self.text_only_fallback:
                 self.text_only_fallback = True
+                self.pages_per_image = 1
+                self.image_count = self.image_pages_covered = 0
+                self.image_pages_omitted = self.page_count
+                self.image_coverage_end_page = None
                 return True
             return False
         # AA publishes the endpoints (150 and 72), not a decrement schedule.
@@ -387,10 +392,15 @@ def _load_manifest(manifest_path: Path) -> dict[str, Any]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise ValueError(f"{manifest_path} is not a JSON object")
-    manifest["pages"] = sorted(manifest.get("pages") or [], key=lambda page: page["page_number"])
+    pages = manifest.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ValueError(f"{manifest_path} must contain a non-empty list of pages")
+    manifest["pages"] = sorted(pages, key=lambda page: page["page_number"])
     manifest_dir = manifest_path.parent.resolve()
     for page in manifest["pages"]:
-        if "image" in page and not (manifest_dir / page["image"]).resolve().is_relative_to(manifest_dir):
+        if isinstance(page.get("image"), str) and not (manifest_dir / page["image"]).resolve().is_relative_to(
+            manifest_dir
+        ):
             raise ValueError(f"{manifest_path} names page image {page['image']!r}, which is outside {manifest_dir}")
     return manifest
 
@@ -408,14 +418,29 @@ def _unusable_page(
     include_text: bool,
     include_images: bool,
     max_pages: Optional[int],
+    max_images: Optional[int],
 ) -> Optional[str]:
     """Why a loaded manifest cannot be delivered, or None: a page whose text or page image the delivery would read
     is missing, so every attempt would fail the same way."""
-    for page in manifest["pages"][:max_pages]:
+    pages = manifest["pages"][:max_pages]
+    # Even at maximal compositing, no attempt can read images past this bound.
+    image_page_limit = len(pages) if max_images is None else max_images * _MAX_PAGES_PER_IMAGE
+    for index, page in enumerate(pages):
         if include_text and not isinstance(page.get("text"), str):
             return f"page {page['page_number']} has no extracted text"
-        if include_images and not (isinstance(page.get("image"), str) and (manifest_dir / page["image"]).is_file()):
-            return f"page {page['page_number']} names no page image file under {manifest_dir}"
+        if include_images and index < image_page_limit:
+            image = page.get("image")
+            # stat exposes a transient I/O failure to the seed's retry policy.
+            try:
+                is_file = isinstance(image, str) and stat.S_ISREG((manifest_dir / image).stat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                is_file = False
+            if not is_file:
+                return f"page {page['page_number']} names no page image file under {manifest_dir}"
+    if include_text and not include_images and not any(page["text"].strip() for page in pages):
+        return "the selected pages contain no extracted text for text-only delivery"
+    if (include_text or include_images) and not pages:
+        return "no document pages selected for delivery"
     return None
 
 
@@ -504,7 +529,7 @@ def _render_manifest_images(
     return blocks, pages_truncated
 
 
-def _delivery_notice_blocks(delivery: DocumentDelivery) -> list[dict[str, Any]]:
+def _delivery_notice_blocks(delivery: DocumentDelivery, *, has_document_text: bool = True) -> list[dict[str, Any]]:
     """Describe composite images and partial image coverage to the policy model."""
     notices = []
     if delivery.pages_per_image > 1:
@@ -512,22 +537,16 @@ def _delivery_notice_blocks(delivery: DocumentDelivery) -> list[dict[str, Any]]:
             f"The page images below are composites containing up to {delivery.pages_per_image} pages per image; "
             "each cell is labeled with its original page number."
         )
-    if delivery.image_pages_omitted:
+    if delivery.image_pages_omitted and delivery.image_pages_covered:
         notices.append(
             f"Image coverage stops after page {delivery.image_coverage_end_page}; "
             f"{delivery.image_pages_omitted} later page image(s) were omitted because of the endpoint image limit."
         )
-        notices.append("Those later pages remain available in the complete extracted document text.")
+        if has_document_text:
+            notices.append("Those later pages remain available in the complete extracted document text.")
     if not notices:
         return []
     return [{"type": "input_text", "text": f"<document_delivery>\n{' '.join(notices)}\n</document_delivery>"}]
-
-
-def _prompt_blocks(row: dict[str, Any]) -> list[dict[str, Any]]:
-    content = row["responses_create_params"]["input"][0]["content"]
-    if isinstance(content, str):
-        return [{"type": "input_text", "text": content}]
-    return [dict(block) for block in content if block.get("type") == "input_text"]
 
 
 def _build_task_text_block(
@@ -585,11 +604,13 @@ def _strip_image_blocks(result: SimpleAgentVerifyResponse) -> SimpleAgentVerifyR
     return SimpleAgentVerifyResponse.model_validate(data)
 
 
-def _strip_trajectory_images(trajectory: TrajectoryRecord) -> TrajectoryRecord:
+def _strip_trajectory_images(trajectory: TrajectoryRecord, *, sent_document_images: bool) -> TrajectoryRecord:
     """The trajectory without the base64 page images its conversations carry, with a gap that says so."""
     data, removed_image = _scrub_image_blocks(trajectory.model_dump(mode="json"))
     stripped = TrajectoryRecord.model_validate(data)
-    if removed_image:
+    # Collection uses this gap to omit captured payloads from every attempt, including image
+    # requests rejected before the final text-only response.
+    if removed_image or sent_document_images:
         stripped.gaps.append(ObservationGap(code="multimodal_history_redacted"))
     return stripped
 
@@ -636,6 +657,7 @@ class GdpPdfAgent(SimpleAgent):
                 include_text=self.config.include_text,
                 include_images=self.config.include_images,
                 max_pages=self.config.max_pages,
+                max_images=self.config.max_images,
             )
         except OSError as error:
             # A storage error (EIO, ESTALE) may pass, so it fails the seed as a transient error; only an error the
@@ -663,13 +685,10 @@ class GdpPdfAgent(SimpleAgent):
     async def _create_session_episode(
         self, state: SimpleAgentSessionState, body: NeMoGymResponseCreateParamsNonStreaming, **kwargs: Any
     ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
-        create_episode = super()._create_session_episode
         manifest_path = state.manifest_path if isinstance(state, GdpPdfSessionState) else None
         if manifest_path is None or not (self.config.include_text or self.config.include_images):
-            return await create_episode(state, body, **kwargs)
-        return await self._answer_with_document(
-            body, manifest_path, lambda params: create_episode(state, params, **kwargs)
-        )
+            return await super()._create_session_episode(state, body, **kwargs)
+        return await self._answer_with_document(state, body, manifest_path, **kwargs)
 
     def _document_request(
         self,
@@ -677,7 +696,6 @@ class GdpPdfAgent(SimpleAgent):
         manifest: dict[str, Any],
         manifest_dir: Path,
         delivery: DocumentDelivery,
-        prompt_blocks: list[dict[str, Any]],
         text_blocks: list[dict[str, Any]],
     ) -> tuple[NeMoGymResponseCreateParamsNonStreaming, int]:
         """The request for one delivery attempt, and the pages its images leave out (max_pages)."""
@@ -695,20 +713,42 @@ class GdpPdfAgent(SimpleAgent):
                 image_format=self.config.image_format,
                 jpeg_quality=self.config.jpeg_quality,
             )
-        delivery_notice_blocks = _delivery_notice_blocks(delivery)
-        # Reference request shape: images FIRST, then a single unified text block that
-        # contains the preamble + user prompt + extracted PDF text with ## Page N markers.
-        task_text_block = _build_task_text_block(prompt_blocks, delivery_notice_blocks, text_blocks)
+        else:
+            delivery.page_count = len(manifest["pages"][: self.config.max_pages])
+            delivery.image_pages_omitted = delivery.page_count
+        if not image_blocks and not text_blocks:
+            raise ValueError("The selected pages contain no document content for this delivery")
         params_dict = params.model_dump(exclude_unset=True)
-        params_dict["input"] = [{"role": "user", "content": [*image_blocks, task_text_block]}]
+        items = params_dict["input"]
+        if isinstance(items, str):
+            items = [{"role": "user", "content": items}]
+        # Augment the benchmark's task message in place. System instructions, previous replies and
+        # any initial observation appended by the Environment Server retain their roles and order.
+        user_index = next((i for i, item in enumerate(items) if item.get("role") == "user"), len(items))
+        if user_index == len(items):
+            items.append({"role": "user", "content": []})
+        message = items[user_index]
+        content = message["content"]
+        if isinstance(content, str):
+            content = [{"type": "input_text", "text": content}]
+        notices = _delivery_notice_blocks(delivery, has_document_text=bool(text_blocks))
+        if all(block.get("type") == "input_text" for block in content):
+            # The reference PDF request has images first and one unified task/notice/extracted-text block.
+            content = [_build_task_text_block(content, notices, text_blocks)]
+        else:
+            # Keep caller-provided multimodal blocks intact, including the order of their text and images.
+            content = [*content, _build_task_text_block([], notices, text_blocks)]
+        items[user_index] = {**message, "content": [*image_blocks, *content]}
+        params_dict["input"] = items
         return NeMoGymResponseCreateParamsNonStreaming.model_validate(params_dict), image_pages_truncated
 
     async def _answer_with_document(
         self,
+        state: SimpleAgentSessionState,
         params: NeMoGymResponseCreateParamsNonStreaming,
         manifest_path: Path,
-        create_episode: Callable[[NeMoGymResponseCreateParamsNonStreaming], Awaitable[tuple]],
-    ) -> tuple:
+        **kwargs: Any,
+    ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
         """Run a session activation's episode with the document, backing off as run() does.
 
         An input-limit rejection that no smaller delivery fixes returns an empty failed response, which the
@@ -720,37 +760,55 @@ class GdpPdfAgent(SimpleAgent):
         runs no tools and so never commits a boundary past step 0: a restore restarts the backoff at full DPI.
         """
         manifest = _load_manifest(manifest_path)
-        prompt_blocks = _prompt_blocks({"responses_create_params": params.model_dump(exclude_unset=True)})
         text_blocks: list[dict[str, Any]] = []
         pages_truncated = 0
         if self.config.include_text:
             text_blocks, pages_truncated = _manifest_text_blocks(manifest, max_pages=self.config.max_pages)
         delivery = DocumentDelivery(self.config.dpi, self.config.max_images)
         terminal_limit: Optional[str] = None
-        while True:
-            request, image_pages_truncated = self._document_request(
-                params, manifest, manifest_path.parent, delivery, prompt_blocks, text_blocks
-            )
-            pages_truncated = max(pages_truncated, image_pages_truncated)
-            model_response, trajectory, model_cookies, resources_cookies = await create_episode(request)
-            model_error = _session_model_error(model_response)
-            limit, image_cap = _classify_input_limit(*model_error) if model_error is not None else (None, None)
-            if limit is not None:
-                if delivery.adapt(limit, image_cap, min_dpi=self.config.min_dpi):
+        sent_document_images = False
+        try:
+            while True:
+                request, image_pages_truncated = self._document_request(
+                    params, manifest, manifest_path.parent, delivery, text_blocks
+                )
+                pages_truncated = max(pages_truncated, image_pages_truncated)
+                if delivery.image_count:
+                    sent_document_images = True
+                model_response, trajectory, model_cookies, resources_cookies = await super()._create_session_episode(
+                    state, request, **kwargs
+                )
+                model_error = _session_model_error(model_response)
+                limit, image_cap = _classify_input_limit(*model_error) if model_error is not None else (None, None)
+                if limit is not None:
+                    if delivery.adapt(
+                        limit, image_cap, min_dpi=self.config.min_dpi, has_document_text=bool(text_blocks)
+                    ):
+                        continue
+                    if not _is_empty_server_error(*model_error):
+                        terminal_limit = limit
+                        model_response = _terminal_failure_response(self.config.model_server.name)
+                    # Otherwise the last rejection was only an empty server error, which an outage looks like too:
+                    # the classified model_request_error stays the result, for the outcome policy to judge.
+                elif (
+                    model_response.status == "incomplete"
+                    and self.config.regenerate_on_incomplete_output
+                    and self.config.include_images
+                    and delivery.adapt(
+                        "output_truncated", None, min_dpi=self.config.min_dpi, has_document_text=bool(text_blocks)
+                    )
+                ):
                     continue
-                if not _is_empty_server_error(*model_error):
-                    terminal_limit = limit
-                    model_response = _terminal_failure_response(self.config.model_server.name)
-                # Otherwise the last rejection was only an empty server error, which an outage looks like too:
-                # the classified model_request_error stays the result, for the outcome policy to judge.
-            elif (
-                model_response.status == "incomplete"
-                and self.config.regenerate_on_incomplete_output
-                and self.config.include_images
-                and delivery.adapt("output_truncated", None, min_dpi=self.config.min_dpi)
-            ):
-                continue
-            break
+                break
+        except BaseException:
+            # A failed or cancelled activation has no returned trajectory. At close the Environment Server
+            # reads the session's observations to decide whether it may merge captured request payloads.
+            if sent_document_images and self.config.strip_images_from_output and kwargs.get("collect_trajectory"):
+                if state.observations is None:
+                    state.observations = AgentObservationBundle(source="simple_agent")
+                if not any(gap.code == "multimodal_history_redacted" for gap in state.observations.gaps):
+                    state.observations.gaps.append(ObservationGap(code="multimodal_history_redacted"))
+            raise
         record = (
             delivery.record(terminal_limit)
             | {"rejected_attempts": delivery.attempts, "pages_truncated": pages_truncated}
@@ -766,7 +824,7 @@ class GdpPdfAgent(SimpleAgent):
             }
         )
         if trajectory is not None and self.config.strip_images_from_output:
-            trajectory = _strip_trajectory_images(trajectory)
+            trajectory = _strip_trajectory_images(trajectory, sent_document_images=sent_document_images)
         return model_response, trajectory, model_cookies, resources_cookies
 
     async def run(self, request: Request, body: SimpleAgentRunRequest) -> SimpleAgentVerifyResponse:
@@ -816,14 +874,13 @@ class GdpPdfAgent(SimpleAgent):
                 )
             manifest_dir = manifest_path.parent
 
-            prompt_blocks = _prompt_blocks(row)
             text_blocks: list[dict[str, Any]] = []
             if self.config.include_text:
                 text_blocks, pages_truncated = _manifest_text_blocks(manifest, max_pages=self.config.max_pages)
 
             while True:
                 params, image_pages_truncated = self._document_request(
-                    body.responses_create_params, manifest, manifest_dir, delivery, prompt_blocks, text_blocks
+                    body.responses_create_params, manifest, manifest_dir, delivery, text_blocks
                 )
                 pages_truncated = max(pages_truncated, image_pages_truncated)
                 try:
@@ -837,7 +894,9 @@ class GdpPdfAgent(SimpleAgent):
                     )
                 except ClientResponseError as error:
                     limit, image_cap = _input_limit(error)
-                    if limit is not None and delivery.adapt(limit, image_cap, min_dpi=self.config.min_dpi):
+                    if limit is not None and delivery.adapt(
+                        limit, image_cap, min_dpi=self.config.min_dpi, has_document_text=bool(text_blocks)
+                    ):
                         continue
                     if limit is None:
                         # Not a limit of the document: a policy call that failed is the evaluation's fault, not a model
@@ -860,7 +919,9 @@ class GdpPdfAgent(SimpleAgent):
                         model_response.status == "incomplete"
                         and self.config.regenerate_on_incomplete_output
                         and self.config.include_images
-                        and delivery.adapt("output_truncated", None, min_dpi=self.config.min_dpi)
+                        and delivery.adapt(
+                            "output_truncated", None, min_dpi=self.config.min_dpi, has_document_text=bool(text_blocks)
+                        )
                     ):
                         continue
                     break

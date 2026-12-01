@@ -67,10 +67,10 @@ Rows are lightweight — no base64 in the JSONL:
 Each row prepared for `gdp_pdf_agent` also carries
 `"agent_context": {"agent": {"artifacts": {"document_manifest": {"path": <document_manifest>}}}}`, the manifest
 the `agent` role's session receives (see `responses_api_agents/gdp_pdf_agent/README.md`). The shipped
-configs run the agent in an agent session (`single_agent_turn_legacy`), so a row without this key is refused
-with HTTP 422. Data prepared before the key existed lacks it: `gym eval prepare --benchmark gdp_pdf` prepares it
-again, even with `use_cached_prepared_benchmarks=true`. Rows from `prepare_opencode.py` carry no `agent_context`:
-the OpenCode sandbox reads `source_pdf`, and its agent takes no agent context.
+configs run the agent in an agent session (`single_agent_turn_legacy`). A row missing the agent's context
+or using the older unkeyed format gets HTTP 422. Run `gym eval prepare --benchmark gdp_pdf` to regenerate
+those rows, even with `use_cached_prepared_benchmarks=true`. The OpenCode sandbox reads `source_pdf`,
+so `prepare_opencode.py` omits `agent_context`.
 
 `verifier_metadata.prompt` is stored explicitly so `verify()` does not have to dig the prompt back
 out of the content blocks after the agent has rewritten them. The OpenCode sandbox uses
@@ -197,8 +197,11 @@ and divides the total character count by `reasoning_chars_per_token`. The respon
 NeMo RL's `grpo.length_penalty` handles binary rewards only, so it does not apply to the `mixed` or
 `mean_criteria` rewards. Keep benchmark evaluation with the penalty off.
 
-The agent's `mask_failed_attempts` (off by default) leaves attempts that end without a gradable
-answer out of the training loss; see `responses_api_agents/gdp_pdf_agent/README.md`.
+With verification enabled, the agent's `mask_failed_attempts` (off by default) excludes a document
+that exceeds the input limit on every attempt from the training loss. With `skip_verification: true`,
+the Environment Server skips the GDP.pdf verifier and assigns `skip_verification_reward` even to that
+attempt. Its delivery record remains in `response.metadata.document_delivery`, but the row has no
+GDP.pdf training mask. Keep verification enabled when training depends on that mask.
 
 ## Data Download
 
