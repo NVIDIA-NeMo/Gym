@@ -865,3 +865,11 @@ def test_the_model_servers_address_must_name_a_host_and_a_port() -> None:
     assert sandbox_module.model_server_endpoint("http://10.0.0.5:8000") == ("10.0.0.5", 8000)
     with pytest.raises(ValueError, match="names no host and port"):
         sandbox_module.model_server_endpoint("http://10.0.0.5")
+
+
+def test_the_runner_reconstructs_the_model_servers_ipv6_address() -> None:
+    url = "http://[fd00::2]:8000"
+    host, port = sandbox_module.model_server_endpoint(url)
+    client = _client(port)
+    client.global_config_dict.policy_model.responses_api_models.model.host = host
+    assert client._resolve_base_url("policy_model") == url

@@ -86,7 +86,9 @@ def model_server_endpoint(url: str) -> tuple[str, int]:
     parts = urlsplit(url)
     if parts.hostname is None or parts.port is None:
         raise ValueError(f"model server URL {url!r} names no host and port")
-    return parts.hostname, parts.port
+    # ServerClient formats the staged host and port back into a URL. IPv6 literals need their brackets there.
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return host, parts.port
 
 
 def loop_error(output: dict[str, Any]) -> Exception:
