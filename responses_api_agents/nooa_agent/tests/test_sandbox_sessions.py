@@ -329,28 +329,6 @@ async def test_failed_connect_closes_provider_without_retaining_seeded_state(set
     sandbox.disconnect.assert_not_awaited()
 
 
-async def test_worker_stopped_at_its_budget_returns_saved_work_for_grading(setup) -> None:
-    import json
-
-    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import checkpoint_artifact, cleanup_receipt
-
-    instance, sandbox, _, _ = setup
-    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
-    runner = instance._require_agent_session("session").runner
-    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
-    response = await instance.responses(
-        request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
-    )
-    # The environment verifies an `incomplete` response and skips a `failed` one.
-    assert response.status == "incomplete"
-    assert response.output == checkpoint_artifact().response.output
-    receipt = await close(instance)
-    codes = {gap.code for gap in receipt.agent_observations.gaps}
-    assert NOOATerminationReason.TIMEOUT_EXCEEDED in codes
-    assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
-
-
 def reported_outcome(response) -> dict:
     """The cause a failed response carries for the environment's outcome policy."""
     import json
@@ -360,27 +338,69 @@ def reported_outcome(response) -> dict:
     return json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])
 
 
-async def test_worker_at_its_budget_without_saved_work_returns_a_failed_response_with_its_limit(setup) -> None:
+async def respond_with_failure_report(instance: NOOAAgent):
+    """Activate the seeded session and return its response with the failure report its reply forwards."""
+    from nemo_gym.core import FailureHeader, RequestFailureLog
+
+    with RequestFailureLog.capture() as log:
+        response = await instance.responses(
+            request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
+        )
+    # The report as the reply header carries it.
+    return response, FailureHeader.decode(FailureHeader.encode(log.reply_report(None)))
+
+
+@pytest.mark.parametrize("saved", [None, "checkpoint", "stopped-result"])
+async def test_worker_stopped_at_its_budget_reports_its_limit_and_returns_the_saved_work(setup, saved) -> None:
     import json
 
     from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
-    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import cleanup_receipt
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        checkpoint_artifact,
+        cleanup_receipt,
+        stopped_artifact,
+    )
 
     instance, sandbox, _, _ = setup
     await instance.seed_agent_session(request(), seed(sandbox_access=access()))
     runner = instance._require_agent_session("session").runner
     sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    if saved == "checkpoint":
+        sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    elif saved == "stopped-result":
+        sandbox.files[runner.directory + "/result.json"] = stopped_artifact().model_dump_json()
     # Not an HTTPException(503), and not an error either: the worker used its whole budget, so the response is
-    # returned with the harness's own limit as its cause and the environment decides.
-    response = await instance.responses(
-        request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
-    )
+    # returned with the harness's own limit as its cause and the environment decides, saved work or not.
+    response, report = await respond_with_failure_report(instance)
     assert response.status == "failed"
     assert "worker exceeded its execution deadline" in response.error.message
+    assert response.output == ([] if saved is None else artifact().response.output)
     assert reported_outcome(response) == {"failure_kind": "agent_limit"}
-    # The shared default grades a harness limit.
+    # The shared default grades a harness limit; a deployment that excludes timed-out work fails it instead.
     assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.VERIFY
-    await close(instance)
+    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+    assert agent_outcome_policy(response, config=excluded) is OutcomeAction.FAIL
+    # The reply forwards the failure event of the deadline; it is an observation, not the reply's own failure.
+    assert report.failure_id is None
+    (event,) = report.events.values()
+    assert event.model_dump(exclude_none=True, exclude={"event_id"}, mode="json") == {
+        "boundary": "harness",
+        "failure_kind": "agent_limit",
+        "failure_reason": "NOOA sandbox worker exceeded its execution deadline",
+        "operation": "harness.run",
+        "stage": "agent",
+    }
+    # A repeated request joins the same activation and forwards the same event.
+    repeated, repeated_report = await respond_with_failure_report(instance)
+    assert repeated == response
+    assert repeated_report == report
+    receipt = await close(instance)
+    codes = {gap.code for gap in receipt.agent_observations.gaps}
+    if saved is not None:
+        # The trajectory keeps the time limit as the reason the run ended.
+        assert NOOATerminationReason.TIMEOUT_EXCEEDED in codes
+        assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
 
 
 @pytest.mark.parametrize("death", ["killed", "killed-without-saved-work", "crashed", "own-error"])
@@ -412,11 +432,12 @@ async def test_worker_that_ran_and_died_returns_a_failed_response_with_its_cause
         errored = artifact(RunnerError(kind="fatal", message="Generation failed after 10 errors"))
         sandbox.files[runner.directory + "/result.json"] = errored.model_dump_json()
         message = "Generation failed after 10 errors"
-    response = await instance.responses(
-        request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
-    )
+    response, report = await respond_with_failure_report(instance)
     assert response.status == "failed"
     assert message in response.error.message
+    (event,) = report.events.values()
+    assert (event.boundary, event.stage, event.failure_kind) == ("harness", "agent", "agent_run_error")
+    assert message in event.failure_reason
     if death == "killed-without-saved-work":
         assert not any(item.type == "function_call" for item in response.output)
     else:

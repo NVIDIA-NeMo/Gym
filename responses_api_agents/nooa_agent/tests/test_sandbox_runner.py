@@ -19,7 +19,7 @@ from responses_api_agents.nooa_agent.sandbox_entrypoint import (
     SandboxInput,
     SandboxResult,
 )
-from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure_kind
+from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 from responses_api_agents.nooa_agent.tests.test_sandbox_entrypoint import payload, run_result
 
@@ -887,7 +887,7 @@ def stopped_artifact() -> SandboxResult:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved", ["checkpoint", "result", "stopped-result"])
-async def test_worker_deadline_returns_saved_work_as_a_gradable_time_limit(saved: str) -> None:
+async def test_worker_deadline_fails_with_its_limit_and_returns_the_saved_work(saved: str) -> None:
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
     if saved == "checkpoint":
@@ -898,16 +898,27 @@ async def test_worker_deadline_returns_saved_work_as_a_gradable_time_limit(saved
     else:
         s.files[r.directory + "/result.json"] = artifact().model_dump_json()
     request = payload().request
-    result = await r.run(request)
+    with pytest.raises(NOOARunFailure, match="exceeded its execution deadline") as caught:
+        await r.run(request)
+    # The harness's limit is the cause the environment's outcome policy acts on, with or without saved work.
+    failure = worker_failure(caught.value)
+    assert (failure.failure_kind, failure.ran) == ("agent_limit", True)
+    event = failure.event.event
+    assert (event.boundary, event.stage, event.failure_kind, event.operation) == (
+        "harness",
+        "agent",
+        "agent_limit",
+        "harness.run",
+    )
+    result = caught.value.result
     assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
     assert "execution deadline" in result.termination_error
-    # `incomplete` is the status the environment verifies; `failed` would skip grading.
-    assert result.episode.response.status == "incomplete"
+    assert result.episode.response.status == "failed"
     assert result.episode.response.output == artifact().response.output
     assert request.model_cookies == {"model": "new"}
     assert request.resource_cookies == {"resource": "new"}
     response, observations = finalize_run_result(result)
-    assert response.status == "incomplete"
+    assert response.status == "failed"
     gaps = {gap.code: gap.detail for gap in observations.gaps}
     assert NOOATerminationReason.TIMEOUT_EXCEEDED in gaps
     assert NOOATerminationReason.CANCELLED not in gaps
@@ -939,15 +950,18 @@ def report_absent_files_as_not_found(s: MemorySandbox) -> NgFailureEvent:
 
 
 @pytest.mark.asyncio
-async def test_worker_killed_at_its_deadline_is_graded_on_its_checkpoint_when_the_provider_finds_no_result() -> None:
+async def test_worker_killed_at_its_deadline_returns_its_checkpoint_when_the_provider_finds_no_result() -> None:
     """A worker the supervisor had to kill publishes no result; its last checkpoint is the saved work."""
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
     s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
     report_absent_files_as_not_found(s)
-    result = await r.run(payload().request)
+    with pytest.raises(NOOARunFailure) as caught:
+        await r.run(payload().request)
+    assert worker_failure(caught.value).failure_kind == "agent_limit"
+    result = caught.value.result
     assert result.termination_reason is NOOATerminationReason.TIMEOUT_EXCEEDED
-    assert result.episode.response.status == "incomplete"
+    assert result.episode.response.status == "failed"
     assert result.episode.response.output == artifact().response.output
     assert r.session.capture_error is None
     gaps = {gap.code: gap.detail for gap in finalize_run_result(result)[1].gaps}
@@ -988,7 +1002,7 @@ async def test_worker_deadline_without_a_saved_response_stays_a_non_retryable_fa
     assert isinstance(caught.value, NOOARunFailure)
     assert caught.value.result.termination_reason is NOOATerminationReason.INFRASTRUCTURE_ERROR
     assert caught.value.result.episode.response.status == "failed"
-    assert worker_failure_kind(caught.value) == ("agent_limit" if saved is None else "agent_run_error")
+    assert worker_failure(caught.value).failure_kind == ("agent_limit" if saved is None else "agent_run_error")
     if saved is None:
         assert caught.value.result.episode.response.output == []
     await r.close()

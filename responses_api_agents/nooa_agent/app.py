@@ -35,6 +35,8 @@ from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NgFailureEvent,
+    observe_failure,
     rollout_context,
 )
 from nemo_gym.sandbox import AsyncSandbox, create_provider, resolve_provider_config
@@ -50,7 +52,7 @@ from responses_api_agents.nooa_agent.runner import (
     NOOARunRequest,
     NOOARunResult,
 )
-from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner, worker_failure_kind
+from responses_api_agents.nooa_agent.sandbox_runner import NOOAWorkerFailure, SandboxNOOARunner, worker_failure
 from responses_api_agents.nooa_agent.sandbox_runtime import prepare_nooa_runtime
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
@@ -66,6 +68,8 @@ class NOOASessionState(AgentSessionState):
     execution: asyncio.Task[NeMoGymResponse] | None = None
     result: NOOARunResult | None = None
     runner: NOOARunner | None = None
+    # The failure event of a sandbox worker whose failure the activation returned as a failed response.
+    worker_failure_event: NgFailureEvent | None = None
 
 
 class NOOAAgent(SimpleResponsesAPIAgent):
@@ -174,18 +178,22 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 state.execution = asyncio.create_task(self._execute_session(state, body, route))
             execution = state.execution
         try:
-            return await asyncio.shield(execution)
+            response = await asyncio.shield(execution)
         except asyncio.CancelledError:
             request_task = asyncio.current_task()
             if state.closing and request_task is not None and not request_task.cancelling():
                 raise AgentSessionConflictError("Agent session is closing") from None
             raise
+        if state.worker_failure_event is not None:
+            # The first reply to this activation and every repeated one forward the same event.
+            observe_failure(state.worker_failure_event)
+        return response
 
     async def _execute_session(
         self, state: NOOASessionState, body: NeMoGymResponseCreateParamsNonStreaming, route: str
     ) -> NeMoGymResponse:
         assert state.runner is not None
-        failure_kind: str | None = None
+        failure: NOOAWorkerFailure | None = None
         try:
             with rollout_context(state.request.episode_id.capture_key):
                 state.result = await state.runner.run(
@@ -207,21 +215,24 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         except Exception as error:
             if isinstance(error, NOOARunFailure):
                 state.result = error.result
-                state.result.termination_reason = NOOATerminationReason.INFRASTRUCTURE_ERROR
-                state.result.termination_error = str(error)
+                # A worker stopped at its deadline keeps the time limit as the reason its run ended.
+                if state.result.termination_reason is not NOOATerminationReason.TIMEOUT_EXCEEDED:
+                    state.result.termination_reason = NOOATerminationReason.INFRASTRUCTURE_ERROR
+                    state.result.termination_error = str(error)
             # A sandbox worker that ran and ended in a failure is returned as a failed response with its cause,
             # so the environment's outcome policy decides what happens to the task. Everything else is raised.
-            failure_kind = worker_failure_kind(error) if isinstance(error, NOOARunFailure) else None
-            if failure_kind is None:
+            failure = worker_failure(error) if isinstance(error, NOOARunFailure) else None
+            if failure is None:
                 if is_transient_infrastructure_error(error):
                     raise HTTPException(503, "NOOA dependency request failed") from error
                 raise
+            state.worker_failure_event = failure.event
         return self.report_outcome(
             finalize_run_result(state.result)[0],
             {
                 "termination_reason": state.result.termination_reason,
                 "model_status_code": state.result.model_status_code,
-                "failure_kind": failure_kind,
+                "failure_kind": failure.failure_kind if failure is not None else None,
             },
         )
 

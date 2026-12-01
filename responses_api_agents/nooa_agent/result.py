@@ -29,10 +29,9 @@ def set_response_lifecycle(
         return response.model_copy(update={"status": "incomplete", "error": None})
     if reason is NOOATerminationReason.CANCELLED:
         return response.model_copy(update={"status": "cancelled", "error": None})
-    status = "incomplete" if reason is NOOATerminationReason.TIMEOUT_EXCEEDED else "failed"
     return response.model_copy(
         update={
-            "status": status,
+            "status": "failed",
             "error": ResponseError(
                 # Responses error codes are a closed OpenAI enum. Keep the
                 # NOOA-specific reason in the message and rollout metadata.
