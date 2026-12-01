@@ -184,7 +184,8 @@ Sessions use MCP tool grants and reject other required grants. Each granted MCP 
 
 Hermes repairs tool names, normalizes tool-call IDs and applies its own call filtering before execution and later
 model requests. Gym preserves that actual history. Model-call and token capture retain the original sampled
-response separately; rewritten assistant rows do not carry the sampled response's token arrays.
+response separately. If a tool row's call IDs, names, arguments, or call count changed, Gym does not attach the
+original sample's token arrays to that row.
 
 For the existing forest training integration, configure `forest_training: true` and
 `selection_policy: all_captured` with `token_id_capture.parent_resolution: source_history`. Each usable captured
