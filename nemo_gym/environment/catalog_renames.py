@@ -14,6 +14,10 @@ with the same warning, when the old name selects that config or none at all. An 
 
 Every old name here was a benchmark's, so an environment name is never renamed: ``--environment bird_interact`` selects
 an environment of that name.
+
+A run preset whose config moved into its catalog entry's folder keeps its old ``--benchmark`` name
+(:data:`MOVED_RUN_PRESETS`). When no config is left under the old name, it selects the moved config, with a
+deprecation warning.
 """
 
 RENAMED_CATALOG_NAMES: dict[str, str] = {
@@ -57,9 +61,11 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "terminal_bench_2_1/terminus_2_legacy_agent": "terminal_bench_2_1",
     "terminal_bench_4/miniswe": "terminal_bench_4",
     "terminal_bench_4/miniswe_legacy_agent": "terminal_bench_4",
-    "terminal_bench_science/codex": "terminal_bench_science",
+    # Terminal-Bench-Science's resources-server route covers more tasks and scores a verifier timeout differently from
+    # its Harbor route, so each route has its own catalog name.
+    "terminal_bench_science/codex": "terminal_bench_science/resources_server",
     "terminal_bench_science/miniswe": "terminal_bench_science",
-    "terminal_bench_science/miniswe_legacy_agent": "terminal_bench_science",
+    "terminal_bench_science/miniswe_legacy_agent": "terminal_bench_science/resources_server",
     "widesearch/configs/widesearch_claude_code": "widesearch/long_run",
     "widesearch/configs/widesearch_cline": "widesearch/long_run",
     "widesearch/configs/widesearch_codex": "widesearch/long_run",
@@ -74,6 +80,13 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
 }
 
 
+# Each run preset that moved into its catalog entry's folder, with the name that selects it there.
+MOVED_RUN_PRESETS: dict[str, str] = {
+    "terminal_bench_science/codex_deepseek_flash": "terminal_bench_science/resources_server/codex_deepseek_flash",
+    "terminal_bench_science/miniswe_legacy_agent": "terminal_bench_science/resources_server/miniswe_legacy_agent",
+}
+
+
 def renamed_catalog_name(name: str, kind: str | None) -> str | None:
     """The catalog name that replaced ``name`` as a ``kind`` (any kind when None), or None when it was not renamed."""
     return RENAMED_CATALOG_NAMES.get(name) if kind in (None, "benchmark") else None
@@ -82,3 +95,8 @@ def renamed_catalog_name(name: str, kind: str | None) -> str | None:
 def renamed_catalog_name_warning(old: str, new: str) -> str:
     """The deprecation warning for a use of the renamed catalog name ``old``."""
     return f"Catalog name `{old}` is deprecated: it was renamed to `{new}`. Use `{new}` instead."
+
+
+def moved_run_preset_warning(old: str, new: str) -> str:
+    """The deprecation warning for selecting the moved run preset ``old`` by its old name."""
+    return f"Run preset name `{old}` is deprecated: its config moved, and `{new}` selects it. Use `{new}` instead."
