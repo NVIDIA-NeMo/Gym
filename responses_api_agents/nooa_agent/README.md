@@ -65,7 +65,9 @@ at seed and declares `supports_task_tool_context`, so the environment server giv
 to each MCP server of the task once to list its tools (a `url` server over streamable HTTP, or SSE when the task says
 so; a `stdio` server started in the sandbox) and puts them on the agent as one tool object per server, under the
 server's name as a Python identifier (`self.playwright.browser_navigate(...)`). A server that does not answer fails the
-run as a dependency outage. NOOA's own MCP client opens a session for every tool call; the task's tools keep one
+run as a dependency outage. A `stdio` server whose command is not in the sandbox can never answer: the request is
+refused with HTTP 422, which an environment server does not retry, and the reply's failure report names the refusal
+(boundary `harness`, stage `agent`, operation `harness.setup`). NOOA's own MCP client opens a session for every tool call; the task's tools keep one
 session from the first call to the end of the run, so a server that holds state per session, such as a browser, keeps
 it. NOOA has no loader for `SKILL.md` folders, so `skills_dir` is named in a `task_skills` context block of the prompt.
 A declaration NOOA cannot be given (a server without a name or endpoint, a name that is not a free agent attribute, a

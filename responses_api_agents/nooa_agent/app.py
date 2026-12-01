@@ -32,10 +32,14 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
     MODEL_REQUEST_ERROR,
+    FailureBoundary,
+    FailureHeader,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    failure_report_for,
     observe_failure,
     rollout_context,
 )
@@ -56,7 +60,7 @@ from responses_api_agents.nooa_agent.runner import (
 from responses_api_agents.nooa_agent.sandbox_runner import NOOAWorkerFailure, SandboxNOOARunner, worker_failure
 from responses_api_agents.nooa_agent.sandbox_runtime import prepare_nooa_runtime
 from responses_api_agents.nooa_agent.task_context import read_task_context, task_mcp_servers, task_skills_dir
-from responses_api_agents.nooa_agent.task_tools import TaskMCPServer
+from responses_api_agents.nooa_agent.task_tools import TaskMCPServer, TaskToolSetupError
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
 
@@ -233,6 +237,19 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 state.result.termination_reason = NOOATerminationReason.CANCELLED
             raise
         except Exception as error:
+            if isinstance(error, TaskToolSetupError):
+                # The task declares a tool server its own sandbox cannot start. The request is refused with a
+                # status the environment does not retry, and the reply names the refusal as its failure.
+                refusal = NgFailureEvent(
+                    boundary=FailureBoundary.HARNESS,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=str(error)[:2000],
+                    operation="harness.setup",
+                    stage="agent",
+                )
+                raise HTTPException(
+                    422, str(error), headers=FailureHeader.encode(failure_report_for(refusal))
+                ) from error
             if isinstance(error, NOOARunFailure):
                 state.result = error.result
                 # A worker stopped at its deadline keeps the time limit as the reason its run ended.
