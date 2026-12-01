@@ -15,8 +15,7 @@ swebench_pro_nooa_resources_server:
   resources_servers:
     swebench_pro:
       allowed_agents: [nooa_agent]
-      # Task sandbox gets a model-server-only allowlist; fresh grading sandboxes inherit the
-      # provider's default egress policy (model_only in opensandbox.yaml unless overridden).
+      # Only the task sandbox is restricted; fresh grading sandboxes retain their settings.
       task_network_policy:
         model_server: ${swebench_pro_nooa_agent.responses_api_agents.nooa_agent.model_server}
       sandbox_config:
