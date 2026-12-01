@@ -98,7 +98,7 @@ class TestEvidence:
         kind = "verifier_timeout"
         observed = {
             "event_id": "first",
-            "deadline": {"enforcer": "test", "limit": "verifier_timeout_s", "evidence": "internal"},
+            "details": {"enforcer": "test", "limit": "verifier_timeout_s"},
             "boundary": "resources_server",
             "operation": "verify",
             "stage": "verification",
@@ -119,9 +119,10 @@ class TestEvidence:
             "_ng_failure_events": {
                 "early": {
                     "event_id": "early",
-                    "boundary": "agent",
-                    "failure_kind": "remote_agent:run_deadline",
-                    "deadline": {"limit": "wall", "enforcer": "agent", "evidence": "internal"},
+                    "boundary": "resources_server",
+                    "stage": "verification",
+                    "operation": "verify",
+                    "failure_kind": "verifier_timeout",
                 },
                 "terminal": {"event_id": "terminal", "boundary": "agent", "failure_kind": "agent_route_failed"},
             },

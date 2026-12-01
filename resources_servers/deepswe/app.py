@@ -41,7 +41,6 @@ from nemo_gym.core import (
     SESSION_LOST,
     VERIFIER_ERROR,
     VERIFIER_TIMEOUT,
-    DeadlineDetails,
     FailureBoundary,
     FailureClass,
     FailureReport,
@@ -52,6 +51,7 @@ from nemo_gym.core import (
     SandboxFailureDetails,
     StageOutcomePolicyConfig,
     StagePolicyConfig,
+    VerifierTimeoutDetails,
     choose_stage_outcome,
     current_verifier_invocation_id,
     failure_kinds,
@@ -1101,10 +1101,9 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                         operation_id=operation_id,
                         attempt_id=f"{operation_id}:{attempt}",
                         stage="verification",
-                        deadline=DeadlineDetails(
+                        details=VerifierTimeoutDetails(
                             limit="verifier_timeout_s",
                             enforcer="deepswe",
-                            evidence="internal",
                             configured_s=result.verifier_timeout_s,
                         ),
                     )

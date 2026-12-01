@@ -2219,9 +2219,9 @@ async def test_environment_verifier_timeout_applies_to_any_resources_server(acti
     client.slow_path = "/verify"
     with RequestFailureLog.capture() as log:
         episode = await environment.run_request(_request())
-    [origin] = [e for e in log.report.events.values() if e.deadline]
+    [origin] = [e for e in log.report.events.values() if e.is_verifier_timeout]
     assert origin.failure_kind == "verifier_timeout" and origin.boundary == "environment"
-    assert origin.deadline.configured_s == 0.01
+    assert origin.details.configured_s == 0.01
     assert sum(path == "/verify" for _, path, _ in client.calls) == 1  # seed did not promise replay
     if action == "count_as_zero":
         assert episode.result.reward == 0 and not episode.result.mask_sample
@@ -2256,7 +2256,7 @@ async def test_replayable_verification_retries_the_same_answer_and_keeps_the_fir
         episode = await environment.run_request(_request())
     assert len(bodies) == 2 and bodies[0]["response"] == bodies[1]["response"]
     assert episode.result.reward == 1 and episode.failure is None
-    [origin] = [e for e in log.report.events.values() if e.deadline]
+    [origin] = [e for e in log.report.events.values() if e.is_verifier_timeout]
     assert origin.failure_kind == "verifier_timeout"
     assert episode.failure_report.failure_id is None
     row = _episode_record(episode.model_dump(mode="json"))
@@ -2275,7 +2275,7 @@ async def test_a_transport_timeout_before_the_verification_deadline_keeps_its_ow
 
 
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
-    from nemo_gym.core import DeadlineDetails, FailureReportRow, failure_report_for
+    from nemo_gym.core import FailureReportRow, VerifierTimeoutDetails, failure_report_for
     from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
 
     environment, client = _environment_server()
@@ -2286,7 +2286,7 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
         operation="verify",
         failure_kind=kind,
         failure_reason="deadline",
-        deadline=DeadlineDetails(limit="verifier_timeout_s", enforcer="deepswe", evidence="internal"),
+        details=VerifierTimeoutDetails(limit="verifier_timeout_s", enforcer="deepswe"),
     )
     report = failure_report_for(event)
     client.responses[4] = _Response(
@@ -2339,10 +2339,11 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
                 assert ignored.rollouts == []
 
 
-@pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout"])
+@pytest.mark.parametrize("outcome", ["completed", "judge_failure", "exception", "timeout", "verifier_timeout"])
 async def test_verifier_evidence_reaches_collector_through_result_or_failure(outcome, tmp_path):
     from fastapi.testclient import TestClient
 
+    from nemo_gym.core import VERIFIER_TIMEOUT, VerifierTimeoutDetails
     from nemo_gym.rollouts.rollout_collection import _episode_record
     from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
     from nemo_gym.server_runtime import BaseResourcesServerConfig, BaseVerifyResponse, SimpleResourcesServer
@@ -2356,6 +2357,15 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
                 raise RuntimeError("scoring broke")
             if outcome == "timeout":
                 raise TimeoutError("grading deadline")
+            if outcome == "verifier_timeout":
+                raise NgFailureEvent(
+                    boundary="resources_server",
+                    stage="verification",
+                    operation="verify",
+                    failure_kind=VERIFIER_TIMEOUT,
+                    failure_reason="verification exceeded its limit",
+                    details=VerifierTimeoutDetails(limit="grading_timeout", enforcer="resources", configured_s=3),
+                )
             return BaseVerifyResponse(**body.model_dump(), reward=0.0)
 
     environment, client = _environment_server()
@@ -2384,6 +2394,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
                     request_info=SimpleNamespace(
                         url="http://resources/verify", real_url="http://resources/verify", method="POST", headers={}
                     ),
+                    headers=http_response.headers,
                     history=(),
                     status=self.status,
                     message="verification failed",
@@ -2391,7 +2402,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
 
     client.responses[4] = VerifyResponse(http_response.json())
     episode = await environment.run_request(_request())
-    assert (episode.failure is not None) == (outcome in {"exception", "timeout"})
+    assert (episode.failure is not None) == (outcome in {"exception", "timeout", "verifier_timeout"})
     if episode.result is not None:
         assert episode.result.reward == 0.0
         assert episode.result.mask_sample == (outcome == "judge_failure")
@@ -2400,6 +2411,10 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         assert episode.failure.terminal is False  # HTTP 500 remains retryable.
 
     record = _episode_record(episode.model_dump(mode="json"))
+    if outcome == "verifier_timeout":
+        assert record["failure_outcome_action"] == "retry"
+        [origin] = [e for e in record["_ng_failure_events"].values() if e.get("operation") == "verify"]
+        assert origin["details"] == {"limit": "grading_timeout", "enforcer": "resources", "configured_s": 3.0}
     legacy_record = SingleAgentTurnLegacyEnvironmentServer(
         config=environment.config, server_client=client
     )._legacy_result(episode)
@@ -2411,6 +2426,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         "judge_failure": "failed",
         "exception": "failed",
         "timeout": "incomplete",
+        "verifier_timeout": "incomplete",
     }
     assert invocation["status"] == expected_status[outcome]
     expected_kind = {
@@ -2418,6 +2434,7 @@ async def test_verifier_evidence_reaches_collector_through_result_or_failure(out
         "judge_failure": "judge_failed",
         "exception": "verifier_error",
         "timeout": "transport_timeout",
+        "verifier_timeout": VERIFIER_TIMEOUT,
     }
     assert invocation["failure_kind"] == expected_kind[outcome]
     assert invocation["model_calls"] == []

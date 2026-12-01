@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from nemo_gym.core.failure_records import DeadlineDetails
+from nemo_gym.core.failure_records import VerifierTimeoutDetails
 from nemo_gym.core.failure_transport import FailureReportRow
 
 
@@ -59,10 +59,21 @@ POLICY_MODEL_SERVER = "policy_model"
 Evidence = Literal["typed", "legacy"]
 
 
-class TimeoutEvent(DeadlineDetails):
-    """A deadline with the origin event ID, also used to read existing row.timeouts entries."""
+class TimeoutEvent(BaseModel):
+    """One confirmed firing of one time limit, in the ``timeouts`` list of the rollout's row.
+
+    An event listed twice keeps its ``event_id``, so one firing counts once.
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     event_id: str = Field(min_length=1)
+    limit: Optional[str] = Field(default=None, min_length=1)
+    enforcer: str = Field(min_length=1)
+    evidence: Literal["internal", "external"]
+    configured_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    elapsed_s: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    fired_at: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class LegacySignal(NamedTuple):
@@ -284,12 +295,14 @@ def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list
         causes.add(selected)
         selected = report.events[selected].cause_id
     for event in report.events.values():
-        deadline = event.deadline
-        if deadline is None and event.is_verifier_timeout:
-            deadline = DeadlineDetails(enforcer=event.boundary.value, evidence="internal")
-        if deadline is None:
+        if not event.is_verifier_timeout:
             continue
-        observed = TimeoutEvent(event_id=event.event_id, **deadline.model_dump())
+        fields = (
+            event.details.model_dump()
+            if isinstance(event.details, VerifierTimeoutDetails)
+            else {"enforcer": event.boundary.value}
+        )
+        observed = TimeoutEvent(event_id=event.event_id, evidence="internal", **fields)
         events[event.event_id] = observed
         if event.event_id in causes or (not causes and row.get("failure_kind") == event.failure_kind):
             final[event.event_id] = observed

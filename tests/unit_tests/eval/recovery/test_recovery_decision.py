@@ -1049,7 +1049,6 @@ def test_replay_of_a_partial_answer_requires_verifier_deadline_retry(tmp_path, k
         "operation": "verify",
         "stage": "verification",
         "failure_kind": kind,
-        "deadline": {"enforcer": "deepswe", "evidence": "internal"},
     }
     row = ident(
         0,

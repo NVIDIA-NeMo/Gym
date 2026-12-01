@@ -20,7 +20,6 @@ Failure kinds live in ``nemo_gym.core.failure_kinds``; ``nemo_gym.core.failure_t
 import uuid
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -102,20 +101,17 @@ class ModelFailureDetails(BaseModel):
     server_requests_running: int | None = Field(default=None, ge=0)
 
 
-FailureDetails = SandboxFailureDetails | ModelFailureDetails
+class VerifierTimeoutDetails(BaseModel):
+    """The verifier's name and the configured limit that fired."""
 
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-class DeadlineDetails(BaseModel):
-    """The limit whose expiry the producer confirmed, with its optional measurements."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    limit: str | None = Field(default=None, min_length=1)
     enforcer: str = Field(min_length=1)
-    evidence: Literal["internal", "external"]
+    limit: str = Field(min_length=1)
     configured_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    elapsed_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    fired_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+FailureDetails = SandboxFailureDetails | ModelFailureDetails | VerifierTimeoutDetails
 
 
 class FailureEvent(BaseModel):
@@ -143,7 +139,6 @@ class FailureEvent(BaseModel):
     attempt_id: str | None = Field(default=None, max_length=128)
     stage: FailureStage | None = None
     http_status: int | None = Field(default=None, ge=100, le=599)
-    deadline: DeadlineDetails | None = None
     details: FailureDetails | None = None
     foreign_error: SdkErrorDetails | None = None
     cause_id: str | None = Field(default=None, max_length=128)
@@ -168,10 +163,15 @@ class FailureEvent(BaseModel):
             FailureBoundary.SANDBOX: SandboxFailureDetails,
             FailureBoundary.MODEL: ModelFailureDetails,
         }.get(boundary)
+        if (
+            boundary in (FailureBoundary.ENVIRONMENT, FailureBoundary.RESOURCES_SERVER)
+            and info.data.get("failure_kind") == VERIFIER_TIMEOUT
+        ):
+            schema = VerifierTimeoutDetails
         if schema is None:
             raise ValueError(f"details are not supported for boundary {boundary!r}")
         # Select by boundary, including empty dictionaries; never guess a variant from its fields.
-        if isinstance(value, (SandboxFailureDetails, ModelFailureDetails)) and not isinstance(value, schema):
+        if isinstance(value, BaseModel) and not isinstance(value, schema):
             raise ValueError(f"details must be {schema.__name__} for boundary {boundary!r}")
         return schema.model_validate(value)
 

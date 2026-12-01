@@ -107,19 +107,22 @@ class SingleAgentTurnResult(BaseVerifyResponse):
     # the captured model calls; absent, the key stays out of the result as before.
     ng_trajectory: TrajectoryRecord | None = Field(default=None, exclude_if=lambda value: value is None)
 
-    def with_timeout_zero(self, decision: OutcomeDecision) -> "SingleAgentTurnResult":
-        # The resources server can supply failure-sidecar fields for direct callers. Collection owns those
-        # fields on an episode row. The episode forwards the selected failure report beside this graded result.
-        fields = self.model_dump(
-            exclude={
-                *FailureReportRow.KEYS,
-                "_ng_failure_class",
-                "_ng_failure_stage",
-                "_ng_failure_terminal",
-                "_ng_failure_counts_as_zero",
-            }
-        )
-        return type(self).model_validate(
+    @classmethod
+    def counted_timeout(
+        cls, fields: dict, decision: OutcomeDecision, report: FailureReport, reason: str, invocations: list | None
+    ) -> "SingleAgentTurnResult":
+        """Create a grade only after the environment policy selected count_as_zero."""
+        # Direct resources callers can get sidecar routing keys; the environment carries the report beside its grade.
+        fields = fields.copy()
+        for key in (
+            *FailureReportRow.KEYS,
+            "_ng_failure_class",
+            "_ng_failure_stage",
+            "_ng_failure_terminal",
+            "_ng_failure_counts_as_zero",
+        ):
+            fields.pop(key, None)
+        return cls.model_validate(
             fields
             | {
                 "reward": 0.0,
@@ -128,6 +131,9 @@ class SingleAgentTurnResult(BaseVerifyResponse):
                 "failure_kind": VERIFIER_TIMEOUT,
                 "failure_outcome_action": decision.action,
                 "failure_outcome_attribution": decision.attribution,
+                "failure_reason": reason,
+                "failure_report": report,
+                "ng_verifier_invocations": invocations or [],
             }
         )
 

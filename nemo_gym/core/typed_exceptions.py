@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 from nemo_gym.core.failure_kinds import AGENT_ROUTE_FAILED, FailureStage, require_failure_kind
 from nemo_gym.core.failure_records import (
-    DeadlineDetails,
     FailureBoundary,
     FailureDetails,
     FailureEvent,
@@ -47,7 +46,6 @@ _EVENT_FIELDS = (
     "attempt_id",
     "stage",
     "http_status",
-    "deadline",
     "details",
     "foreign_error",
 )
@@ -74,7 +72,6 @@ class NgFailureEvent(Exception):
         failure_kind: str,
         failure_reason: str,
         http_status: int | None = None,
-        deadline: DeadlineDetails | None = None,
         details: FailureDetails | None = None,
         foreign_error: SdkErrorDetails | None = None,
         event_id: str | None = None,
@@ -90,7 +87,6 @@ class NgFailureEvent(Exception):
             failure_kind=require_failure_kind(failure_kind),
             failure_reason=failure_reason,
             http_status=http_status,
-            deadline=deadline,
             details=details,
             foreign_error=foreign_error,
             event_id=event_id,

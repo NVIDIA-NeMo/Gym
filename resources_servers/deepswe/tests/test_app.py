@@ -1430,7 +1430,7 @@ async def test_deadline_retry_uses_the_same_patch_and_preserves_every_attempt(ta
     assert calls[0].args[2] == calls[1].args[2] == b"agent patch\n"
     events = list(log.report.events.values())
     assert len({event.attempt_id for event in events}) == (1 if recovers else 2)
-    assert all(event.deadline.configured_s == 1 for event in events)
+    assert all(event.details.configured_s == 1 for event in events)
     if recovers:
         assert response.reward == 1 and response.failure_kind is None
     else:

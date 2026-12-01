@@ -79,7 +79,6 @@ if TYPE_CHECKING:
         validate_failure_kind,
     )
     from nemo_gym.core.failure_records import (
-        DeadlineDetails,
         EpisodeFailure,
         FailureBoundary,
         FailureEvent,
@@ -87,6 +86,7 @@ if TYPE_CHECKING:
         ModelFailureDetails,
         SandboxFailureDetails,
         SdkErrorDetails,
+        VerifierTimeoutDetails,
     )
     from nemo_gym.core.failure_transport import (
         SAVED_FAILURE_REPORT_KEY,
@@ -205,7 +205,6 @@ _PUBLIC_API = {
     "ENVIRONMENT_SERVER_FAILED": "failure_kinds",
     "EPISODE_FAILED": "failure_kinds",
     "GIT_WORKTREE_COMMIT_REJECTED": "failure_kinds",
-    "DeadlineDetails": "failure_records",
     "EpisodeFailure": "failure_records",
     "EpisodeId": "episode_types",
     "FailureBoundary": "failure_records",
@@ -305,6 +304,7 @@ _PUBLIC_API = {
     "ToolOutputImage": "tool_output_images",
     "VERIFIER_ERROR": "failure_kinds",
     "VERIFIER_TIMEOUT": "failure_kinds",
+    "VerifierTimeoutDetails": "failure_records",
     "accumulate_response_usage": "responses_api_types",
     "agent_route_failure": "typed_exceptions",
     "choose_action": "outcome_policy",
