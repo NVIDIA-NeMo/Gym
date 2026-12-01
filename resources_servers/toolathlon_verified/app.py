@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Toolathlon-Verified: one task container per rollout, graded by the task's own evaluation script.
 
-Seeding a session starts a sandbox from the Toolathlon task image, copies the operator's Toolathlon checkout
-into it, runs the task's preprocess and starts a tool bridge. The agent's tool calls are relayed to that
+Seeding a session starts a sandbox from the Toolathlon task image, copies the Toolathlon checkout and the
+operator's account set into it, runs the task's preprocess and starts a tool bridge. The agent's tool calls are relayed to that
 bridge. Verify runs the task's evaluation script in the same container and stops it.
 
 A rollout whose container, account set or tools failed is masked with a ``toolathlon_verified:<kind>``
@@ -43,7 +43,11 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 from resources_servers.toolathlon_verified.account_lock import AccountLock, AccountLockTimeout
-from resources_servers.toolathlon_verified.checkout import CheckoutError, ToolathlonCheckout
+from resources_servers.toolathlon_verified.checkout import (
+    CheckoutError,
+    ToolathlonCheckout,
+    binary_for_this_machine,
+)
 from resources_servers.toolathlon_verified.sandbox import (
     BRIDGE_LOG,
     PREPROCESS_LOG,
@@ -67,6 +71,16 @@ TIME_LIMIT_MESSAGE = "Error: the task's time limit is reached; no further tool c
 UNAVAILABLE_MESSAGE = "Error: the task environment is unavailable."
 
 
+# What a rate-limited Google or HTTP API call leaves in an evaluation script's failure reason.
+DEFAULT_EVALUATION_RATE_LIMIT_MARKERS = [
+    "Quota exceeded",
+    "RATE_LIMIT_EXCEEDED",
+    "rateLimitExceeded",
+    "RESOURCE_EXHAUSTED",
+    "Too Many Requests",
+]
+
+
 class AccountErrorMarker(BaseModel):
     """Text in a tool's output that shows the account set failed, not the policy."""
 
@@ -84,7 +98,18 @@ DEFAULT_ACCOUNT_ERROR_MARKERS = [
 
 class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
     toolathlon_checkout: str = Field(
-        description="A Toolathlon checkout at the pinned commit whose configs/ holds the run's account set."
+        default="",
+        description="A Toolathlon checkout at the pinned commit. Empty: Gym clones the pinned commit on first use.",
+    )
+    account_set_dir: str = Field(
+        default="",
+        description="The run's account set: a folder whose files go into the task container's configs/. "
+        "Empty: the configs/ of toolathlon_checkout.",
+    )
+    github_mcp_server_binaries: dict[str, str] = Field(
+        default_factory=dict,
+        description="A GitHub MCP server binary per machine architecture of this host (platform.machine()), "
+        "replacing the checkout's, which upstream ships for x86_64 only.",
     )
     task_image: str = Field(description="The Toolathlon task image: an OCI reference, or a .sqsh file for enroot.")
     require_pinned_commit: bool = True
@@ -118,6 +143,11 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
         default_factory=lambda: list(DEFAULT_ACCOUNT_ERROR_MARKERS)
     )
     mask_account_errors: bool = True
+    evaluation_rate_limit_markers: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_EVALUATION_RATE_LIMIT_MARKERS),
+        description="Texts in a failed evaluation's reason that show an account refused the evaluation script's "
+        "own requests. The script then checked nothing, so with mask_account_errors the rollout is masked.",
+    )
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.UNSUPPORTED
 
     @field_validator("sandbox_config")
@@ -215,8 +245,9 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
 
         @asynccontextmanager
         async def lifespan(inner_app: FastAPI):
-            # Fail at startup, not on the first rollout, when the checkout is missing or at another commit.
-            self._get_checkout()
+            # Fail at startup, not on the first rollout, when the checkout or the account set is unusable.
+            # This is also where the pinned commit is cloned on first use.
+            await asyncio.to_thread(self._get_checkout)
             try:
                 async with parent_lifespan(inner_app) as value:
                     yield value
@@ -238,7 +269,10 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
     def _get_checkout(self) -> ToolathlonCheckout:
         if self._checkout is None:
             self._checkout = ToolathlonCheckout(
-                self.config.toolathlon_checkout, require_pinned_commit=self.config.require_pinned_commit
+                self.config.toolathlon_checkout or None,
+                account_set=self.config.account_set_dir or None,
+                github_mcp_server=binary_for_this_machine(self.config.github_mcp_server_binaries),
+                require_pinned_commit=self.config.require_pinned_commit,
             )
         return self._checkout
 
@@ -485,6 +519,10 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             return masked(error.kind, error.detail)
         passed = result.get("pass") is True
         details = result.get("failure") if result.get("failure") is not None else result.get("details")
+        if not passed and self.config.mask_account_errors:
+            marker = next((m for m in self.config.evaluation_rate_limit_markers if m in str(details)), None)
+            if marker is not None:
+                return masked("evaluation_rate_limited", f"the evaluation was rate limited ({marker}): {details}")
         return outcome | {
             "reward": float(passed),
             "evaluation_completed": True,

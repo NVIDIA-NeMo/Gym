@@ -253,6 +253,20 @@ async def test_a_container_lost_during_a_tool_call_ends_and_masks_the_rollout(wo
 
 
 @pytest.mark.asyncio
+async def test_an_evaluation_that_was_rate_limited_masks_the_rollout_instead_of_scoring_zero(world: World) -> None:
+    reason = "Failed to read sheet 'report': <HttpError 429 ... \"Quota exceeded for quota metric 'Read requests'\">"
+    world.evaluation = {"pass": False, "failure": reason}
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert result.mask_sample and result.failure_kind == "toolathlon_verified:evaluation_rate_limited"
+    assert "Quota exceeded" in result.failure_reason
+    world.server.config.mask_account_errors = False
+    await seed(world)
+    result = await verify(world, [message("Done.")])
+    assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+
+
+@pytest.mark.asyncio
 async def test_an_evaluation_that_cannot_run_masks_the_rollout(world: World) -> None:
     await seed(world)
     world.failing_steps["evaluate"] = ("evaluation_failed", "no evaluation result")
@@ -393,6 +407,6 @@ def test_tool_calls_reach_the_session_through_the_http_route(world: World) -> No
 def test_startup_fails_when_the_checkout_is_not_configured(world: World) -> None:
     world.server.config.toolathlon_checkout = "/nonexistent/Toolathlon"
     world.server._checkout = None
-    with pytest.raises(ValueError, match="not a configured Toolathlon checkout"):
+    with pytest.raises(ValueError, match="not a Toolathlon checkout"):
         with TestClient(world.server.setup_webserver()):
             pass

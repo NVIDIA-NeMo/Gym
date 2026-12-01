@@ -4,11 +4,11 @@ experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
 domain: agent
-description: Toolathlon-Verified (hkust-nlp/Toolathlon@9be8d8fe, 108 tasks), long-horizon tool use over real MCP
+description: Toolathlon-Verified (hkust-nlp/Toolathlon@0a14f4ef, 108 tasks), long-horizon tool use over real MCP
   servers and external accounts in a per-rollout task container; reward 1 when the task's own evaluation script
-  passes. Tasks come from the operator's Toolathlon checkout; Gym ships none.
+  passes. Tasks come from a clone of the upstream repository; Gym ships none.
 modality: text
-licensing: unknown
+licensing: MIT
 authors:
 - jonathanlli
 maintainers:

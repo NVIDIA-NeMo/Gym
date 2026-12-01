@@ -8,10 +8,11 @@ through 33 MCP servers. Each task's own evaluation script checks the resulting w
 - Scorer: [`resources_servers/toolathlon_verified`](../../resources_servers/toolathlon_verified/README.md), which
   runs each rollout in its own task container
 - Agent: `simple_agent`, 100 model calls per task
-- Source: `hkust-nlp/Toolathlon` at commit `9be8d8fe07a497b18ee61e3f2ae694e9797f39eb`
+- Source: `hkust-nlp/Toolathlon` at commit `0a14f4ef43e77f9611ad95bcd88dc5df6fc15c34`
 - Reward: 1 when the task's evaluation script passes, else 0. Headline metric: `toolathlon_verified/pass_rate`
-- License: the upstream repository has no license file, so Gym ships none of its tasks, prompts, tool
-  descriptions or code. `prepare.py` builds the rows on your machine from your own checkout.
+- License: MIT, stated by the upstream repository from the pinned commit on. Gym ships none of its tasks,
+  prompts, tool descriptions or code: it clones the pinned commit on first use, and `prepare.py` builds the rows
+  on your machine from that clone.
 
 ## Status
 
@@ -31,23 +32,30 @@ provider.
 
 | Item | Notes |
 |---|---|
-| A Toolathlon checkout at the pinned commit | Its `configs/` folder is the run's account set. Fill it in as the upstream README describes (`configs/token_key_session.py`, the Google OAuth and service-account files, `configs/global_configs.py`). |
+| An account set | A folder with the files the upstream README has you create in `configs/`: `token_key_session.py`, `global_configs.py`, the Google OAuth and service-account files, the Snowflake keys. Gym places them in the `configs/` of every task container. |
 | The Toolathlon task image | Upstream publishes `lockon0927/toolathlon-task-image:1016beta` for amd64. For the enroot provider pass a `.sqsh` file. |
 | A sandbox provider that runs that image with root in the container | Run so far: enroot with `create.remap_root: true`. |
 | Outbound internet from the task container | The MCP servers call the real services. |
 | A model endpoint with tool calling | The upstream settings are up to 65,536 output tokens per call and parallel tool calls. |
+| `git` and access to github.com on the host | For the first run only, which clones the pinned commit (about 600 MB) into `resources_servers/toolathlon_verified/.toolathlon/`. |
 
-Credentials stay in the checkout. Gym reads the folder's path from config, copies the folder into each task
-container, and never writes a credential to a rollout or a log of its own.
+Credentials stay in the account set folder. Gym reads the folder's path from config, copies the folder into each
+task container, and never writes a credential to a rollout or a log of its own.
+
+**Your own checkout.** To run a Toolathlon checkout of your own instead of Gym's clone, set `toolathlon_checkout`
+(and `TOOLATHLON_CHECKOUT` for `prepare.py`, `--checkout` for the catalog). Without an account set folder, its
+`configs/` is the account set. It must be at the pinned commit unless `require_pinned_commit: false`.
+
+**Other architectures.** Upstream ships its GitHub MCP server binary for x86_64 only. On another architecture,
+name a build for it under `toolathlon_github_mcp_server_binaries`, keyed by the host's `uname -m`; without one the
+GitHub MCP server cannot start. The task image must match the architecture as well.
 
 ## Prepare
 
 ```bash
-export TOOLATHLON_CHECKOUT=/path/to/Toolathlon
-
 # 1. Capture the tool catalog from the task image (about 5 minutes; starts one container).
 python resources_servers/toolathlon_verified/export_tool_catalog.py \
-    --checkout "$TOOLATHLON_CHECKOUT" --image /path/to/toolathlon-task-image.sqsh \
+    --account-set /path/to/account-set --image /path/to/toolathlon-task-image.sqsh \
     --sandbox-config /path/to/sandbox-provider.yaml
 
 # 2. Build the rows.
@@ -74,15 +82,18 @@ Report 73-task and 108-task results separately; they are different benchmarks.
 Put the settings in `env.yaml` (or pass them as `+key=value`):
 
 ```yaml
-toolathlon_checkout: /path/to/Toolathlon
+toolathlon_account_set: /path/to/account-set
 toolathlon_task_image: /path/to/toolathlon-task-image.sqsh
 # Optional: a directory on a filesystem shared by every run that uses this account set.
 toolathlon_account_lock_dir: /shared/toolathlon-locks
-# Needed by the Notion tasks: the checkout's rotating Notion sign-in, shared with every task container.
+# Needed by the Notion tasks: the account set's rotating Notion sign-in, shared with every task container.
 toolathlon_sandbox_config:
   provider_options:
     mounts:
-    - /path/to/Toolathlon/configs/.mcp-auth:/workspace/configs/.mcp-auth
+    - /path/to/account-set/.mcp-auth:/workspace/configs/.mcp-auth
+# Only on a host that is not x86_64: a GitHub MCP server build for it.
+# toolathlon_github_mcp_server_binaries:
+#   aarch64: /path/to/github-mcp-server
 policy_base_url: https://your-endpoint/v1
 policy_api_key: ...
 policy_model_name: your-model
@@ -118,5 +129,4 @@ the web-search key has credits, and confirm the model endpoint answers.
   not offered; see the resources server README.
 - The 35 local-service tasks need those services deployed for the task container. Gym does not deploy them.
 - There is no preflight command; the account checks above are manual.
-- `gym env publish` refuses the manifest's `licensing: unknown`, which stays until upstream states a license.
 - Nothing limits the request rate of a shared account across runs.

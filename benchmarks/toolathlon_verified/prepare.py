@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare Toolathlon-Verified rows from a Toolathlon checkout and a tool catalog.
 
-Gym ships no Toolathlon task. This script reads the tasks of the operator's checkout
-(``TOOLATHLON_CHECKOUT``, https://github.com/hkust-nlp/Toolathlon at the pinned commit) and the tool catalog
+Gym ships no Toolathlon task. This script reads the tasks of https://github.com/hkust-nlp/Toolathlon at the
+pinned commit, from Gym's clone of it or from the operator's checkout (``TOOLATHLON_CHECKOUT``), and the tool catalog
 that ``resources_servers/toolathlon_verified/export_tool_catalog.py`` captured from the task image
 (``TOOLATHLON_TOOL_CATALOG``, default ``data/tool_catalog.json``).
 
@@ -24,12 +24,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from resources_servers.toolathlon_verified.checkout import PINNED_COMMIT, TASK_COLLECTION, clone_pinned_commit
+
 
 BENCHMARK_DIR = Path(__file__).parent
 OUTPUT_FPATH = BENCHMARK_DIR / "data" / "toolathlon_verified_benchmark.jsonl"
 DEFAULT_CATALOG = BENCHMARK_DIR / "data" / "tool_catalog.json"
-TASK_COLLECTION = "finalpool"
-PINNED_COMMIT = "9be8d8fe07a497b18ee61e3f2ae694e9797f39eb"  # pragma: allowlist secret (public commit)
 EXPECTED_TASKS = 108
 # Where the task image keeps a rollout's workspace; the system prompt names it.
 AGENT_WORKSPACE = "/workspace/dumps/workspace"
@@ -157,11 +157,7 @@ def prepare(
     tasks_file: str | Path | None = None,
     include_local_service_tasks: bool | None = None,
 ) -> Path:
-    checkout = checkout or os.environ.get("TOOLATHLON_CHECKOUT")
-    if not checkout:
-        raise SystemExit(
-            "set TOOLATHLON_CHECKOUT to a Toolathlon checkout (see benchmarks/toolathlon_verified/README.md)"
-        )
+    checkout = checkout or os.environ.get("TOOLATHLON_CHECKOUT") or clone_pinned_commit()
     collection = Path(checkout).expanduser() / "tasks" / TASK_COLLECTION
     task_dirs = sorted(path.parent for path in collection.glob("*/task_config.json"))
     if len(task_dirs) != EXPECTED_TASKS:

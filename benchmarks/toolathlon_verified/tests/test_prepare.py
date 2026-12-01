@@ -8,7 +8,6 @@ import pytest
 
 from benchmarks.toolathlon_verified import prepare as prepare_module
 from benchmarks.toolathlon_verified.prepare import AGENT_WORKSPACE, PINNED_COMMIT, account_lock, prepare
-from resources_servers.toolathlon_verified.checkout import PINNED_COMMIT as SERVER_PINNED_COMMIT
 from resources_servers.toolathlon_verified.sandbox import AGENT_WORKSPACE as SERVER_AGENT_WORKSPACE
 
 
@@ -126,9 +125,6 @@ def test_a_task_list_restricts_the_rows_and_rejects_names_the_checkout_lacks(che
 def test_preparation_stops_when_an_input_is_missing_or_nothing_can_be_prepared(
     checkout, tmp_path, monkeypatch
 ) -> None:
-    monkeypatch.delenv("TOOLATHLON_CHECKOUT", raising=False)
-    with pytest.raises(SystemExit, match="TOOLATHLON_CHECKOUT"):
-        prepare(None, tmp_path / "catalog.json", tmp_path / "rows.jsonl")
     with pytest.raises(SystemExit, match="export_tool_catalog.py"):
         prepare(checkout, tmp_path / "missing.json", tmp_path / "rows.jsonl")
     unlisted = {name: "did not connect within 240s" for name in [*CATALOG["servers"], *CATALOG["errors"]]}
@@ -175,6 +171,13 @@ def test_preparing_again_removes_the_statistics_of_the_previous_rows(checkout, t
     assert (tmp_path / "other_metrics.json").exists()
 
 
-def test_the_dataset_and_the_server_agree_on_the_commit_and_the_workspace() -> None:
-    assert PINNED_COMMIT == SERVER_PINNED_COMMIT
+def test_without_a_checkout_of_the_operator_the_rows_come_from_the_clone_of_the_pinned_commit(
+    checkout, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.delenv("TOOLATHLON_CHECKOUT", raising=False)
+    monkeypatch.setattr(prepare_module, "clone_pinned_commit", lambda: checkout)
+    assert "tidy-desk" in rows(prepare(None, tmp_path / "catalog.json", tmp_path / "rows.jsonl"))
+
+
+def test_the_dataset_and_the_server_agree_on_the_workspace() -> None:
     assert AGENT_WORKSPACE == SERVER_AGENT_WORKSPACE

@@ -8,7 +8,7 @@ account set it will use: a server that cannot connect there is recorded as an er
 out of the prepared rows.
 
     python resources_servers/toolathlon_verified/export_tool_catalog.py \\
-        --checkout /path/to/Toolathlon --image /path/to/toolathlon-task-image.sqsh \\
+        --account-set /path/to/account-set --image /path/to/toolathlon-task-image.sqsh \\
         --sandbox-config nemo_gym/sandbox/providers/enroot/configs/enroot.yaml
 """
 
@@ -29,7 +29,12 @@ DEFAULT_OUTPUT = Path(__file__).parents[2] / "benchmarks" / "toolathlon_verified
 
 
 async def export(args: argparse.Namespace) -> None:
-    checkout = ToolathlonCheckout(args.checkout, require_pinned_commit=not args.allow_other_commit)
+    checkout = ToolathlonCheckout(
+        args.checkout,
+        account_set=args.account_set,
+        github_mcp_server=args.github_mcp_server,
+        require_pinned_commit=not args.allow_other_commit,
+    )
     named = OmegaConf.to_container(OmegaConf.load(args.sandbox_config), resolve=True)
     provider_config = resolve_provider_config(args.sandbox_provider, named)
     scratch = new_scratch_dir()
@@ -57,7 +62,9 @@ async def export(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--checkout", required=True)
+    parser.add_argument("--account-set", help="The folder of the account set. Default: the checkout's configs/.")
+    parser.add_argument("--checkout", help="Your own Toolathlon checkout. Default: a clone of the pinned commit.")
+    parser.add_argument("--github-mcp-server", help="A GitHub MCP server binary for this host's architecture.")
     parser.add_argument("--image", required=True)
     parser.add_argument("--sandbox-config", required=True, help="A Gym sandbox provider config file.")
     parser.add_argument("--sandbox-provider", default="sandbox", help="The provider block's name in that file.")

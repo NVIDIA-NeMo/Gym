@@ -6,9 +6,17 @@ toolathlon_verified_resources_server:
       verified: false
       description: Toolathlon-Verified multi-step tool use over real MCP servers and accounts, graded by each task's own evaluation script in its task container
       value: Evaluate long-horizon tool use across 33 MCP servers with state checks on files and external accounts
-      # A Toolathlon checkout (https://github.com/hkust-nlp/Toolathlon at the pinned commit) whose configs/ holds
-      # the account set of this run. Every rollout copies it into its task container.
+      # The account set of this run: a folder with the files the Toolathlon README has you create in configs/
+      # (token_key_session.py, global_configs.py, the Google and Snowflake key files). Every rollout copies it
+      # into its task container.
+      account_set_dir: ${oc.select:toolathlon_account_set,''}
+      # Optional: your own Toolathlon checkout at the pinned commit. Left empty, Gym clones
+      # https://github.com/hkust-nlp/Toolathlon at that commit on first use. Without account_set_dir, the
+      # checkout's configs/ is the account set.
       toolathlon_checkout: ${oc.select:toolathlon_checkout,''}
+      # Optional: a GitHub MCP server binary per machine architecture of this host, for example
+      # {aarch64: /path/to/github-mcp-server}. Upstream ships an x86_64 binary, which is used otherwise.
+      github_mcp_server_binaries: ${oc.select:toolathlon_github_mcp_server_binaries,{}}
       # The Toolathlon task image: an OCI reference, or a .sqsh file for the enroot provider.
       task_image: ${oc.select:toolathlon_task_image,''}
       sandbox_provider: ${oc.select:toolathlon_sandbox_provider,sandbox}

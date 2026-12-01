@@ -4,8 +4,9 @@ Runs [Toolathlon](https://github.com/hkust-nlp/Toolathlon) tasks: long-horizon t
 local files and external accounts (Google, GitHub, Notion, and others). Each rollout gets its own task container,
 and the task's own evaluation script decides the reward by checking the workspace and the accounts.
 
-Gym ships no Toolathlon task, harness code or credential. The operator supplies a Toolathlon checkout and the
-Toolathlon task image; this server drives them. See
+Gym ships no Toolathlon task, harness code or credential. The server clones Toolathlon at the pinned commit on
+first use, or reads a checkout the operator names; the operator supplies the account set and the Toolathlon task
+image. See
 [`benchmarks/toolathlon_verified/README.md`](../../benchmarks/toolathlon_verified/README.md) for setup and run
 commands.
 
@@ -17,7 +18,7 @@ place of its host loop.
 | Step | Where | What happens |
 |---|---|---|
 | Seed | resources server | Takes the task's account lock and a sandbox slot, then starts a sandbox from the task image. |
-| Copy | task container | Receives the checkout's harness code, its `configs/` (the account set) and the task folder. |
+| Copy | task container | Receives the checkout's harness code, the account set as its `configs/`, and the task folder. |
 | Preprocess | task container | The checkout's `scripts.decoupled.container_preprocess` builds the workspace and resets the task's external state. |
 | Hide grading files | task container, then host | The task's preprocess, evaluation and ground-truth files are packed, downloaded to a private host folder and deleted from the container. |
 | Tool bridge | task container | `sandbox_scripts/bridge.py` connects the task's MCP servers and serves their tools, and the task's local tools, on a Unix socket. |
@@ -67,6 +68,7 @@ agent ended the task itself: its last reply called no tool, or called `local_cla
 | The container stopped answering during a tool call | 0 | true | `toolathlon_verified:sandbox_unreachable` |
 | A tool output showed the account set failing | 0 | true | `toolathlon_verified:google_oauth_expired`, `search_credits_exhausted`, `github_rate_limited` |
 | The evaluation could not run or left no result | 0 | true | `toolathlon_verified:evaluation_failed` |
+| The evaluation failed because an account rate-limited the evaluation script's own requests | 0 | true | `toolathlon_verified:evaluation_rate_limited` |
 | No session at verify | 0 | true | `session_lost` |
 
 A rollout that is going to be masked ends at its next tool call, so it spends at most one more model call.
@@ -74,6 +76,12 @@ A rollout that is going to be masked ends at its next tool call, so it spends at
 Account failures are recognised by `account_error_markers`: a text and the prefix of the tools whose output is
 searched for it. The defaults are the three failures seen in practice. Set `mask_account_errors: false` to score
 such rollouts anyway; `account_errors` in the verify response still lists them.
+
+An evaluation script reads the accounts too. Several rollouts graded at once on one Google account can exceed its
+per-minute read quota, and the upstream retry (3 tries, 5 s apart) ends inside that window, so the script fails
+without having checked anything. A failed evaluation whose reason contains one of `evaluation_rate_limit_markers`
+is masked as `evaluation_rate_limited`. Lower `max_active_sandboxes`, or the number of runs on the account set,
+when these appear.
 
 The aggregate metrics are `toolathlon_verified/pass_rate`, `scored_rollouts`, `ran_out_of_steps` and
 `ran_out_of_time`, all over unmasked rollouts. Gym reports the masked ones as `coverage/masked_rollouts`; their
@@ -90,7 +98,7 @@ own limits (`setup_timeout_s`, `preprocess_timeout_s`, `bridge_ready_timeout_s`,
 
 ## Account sets and concurrency
 
-The checkout's `configs/` folder is one account set. Many tasks create fixed names in those accounts, and the
+The files in `configs/` are one account set (`account_set_dir`, or the `configs/` of your own checkout). Many tasks create fixed names in those accounts, and the
 task's preprocess deletes and recreates them, so two rollouts of such a task on one account set corrupt each
 other and are scored as model failures.
 
@@ -100,14 +108,16 @@ other and are scored as model failures.
 - With `account_lock_dir` set to a directory on a shared filesystem, they also never overlap across runs that
   use the same directory. A lock is a folder there; a holder that died is taken over after
   `account_lock_stale_after_s`.
-- `max_active_sandboxes` bounds the containers of one server. Each holds several GB of disk and memory.
+- `max_active_sandboxes` bounds the containers of one server. Each holds several GB of disk and memory and
+  several thousand open files; a host with a low system-wide limit (`fs.file-max`) fails to start containers
+  (`sandbox_start_failed`) well before it runs out of memory.
 
 The account lock does not limit the request rate of an account. GitHub's secondary rate limit counts all content
 creation by one account, across tasks and runs; reduce the number of concurrent runs when rows masked as
 `github_rate_limited` or `preprocess_failed` appear.
 
-**Notion sign-in.** The Notion tasks' preprocess signs in through `configs/.mcp-auth` in the checkout. Its refresh
-token changes on every use, so a copy would go stale and would invalidate the checkout's own. The folder is
+**Notion sign-in.** The Notion tasks' preprocess signs in through `.mcp-auth` in the account set. Its refresh
+token changes on every use, so a copy would go stale and would invalidate the account set's own. The folder is
 therefore never copied: bind-mount it at `/workspace/configs/.mcp-auth` in every task container with the sandbox
 provider's own mount option, for example `sandbox_config.provider_options.mounts` on the enroot provider.
 Without the mount, the preprocess of a Notion task waits for a sign-in until `preprocess_timeout_s` and the rollout
@@ -125,7 +135,7 @@ the host while the agent runs. This server adds no network policy: the tasks nee
 |---|---|
 | `app.py` | Session lifecycle, tool route, verify, metrics. |
 | `sandbox.py` | The steps run in one task container. |
-| `checkout.py` | Validates the Toolathlon checkout and packs what a container needs. |
+| `checkout.py` | Clones the pinned commit, validates the checkout and the account set, and packs what a container needs. |
 | `account_lock.py` | The shared-directory lock. |
 | `trajectory.py` | Turns a Gym response into the checkout's trajectory log and agent status. |
 | `export_tool_catalog.py` | Captures the tool catalog the dataset is built from. |
