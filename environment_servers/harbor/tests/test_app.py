@@ -32,7 +32,7 @@ from environment_servers.harbor.app import (
     HarborEpisodeRequest,
     _split_request_sampling,
 )
-from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
+from environment_servers.harbor.sandboxes import HELD_CREATE_MARGIN_S, SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
     COMPOSE_YAML,
     IMAGE_CONFIGS,
@@ -4752,8 +4752,6 @@ class TestSeedGuards:
         test.sh. The retry starts only when the task deadline holds the longer of that hold and test.sh after the
         ready deadline, and never on a provider that gives the hold no bound, so it cannot run into the task
         deadline instead of masking the row."""
-        from environment_servers.harbor.sandboxes import HELD_CREATE_MARGIN_S
-
         server, task, _, _ = self.separate_with_verifier_starts(tmp_path, monkeypatch)
         settings = task.config.verifier
         ready = server.config.sandbox_ready_timeout_s  # SEED_CREATE_GRACE_S is 0 here
@@ -4796,12 +4794,74 @@ class TestSeedGuards:
         )
         assert server._post_seed_budget_s(task) == base + 960.0
         # Without enforced task timeouts there is no task deadline to protect, and the budget only meets
-        # default_episode_timeout_seconds: nothing is reserved, so a task that fits it is not refused.
+        # default_episode_timeout_seconds: only the ready timeout is reserved, so a task that fits it is not refused.
         server.config.enforce_task_timeouts = False
-        assert server._post_seed_budget_s(task) == base
+        assert server._post_seed_budget_s(task) == base - HELD_CREATE_MARGIN_S  # SEED_CREATE_GRACE_S is 0 here
         server.config.enforce_task_timeouts = True
         docker["create"]["start_timeout_s"] = None
         assert server._post_seed_budget_s(task) == base
+
+    async def test_a_first_verifier_create_held_past_the_ready_grace_ends_masked_before_the_task_deadline(
+        self, tmp_path, monkeypatch
+    ):
+        """The ready deadline cancels a verifier create only after the create grace, and Docker may then keep that
+        create running for its declared hold. With the agent's allowance used up, a create admitted just before that
+        cancellation and released near the hold's bound still ends the completed rollout masked, as a provider
+        failure, rather than at the task deadline: the budget reserves the grace and the unwind margin as well as
+        the hold."""
+        toml = (
+            'schema_version = "1.4"\n\n[verifier]\ntimeout_sec = 0.1\nenvironment_mode = "separate"\n\n'
+            '[verifier.environment]\ndocker_image = "org/verifier:1"\n\n[agent]\ntimeout_sec = 0.5\n\n'
+            '[environment]\ndocker_image = "org/agent:1"\ncpus = 1\n'
+        )
+        server, task, _, _ = make_server(
+            tmp_path,
+            monkeypatch,
+            AgentSandbox(),
+            toml=toml,
+            sandbox_ready_timeout_s=0.05,
+            harness_setup_allowance_s=0,
+            verifier_grace_s=0.05,
+        )
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.SEED_CREATE_GRACE_S", 0.4)
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.HELD_CREATE_MARGIN_S", 0.3)
+        # Docker may hold a cancelled create for its docker run (0.2 s), then an inspect and a removal (0.05 s each).
+        docker = {"create": {"start_timeout_s": 0.2}, "exec": {"default_timeout_s": 0.05}}
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"docker": docker}}
+        )
+        assert server._cancelled_create_hold_s(task) == pytest.approx(0.3)
+        held: list[str] = []
+
+        class HeldCreate:
+            """Never ready; once cancelled, it keeps running for most of Docker's declared hold."""
+
+            def __init__(self, provider_config):
+                pass
+
+            async def start(self, spec):
+                try:
+                    await asyncio.get_running_loop().create_future()
+                except asyncio.CancelledError:
+                    held.append("cancelled")
+                    await asyncio.sleep(0.27)
+                    raise
+
+            async def stop(self):
+                held.append("stopped")
+
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.AsyncSandbox", HeldCreate)
+        # The harness takes most of its own allowance (setup 0 plus the agent's 0.5 s).
+        server.server_client.turn_hooks.append(lambda: asyncio.sleep(0.4))
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.mask_sample is True and result.failure_kind == "provider_unavailable", result.failure_reason
+        assert "HarborSeedTimeoutError: the sandbox was not ready within 0.45s" in result.failure_reason
+        # One attempt, held and then released: the deadline left no room for a retry.
+        assert held == ["cancelled", "stopped"] and not server._sandboxes
 
     async def test_separate_verifier_is_not_retried_when_the_deadline_cannot_hold_dockers_cancelled_create(
         self, tmp_path, monkeypatch
@@ -5271,8 +5331,9 @@ class TestGeneralization:
             return verifier
 
         monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
-        # Agent and verifier limits, the hook's own limit with the exec grace, and a separate verifier's start.
-        separate_start = 0.01 if mode == "separate" else 0
+        # Agent and verifier limits, the hook's own limit with the exec grace, and a separate verifier's start: its
+        # ready timeout with the create grace and the unwind margin (the provider declares no hold).
+        separate_start = 0.01 + SEED_CREATE_GRACE_S + HELD_CREATE_MARGIN_S if mode == "separate" else 0
         assert server._post_seed_budget_s(task) == pytest.approx(0.1 + 1 + COLLECT_HOOK_GRACE_S + separate_start)
 
         response = await run_episode(server, task)
@@ -5760,11 +5821,10 @@ class TestGeneralization:
         assert server._separate_verifier(task)
         # Module helpers follow the forced mode: the verifier runs in the task's own image.
         assert _verifier_image(task, True) == task.image == "ubuntu:24.04" and _verifier_image(task) is None
-        # The budget and the sandbox lifetime count the second sandbox start.
+        # The budget and the sandbox lifetime count the second sandbox start, with its create grace and margin.
         plain_server, plain_task, _, _ = make_server(tmp_path / "plain", monkeypatch, toml=with_artifacts)
-        assert (
-            server._task_budget_s(task)
-            == plain_server._task_budget_s(plain_task) + server.config.sandbox_ready_timeout_s
+        assert server._task_budget_s(task) == plain_server._task_budget_s(plain_task) + (
+            server.config.sandbox_ready_timeout_s + SEED_CREATE_GRACE_S + HELD_CREATE_MARGIN_S
         )
         # A task without artifacts keeps Harbor's shared mode.
         _, bare, _, _ = make_server(tmp_path / "bare", monkeypatch, separate_verifier_for_artifacts=True)

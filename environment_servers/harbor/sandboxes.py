@@ -937,6 +937,22 @@ class HarborSandboxMixin:
         need = self.config.sandbox_ready_timeout_s + SEED_CREATE_GRACE_S + after_ready
         return session.deadline - asyncio.get_running_loop().time() >= need
 
+    def _verifier_create_allowance_s(self, task: HarborTask) -> float:
+        """What the task budget reserves for the first create of a separate verifier of ``task`` (a turn's verifier
+        view for a step, whose provider GPU routing may make differ from the task's). With enforced task timeouts:
+        the whole of what that create may take before the row is masked, as :meth:`_verifier_retry_fits` counts it
+        for a retry: the ready deadline with the create grace (:meth:`_within_ready_deadline`), then the time its
+        provider may keep the create running after that deadline cancelled it (``cancelled_create_hold_s``) and the
+        unwind margin, so a held first create ends masked before the task deadline rather than at it. A provider
+        whose hold has no bound gets only the finite part, since the hold cannot be reserved; its verifier creates
+        are never retried. Without enforcement only the ready timeout: no task deadline exists to protect, and the
+        budget is only compared with ``default_episode_timeout_seconds``."""
+        ready = self.config.sandbox_ready_timeout_s
+        if not self.config.enforce_task_timeouts:
+            return ready
+        hold = self._cancelled_create_hold_s(task) or 0.0
+        return ready + SEED_CREATE_GRACE_S + hold + HELD_CREATE_MARGIN_S
+
     def _cancelled_create_hold_s(self, task: HarborTask) -> float | None:
         """How long the provider of ``task``'s sandboxes may keep a cancelled create running, from its deployment
         config (``SandboxCapabilities.cancelled_create_hold_s``)."""
