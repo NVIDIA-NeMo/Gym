@@ -2303,10 +2303,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         if _serves_reasoning_apart(request):
             # The client replays a reasoning field, not inline tags: leave the engine's reasoning apart, on every
             # choice, under the one key the reply is documented to carry.
+            continued = bool(body_dict.get("continue_final_message", False))
             for served_choice in chat_completion_dict["choices"]:
                 served_message = served_choice["message"]
                 engine_reasoning = served_message.pop("reasoning", None)
-                if engine_reasoning and not served_message.get("reasoning_content"):
+                if continued:
+                    # The engine reports the text that continues an assistant message as reasoning (see the
+                    # inline branch below): it is the visible answer, so it is served as `content`.
+                    continuation = served_message.pop("reasoning_content", None) or engine_reasoning
+                    if continuation:
+                        served_message["content"] = continuation + (served_message.get("content") or "")
+                elif engine_reasoning and not served_message.get("reasoning_content"):
                     served_message["reasoning_content"] = engine_reasoning
         elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above

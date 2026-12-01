@@ -11004,16 +11004,67 @@ class TestSeparateReasoningInChatReplies:
         assert [choice["message"]["content"] for choice in choices] == ["Reading it now.", "Second answer."]
         assert all("reasoning" not in choice["message"] for choice in choices)
 
-    def test_prefill_continuation_keeps_the_reasoning_apart(self) -> None:
+    PREFILL_REQUEST = {
+        "model": "served-model",
+        "messages": [*CHAT_REQUEST["messages"], {"role": "assistant", "content": "Reading"}],
+    }
+    # The three ways a request ends up continuing its final assistant message.
+    CONTINUATION_SETTINGS = {
+        "config_flag": ({"continue_final_assistant_message": True}, {}),
+        "config_extra_body": ({"extra_body": {"continue_final_message": True, "add_generation_prompt": False}}, {}),
+        "request_metadata": (
+            {},
+            {"metadata": {"extra_body": json.dumps({"continue_final_message": True, "add_generation_prompt": False})}},
+        ),
+    }
+
+    @mark.parametrize("enabled_by", list(CONTINUATION_SETTINGS))
+    @mark.parametrize("reasoning_key", ["reasoning_content", "reasoning"])
+    @mark.parametrize("stream", [False, True])
+    def test_prefill_continuation_is_served_as_visible_text(
+        self, enabled_by: str, reasoning_key: str, stream: bool
+    ) -> None:
+        # With a trailing assistant prefix the engine reports the text that continues it as reasoning, with no
+        # content. It is the answer, not reasoning.
+        overrides, request_fields = self.CONTINUATION_SETTINGS[enabled_by]
+        engine_message = {"role": "assistant", "content": None, reasoning_key: " it now."}
+        client, engine = self._client(engine_message, separate_reasoning_in_chat_replies=True, **overrides)
+        response = client.post(
+            "/v1/chat/completions", json={**self.PREFILL_REQUEST, **request_fields, "stream": stream}
+        )
+        assert response.status_code == 200
+        assert engine.create_chat_completion.await_args.kwargs["continue_final_message"] is True
+        if stream:
+            deltas = [
+                json.loads(line[len("data: ") :])["choices"][0]["delta"]
+                for line in response.text.splitlines()
+                if line.startswith("data: {")
+            ]
+            assert [delta["content"] for delta in deltas if delta.get("content")] == [" it now."]
+            assert not any(delta.get("reasoning_content") or delta.get("reasoning") for delta in deltas)
+        else:
+            message = response.json()["choices"][0]["message"]
+            assert message["content"] == " it now."
+            assert not message.get("reasoning_content")
+            assert "reasoning" not in message
+
+    def test_prefill_continuation_joins_the_engine_split_and_keeps_tool_calls(self) -> None:
+        engine_message = {**self._message(content=" now."), "reasoning_content": " it"}
+        client, _ = self._client(
+            engine_message, separate_reasoning_in_chat_replies=True, continue_final_assistant_message=True
+        )
+        message = client.post("/v1/chat/completions", json=self.PREFILL_REQUEST).json()["choices"][0]["message"]
+        assert message["content"] == " it now."
+        assert not message.get("reasoning_content")
+        assert message["tool_calls"][0]["function"] == self.TOOL_CALL["function"]
+
+    def test_new_turn_reasoning_stays_apart_when_continuation_is_configured(self) -> None:
+        # The request does not end on an assistant message, so nothing is continued.
         client, engine = self._client(
             self._message(), separate_reasoning_in_chat_replies=True, continue_final_assistant_message=True
         )
-        request = {
-            "model": "served-model",
-            "messages": [*self.CHAT_REQUEST["messages"], {"role": "assistant", "content": "Reading"}],
-        }
-        message = client.post("/v1/chat/completions", json=request).json()["choices"][0]["message"]
-        assert engine.create_chat_completion.await_args.kwargs["continue_final_message"] is True
+        message = client.post("/v1/chat/completions", json=self.CHAT_REQUEST).json()["choices"][0]["message"]
+        assert "continue_final_message" not in engine.create_chat_completion.await_args.kwargs
         assert (message["reasoning_content"], message["content"]) == (self.REASONING, "Reading it now.")
 
     def test_streamed_reply_carries_reasoning_in_its_own_delta(self) -> None:
