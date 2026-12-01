@@ -3698,6 +3698,40 @@ def test_a_rendered_output_root_is_the_same_path_after_the_shell_and_hydra(root)
     assert str(output_root_from_overrides([token])) == root
 
 
+def test_an_inspect_target_runs_without_a_harness_and_keeps_its_rows_in_the_job_directory(tmp_path):
+    """An Inspect target goes to `gym eval run` alone, and its output root is the `inspect` setting the Inspect path
+    reads, in the job directory: the Harbor setting would be ignored and the rows would land in the fresh checkout."""
+    from nemo_gym.data.tasks.inspect.prepare import settings_from_overrides
+
+    script = _render_target(
+        tmp_path,
+        target="inspect:inspect_evals/bbq",
+        prepare={},
+        run={"inspect": {"worker_location": "host", "limit": 8}},
+        resumable=True,
+    )
+    root = tmp_path / "jobs" / "x" / "bmb" / "artifacts" / "inspect"
+
+    assert "gym eval prepare" not in script
+    assert "--agent" not in script and "--sandbox" not in script and "harbor_output_root" not in script
+    run = _gym_cmd(script)
+    assert run[:6] == ["GYM_CMD=(", "gym", "eval", "run", "inspect:inspect_evals/bbq", f"+inspect.output_root={root}"]
+    assert run[6].startswith("+output_jsonl_fpath=")
+    assert "+resume_from_cache=True" in run
+    assert settings_from_overrides(run[5:]) == {"output_root": str(root), "worker_location": "host", "limit": 8}
+
+
+@pytest.mark.parametrize("root", ["/jobs/a b/artifacts/inspect", "/jobs/(x) 'y'/inspect", "/jobs/a=b,c/inspect"])
+def test_a_rendered_inspect_output_root_is_the_same_path_after_the_shell_and_hydra(root):
+    from nemo_gym.data.tasks.inspect.prepare import settings_from_overrides
+    from nemo_gym.orchestration.executors.utils import render_target_args
+
+    words = shlex.split(" ".join(render_target_args("inspect:pkg/task", agent=None, sandbox=None, output_root=root)))
+
+    assert words[0] == "inspect:pkg/task"
+    assert settings_from_overrides(words[1:])["output_root"] == root
+
+
 def test_a_benchmark_without_a_target_renders_no_target_arguments(tmp_path):
     script = _render_target(tmp_path)
 
@@ -3722,6 +3756,17 @@ def test_a_benchmark_without_a_target_renders_no_target_arguments(tmp_path):
             {"target": "/data/bmb", "agent": "opencode_agent", "run": {"only_tasks": "a", "skip_unloadable": True}},
             "`only_tasks`, `skip_unloadable`",
         ),
+        ({"target": "inspect:inspect_evals/bbq", "agent": "opencode_agent"}, "with an Inspect `target`"),
+        ({"target": "inspect:inspect_evals/bbq", "sandbox": "opensandbox"}, "with an Inspect `target`"),
+        (
+            {"target": "inspect:inspect_evals/bbq", "run": {"inspect": {"output_root": "/scratch"}}},
+            "`inspect.output_root` under `run`",
+        ),
+        (
+            {"target": "inspect:inspect_evals/bbq", "run": {"inspect.output_root": "/scratch"}},
+            "`inspect.output_root` under `run`",
+        ),
+        ({"target": "inspect:inspect_evals/bbq", "run": {"exclude_tasks": "bad-*"}}, "`exclude_tasks`"),
     ],
 )
 def test_a_task_target_needs_an_agent_and_not_a_command(tmp_path, benchmark, message):
