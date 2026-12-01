@@ -9,6 +9,17 @@ modality: audio
 licensing: CC-BY-SA-4.0
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- pzelasko
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/speech_and_audio_understanding
+domains:
+- language_linguistics
+primary_metric: cpcer
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
