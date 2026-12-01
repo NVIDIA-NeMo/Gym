@@ -54,44 +54,10 @@ Assertions run in a child process the same way (`assertion_harness/`): the candi
 before the last statement fails. Tests are compiled with `optimize=0`, so assertions remain active even when
 the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the harness's codes (`-1` compile, `-2` assertion, `-3` time, `-4` runtime).
 
-### Where it runs
-The shipped pairing (`code_gen_environment_server`) sets `sandbox_provider` and `sandbox_config`, which say how the
-Environment Server starts a sandbox group. Where each part runs is fixed per task; the rules are in
-[Where it runs](../../environment_servers/single_agent_turn/README.md#where-it-runs).
-
-| Agent | Verifier | Why |
-|---|---|---|
-| Agent Server process | `separate` | No tools; the verifier runs the candidate's code (unit tests) in a group of its own. |
-
-The Verifier column is code_gen's `verifier_mode`, set in its code. With a CLI harness the Agent column is
-`attempt group`, which starts with `sandbox_config.network`: `code_gen.yaml` ships `no_network`, so such a pairing sets
-`network: model_only` with `model_server` and a model server address the sandbox reaches. That group also starts from
-the image code_gen declares.
-
-Right before `/verify`, the Environment Server starts the verifier's group from `sandbox_config`, with the image
-code_gen declares at seed (its own `sandbox_config.image`, so `CODE_GEN_SANDBOX_IMAGE`) and no network. code_gen
-borrows it from the `ng_sandbox_access` field of the `/verify` body, uploads the runner and harness into a fresh
-directory, runs them, and releases its client; the Environment Server stops the group.
-
-- The provider must apply `no_network` and lend sandboxes: Docker and OpenSandbox do. Enroot does not, so every
-  attempt on it is refused at seed.
-- The pairing's `sandbox_config.resources` sets the verifier group's limits, and code_gen's own
-  `sandbox_config.resources` the thread caps of a grade in it; change both together.
-- `num_processes` caps only the sandboxes code_gen starts itself. The Environment Server starts one verifier group per
-  attempt that reaches `/verify`, bounded only by its `max_concurrent_episodes`, which `code_gen.yaml` leaves unset.
-- A caller that lends no sandbox to `/verify`, such as a re-verification, gets a fresh sandbox from code_gen's own
-  `sandbox_provider` and `sandbox_config`, as before. A sandbox that cannot be borrowed or runs no tests masks the
-  sample as below; the tests never run on the server's host.
-- A `single_agent_turn` pairing of code_gen without `sandbox_provider` fails every attempt at seed, since nothing
-  falls back to the host.
-- The LiveCodeBench benchmark configs (`benchmarks/livecodebench*/`) define their own Environment Server blocks with
-  `_inherit_from: code_gen_environment_server`, so they run the same way, and an override on
-  `code_gen_environment_server` reaches them too.
-
 ### Running unit tests in a sandbox
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
 and a runtime image before starting the server. Both `sandbox_provider` and `sandbox_config.image`
-are required; the verifier's group in the pairing starts from the same image (see [Where it runs](#where-it-runs)).
+are required; the verifier's group in the shipped pairing starts from the same image.
 `num_processes` caps the sandboxes code_gen starts itself.
 
 **Migration from Ray:** the Ray execution backend and dependency have been removed. Existing

@@ -74,10 +74,10 @@ code_gen_environment_server:
       agent_server:
         type: responses_api_agents
         name: code_gen_simple_agent
-      # Where each part runs is fixed per task (see the README). The task has no tools and Simple Agent runs its loop
-      # in its own process, so the agent borrows no group. code_gen's verifier_mode is separate: right before /verify
-      # this server starts a group from sandbox_config, with the image and working directory code_gen declares (its
-      # own sandbox_config.image) and no network; code_gen runs the unit tests in it, and this server stops it.
+      # The task has no tools and Simple Agent runs its loop in its own process, so the agent borrows no group.
+      # code_gen's verifier_mode is separate: right before /verify this server starts a group from sandbox_config,
+      # with the image and working directory code_gen declares (its own sandbox_config.image) and no network;
+      # code_gen runs the unit tests in it, and this server stops it.
       sandbox_provider: sandbox
       sandbox_config:
         # The rule of a group an agent borrows; Simple Agent borrows none here, and a separate verifier's group always
