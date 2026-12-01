@@ -500,7 +500,7 @@ class TestLoader:
 
 @requires_fakesnow
 def test_stand_in_frees_each_result_once_read(snowflake_env):
-    # fakesnow caches every completed query's result (for RESULT_SCAN) and never frees it. The grader reads each result
+    # fakesnow caches every completed query's result (for RESULT_SCAN) and never frees it. The verifier reads each result
     # once, so it drops that entry and memory stays flat; another connection's unread result is left alone.
     from resources_servers.bird_sql.eval_utils import execute_snowflake
 
@@ -680,8 +680,8 @@ class TestAccountLoader:
         assert conn.written == {}
 
 
-class _FakeGraderConnection(_FakeAdminConnection):
-    """The grader's connection at startup: ``loaded`` as recorded, and ``columns`` as its role can see them."""
+class _FakeVerifierConnection(_FakeAdminConnection):
+    """The verifier's connection at startup: ``loaded`` as recorded, and ``columns`` as its role can see them."""
 
     def __init__(self, loaded, columns):
         super().__init__(loaded=loaded)
@@ -698,14 +698,14 @@ class _FakeGraderConnection(_FakeAdminConnection):
 @pytest.mark.parametrize("visible", ["all", "some", "none"])
 def test_account_check_refuses_tables_its_role_cannot_read(snowflake_env, monkeypatch, visible):
     # A table missing its grant would refuse every model query on it as an unknown table and score it 0, so startup
-    # names every table of the SQLite file that the grader's role can't see.
+    # names every table of the SQLite file that the verifier's role can't see.
     import snowflake.connector
 
     from resources_servers.bird_sql.setup_bird_snowflake import check_bird_snowflake_account
 
     every = [(DB_ID, "t", "x"), (DB_ID, "big", "x")] + [(DB_ID, "Mixed Case", c) for c in ("Col Name", "n", "r")]
     columns = {"all": every, "some": every[:1], "none": [("other_db", "t", "x")]}[visible]
-    conn = _FakeGraderConnection(loaded={DB_ID: 1}, columns=columns)
+    conn = _FakeVerifierConnection(loaded={DB_ID: 1}, columns=columns)
     monkeypatch.setattr(snowflake.connector, "connect", lambda **kw: conn)
     if visible == "all":
         assert set(check_bird_snowflake_account(snowflake_env.dev_dir, "bird_ro", 30).tables[DB_ID]) == {
@@ -798,7 +798,7 @@ class TestExecuteAndCompareSnowflake:
 
     @pytest.mark.asyncio
     async def test_a_result_python_cannot_hold_is_a_pred_error(self, snowflake_env):
-        # The stand-in returns 'infinity', which has no Python date: the query's fault, not the grader's.
+        # The stand-in returns 'infinity', which has no Python date: the query's fault, not the verifier's.
         match, _gold, pred, err = await self._compare(snowflake_env, "SELECT 1", "SELECT 'infinity'::date")
         assert (match, pred, err) == (False, None, "pred_sql_error")
 
@@ -901,7 +901,7 @@ class TestExecuteAndCompareSnowflake:
 
     @pytest.mark.asyncio
     async def test_a_broken_stand_in_is_not_scored_as_a_pred_error(self, snowflake_env, tmp_path, monkeypatch):
-        # A grader failure must not look like the model's mistake: it raises, and verify() masks the row as a
+        # A verifier failure must not look like the model's mistake: it raises, and verify() masks the row as a
         # verifier error (unknown_error) instead of scoring it. Here the stand-in hands out a closed connection.
         from resources_servers.bird_sql.setup_bird_snowflake import LocalSnowflake
 

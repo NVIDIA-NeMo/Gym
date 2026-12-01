@@ -42,7 +42,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -63,7 +63,7 @@ from resources_servers.bird_sql.setup_bird_snowflake import (
 
 
 _TIMEOUT_S = 30.0
-Engine = Union[LocalSnowflake, AccountSnowflake]
+Engine = LocalSnowflake | AccountSnowflake
 
 # Why a fixed gold doesn't match, and what real Snowflake does with the same query (measured on dev on an account,
 # 2026-11-19). ``stand_in`` classes are the stand-in's own errors: a correct Snowflake answer fails there.
@@ -106,10 +106,10 @@ def error_class(error: str) -> str:
     return next((name for name, pattern in _ERROR_PATTERNS if re.search(pattern, error)), "other_error")
 
 
-def mismatch_class(gold_sql: str, gold: List[tuple], pred: List[tuple]) -> str:
+def mismatch_class(gold_sql: str, gold: list[tuple], pred: list[tuple]) -> str:
     """The likely ``FAILURE_CLASSES`` key for a result mismatch, from the rows and the SQLite gold's text."""
 
-    def rounded(rows: List[tuple]) -> List[tuple]:
+    def rounded(rows: list[tuple]) -> list[tuple]:
         return [tuple(round(v, 4) if isinstance(v, float) else v for v in row) for row in rows]
 
     if result_sets_match(rounded(gold), rounded(pred)):
@@ -124,7 +124,7 @@ def mismatch_class(gold_sql: str, gold: List[tuple], pred: List[tuple]) -> str:
     return "other_mismatch"
 
 
-def catalog_names(tables: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+def catalog_names(tables: dict[str, Any]) -> dict[str, dict[str, str]]:
     """``{"table"|"column": {lower-case name: catalog spelling}}`` for one schema of the stand-in.
 
     Tables and columns are kept apart: a table and a column can share a name in different case (``tags`` vs
@@ -136,7 +136,7 @@ def catalog_names(tables: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     }
 
 
-def fix_for_snowflake(tree: exp.Expression, names: Dict[str, Dict[str, str]]) -> Dict[str, int]:
+def fix_for_snowflake(tree: exp.Expression, names: dict[str, dict[str, str]]) -> dict[str, int]:
     """Apply the two mechanical fixes (see module docstring) in place; return how often each fired."""
     counts = Counter()
     aliases = {
@@ -163,7 +163,7 @@ def fix_for_snowflake(tree: exp.Expression, names: Dict[str, Dict[str, str]]) ->
     return dict(counts)
 
 
-def _run_unguarded(sf: Engine, db_id: str, query: str, connections: list) -> Tuple[Optional[list], str]:
+def _run_unguarded(sf: Engine, db_id: str, query: str, connections: list) -> tuple[list | None, str]:
     """Run ``query`` on the stand-in without ``snowflake_rejection``; return ``(rows, "")`` or ``(None, error)``."""
     conn = sf.connect(db_id)
     connections.append(conn)
@@ -177,7 +177,7 @@ def _run_unguarded(sf: Engine, db_id: str, query: str, connections: list) -> Tup
         conn.close()
 
 
-async def _unguarded(sf: Engine, db_id: str, query: str, sem: asyncio.Semaphore) -> Tuple[Optional[list], str]:
+async def _unguarded(sf: Engine, db_id: str, query: str, sem: asyncio.Semaphore) -> tuple[list | None, str]:
     async with sem:
         connections: list = []
         try:
@@ -191,8 +191,8 @@ async def _unguarded(sf: Engine, db_id: str, query: str, sem: asyncio.Semaphore)
 
 
 async def _grade(
-    entry: Dict[str, Any], query: str, sf: Engine, db_path: Path, sem: asyncio.Semaphore
-) -> Dict[str, Any]:
+    entry: dict[str, Any], query: str, sf: Engine, db_path: Path, sem: asyncio.Semaphore
+) -> dict[str, Any]:
     db_id = entry["db_id"]
     match, gold, pred, err = await execute_and_compare_snowflake(
         db_path, sf, db_id, entry["SQL"], query, sem, timeout_s=_TIMEOUT_S
@@ -226,7 +226,7 @@ async def _grade(
     }
 
 
-async def _check_one(entry: Dict[str, Any], sf: Engine, databases_dir: Path, sem: asyncio.Semaphore) -> Dict[str, Any]:
+async def _check_one(entry: dict[str, Any], sf: Engine, databases_dir: Path, sem: asyncio.Semaphore) -> dict[str, Any]:
     result = {"id": entry["id"], "db_id": entry["db_id"], "difficulty": entry.get("difficulty"), "gold": entry["SQL"]}
     db_path = databases_dir / entry["db_id"] / f"{entry['db_id']}.sqlite"
     try:
@@ -281,7 +281,7 @@ async def _main(args: argparse.Namespace) -> None:
         )
     fixes = Counter(k for r in results for k, n in r.get("fixes", {}).items() if n)
     print("golds needing each fix:", dict(fixes))
-    by_class: Dict[str, List[int]] = defaultdict(list)
+    by_class: dict[str, list[int]] = defaultdict(list)
     for r in sorted(results, key=lambda r: r["id"]):
         if r["status"] != "match":
             by_class[r["failure_class"]].append(r["id"])

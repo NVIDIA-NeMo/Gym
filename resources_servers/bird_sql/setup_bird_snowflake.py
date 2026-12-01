@@ -30,7 +30,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Dict, FrozenSet, List, Optional
+from typing import Any, ClassVar
 
 from resources_servers.bird_sql.setup_bird_spark import _typed_tables
 
@@ -48,10 +48,10 @@ _LAYOUT = 1
 # Comment on every schema load_bird_snowflake_account creates in an account: the only schemas it may replace.
 _LOADER_COMMENT = "BIRD db_id loaded by Gym bird_sql (load_bird_snowflake_account)"
 
-Catalog = Dict[str, Dict[str, FrozenSet[str]]]
+Catalog = dict[str, dict[str, frozenset[str]]]
 
 
-def snowflake_column_types(sqlite_path: Path) -> Dict[str, Dict[str, str]]:
+def snowflake_column_types(sqlite_path: Path) -> dict[str, dict[str, str]]:
     """``{table: {column: Snowflake type}}`` of the columns ``load_sqlite_db`` creates (in DuckDB, ``_TYPES_BY_DTYPE``)."""
     return {
         table: {column: _TYPES_BY_DTYPE.get(str(dtype), _TEXT_TYPES)[1] for column, dtype in df.dtypes.items()}
@@ -63,13 +63,13 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def load_sqlite_db(duck: Any, db_id: str, sqlite_path: Path) -> List[Dict[str, str]]:
+def load_sqlite_db(duck: Any, db_id: str, sqlite_path: Path) -> list[dict[str, str]]:
     """(Re)create schema ``db_id`` of ``BIRD`` from ``sqlite_path`` in one transaction and record it as loaded.
 
     Returns the string-fallback records (see ``setup_bird_spark._typed_tables``).
     """
     schema = f"{SNOWFLAKE_DATABASE}.{_quote(db_id)}"
-    all_fallbacks: List[Dict[str, str]] = []
+    all_fallbacks: list[dict[str, str]] = []
     duck.execute("BEGIN TRANSACTION")
     try:
         duck.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -96,8 +96,8 @@ def load_sqlite_db(duck: Any, db_id: str, sqlite_path: Path) -> List[Dict[str, s
     return all_fallbacks
 
 
-def _check_layout(loaded: Dict[str, Optional[int]], db_ids: List[str], where: str) -> None:
-    """Raise if any of ``db_ids`` was loaded with another layout: the grader would look up names it doesn't have."""
+def _check_layout(loaded: dict[str, int | None], db_ids: list[str], where: str) -> None:
+    """Raise if any of ``db_ids`` was loaded with another layout: the verifier would look up names it doesn't have."""
     stale = sorted(db_id for db_id in db_ids if db_id in loaded and loaded[db_id] != _LAYOUT)
     if stale:
         raise RuntimeError(
@@ -120,7 +120,7 @@ class LocalSnowflake:
         """A new connection (its own DuckDB cursor, so safe to use from another thread) with ``db_id`` selected."""
         return self.fake_snow.connect(database=SNOWFLAKE_DATABASE, schema=db_id)
 
-    def fetch_all(self, cur: Any, max_rows: Optional[int] = None) -> Optional[List[tuple]]:
+    def fetch_all(self, cur: Any, max_rows: int | None = None) -> list[tuple] | None:
         """All rows of ``cur``'s result, by position (``None`` if there are more than ``max_rows``, without converting
         them); the result then leaves fakesnow's cache.
 
@@ -154,7 +154,7 @@ class AccountSnowflake:
     credential goes through this server's config. The server enforces ``timeout_s`` (``STATEMENT_TIMEOUT_IN_SECONDS``).
     """
 
-    connection_name: Optional[str]
+    connection_name: str | None
     timeout_s: float
     tables: Catalog
     # The server stops a query at STATEMENT_TIMEOUT_IN_SECONDS; the client's timer waits this much longer, so a timeout
@@ -184,7 +184,7 @@ class AccountSnowflake:
         return conn
 
     @staticmethod
-    def fetch_all(cur: Any, max_rows: Optional[int] = None) -> Optional[List[tuple]]:
+    def fetch_all(cur: Any, max_rows: int | None = None) -> list[tuple] | None:
         """All rows, as tuples by position; ``None``, without downloading them, if there are more than ``max_rows``."""
         if max_rows is not None and (cur.rowcount or 0) > max_rows:
             return None
@@ -195,19 +195,19 @@ class AccountSnowflake:
         """Nothing to do: the server stops the query at ``STATEMENT_TIMEOUT_IN_SECONDS``."""
 
 
-def _catalog(rows: List[tuple], db_ids: List[str]) -> Catalog:
-    tables: Dict[str, Dict[str, set]] = {db_id: {} for db_id in db_ids}
+def _catalog(rows: list[tuple], db_ids: list[str]) -> Catalog:
+    tables: dict[str, dict[str, set]] = {db_id: {} for db_id in db_ids}
     for schema, table, column in rows:
         if schema in tables:
             tables[schema].setdefault(table, set()).add(column)
     return {db_id: {t: frozenset(cs) for t, cs in by_table.items()} for db_id, by_table in tables.items()}
 
 
-def _db_ids(databases_dir: Path) -> List[str]:
+def _db_ids(databases_dir: Path) -> list[str]:
     return [p.parent.name for p in sorted(databases_dir.glob("*/[!.]*.sqlite"))]
 
 
-def _loaded_layouts(db_file: Path) -> Dict[str, Optional[int]]:
+def _loaded_layouts(db_file: Path) -> dict[str, int | None]:
     """``{db_id: layout}`` recorded in ``db_file``; a ``db_id`` recorded without a layout reads as ``None``."""
     import duckdb
 
@@ -271,7 +271,7 @@ def ensure_bird_snowflake(databases_dir: Path, db_dir: Path) -> LocalSnowflake:
 
 
 def check_bird_snowflake_account(
-    databases_dir: Path, connection_name: Optional[str], timeout_s: float
+    databases_dir: Path, connection_name: str | None, timeout_s: float
 ) -> AccountSnowflake:
     """Raise unless every ``db_id`` under ``databases_dir`` is loaded, with this layout, in the account's ``BIRD``.
 
@@ -313,7 +313,7 @@ def check_bird_snowflake_account(
     return AccountSnowflake(connection_name=connection_name, timeout_s=timeout_s, tables=tables)
 
 
-def _load_account_db(conn: Any, db_id: str, sqlite_path: Path) -> List[Dict[str, str]]:
+def _load_account_db(conn: Any, db_id: str, sqlite_path: Path) -> list[dict[str, str]]:
     """(Re)create schema ``db_id`` of the account's ``BIRD`` from ``sqlite_path`` and record it as loaded.
 
     Only a schema this loader created (marked by ``_LOADER_COMMENT``, for example one left by a failed load) is
@@ -325,7 +325,7 @@ def _load_account_db(conn: Any, db_id: str, sqlite_path: Path) -> List[Dict[str,
 
     cur = conn.cursor()
     schema = f"{SNOWFLAKE_DATABASE}.{_quote(db_id)}"
-    all_fallbacks: List[Dict[str, str]] = []
+    all_fallbacks: list[dict[str, str]] = []
     cur.execute(f"SHOW SCHEMAS LIKE %s IN DATABASE {SNOWFLAKE_DATABASE}", (db_id,))
     names = [d[0].lower() for d in cur.description]
     comments = [row[names.index("comment")] for row in cur.fetchall() if row[names.index("name")] == db_id]
@@ -354,12 +354,12 @@ def _load_account_db(conn: Any, db_id: str, sqlite_path: Path) -> List[Dict[str,
     return all_fallbacks
 
 
-def load_bird_snowflake_account(databases_dir: Path, connection_name: Optional[str], grant_to: Optional[str]) -> None:
+def load_bird_snowflake_account(databases_dir: Path, connection_name: str | None, grant_to: str | None) -> None:
     """Load every ``db_id`` under ``databases_dir`` that the account's ``BIRD`` doesn't have yet, in this layout.
 
     ``connection_name`` is an admin connection in the connector's ``connections.toml``, with a warehouse and a role that
-    may create schemas in the existing database ``BIRD``. Unlike the grader's connections, it keeps the user's
-    secondary roles, on purpose: loading may need the privileges of any of them. ``grant_to`` names the grader's
+    may create schemas in the existing database ``BIRD``. Unlike the verifier's connections, it keeps the user's
+    secondary roles, on purpose: loading may need the privileges of any of them. ``grant_to`` names the verifier's
     read-only role: it gets USAGE on ``BIRD`` and on every ``db_id``'s schema and SELECT on their tables, each
     ``db_id`` right after it loads (so a later failure leaves the loaded ones readable) and on every run, since a
     reload replaces the tables and FUTURE grants need MANAGE GRANTS. Run it once before serving with

@@ -166,7 +166,7 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     # connector's ``connections.toml`` (``None``: its default connection); see the README for its calibration.
     snowflake_engine: Literal["fakesnow", "snowflake"] = "fakesnow"
     snowflake_db_dir: str = "resources_servers/bird_sql/.bird_sql/snowflake"
-    snowflake_connection_name: Optional[str] = None
+    snowflake_connection_name: str | None = None
     max_concurrency: int = 32
     sql_execution_timeout_s: float = 30.0
 

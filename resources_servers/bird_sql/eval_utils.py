@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, FrozenSet, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 
 ResultRow = tuple[Any, ...]
@@ -381,9 +381,7 @@ def _is_boolean(node: Any) -> bool:
     return all(result is not None and _is_boolean(result) for result in results)
 
 
-def snowflake_rejection(
-    sql: str, db_id: str, tables: Dict[str, FrozenSet[str]], database: str = "BIRD"
-) -> Optional[str]:
+def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]], database: str = "BIRD") -> str | None:
     """Why Snowflake would refuse ``sql``, though the local stand-in (DuckDB under fakesnow) might run it; else ``None``.
 
     ``tables`` is the ``db_id`` schema's catalog, ``{table: columns}``, with exact names. Checks, statically:
@@ -571,10 +569,10 @@ def execute_snowflake(
     snowflake: Any,
     db_id: str,
     sql: str,
-    connections: List[Any],
-    cancelled: Optional[threading.Event] = None,
-    on_start: Optional[Callable[[], None]] = None,
-) -> Optional[ResultSet]:
+    connections: list[Any],
+    cancelled: threading.Event | None = None,
+    on_start: Callable[[], None] | None = None,
+) -> ResultSet | None:
     """Run one query on the Snowflake engine (see ``setup_bird_snowflake``) and return all rows.
 
     Returns ``None`` if ``snowflake_rejection`` finds a reason Snowflake would refuse the query, if the query fails, or
@@ -616,7 +614,7 @@ async def execute_snowflake_async(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     raise_on_timeout: bool = False,
-) -> Optional[ResultSet]:
+) -> ResultSet | None:
     """Execute SQL on the Snowflake engine in a worker thread, bounded by semaphore.
 
     Returns ``None`` on timeout (unless ``raise_on_timeout`` is True) or query error. ``timeout_s`` counts from when
@@ -629,7 +627,7 @@ async def execute_snowflake_async(
     """
     async with semaphore:
         loop = asyncio.get_running_loop()
-        connections: List[Any] = []
+        connections: list[Any] = []
         cancelled = threading.Event()
         started: asyncio.Future = loop.create_future()
 
@@ -655,7 +653,7 @@ async def execute_snowflake_async(
 
 
 async def _stop_snowflake_worker(
-    snowflake: Any, worker: asyncio.Future, connections: List[Any], cancelled: threading.Event
+    snowflake: Any, worker: asyncio.Future, connections: list[Any], cancelled: threading.Event
 ) -> None:
     """Tell a Snowflake worker thread to stop and wait until it has: a worker still connecting won't run its query, and
     a running query is interrupted again every round, since one can start (or a first interrupt be lost) just after."""
@@ -762,18 +760,18 @@ async def execute_and_compare_snowflake(
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
-) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
+) -> tuple[bool, ResultSet | None, ResultSet | None, str | None]:
     """Run the BIRD gold SQL on SQLite and the model's Snowflake SQL on the Snowflake engine, then compare. Same return
     as above.
 
     No gold transpilation: the gold stays the original SQLite query and only its result set is compared.
     """
 
-    async def run_gold(sql: str) -> Optional[ResultSet]:
+    async def run_gold(sql: str) -> ResultSet | None:
         rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
-    async def run_pred(sql: str) -> Optional[ResultSet]:
+    async def run_pred(sql: str) -> ResultSet | None:
         return await execute_snowflake_async(snowflake, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
 
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)

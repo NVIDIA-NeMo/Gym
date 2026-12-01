@@ -16,7 +16,7 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "psycopg_pool>=3.2",
     # Snowflake dialect: fakesnow runs the model's Snowflake SQL on DuckDB (no Snowflake account), patched into
-    # snowflake-connector-python. Both are imported only when `dialect: snowflake`. Pinned exactly: the grader reads two
+    # snowflake-connector-python. Both are imported only when `dialect: snowflake`. Pinned exactly: the verifier reads two
     # of fakesnow's private attributes, and fakesnow 0.12.1 does not import with connector 5.x.
     "fakesnow==0.12.1",
     "snowflake-connector-python<5",

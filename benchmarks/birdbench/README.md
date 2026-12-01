@@ -115,7 +115,7 @@ export BIRD_PG_DSN=postgresql://bird_reader:<reader password>@127.0.0.1:5432/bir
   DuckDB-only functions and division by zero (`inf`) run where Snowflake errors. `snowflake_gold_check.py` grades
   sqlglot transpiles of the golds: 92% (1,413 of 1,534) match after one mechanical fix, identifier case (a second,
   double-quoted names to strings, fires on no dev gold); its failure classes show where the stand-in, not the model,
-  decides the score. The server's `snowflake_engine: snowflake` points the same grader at a real account
+  decides the score. The server's `snowflake_engine: snowflake` points the same verifier at a real account
   (`snowflake_connection_name` in the connector's `connections.toml`), loaded once with `snowflake_load_account.py`
   (setup steps in `resources_servers/bird_sql/README.md`).
 - **Snowflake calibration on a real account** (dev, 2026-11-19, `snowflake_gold_check.py --snowflake-connection`).
@@ -137,8 +137,8 @@ export BIRD_PG_DSN=postgresql://bird_reader:<reader password>@127.0.0.1:5432/bir
 A query that passes on the stand-in is not proven to pass on Snowflake, and a correct one can fail. Read a pass or a
 failure there as a filter with known holes, not as a label:
 
-- **Always go through the grader** (`bird_sql`'s verify, or `eval_utils.execute_and_compare_snowflake`), never fakesnow
-  directly. The grader's static check is what refuses unquoted or miscased names, SQLite-only spellings and non-queries;
+- **Always go through the verifier** (`bird_sql`'s verify, or `eval_utils.execute_and_compare_snowflake`), never fakesnow
+  directly. The verifier's static check is what refuses unquoted or miscased names, SQLite-only spellings and non-queries;
   DuckDB alone accepts them.
 - **Correct Snowflake SQL that can fail on the stand-in** (each checked on a real account):
   - Arithmetic on, or comparison with, text that holds a number (`'2026' - '1990'`, `TO_CHAR(..) - TO_CHAR(..)`,
@@ -158,13 +158,15 @@ failure there as a filter with known holes, not as a label:
   refusing SQL Snowflake accepts); `TO_CHAR(varchar_col, 'YYYY')`; and division by zero, which returns `inf` instead of
   failing.
 - **Precision.** Snowflake divides `NUMBER`s in fixed point, so a ratio such as `COUNT(...) * 1.0 / COUNT(*) * 100` can
-  differ from SQLite's float in the sixth decimal, where the grader compares. Such an answer passes on the stand-in and
+  differ from SQLite's float in the sixth decimal, where the verifier compares. Such an answer passes on the stand-in and
   fails on Snowflake: 5 of Nemotron 3.5 Lightning's answers on dev. Casting to `FLOAT` first avoids it.
 - **Leave out the questions the stand-in can't confirm.** Translated golds fail on 121 of 1,534 dev questions;
   `snowflake_gold_check.py` writes their ids by class to `failures_by_class.json` (the `id` in the prepared file). That
   count only covers the gold's own translation, so model SQL can still hit the gaps above. For train, run
   `snowflake_gold_check.py --split train` first to get its exclusion list; it has only been run on a small sample, so
-  its build time and size for the full train split are not yet measured.
+  its build time and size for the full train split are not yet measured. The list and the counts are for the default
+  version, `dev_20240627`: `snowflake_gold_check.py` has no `--version`, and the other versions change gold SQL or
+  renumber questions (see Versions), so don't apply its ids to them.
 
 ## Versions
 

@@ -81,7 +81,7 @@ on the original SQLite database, and only the two result sets are compared. Tabl
 columns keep BIRD's original names, created quoted, so they are case-sensitive as they would
 be on Snowflake.
 
-DuckDB is more lenient than Snowflake in places, so before running the query the grader
+DuckDB is more lenient than Snowflake in places, so before running the query the verifier
 refuses, as Snowflake would, anything but a single query, identifiers that do not resolve
 under Snowflake's rules (an unquoted name means its upper-case spelling; a column must belong
 to its own table, and an alias doesn't cover a column inside its own definition), a bare
@@ -121,10 +121,10 @@ rows (18 times the largest dev gold result) isn't converted and scores as the qu
 DuckDB's file and network access is off and locked, so model SQL can't read files through
 table functions such as `read_csv` or `sqlite_scan`. `fakesnow` and
 `snowflake-connector-python` are dependencies of this server (`pyproject.toml`), pinned to
-`fakesnow==0.12.1` because the grader reads two of its private attributes; the default SQLite
+`fakesnow==0.12.1` because the verifier reads two of its private attributes; the default SQLite
 dialect never imports them.
 
-`snowflake_engine: snowflake` runs the same grader against a real account instead, through
+`snowflake_engine: snowflake` runs the same verifier against a real account instead, through
 `snowflake_connection_name` in the connector's `connections.toml` (no credentials in this
 config), with the data already loaded in the same layout. Each connection runs
 `USE SECONDARY ROLES NONE`, so only the connection's own role applies: a user's default
@@ -133,22 +133,22 @@ the user's other roles. That read-only role is also what contains `TABLE(...)` f
 static check lets through, such as `TABLE(INFORMATION_SCHEMA.QUERY_HISTORY())`. Each query
 opens its own connection, so it logs in each time: use key-pair (or another non-interactive)
 authentication, and expect about a second of extra latency per query; that time doesn't count
-toward the query's timeout. At startup, the grader checks that its role can see every table of
+toward the query's timeout. At startup, the verifier checks that its role can see every table of
 every database, and stops if one is missing.
 
 To set up an account:
 
 1. As an account admin, create a database `BIRD`, a warehouse (X-Small, with auto-suspend) and
-   a read-only role for the grader, granted to the user the grader connects as. Grant that
+   a read-only role for the verifier, granted to the user the verifier connects as. Grant that
    role `USAGE` on the warehouse: with secondary roles off, it can't borrow another role's.
 2. Add two connections to the connector's `connections.toml`: an admin one, with the warehouse
-   and a role that owns `BIRD`, and the grader's, with the read-only role and the warehouse.
-3. Load the data and grant the grader's role read access:
+   and a role that owns `BIRD`, and the verifier's, with the read-only role and the warehouse.
+3. Load the data and grant the verifier's role read access:
    `resources_servers/bird_sql/.venv/bin/python -m benchmarks.birdbench.snowflake_load_account
    <admin connection> --grant-to <role>` (`--split train` for train). Dev takes about 7
    minutes. Run it again after any reload: FUTURE grants need MANAGE GRANTS, which a
    database owner such as SYSADMIN usually lacks, so the script grants on the tables itself.
-4. Serve with `snowflake_engine: snowflake` and `snowflake_connection_name: <grader connection>`.
+4. Serve with `snowflake_engine: snowflake` and `snowflake_connection_name: <verifier connection>`.
 
 **Calibration on a real account** (BIRD dev, 2026-11-19, with
 `benchmarks/birdbench/snowflake_gold_check.py --snowflake-connection`). sqlglot's translations
@@ -163,9 +163,20 @@ answers).
 On a model's own SQL (Nemotron 3.5 Lightning with thinking on, all of dev, 2026-11-20), the
 stand-in and Snowflake agree on pass or fail for 1,523 of 1,532 questions (99.4%). 8 pass only
 on the stand-in: 5 ratios where Snowflake's fixed-point division changes the sixth decimal,
-which is where the grader compares (a precision limit, not something the check can see), 2
+which is where the verifier compares (a precision limit, not something the check can see), 2
 ties under `LIMIT` and 1 date format Snowflake parses strictly. 1 passes only on Snowflake
 (arithmetic on text that holds a number).
+
+**Licenses.** The Snowflake dialect adds two dependencies to this server only (not to `nemo_gym`),
+both imported only when `dialect: snowflake`:
+
+- `fakesnow` 0.12.1: Apache-2.0 (its repository's `LICENSE` and its package `License` field). Its
+  package classifier says MIT, which contradicts both. It brings in `duckdb` (MIT), also new here;
+  `sqlglot` (MIT) was already a dependency, for the Spark dialect.
+- `snowflake-connector-python` 4.8.1: Apache-2.0.
+
+The other packages they add to the lock are MIT or Apache-2.0: `asn1crypto`, `jmespath` and `pytz` (MIT);
+`boto3`, `botocore`, `pyopenssl`, `s3transfer` and `sortedcontainers` (Apache-2.0). None is copyleft.
 
 ## Example usage
 

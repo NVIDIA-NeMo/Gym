@@ -495,6 +495,8 @@ class TestDbHandlePostgres:
     reason="requires bm25s, nltk and pandas",
 )
 class TestDbHandleSnowflake:
+    # CI runs a copy with the BM25 retriever stubbed out (tests/unit_tests/benchmarks/test_birdbench_snowflake_context.py).
+    # Keep the two in step.
     def test_sql_context_is_qualified_double_quoted_and_uses_bird_names_and_snowflake_types(self, tmp_path):
         db_path = tmp_path / "school" / "school.sqlite"
         db_path.parent.mkdir()
