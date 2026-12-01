@@ -213,7 +213,7 @@ async def test_environment_grades_limits_but_skips_failed_activation_after_late_
         return NOOASessionState(request=body, runner=r)
 
     monkeypatch.setattr(NOOAAgent, "_seed_agent_session_state", seed_state)
-    environment, client = _environment(instance)
+    environment, client = _environment(instance, monkeypatch)
     response = await environment.run_request(_request())
     assert ("/verify" in _paths(client)) is not infrastructure_failure
     saved_reply = next(iter(instance._fenced_session_records.values())).close_response
