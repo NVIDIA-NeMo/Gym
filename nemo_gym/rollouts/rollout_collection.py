@@ -3957,6 +3957,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
+    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4531,6 +4532,8 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
+        if self._on_deployment_config is not None:
+            self._on_deployment_config(identity_client.global_config_dict)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None

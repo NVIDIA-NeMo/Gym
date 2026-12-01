@@ -8,7 +8,7 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import requests
+from nemo_gym.utils.release_metadata import get_release_metadata
 
 
 if TYPE_CHECKING:
@@ -56,7 +56,7 @@ def published_release_digests(version: str) -> dict[str, str]:
     """Read the checksums published for an explicitly selected OpenCode 2 release."""
     if not re.fullmatch(r"2\.\d+\.\d+", version):
         raise OpenCodeReleaseUnavailable(f"Expected an exact OpenCode 2 release, got {version!r}")
-    response = requests.get(f"https://api.github.com/repos/anomalyco/opencode/releases/tags/v{version}", timeout=20)
+    response = get_release_metadata(f"https://api.github.com/repos/anomalyco/opencode/releases/tags/v{version}")
     if response.status_code == 404:
         raise OpenCodeReleaseUnavailable(f"OpenCode release v{version} was not found")
     response.raise_for_status()

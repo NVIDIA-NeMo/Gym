@@ -10,6 +10,7 @@ import requests
 from omegaconf import DictConfig, open_dict
 
 from nemo_gym.config.harness_version import harness_version_target, hermes_repository
+from nemo_gym.utils.release_metadata import GitHubMetadataUnavailable, get_release_metadata
 
 
 LOG = logging.getLogger(__name__)
@@ -34,9 +35,14 @@ class _ReleaseNotFound(ValueError):
 
 def _lookup(url: str, key: str) -> str:
     try:
-        response = requests.get(url, timeout=20)
+        response = get_release_metadata(url)
         response.raise_for_status()
         value = response.json()[key]
+    except GitHubMetadataUnavailable as error:
+        raise ValueError(
+            f"Could not resolve harness version from {url}: {error}. "
+            "Set an exact release (a full commit SHA for Hermes) to skip the lookup."
+        ) from error
     except (requests.RequestException, KeyError, ValueError, TypeError) as error:
         if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code == 404:
             raise _ReleaseNotFound(f"No harness release found at {url}") from error

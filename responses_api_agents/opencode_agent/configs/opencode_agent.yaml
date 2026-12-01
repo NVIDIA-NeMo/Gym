@@ -10,6 +10,7 @@ opencode_agent:
     opencode_agent:
       entrypoint: app.py
       num_workers: 1
+      opencode_version: "1.19.6"
       resources_server: null
       model: ${policy_model_name}
       model_server:

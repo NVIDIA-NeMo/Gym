@@ -16,19 +16,24 @@ _VERSIONED_AGENTS = {"openclaw", "opencode", "hermes", "pi"}
 _MODULE_NAMES = {f"responses_api_agents.{name}_agent.app": name for name in _VERSIONED_AGENTS}
 
 
+def harness_version_location(agent: str, config: DictConfig) -> tuple[str, str | None] | None:
+    """Identify the versioned harness and the optional child block that holds its settings."""
+    if agent in {"harness_agent", "harness_exa_search"}:
+        name, block = config.get("agent"), "agent_kwargs"
+    elif agent in {"anyswe_agent", "anyterminal_agent"}:
+        name, block = _MODULE_NAMES.get(config.get("agent_server_module")), "agent_kwargs"
+    else:
+        name, block = "pi" if agent == "pi_sandboxed_agent" else agent.removesuffix("_agent"), None
+    return (name, block) if name in _VERSIONED_AGENTS else None
+
+
 def harness_version_target(agent: str, config: DictConfig) -> tuple[str, DictConfig]:
     """Identify which agent consumes the version selector, including inside task wrappers."""
-    if agent == "pi_sandboxed_agent":
-        return "pi_agent", config
-    if agent in {"harness_agent", "harness_exa_search"}:
-        name = config.get("agent")
-    elif agent in {"anyswe_agent", "anyterminal_agent"}:
-        name = _MODULE_NAMES.get(config.get("agent_server_module"))
-    else:
-        return agent, config
-    kwargs = config.get("agent_kwargs")
-    if name in _VERSIONED_AGENTS and isinstance(kwargs, DictConfig) and f"{name}_version" in kwargs:
-        return f"{name}_agent", kwargs
+    if location := harness_version_location(agent, config):
+        name, block = location
+        settings = config if block is None else config.get(block)
+        if isinstance(settings, DictConfig):
+            return f"{name}_agent", settings
     return agent, config
 
 

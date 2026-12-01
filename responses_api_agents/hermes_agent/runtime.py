@@ -86,17 +86,24 @@ def _require_supported_glibc() -> None:
         )
 
 
+def bundled_host_source() -> str | None:
+    """Return the validated source from the installed portable worker's manifest, when present."""
+    manifest = Path(sys.prefix) / "hermes-runtime" / "hermes-source"
+    if not manifest.is_file():
+        return None
+    recorded = json.loads(manifest.read_text())
+    expected = os.environ.get("HERMES_SPEC") or recorded["source"]
+    if recorded["default"] != HERMES_DEFAULT_SOURCE or recorded["source"] != expected:
+        raise RuntimeError(f"Portable Hermes at {manifest.parent} was built from a different source")
+    return recorded["source"]
+
+
 @functools.cache
 def _host_python() -> Path:
-    bundled = Path(sys.prefix) / "hermes-runtime"
-    if (bundled / "hermes-source").is_file():
-        recorded = json.loads((bundled / "hermes-source").read_text())
-        expected = os.environ.get("HERMES_SPEC") or recorded["source"]
-        if recorded["default"] != HERMES_DEFAULT_SOURCE or recorded["source"] != expected:
-            raise RuntimeError(f"Portable Hermes at {bundled} was built from a different source")
+    if bundled_host_source() is not None:
         if sys.platform == "linux":
             _require_supported_glibc()
-        return bundled / "bin/python3"
+        return Path(sys.prefix) / "hermes-runtime" / "bin/python3"
     source = source_checkout()
     env = os.environ.copy()
     environment = source.parent / f"venv-{HERMES_PYTHON_VERSION}"

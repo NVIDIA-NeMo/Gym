@@ -120,6 +120,7 @@ from nemo_gym.trajectory import (
     TrajectoryRecord,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
+from nemo_gym.utils.release_metadata import GitHubMetadataUnavailable
 from responses_api_agents.opencode_agent.artifacts import (
     _assistant_part_items,
     _empty_answer_part,
@@ -2311,6 +2312,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             return digests
         try:
             return await asyncio.to_thread(published_release_digests, version)
+        except GitHubMetadataUnavailable as error:
+            raise HTTPException(
+                503,
+                f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256",
+                headers={"Retry-After": str(error.retry_after)} if error.retry_after is not None else None,
+            ) from error
         except OpenCodeReleaseUnavailable as error:
             raise AgentSeedRejectedError(
                 f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"

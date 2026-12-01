@@ -92,7 +92,7 @@ from nemo_gym.trajectory import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
-from responses_api_agents.hermes_agent.runtime import builtin_toolsets, host_python
+from responses_api_agents.hermes_agent.runtime import HERMES_SOURCE, builtin_toolsets, bundled_host_source, host_python
 from responses_api_agents.hermes_agent.sandbox import (
     HarnessProcessInfo,
     HermesPlatformUnsupportedError,
@@ -977,6 +977,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
         result: dict[str, Any],
         model_name: str,
+        hermes_source: str = HERMES_SOURCE,
         interrupted_by_dispatch: bool = False,
         n_input: int = 0,
         retain_provider_failure: bool = False,
@@ -1035,6 +1036,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "failed": "true" if result.get("failed") else "false",
             "partial": "true" if result.get("partial") else "false",
         }
+        revision = hermes_source.rsplit("@", 1)[-1]
+        if re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+            metadata["hermes_commit"] = revision.lower()
         if isinstance(result.get("api_calls"), int):
             metadata["turns"] = str(result["api_calls"])
         if result.get("stop_reason"):
@@ -1106,6 +1110,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             body=body,
             result=result,
             model_name=self._model_name(),
+            hermes_source=bundled_host_source() or HERMES_SOURCE,
             interrupted_by_dispatch=interrupted,
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,

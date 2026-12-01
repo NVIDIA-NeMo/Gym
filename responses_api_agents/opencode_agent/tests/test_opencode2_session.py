@@ -306,11 +306,18 @@ async def test_oom_score_setting_reaches_the_opencode_2_runner(opencode2, enable
     [
         (404, 422, "release v2.9.0 was not found"),
         (200, 422, "no published Linux release checksums"),
-        (429, 500, None),
+        (403, 503, "check GITHUB_TOKEN"),
+        (429, 503, "GitHub API rate limit"),
         (503, 500, None),
     ],
 )
-def test_release_lookup_failure_at_seed(opencode2, requests_mock, upstream_status, expected_status, reason):
+def test_release_lookup_failure_at_seed(
+    opencode2, monkeypatch, requests_mock, upstream_status, expected_status, reason
+):
+    from nemo_gym.utils import release_metadata
+
+    monkeypatch.setattr(release_metadata, "_github_retry_at", 0)
+    monkeypatch.setattr(release_metadata, "_github_retry_token", None)
     agent, sandbox = opencode2
     agent.config.opencode_version = "2.9.0"
     requests_mock.get(
@@ -323,6 +330,10 @@ def test_release_lookup_failure_at_seed(opencode2, requests_mock, upstream_statu
     if reason:
         assert reason in response.json()["detail"]
         assert "sandbox_executable_sha256" in response.json()["detail"]
+    if upstream_status == 429:
+        assert response.headers["Retry-After"] == "60"
+        assert seed_status(agent, raise_server_exceptions=False).status_code == 503
+        assert requests_mock.call_count == 1
     sandbox.exec.assert_not_awaited()
 
 
