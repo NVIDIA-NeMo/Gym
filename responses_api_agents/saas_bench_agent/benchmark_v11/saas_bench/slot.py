@@ -558,9 +558,18 @@ class SlotManager:
             pg_offset = cfg.get("pg_port_offset")
             if pg_offset is not None:
                 fmt["pg_port"] = port + int(pg_offset)
+            extra_env = None
+            start_cmd = cfg["start"]
+            if app == "e-label" and os.environ.get("SAAS_ELABEL_HYBRID_STATE"):
+                from saas_bench.elabel_sidecar import application_environment
+
+                extra_env = application_environment()
+                ctr_port = 8080
+                start_cmd = "docker run -d --name {container} -p {port}:8080 mw-elabel-native:latest"
             start_enroot_app(
+                extra_env=extra_env,
                 name=name,
-                start_cmd=cfg["start"],
+                start_cmd=start_cmd,
                 container_port=ctr_port,
                 host_port=port,
                 fmt=fmt,

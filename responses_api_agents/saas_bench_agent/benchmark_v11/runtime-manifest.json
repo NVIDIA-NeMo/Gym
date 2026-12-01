@@ -128,13 +128,13 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/enroot_slot.py": {
-      "sha256": "a64b6a7c48926e9221598c9f0721d527553146065c47f4fb12a96f9ff6230453",
+      "sha256": "69f69e2e2ea37bd49b2637cffdb2505defc330b6e633e92bbdd795901d8e3d7c",
       "source": "saas_bench/enroot_slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "adfa79981b1986fdcf0cab7b5f01bc884560985f8e33ff9782915fa4171efe8b",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "saas_bench/eval_token_settings.py": {
       "sha256": "d3b9fb3c51a6fc3ec2e3f4b0883ed0115677069993f45b484a075e221b7cb9d3",
@@ -369,13 +369,13 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/slot.py": {
-      "sha256": "1e31d44a25d62d28d122c560b9e66478e7b5388d254ebfbaeadfb2ea9202109b",
+      "sha256": "add968ce1832a136e03bb67e4827e6b6a082fc759d67fc2d41652fd74f6793c3",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "df4465818293f1c7c7b2ae6dde298a633f5e0b283e101136675634cab05bff11",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "saas_bench/structured_output.py": {
       "sha256": "2769d4997ac0fc010d502db8ae2a0dcd60760f853f7e80fd961a7d2f8a44f9f6",
@@ -803,13 +803,13 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/verifier_pristine.py"
     },
     "saas_bench/verify_runner.py": {
-      "sha256": "e9291476560239381aee25c13188c6f12c835bf6e6924ccbf6e56ad5fa59ddd9",
+      "sha256": "52920c4f2ade2495dbe98a01da5ab4092ed194ce233dc075ea45382505283594",
       "source": "https://github.com/UniPat-AI/SaaS-Bench/blob/48c22deb18b98c0ed78f81e7f3be82bc162de2c8/saas_bench/verify_runner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "be60b072637c878d2a73ac37af5e2cba734a17408e8cb8408a0e702356773e03",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "saas_bench/wrapper/__init__.py": {
       "sha256": "31a74c84c9a0bda4fc475cb2424f9605ecfb6e1b0172ec907b3e24063232b14a",
@@ -950,13 +950,13 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "scripts/nrt/docker_enroot_shim.py": {
-      "sha256": "03c85860a987f60455dce4393ad30caaed394a313240dbf9949a5c2a34490e2c",
+      "sha256": "bd822500c29c6df3d719c79a2aa8846a61c2308ed6d86d5b9a0b1b8ba5659f4f",
       "source": "scripts/nrt/docker_enroot_shim.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
       "assembled_sha256": "9953e0a78e2582b7ab200631e215ed78a5741acb8ea49dad417d571865b6af8b",
       "formatting_adaptation": "Ruff import/format cleanup; upstream grader assignments/lambda names retained with scoped noqa comments.",
-      "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
+      "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "scripts/nrt/load_images_from_tars.sh": {
       "sha256": "4bb101051571499d11f030d988760e7f6fa07b2436ca4e8c4b3c06cce894c78b",
@@ -1092,6 +1092,12 @@
       "license": "Apache-2.0",
       "sha256": "1b8ed520afb7fa1ca66a27e1bf8171d93d56752d6f155e1407f278ad9b803fad",
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
+    },
+    "saas_bench/elabel_sidecar.py": {
+      "sha256": "1fc030d0dc7c2b267af9f990db9ea7de3f2b341dd855329acb4317c10c254cbb",
+      "source": "NVIDIA first-party externally supervised SQL sidecar binding",
+      "origin": "gym_package",
+      "license": "Apache-2.0"
     }
   },
   "task_data_manifest_sha256": "abb6b5b351922c82eafaea27f05357c450c72f493858e5a6f9689423482677df",
