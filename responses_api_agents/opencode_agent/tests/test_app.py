@@ -181,9 +181,13 @@ class TestSanity:
         assert cfg.thinking is True
         assert cfg.command_parts == ["opencode"]
 
-    def test_semaphore_initialized(self) -> None:
-        agent = _make_agent(concurrency=4)
-        assert agent.sem._value == 4
+    @pytest.mark.parametrize("concurrency", [4, None])
+    def test_semaphore_initialized(self, concurrency: int | None) -> None:
+        agent = _make_agent(concurrency=concurrency)
+        if concurrency is None:
+            assert agent.sem is None
+        else:
+            assert agent.sem._value == concurrency
 
 
 class TestExtractInstruction:
@@ -941,7 +945,7 @@ class TestRolloutObservability:
             [("assistant", [{"type": "step-start"}, {"type": "text", "text": "done"}, {"type": "step-finish"}])],
         )
         items, usage = parse_opencode_session(db)
-        agent = OpenCodeLegacyAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        agent = OpenCodeLegacyAgent(config=_config(concurrency=None), server_client=MagicMock(spec=ServerClient))
         if recipe is not None:
             monkeypatch.chdir(Path(__file__).resolve().parents[3])
             agent = _local_recipe_agent(recipe, agent.server_client)

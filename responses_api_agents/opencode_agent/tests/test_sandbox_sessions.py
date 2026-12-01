@@ -9,6 +9,7 @@ import shlex
 import sqlite3
 import subprocess
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
@@ -252,7 +253,7 @@ class Sandbox:
 
 
 @pytest.fixture
-def setup():
+def setup(request: pytest.FixtureRequest) -> Iterator[tuple[OpenCodeAgent, Sandbox]]:
     sandbox = Sandbox()
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = OmegaConf.create(
@@ -270,6 +271,7 @@ def setup():
         sandbox_provider="unused",
         sandbox_config={},
         timeout=30,
+        concurrency=getattr(request, "param", 8),
         context_window=32000,
         max_output_tokens=4096,
         # Bounds every close-phase step, including the artifact capture each HTTP-flow test runs; 1 s flaked on loaded
@@ -692,6 +694,7 @@ def test_session_rejects_images_it_cannot_attach(setup, items):
 
 
 @pytest.mark.parametrize("output_budget", [4096, 32000])
+@pytest.mark.parametrize("setup", [8, None], indirect=True)
 def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budget):
     agent, sandbox = setup
     agent.config.max_output_tokens = output_budget

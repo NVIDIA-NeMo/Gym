@@ -550,14 +550,16 @@ class _PauseClock:
 
 
 @asynccontextmanager
-async def _slot(semaphore: asyncio.Semaphore, *, deadline: float | None) -> AsyncIterator[None]:
-    """Hold one of the agent's concurrency slots for the body when checkpointing is off; wait until ``deadline``."""
+async def _slot(semaphore: asyncio.Semaphore | None, *, deadline: float | None) -> AsyncIterator[None]:
+    """Hold a concurrency slot until the body finishes; ``None`` disables the limit."""
     async with monotonic_timeout(deadline):
-        await semaphore.acquire()
+        if semaphore is not None:
+            await semaphore.acquire()
     try:
         yield
     finally:
-        semaphore.release()
+        if semaphore is not None:
+            semaphore.release()
 
 
 class _ActivationDeadlineExpired(Exception):
@@ -789,7 +791,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
     resources_server: ResourcesServerRef | None = None
     model_server: Optional[ModelServerRef] = None
-    concurrency: int = 8
+    concurrency: int | None = Field(
+        default=8, description="Concurrent activations per worker; null disables the limit."
+    )
     command: str = "opencode"
     model: str = "openai/gpt-4o-mini"
     openai_api_key: str = ""  # pragma: allowlist secret
@@ -1041,12 +1045,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     rebinds_tool_accesses: ClassVar[bool] = True
     _local_setup_task: asyncio.Task[str | None] | None = PrivateAttr(default=None)
     _runtime_upload_sem: Semaphore = PrivateAttr(default_factory=lambda: Semaphore(2))
-    sem: Semaphore = None
+    sem: Semaphore | None = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
-        self.sem = Semaphore(self.config.concurrency)
+        self.sem = Semaphore(self.config.concurrency) if self.config.concurrency is not None else None
 
     @property
     def _opencode2(self) -> bool:

@@ -1589,6 +1589,33 @@ async def test_a_slot_taken_while_a_checkpoint_is_open_is_given_back_when_the_pa
     await asyncio.wait_for(slot.acquire(), 1)
 
 
+async def test_unlimited_slot_still_parks_for_checkpoint_until_admission_reopens() -> None:
+    participant = AgentSessionParticipant(Hooks())
+    episode_id = EpisodeId(rollout_id="r")
+    participant.open_session("s", episode_id)
+    await participant.close_admission(CLOSE)
+    entered = asyncio.Event()
+    worked: list[str] = []
+
+    async def activation() -> None:
+        async with participant.activation("s", episode_id) as running:
+            entered.set()
+            async with running.slot(None):
+                worked.append("work")
+
+    task = asyncio.create_task(activation())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not task.done()
+        assert worked == []
+        await participant.open_admission()
+        await asyncio.wait_for(task, 1)
+        assert worked == ["work"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_a_slot_is_given_back_after_the_work_and_its_wait_ends_at_the_deadline() -> None:
     participant = AgentSessionParticipant(Hooks())
     episode_id = EpisodeId(rollout_id="r")

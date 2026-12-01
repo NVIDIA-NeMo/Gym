@@ -238,22 +238,24 @@ class Activation:
             yield
 
     @asynccontextmanager
-    async def slot(self, semaphore: asyncio.Semaphore, *, deadline: Optional[float] = None) -> AsyncIterator[None]:
+    async def slot(self, semaphore: asyncio.Semaphore | None, *, deadline: float | None = None) -> AsyncIterator[None]:
         """Take one of the agent's concurrency slots for the body, waiting as ``queued`` does, and always release it.
 
         The slot is released however the body or the wait ends, including a retire or close while the activation
         is parked after taking it.
         ``deadline``, a ``time.monotonic()`` time, bounds the wait for the slot: past it, ``TimeoutError`` is raised.
+        ``None`` disables the concurrency limit while preserving checkpoint parking.
         """
         acquired = False
         try:
             async with self.queued():
                 async with monotonic_timeout(deadline):
-                    await semaphore.acquire()
-                    acquired = True
+                    if semaphore is not None:
+                        await semaphore.acquire()
+                        acquired = True
             yield
         finally:
-            if acquired:
+            if semaphore is not None and acquired:
                 semaphore.release()
 
     @asynccontextmanager

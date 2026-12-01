@@ -47,7 +47,7 @@ class OpenCodeLegacyAgent(OpenCodeAgent):
             return await self._run_locally(request, body)
 
     async def _run_locally(self, request: Request, body: OpenCodeAgentRunRequest) -> OpenCodeAgentVerifyResponse:
-        async with self.sem:
+        async with self.sem if self.sem is not None else nullcontext():
             cookies = request.cookies
 
             seed_resp = await self.server_client.post(
