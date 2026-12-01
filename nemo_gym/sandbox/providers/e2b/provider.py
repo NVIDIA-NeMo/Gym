@@ -79,7 +79,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.e2b._sdk import E2B_SDK_CONSTRAINT, require_e2b_sdk
 from nemo_gym.sandbox.providers.utils import require_shell_text
-from nemo_gym.utils.network_policy import allowlist_policy, model_server_hosts
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -429,6 +429,12 @@ class E2BCreateConfig:
     restore_login_env: bool = field(default=False, kw_only=True)
     # Deny all outbound egress by default; set True to allow unrestricted internet access.
     allow_internet_access: bool = False
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy, applied
+    # when ``allow_internet_access`` is false and ``network`` is unset. ``model_only``, the default, allows the
+    # hosts of the run's model servers and ``allowed_hosts``; ``no_network`` and ``hosts_only`` allow only
+    # ``allowed_hosts``; ``inherit`` adds nothing.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
     secure: bool = True
     # Outbound traffic rules, passed as the SDK's ``network`` option:
     # ``allow_out``/``deny_out`` lists of CIDRs, IPs or hostnames. ``deny_out:
@@ -476,6 +482,9 @@ class E2BCreateConfig:
             raise ValueError("create.restore_login_env must be a boolean")
         if not isinstance(self.allow_internet_access, bool):
             raise ValueError("create.allow_internet_access must be a boolean")
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
 
 
 @dataclass(frozen=True)
@@ -839,10 +848,11 @@ class E2BProvider:
         # A sandbox's own network policy overrides the provider-wide default.
         network_policy = (spec.provider_options or {}).get("network_policy")
         if network_policy is None and not self._create.allow_internet_access and not self._create.network:
-            # The deny-all default still allows the model servers in the run's config, so a harness inside the
-            # sandbox reaches the model. An operator's own create.network is left as written.
-            if hosts := model_server_hosts():
-                network_policy = allowlist_policy(hosts)
+            # No policy of its own: ``create.network_rule`` applies. An operator's own create.network is left as
+            # written, and a rule that allows no host keeps the plain deny-all of allow_internet_access.
+            rule = self._create.network_rule
+            if hosts := default_network_hosts(rule, self._create.allowed_hosts):
+                network_policy = self.network_options(rule, hosts, {})["network_policy"]
         if network_policy is not None:
             if self._create.network and not self._warned_network_replaced:
                 self._warned_network_replaced = True

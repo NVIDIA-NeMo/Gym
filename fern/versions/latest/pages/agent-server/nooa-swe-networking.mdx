@@ -9,11 +9,11 @@ The SWE Resources server applies a default-deny egress policy allowing only the 
 model server when it creates the task sandbox, before handing the sandbox to NOOA.
 NOOA borrows that Resources-owned sandbox. Fresh grading sandboxes do not receive the
 task's model-server allowlist: they keep the benchmark's images, test artifacts, and
-dependency preparation while inheriting the provider's egress default (deny-all under
-the shipped OpenSandbox config, `sandbox.opensandbox.create.network_policy`). If
-grading must download dependencies, supply an explicit allowlist in
-`sandbox.opensandbox.create.network_policy` (or deliberately opt out with
-`sandbox.opensandbox.create.network_policy: null`); the task sandbox retains its
+dependency preparation while inheriting the provider's egress default (under the
+shipped OpenSandbox config, `sandbox.opensandbox.create.network_rule: model_only`:
+the run's model servers and nothing else). If grading must download dependencies,
+list those hosts in `sandbox.opensandbox.create.allowed_hosts` (or deliberately opt
+out with `sandbox.opensandbox.create.network_rule: inherit`); the task sandbox retains its
 model-server-only policy either way. Other SWE harnesses keep their existing
 per-task configuration while inheriting the provider's egress default.
 
@@ -116,8 +116,8 @@ gym eval run --no-serve --agent swebench_pro_nooa_agent \
 Before increasing concurrency, check a fresh task sandbox installs the offline
 runtime and reaches the model server. Confirm external hostname and literal-IP
 requests are denied, grading completes in a separate sandbox under the provider's
-default deny-all policy (or your explicit `sandbox.opensandbox.create.network_policy`
-allowlist / `null` opt-out if grading downloads dependencies), and both sandboxes
+default egress rule (or your `sandbox.opensandbox.create.allowed_hosts` list /
+`network_rule: inherit` opt-out if grading downloads dependencies), and both sandboxes
 are cleaned up. Unit tests and successful policy creation do not establish live
 network enforcement.
 

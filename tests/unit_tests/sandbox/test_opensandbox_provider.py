@@ -58,6 +58,7 @@ from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.opensandbox import provider as opensandbox_provider
+from nemo_gym.utils import network_policy
 
 
 @contextmanager
@@ -1172,82 +1173,63 @@ async def test_direct_create_passes_network_policy_to_sdk_create(fake_opensandbo
     assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == policy
 
 
-async def test_create_network_policy_none_omits_network_policy(fake_opensandbox_sdk: None) -> None:
-    provider = opensandbox_provider.OpenSandboxProvider(
-        create={"network_policy": None},
-        probe={"command": None},
-    )
+async def test_the_inherit_rule_sends_no_network_policy(fake_opensandbox_sdk: None) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(create={"network_rule": "inherit"}, probe={"command": None})
 
     await provider.create(SandboxSpec(image="image:tag"))
 
     assert "network_policy" not in FakeSandbox.created_kwargs
 
 
-async def test_create_network_policy_custom_default_and_per_sandbox_override(fake_opensandbox_sdk: None) -> None:
-    default_policy = {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": "pypi.org"}],
-    }
-    override_policy = {"defaultAction": "allow", "egress": []}
-    provider = opensandbox_provider.OpenSandboxProvider(
-        create={"network_policy": default_policy},
-        probe={"command": None},
-    )
-
-    await provider.create(SandboxSpec(image="image:tag"))
-    assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == default_policy
-
-    await provider.create(SandboxSpec(image="image:tag", provider_options={"network_policy": override_policy}))
-    assert FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True) == override_policy
-
-
-async def test_the_deny_default_allows_the_model_servers_and_other_policies_are_used_as_given(
-    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("create", "targets"),
+    [
+        ({}, ["10.0.0.7"]),
+        ({"allowed_hosts": ["pypi.org", "10.0.0.7"]}, ["10.0.0.7", "pypi.org"]),
+        ({"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}, ["pypi.org"]),
+        ({"network_rule": "no_network"}, []),
+    ],
+    ids=["model_only", "model_only-with-hosts", "hosts_only", "no_network"],
+)
+async def test_the_default_rule_allows_its_hosts_and_a_sandboxes_own_policy_is_sent_as_given(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, create: dict[str, object], targets: list[str]
 ) -> None:
-    monkeypatch.setattr(opensandbox_provider, "model_server_hosts", lambda: ["10.0.0.7", "pypi.org"])
+    monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
+    provider = opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
 
     def sent() -> dict[str, object]:
         return FakeSandbox.created_kwargs["network_policy"].model_dump(by_alias=True, exclude_none=True)
 
-    await opensandbox_provider.OpenSandboxProvider(probe={"command": None}).create(SandboxSpec(image="image:tag"))
-    assert sent() == {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": "10.0.0.7"}, {"action": "allow", "target": "pypi.org"}],
-    }
-
-    # A deployment's own deny policy keeps its rules and gains only the hosts it does not name.
-    configured = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}
-    provider = opensandbox_provider.OpenSandboxProvider(create={"network_policy": configured}, probe={"command": None})
     await provider.create(SandboxSpec(image="image:tag"))
-    assert sent()["egress"] == [{"action": "allow", "target": "pypi.org"}, {"action": "allow", "target": "10.0.0.7"}]
+    assert sent() == {"defaultAction": "deny", "egress": [{"action": "allow", "target": t} for t in targets]}
 
-    # A sandbox's own policy and an allow-by-default deployment policy are sent unchanged.
-    own = {"defaultAction": "deny", "egress": []}
+    own = {"defaultAction": "allow", "egress": []}
     await provider.create(SandboxSpec(image="image:tag", provider_options={"network_policy": own}))
     assert sent() == own
-    open_policy = {"defaultAction": "allow", "egress": []}
-    provider = opensandbox_provider.OpenSandboxProvider(
-        create={"network_policy": open_policy}, probe={"command": None}
-    )
-    await provider.create(SandboxSpec(image="image:tag"))
-    assert sent() == open_policy
 
 
-def test_create_network_policy_rejects_non_mapping() -> None:
-    with pytest.raises(TypeError, match="create.network_policy must be a mapping"):
-        opensandbox_provider.OpenSandboxCreateConfig(network_policy="deny")  # type: ignore[arg-type]
+@pytest.mark.parametrize(
+    ("create", "message"),
+    [
+        ({"network_rule": "model_and_tools"}, "create.network_rule must be one of"),
+        ({"network_rule": "deny"}, "create.network_rule must be one of"),
+        ({"allowed_hosts": "pypi.org"}, "create.allowed_hosts must be a list"),
+        ({"allowed_hosts": [""]}, "create.allowed_hosts entries must be non-empty strings"),
+    ],
+)
+def test_an_invalid_default_network_is_refused(create: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        opensandbox_provider.OpenSandboxProvider(create=create, probe={"command": None})
 
 
-def test_shipped_opensandbox_config_defaults_to_deny_all_network_policy() -> None:
+def test_shipped_opensandbox_config_defaults_to_the_model_only_rule() -> None:
     import yaml
 
     config_path = Path(__file__).parents[3] / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
     shipped = yaml.safe_load(config_path.read_text())["sandbox"]["opensandbox"]["create"]
-    assert shipped["network_policy"] == {"defaultAction": "deny", "egress": []}
-    assert opensandbox_provider.OpenSandboxCreateConfig(**shipped).network_policy == {
-        "defaultAction": "deny",
-        "egress": [],
-    }
+    assert (shipped["network_rule"], shipped["allowed_hosts"]) == ("model_only", [])
+    config = opensandbox_provider.OpenSandboxCreateConfig(**shipped)
+    assert (config.network_rule, config.allowed_hosts) == ("model_only", ())
 
 
 async def test_direct_create_passes_resource_requests_to_sdk_create(

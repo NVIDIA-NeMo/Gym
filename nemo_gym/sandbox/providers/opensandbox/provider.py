@@ -102,7 +102,7 @@ from nemo_gym.telemetry.gym_metrics import record_sandbox_create_retry
 from nemo_gym.telemetry.setup import is_metrics_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.utils.exception_inspection import error_to_http_status, explicit_causes
-from nemo_gym.utils.network_policy import allowlist_policy, model_server_hosts
+from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
 LOGGER = logging.getLogger(__name__)
@@ -949,12 +949,11 @@ class OpenSandboxCreateConfig:
     # Per-call budget of one renewal: a hung renew must not use up the TTL it extends.
     # Unset, the connection's request timeout applies (60 s without one).
     renew_timeout_s: float | None = None
-    # Default egress policy applied when a sandbox's provider_options omits network_policy.
-    # Defaults to deny-all; set None to omit network_policy from creates, or pass a mapping
-    # (for example {"defaultAction": "allow", "egress": []}) for a deployment-wide policy.
-    network_policy: Mapping[str, Any] | None = field(
-        default_factory=lambda: copy.deepcopy(DEFAULT_NETWORK_POLICY), kw_only=True
-    )
+    # The egress rule (see ``NetworkRule``) of a sandbox whose provider_options names no network_policy.
+    # ``model_only``, the default, denies all egress but the hosts of the run's model servers and ``allowed_hosts``;
+    # ``no_network`` and ``hosts_only`` allow only ``allowed_hosts``; ``inherit`` sends no policy.
+    network_rule: NetworkRule = field(default="model_only", kw_only=True)
+    allowed_hosts: tuple[str, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome_policy, OpenSandboxCreateOutcomePolicy):
@@ -963,10 +962,9 @@ class OpenSandboxCreateConfig:
             )
         if self.image_pull_policy is not None:
             validate_image_pull_policy(self.image_pull_policy)
-        if self.network_policy is not None:
-            if not isinstance(self.network_policy, Mapping):
-                raise TypeError("create.network_policy must be a mapping")
-            object.__setattr__(self, "network_policy", copy.deepcopy(dict(self.network_policy)))
+        object.__setattr__(
+            self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
+        )
         if self.timeout_s is not None and self.timeout_s <= 0:
             raise ValueError("create.timeout_s must be > 0")
         if self.renew_interval_s is not None and (
@@ -1571,22 +1569,15 @@ class OpenSandboxProvider:
         return resolved
 
     def _resolve_network_policy(self, policy: Mapping[str, Any] | None) -> dict[str, Any] | None:
-        """Return the effective egress policy: per-sandbox option when set, else ``create.network_policy``.
+        """Return the effective egress policy: the sandbox's own when set, else the one ``create.network_rule`` gives.
 
-        A ``create.network_policy`` that denies by default also allows the hosts of the model servers in the run's
-        config, so a harness inside the sandbox reaches the model. A per-sandbox policy is used as given.
+        ``inherit`` gives none. The default rule needs no declared enforcement: it is sent to every deployment.
         """
         if policy is not None:
             return copy.deepcopy(dict(policy))
-        if self._create.network_policy is None:
+        if self._create.network_rule == "inherit":
             return None
-        effective = copy.deepcopy(dict(self._create.network_policy))
-        if effective.get("defaultAction", "deny") == "deny":
-            egress = list(effective.get("egress") or [])
-            allowed = {rule.get("target") for rule in egress if isinstance(rule, Mapping)}
-            egress += [{"action": "allow", "target": host} for host in model_server_hosts() if host not in allowed]
-            effective["egress"] = egress
-        return effective
+        return allowlist_policy(default_network_hosts(self._create.network_rule, self._create.allowed_hosts))
 
     def _connection_config(
         self,

@@ -468,7 +468,7 @@ async def test_a_sandbox_without_a_policy_gives_its_sidecars_none(provider, monk
     unrestricted_provider = opensandbox_provider.OpenSandboxProvider(
         probe={"command": None},
         operations={"retries": 0, "close_timeout_s": 1},
-        create={"retries": 0, "network_policy": None},
+        create={"retries": 0, "network_rule": "inherit"},
     )
     _peers(unrestricted_provider, monkeypatch)
 
@@ -550,11 +550,11 @@ async def test_an_sdk_that_drops_a_rules_ports_starts_no_sandbox(provider, monke
         await provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))
     assert FakeSandbox.created == []
 
-    # A sandbox without a policy (create.network_policy=None) gets no rule, so the same SDK still creates it.
+    # A sandbox without a policy (create.network_rule: inherit) gets no rule, so the same SDK still creates it.
     unrestricted_provider = opensandbox_provider.OpenSandboxProvider(
         probe={"command": None},
         operations={"retries": 0, "close_timeout_s": 1},
-        create={"retries": 0, "network_policy": None},
+        create={"retries": 0, "network_rule": "inherit"},
     )
     _peers(unrestricted_provider, monkeypatch)
     await unrestricted_provider.create(SandboxSpec(image="task:1", sidecars=[_SERVICE]))

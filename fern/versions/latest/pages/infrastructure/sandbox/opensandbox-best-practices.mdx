@@ -26,8 +26,8 @@ See the [OpenSandbox Provider](/infrastructure/sandbox/opensandbox) page for the
    seconds ([background execution and timeouts](#background-execution-and-timeouts)).
 5. **Retry creates, never commands** — a retried command can run twice
    ([retries](#retries-creates-yes-commands-no)).
-6. **Verify cluster egress enforcement and allowlists** — OpenSandbox applies a default deny-all
-   egress policy (`create.network_policy`), so allow what the harness needs and confirm your
+6. **Verify cluster egress enforcement and allowlists** — OpenSandbox denies egress by
+   default (`create.network_rule: model_only`), so allow what the harness needs and confirm your
    cluster runs `dns+nft` ([egress controls](#egress-controls)).
 7. **Clean up zombie sandboxes** — reap an interrupted run by its `run` id, set `ttl_s` as the
    backstop, and keep attribution on so the run is findable ([be a good tenant](#be-a-good-tenant)).
@@ -176,15 +176,15 @@ daemon is not listening yet, and the resulting 502 kills the rollout.
 
 ## Egress controls
 
-By default, `create.network_policy` applies a deny-all egress policy (`defaultAction: deny`,
-`egress: []`) to every sandbox, plus allow rules for the hosts of the run's model servers, so a
-harness inside the sandbox still reaches the model. For benchmarks this prevents an agent from `pip install`ing its
+By default, `create.network_rule: model_only` denies every sandbox all egress but the hosts of the
+run's model servers and `create.allowed_hosts`, so a harness inside the sandbox still reaches the
+model. For benchmarks this prevents an agent from `pip install`ing its
 way around a task, fetching an upstream fix from GitHub, or exfiltrating the test set.
 Harness-level deny lists (such as opencode's `git fetch` / `curl github.com` permission rules)
 are advisory; the network policy is the enforced layer.
 
-Override it per sandbox with `provider_options.network_policy` (or globally with
-`create.network_policy`). Rules are evaluated in order, match FQDNs or wildcard domains, and fall
+Override it per sandbox with `provider_options.network_policy`, or add hosts for every sandbox with
+`create.allowed_hosts`. Rules are evaluated in order, match FQDNs or wildcard domains, and fall
 through to `defaultAction`:
 
 ```yaml
@@ -202,7 +202,7 @@ sandbox_config:
 ```
 
 To omit the egress policy on a deployment without an egress sidecar (or when unrestricted egress
-is explicitly required), set `sandbox.opensandbox.create.network_policy: null`.
+is explicitly required), set `sandbox.opensandbox.create.network_rule: inherit`.
 
 What happens on create: the server injects the egress sidecar, drops `NET_ADMIN` from the sandbox
 container so only the sidecar can touch the network stack, and routes DNS through the sidecar.
@@ -217,7 +217,7 @@ Things to know:
   artifact host — must be listed, or the first model call fails inside the sandbox with a
   connection error that looks like an infrastructure outage.
 - A create with `network_policy` is rejected if the server has no egress image configured; that
-  is a cluster setup gap, not a config typo (set `create.network_policy: null` only if that
+  is a cluster setup gap, not a config typo (set `create.network_rule: inherit` only if that
   cluster cannot run the egress sidecar and unrestricted egress is acceptable).
 - `OPENSANDBOX_EGRESS_*` variables in the sandbox `env` configure the sidecar (proxy behavior,
   nameserver exemptions). Without a `network_policy` they are silently dropped, because there is

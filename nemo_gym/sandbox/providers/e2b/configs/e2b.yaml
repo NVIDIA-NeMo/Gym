@@ -80,9 +80,13 @@ sandbox:
       restore_login_env: false
       # Secure the sandbox envd service with an access token.
       secure: true
-      # Deny outbound internet access by default, except to the hosts of the run's model servers (unless
-      # `network` below is set). Set true for workloads that need unrestricted egress.
+      # Deny outbound internet access by default. Set true for workloads that need unrestricted egress.
       allow_internet_access: false
+      # The egress rule of a sandbox whose provider_options names no network_policy, applied when
+      # allow_internet_access is false and `network` below is unset. model_only allows the hosts of the run's
+      # model servers and allowed_hosts; no_network and hosts_only allow only allowed_hosts; inherit adds nothing.
+      network_rule: model_only
+      allowed_hosts: []
       # Outbound traffic rules (CIDRs, IPs or hostnames). deny_out 0.0.0.0/0
       # with an allow_out list permits only the listed hosts, e.g.:
       #   network:

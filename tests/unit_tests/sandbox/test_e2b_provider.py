@@ -63,6 +63,7 @@ from nemo_gym.sandbox.providers.e2b.provider import (
     E2BSnapshotError,
 )
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.utils import network_policy
 
 
 pytestmark = pytest.mark.sandbox
@@ -1142,23 +1143,39 @@ class TestCreateAndLifecycle:
         assert handle.raw.create_kwargs["allow_internet_access"] is False
         assert handle.raw.create_kwargs["network"] == _NETWORK
 
-    async def test_the_deny_default_allows_the_model_servers(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(e2b_provider, "model_server_hosts", lambda: ["10.0.0.7"])
+    async def test_the_default_rule_allows_its_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
 
-        default = await E2BProvider(create={"template": "base"}).create(_spec())
-        assert default.raw.create_kwargs["allow_internet_access"] is False
-        assert default.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": ["10.0.0.7"]}
+        async def network(create: dict[str, object], **spec: object) -> object:
+            handle = await E2BProvider(create={"template": "base", **create}).create(_spec(**spec))
+            assert handle.raw.create_kwargs["allow_internet_access"] is create.get("allow_internet_access", False)
+            return handle.raw.create_kwargs.get("network")
+
+        deny = ["0.0.0.0/0"]
+        assert await network({}) == {"deny_out": deny, "allow_out": ["10.0.0.7"]}
+        assert await network({"allowed_hosts": ["pypi.org"]}) == {
+            "deny_out": deny,
+            "allow_out": ["10.0.0.7", "pypi.org"],
+        }
+        hosts_only = {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}
+        assert await network(hosts_only) == {"deny_out": deny, "allow_out": ["pypi.org"]}
+        # A rule that allows no host keeps the plain deny-all of allow_internet_access.
+        assert await network({"network_rule": "no_network"}) is None
+        assert await network({"network_rule": "inherit"}) is None
 
         # An operator's own create.network and an unrestricted deployment are left as written.
-        configured = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
-        assert configured.raw.create_kwargs["network"] == _NETWORK
-        unrestricted = await E2BProvider(create={"template": "base", "allow_internet_access": True}).create(_spec())
-        assert "network" not in unrestricted.raw.create_kwargs
+        assert await network({"network": _NETWORK}) == _NETWORK
+        assert await network({"allow_internet_access": True}) is None
 
         # A sandbox's own policy is used as given.
         own = {"defaultAction": "deny", "egress": []}
-        handle = await E2BProvider(create={"template": "base"}).create(_spec(provider_options={"network_policy": own}))
-        assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": []}
+        assert await network({}, provider_options={"network_policy": own}) == {"deny_out": deny, "allow_out": []}
+
+    def test_an_invalid_default_network_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="create.network_rule must be one of"):
+            E2BProvider(create={"template": "base", "network_rule": "model_and_tools"})
+        with pytest.raises(ValueError, match="create.allowed_hosts must be a list"):
+            E2BProvider(create={"template": "base", "allowed_hosts": "pypi.org"})
 
     async def test_extension_params_create_through_rest_api_then_connect(self) -> None:
         provider = E2BProvider(

@@ -3,7 +3,7 @@
 """Egress rules that limit a sandbox to a few hosts, for agents and for resources servers that lend a sandbox."""
 
 import ipaddress
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from nemo_gym.config.global_config import MODEL_SERVER_TYPE_KEY_NAME, maybe_get_global_config_dict
@@ -60,3 +60,25 @@ def model_server_hosts() -> list[str]:
             except ValueError:
                 continue
     return sorted(hosts)
+
+
+# The egress rules a provider can apply by default, to a sandbox that names no policy of its own. ``model_and_tools``
+# is left out: a provider knows the run's model servers, not which servers a harness calls for tools.
+DEFAULT_NETWORK_RULES = ("inherit", "no_network", "model_only", "hosts_only")
+
+
+def check_default_network(section: str, rule: object, allowed_hosts: object) -> tuple[str, ...]:
+    """Validate a provider config's ``network_rule`` and ``allowed_hosts``; return the hosts as a tuple."""
+    if rule not in DEFAULT_NETWORK_RULES:
+        raise ValueError(f"{section}.network_rule must be one of {', '.join(DEFAULT_NETWORK_RULES)}, got {rule!r}")
+    if isinstance(allowed_hosts, str) or not isinstance(allowed_hosts, Sequence):
+        raise ValueError(f"{section}.allowed_hosts must be a list of host names or addresses")
+    if not all(isinstance(host, str) and host for host in allowed_hosts):
+        raise ValueError(f"{section}.allowed_hosts entries must be non-empty strings")
+    return tuple(allowed_hosts)
+
+
+def default_network_hosts(rule: str, allowed_hosts: Iterable[str]) -> list[str]:
+    """The hosts a provider's default ``rule`` allows: for ``model_only`` the run's model servers, then
+    ``allowed_hosts``."""
+    return [*(model_server_hosts() if rule == "model_only" else ()), *allowed_hosts]
