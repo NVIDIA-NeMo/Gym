@@ -794,3 +794,60 @@ def test_a_failed_sidecar_shutdown_is_reported_once_and_the_close_releases_the_s
     # The stop runs once and the close is final.
     assert stop.await_count == 1
     assert box.disconnected
+
+
+class _UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+def test_a_sidecar_that_never_gets_ready_reports_on_close_whether_its_stop_arrived(
+    agent, client, borrow, monkeypatch, delivered
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    box, _ = borrow(lambda command: _ok())
+    sidecar = _UnreadyModelSidecar(delivered=delivered)
+    box.sidecar = lambda name: sidecar
+    box.disconnect = AsyncMock()
+    monkeypatch.setattr(sandbox.StirrupSessionState, "install_runtime", AsyncMock())
+    model = {"responses_api_models": {"vllm_model": {"model": "served-model"}}}
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}, "policy_model": model})
+
+    with raises_agent_failure(TimeoutError):
+        _seed(client, sandbox_access=_sandbox_access())
+    closed = _close(client).json()
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    box.disconnect.assert_awaited_once()
+    if delivered:
+        # A confirmed cleanup leaves nothing to report beyond the seed's own error.
+        assert closed.get("cleanup_confirmed") is None and closed.get("agent_observations") is None
+    else:
+        assert closed["cleanup_confirmed"] is False
+        gaps = [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+        assert gaps.count("model_sidecar_shutdown_failed") == 1
