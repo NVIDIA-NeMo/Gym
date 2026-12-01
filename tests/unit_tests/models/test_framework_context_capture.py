@@ -8,6 +8,7 @@ from copy import deepcopy
 
 import pytest
 
+from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
 from nemo_gym.models.token_capture.external_capture import VLLMWorkerCaptureHandler
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore
 from nemo_gym.models.token_capture.replay import replay_context, summarize_replay
@@ -254,6 +255,7 @@ async def test_chat_tool_reasoning_matches_only_equivalent_transitions(ledger, m
         assert second is None and context.parent_resolution.reason == "no_match"
 
 
+@pytest.mark.parametrize("suffix_role", [None, "user", "developer"])
 @pytest.mark.parametrize(
     "change",
     [
@@ -270,7 +272,7 @@ async def test_chat_tool_reasoning_matches_only_equivalent_transitions(ledger, m
         "opt_out",
     ],
 )
-async def test_hermes_parallel_tool_id_replay_preserves_result_bindings(ledger, change):
+async def test_hermes_parallel_tool_id_replay_preserves_result_bindings(ledger, change, suffix_role):
     served = _chat_tool_turn("<think>Read both fixtures. </think>")
     first_tool = served["tool_calls"][0]
     first_tool["id"] = "chatcmpl-tool-afd263558a1b0e79"
@@ -311,18 +313,23 @@ async def test_hermes_parallel_tool_id_replay_preserves_result_bindings(ledger, 
         results[0]["tool_call_id"], results[1]["tool_call_id"] = results[1]["tool_call_id"], results[0]["tool_call_id"]
     if change == "missing_result":
         results.pop()
-    if change == "extra_result":
-        results.append(dict(results[0]))
     history = _CHAT_PROMPT + [echo, *results]
+    if suffix_role is not None:
+        history.append({"role": suffix_role, "content": "continue"})
+    if change == "extra_result":
+        history.append(dict(results[0]))
     original_history = deepcopy(history)
+    history = NeMoGymChatCompletionCreateParamsNonStreaming(messages=history).model_dump(exclude_none=True)["messages"]
     follow_up = _chat_tool_turn("<think>Check the result. </think>")
     matches = change is None or original_ids
-    context, second = await _serve(ledger, "second", history, served_message=follow_up, splice=matches, **options)
+    context, second = await _serve(ledger, "second", history, served_message=follow_up, splice=True, **options)
     assert context.request_items == original_history == history
     if not matches:
         assert second is None and context.parent_resolution.reason == "no_match"
+        assert not context.committed
+        assert len((await ledger.manifest("rollout-1"))["records"]) == 1
         return
-    assert second.mode == "token_in" and second.parent_call_id == "first"
+    assert second.mode == "token_in" and second.parent_call_id == "first" and context.committed
     next_echo = {**_chat_tool_turn(""), "reasoning_content": "Check the result. "}
     next_history = history + [next_echo, {"role": "tool", "tool_call_id": "call-1", "content": "Confirmed"}]
     _, third = await _serve(ledger, "third", next_history, splice=True, **options)

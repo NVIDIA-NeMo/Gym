@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from itertools import takewhile
 
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint, conversation_digest
 
@@ -128,7 +129,9 @@ def _capture_hermes_ids(items: list[dict], normalized: list[dict], *, served_rep
                 for item, call_id in zip(results, ids, strict=True)
             ):
                 continue
-            if end < len(items) and items[end].get("role") == "tool":
+            # User/developer suffixes cannot hide extra results for this turn.
+            suffix = takewhile(lambda item: item.get("role") != "assistant", items[end:])
+            if any(item.get("role") == "tool" for item in suffix):
                 continue
 
         item = items[index]
