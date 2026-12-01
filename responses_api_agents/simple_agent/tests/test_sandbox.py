@@ -397,7 +397,7 @@ def test_the_runner_reports_what_the_loop_raised(tmp_path: Path) -> None:
         "model_server": {"host": "127.0.0.1", "port": 9},
         "body": {"input": "hi"},
         # An argument the loop does not take fails it before any model call.
-        "loop": {"model_url_path": MODEL_PATH, "in_session": True, "max_steps": 1},
+        "loop": {"model_url_path": MODEL_PATH, "in_session": True, "unsupported_loop_argument": 1},
     }
     (tmp_path / "input.json").write_text(json.dumps(payload))
 
@@ -406,7 +406,7 @@ def test_the_runner_reports_what_the_loop_raised(tmp_path: Path) -> None:
     output = json.loads((tmp_path / "output.json").read_text())
     assert status == 1
     assert output["error_type"] == "TypeError"
-    assert "max_steps" in output["error"]
+    assert "unsupported_loop_argument" in output["error"]
 
 
 def test_the_runtime_holds_every_distribution_the_loop_imports() -> None:
