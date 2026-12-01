@@ -96,6 +96,7 @@ async def test_close_returns_bound_ids_without_model_requests():
             task_id={"taskset": "tests", "task_id": "task"},
         ),
         session=SimpleNamespace(close=AsyncMock()),
+        runtime=None,
         trajectory=trajectory,
     )
     receipt = await agent._close_agent_session_state(state)
