@@ -137,6 +137,7 @@ the host while the agent runs. This server adds no network policy: the tasks nee
 | `sandbox.py` | The steps run in one task container. |
 | `checkout.py` | Clones the pinned commit, validates the checkout and the account set, and packs what a container needs. |
 | `account_lock.py` | The shared-directory lock. |
+| `task_data.py` | The schema of a prepared row's task fields. |
 | `trajectory.py` | Turns a Gym response into the checkout's trajectory log and agent status. |
 | `export_tool_catalog.py` | Captures the tool catalog the dataset is built from. |
 | `sandbox_scripts/` | Scripts that run inside the task container. They import the checkout's modules and copy none of its code. |

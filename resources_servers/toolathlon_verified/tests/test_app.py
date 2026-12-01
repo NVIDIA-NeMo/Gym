@@ -18,8 +18,8 @@ from nemo_gym.server_runtime import (
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     ResourcesSessionLostError,
+    check_resources_session_contract,
 )
-from nemo_gym.server_runtime.testing.session_conformance import check_resources_session_contract
 from nemo_gym.verification import exercise_verifier_fixture
 from resources_servers.toolathlon_verified.app import (
     TIME_LIMIT_MESSAGE,
