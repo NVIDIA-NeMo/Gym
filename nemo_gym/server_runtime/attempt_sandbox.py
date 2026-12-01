@@ -30,8 +30,8 @@ class AttemptSandboxConfig(SandboxConfig):
     ``network`` must name a rule, so no attempt starts with the provider's default egress by accident: ``model_only``,
     with ``model_server`` set to the agent's model server, for an agent that only calls the model; ``model_and_tools``
     with ``tool_servers`` naming every server whose tools the episode grants. A rule allows a server's whole host.
-    ``ttl_s`` must be set, so the provider reclaims a sandbox the server could not stop; it must exceed the episode
-    timeout plus the cleanup timeout.
+    ``ttl_s`` sets the lifetime on providers that enforce it. Allow for the episode timeout, checkpoint pauses
+    and cleanup before expiry.
 
     Attributes:
         image: The main container's image, unless the Resources Server declares one at seed.
@@ -40,13 +40,12 @@ class AttemptSandboxConfig(SandboxConfig):
 
     image: str | None = None
     workdir: str | None = None
+    ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def _explicit_network_and_lifetime(self) -> "AttemptSandboxConfig":
+    def _explicit_network(self) -> "AttemptSandboxConfig":
         if self.network is None:
             raise ValueError("an attempt sandbox needs a network rule, such as network: model_only")
-        if self.ttl_s is None:
-            raise ValueError("an attempt sandbox needs ttl_s, so the provider reclaims one the server cannot stop")
         return self
 
 

@@ -786,7 +786,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     # process when its seed lends no sandbox, as Simple Agent's does. An environment server that owns the attempt's
     # sandbox asks only for such a task: any tool, an HTTP one included, makes the agent borrow the sandbox whatever
     # this says. It then lends the agent nothing and starts a sandbox for the verifier alone, if any. A harness that
-    # runs commands itself, such as a CLI, leaves it False and is lent the sandbox at seed.
+    # runs commands itself, such as a CLI, leaves it False and is lent the sandbox at seed. A subclass must
+    # declare this in its own class body because it may replace the loop or supply tools of its own.
     runs_loop_without_sandbox: ClassVar[bool] = False
     _checkpoint_participant: Optional[AgentSessionParticipant] = PrivateAttr(default=None)
     _restart_only: Optional[RestartOnlyAgentParticipant] = PrivateAttr(default=None)
@@ -1031,7 +1032,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         return AgentSessionCapabilitiesResponse(
             supports_task_tool_context=self.supports_task_tool_context(),
             continuation=self._agent_continuation_capabilities(),
-            runs_loop_without_sandbox=self.runs_loop_without_sandbox,
+            runs_loop_without_sandbox=type(self).__dict__.get("runs_loop_without_sandbox", False),
         )
 
     async def seed_agent_session(

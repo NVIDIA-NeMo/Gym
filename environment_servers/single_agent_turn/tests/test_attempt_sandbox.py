@@ -31,6 +31,7 @@ from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
     AttemptSandboxConfig,
     OwnedSandboxes,
+    SingleAgentTurnRequest,
     SingleAgentTurnResponse,
 )
 from tests.helpers.single_agent_turn import _environment_server, _request, _Response
@@ -51,6 +52,8 @@ class _Provider:
         self.boxes: dict[str, dict[str, Any]] = {}
         self.rules: list[tuple[str, list[str]]] = []
         self.fail_create: Exception | None = None
+        self.commands: list[tuple[str, str | None]] = []
+        self.exec_result = SandboxExecResult(stdout="", stderr=None, return_code=0)
         # The serialize call, counting from 1, that fails: the second describes the sandbox to the verifier.
         self.fail_serialize_at: int | None = None
         self.serializations = 0
@@ -67,7 +70,8 @@ class _Provider:
         return SandboxHandle(sandbox_id=sandbox_id, provider_name=self.name, raw=None)
 
     async def exec(self, handle: SandboxHandle, command: str, **kwargs: Any) -> SandboxExecResult:
-        return SandboxExecResult(stdout="", stderr=None, return_code=0)
+        self.commands.append((command, kwargs.get("cwd")))
+        return self.exec_result
 
     async def upload_file(self, handle: SandboxHandle, source_path: Any, target_path: str) -> None:
         pass
@@ -171,6 +175,7 @@ async def test_an_attempt_borrows_one_model_only_sandbox_for_its_turn_and_its_ve
     verify_body = client.calls[paths.index("/verify")][2]["json"]
     lent = SandboxAccess.model_validate(verify_body[NG_SANDBOX_ACCESS_KEY])
     assert lent.connection.descriptor == seed.sandbox_access.connection.descriptor
+    assert lent.workdir == seed.sandbox_access.workdir
     # The lent sandbox's access never reaches the stored result, even from a verifier that echoes it.
     assert NG_SANDBOX_ACCESS_KEY not in result.result.model_dump()
     # It is stopped once the episode ends.
@@ -233,6 +238,33 @@ async def test_a_sandbox_that_cannot_start_fails_the_attempt_for_a_retry_before_
     assert paths == ["/seed_session", "/close_session"]
 
 
+async def test_the_workdir_is_created_from_root_before_lending() -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider, sandbox_config=_attempt_sandbox_config(workdir="/task dir"))
+
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert provider.commands == [("mkdir -p '/task dir'", "/")]
+    seed = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"])
+    assert seed.sandbox_access.workdir == "/task dir"
+
+
+async def test_a_failed_workdir_setup_stops_the_sandbox_before_lending() -> None:
+    provider = _Provider()
+    provider.exec_result = SandboxExecResult(stdout="", stderr="read-only filesystem", return_code=1)
+    server, client = _lending_server(provider)
+
+    result = await server.run_request(_request())
+
+    assert (result.failure.stage, result.failure.terminal) == ("seed", False)
+    assert "read-only filesystem" in result.failure.failure_reason
+    assert provider.serializations == 0
+    assert [path for _, path, _ in client.calls] == ["/seed_session", "/close_session"]
+    assert list(provider.boxes) == ["sb-1"]
+    assert provider.running() == []
+
+
 async def test_a_failed_agent_turn_still_stops_the_sandbox() -> None:
     provider = _Provider()
     server, client = _lending_server(provider)
@@ -245,9 +277,12 @@ async def test_a_failed_agent_turn_still_stops_the_sandbox() -> None:
     assert provider.running() == []
 
 
-async def test_a_cancelled_attempt_stops_its_sandbox_after_closing_the_agent() -> None:
+async def test_a_cancelled_attempt_stops_its_sandbox_after_closing_the_agent(caplog: pytest.LogCaptureFixture) -> None:
     provider = _Provider()
     server, client = _lending_server(provider, agent_delay_s=0.2)
+    # Cancellation interrupts the agent call before it consumes its reply and skips verification.
+    del client.responses[4]
+    del client.responses[2]
     stops: list[str] = []
     close = provider.close
 
@@ -257,23 +292,64 @@ async def test_a_cancelled_attempt_stops_its_sandbox_after_closing_the_agent() -
 
     provider.close = recording_close
 
-    episode = asyncio.create_task(server.run_request(_request()))
-    while "/ng-rollout/rollout-a2/v1/responses" not in [path for _, path, _ in client.calls]:
-        await asyncio.sleep(0.01)
-    episode.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await episode
+    async with asyncio.TaskGroup() as tasks:
+        episode = tasks.create_task(server.run_request(_request()))
+        async with asyncio.timeout(5):
+            while not any(path == client.slow_path for _, path, _ in client.calls):
+                await asyncio.sleep(0.01)
+        episode.cancel()
 
+    assert episode.cancelled()
+    assert "Episode cleanup failed" not in caplog.text
     assert provider.running() == []
     # The agent session was closed before its sandbox stopped.
     assert stops == ["/v1/agent_sessions/close"]
 
 
-def test_the_attempt_sandbox_needs_a_network_rule_and_a_lifetime() -> None:
+async def test_the_attempt_is_marked_for_restart_before_its_sandbox_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _Provider()
+    server, _ = _lending_server(provider)
+    sandboxes_at_restart: list[list[str]] = []
+
+    async def record_restart(self: SingleAgentTurnEnvironmentServer, request: SingleAgentTurnRequest) -> None:
+        sandboxes_at_restart.append(list(provider.boxes))
+
+    monkeypatch.setattr(type(server), "checkpoint_restart", record_restart)
+
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert sandboxes_at_restart == [[]]
+
+
+async def test_overlapping_attempts_on_one_owner_have_distinct_sandboxes() -> None:
+    provider = _Provider()
+    first, first_client = _lending_server(provider, agent_delay_s=0.2)
+    second, second_client = _lending_server(None, agent_delay_s=0.2)
+    # Separate scripted clients for the two requests, sharing the worker's actual sandbox owner.
+    second._owned_sandboxes["sandbox_provider"] = first.sandboxes
+
+    async with asyncio.timeout(5):
+        results = await asyncio.gather(first.run_request(_request()), second.run_request(_request()))
+
+    assert [result.failure for result in results] == [None, None]
+    descriptors = [
+        client.calls[1][2]["json"]["sandbox_access"]["connection"]["descriptor"]
+        for client in (first_client, second_client)
+    ]
+    assert {descriptor["sandbox_id"] for descriptor in descriptors} == {"sb-1", "sb-2"}
+    assert provider.running() == []
+
+
+def test_the_attempt_sandbox_needs_a_network_rule() -> None:
     with pytest.raises(ValidationError, match="network rule"):
         AttemptSandboxConfig.model_validate(_attempt_sandbox_config(network=None, model_server=None))
+
+
+@pytest.mark.parametrize("ttl", [None, 0, -1, float("inf"), float("nan")])
+def test_the_attempt_sandbox_needs_a_positive_finite_lifetime(ttl: float | None) -> None:
     with pytest.raises(ValidationError, match="ttl_s"):
-        AttemptSandboxConfig.model_validate(_attempt_sandbox_config(ttl_s=None))
+        AttemptSandboxConfig.model_validate(_attempt_sandbox_config(ttl_s=ttl))
 
 
 def test_the_provider_and_the_sandbox_settings_come_together() -> None:
@@ -374,7 +450,7 @@ def test_startup_refuses_a_rule_that_blocks_the_tools_an_episode_grants(
     grants: dict[str, Any], network: str, tool_servers: list[str], refused: bool
 ) -> None:
     sandbox_config = _attempt_sandbox_config(network=network, tool_servers=tool_servers)
-    server, client = _lending_server(_Provider(), sandbox_config=sandbox_config, **grants)
+    server, client = _lending_server(None, sandbox_config=sandbox_config, **grants)
     # An OpenSandbox deployment that enforces egress allowlists, so it can apply every restricted rule.
     opensandbox = {"opensandbox": {"networking": {"enforces_network_policy": True}}}
     client.global_config_dict = OmegaConf.merge(client.global_config_dict, {"attempt_sandboxes": opensandbox})
@@ -384,6 +460,7 @@ def test_startup_refuses_a_rule_that_blocks_the_tools_an_episode_grants(
             server.check_sandbox_provider()
     else:
         server.check_sandbox_provider()
+        assert "sandbox_provider" in server._owned_sandboxes
 
 
 def test_the_attempt_sandbox_must_outlive_the_episode_and_its_cleanup() -> None:

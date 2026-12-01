@@ -395,6 +395,10 @@ def test_without_a_sandbox_provider_the_agent_runs_where_it_ran_before() -> None
             "'resources' declares verifier_mode 'separate' at seed, but environment sets no sandbox_provider",
         ),
         (
+            {"configured": False, "lent": SandboxAccess.model_validate(ACCESS), "verifier_mode": "separate"},
+            "'resources' declares verifier_mode 'separate' at seed, but environment sets no sandbox_provider",
+        ),
+        (
             {"verifier_mode": "shared", "agent_runs_loop_without_sandbox": True},
             "declares verifier_mode 'shared', but the agent borrows no group to share",
         ),
@@ -731,7 +735,7 @@ async def test_stopping_an_attempt_that_started_nothing_builds_no_provider() -> 
 def test_an_attempt_sandbox_names_a_network_rule_and_a_lifetime() -> None:
     with pytest.raises(ValidationError, match="needs a network rule"):
         AttemptSandboxConfig(ttl_s=3600)
-    with pytest.raises(ValidationError, match="needs ttl_s"):
+    with pytest.raises(ValidationError, match="ttl_s"):
         AttemptSandboxConfig(network="inherit")
 
 
@@ -798,12 +802,13 @@ async def test_another_environment_server_types_cancelled_attempt_leaves_no_grou
     provider = _Provider()
     server = _server(provider, server_type=type("Waiting", (_Server,), {"turn": asyncio.Event()}))
 
-    episode = asyncio.create_task(server.run_request(_request()))
-    while provider.running() != ["sb-1"]:
-        await asyncio.sleep(0.01)
-    episode.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await episode
+    async with asyncio.TaskGroup() as tasks:
+        episode = tasks.create_task(server.run_request(_request()))
+        async with asyncio.timeout(5):
+            while provider.running() != ["sb-1"]:
+                await asyncio.sleep(0.01)
+        episode.cancel()
+    assert episode.cancelled()
 
     assert provider.running() == []
     assert server.sandboxes.keys == []
