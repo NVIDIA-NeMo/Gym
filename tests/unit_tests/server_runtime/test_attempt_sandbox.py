@@ -130,6 +130,53 @@ def test_an_undeclared_verifier_mode_is_none_and_stays_off_the_wire() -> None:
         ResourcesSeedSessionResponse(resources_session_id="s", verifier_mode="mixed")
 
 
+class _OwnReply(_Verifier):
+    """Overrides seed_session and builds its reply without sandbox_declaration."""
+
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id)
+
+
+class _OwnDictReply(_Verifier):
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        return {"resources_session_id": body.resources_session_id}
+
+
+class _OwnReplyWithMode(_Verifier):
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id, verifier_mode="shared")
+
+
+class _OwnReplyNoMode(_Verifier):
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id)
+
+
+@pytest.mark.parametrize("cls", [_OwnReply, _OwnDictReply])
+def test_an_overridden_seed_that_drops_the_declaration_still_sends_the_class_verifier_mode(
+    cls: type[SimpleResourcesServer],
+) -> None:
+    reply = _resources(cls).post("/seed_session", json=SEED)
+
+    assert reply.status_code == 200
+    # Without it, the Environment Server would read "none" and run a separate verifier with no sandbox.
+    assert ResourcesSeedSessionResponse.model_validate(reply.json()).verifier_mode == "separate"
+
+
+def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one_sends_none() -> None:
+    explicit = _resources(_OwnReplyWithMode).post("/seed_session", json=SEED).json()
+    undeclared = _resources(_OwnReplyNoMode).post("/seed_session", json=SEED).json()
+
+    assert explicit["verifier_mode"] == "shared"
+    assert "verifier_mode" not in undeclared
+
+
 def test_a_server_that_prepares_the_group_declares_it_and_serves_the_prepare_route() -> None:
     _Preparer.prepared.clear()
     client = _resources(_Preparer)
