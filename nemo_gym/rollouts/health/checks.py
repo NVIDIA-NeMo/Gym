@@ -990,7 +990,8 @@ def _rollout_tool_call_failed(trajectory: dict[str, Any], subject: dict[str, int
 
     A marker also counts only when no call to the same tools returned a non-empty output without it. OpenCode returns
     ``ripgrep execution failed`` both when ripgrep cannot run and when a search names a path that does not exist, so a
-    search that returned results in the same rollout shows the tool works and the marked call was a bad path."""
+    search that returned results in the same rollout shows the tool works and the marked call was a bad path. Only a
+    call recorded as ``completed`` shows that: a failed or cancelled call carries its error text as output."""
     marked: dict[str, int] = {}
     worked: set[str] = set()
     for call in trajectory.get("tool_calls") or []:
@@ -1005,7 +1006,7 @@ def _rollout_tool_call_failed(trajectory: dict[str, Any], subject: dict[str, int
             if opening.startswith(marker):
                 if call.get("status") != "completed":
                     marked[marker] = marked.get(marker, 0) + 1
-            elif opening:
+            elif opening and call.get("status") == "completed":
                 worked.add(marker)
     failed = sum(count for marker, count in marked.items() if marker not in worked)
     if not failed:

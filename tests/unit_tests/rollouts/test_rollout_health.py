@@ -4402,6 +4402,29 @@ def test_a_marked_search_next_to_a_search_that_ran_is_not_a_tool_failure(tmp_pat
     assert findings == []
 
 
+@pytest.mark.parametrize("marked_first", [True, False])
+@pytest.mark.parametrize(
+    "unsuccessful",
+    [
+        _tool_call(2, "ripgrep: permission denied") | {"status": "failed"},
+        _tool_call(2, "Tool execution aborted") | {"status": "cancelled"},
+        _tool_call(2, "src/app.py") | {"tool_name": "glob"},
+    ],
+    ids=["failed", "cancelled", "no-status"],
+)
+def test_a_search_that_did_not_complete_does_not_show_the_search_tool_runs(
+    tmp_path: Path, unsuccessful: dict, marked_first: bool
+) -> None:
+    # OpenCode keeps the error text of a failed or cancelled call as its output, so only a completed search
+    # shows that ripgrep runs.
+    marked = _tool_call(1, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"}
+    calls = [marked, unsuccessful] if marked_first else [unsuccessful, marked]
+
+    _, findings = _tool_call_failed_findings(tmp_path, calls)
+
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+
 def test_a_search_with_no_output_or_another_tool_does_not_show_the_search_tool_runs(tmp_path: Path) -> None:
     failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"} for i in range(3)]
     no_output = [_tool_call(10, None), _tool_call(11, "  "), _tool_call(12, {"unrelated": "x"})]
