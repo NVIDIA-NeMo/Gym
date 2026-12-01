@@ -349,7 +349,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     cleanup_timeout_seconds: PositiveFloat = 180
     sandbox_ttl_slack_s: float = Field(default=900, ge=0)
     sandbox_provider_options: dict[str, Any] = Field(default_factory=dict)
-    # Per-task egress allow-list file (for example benchmarks/egress_allow_lists/terminal_bench_2_1.yaml). When set,
+    # Per-task egress allow-list file (one of the files under benchmarks/egress_allow_lists/). When set,
     # each task's sandbox reaches only that task's hosts plus `egress_extra_hosts` (such as the package mirror), and
     # a separate verifier only the task's grading hosts. `sandbox_model_server` names the model server a harness
     # inside the sandbox calls: its host is added for the agent's sandbox, never a separate verifier's, so it must
