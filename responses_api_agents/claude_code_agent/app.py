@@ -89,7 +89,12 @@ from responses_api_agents.claude_code_agent.observability import (
     extract_claude_code_observations,
     read_transcripts,
 )
-from responses_api_agents.claude_code_agent.parsing import _extract_instruction, _invocation_outcome, parse_stream_json
+from responses_api_agents.claude_code_agent.parsing import (
+    OUTPUT_LIMIT_API_ERROR,
+    _extract_instruction,
+    _invocation_outcome,
+    parse_stream_json,
+)
 from responses_api_agents.claude_code_agent.runtime import install_sandbox_runtime
 from responses_api_agents.claude_code_agent.sandbox import (
     ClaudeCodeSandboxSession,
@@ -242,13 +247,18 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the failed model request that ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of that request. A turn that ended for an API error without a
-        status got no HTTP response. Any other ending stays unknown.
+        ``api_error_status`` is the HTTP status of that request. A request that got no HTTP response, such as a
+        refused connection, ends the turn for an API error without a status. A turn that ended at the per-call
+        output cap also has no status, and ``api_error`` names it. Its requests got responses, so it is not a
+        failed model request and stays unknown, as any other ending does.
         """
         status = native_result.get("api_error_status")
         if type(status) is int and 400 <= status <= 599:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
-        if native_result.get("terminal_reason") == "api_error":
+        if (
+            native_result.get("terminal_reason") == "api_error"
+            and native_result.get("api_error") != OUTPUT_LIMIT_API_ERROR
+        ):
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")
 
@@ -656,6 +666,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         *,
         status: str | None = None,
         error: dict[str, str] | None = None,
+        incomplete_details: dict[str, str] | None = None,
     ) -> NeMoGymResponse:
         if not any(
             getattr(item, "type", None) == "message" and getattr(item, "role", None) == "assistant"
@@ -687,6 +698,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         return NeMoGymResponse(
             **({"status": status} if status is not None else {}),
             error=error,
+            incomplete_details=incomplete_details,
             id=response_id,
             created_at=int(time()),
             model=model_name,
@@ -992,6 +1004,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             }
             if model_request_failed
             else None,
+            incomplete_details={"reason": "max_output_tokens"} if reason == OUTPUT_LIMIT_API_ERROR else None,
         )
         if model_request_failed:
             # A turn that failed otherwise stays unclassified, which the Environment Server verifies.
