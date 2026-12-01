@@ -502,6 +502,9 @@ class DockerProvider:
         )
         self._binary = _require_docker()
         self._semaphore = asyncio.Semaphore(self._exec_config.concurrency)
+        # Uploads take a bound of their own: a running harness holds an exec slot for as long as it runs, and an upload
+        # must not wait for it to end (uploads_independent_of_execs), as a rollout stop's marker is written by one.
+        self._upload_semaphore = asyncio.Semaphore(self._exec_config.concurrency)
         # Live PTY sessions by container name; closed with their container and at provider shutdown.
         self._pty_sessions: dict[str, set[docker_pty.DockerPtySession]] = {}
         # Named volumes this provider has checked or created for shared-storage mounts (see _ensure_volumes).
@@ -546,14 +549,16 @@ class DockerProvider:
         timeout_s: float | None,
         stdin: bytes | None = None,
         spawned: asyncio.Event | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[int, str, str]:
-        """Run a docker CLI command as (return_code, stdout, stderr); SIGKILL the group on timeout.
+        """Run a docker CLI command as (return_code, stdout, stderr); SIGKILL the group on timeout. It holds a slot
+        of ``semaphore`` while it runs, by default the exec bound (``exec.concurrency``).
 
         ``spawned``, when given, is set once the command holds a command slot and is about to start. From then on a
         cancellation propagates only after the command has answered or timed out, because a command such as
         ``docker run`` can still act after its caller stopped waiting. A wait for a slot is cancelled at once.
         """
-        async with self._semaphore:
+        async with self._semaphore if semaphore is None else semaphore:
             command = self._run_in_slot(argv, timeout_s=timeout_s, stdin=stdin)
             if spawned is None:
                 return await command
@@ -979,7 +984,7 @@ class DockerProvider:
         ``user`` maps to ``--user`` (root/0 -> 0). A timeout kills the local docker client only; the
         in-container process is reaped when the sandbox is closed.
         """
-        argv = self._exec_argv(handle, command, mode=["-i"] if stdin is not None else [], cwd=cwd, env=env, user=user)
+        argv = self._exec_argv(handle, command, cwd=cwd, env=env, user=user, stdin=stdin)
         effective_timeout = timeout_s if timeout_s is not None else self._exec_config.default_timeout_s
         return await self._run_exec(argv, timeout_s=effective_timeout, stdin=stdin)
 
@@ -999,7 +1004,7 @@ class DockerProvider:
         removed, and its output is discarded unless it redirects it. ``cwd``, ``env`` and ``user`` map as in
         :meth:`exec`. A command Docker cannot start (a missing user, a stopped container) fails the result.
         """
-        argv = self._exec_argv(handle, command, mode=["-d"], cwd=cwd, env=env, user=user)
+        argv = self._exec_argv(handle, command, cwd=cwd, env=env, user=user, detach=True)
         return await self._run_exec(argv, timeout_s=self._exec_config.default_timeout_s)
 
     def _exec_argv(
@@ -1007,16 +1012,22 @@ class DockerProvider:
         handle: SandboxHandle,
         command: str | Sequence[str],
         *,
-        mode: list[str],
-        cwd: str | None,
-        env: dict[str, str] | None,
-        user: str | int | None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        user: str | int | None = None,
+        stdin: bytes | None = None,
+        detach: bool = False,
     ) -> list[str]:
-        """The ``docker exec`` command line of ``command``: ``mode`` flags (``-i``, ``-d``), then the working
-        directory, the sandbox's and the call's environment, the user and ``exec.extra_exec_args``. Shell text runs
-        under the sandbox's shell; an argument list runs as the program and its arguments, without the shell."""
+        """The ``docker exec`` command line of ``command``: ``-i`` when ``stdin`` is given, ``-d`` when ``detach``,
+        then the working directory, the sandbox's and the call's environment, the user and ``exec.extra_exec_args``.
+        Shell text runs under the sandbox's shell; an argument list runs as the program and its arguments, without
+        the shell."""
         inst = handle.raw
-        flags: list[str] = list(mode)
+        flags: list[str] = []
+        if stdin is not None:
+            flags.append("-i")
+        if detach:
+            flags.append("-d")
         if cwd is not None:
             flags += ["-w", cwd]
         merged_env = dict(getattr(inst, "env", {}))
@@ -1164,17 +1175,30 @@ class DockerProvider:
         except Exception:
             LOGGER.warning("Failed to close PTY session %s of %r", session.session_id, name, exc_info=True)
 
+    def uploads_independent_of_execs(self) -> bool:
+        """Uploads take their own bound, never a slot of the exec bound that a running command holds."""
+        return True
+
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
-        """Upload one host file (creates the parent dir; the file lands owned by root)."""
+        """Upload one host file (creates the parent dir; the file lands owned by root). Its docker commands take the
+        upload bound, so it never waits for a running command (``uploads_independent_of_execs``)."""
         inst = handle.raw
         parent = posixpath.dirname(target_path)
         if parent:
-            mk = await self.exec(handle, f"mkdir -p {shlex.quote(parent)}", user="root")
-            if mk.return_code != 0:
-                raise RuntimeError(f"docker upload to {target_path!r} failed (mkdir parent): {mk.stderr}")
+            try:
+                code, _out, err = await self._run(
+                    self._exec_argv(handle, f"mkdir -p {shlex.quote(parent)}", user="root"),
+                    timeout_s=self._exec_config.default_timeout_s,
+                    semaphore=self._upload_semaphore,
+                )
+            except TimeoutError as error:
+                code, err = SANDBOX_RUNTIME_RETURN_CODE, str(error)
+            if code != 0:
+                raise RuntimeError(f"docker upload to {target_path!r} failed (mkdir parent): {err}")
         code, _out, err = await self._run(
             [self._binary, "cp", str(source_path), f"{inst.name}:{target_path}"],
             timeout_s=self._exec_config.default_timeout_s,
+            semaphore=self._upload_semaphore,
         )
         if code != 0:
             raise RuntimeError(f"docker cp upload to {target_path!r} failed: {err.strip()}")

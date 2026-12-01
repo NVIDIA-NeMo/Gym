@@ -47,7 +47,7 @@ def make_provider(monkeypatch, responder, **kwargs):
     provider = docker_provider.DockerProvider(**kwargs)
     provider.calls = []
 
-    async def run(argv, *, timeout_s, stdin=None, spawned=None):
+    async def run(argv, *, timeout_s, stdin=None, spawned=None, semaphore=None):
         provider.calls.append(list(argv))
         return responder(list(argv))
 
@@ -378,6 +378,7 @@ class FakeDockerDaemon:
         timeout_s: float | None,
         stdin: bytes | None = None,
         spawned: asyncio.Event | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ):
         command = argv[1]
         if command == "version":
