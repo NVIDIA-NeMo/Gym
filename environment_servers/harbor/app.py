@@ -164,7 +164,7 @@ from nemo_gym.trajectory import (
     AtifExportError,
     TrajectoryRecord,
 )
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import explicit_causes, is_nemo_gym_fastapi_entrypoint
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1813,11 +1813,12 @@ class HarborEnvironmentServer(
                 if self._sandboxes.get(episode_key) is not owned:
                     failed_seed_error = exc
                 refused = isinstance(exc, HTTPException) and exc.status_code < 500
-                # `_seed` raises the provider's rejection as the cause of its 503; the solution upload raises it as is.
+                # The solution upload raises the provider's rejection as is; `_seed` raises it somewhere in its 503's
+                # cause chain (an entrypoint launch wraps it once more before `_seed` does).
                 credentials_rejected = any(
                     isinstance(error, NgFailureEvent)
                     and error.failure_kind == failure_kinds.PROVIDER_CREDENTIALS_REJECTED
-                    for error in (exc, exc.__cause__)
+                    for error in explicit_causes(exc)
                 )
                 if attempt >= attempts or refused or credentials_rejected or self._shutting_down:
                     raise

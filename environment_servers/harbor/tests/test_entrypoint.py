@@ -39,7 +39,7 @@ from environment_servers.harbor.tests.conftest import (
     write_image_config,
 )
 from environment_servers.harbor.verifier import _verifier_image, _verifier_runs_task_image, _verifier_start
-from nemo_gym.core import failure_kinds
+from nemo_gym.core import NgFailureEvent, failure_kinds
 from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.sandbox import SandboxExecResult
 
@@ -265,6 +265,51 @@ class TestEntrypoint:
         # The entrypoint's exec was cancelled before the sandbox was stopped, and nothing stays owned.
         assert sandbox.launch_cancelled_before_stop is True and sandbox.stopped
         assert not server._sandboxes and not server._sessions
+
+    async def test_rejected_credentials_at_the_entrypoint_launch_end_the_seed_retries(self, tmp_path, monkeypatch):
+        """The launcher's rejection reaches `_seed_with_retries` two causes deep (`HarborEntrypointUnavailable`, then
+        `_seed`'s failure event): the episode still allocates one sandbox and does not back off for another seed."""
+
+        class RejectedLaunch(EntrypointSandbox):
+            async def exec(self, command, **kwargs):
+                if command.startswith(f"sh {ENTRYPOINT_DIR}/run.sh"):
+                    self.launched = True
+                    raise NgFailureEvent(
+                        boundary="sandbox",
+                        failure_kind=failure_kinds.PROVIDER_CREDENTIALS_REJECTED,
+                        operation="exec",
+                        failure_reason="Sandbox exec failed: Authentication credentials are invalid.",
+                    )
+                return await super().exec(command, **kwargs)
+
+        # A launch result keeps the started marker missing, so the seed waits for the launch task's error.
+        sandbox = RejectedLaunch(launch_result=OK)
+        server, task, sandbox = self.entrypoint_server(tmp_path, monkeypatch, sandbox=sandbox)
+        server.config.seed_retries = 2
+        created: list[str] = []
+        create = server._create_sandbox
+
+        async def counted(task, workdir, *, episode_key):
+            created.append(episode_key)
+            return await create(task, workdir, episode_key=episode_key)
+
+        monkeypatch.setattr(server, "_create_sandbox", counted)
+        backoffs: list[int] = []
+
+        def no_delay(attempt: int) -> float:
+            backoffs.append(attempt)
+            return 0
+
+        monkeypatch.setattr("environment_servers.harbor.app._pull_retry_delay", no_delay)
+
+        response = await run_episode(server, task)
+
+        failure = response.failure
+        assert failure is not None and failure.stage == "seed" and not failure.terminal
+        assert "the entrypoint launcher could not run" in failure.failure_reason
+        assert created == ["r1"] and backoffs == []
+        assert sandbox.launched and sandbox.stopped
+        assert server.server_client.calls == [] and not server._sandboxes and not server._sessions
 
     @pytest.mark.parametrize(
         "record",
