@@ -148,9 +148,11 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
-Identical tool calls with distinct IDs are retained and dispatched separately, each with its own result.
-Gym disables Hermes's per-turn payload deduplication so replay preserves the sampled batch. Normal
-argument validation, delegation limits, and tool-loop guards remain active.
+Hermes collapses repeated `(tool name, arguments)` calls within a turn, keeping the first call after
+its normal validation and ID normalization. JSON key order and whitespace do not evade that collapse.
+Gym preserves the resulting single execution, history entry, and tool result. The separate sampled-response
+evidence retains the original full batch and its tokens; selecting that call for forest training includes
+all sampled calls without inventing executions or results for the suppressed calls.
 
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
