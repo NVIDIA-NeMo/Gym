@@ -211,7 +211,13 @@ class SWEIFResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, ScaleSW
                 await _run(sandbox, f"cd {workdir} && {pre}", "The task's pre_commands")
             await self._ensure_git_repo(sandbox, instance.workdir)
             if self.config.apply_anti_cheating:
-                await apply_anti_cheat_setup(sandbox, instance.workdir, instance.instance_id, "scale_swe")
+                await apply_anti_cheat_setup(
+                    sandbox,
+                    instance.workdir,
+                    instance.instance_id,
+                    "scale_swe",
+                    required=self.config.anti_cheat_required,
+                )
             # The anti-cheat scrub leaves no committer identity, so the agent's `git commit` would fail.
             await prepare_git_for_commits(sandbox, instance.workdir, "scale_swe")
             base_commit = (await _run(sandbox, f"git -C {workdir} rev-parse HEAD", "Reading the base commit")).strip()
