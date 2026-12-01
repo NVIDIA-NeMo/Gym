@@ -33,7 +33,7 @@ A cold sandbox needs space for the private runtime. One measured build transferr
 
 ## Tools
 
-The agent's `tools` run beside the agent loop, inside the sandbox the environment lends, never on a host. The config defines each tool by the name the model calls it, and a task opts into it by that name in its row's `agent_context`, as a Harbor task names the tools it needs. Each tool's `type` is its kind. `python`, the only kind so far, runs the model's code in a Python interpreter. Tools reached over HTTP, an API or MCP stay with their servers.
+The agent's `tools` run beside the agent loop, inside the sandbox the environment lends, never on a host. The config defines each tool by the name the model calls it, and a task opts into it by that name in its row's `agent_context`, as a Harbor task names the tools it needs. Each tool's `type` is its kind. `python`, the only kind so far, runs the model's code in a Python interpreter. Only code tools like these run in the agent's container. Tools reached over HTTP, an API or MCP are environment tools: the tool host serves them from a sidecar in the attempt's sandbox group, and they are not entries in `tools`.
 
 ```yaml
 simple_agent:
