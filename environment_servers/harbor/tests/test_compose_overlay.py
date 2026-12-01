@@ -215,7 +215,7 @@ async def test_model_sidecar_is_lent_only_with_the_task_sandbox(tmp_path, monkey
         async def sidecar_exec(self, handle, sidecar, argv, *, timeout_s, on_stdout=None):
             raise AssertionError("Harbor should leave model setup to the agent")
 
-    config = ModelSidecarConfig(image="test/gym:sidecar")
+    config = ModelSidecarConfig(image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1")
     if compose_task:
         server, task, main, *_ = overlay_server(
             tmp_path, monkeypatch, overlay=volume_free_overlay(tmp_path), model_sidecar=config

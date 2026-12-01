@@ -40,8 +40,9 @@ class ModelSidecarConfig(BaseModel):
     """A preinstalled Gym model server in a sandbox-owned container."""
 
     image: str = Field(min_length=1)
-    # A task-sandbox route provisioned independently from the framework's model endpoint.
-    upstream_base_url: str | None = None
+    # The task sandbox's own route to the model, provisioned independently from the framework's model endpoint.
+    # The network authorizes it. Task code can read the sidecar, so the host's key and headers never go there.
+    upstream_base_url: str = Field(min_length=1)
     name: str = "gym-model"
     python: str = "python"
     remote_dir: str = "/tmp/nemo-gym-model"
@@ -62,18 +63,15 @@ class ModelSidecarConfig(BaseModel):
             raise ValueError("remote_dir must be an absolute normalized sandbox path")
         if self.port == self.registry_port:
             raise ValueError("model and registry must use different ports")
-        if self.upstream_base_url is not None:
-            url = urlsplit(self.upstream_base_url)
-            if (
-                url.scheme not in ("http", "https")
-                or not url.hostname
-                or url.username is not None
-                or url.query
-                or url.fragment
-            ):
-                raise ValueError(
-                    "upstream_base_url must be an HTTP(S) endpoint without credentials, query or fragment"
-                )
+        url = urlsplit(self.upstream_base_url)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("upstream_base_url must be an HTTP(S) endpoint without credentials, query or fragment")
         return self
 
     def sidecars(self) -> list[SandboxSidecarSpec]:
@@ -120,13 +118,12 @@ def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarCo
         raise ValueError("resolved policy_model.responses_api_models.vllm_model must be a mapping")
     if "${" in json.dumps(model):
         raise ValueError("model config must be resolved before staging")
-    if config.upstream_base_url is not None:
-        if model.get("endpoint_file") or model.get("generation_cut_control_url"):
-            raise ValueError(
-                "model_sidecar requires a static upstream without an endpoint file or generation-cut control URL"
-            )
-        # The task route uses network authorization. Do not stage the framework endpoint's key or headers.
-        model.update(base_url=config.upstream_base_url, api_key="gym", default_headers={})
+    if model.get("endpoint_file") or model.get("generation_cut_control_url"):
+        raise ValueError(
+            "model_sidecar requires a static upstream without an endpoint file or generation-cut control URL"
+        )
+    # The task route uses network authorization. The framework endpoint's key and headers never reach the stage.
+    model.update(base_url=config.upstream_base_url, api_key="gym", default_headers={})
     model.update(
         host="0.0.0.0",
         port=config.port,
@@ -395,7 +392,7 @@ async def start_model_sidecar(
                 config.python, "-c", _PREPARE, config.remote_dir, timeout_s=config.start_timeout_s
             )
             _check_exec(result, "prepare")
-            # The stage contains credentials. Use the container's file transfer, not the exec argv.
+            # The stage holds the resolved model settings. Use the container's file transfer, not the exec argv.
             with TemporaryDirectory(prefix="nemo-gym-model-sidecar-") as local:
                 staged_path = Path(local) / "config.json"
                 staged_path.write_text(json.dumps(staged))
