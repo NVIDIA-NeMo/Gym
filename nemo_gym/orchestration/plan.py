@@ -54,7 +54,8 @@ class PlannedComponent(BaseModel):
     # Its key in the parent's `components()`, or "router" for the front of a composite; None for a plain service.
     component: str | None = None
     # The index of this copy, for a copy of a service that runs as several; None for every other component.
-    copy: int | None = None
+    # Not `copy`: that shadows a method of the pydantic model.
+    copy_index: int | None = None
     # Allocation node indexes. Several for a service that spans nodes.
     nodes: list[int]
     # Total GPUs requested, from `resource_request()`.
