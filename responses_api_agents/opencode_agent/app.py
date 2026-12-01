@@ -119,7 +119,8 @@ from nemo_gym.trajectory import (
     SandboxObservation,
     TrajectoryRecord,
 )
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
+from nemo_gym.utils.release_metadata import GitHubMetadataUnavailable
 from responses_api_agents.opencode_agent.artifacts import (
     _assistant_part_items,
     _empty_answer_part,
@@ -158,9 +159,11 @@ from responses_api_agents.opencode_agent.runtime import (
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
     UNRESTRICTED_IMAGE_ATTACHMENT,
+    OpenCodeReleaseUnavailable,
     apply_observability_patch,
     command_failure_reason,
     opencode_major,
+    published_release_digests,
 )
 from responses_api_agents.opencode_agent.sandbox import (
     MODEL_RELAY_SCRIPT,
@@ -195,6 +198,7 @@ _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
 _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
+_ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
 # A lost connection in an error OpenCode could not classify itself.
@@ -551,7 +555,7 @@ class _PauseClock:
 @asynccontextmanager
 async def _slot(semaphore: asyncio.Semaphore, *, deadline: float | None) -> AsyncIterator[None]:
     """Hold one of the agent's concurrency slots for the body when checkpointing is off; wait until ``deadline``."""
-    async with asyncio.timeout_at(deadline):
+    async with monotonic_timeout(deadline):
         await semaphore.acquire()
     try:
         yield
@@ -783,6 +787,7 @@ def reached_step_limit(export: Mapping[str, Any], steps: int | None) -> bool:
 
 
 class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
+    gzip_requests_enabled: bool = False
     resources_server: ResourcesServerRef | None = None
     model_server: Optional[ModelServerRef] = None
     concurrency: int = 8
@@ -938,6 +943,14 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     @property
     def command_parts(self) -> list[str]:
         return shlex.split(self.command)
+
+    @model_validator(mode="after")
+    def _validate_gzip_version(self) -> Self:
+        if self.gzip_requests_enabled and _is_opencode2(self.opencode_version):
+            raise ValueError(
+                "gzip_requests_enabled works only in OpenCode 1 agent sessions. OpenCode 2 is unsupported."
+            )
+        return self
 
 
 class OpenCodeAgentRunRequest(BaseRunRequest):
@@ -1324,6 +1337,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         rollout_id: Optional[str] = None,
         collect_observations: bool = True,
     ) -> AgentEpisode:
+        if self.config.gzip_requests_enabled:
+            raise HTTPException(
+                422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1686,6 +1703,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     root,
                     access.workdir,
                     state.runtime,
+                    release_digests=await self._release_digests(),
                     checkpointed=True,
                     ripgrep=self._pinned_file("ripgrep"),
                     plugin_dependencies=self._pinned_file("plugin_dependencies"),
@@ -1948,14 +1966,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     f"{', '.join(opencode1_only)} apply only to OpenCode 1; unset them for OpenCode 2"
                 )
-            if (
-                self.config.opencode_version not in OPENCODE_RELEASE_SHA256
-                and self.config.sandbox_executable_path is None
-            ):
-                raise AgentSeedRejectedError(
-                    f"OpenCode {self.config.opencode_version} has no pinned release digest; pin a binary with "
-                    "sandbox_executable_path and sandbox_executable_sha256"
-                )
+        release_digests = await self._release_digests()
         if self.config.context_window <= 0 or self.config.timeout <= 0:
             raise HTTPException(422, "OpenCode context window and execution timeout must be positive")
         if not 0 < self.config.max_output_tokens <= self.config.context_window:
@@ -2113,6 +2124,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 directory,
                 workdir,
                 runtime,
+                release_digests=release_digests,
                 checkpointed=checkpointed,
                 ripgrep=ripgrep,
                 plugin_dependencies=plugin_dependencies,
@@ -2294,6 +2306,24 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             return "Required Gym MCP tools could not be initialized: " + "; ".join(missing), None
         return None, None
 
+    async def _release_digests(self) -> dict[str, str]:
+        version = self.config.opencode_version
+        digests = OPENCODE_RELEASE_SHA256.get(version, {})
+        if digests or not self._opencode2 or self.config.sandbox_executable_path:
+            return digests
+        try:
+            return await asyncio.to_thread(published_release_digests, version)
+        except GitHubMetadataUnavailable as error:
+            raise HTTPException(
+                503,
+                f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256",
+                headers={"Retry-After": str(error.retry_after)} if error.retry_after is not None else None,
+            ) from error
+        except OpenCodeReleaseUnavailable as error:
+            raise AgentSeedRejectedError(
+                f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
+            ) from error
+
     async def _install_session_files(
         self,
         sandbox: AsyncSandbox,
@@ -2303,6 +2333,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         runtime: str,
         *,
         checkpointed: bool,
+        release_digests: dict[str, str],
         ripgrep: "_PinnedFile | None" = None,
         plugin_dependencies: "_PinnedFile | None" = None,
         model_relay: bool = False,
@@ -2343,10 +2374,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 self.config.sandbox_executable_path or "",
                 self.config.sandbox_executable_sha256 or "",
                 ":".join(self.config.sandbox_path_prefix),
-                " ".join(
-                    f"{arch}={digest}"
-                    for arch, digest in OPENCODE_RELEASE_SHA256.get(self.config.opencode_version, {}).items()
-                ),
+                " ".join(f"{arch}={digest}" for arch, digest in release_digests.items()),
             )
         )
         # The installer serializes concurrent runs and skips a runtime already in place, so running it again is safe.
@@ -2357,6 +2385,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             cwd=workdir,
             timeout_s=self.config.sandbox_install_timeout_seconds,
         )
+        if result.return_code == 78 and result.error_type is None:  # EX_CONFIG from the runtime installer.
+            reason = (result.stderr or "").rstrip().rpartition("\n")[2]
+            if reason.startswith("No pinned SHA-256 for opencode-linux-"):
+                raise AgentSeedRejectedError(
+                    f"{reason}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
+                )
         self._check_sandbox_setup(command, result)
         await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         if ripgrep is not None:
@@ -2555,10 +2589,44 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return output
 
     @staticmethod
+    def _usage_infos(export: dict[str, Any]) -> list[tuple[str | None, dict[str, Any]]]:
+        """The ID and info for each root or subagent message included in the usage sum.
+
+        The entries in ``usage_messages`` have no IDs, but they correspond to ``activation_message_ids`` in the same
+        order."""
+        if "usage_messages" not in export:
+            return [(message.get("id"), message["info"]) for message in export.get("messages", [])]
+        infos = export["usage_messages"]
+        ids = export.get("activation_message_ids")
+        if not isinstance(ids, list) or len(ids) != len(infos):
+            ids = [None] * len(infos)
+        return list(zip(ids, infos))
+
+    @staticmethod
+    def _stopped_before_usage(info: dict[str, Any]) -> bool:
+        """Whether an assistant message's step was stopped before OpenCode stored its usage.
+
+        OpenCode creates each assistant message with zero counters. It writes the step's usage and ``finish`` field at
+        the step's ``step-finish`` event, which comes after the step's tools return. When a session is stopped during
+        a step (for example, by the agent timeout), the message has no ``finish`` field. If the process was killed,
+        the message also lacks ``time.completed``; if OpenCode cleaned up, the message has a ``MessageAbortedError``.
+        In either case, its zero counters are placeholders, whether or not its model call returned."""
+        if info.get("role") != "assistant" or info.get("finish") is not None:
+            return False
+        error = info.get("error")
+        if isinstance(error, dict):
+            return error.get("name") == _ABORTED_MESSAGE_ERROR
+        time = info.get("time")
+        return isinstance(time, dict) and time.get("completed") is None
+
+    @staticmethod
     def _session_usage(export: dict[str, Any]) -> NeMoGymResponseUsage | None:
         # OpenCode 1.17.11 getUsage subtracts cache from input and reasoning from output.
         # Restore inclusive OpenAI counters across the root and subagent model turns.
-        infos = export.get("usage_messages", [message["info"] for message in export.get("messages", [])])
+        infos = [info for _, info in OpenCodeAgent._usage_infos(export)]
+        # A stopped step has no stored usage, so a sum over the other messages could undercount the session.
+        if any(OpenCodeAgent._stopped_before_usage(info) for info in infos):
+            return None
         usages = []
         missing_usage = False
         for info in infos:
@@ -2637,7 +2705,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         deadline = started + timeout
         failure: BaseException | None = None
         try:
-            async with asyncio.timeout_at(deadline):
+            async with monotonic_timeout(deadline):
                 await state.prepare_activation(
                     activation_id, timeout=min(timeout, self.config.session_close_timeout_seconds)
                 )
@@ -3209,6 +3277,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         config.setdefault("plugin", []).append(
             (Path(state.session.session_dir) / TASK_ENVIRONMENT_PLUGIN_FILE).as_uri()
         )
+        if self.config.gzip_requests_enabled:
+            config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
             config["plugin"].append((Path(state.session.session_dir) / REQUIRED_MCP_PLUGIN_FILE).as_uri())
         if self.config.output_token_policy == "remaining_context":
@@ -3246,6 +3316,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             }
         payload = {
             "instructions": system if self.config.system_prompt_mode == "append" else "",
+            "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "path_prefix": self.config.sandbox_path_prefix,
             "cwd": state.session.workdir,
             "command": command,
@@ -3409,6 +3480,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             try:
                 output = self._session_output(export, observations)
                 usage = self._session_usage(export)
+                # The response usage is unknown because OpenCode never stored the usage of these steps.
+                for message_id, info in self._usage_infos(export):
+                    if self._stopped_before_usage(info):
+                        detail = "step stopped before OpenCode stored its usage"
+                        observations.gaps.append(
+                            ObservationGap(
+                                code="model_call_usage_unavailable",
+                                detail=f"{message_id}: {detail}" if message_id else detail,
+                            )
+                        )
                 if (
                     usage is None
                     or usage.input_tokens_details.cached_tokens is None
