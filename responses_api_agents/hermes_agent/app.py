@@ -42,6 +42,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    NothingCapturedError,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -186,6 +187,10 @@ def _model_rejection_status(error: object) -> int | None:
 _DEADLINE_SLACK_SEC = 2.0
 # Marks the result of a Hermes process that was killed before it wrote its output; Hermes never writes this key.
 _KILLED_RESULT_KEY = "gym_process_killed"
+# Linux numbers its signals 1 to 64, and a shell reports a process one of them ended as 128 plus that number.
+_HIGHEST_SIGNAL = 64
+# The ``operation`` of the harness failure reported for a Hermes process that ended without its output.
+_RUN_OPERATION = "hermes.run"
 
 
 def _agent_deadline_passed(result: dict[str, Any], *, elapsed: float, timeout: float) -> bool:
@@ -484,20 +489,29 @@ class HermesAgentVerifyResponse(BaseVerifyResponse):
 def _ended_without_output(session: SandboxSession[Any], error: BaseException) -> dict[str, Any] | None:
     """The result of a Hermes process the supervisor saw end before it wrote its output, or ``None``.
 
-    Stopped at its deadline, the process used its whole budget: a wall-time result with no transcript. Ended by a
-    signal otherwise (an exit code above 128), it ran and was killed: a failed result whose cause the environment's
-    outcome policy decides on. Any other exit without output may be a harness that never started, and stays an
-    error.
+    Only an output the sandbox confirmed absent counts: a transfer that failed says nothing about the file. Stopped
+    at its deadline, the process used its whole budget: a time-limit result with no transcript. Ended otherwise
+    with the exit code a shell gives a process a signal ended (128 plus a signal number), it ran and was killed.
+    Both are failed results whose cause the environment's outcome policy decides on. Any other exit without output
+    may be a harness that never started, and stays an error: a code such as 255 names no signal.
     """
     cleanup, capture_error = session.cleanup, session.capture_error
-    if capture_error is None or (error is not capture_error and error.__cause__ is not capture_error):
+    if not isinstance(capture_error, NothingCapturedError):
+        return None
+    if error is not capture_error and error.__cause__ is not capture_error:
         return None
     if cleanup is None or not cleanup["cleanup_confirmed"] or cleanup["error"]:
         return None
     if cleanup["timed_out"]:
-        return {"messages": [], "completed": False, "interrupted": True, "stop_reason": "wall_time"}
+        return {
+            "messages": [],
+            "completed": False,
+            "interrupted": True,
+            "stop_reason": "wall_time",
+            "error": "Hermes reached its time limit before it wrote its output",
+        }
     code = cleanup["return_code"]
-    if isinstance(code, int) and code > 128:
+    if isinstance(code, int) and 128 < code <= 128 + _HIGHEST_SIGNAL:
         return {
             "messages": [],
             "completed": False,
@@ -878,10 +892,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             if result.get("error") or result.get("failed")
             else ("completed" if result.get("completed", True) else "incomplete")
         )
+        # A run stopped at its time limit did not finish, also when it left no transcript and carries an error.
+        time_limited = result.get("stop_reason") == "wall_time"
         records: list[AgentInvocation | ToolCallObservation] = [
             AgentInvocation(
                 invocation_id="root",
-                status="incomplete" if context_limited else invocation_status,
+                status="incomplete" if context_limited or time_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
                 conversation=normalize_hermes_messages(messages),
             )
@@ -967,6 +983,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         )
         timeout = self._agent_timeout_sec(body)
         timed_out = False
+        ended_failure: NgFailureEvent | None = None
         started = monotonic()
         try:
             output = await state.execute(
@@ -1007,10 +1024,22 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 raise
             LOG.warning("Hermes session %s ended without output: %s", agent_session_id, error)
             output = {"result": ended}
+            # The response carries the cause for the outcome policy; this keeps the failed run itself on record
+            # when that policy goes on to grade it.
+            ended_failure = NgFailureEvent(
+                boundary=FailureBoundary.HARNESS,
+                failure_kind=self.classify_outcome(ended).failure_kind,
+                failure_reason=ended["error"],
+                operation=_RUN_OPERATION,
+                stage="agent",
+            )
         result = output.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
-        state.observed_failures = _model_call_timeout_failures(output.get("observations"))
+        state.observed_failures = [
+            *([ended_failure] if ended_failure is not None else []),
+            *_model_call_timeout_failures(output.get("observations")),
+        ]
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
         runtime = state.runtime_info

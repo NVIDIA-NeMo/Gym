@@ -154,12 +154,17 @@ each dropped call, and the response's failure report carries it as an observed h
 (`model_transport_error`, operation `model_request`, stage `agent`) numbered within its invocation. It is an
 observation: the response keeps its status and the episode is not retried because of it.
 
-A sandboxed Hermes process that ends before it writes its output is returned as well. Stopped at its deadline, it
-is a wall-time result with no transcript, verified like any other wall-time stop. Killed (an exit code above 128),
-it is a `failed` response with the cause `agent_run_error`: the shared `agent_outcome_policy` fails it without
-grading or repeating it, and a deployment maps `agent_run_error` to `verify` or `retry` in
-`agent_outcome_policy.by_failure_kind`. Any other exit without output may be a harness that never started, and
-stays an error.
+A sandboxed Hermes process that ends before it writes its output is returned as well, as a `failed` response with
+its cause, once the sandbox confirms that the output file is absent. Stopped at its deadline, the cause is
+`agent_limit`: the shared `agent_outcome_policy` verifies it, as it does any agent limit, and a deployment that
+excludes timed-out runs maps `agent_limit` to `fail`. Killed (the exit code a shell gives a process a signal ended,
+128 plus a signal number from 1 to 64), the cause is `agent_run_error`: the shared policy fails it without grading
+or repeating it, and a deployment maps `agent_run_error` to `verify` or `retry` in
+`agent_outcome_policy.by_failure_kind`. A process can also exit with such a code itself; the supervisor's receipt
+does not tell the two apart. Either way the response's failure report carries the run as a harness failure
+(operation `hermes.run`, stage `agent`), also when the policy goes on to grade it. Any other exit without output,
+such as 1 or 255, may be a harness that never started, and stays an error. So does an output that is there and
+could not be downloaded: it is read once more, and a second failure is the transfer's own error.
 
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes

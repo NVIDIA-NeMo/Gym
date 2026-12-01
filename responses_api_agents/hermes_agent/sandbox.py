@@ -15,7 +15,14 @@ from shlex import quote
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxPlatform, SandboxPythonRuntime, SandboxSession
+from nemo_gym.agents import (
+    AgentSessionState,
+    NothingCapturedError,
+    SandboxCommand,
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxSession,
+)
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
 from nemo_gym.sandbox import read_text, upload_text
 from nemo_gym.trajectory import AgentObservationBundle
@@ -223,12 +230,39 @@ class HermesSandboxSession(AgentSessionState):
             ],
         )
 
+    async def _output_exists(self) -> bool | None:
+        """Whether Hermes left an output file, or ``None`` when the sandbox did not say."""
+        path = quote(f"{self.session.session_dir}/output.json")
+        try:
+            probe = await self.session.sandbox.exec(
+                f"if [ -e {path} ] || [ -L {path} ]; then echo present; else echo absent; fi", cwd="/", timeout_s=30
+            )
+        except Exception:
+            LOG.warning("Could not check for the Hermes output file", exc_info=True)
+            return None
+        if probe.error_type is not None or probe.return_code != 0:
+            return None
+        return {"present": True, "absent": False}.get((probe.stdout or "").strip())
+
     async def collect_artifacts(self) -> dict[str, JsonValue]:
-        """Copy Hermes output before close removes files, including interrupted output."""
+        """Copy Hermes output before close removes files, including interrupted output.
+
+        Raises ``NothingCapturedError`` only when the sandbox confirms that Hermes wrote no output. An output that
+        is there and could not be read is read once more; if that fails too, or the sandbox does not say whether
+        the file is there, the read's own error is raised, so a failed transfer never passes for a missing output.
+        """
         try:
             output = await self.read_json("output.json")
         except Exception as error:
-            logs = await self.session.read_output_log()
-            raise RuntimeError(f"Hermes sandbox runner exited without output: {logs}") from error
+            exists = await self._output_exists()
+            if exists is False:
+                logs = await self.session.read_output_log()
+                raise NothingCapturedError(f"Hermes sandbox runner exited without output: {logs}") from error
+            if exists is None:
+                raise RuntimeError(f"Hermes output could not be read: {type(error).__name__}: {error}") from error
+            try:
+                output = await self.read_json("output.json")
+            except Exception as second:
+                raise RuntimeError(f"Hermes output could not be read: {type(second).__name__}: {second}") from second
         self.runtime_info = parse_runtime_info(output.get("runtime"))
         return output
