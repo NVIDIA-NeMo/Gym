@@ -79,7 +79,8 @@ class HeldMCPClient:
                 self._release = asyncio.Event()
                 self._holder = asyncio.create_task(self._hold(self._session, self._release))
             session = self._session
-        yield await session
+        # The holder owns the connection. A caller that gives up while it opens must not cancel it for the others.
+        yield await asyncio.shield(session)
 
     async def close(self) -> None:
         holder, release = self._holder, self._release

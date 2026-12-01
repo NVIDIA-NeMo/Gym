@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """A task's own MCP servers and skills directory in a sandboxed NOOA session."""
 
+import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -12,14 +14,22 @@ from fastapi import HTTPException
 from nooa.agentdoc import doc
 from nooa_bench.bench_agent import BenchAgent
 
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
+from nemo_gym.core import (
+    NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseFunctionToolCall,
+)
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import NOOARunRequest
 from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxInput
 from responses_api_agents.nooa_agent.task_context import TASK_CONTEXT_FILE, task_mcp_servers
-from responses_api_agents.nooa_agent.task_tools import TaskMCPServer, agent_class_with_task_tools, open_task_tools
+from responses_api_agents.nooa_agent.task_tools import (
+    HeldMCPClient,
+    TaskMCPServer,
+    agent_class_with_task_tools,
+    open_task_tools,
+)
 from responses_api_agents.nooa_agent.tests.test_app import request, seed
 from responses_api_agents.nooa_agent.tests.test_app import result as run_result
 from responses_api_agents.nooa_agent.tests.test_config import ExampleAgent, agent_config, invocation_config
@@ -241,3 +251,41 @@ async def test_a_task_server_that_does_not_connect_fails_the_run_as_an_outage():
         )
     assert is_transient_infrastructure_error(failed.value)
     assert not calls
+
+
+class GatedClient:
+    """A transport that connects only when its gate opens, and counts its connections."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.connections = 0
+        self.session = object()
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        self.connections += 1
+        await self.gate.wait()
+        yield self.session
+
+
+async def test_a_caller_that_gives_up_while_the_session_opens_does_not_cancel_it_for_the_others():
+    client = GatedClient()
+    held = HeldMCPClient(client, "slow")
+
+    async def use() -> object:
+        async with held.connect_to_server() as session:
+            return session
+
+    impatient = asyncio.create_task(asyncio.wait_for(use(), timeout=0.01))
+    patient = asyncio.create_task(use())
+    with pytest.raises(TimeoutError):
+        await impatient
+    assert not patient.done()
+    client.gate.set()
+    # The other caller gets the session, and a later call uses the same one.
+    assert await asyncio.wait_for(patient, timeout=1) is client.session
+    assert await use() is client.session
+    assert client.connections == 1
+    await held.close()
+    assert held._holder.done() and held._holder.exception() is None
+    await held.close()
