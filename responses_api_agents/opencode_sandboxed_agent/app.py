@@ -812,6 +812,15 @@ async def _read_stuck_marker(sandbox: Any, stuck_dir: str = STUCK_DIR) -> Option
     """The scenario stuck_detector.mjs recorded, or None."""
     try:
         res = await sandbox.exec(command=f"cat {stuck_dir}/stuck.json 2>/dev/null || true")
+        if res.error_type is not None:
+            # The sandbox reported no exit code (for example a timeout), so an empty read is not "no marker". The run
+            # is graded as before; the failed read is recorded.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.HARNESS,
+                failure_kind=AGENT_RUN_ERROR,
+                failure_reason=f"Reading the stuck marker did not complete ({res.error_type}); the run is graded without it",
+                stage="agent",
+            )
         return json.loads(res.stdout).get("scenario") if (res.stdout or "").strip() else None
     except Exception:
         print("Reading the stuck marker failed", format_exc(), file=sys.stderr)
@@ -1490,6 +1499,14 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                         failure_reason=command_failure_reason("Failed to export the OpenCode session", exported),
                     )
                 if exported.return_code != 0:
+                    # The idle check could not read the session, so the run is not nudged and is graded as it
+                    # stands, as before; the failed export is recorded.
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.HARNESS,
+                        failure_kind=AGENT_RUN_ERROR,
+                        failure_reason=command_failure_reason("Failed to export the OpenCode session", exported),
+                        stage="agent",
+                    )
                     break
                 with tempfile.TemporaryDirectory(prefix="nemo-gym-opencode-nudge-") as tmp:
                     local = Path(tmp) / "export.json"

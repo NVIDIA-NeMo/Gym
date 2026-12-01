@@ -4280,6 +4280,36 @@ class TestHarnessChecksThatFailAreRecorded:
         assert (event.boundary.value, event.failure_kind, event.stage) == ("harness", "agent_run_error", "agent")
         assert "idle check failed" in event.failure_reason
 
+    async def test_a_stuck_marker_read_that_reports_no_exit_code_is_recorded_and_returns_none(self) -> None:
+        # A failure returned as a result, not raised: the sandbox timed out and printed nothing.
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(
+            return_value=SimpleNamespace(stdout="", stderr="", return_code=None, error_type="timeout")
+        )
+        with RequestFailureLog.capture() as log:
+            assert await app_module._read_stuck_marker(sandbox) is None  # unchanged
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == ("harness", "agent_run_error", "agent")
+        assert "timeout" in event.failure_reason
+
+    async def test_an_export_that_exits_non_zero_is_recorded_and_the_run_is_not_nudged(self) -> None:
+        helper = TestIdleNudge()
+        sandbox = helper._sandbox([])
+        answer = sandbox.exec.side_effect
+
+        async def exec_(command: str, **kwargs: Any) -> SimpleNamespace:
+            if "opencode export" in command:
+                return SimpleNamespace(stdout="", stderr="session not found", return_code=1, error_type=None)
+            return await answer(command, **kwargs)
+
+        sandbox.exec = AsyncMock(side_effect=exec_)
+        with RequestFailureLog.capture() as log:
+            _, nudges = await helper._run(helper._server(2), sandbox, helper.FIRST)
+        assert nudges == 0  # unchanged: the run is graded as it stands
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == ("harness", "agent_run_error", "agent")
+        assert "export" in event.failure_reason and "session not found" in event.failure_reason
+
     async def test_a_working_idle_check_records_nothing(self) -> None:
         helper = TestIdleNudge()
         done = _export([{"type": "text", "text": "TASK_COMPLETE"}], finish="stop")
