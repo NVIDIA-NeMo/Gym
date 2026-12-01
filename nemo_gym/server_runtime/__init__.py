@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from nemo_gym.server_runtime.base_resources_server import (
         NEMO_GYM_MCP_METADATA_KEY,
         NEMO_GYM_MCP_SESSION_TOKEN_HEADER,
+        RESOURCES_TASK_STATE_PATH,
+        RESOURCES_TASK_STATE_RELEASE_PATH,
         BaseMultiRewardVerifyResponse,
         BaseResourcesServerConfig,
         BaseRunRequest,
@@ -93,6 +95,8 @@ if TYPE_CHECKING:
         ResourcesSessionFences,
         ResourcesSessionLocks,
         ResourcesSessionLostError,
+        ResourcesTaskState,
+        ResourcesTaskStateRelease,
         ResourcesVerification,
         ResourcesVerifyRequest,
         ReverifyMode,
@@ -133,6 +137,7 @@ if TYPE_CHECKING:
     from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingMiddleware
     from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
     from nemo_gym.server_runtime.request_handling.session_routing import SESSION_OWNER_HEADER, install_session_routing
+    from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, BorrowedSandboxError, borrow
     from nemo_gym.server_runtime.sandbox_lending import SHUTDOWN_STOP_CONCURRENCY, STOP_TIMEOUT_S, LentSandboxes
     from nemo_gym.server_runtime.single_agent_turn_types import (
         SingleAgentTurnAgentContext,
@@ -204,9 +209,14 @@ _PUBLIC_API = {
     "LentSandboxes": "sandbox_lending",
     "MCPToolAccess": "tool_access",
     "OwnedSandboxes": "owned_sandboxes",
+    "BorrowedSandbox": "sandbox_borrow",
+    "BorrowedSandboxError": "sandbox_borrow",
+    "borrow": "sandbox_borrow",
     "ModelSamplingMiddleware": "request_handling.model_sampling",
     "NEMO_GYM_MCP_METADATA_KEY": "base_resources_server",
     "NEMO_GYM_MCP_SESSION_TOKEN_HEADER": "base_resources_server",
+    "RESOURCES_TASK_STATE_PATH": "base_resources_server",
+    "RESOURCES_TASK_STATE_RELEASE_PATH": "base_resources_server",
     "ParticipantControlPlane": "_checkpoint.control",
     "ResourcesCloseSessionRequest": "base_resources_server",
     "ResourcesCloseSessionResponse": "base_resources_server",
@@ -218,6 +228,8 @@ _PUBLIC_API = {
     "ResourcesSessionFences": "base_resources_server",
     "ResourcesSessionLocks": "base_resources_server",
     "ResourcesSessionLostError": "base_resources_server",
+    "ResourcesTaskState": "base_resources_server",
+    "ResourcesTaskStateRelease": "base_resources_server",
     "ResourcesVerification": "base_resources_server",
     "ResourcesVerifyRequest": "base_resources_server",
     "RestoreRequest": "_checkpoint.control",
