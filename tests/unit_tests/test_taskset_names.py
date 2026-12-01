@@ -266,9 +266,10 @@ def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None
         "each with an optional `:<label>`"
     )
     # Only the entries at or below its place count: HLE's presets run rows that a suite's entry outside `hle` declares
-    # too, and must still name `hle`.
-    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/opencode.yaml").resolve()) > {"hle"}
-    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/opencode.yaml") == {"hle"}
+    # too, and may name `hle` or `hle/tavily_search`, nested under it, but not the suite's entry.
+    hle_entries = frozenset({"hle", "hle/tavily_search"})
+    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/opencode.yaml").resolve()) > hle_entries
+    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/opencode.yaml") == hle_entries
 
 
 def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
