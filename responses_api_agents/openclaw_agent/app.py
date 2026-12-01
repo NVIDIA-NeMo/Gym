@@ -66,6 +66,7 @@ from nemo_gym.core import (
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
+    FailureHeader,
     MediaFile,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -81,6 +82,7 @@ from nemo_gym.core import (
     NeMoGymSummary,
     NgFailureEvent,
     UnsupportedContentError,
+    failure_report_for,
     observe_failure,
     split_text_and_media,
 )
@@ -609,8 +611,9 @@ _EXEC_HELPER_CHECK = (
 def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedError:
     """The seed refusal for a task image that cannot load the exec tool's process helper.
 
-    The refusal fails the episode once. The harness failure it is raised from names the kind and is observed on the
-    request, so the reply forwards it to the caller's failure report.
+    The refusal fails the episode once. The harness failure it is raised from names the kind. FastAPI answers the
+    refusal inside the route, where no middleware sees it raised, so the refusal carries the failure report itself,
+    with that failure selected: the caller's client rebuilds the same event as the cause of the 422.
     """
     failure = NgFailureEvent(
         boundary="harness",
@@ -624,6 +627,7 @@ def _exec_tool_refusal(openclaw_version: str, detail: str) -> AgentSeedRejectedE
     )
     observe_failure(failure)
     refusal = AgentSeedRejectedError(detail)
+    refusal.headers = FailureHeader.encode(failure_report_for(failure))
     refusal.__cause__ = failure
     return refusal
 

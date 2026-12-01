@@ -39,6 +39,7 @@ from nemo_gym.core import (
     NgFailureEvent,
     RequestFailureLog,
     TaskId,
+    rebuild_failure,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import SandboxExecResult
@@ -975,6 +976,8 @@ async def test_image_that_cannot_load_the_exec_helper_is_refused_at_seed(setup):
         "openclaw.setup",
     )
     assert raised.value.__cause__.event_id == failure.event_id
+    # The reply's own header selects it, whether or not a middleware adds the request's observations.
+    assert FailureHeader.decode(raised.value.headers).failure_id == failure.event_id
     assert all(record.state is None for record in agent._session_records.values())
     sandbox.disconnect.assert_awaited_once()
 
@@ -2292,6 +2295,11 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         assert kinds == ["agent_runtime_unsupported"]
         (event,) = reported.events.values()
         assert (event.boundary, event.stage, event.operation) == ("harness", "seed", "openclaw.setup")
+        # The report selects that event as the cause of the 422, so the caller's client rebuilds it and an
+        # environment server links its own failure to it.
+        assert reported.failure_id == event.event_id
+        rebuilt = rebuild_failure(reported)
+        assert (rebuilt.event_id, rebuilt.failure_kind) == (event.event_id, "agent_runtime_unsupported")
     else:
         # Another refusal, such as a Node.js outside the release's range, names no harness kind.
         assert "agent_runtime_unsupported" not in kinds
