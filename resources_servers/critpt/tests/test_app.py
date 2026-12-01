@@ -968,6 +968,19 @@ class TestPartialGraderErrors:
         assert graded_accuracy({"accuracy": 0.3}, 70, 3) == 0.3
         assert graded_accuracy({"accuracy": 0.3, "judge_error_count": 70}, 70, 100) is None
 
+    @pytest.mark.parametrize("response", [{}, {"accuracy": None}, {"accuracy": "n/a"}, {"judge_error_count": 1}])
+    def test_a_response_without_a_numeric_accuracy_is_not_a_score(self, response):
+        assert graded_accuracy(response, 10, 3) is None
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_accuracy_is_judge_failed_not_zero(self):
+        server = _make_server(_make_config(batch_size=2, max_judge_errors=3))
+        results = await self._verify_batch(server, {"timeout_rate": 0.0})
+        for resp in results:
+            data = json.loads(resp.body)
+            assert data["mask_sample"] is True and data["failure_kind"] == "judge_failed"
+            assert "no usable accuracy" in data["failure_reason"]
+
 
 class TestGraderFailureTyping:
     @pytest.mark.asyncio

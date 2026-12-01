@@ -43,6 +43,7 @@ from typing import Any, Optional
 from fastapi import FastAPI
 from pydantic import ConfigDict
 
+from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -462,12 +463,17 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             "num_rollout_tool_calls": 0,
             "failure_reason": FailureCode.NONE,
             "model_output": "",
+            "mask_sample": False,
+            "failure_kind": None,
         }
 
         try:
             expected = extract_expected_action(body)
             if expected is None:
+                # Bad task data, not a model result: the row cannot be scored.
                 state["failure_reason"] = FailureCode.EXPECTED_ACTION_INVALID
+                state["mask_sample"] = True
+                state["failure_kind"] = VERIFIER_ERROR
                 return self._build(body, state)
 
             text = extract_assistant_text(body.response)
@@ -545,10 +551,12 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             if self.config.penalize_extra_tool_calls and len(rollout_calls) > 1:
                 state["reward"] = 0.0
 
-        except Exception as e:  # noqa: BLE001 - must never crash the rollout
-            logger.error(f"image_tools_pivot verify error: {type(e).__name__} {e}")
+        except Exception as e:  # noqa: BLE001 - a scorer fault must not crash the rollout or become a model's zero
+            logger.exception(f"image_tools_pivot verify error: {type(e).__name__} {e}")
             state["reward"] = 0.0
             state["failure_reason"] = FailureCode.UNKNOWN_ERROR
+            state["mask_sample"] = True
+            state["failure_kind"] = VERIFIER_ERROR
 
         return self._build(body, state)
 
@@ -576,6 +584,8 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             tool_family=state["tool_family"],
             num_rollout_tool_calls=state["num_rollout_tool_calls"],
             failure_reason=state["failure_reason"],
+            mask_sample=state["mask_sample"],
+            failure_kind=state["failure_kind"],
             metadata=body.metadata,
         )
 

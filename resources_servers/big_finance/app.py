@@ -48,6 +48,7 @@ from starlette.requests import Request
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    VERIFIER_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -712,6 +713,8 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
                 final_answer=answer,
                 final_answer_correct=False,
                 judge_error=error,
@@ -774,6 +777,8 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             return BigFinanceVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
                 final_answer=answer,
                 final_answer_correct=False,
                 rubric_points_possible=possible,

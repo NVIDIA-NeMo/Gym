@@ -246,6 +246,22 @@ class TestVerify:
         assert result.reasoning_overlap == approx(1.0)  # still reported for inspection
         assert result.reward == approx(1.0)  # base rule ignores the overlap
 
+    @pytest.mark.parametrize("expected_answer", ["not-json", "null", '{"a": 1}', "42"])
+    async def test_unreadable_expected_answer_is_masked_not_scored(self, expected_answer: str) -> None:
+        # An empty prediction against an unreadable gold would otherwise be graded as two empty sets: reward 1.0.
+        server = _make_server()
+        request = _make_request(expected_answer=expected_answer, answer="Final Answer: []", input_text="graph prompt")
+        result = await server.verify(request)
+        assert result.mask_sample is True
+        assert result.failure_kind == "verifier_error"
+        assert result.reward == approx(0.0)
+
+    async def test_empty_expected_list_is_a_valid_task(self) -> None:
+        server = _make_server()
+        request = _make_request(expected_answer="[]", answer="Final Answer: []", input_text="graph prompt")
+        result = await server.verify(request)
+        assert result.mask_sample is False and result.answer_score == approx(1.0)
+
     async def test_wrong_answer_gives_zero_reward(self) -> None:
         # Default grading (multiply): a wrong answer scores 0 regardless of overlap.
         server = _make_server()

@@ -288,6 +288,27 @@ async def test_invalid_trusted_reference_is_masked_without_trusting_the_public_u
 
 
 @pytest.mark.asyncio
+async def test_scorer_fault_is_masked_not_scored_zero(server, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("scorer bug")
+
+    monkeypatch.setattr("resources_servers.officeqa.app.score_answer", broken)
+    result = await server.verify(Request({"type": "http"}), verify_body())
+    assert result.reward == 0 and result.mask_sample and not result.evaluation_completed
+    assert result.failure_kind == "verifier_error" and "scorer bug" in result.failure_reason
+
+
+@pytest.mark.asyncio
+async def test_unparseable_answer_is_still_a_real_zero(server, monkeypatch):
+    def unparseable(*args, **kwargs):
+        raise ValueError("Failed to extract numbers")
+
+    monkeypatch.setattr("resources_servers.officeqa.verifiers.officeqa_pro.fuzzy_match_answer", unparseable)
+    result = await server.verify(Request({"type": "http"}), verify_body())
+    assert result.reward == 0 and not result.mask_sample and result.evaluation_completed
+
+
+@pytest.mark.asyncio
 async def test_corrupt_reference_cannot_turn_into_a_model_error(server):
     path = next((Path(server.config.workspace_root) / "tasks").glob("*.json"))
     path.write_text("not json")

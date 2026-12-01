@@ -776,11 +776,11 @@ def _is_direct_answer_only(ground_truth: str, predicted: str) -> tuple[bool, str
 def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> float:
     """
     Score the answer using robust fuzzy matching.
+
+    An answer the matcher cannot parse (a ``ValueError``, the matcher's documented parse failure) scores 0. Any other
+    exception is a scorer fault, not a model answer, and propagates so the caller can report it.
     """
-    try:
-        predicted, _ = extract_final_answer_from_xml(predicted)
-    except Exception:
-        return 0.0
+    predicted, _ = extract_final_answer_from_xml(predicted)
 
     try:
         ok, _ = _is_direct_answer_only(ground_truth, predicted)
@@ -788,7 +788,7 @@ def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> 
             return 0.0
 
         is_correct, _ = fuzzy_match_answer(ground_truth, predicted, tolerance)
-    except Exception:
+    except ValueError:
         return 0.0
 
     return 1.0 if is_correct else 0.0

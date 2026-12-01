@@ -39,6 +39,7 @@ from enum import Enum
 
 from pydantic import ConfigDict
 
+from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -143,6 +144,19 @@ class LCNIAHResourcesServer(SimpleResourcesServer):
         reasoning_text = _extract_reasoning_text(body.response)
         input_text = _extract_input_text(body.responses_create_params)
 
+        # An unreadable gold list is bad task data, not a wrong answer: graded as an empty set it would score 1.0 for
+        # an empty prediction and 0.0 for everything else.
+        if not self._expected_answer_is_a_list(body.expected_answer):
+            return LCNIAHVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason="expected_answer is not a JSON list of node ids",
+                answer_score=0.0,
+                reasoning_overlap=0.0,
+            )
+
         answer_score = self._grade_answer(answer_text, body.expected_answer)
 
         # --- Overlap between reasoning and input in [0, 1] (higher = more copying); only the
@@ -172,6 +186,13 @@ class LCNIAHResourcesServer(SimpleResourcesServer):
             answer_score=answer_score,
             reasoning_overlap=reasoning_overlap,
         )
+
+    @staticmethod
+    def _expected_answer_is_a_list(answer: str) -> bool:
+        try:
+            return isinstance(json.loads(answer), list)
+        except (json.JSONDecodeError, TypeError):
+            return False
 
     @classmethod
     def _grade_answer(cls, response: str, answer: str) -> float:

@@ -496,18 +496,21 @@ class TestHallucinationDispatch:
         assert result.is_correct is False
         assert result.hallucination_rate == 1.0
 
-    async def test_hallucination_missing_duration_is_correct(self) -> None:
+    @pytest.mark.parametrize("audio_duration", [None, 0.0])
+    async def test_hallucination_missing_duration_is_masked_not_a_pass(self, audio_duration) -> None:
         server = _make_server(task_type="Hallucination")
         body = ASRWithPCVerifyRequest(
             responses_create_params=MINIMAL_RESPONSES_CREATE_PARAMS,
             response=_make_response("x" * 200),
             expected_answer="",
-            audio_duration=None,
+            audio_duration=audio_duration,
         )
         result = await server.verify(body)
-        # Missing duration falls back to is_correct=True.
-        assert result.is_correct is True
-        assert result.hallucination_rate == 0.0
+        # Without a clip length the row cannot be scored: it must not count as a correct, non-hallucinating row.
+        assert result.reward == 0.0
+        assert result.mask_sample is True
+        assert result.failure_kind == "verifier_error"
+        assert "missing_audio_duration" in result.failure_reason
 
 
 class TestAsrLeaderboardDispatch:

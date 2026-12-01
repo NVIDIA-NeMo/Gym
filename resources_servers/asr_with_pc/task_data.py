@@ -57,7 +57,7 @@ class TaskData(BaseModel):
         default=None,
         description=(
             "Audio clip length in seconds, used by 'Hallucination' rows to compute characters-per-minute; "
-            "a Hallucination row without it is scored as error='missing_audio_duration'."
+            "a Hallucination row without it is masked as a verifier_error (missing_audio_duration)."
         ),
         json_schema_extra={"consumed_by": ["verify"]},
     )

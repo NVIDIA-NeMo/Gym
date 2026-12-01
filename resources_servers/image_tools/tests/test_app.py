@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from resources_servers.image_tools import app as image_tools_app
 from resources_servers.image_tools.app import (
     FailureCode,
+    ImageToolsPivotResourcesServer,
     ImageToolsPivotResourcesServerConfig,
+    ImageToolsPivotVerifyRequest,
     _strip_ignored,
     canonical_tool_name,
     compute_argument_score,
@@ -239,3 +245,75 @@ def test_crop_expected_zoom_rollout_scores_on_iou():
     score, detail = compute_argument_score("bbox", {"bbox_2d": [105, 105, 305, 305]}, expected, TOL)
     assert detail == "iou"
     assert score > 0.5
+
+
+# --------------------------------------------------------------------------
+# verify(): a verifier fault is masked, a wrong tool call is a real zero
+# --------------------------------------------------------------------------
+
+
+def _server():
+    config = ImageToolsPivotResourcesServerConfig(host="localhost", port=0, entrypoint="app.py")
+    return ImageToolsPivotResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+def _verify_body(expected_action, assistant_text):
+    response = NeMoGymResponse(
+        id="r",
+        created_at=0.0,
+        model="m",
+        object="response",
+        output=[
+            {
+                "id": "msg",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": assistant_text, "annotations": []}],
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="none",
+        tools=[],
+    )
+    return ImageToolsPivotVerifyRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "q"}]),
+        response=response,
+        expected_action=expected_action,
+    )
+
+
+_CALL = '<tool_call>{"name": "image_zoom_in_tool", "arguments": {"bbox_2d": [100, 100, 300, 300], "img_idx": 0}}</tool_call>'
+_EXPECTED = {"name": "image_zoom_in_tool", "arguments": {"bbox_2d": [100, 100, 300, 300], "img_idx": 0}}
+
+
+@pytest.mark.asyncio
+async def test_verify_scorer_fault_is_masked_not_scored_zero(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("scorer bug")
+
+    monkeypatch.setattr(image_tools_app, "compute_argument_score", broken)
+    result = await _server().verify(_verify_body(_EXPECTED, _CALL))
+    assert result.reward == 0.0 and result.mask_sample is True
+    assert result.failure_kind == "verifier_error" and result.failure_reason == FailureCode.UNKNOWN_ERROR
+
+
+@pytest.mark.asyncio
+async def test_verify_row_without_an_expected_action_is_masked():
+    result = await _server().verify(_verify_body(None, _CALL))
+    assert result.reward == 0.0 and result.mask_sample is True
+    assert result.failure_kind == "verifier_error" and result.failure_reason == FailureCode.EXPECTED_ACTION_INVALID
+
+
+@pytest.mark.asyncio
+async def test_verify_wrong_tool_is_still_a_real_zero():
+    wrong = _CALL.replace("image_zoom_in_tool", "color_at_tool")
+    result = await _server().verify(_verify_body(_EXPECTED, wrong))
+    assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind is None
+    assert result.failure_reason == FailureCode.TOOL_NAME_MISMATCH
+
+
+@pytest.mark.asyncio
+async def test_verify_correct_call_scores_one():
+    result = await _server().verify(_verify_body(_EXPECTED, _CALL))
+    assert result.reward == 1.0 and result.mask_sample is False

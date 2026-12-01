@@ -375,3 +375,58 @@ class TestMultiWorkerEntrypoint:
                 assert "is_nemo_gym_fastapi_entrypoint(__file__)" in self._source(), (
                     f"{name} sets num_workers={workers} but the entrypoint has no module-level app"
                 )
+
+
+class TestVerifyDoesNotGradeAFailedExtraction:
+    """A patch that could not be extracted is not an empty patch: grading it would score a failure as a failed task."""
+
+    @staticmethod
+    def _server():
+        from unittest.mock import AsyncMock, MagicMock
+
+        from nemo_gym.client import ServerClient
+        from resources_servers.denovo_swe.app import DeNovoSWEResourcesServer, DeNovoSWEResourcesServerConfig
+
+        config = DeNovoSWEResourcesServerConfig(
+            host="localhost", port=0, entrypoint="", name="", sandbox_provider="p", sandbox_config={}
+        )
+        server = DeNovoSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server._create_sandbox = AsyncMock(side_effect=AssertionError("an unextracted patch must not be graded"))
+        return server
+
+    @classmethod
+    def _body(cls):
+        from resources_servers.denovo_swe.app import DeNovoSWEVerifyRequest
+
+        return DeNovoSWEVerifyRequest.model_validate(TestVerifyResponseShape._body())
+
+    @staticmethod
+    def _request():
+        from starlette.requests import Request
+
+        from nemo_gym.client import SESSION_ID_KEY
+
+        return Request({"type": "http", "session": {SESSION_ID_KEY: "s1"}})
+
+    async def test_a_session_without_a_base_commit_is_masked_as_lost(self) -> None:
+        server = self._server()
+        result = await server.verify(self._request(), self._body())
+        assert result.reward == 0.0 and result.mask_sample is True
+        assert result.failure_kind == "session_lost"
+        assert result.evaluation_completed is False and result.resolved is False
+
+    async def test_an_extraction_failure_is_masked_as_a_verifier_error_and_a_retry_is_masked_as_lost(self) -> None:
+        from unittest.mock import AsyncMock
+
+        server = self._server()
+        server._session_id_to_base_commit["s1"] = "abc123"
+        server._extract_model_patch = AsyncMock(side_effect=RuntimeError("git diff failed"))
+
+        first = await server.verify(self._request(), self._body())
+        assert first.mask_sample is True and first.failure_kind == "verifier_error"
+        assert "git diff failed" in first.failure_reason and first.error == first.failure_reason
+        assert first.evaluation_completed is False
+
+        # The first verify consumed the base commit, so a retried verify must not grade an empty patch either.
+        retry = await server.verify(self._request(), self._body())
+        assert retry.mask_sample is True and retry.failure_kind == "session_lost"

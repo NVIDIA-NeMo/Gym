@@ -59,6 +59,7 @@ from pydantic import ConfigDict
 from whisper_normalizer.english import EnglishTextNormalizer
 
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.metrics import compute_aggregate_metrics, compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -228,8 +229,8 @@ def evaluate_hallucination(reference: str, hypothesis: str, audio_duration: Opti
     Normal speech is ~600-900 chars/min; rates above
     ``HALLUCINATION_CHAR_RATE_THRESHOLD`` (1500 chars/min) indicate
     repetition/hallucination. Without ``audio_duration`` the metric is
-    undefined, so we return ``is_correct=True`` with an ``error`` flag
-    rather than scoring the row.
+    undefined, so we return ``is_correct=True`` with an ``error`` flag. That
+    is a placeholder, not a pass: ``verify`` masks a row that carries the flag.
     """
     if not audio_duration or audio_duration <= 0:
         return {
@@ -478,6 +479,20 @@ class ASRWithPCResourcesServer(SimpleResourcesServer):
                 extra_fields[f"is_correct_{suffix}"] = ref_metrics["is_correct"]
         else:  # "Hallucination"; the Literal type rejects any other value.
             hall = evaluate_hallucination(reference, hypothesis, body.audio_duration)
+            if hall.get("error"):
+                # Bad task data, not a model result: without a clip length the row cannot be scored, and scoring it
+                # as a pass would pad the hallucination metric with free successes.
+                return ASRWithPCVerifyResponse(
+                    **{
+                        **body.model_dump(exclude=_SCORING_OPTION_FIELDS),
+                        **_empty_score_record(text=hall["text"], pred_text=hall["pred_text"]),
+                        "reward": 0.0,
+                        "mask_sample": True,
+                        "failure_kind": VERIFIER_ERROR,
+                        "failure_reason": f"Hallucination row cannot be scored: {hall['error']}",
+                        "raw_pred_text": raw_hypothesis,
+                    }
+                )
             scores = _empty_score_record(
                 is_correct=bool(hall["is_correct"]),
                 text=hall["text"],
