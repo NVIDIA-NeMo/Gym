@@ -232,6 +232,8 @@ sums; the installed package version is verified before caching and when reusing 
 OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build needs glibc 2.33 or
 newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. The installer checks that the helper
 loads, and session setup refuses an image where it does not with HTTP 422 instead of letting every `exec` call fail.
+The refusal's failure report carries a harness failure of kind `agent_runtime_unsupported` (stage `seed`, operation
+`openclaw.setup`), so a reader of the failed rollout can tell this case from other refused seeds.
 A version-scoped `flock` serializes runtime installation and cache validation across session setup
 attempts. Missing `flock`, `curl`, CA certificates, `tar`, `gzip`, `sha256sum`, and `awk` are installed with `apt-get` or `apk` only when
 running as root. Other images receive an actionable prerequisite error. Installation errors include
