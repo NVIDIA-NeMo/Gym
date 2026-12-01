@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
+import yaml
 from pytest import approx, fixture
 
 from nemo_gym.client import ServerClient
@@ -39,6 +41,14 @@ from resources_servers.abstention.app import (
     normalize_answer,
     parse_judge_grade,
 )
+
+
+def test_shipped_judge_budget_leaves_room_for_more_than_a_bare_letter() -> None:
+    # A judge reply cut at max_output_tokens masks the row, so a budget that fits only a bare letter would mask every
+    # row of a judge that reasons or explains its grade.
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/abstention.yaml").read_text())
+    params = config["abstention"]["resources_servers"]["abstention"]["judge_responses_create_params"]
+    assert params["max_output_tokens"] >= 4096
 
 
 class TestExtractBoxedAnswer:
