@@ -12,9 +12,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, recorded_mcp_tool_identities
 from nemo_gym.server_runtime import MCPToolAccess
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import close_body, seed, setup  # noqa: F401
 
 

@@ -33,8 +33,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
+from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY
 from nemo_gym.core.responses_api_types import NeMoGymResponse
-from nemo_gym.server_runtime.base_resources_server import MCP_TOOL_IDENTITIES_METADATA_KEY
 
 
 class MCPToolIdentity(NamedTuple):

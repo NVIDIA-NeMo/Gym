@@ -48,7 +48,7 @@ from environment_servers.harbor.session import (
     resolve_env_templates,
 )
 from nemo_gym import __version__
-from nemo_gym.core import BaseEpisodeRequest, NeMoGymResponse, failure_kinds
+from nemo_gym.core import BaseEpisodeRequest, NeMoGymResponse, failure_kinds, recorded_mcp_tool_identities
 from nemo_gym.data.tasks.harbor import (
     HarborArtifact,
     HarborTask,
@@ -1426,7 +1426,8 @@ class HarborVerificationMixin:
     ) -> bytes:
         """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``.
 
-        Exported from the Gym transcript (the task's input and the harness's output); raises
+        Exported from the Gym transcript (the task's input and the harness's output). A call of an MCP tool is
+        named by the tool's own name, whatever the harness named it for its model; raises
         :class:`AtifExportError` for anything the converter cannot represent, which masks the turn.
         ``responses_create_params`` is the request the turn was sent when it is not the row's own (a
         multi-step task's turn); by default the row's ``responses_create_params`` is the input.
@@ -1444,6 +1445,7 @@ class HarborVerificationMixin:
             agent_version=__version__,
             model_name=agent_response.model,
             usage=usage,
+            mcp_tool_identities=recorded_mcp_tool_identities(agent_response),
         )
         return encode_atif_trajectory(trajectory)
 

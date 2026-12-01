@@ -24,14 +24,13 @@ from pydantic import BaseModel
 
 from nemo_gym.agents.mcp_tool_names import MCPToolIdentity, MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client.server_client import ServerClient
+from nemo_gym.core.mcp_tool_identities import MCP_TOOL_IDENTITIES_METADATA_KEY, recorded_mcp_tool_identities
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.base_resources_server import (
-    MCP_TOOL_IDENTITIES_METADATA_KEY,
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
-    recorded_mcp_tool_identities,
 )
 
 

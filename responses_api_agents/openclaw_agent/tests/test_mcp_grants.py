@@ -10,9 +10,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, recorded_mcp_tool_identities
 from nemo_gym.sandbox import SandboxExecResult
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from responses_api_agents.openclaw_agent.app import OPENCLAW_MCP_NAMING, _mcp_probe_problem
 from responses_api_agents.openclaw_agent.tests.test_sandbox import close_body, seed, setup  # noqa: F401
 

@@ -14,10 +14,9 @@ import pytest
 from fastapi import HTTPException
 
 from nemo_gym.agents import HARNESS_RUNNER_FAILED, SUPERVISOR_FILE, AgentSessionSetupError, SandboxSession
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, recorded_mcp_tool_identities
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from responses_api_agents.kilocode_agent.sandbox import KiloArtifacts, KiloSandboxSession
 from responses_api_agents.kilocode_agent.tests.test_app import _make_model_server_agent
 from responses_api_agents.kilocode_agent.tests.test_sandbox import APP, TEXT, TRANSPORT, receipt, seed, state

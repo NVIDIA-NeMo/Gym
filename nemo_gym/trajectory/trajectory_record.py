@@ -355,6 +355,10 @@ class ToolCallObservation(ObservationModel):
         description="Enclosing sandbox instance, shared by concurrent calls; not per-call resource attribution.",
     )
     tool_name: Optional[str] = None
+    # The MCP tool behind `tool_name`, the name the model emitted: the session's name of the MCP server and the
+    # tool's own name on it. None for a tool of no MCP server and for a name the agent adapter could not resolve.
+    mcp_server: Optional[str] = None
+    mcp_tool: Optional[str] = None
     started_at: Optional[float] = None
     completed_at: Optional[float] = None
     duration_ms: Optional[float] = Field(default=None, ge=0)

@@ -50,11 +50,11 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     TaskId,
+    recorded_mcp_tool_identities,
     split_text_and_media,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import MEDIA_DIRECTORY, SandboxStatus, SandboxTransferError, SandboxUnavailableError
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from responses_api_agents.pi_agent.app import (
     MCP_SETUP_ERROR_EXIT_CODE,
     PiAgent,

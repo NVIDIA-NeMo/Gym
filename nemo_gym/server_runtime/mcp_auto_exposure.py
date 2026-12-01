@@ -103,6 +103,7 @@ from starlette.routing import Mount, Route
 
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.core.episode_context import current_episode_id
+from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities
 from nemo_gym.core.tool_output_images import split_tool_output_images
 from nemo_gym.server_runtime._checkpoint.errors import RolloutIdRequiredError
 from nemo_gym.server_runtime.base_resources_server import (
@@ -114,7 +115,6 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionResponse,
     mcp_session_token_payload,
     mcp_session_token_serializer,
-    recorded_mcp_tool_identities,
 )
 from nemo_gym.server_runtime.request_handling.session_routing import mcp_session_token
 

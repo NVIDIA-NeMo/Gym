@@ -44,10 +44,10 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessageForTraining,
     NeMoGymResponseReasoningItem,
     TaskId,
+    recorded_mcp_tool_identities,
 )
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
 from responses_api_agents.hermes_agent.app import (
     HERMES_MCP_NAMING,

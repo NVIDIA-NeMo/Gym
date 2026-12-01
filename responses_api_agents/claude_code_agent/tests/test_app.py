@@ -38,11 +38,11 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    recorded_mcp_tool_identities,
     skip_token_capture_context,
 )
 from nemo_gym.models import AnthropicConverter
 from nemo_gym.models.token_capture import TokenEntry, resolve_terminal, stamp_continuation
-from nemo_gym.server_runtime.base_resources_server import recorded_mcp_tool_identities
 from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation
 from responses_api_agents.claude_code_agent import sandbox as adapter
 from responses_api_agents.claude_code_agent.app import (
