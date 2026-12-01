@@ -34,13 +34,13 @@ from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_SERVICE_NAME,
     FINAL_SCRAPE_GRACE_SECONDS,
     GYM_TELEMETRY_EXTRA,
+    OTLP_HTTP_PORT,
     SHUTDOWN_WAIT_SECONDS,
     collector_config_path,
+    collector_host_variables,
     driver_telemetry_env,
     gym_telemetry_active,
     otel_active,
-    vllm_traces_env,
-    vllm_traces_flag,
 )
 from nemo_gym.orchestration.executors.script_templates import (
     EVAL_SUCCEEDED_MARKER_ENV,
@@ -77,8 +77,8 @@ from nemo_gym.orchestration.jobs import (
     ROLLOUTS_FILENAME,
     LogSource,
 )
-from nemo_gym.orchestration.plan import LaunchSpec, Plan, Process
-from nemo_gym.orchestration.planner import DRIVER_COMPONENT, driver_node, plan_lines, plan_slurm, pool_offsets
+from nemo_gym.orchestration.plan import DRIVER_COMPONENT, CollectorRef, LaunchSpec, Plan, Process
+from nemo_gym.orchestration.planner import driver_node, plan_lines, plan_slurm, pool_offsets
 from nemo_gym.orchestration.service_refs import service_host_env_var, service_port_env_var
 from nemo_gym.orchestration.services import (
     DeclarativeServiceConfig,
@@ -86,7 +86,6 @@ from nemo_gym.orchestration.services import (
     ServiceConfig,
     VllmServiceConfig,
     component_step_name,
-    effective_ray_serve,
     ray_head_address_var,
     ray_workers_var,
     walk_components,
@@ -377,16 +376,24 @@ def _render_ray_head_addresses(config: SubmitConfig, compute: SlurmComputeConfig
 
 
 def _launch_specs(
-    config: SubmitConfig, compute: SlurmComputeConfig, plan: Plan, driver_node: int | None
+    config: SubmitConfig, plan: Plan, collector_host: str = "localhost"
 ) -> list[tuple[str, list[LaunchSpec]]]:
-    """Every deployed component's launch specs, as (component path, specs), in declaration order."""
+    """Every deployed component's launch specs, as (component path, specs), in declaration order.
+
+    When the job traces, a component that can is asked to push its spans to the collector's host, wherever it runs.
+    """
+    collector = CollectorRef(host=collector_host, port=OTLP_HTTP_PORT)
     launched = []
     for name, service in config.services.items():
         if isinstance(service, DeclarativeServiceConfig):
             continue
         for path, part in walk_components(name, service):
-            part = _with_vllm_traces(component_step_name(path), part, config, compute, driver_node)
-            launched.append((path, part.launch(plan.component(path), plan)))
+            trace = (
+                part.trace_injection(collector, f"{config.otel.component}/{component_step_name(path)}")
+                if otel_active(config) and config.otel.traces
+                else None
+            )
+            launched.append((path, part.launch(plan.component(path), plan, trace)))
     return launched
 
 
@@ -481,51 +488,6 @@ def _health_checks(specs: list[LaunchSpec]) -> list[str]:
     ]
 
 
-def _vllm_api_node(
-    service: VllmServiceConfig, compute: SlurmComputeConfig, driver_node: int | None, total_nodes: int
-) -> int | None:
-    """The allocation node whose vLLM API server a `localhost` endpoint would reach, or None when the
-    service runs an API on more than one node (Ray Serve replicas across nodes).
-
-    Mirrors the placement the command builders and `_service_nodelist` produce: a pinned service
-    answers on its pool's first node, an unpinned multi-node service on node 0, and an unpinned
-    single-node service beside the driver.
-    """
-    nodes = _service_nodes(service, compute, total_nodes)
-    gpus_per_node_values = [p.gpus_per_node for p in compute.node_pools.values() if p.gpus_per_node is not None]
-    if nodes > 1 and effective_ray_serve(service, nodes, gpus_per_node_values):
-        return None
-    if service.node_pool is not None:
-        return _pool_offsets(compute)[service.node_pool][0]
-    if _vllm_spans_multiple_nodes(service, total_nodes):
-        return 0
-    return driver_node if driver_node is not None else 0
-
-
-def _with_vllm_traces(
-    name: str, service: ServiceConfig, config: SubmitConfig, compute: SlurmComputeConfig, driver_node: int | None
-) -> ServiceConfig:
-    """The service with vLLM request tracing switched on, when `otel.vllm_traces` asks for it.
-
-    The flag and env go through the service's own `extra_args` and `env`, so every command builder
-    (plain, multi-node Ray, data-parallel head, Ray Serve replicas, prefill/decode tiers) carries
-    them without knowing about tracing. A service's explicit env wins over the defaults here.
-
-    vLLM exports to `localhost`, so only a service whose single API server runs on the collector's
-    node is traced. A service answering on another node, or on several nodes, is left alone rather
-    than pointed at a collector it cannot reach.
-    """
-    if not (otel_active(config) and config.otel.vllm_traces and isinstance(service, VllmServiceConfig)):
-        return service
-    total_nodes, _ = _node_totals(compute)
-    collector_node = driver_node if driver_node is not None else 0
-    if _vllm_api_node(service, compute, driver_node, total_nodes) != collector_node:
-        return service
-    extra_args = f"{service.extra_args} {vllm_traces_flag()}".strip()
-    env = {**vllm_traces_env(config.otel.component, name), **service.env}
-    return service.model_copy(update={"extra_args": extra_args, "env": env})
-
-
 # Only a job.sh whose collector step copies its node-local jsonl into the job directory has this text.
 COLLECTOR_LOCAL_DIR_MARKER = f"export {COLLECTOR_LOCAL_DIR_ENV}="
 
@@ -564,6 +526,7 @@ def _render_collector_service(
     config: SubmitConfig,
     remote_bench_dir: Path,
     *,
+    plan: Plan,
     is_multi_node: bool,
     driver_node: int | None = None,
     account: str | None = None,
@@ -591,6 +554,8 @@ def _render_collector_service(
         env={
             **({obs.token_env: f"{RUNTIME_ENV_PREFIX}{obs.token_env}"} if obs.remote_export else {}),
             "SLURM_JOB_ID": f"{RUNTIME_ENV_PREFIX}SLURM_JOB_ID",
+            # The hosts of what it scrapes on other nodes, which its YAML expands.
+            **{var: f"{RUNTIME_ENV_PREFIX}{var}" for var in collector_host_variables(config, plan)},
         },
         single_node=is_multi_node,
         # Beside the driver: it scrapes the policy API on localhost, as the driver calls it.
@@ -835,7 +800,7 @@ def planned_log_sources(config: SubmitConfig, compute: SlurmComputeConfig) -> li
     and router, by its name in `deployed_services`. Locations keep the job id placeholder.
     """
     steps = [COLLECTOR_SERVICE_NAME] if otel_active(config) else []
-    for _, specs in _launch_specs(config, compute, plan_slurm(config, compute), None):
+    for _, specs in _launch_specs(config, plan_slurm(config, compute)):
         steps += [spec.name for spec in specs]
     return [
         LogSource(name=DRIVER_STEP, kind="driver", location=log_path(DRIVER_STEP, JOB_ID_PLACEHOLDER)),
@@ -876,7 +841,9 @@ def build_sbatch_script(
     driver_node = _driver_node(config, compute) if is_multi_node else None
 
     plan = plan_slurm(config, compute)
-    launched = _launch_specs(config, compute, plan, driver_node)
+    launched = _launch_specs(
+        config, plan, "${GYM_OTEL_COLLECTOR_HOST}" if _places_services(config, is_multi_node) else "localhost"
+    )
     node_vars = _node_list_vars(config, compute, plan)
 
     def _after_components(path: str, step: str) -> str:
@@ -911,6 +878,7 @@ def build_sbatch_script(
                 _render_collector_service(
                     config,
                     remote_bench_dir,
+                    plan=plan,
                     is_multi_node=is_multi_node,
                     driver_node=driver_node,
                     account=compute.account,

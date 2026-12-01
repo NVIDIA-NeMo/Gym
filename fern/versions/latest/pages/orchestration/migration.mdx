@@ -81,6 +81,30 @@ services:
 
 **Error users see.** The warning names the removal release and prints the `route` each service is treated as.
 
+### `otel_vllm_traces`: `otel.vllm_traces` (2026-12-01)
+
+**Affects.** Every config that sets `otel.vllm_traces`. Removed in 0.11.0.
+
+**Why.** Tracing is a capability of a service type, not of vLLM alone: any service type that declares how it sends spans to the collector takes part. The switch is plain `traces`.
+
+**Before.**
+
+```yaml
+otel:
+  vllm_traces: true
+```
+
+**After.**
+
+```yaml
+otel:
+  traces: true
+```
+
+- Every service that can trace now does, including a service on another node than the collector: the spans go to the collector's host, no longer to `localhost`.
+
+**Error users see.** The warning names the removal release and the `otel.traces` value the field is treated as.
+
 ## Process for a breaking change
 
 A change is breaking when a valid config becomes invalid or behaves differently: a removed or renamed field, a changed default, or a changed `NEMO_GYM_*` variable or file that user scripts read.
