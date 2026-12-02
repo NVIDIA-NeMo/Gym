@@ -372,6 +372,11 @@ class KiloCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # named, so without this the reasoning channel is dropped. Null leaves kilo's default in place.
     reasoning_field: Optional[str] = "reasoning_content"
     kilo_version: Optional[str] = None
+    sandbox_runtime_dir: str | None = Field(
+        default=None,
+        pattern=r"^/",
+        description="Preinstalled install_kilo_runtime.sh directory in the sandbox. Seed verifies Node and Kilo versions.",
+    )
     sandbox_provider: str | None = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
@@ -467,6 +472,7 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
         state = KiloSandboxSession(
             request=body,
             runtime_dir=session_dir,
+            preinstalled_runtime_dir=self.config.sandbox_runtime_dir,
             required_mcp_servers=tuple(access.name for access in grants if access.required),
             mcp_header_values=tuple(
                 value for access in grants for value in access.connection.headers.values() if value
