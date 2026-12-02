@@ -41,7 +41,8 @@ lent sandbox's reach.
 ## Running
 
 ```bash
-gym eval run --benchmark videomme_v1_agentic \
+gym eval run --benchmark videomme_v1_agentic --model-type vllm_model --split benchmark \
+    --output results/videomme_v1_agentic.jsonl \
     ++videomme_v1_agentic_source_dir=<directory with FILES.sha256 and video/> \
     ++policy_base_url=<vLLM URL> ++policy_model_name=<served model>
 ```

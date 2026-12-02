@@ -42,6 +42,8 @@ For example, select the OpenCode copy directly:
 ```bash
 gym eval run \
   --benchmark widesearch/configs/widesearch_opencode \
+  --split benchmark \
+  --output results/widesearch_opencode.jsonl \
   --model-type <model-type> \
   --model <model> \
   --limit 1

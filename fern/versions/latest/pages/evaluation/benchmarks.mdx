@@ -148,7 +148,7 @@ Stage the file, then prepare and run. The simulator and the judge are the enviro
 AGENT_ARENA_TURNS_JSONL=/path/to/arena_turns.jsonl \
   gym eval prepare --benchmark agent_arena
 
-gym eval run --benchmark agent_arena \
+gym eval run --benchmark agent_arena --split benchmark \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 --model MODEL_NAME \
   --output results/agent_arena/rollouts.jsonl \
   ++judge_base_url="$JUDGE_URL" ++judge_api_key="$JUDGE_KEY" ++judge_model_name="$JUDGE_MODEL"
@@ -164,7 +164,7 @@ gym eval run --benchmark agent_arena \
 VSTAR_ROOT=/path/to/V-STaR gym eval prepare --benchmark vstar_spatiotemporal
 
 JUDGE_BASE_URL=http://JUDGE_HOST:8001/v1 JUDGE_MODEL=Qwen/Qwen2.5-72B-Instruct \
-  gym eval run --benchmark vstar_spatiotemporal \
+  gym eval run --benchmark vstar_spatiotemporal --split benchmark \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 --model MODEL_NAME \
   --output results/vstar_spatiotemporal/rollouts.jsonl
 ```

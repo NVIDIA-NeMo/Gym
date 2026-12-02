@@ -124,7 +124,7 @@ The old commands still run under `terminal_bench_4/miniswe_legacy_agent`.
 
 ```sh
 gym eval prepare --benchmark terminal_bench_4/miniswe_legacy_agent
-gym eval run --benchmark terminal_bench_4/miniswe_legacy_agent \
+gym eval run --benchmark terminal_bench_4/miniswe_legacy_agent --split benchmark \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 \
   --model MODEL_NAME --output results/tb4/rollouts.jsonl --concurrency 8 \
   ++use_absolute_ip=true ++tb4_split_sandbox_endpoints=true

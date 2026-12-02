@@ -42,6 +42,8 @@ For example, select the Codex copy directly:
 ```bash
 gym eval run \
   --benchmark deepsearchqa/configs/deepsearchqa_codex \
+  --split benchmark \
+  --output results/deepsearchqa_codex.jsonl \
   --model-type <model-type> \
   --model <model> \
   --limit 1
