@@ -106,6 +106,7 @@ A mapping with exactly one entry; its key is a name you choose (the examples use
 | `hostname` | `null` | Login node to submit through over SSH. `null`, or the name of the machine you are on, means run `sbatch` locally with no SSH. |
 | `walltime` | `null` | Job time limit (`--time`). |
 | `forward_env` | `[]` | Environment variable names to forward from the submitting shell to `sbatch`. Missing variables fail submission before staging. Values are sent over SSH stdin and are not stored in job artifacts. |
+| `env_file` | `null` | Absolute path of a file on the cluster that every job of the run re-reads the `forward_env` variables from when it starts. See [Values that change during a run](#values-that-change-during-a-run). |
 | `node_pools` | `{}` | Named groups of nodes. See below. |
 | `extra_args` | `{}` | Extra job-level `#SBATCH` directives, written without leading dashes: `{comment: my-run}` becomes `#SBATCH --comment=my-run`. |
 | `lustre_md_stats` | `false` | When `true`, each benchmark's job records every node's Lustre metadata request counters at four points of the job, in `logs/lustre-md-stats-<slurm job id>.tsv`. Read it with `gym eval lustre-stats`. See [Lustre Metadata Load](/orchestration/how-to/lustre-metadata-stats). |
@@ -129,6 +130,35 @@ Only listed names are forwarded. Leave scheduler-provided values such as
 `CUDA_VISIBLE_DEVICES` out of this list. `--resolve-only` and dry runs do not
 require forwarded values to be set. Slurm must export the submission environment
 to the job; an explicit `--export=NONE` prevents that inheritance.
+
+#### Values that change during a run
+
+Slurm copies the forwarded values into the job when it is queued, and each job of a
+[resumable](/orchestration/how-to/resumable-runs) run hands them on to its successor. So a key that is rotated or
+topped up after submit never reaches the run. To let it, name a file on the cluster that holds the current values:
+
+```yaml
+compute:
+  cluster:
+    type: slurm
+    account: my-account
+    forward_env: [INFERENCE_API_KEY]
+    env_file: /shared/team/keys.env
+```
+
+Every job of the run reads the `forward_env` names from that file when it starts, before anything else in the job.
+That covers each job of a resumable chain, a job queued by `gym eval resubmit`, and judge-only jobs. A job that waited
+in the queue uses the value the file holds when it starts. A job that is already running keeps the values it started
+with. A name the file does not set keeps its submitted value.
+
+- The file is read as data and never run. Each line is `NAME=value`, optionally after `export`. The value loses its
+  surrounding spaces and one pair of matching quotes. Other lines are skipped, and the last line that sets a name wins.
+- Submit fails when the file is not readable on the cluster. A job that cannot read it later keeps its submitted values
+  and logs a warning.
+- A job reads a value through `runtime:` or `${oc.env:...}`. A `host:` value is fixed at submit, so the file does not
+  change it.
+- Replace the file in one step, for example write a new file and rename it over the old one, so a job that starts
+  meanwhile never reads half a value. Keep it readable only by the people who run the job, since it holds credentials.
 
 #### Node pools
 

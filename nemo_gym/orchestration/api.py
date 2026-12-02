@@ -392,6 +392,9 @@ class SlurmComputeConfig(BaseComputeConfig):
     # Submit-side variables explicitly exported before sbatch, without writing values
     # into job.sh or the resolved config. Runtime-only Slurm variables stay untouched.
     forward_env: list[str] = []
+    # A file on the cluster that every job of the run re-reads the forward_env variables from when it starts, so a
+    # value changed there after submit, such as a rotated key, reaches the next job of the chain.
+    env_file: str | None = None
 
     @field_validator("forward_env")
     @classmethod
@@ -401,6 +404,13 @@ class SlurmComputeConfig(BaseComputeConfig):
                 raise ValueError(f"Invalid forward_env variable name: {name!r}")
         return names
 
+    @field_validator("env_file")
+    @classmethod
+    def _validate_env_file(cls, path: str | None) -> str | None:
+        if path is not None and not path.startswith("/"):
+            raise ValueError(f"env_file must be an absolute path on the cluster: {path!r}")
+        return path
+
     walltime: str | None = None
     node_pools: dict[str, NodePool] = {}
     extra_args: dict[str, str] = {}  # Job-level #SBATCH directives (e.g. --comment, --mail-user).
@@ -408,12 +418,20 @@ class SlurmComputeConfig(BaseComputeConfig):
     # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
     lustre_md_stats: bool = False
 
+    @model_validator(mode="after")
+    def _env_file_reads_forwarded_names(self) -> "SlurmComputeConfig":
+        if self.env_file is not None and not self.forward_env:
+            raise ValueError("env_file is re-read only for the forward_env variables; list them in forward_env.")
+        return self
+
     @model_serializer(mode="wrap")
-    def _omit_unset_lustre_md_stats(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        # Off, the saved config is the one a launcher without the field writes and can read back.
+    def _omit_unset_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Unset, the saved config is the one a launcher without these fields writes and can read back.
         data = handler(self)
         if not self.lustre_md_stats:
             data.pop("lustre_md_stats", None)
+        if self.env_file is None:
+            data.pop("env_file", None)
         return data
 
 

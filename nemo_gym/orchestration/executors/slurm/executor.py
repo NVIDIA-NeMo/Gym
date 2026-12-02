@@ -147,6 +147,16 @@ def _validate_mounts(config: SubmitConfig, conn: Connection) -> None:
         raise ValueError(f"Mount src paths do not exist:\n{details}")
 
 
+def _validate_env_file(compute: SlurmComputeConfig, conn: Connection) -> None:
+    # Each job reads the file when it starts and keeps its submitted values when it cannot, so a wrong path fails here.
+    if compute.env_file is None:
+        return
+    path = shlex.quote(compute.env_file)
+    check = f"test -f {path} && test -r {path} || echo __GYM_UNREADABLE_ENV_FILE"
+    if "__GYM_UNREADABLE_ENV_FILE" in conn.run([check]):
+        raise ValueError(f"compute env_file is not a readable file on the cluster: {compute.env_file!r}")
+
+
 class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Terminable, LogReadable, Inspectable):
     """Slurm executor for Pyxis-enabled clusters (https://github.com/NVIDIA/pyxis).
 
@@ -187,6 +197,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             staging = self._stage(config, compute, remote_run_dir, Path(staging_str))
             with get_connection(compute.hostname) as conn:
                 _validate_mounts(config, conn)
+                _validate_env_file(compute, conn)
                 ref_check.result()
                 conn.copy(staging, remote_run_dir)
                 token_export = [f"export {config.otel.token_env}={shlex.quote(token)}"] if token is not None else []

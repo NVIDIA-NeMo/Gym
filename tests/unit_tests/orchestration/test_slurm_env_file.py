@@ -1,0 +1,276 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""`compute.env_file`: every job of a run re-reads the forwarded variables from a file on the cluster."""
+
+import contextlib
+import os
+import shutil
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
+from nemo_gym.orchestration.executors.connection import LocalConnection
+from nemo_gym.orchestration.executors.slurm import SlurmExecutor
+from nemo_gym.orchestration.executors.slurm.executor import _validate_env_file
+from nemo_gym.orchestration.executors.slurm.script import _render_env_file_read, build_sbatch_script
+from tests.unit_tests.orchestration.test_slurm_executor import _FakeConnection, _install
+
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+
+
+def _read(tmp_path: Path, content: str | None, inherited: dict[str, str] | None = None) -> tuple[dict[str, str], str]:
+    """Run the re-read block over an env file holding `content` (None: no file) in a shell that has `inherited`.
+
+    Returns the variables that matter afterwards, `<unset>` for an unset one, and what the block printed.
+    """
+    env_file = tmp_path / "keys.env"
+    if content is not None:
+        env_file.write_text(content)
+    compute = SlurmComputeConfig(
+        type="slurm", account="acct", forward_env=["JUDGE_API_KEY", "HF_TOKEN"], env_file=str(env_file)
+    )
+    report = 'for name in JUDGE_API_KEY HF_TOKEN OTHER_KEY; do echo "$name=${!name-<unset>}"; done'
+    result = subprocess.run(
+        ["bash", "-c", f"{_render_env_file_read(compute)}\n{report}"],
+        env={"PATH": "/usr/bin:/bin", **(inherited or {})},
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=tmp_path,
+    )
+    *printed, judge, hf, other = result.stdout.splitlines()
+    values = dict(line.split("=", 1) for line in (judge, hf, other))
+    return values, "\n".join(printed)
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "content",
+    [
+        "JUDGE_API_KEY=key-b\n",
+        "export JUDGE_API_KEY=key-b\n",
+        '  JUDGE_API_KEY= "key-b"\n',
+        "JUDGE_API_KEY='key-b'  \n",
+        "JUDGE_API_KEY=key-a\nJUDGE_API_KEY=key-b\n",
+        "JUDGE_API_KEY=key-b\r\n",
+        "# JUDGE_API_KEY=key-a\n\nJUDGE_API_KEY=key-b",
+    ],
+    ids=["plain", "export", "double-quoted", "single-quoted", "last-wins", "crlf", "comment-and-no-final-newline"],
+)
+def test_the_file_value_replaces_the_one_the_job_was_submitted_with(tmp_path, content):
+    values, printed = _read(tmp_path, content, {"JUDGE_API_KEY": "key-a"})
+
+    assert values["JUDGE_API_KEY"] == "key-b"
+    assert printed == f"Re-read from {tmp_path / 'keys.env'}: JUDGE_API_KEY"
+
+
+@needs_bash
+def test_only_forwarded_names_are_read_and_a_name_the_file_lacks_keeps_its_value(tmp_path):
+    values, _ = _read(tmp_path, "OTHER_KEY=x\nJUDGE_API_KEY=key-b\n", {"HF_TOKEN": "hf-a"})
+
+    assert values == {"JUDGE_API_KEY": "key-b", "HF_TOKEN": "hf-a", "OTHER_KEY": "<unset>"}
+
+
+@needs_bash
+def test_the_file_is_read_as_data_and_never_run(tmp_path):
+    values, _ = _read(tmp_path, "JUDGE_API_KEY=$(touch ran)`touch ran`\n")
+
+    assert values["JUDGE_API_KEY"] == "$(touch ran)`touch ran`"
+    assert not (tmp_path / "ran").exists()
+
+
+@needs_bash
+@pytest.mark.parametrize("unreadable", ["missing", "directory"])
+def test_a_job_that_cannot_read_the_file_keeps_its_submitted_values_and_says_so(tmp_path, unreadable):
+    if unreadable == "directory":
+        (tmp_path / "keys.env").mkdir()
+
+    values, printed = _read(tmp_path, None, {"JUDGE_API_KEY": "key-a"})
+
+    assert values["JUDGE_API_KEY"] == "key-a"
+    assert printed.startswith(f"WARNING: cannot read {tmp_path / 'keys.env'};")
+
+
+def _config(tmp_path: Path, env_file: Path | None) -> SubmitConfig:
+    compute = {"type": "slurm", "account": "acct", "forward_env": ["INFERENCE_API_KEY"]}
+    return SubmitConfig.model_validate(
+        {
+            "services": {},
+            "compute": {"cluster": {**compute, **({"env_file": str(env_file)} if env_file else {})}},
+            "driver": {
+                "container": "gym:latest",
+                # As a judge key reaches a benchmark: read from the job's environment when the driver step starts.
+                "env": {"JUDGE_API_KEY": "runtime:INFERENCE_API_KEY"},
+                "benchmarks": {"b": {"resumable": {"max_retries": 2}}},
+            },
+            "job": {"output_path": str(tmp_path)},
+            "otel": {"enabled": False},
+        }
+    )
+
+
+# The driver step records the judge key it was started with; any other step is the continuation reader.
+_FAKE_SRUN = """#!/bin/bash
+case "$*" in
+    *logs/driver-*) echo "$SLURM_JOB_ID $JUDGE_API_KEY" >> "$FAKE_STATE/driver_keys"; exit 1 ;;
+    *) echo __GYM_CONTINUATION:segment ;;
+esac
+"""
+# Slurm hands a queued job the environment of the shell that ran sbatch; this records the key in it.
+_FAKE_SBATCH = """#!/bin/bash
+echo "$INFERENCE_API_KEY" >> "$FAKE_STATE/handed_keys"
+echo "Submitted batch job $((SLURM_JOB_ID + 1))"
+"""
+# The previous segment used up its allocation, as a segment of a long run does.
+_FAKE_SACCT = """#!/bin/bash
+case "$*" in
+    *State,ElapsedRaw*) echo "TIMEOUT|60" ;;
+    *ExitCode*) echo "0:0" ;;
+esac
+"""
+
+
+def _run_segment(tmp_path: Path, script: str, job_id: str, key: str, previous: str | None) -> None:
+    """Run job.sh as chain segment `job_id`, started with INFERENCE_API_KEY=`key` after segment `previous`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fakes = {
+        "srun": _FAKE_SRUN,
+        "sbatch": _FAKE_SBATCH,
+        "sacct": _FAKE_SACCT,
+        "squeue": "#!/bin/bash\nexit 0\n",
+        "scontrol": '#!/bin/bash\necho "JobId=$SLURM_JOB_ID TimeLimit=04:00:00"\n',
+        "scancel": "#!/bin/bash\nexit 0\n",
+        "sleep": "#!/bin/bash\nexit 0\n",
+    }
+    for name, body in fakes.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    (tmp_path / "job.sh").write_text(script)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "SLURM_JOB_ID": job_id, "FAKE_STATE": str(tmp_path)}
+    with (tmp_path / f"job-{job_id}.out").open("w") as out:
+        process = subprocess.Popen(
+            ["bash", "job.sh", *([previous] if previous else [])],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            cwd=tmp_path,
+            env={**env, "INFERENCE_API_KEY": key},
+            start_new_session=True,
+        )
+        try:
+            process.wait(timeout=60)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+
+@needs_bash
+def test_a_key_rotated_after_submit_reaches_the_next_job_of_the_chain(tmp_path):
+    env_file = tmp_path / "keys.env"
+    config = _config(tmp_path, env_file)
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["cluster"], tmp_path)
+    (tmp_path / "logs").mkdir()
+    # The first segment wrote the task inventory, so a timed-out segment is continued.
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "rollouts_materialized_inputs.jsonl").touch()
+
+    # Submitted with key-a, the job waited in the queue while the key was rotated to key-b.
+    env_file.write_text("INFERENCE_API_KEY=key-b\n")
+    _run_segment(tmp_path, script, "1", "key-a", None)
+    handed = (tmp_path / "handed_keys").read_text().split()
+    # Then key-c replaced key-b while segment 1 ran; segment 2 starts with the environment segment 1 handed it.
+    env_file.write_text("INFERENCE_API_KEY=key-c\n")
+    _run_segment(tmp_path, script, "2", handed[0], "1")
+
+    assert handed[0] == "key-b"
+    assert (tmp_path / "driver_keys").read_text().splitlines() == ["1 key-b", "2 key-c"]
+
+
+@needs_bash
+def test_a_job_rendered_again_from_the_saved_record_still_re_reads_the_file(tmp_path, monkeypatch):
+    # A resubmit and a judge-only job render job.sh again from the record the submit saved.
+    env_file = tmp_path / "keys.env"
+    env_file.write_text("INFERENCE_API_KEY=key-a\n")
+    monkeypatch.setenv("INFERENCE_API_KEY", "key-a")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    # The connection answers the env_file check, then sbatch.
+    _install(monkeypatch, _FakeConnection(["", "__GYM_JOB:b:0:1 "]))
+    record = SlurmExecutor().run(_config(tmp_path / "jobs", env_file))
+
+    saved = SlurmExecutor._saved_config(LocalConnection(), Path(record.run_dir))
+    job_dir = Path(record.benchmarks[0].job_dir)
+    script = build_sbatch_script(saved, "b", saved.driver.benchmarks["b"], saved.compute["cluster"], job_dir)
+    (job_dir / "logs").mkdir(exist_ok=True)
+    env_file.write_text("INFERENCE_API_KEY=key-b\n")
+    _run_segment(job_dir, script, "2", "key-a", None)
+
+    assert saved.compute["cluster"].env_file == str(env_file)
+    assert (job_dir / "driver_keys").read_text().splitlines() == ["2 key-b"]
+
+
+@needs_bash
+def test_without_an_env_file_the_job_keeps_the_key_it_was_submitted_with(tmp_path):
+    config = _config(tmp_path, None)
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["cluster"], tmp_path)
+    (tmp_path / "logs").mkdir()
+
+    _run_segment(tmp_path, script, "1", "key-a", None)
+
+    assert "Re-read forwarded variables" not in script
+    assert (tmp_path / "driver_keys").read_text().splitlines() == ["1 key-a"]
+
+
+def test_the_read_comes_after_the_directives_and_before_the_chain(tmp_path):
+    config = _config(tmp_path, tmp_path / "keys.env")
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["cluster"], tmp_path)
+    lines = script.splitlines()
+
+    read = lines.index("# --- Re-read forwarded variables from compute.env_file ---")
+    assert all(line.startswith("#SBATCH") for line in lines[1:read] if line)
+    assert read < lines.index("# --- Auto-resume chain ---")
+
+
+@needs_bash
+class TestSubmitCheck:
+    """The submit checks the file on the cluster, through the connection the run is submitted over."""
+
+    def test_a_readable_file_passes(self, tmp_path):
+        env_file = tmp_path / "keys.env"
+        env_file.write_text("INFERENCE_API_KEY=key-a\n")
+
+        _validate_env_file(_config(tmp_path, env_file).compute["cluster"], LocalConnection())
+
+    @pytest.mark.parametrize("unreadable", ["missing", "directory"])
+    def test_an_unreadable_file_fails_the_submit_and_is_named(self, tmp_path, unreadable):
+        env_file = tmp_path / "keys.env"
+        if unreadable == "directory":
+            env_file.mkdir()
+
+        with pytest.raises(ValueError, match="not a readable file on the cluster") as error:
+            _validate_env_file(_config(tmp_path, env_file).compute["cluster"], LocalConnection())
+
+        assert str(env_file) in str(error.value)
+
+    def test_no_env_file_asks_the_connection_nothing(self, tmp_path):
+        class _Explodes(LocalConnection):
+            def run(self, commands):
+                raise AssertionError("no env_file, so there is nothing to check")
+
+        _validate_env_file(_config(tmp_path, None).compute["cluster"], _Explodes())
