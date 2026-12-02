@@ -33,10 +33,10 @@
 # BioNeMo
 # The bot is listed so that its approval can satisfy these rules after a push that leaves
 # the diff unchanged (see .github/autobot/review-config.yml).
-/benchmarks/larp* @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
-/environments/larp/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
-/responses_api_agents/larp_agent/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
-/resources_servers/larp/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
+/benchmarks/synclaw* @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
+/environments/synclaw/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
+/responses_api_agents/synclaw_agent/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
+/resources_servers/synclaw/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
 /resources_servers/litmus_agent/ @nvidia-nemo/gym_bionemo @nvidia-nemo/gym_maintainers @svcnvidia-nemo-ci
 
 # ── Suggested (advisory only, see header) ───────────────────────────────────
