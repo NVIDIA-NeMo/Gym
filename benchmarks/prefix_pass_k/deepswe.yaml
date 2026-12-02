@@ -29,6 +29,7 @@
 config_paths:
 - responses_api_agents/prefix_pass_k_agent/configs/prefix_pass_k_agent.yaml
 - resources_servers/deepswe/configs/deepswe.yaml
+- environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
 prefix_pass_k_deepswe_resources_server:
   _inherit_from: deepswe_resources_server
@@ -76,6 +77,8 @@ prefix_pass_k_agent_deepswe:
   _inherit_from: prefix_pass_k_agent
   responses_api_agents:
     prefix_pass_k_agent:
+      # Where the rows' prefix files are (prepare.write_rows); relative to the Gym root.
+      agent_context_root: benchmarks/prefix_pass_k/data/prefix_pass_k_deepswe_benchmark_prefixes
       wire: function_calling
       resources_server:
         type: resources_servers
@@ -101,9 +104,14 @@ prefix_pass_k_agent_deepswe:
           num_repeats: 32
 
 prefix_pass_k_agent_deepswe_environment_server:
+  _inherit_from: single_agent_turn_legacy
   environment_servers:
-    legacy_agent:
-      entrypoint: app.py
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_deepswe_resources_server
       agent_server:
         type: responses_api_agents
         name: prefix_pass_k_agent_deepswe
+      # The resources server lends the task sandbox at seed; the agent needs no other tool.
+      resources_tool_transports: []

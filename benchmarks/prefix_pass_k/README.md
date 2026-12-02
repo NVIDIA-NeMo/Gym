@@ -81,12 +81,22 @@ gym eval run --no-serve --agent prefix_pass_k_agent_deepswe \
 | `prefix_pass_k_agent_deepswe` | DeepSWE | `policy_model_deepswe` (`deepswe.yaml`) | function calling |
 | `prefix_pass_k_agent_pro` | Pro | `policy_model_pro` (`pro.yaml`) | backticks |
 
+Each arm's agent runs in agent sessions behind its own Environment Server,
+`<agent>_environment_server` (`single_agent_turn_legacy`): the resources server
+starts the task sandbox at seed and the Environment Server lends it to the agent
+with the row's prefix, then verifies and closes the episode. `gym eval run
+--agent <agent>` reaches the agent through it. The row builders write each row's
+prefix (its replayed steps) to its own file beside the rows,
+`data/prefix_pass_k_<benchmark>_benchmark_prefixes/row-<n>.json`, and name it in
+the row's `agent_context`; the row keeps the rest of its `prefix_pass_k` block.
+
 To compare several checkpoints on one stack, add an arm per checkpoint in your
 own overlay config and pass it as another `--config`: a model server that
-copies the generic one with a different endpoint, and an agent bound to it.
-Define the agent with `_inherit_from: prefix_pass_k_agent` and the same
-settings as the generic agent -- `_copy` of an agent that itself inherits does
-not re-apply the inheritance.
+copies the generic one with a different endpoint, an agent bound to it, and an
+Environment Server for that agent (the arm's `<agent>_environment_server` block
+with `agent_server.name` set to your agent). Define the agent with
+`_inherit_from: prefix_pass_k_agent` and the same settings as the generic agent
+-- `_copy` of an agent that itself inherits does not re-apply the inheritance.
 
 ```yaml
 policy_model_mine:
@@ -121,18 +131,18 @@ gym env start ... +prefix_pass_k_agent_verified.responses_api_agents.prefix_pass
 | DeepSWE | **119/119** | **0/119** |
 | AutomationBench | **100/100** (replay 1..N) | **0/100** |
 
-Each rollout also reports:
+Each rollout also reports, in `response.metadata.prefix_pass_k` (one JSON string):
 
 - `prefix_observations_identical / prefix_observations_compared` (function
   calling): the fraction of replayed prefix observations byte-identical to the
   captured ones. Timings, dates and file ordering differ legitimately; a low
   rate means the replay environment is off.
 - `exec_errors`: commands the sandbox failed to run at all (e.g. a connection
-  reset). Not program output, and not retryable -- the command may already
-  have run -- so the first one aborts the attempt, and the sample comes back
-  with `mask_sample: true`, `reward: 0` and a `failure_kind`
-  (`transport_peer_drop` for a reset): excluded from pass@k, not scored as a
-  failure. Re-run masked samples to fill the row back up to K.
+  reset). Not program output, and not resent -- the command may already have
+  run -- so the first one fails the turn with its `failure_kind`
+  (`transport_peer_drop` for a reset), and the Environment Server dispatches the
+  episode again instead of scoring it: the row still reaches K, and no sample is
+  scored on a state the candidate did not make.
 - `unparsed_forwards`, `truncated_forwards`, `context_overflow`, `submitted`.
 
 ## Fidelity to the reference harness

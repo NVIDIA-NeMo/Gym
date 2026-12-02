@@ -3,54 +3,57 @@
 Agent for **prefix pass@K**: how often a candidate model finishes a task when it takes over at the decisive turn T of a
 captured agent trajectory.
 
-For each rollout the agent:
+Every arm runs the agent as a session agent behind an Environment Server (`single_agent_turn_legacy`; see the arm
+configs in `benchmarks/prefix_pass_k/`). For each rollout:
 
-1. attaches to the task sandbox the resources server created (`/seed_session` returns its handle; `sandbox_provider`
-   names a provider config such as `nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`);
-2. replays the trajectory's turns 1..T-1: the assistant turns verbatim, each command re-executed so the repository
-   reaches the state the trajectory was in;
-3. hands over to the candidate model for up to `max_forwards` turns;
-4. returns, and the resources server grades the result with the benchmark's own verifier.
+1. The Environment Server seeds the resources session from the row's task fields, then seeds this agent's session
+   with what the episode acts on and the row's `agent_context`:
+   - `tool_executor: sandbox` (the SWE arms): the task sandbox the resources server started, lent as
+     `sandbox_access`. The agent borrows it, takes it offline with `offline`, and records its starting commit.
+   - `tool_executor: resources_server` (AutomationBench): the session's `direct_http` tool grant, for environments
+     that keep their state in the resources server and serve their tools as `POST /<tool name>`.
+
+   The context names the row's prefix file, `agent_context.agent.artifacts.prefix_pass_k`, under the agent's
+   `agent_context_root` (prefixes run to hundreds of KB, past agent_context's inline limit). The agent reads it at
+   seed and refuses (422) a seed without the sandbox or grant its executor needs, without the file, with a malformed
+   prefix, or whose row budget is not an integer.
+2. In its one activation the agent replays turns 1..T-1 (the assistant turns verbatim, each command or call
+   re-executed, so the environment reaches the state the trajectory was in) and hands over to the candidate model
+   for up to `max_forwards` turns. On the sandbox executor it then takes the git steps grading needs
+   (`record_git_state`, `worktree_patch`, `commit_worktree`, `uncommit_worktree`) while it still holds the sandbox.
+3. The Environment Server closes the agent session (the agent releases a borrowed sandbox; the resources server owns
+   and stops it), verifies with the benchmark's own grader, and closes the resources session on every path, so an
+   attempt that fails partway leaves nothing behind.
 
 K rollouts of a row (`num_repeats`) give its mean reward (pass@1) and pass@K. The loop reimplements mini-swe-agent's,
 on either of its wires: `backticks` or `function_calling` (see `responses_api_models/base_model`). The observations it
 renders mirror the captured harness exactly, because the candidate reads them.
 
-## Environments without a sandbox: agent sessions
+A command the sandbox could not run at all, or a call the server never answered (a dropped connection), is never
+resent, because the first copy may have changed the world; it fails the activation, and the Environment Server
+dispatches the episode again instead of scoring a world the candidate did not make. A required commit that fails
+follows `outcome_policy`: `count_as_zero` (the default for a rejected commit) is verified as the rollout left the
+sandbox, since an agent turn cannot set the reward; `fail` returns a failed turn with the classified cause and its
+failure report, and the Environment Server's agent outcome policy retries the episode or fails it.
 
-Some environments keep their state in the resources server and serve their tools as `POST /<tool name>` on a session
-(AutomationBench). With `tool_executor: resources_server` the agent runs as a session agent behind an Environment
-Server (`single_agent_turn_legacy`; see `benchmarks/prefix_pass_k/automationbench.yaml`), not from its own `/run`:
+## The resources server's tools
 
-1. The Environment Server seeds the resources session from the row's task fields, then seeds this agent's session
-   with the session's `direct_http` tool grant and the row's `agent_context`. The context names the row's prefix
-   file, `agent_context.agent.artifacts.prefix_pass_k`, under the agent's `agent_context_root` (prefixes run to
-   hundreds of KB, past agent_context's inline limit). The agent reads it at seed and refuses (422) a seed without
-   exactly one `direct_http` grant, without the file, or whose row budget is not an integer.
-2. In its one activation the agent replays the prefix and samples the candidate. Every call, replayed or generated,
-   goes to the grant's `POST /<tool name>` with the grant's cookies and headers and the model's call id
-   (`X-NeMo-Gym-Tool-Call-Id`); the server's reply is the tool turn whatever its status, as `simple_agent` hands it
-   over, so an unknown tool or bad arguments are the model's to read. A name that is not a tool's (one of the server's
-   own routes, `seed_session`, `verify`, `close_session`, `aggregate_metrics`, `mcp`, `run`, or anything outside
-   `[A-Za-z0-9_-]`) is not sent, and the model reads `Tool '<name>' does not exist.`
-3. The Environment Server closes the agent session, verifies, and closes the resources session on every path, so an
-   attempt that fails partway leaves nothing behind.
-
-A call the server never answers (a dropped connection) is never resent, because the first copy may have changed the
-world; it fails the activation, and the Environment Server dispatches the episode again instead of scoring a world
-the candidate did not make. A lost session answers 404, which the candidate reads, and its `/verify` masks the
-sample. The agent's account of the turn (the diagnostics below) rides in the verified response's metadata as one
-JSON string, `response.metadata.prefix_pass_k`. This executor needs the `function_calling` wire; the git and network
-options below are sandbox-only and are refused with it, and the agent's `/run` refuses it.
+With `tool_executor: resources_server` every call, replayed or generated, goes to the grant's `POST /<tool name>`
+with the grant's cookies and headers and the model's call id (`X-NeMo-Gym-Tool-Call-Id`); the server's reply is the
+tool turn whatever its status, as `simple_agent` hands it over, so an unknown tool or bad arguments are the model's to
+read. A name that is not a tool's (one of the server's own routes, `seed_session`, `verify`, `close_session`,
+`aggregate_metrics`, `mcp`, `run`, or anything outside `[A-Za-z0-9_-]`) is not sent, and the model reads
+`Tool '<name>' does not exist.` A lost session answers 404, which the candidate reads, and its `/verify` masks the
+sample. This executor needs the `function_calling` wire; the git and network options below are sandbox-only and are
+refused with it.
 
 ## Configuration
 
 | field | default | notes |
 |---|---|---|
 | `wire` | `backticks` | must match the wire the trajectories were captured on |
-| `tool_executor` | `sandbox` | `sandbox`: commands run in the task container, from the agent's `/run`; `resources_server`: calls go to the session's tool grant, in agent sessions (above) |
-| `agent_context_root` | none | the directory a session's prefix file is named under; relative to the Gym root; required by agent sessions |
-| `sandbox_provider` | none | required with `tool_executor: sandbox` |
+| `tool_executor` | `sandbox` | `sandbox`: commands run in the task sandbox the session is lent; `resources_server`: calls go to the session's tool grant (above) |
+| `agent_context_root` | none | the directory a session's prefix file is named under; relative to the Gym root; required |
 | `max_forwards` | 3 | candidate turns after the handover; `null` takes each row's `prefix_pass_k.max_forwards`, which must be an integer |
 | `on_unparsed_forward` | `resample` | a forward with no usable call: `resample` spends it and samples again from the same transcript (the SWE reference bridge); `stop` ends the candidate's turns, as a verifiers-style harness ends a rollout on a turn without tool calls |
 | `replay_assistant_text` | false | keep the captured assistant text of function-calling prefix turns next to their calls; the model server decides whether it reaches the prompt |
@@ -113,8 +116,9 @@ A pass@K of 0 is more often a broken replay than a weak model.
 
 ## Per-rollout diagnostics
 
-Every rollout row of the agent's `/run` (in agent sessions, the JSON in `response.metadata.prefix_pass_k`) carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
-`max_tokens`), `context_overflow`, `exec_errors` (command execution failures; replay/generation failures abort and mask the sample,
+The agent's account of each rollout rides in its verified response as one JSON string, `response.metadata.prefix_pass_k`.
+It carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
+`max_tokens`), `context_overflow`, `exec_errors` (command execution failures; replay and generation failures fail the turn,
 while required-commit failures follow `outcome_policy`),
 `submitted`, and `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
 observations).
@@ -130,8 +134,8 @@ Two fields make a rollout re-gradable without the model:
 ## Usage
 
 See `benchmarks/prefix_pass_k/README.md`: `verified.yaml` (SWE-bench Verified, backticks), `deepswe.yaml`
-(DeepSWE, function calling) and `pro.yaml` (SWE-bench Pro, backticks), which run from the agent's `/run`, and
-`automationbench.yaml` (AutomationBench, function calling, agent sessions).
+(DeepSWE, function calling) and `pro.yaml` (SWE-bench Pro, backticks), their `*_post_trained.yaml` arms, and
+`automationbench.yaml` (AutomationBench, function calling, the resources server's tools).
 
 ## Tests
 

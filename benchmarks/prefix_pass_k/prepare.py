@@ -263,14 +263,42 @@ def decisive_turn_row(
     }
 
 
+# The replayed steps of a `prefix_pass_k` block. Prefixes run to hundreds of KB, past an agent session's inline
+# agent_context limit, so they live in one file per row; the row keeps the rest of the block, which names the trial.
+PREFIX_BODY_KEYS = ("prefix", "target", "suffix")
+
+
+def prefix_dir_for(output_fpath: Path) -> Path:
+    """Where the rows written to `output_fpath` keep their prefix files: the arm's `agent_context_root`."""
+    return output_fpath.with_name(f"{output_fpath.stem}_prefixes")
+
+
+def split_prefix(row: dict[str, Any], file_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The dataset row, which names its prefix file in agent_context, and the prefix file's content.
+
+    The file holds the whole `prefix_pass_k` block; the row keeps the block without its replayed steps, so a
+    rollout still records its trial, decisive turn and prefix length.
+    """
+    row = dict(row)
+    spec = row["prefix_pass_k"]
+    row["prefix_pass_k"] = {key: value for key, value in spec.items() if key not in PREFIX_BODY_KEYS}
+    row["agent_context"] = {"agent": {"artifacts": {"prefix_pass_k": {"path": file_name}}}}
+    return row, spec
+
+
 def write_rows(rows: list[dict[str, Any]], skipped: Counter, output_fpath: Path) -> None:
-    """Write the rows as JSONL and report how many were built and why the rest were skipped."""
-    output_fpath.parent.mkdir(parents=True, exist_ok=True)
+    """Write the rows as JSONL and their prefixes beside them, and report how many were built and why the rest
+    were skipped."""
+    prefix_dir = prefix_dir_for(output_fpath)
+    prefix_dir.mkdir(parents=True, exist_ok=True)
     with output_fpath.open("w") as handle:
-        for row in rows:
+        for index, row in enumerate(rows):
+            file_name = f"row-{index:04d}.json"
+            row, spec = split_prefix(row, file_name)
+            (prefix_dir / file_name).write_text(json.dumps(spec))
             handle.write(json.dumps(row) + "\n")
 
-    print(f"wrote {len(rows)} rows -> {output_fpath}")
+    print(f"wrote {len(rows)} rows -> {output_fpath}, their prefixes -> {prefix_dir}")
     if skipped:
         print("skipped:")
         for reason, count in skipped.most_common():
