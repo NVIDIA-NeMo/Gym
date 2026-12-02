@@ -28,10 +28,13 @@ from nemo_gym.sandbox.providers import SupportsSandboxIndependentUploads
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
 RECEIPT = {"cleanup_confirmed": True, "return_code": 0, "timed_out": False, "error": None}
 OK = SandboxExecResult(stdout="", stderr="", return_code=0)
+# The answer to the check a session runs after its launch command raised: the launch's supervisor never started.
+NOT_STARTED = SandboxExecResult(stdout="", stderr="", return_code=1)
 EXPIRE_MARKER = "/session/expire.request"
 
 
@@ -343,7 +346,7 @@ async def test_close_during_input_preparation_prevents_launch(session, receipt_r
 @pytest.mark.parametrize("failure", [OSError("transport failed"), "timeout", "unavailable"])
 async def test_transport_failure_preserves_partial_output_and_original_error(session, failure):
     if isinstance(failure, Exception):
-        session.sandbox.exec.side_effect = [failure, OK]
+        session.sandbox.exec.side_effect = [failure, NOT_STARTED, OK]
     else:
         session.sandbox.exec.side_effect = [SandboxExecResult("", "transport", 1, failure), OK]
     expected = OSError if isinstance(failure, Exception) else TimeoutError if failure == "timeout" else RuntimeError
@@ -402,7 +405,7 @@ async def test_oom_outside_supervised_execution_is_not_classified_as_agent_oom(s
 
 
 async def test_capture_failure_does_not_hide_execution_failure(session):
-    session.sandbox.exec.side_effect = [OSError("transport failed"), OK]
+    session.sandbox.exec.side_effect = [OSError("transport failed"), NOT_STARTED, OK]
     collector = AsyncMock(side_effect=ValueError("malformed snapshot"))
     with pytest.raises(OSError, match="transport failed"):
         await execute(session, collect=collector)
@@ -448,7 +451,7 @@ async def test_missing_borrowed_receipt_retains_state_and_retries_capture(sessio
 
 async def test_transport_error_survives_failed_cleanup_until_receipt_arrives(session, receipt_reader):
     failure = OSError("transport failed")
-    session.sandbox.exec.side_effect = [failure, OK, OK, OK]
+    session.sandbox.exec.side_effect = [failure, NOT_STARTED, OK, OK, OK]
     receipt_reader.side_effect = FileNotFoundError("no receipt yet")
     collector = AsyncMock(return_value="recovered transcript")
 
@@ -780,6 +783,28 @@ async def test_expire_while_running_requests_the_timeout_path_once(session, rece
     await session.close(timeout=1)
 
 
+async def test_an_expiry_for_an_ended_task_is_kept_as_completed(session, receipt_reader):
+    launched = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def exec_(command, **_):
+        if "--expire-file /session/expire.request" in command:
+            launched.set()
+            await finish.wait()
+        return OK
+
+    session.sandbox.exec.side_effect = exec_
+    async with _launched(session, launched) as activation:
+        assert await session.expire(timeout=1, reason="task_ended", completed=True) is True
+        assert (session.expire_reason, session.expire_completed) == ("task_ended", True)
+        session.sandbox.exec.side_effect = None
+        receipt_reader.return_value = json.dumps({**RECEIPT, "return_code": -15, "timed_out": True})
+        finish.set()
+        assert await asyncio.wait_for(activation, 5) == "transcript"
+    assert session.expired and session.expire_completed
+    await session.close(timeout=1)
+
+
 async def test_expire_before_launch_marks_the_launch_expired(session, receipt_reader):
     assert await session.expire(timeout=1) is True
     session.sandbox.exec.assert_not_awaited()
@@ -904,14 +929,15 @@ async def test_failed_expire_write_keeps_the_stop_only_if_the_marker_landed(sess
     session.sandbox.upload.side_effect = upload
     async with _launched(session, launched) as activation:
         with pytest.raises(RuntimeError, match="Could not request test expiry"):
-            await session.expire(timeout=1, reason="budget")
-        assert session.expire_reason is None
+            await session.expire(timeout=1, reason="budget", completed=True)
+        assert (session.expire_reason, session.expire_completed) == (None, False)
         # The harness ends at a timeout: the stop's if its marker landed, its own deadline otherwise.
         receipt_reader.return_value = json.dumps({**RECEIPT, "return_code": -15, "timed_out": True})
         finish.set()
         assert await asyncio.wait_for(activation, 5) == "transcript"
     assert session.expired is marker_landed
     assert session.expire_reason == ("budget" if marker_landed else None)
+    assert session.expire_completed is marker_landed
     await session.close(timeout=1)
 
 
@@ -1079,8 +1105,9 @@ async def test_expire_before_launch_works_whatever_the_sandbox_uploads(session, 
         ("opensandbox", {"operations": {"background_exec": True}}, True),
         # A running foreground command holds one of the shared HTTP pool's connections.
         ("opensandbox", {"operations": {"background_exec": False}}, False),
+        # Uploads take a bound of their own, apart from the CLI slots running commands hold.
+        ("docker", None, True),
         # Uploads share the CLI slots or worker threads that running commands hold.
-        ("docker", None, False),
         ("apptainer", None, False),
         ("enroot", None, False),
         ("openshell", None, False),
@@ -1093,7 +1120,7 @@ async def test_expire_before_launch_works_whatever_the_sandbox_uploads(session, 
 def test_which_sandboxes_can_stop_a_running_harness(name, options, independent):
     provider_class = get_provider_class(name)
     if options is None:
-        assert not issubclass(provider_class, SupportsSandboxIndependentUploads)
+        assert issubclass(provider_class, SupportsSandboxIndependentUploads) is independent
         provider = MagicMock(spec=provider_class)
     else:
         provider = provider_class(**options)
@@ -1303,3 +1330,16 @@ async def test_borrowed_close_survives_a_task_that_moved_its_workdir(tmp_path, f
         activation.cancel()
         await asyncio.gather(activation, return_exceptions=True)
         await sandbox.stop()
+
+
+def test_monotonic_deadline_holds_on_an_event_loop_clock_ahead_of_monotonic(session):
+    async def main():
+        return await session.execute(
+            stage_activation=AsyncMock(return_value=SandboxCommand(argv=["worker"])),
+            collect=AsyncMock(return_value="transcript"),
+            timeout=10,
+            close_timeout=1,
+            deadline=monotonic() + 120,
+        )
+
+    assert run_on_clock_ahead_loop(main()) == "transcript"

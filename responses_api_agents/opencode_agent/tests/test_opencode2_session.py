@@ -23,9 +23,11 @@ from responses_api_agents.opencode_agent.tests.test_mcp_grants import grant
 from responses_api_agents.opencode_agent.tests.test_sandbox_extensions import (
     episode,
     index,
+    intercept,
     launch_config,
     positional,
     record,
+    result,
     seed_status,
     session_store,
 )
@@ -185,7 +187,7 @@ async def test_sampling_steps_and_a_replaced_prompt_reach_opencode_2(opencode2):
     assert config["plugins"][0]["options"]["sampling"] == {"temperature": 0.25, "top_p": 0.5}
     assert config["providers"]["nemo_gym"]["models"]["dummy_model"]["capabilities"]["temperature"] is True
     assert config["agent"] == {"build": {"steps": 5, "prompt": "Be {careful}."}}
-    assert config["compaction"] == {"auto": False}
+    assert config["compaction"] == {"auto": False, "background": False}
     # A configured rule cannot re-enable Code Mode.
     assert config["permission"] == {"*": "allow", "execute": "deny"}
     # The prompt's braces never reach OpenCode's {env:} and {file:} substitution.
@@ -200,7 +202,18 @@ async def test_compaction_buffer_reaches_opencode_2(opencode2):
     response, _ = await episode(agent, sandbox)
     assert response.status == "completed"
     _, config = launch_config(sandbox)
-    assert config["compaction"] == {"auto": True, "buffer": 8000}
+    assert config["compaction"] == {"auto": True, "buffer": 8000, "background": False}
+
+
+@pytest.mark.parametrize("version", ["2.2.7", OPENCODE_V2_VERSION])
+async def test_background_compaction_summaries_are_off_on_each_pinned_opencode_2(opencode2, version):
+    """2.3.1 writes compaction summaries in the background by default, held by a run's process; 2.2.7 ignores the key."""
+    agent, sandbox = opencode2
+    agent.config.opencode_version = version
+    response, _ = await episode(agent, sandbox)
+    assert response.status == "completed"
+    _, config = launch_config(sandbox)
+    assert config["compaction"] == {"background": False}
 
 
 def test_mcp_grants_are_direct_servers_that_the_plugin_checks(opencode2):
@@ -251,7 +264,6 @@ def test_mcp_grants_are_direct_servers_that_the_plugin_checks(opencode2):
             {"sandbox_plugin_dependencies_path": "/opt/deps.tar", "sandbox_plugin_dependencies_sha256": "a" * 64},
             "plugin dependencies",
         ),
-        ({"opencode_version": "2.9.0"}, "no pinned release digest"),
         ({"reasoning_effort": "max"}, "reasoning_effort apply only to OpenCode 1"),
         ({"interleaved_reasoning_field": "reasoning"}, "interleaved_reasoning_field apply only to OpenCode 1"),
         ({"output_token_policy": "remaining_context"}, "output_token_policy apply only to OpenCode 1"),
@@ -287,6 +299,56 @@ async def test_oom_score_setting_reaches_the_opencode_2_runner(opencode2, enable
     assert response.status == "completed"
     params, _ = launch_config(sandbox)
     assert ("oom_score_adj" in params["setup"]) is enabled
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "reason"),
+    [
+        (404, 422, "release v2.9.0 was not found"),
+        (200, 422, "no published Linux release checksums"),
+        (403, 503, "check GITHUB_TOKEN"),
+        (429, 503, "GitHub API rate limit"),
+        (503, 500, None),
+    ],
+)
+def test_release_lookup_failure_at_seed(
+    opencode2, monkeypatch, requests_mock, upstream_status, expected_status, reason
+):
+    from nemo_gym.utils import release_metadata
+
+    monkeypatch.setattr(release_metadata, "_github_retry_at", 0)
+    monkeypatch.setattr(release_metadata, "_github_retry_token", None)
+    agent, sandbox = opencode2
+    agent.config.opencode_version = "2.9.0"
+    requests_mock.get(
+        "https://api.github.com/repos/anomalyco/opencode/releases/tags/v2.9.0",
+        status_code=upstream_status,
+        json={"tag_name": "v2.9.0", "assets": []},
+    )
+    response = seed_status(agent, raise_server_exceptions=False)
+    assert response.status_code == expected_status, response.text
+    if reason:
+        assert reason in response.json()["detail"]
+        assert "sandbox_executable_sha256" in response.json()["detail"]
+    if upstream_status == 429:
+        assert response.headers["Retry-After"] == "60"
+        assert seed_status(agent, raise_server_exceptions=False).status_code == 503
+        assert requests_mock.call_count == 1
+    sandbox.exec.assert_not_awaited()
+
+
+def test_platform_without_a_release_digest_refuses_the_seed(opencode2):
+    agent, sandbox = opencode2
+
+    async def no_arch_digest(command, **kwargs):
+        return result(78, stderr="No pinned SHA-256 for opencode-linux-arm64.tar.gz 2.2.7\n")
+
+    intercept(sandbox, "install_opencode_runtime.sh", no_arch_digest)
+    response = seed_status(agent)
+    assert response.status_code == 422
+    assert "opencode-linux-arm64.tar.gz" in response.json()["detail"]
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.launch.assert_not_awaited()
 
 
 async def test_an_unpinned_version_runs_from_a_pinned_binary(opencode2):
@@ -411,7 +473,7 @@ async def test_a_local_call_runs_opencode_2_standalone_and_reads_its_store(openc
     agent.config.command = str(binary)
     agent.config.workspace_root = str(tmp_path / "workspaces")
     with patch("responses_api_agents.opencode_agent.app.ensure_opencode2") as install:
-        output, usage, _, _ = await agent._run_opencode("task", None)
+        output, usage, _, _, _ = await agent._run_opencode("task", None)
     install.assert_not_called()
     call = json.loads(log.read_text())
     # A fixed title: OpenCode 2 would otherwise ask a model for one outside the rollout.
