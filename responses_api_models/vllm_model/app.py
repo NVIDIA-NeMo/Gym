@@ -1017,6 +1017,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "dynamo_frontend needs reasoning_field: reasoning_content; with 'both' (from config or "
                 "NEMO_GYM_REASONING_FIELD), every echoed reasoning turn fails with 400 duplicate field 'reasoning'"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_separate_reasoning_in_chat_replies(self) -> "VLLMModelConfig":
         if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
             raise ValueError(
                 "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
