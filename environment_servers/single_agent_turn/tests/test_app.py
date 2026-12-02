@@ -2437,7 +2437,7 @@ async def test_settled_verifier_decision_skips_replay_even_when_retries_remain(a
 
 
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
-    from nemo_gym.core import FailureReportRow, VerifierTimeoutDetails, failure_report_for
+    from nemo_gym.core import VerifierTimeoutDetails, failure_report_for
     from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
 
     environment, client = _environment_server()
@@ -2459,9 +2459,6 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
             "mask_sample": True,
             "evaluation_completed": False,
             "failure_kind": kind,
-            "failure_outcome_action": "retry",
-            "failure_outcome_attribution": "model",
-            **FailureReportRow.fields(report),
             "failure_report": report.model_dump(mode="json"),
         }
     )
