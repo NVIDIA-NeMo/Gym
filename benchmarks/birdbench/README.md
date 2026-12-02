@@ -45,6 +45,9 @@ What is left is outside Python:
   Apptainer, bwrap and local are refused (see `resources_servers/bird_sql/README.md`, "Providers"). Without eval.sh,
   pass the provider config to `gym eval run` yourself, e.g.
   `--config nemo_gym/sandbox/providers/docker/configs/docker.yaml`.
+- **The SQLite grader's pinned Python** (CPython 3.13.14, about 35 MB) is downloaded on the first start into
+  `sandbox_python` under Gym's `cache_dir`, which must be writable. On a machine without internet access, put the
+  archive there first (see `resources_servers/bird_sql/README.md`, "Python and SQLite").
 - **`nltk` tokenizer data** (`punkt_tab`), used by `prepare`, is downloaded on first use. On a machine without internet
   access, run `python -m nltk.downloader punkt_tab` elsewhere and copy `~/nltk_data` over.
 - **The Spark dialect needs a JDK 17.** `prepare` itself needs no Java; the server does, so `JAVA_HOME` must be set in
