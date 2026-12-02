@@ -63,7 +63,7 @@ file their results under the catalog entry `apex_shortlist/code_execution`
 ([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config is `opencode.yaml`). OpenCode and Pi
 share it although their built-in tools differ, and their 14,400 s budget, which APEX Shortlist does not set, goes with
 the harness. `gym list benchmarks` lists `opencode.yaml` as `apex_shortlist/code_execution`;
-`--benchmark apex_shortlist/opencode` still selects it. The deprecated `*_legacy_agent` presets keep `apex_shortlist`.
+`--benchmark apex_shortlist/opencode` still selects it. The deprecated `*_legacy_agent` presets run it too.
 
 `apex_shortlist/opencode` runs `opencode_agent` through this benchmark's `single_agent_turn_legacy` Environment
 Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image built from
