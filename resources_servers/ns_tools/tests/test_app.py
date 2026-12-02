@@ -41,11 +41,11 @@ from nemo_gym.client import (
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ResourcesServerRef
 from nemo_gym.core import JUDGE_FAILED, JUDGE_UNPARSEABLE, VERIFIER_ERROR, EpisodeId, NeMoGymResponse, TaskId
-from nemo_gym.sandbox import SandboxCapabilities
-from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxCapabilities
 from nemo_gym.sandbox.providers import registry as provider_registry
 from nemo_gym.server_runtime import (
     BaseSeedSessionRequest,
+    OwnedSandboxes,
     ResourcesCloseSessionRequest,
     ResourcesParticipant,
     ResourcesSeedSessionRequest,
@@ -53,7 +53,6 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
     is_retryable_dependency_status,
 )
-from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.server_runtime.sandbox_lending import DelegatedVerifierSandboxConfig
 
 

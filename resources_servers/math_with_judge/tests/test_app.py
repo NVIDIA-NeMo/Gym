@@ -60,14 +60,14 @@ from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResu
 from nemo_gym.sandbox.providers import registry as provider_registry
 from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import (
+    BorrowedSandbox,
+    OwnedSandboxes,
     ResourcesSeedSessionRequest,
     ReverifyMode,
     SandboxGroupSpec,
     is_retryable_dependency_status,
 )
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
-from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge import app as math_with_judge_app
 from resources_servers.math_with_judge import library_check as math_library
