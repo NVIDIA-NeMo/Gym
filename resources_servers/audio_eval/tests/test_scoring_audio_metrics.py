@@ -73,6 +73,11 @@ def test_compute_corpus_bleu_single_and_mixed_tokenizers():
         ("Judgement: [Yes]", (True, 5.0)),
         ("judgement: no", (False, 0.0)),
         ("Judgement: Yes. Rechecking the audio, Judgement: No", (False, 0.0)),
+        ("Rating: 5. Rechecking the audio, Judgement: No", (False, 0.0)),
+        ("Judgement: No. Rechecking the audio, Rating: 4", (True, 4.0)),
+        ("Rating: **4**/10", (False, 0.0)),  # off the scale after closing bold
+        ("At first Rating: 5, but on reflection Rating: -1", (False, 0.0)),
+        ("Rating: __4__", (True, 4.0)),
         ("I think yes, it matches", (False, 0.0)),  # no labelled verdict
         ("clearly no match", (False, 0.0)),
         ("unclear", (False, 0.0)),

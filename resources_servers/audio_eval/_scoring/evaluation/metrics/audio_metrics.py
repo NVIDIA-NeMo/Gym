@@ -195,25 +195,28 @@ class AudioMetrics(BaseMetrics):
         """
         import re
 
-        # Rating format: 'Rating: X', optionally bracketed or bold, or written as 'X/5'
-        ratings = re.findall(
-            r"Rating:[\s*\[(]*([0-9]+(?:\.[0-9]+)?)(\s*/\s*[0-9]+(?:\.[0-9]+)?)?", judgement_text, re.IGNORECASE
+        # 'Rating: X' (signed, bracketed or bold, or written as 'X/5') and 'Judgement: Yes/No'
+        # (also as 'Judgement: [Yes]'). The last of either wins.
+        verdicts = list(
+            re.finditer(
+                r"Rating:[\s*_\[(]*(?P<rating>[-+]?[0-9]+(?:\.[0-9]+)?)[ \t*_\])]*(?P<scale>/\s*[0-9]+(?:\.[0-9]+)?)?"
+                r"|Judgement:[\s*_\[]*(?P<judgement>Yes|No)\b",
+                judgement_text,
+                re.IGNORECASE,
+            )
         )
-        if ratings:
-            value, scale = ratings[-1]
-            rating = float(value)
-            on_scale = not scale or float(scale.replace("/", "")) == 5.0
-            if not on_scale or not 0.0 <= rating <= 5.0:
-                return False, 0.0
-            return rating >= 3.0, rating
-
-        # Explicit Judgement: Yes/No format, also as 'Judgement: [Yes]'
-        judgements = re.findall(r"Judgement:[\s*\[]*(Yes|No)\b", judgement_text, re.IGNORECASE)
-        if judgements:
-            is_yes = judgements[-1].lower() == "yes"
+        if not verdicts:
+            return False, 0.0
+        last = verdicts[-1]
+        if last.group("judgement"):
+            is_yes = last.group("judgement").lower() == "yes"
             return is_yes, 5.0 if is_yes else 0.0
-
-        return False, 0.0
+        rating = float(last.group("rating"))
+        scale = last.group("scale")
+        on_scale = not scale or float(scale[1:].strip()) == 5.0
+        if not on_scale or not 0.0 <= rating <= 5.0:
+            return False, 0.0
+        return rating >= 3.0, rating
 
     def _get_score_dict(self, prediction: dict) -> dict[str, bool | int | float]:
         """Extract correctness scores from prediction.
