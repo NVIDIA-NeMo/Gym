@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Take a task's grading files out of its container before the agent runs, and put them back to grade.
 
-Run from ``/workspace`` with the container's Python 3. ``stash`` packs the task folder's grading files
+Run from ``/workspace`` with the checkout's interpreter (``uv run python``), which the checkout module imported
+below needs. ``stash`` packs the task folder's grading files
 (its preprocess, evaluation and ground-truth folders and the answer files the Toolathlon checkout lists) into
 one archive and deletes them; the resources server downloads the archive and deletes it too, so nothing the
 agent can reach holds them. ``restore`` deletes whatever now sits at those names and unpacks the archive the

@@ -49,6 +49,10 @@ TRAJECTORY_LOG = f"{TASK_ROOT}/traj_log.json"
 EVAL_RESULT = f"{TASK_ROOT}/eval_res.json"
 SCRIPT_NAMES = ("bridge.py", "bridge_request.py", "grading_files.py", "list_server_tools.py", "start_background.py")
 POLL_INTERVAL_S = 2.0
+# The interpreter of the checkout's own environment, as its runners use. A script that imports the checkout's
+# modules needs it: the image's bare python3 can be older than those modules support (3.10 in the upstream
+# amd64 image, where the checkout's artifact guard needs 3.11).
+CHECKOUT_PYTHON = ("uv", "run", "python")
 # The checkout's harness needs a model endpoint in its environment to build its config, and never calls it.
 HARNESS_ENV = {"TOOLATHLON_OPENAI_BASE_URL": "http://127.0.0.1:9/v1", "TOOLATHLON_OPENAI_API_KEY": "unused"}
 # The harness records a task's launch time as a clock reading without a zone, and three evaluation scripts at
@@ -199,7 +203,7 @@ class TaskSandbox:
         await self._checked(
             "sandbox_setup_failed",
             "stash grading files",
-            shlex.join(["python3", f"{SCRIPTS_DIR}/grading_files.py", "stash", task_path, remote_archive]),
+            shlex.join([*CHECKOUT_PYTHON, f"{SCRIPTS_DIR}/grading_files.py", "stash", task_path, remote_archive]),
             timeout_s=timeout_s,
         )
         self.grading_files = self.scratch / "grading.tar"
@@ -296,7 +300,7 @@ class TaskSandbox:
         remote_script = f"{STATE_DIR}/grading_files-{token}.py"
         await self.sandbox.upload(self.grading_files, remote_archive)
         await self.sandbox.upload(Path(__file__).parent / "sandbox_scripts" / "grading_files.py", remote_script)
-        restore = ["python3", remote_script, "restore", task_path, remote_archive]
+        restore = [*CHECKOUT_PYTHON, remote_script, "restore", task_path, remote_archive]
         commands = []
         if self.code_archive is not None:
             remote_code = f"{STATE_DIR}/code-{token}.tar"

@@ -136,6 +136,9 @@ async def test_grading_files_leave_the_container_and_return_only_for_the_evaluat
     sandbox.on("grading_files.py stash", stash)
     await box.stash_grading_files(timeout_s=60)
     assert box.grading_files.read_bytes() == b"grading archive"
+    # The script imports a checkout module, so it runs with the checkout's interpreter, not the image's python3.
+    stashed = next(command for command in sandbox.commands if "grading_files.py stash" in command)
+    assert stashed.startswith(f"uv run python {SCRIPTS_DIR}/grading_files.py stash ")
     assert sandbox.commands[-1].startswith("rm -f /var/lib/nemo-gym-toolathlon/grading-")
 
     box.bundle = box.scratch / "bundle.json"
@@ -152,7 +155,8 @@ async def test_grading_files_leave_the_container_and_return_only_for_the_evaluat
     assert result == {"pass": False, "failure": "missing file"}
     restore = next(command for command in sandbox.commands if " restore " in command)
     # The restore script is the host's copy, uploaded for this evaluation, not the one the agent could reach.
-    script = shlex.split(restore.split(" && ")[0])[1]
+    assert shlex.split(restore)[:3] == ["uv", "run", "python"]
+    script = shlex.split(restore.split(" && ")[0])[3]
     assert (
         script.startswith("/var/lib/nemo-gym-toolathlon/grading_files-")
         and script != f"{SCRIPTS_DIR}/grading_files.py"
@@ -190,7 +194,7 @@ async def test_the_evaluation_runs_the_hosts_copy_of_the_harness_code_and_task_f
     unpack_code, _, restore_task, _ = command.split(" && ")
     code = shlex.split(unpack_code)[2]
     assert unpack_code == f"tar -xf {code} -C /workspace" and uploaded[code] == b"code"
-    script, action, task_path, grading, task = shlex.split(restore_task)[1:]
+    script, action, task_path, grading, task = shlex.split(restore_task)[3:]
     assert (action, task_path) == ("restore", "/workspace/tasks/finalpool/tidy-desk")
     assert (uploaded[grading], uploaded[task]) == (b"grading", b"task")
     assert b"def restore_missing" in uploaded[script]
