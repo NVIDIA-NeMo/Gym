@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import re
+import tomllib
 from pathlib import Path
 
 import yaml
 
 
-OPENCODE_CONFIG = Path(__file__).resolve().parents[3] / "benchmarks/nl2repobench/opencode_sandboxed_agent.yaml"
-OPENHANDS_CONFIG = Path(__file__).resolve().parents[3] / "benchmarks/nl2repobench/openhands.yaml"
+REPO = Path(__file__).resolve().parents[3]
+OPENCODE_CONFIG = REPO / "benchmarks/nl2repobench/opencode_sandboxed_agent.yaml"
+OPENHANDS_CONFIG = REPO / "benchmarks/nl2repobench/openhands.yaml"
 
 
 def test_the_shipped_preset_references_no_private_runtime() -> None:
@@ -23,16 +26,83 @@ def test_the_shipped_preset_references_no_private_runtime() -> None:
     assert not agent.get("require_opencode_runtime")
 
 
-def test_the_openhands_preset_gives_no_clean_score_to_the_task_whose_package_its_runtime_installs() -> None:
-    """`pyperclip` is a dependency of the OpenHands runtime and a task of the set: its implementation is readable."""
-    from resources_servers.nl2repobench import app as app_module
+# Upstream NL2RepoBench's tasks (the cache prepare.py writes is not in the repository), and the PyPI distribution of
+# each whose name differs from its task ID.
+_UPSTREAM_TASKS = (
+    "aiofiles arguably arxiv-mcp-server asteval autojump autopep8 autorccar binaryalert bleach boltons boto box cachier "
+    "cerberus cherry cookiecutter coverage_shield databases dbutils decouple deepdiff deslib dictdatabase docopt-ng "
+    "emoji fastapi-users flask-restful flasky freezegun frontmatter ftfy funcy fuzzywuzzy gitingest "
+    "google-images-download graphneuralnetwork humanize icecream ipytest jinja jsonlines justext markdownify markupsafe "
+    "math-verify mechanicalsoup mootdx more-Itertools paillier pandarallel parse pathlib2 pdfplumber-stable plac pss "
+    "pyautogui pyjwt pylama pyperclip pypinyin pyquery pysondb-v2 pytest-cov pytestify python-dotenv python-fsutil "
+    "python-jose python-pathspec python-patterns pythonprojecttemplate python-pytest-cases python-slugify "
+    "pytorch-grad-cam pytz records requests-html retrying rich-click schedule-master schema six sklearn "
+    "sortedcontainers sqlparse stable-baselines3 stamina structlog synthetic tablib tenacity tinydb tqdm trimming "
+    "tsfresh typing_extensions uiautomator unidecode unittest-parametrize verifiers voluptuous wifiphisher wsgidav xlrd "
+    "ydata-profiling"
+).split()
+_TASK_DISTRIBUTIONS = {
+    "boto": "boto3",
+    "box": "python-box",
+    "decouple": "python-decouple",
+    "frontmatter": "python-frontmatter",
+    "jinja": "jinja2",
+    "paillier": "phe",
+    "pdfplumber-stable": "pdfplumber",
+    "python-pathspec": "pathspec",
+    "pythonprojecttemplate": "fastvector",
+    "pytorch-grad-cam": "grad-cam",
+    "schedule-master": "schedule",
+    "sklearn": "scikit-learn",
+    "synthetic": "synthetic-data-kit",
+    "trimming": "csv-trimming",
+}
 
+
+def _normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _openhands_runtime_distributions() -> set[str]:
+    """Every distribution the OpenHands runtime installs on Linux, from openhands_agent's lock: the dependency closure
+    of the runtime's requirements, extras included."""
+    from responses_api_agents.openhands_agent.sandbox import RUNTIME
+
+    lock = tomllib.loads((REPO / "responses_api_agents/openhands_agent/uv.lock").read_text())
+    packages: dict[str, list[dict]] = {}
+    for package in lock["package"]:
+        packages.setdefault(_normalize(package["name"]), []).append(package)
+    other_platforms = ("sys_platform == 'win32'", "sys_platform == 'darwin'", "platform_system == 'Windows'")
+    pending = [(_normalize(re.split(r"[=@\s\[]", requirement, maxsplit=1)[0]), ()) for requirement in RUNTIME.requirements]
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    while pending:
+        name, extras = pending.pop()
+        if (name, extras) in seen:
+            continue
+        seen.add((name, extras))
+        for package in packages.get(name, []):
+            dependencies = list(package.get("dependencies", []))
+            for extra in extras:
+                dependencies += package.get("optional-dependencies", {}).get(extra, [])
+            for dependency in dependencies:
+                marker = dependency.get("marker", "")
+                if any(platform in marker for platform in other_platforms) and "linux" not in marker:
+                    continue
+                pending.append((_normalize(dependency["name"]), tuple(dependency.get("extra", []))))
+    return {name for name, _ in seen}
+
+
+def test_the_openhands_preset_gives_no_clean_score_to_the_tasks_whose_packages_its_runtime_installs() -> None:
+    """openhands_agent uploads its runtime after the resources server's target scrubs, so a task whose own package is
+    in that runtime can read its implementation: it gets no clean score."""
     server = yaml.safe_load(OPENHANDS_CONFIG.read_text())["nl2repobench_opencode_resources_server"][
         "resources_servers"
     ]["nl2repobench"]
-    default = app_module.NL2RepoBenchResourcesServerConfig.model_fields["clean_exclude_tasks"].default_factory()
+    runtime = _openhands_runtime_distributions()
+    in_runtime = {task for task in _UPSTREAM_TASKS if _normalize(_TASK_DISTRIBUTIONS.get(task, task)) in runtime}
 
-    assert server["clean_exclude_tasks"] == [*default, "pyperclip"]
+    assert "pyperclip" in in_runtime and "sortedcontainers" in in_runtime  # the check sees extras and nested deps
+    assert in_runtime <= set(server["clean_exclude_tasks"])
     # and the OpenCode preset keeps the server's default
     opencode = yaml.safe_load(OPENCODE_CONFIG.read_text())["nl2repobench_opencode_resources_server"][
         "resources_servers"

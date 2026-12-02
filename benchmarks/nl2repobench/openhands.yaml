@@ -24,10 +24,13 @@ nl2repobench_opencode_resources_server:
       enforce_agent_no_network: false
       # Grade like NL2RepoBench itself (see _UPSTREAM_PACKAGE_FILES in app.py).
       grading_protocol: upstream
-      # `pyperclip`, a task in this set, is also a dependency of the OpenHands runtime that openhands_agent uploads into
-      # the sandbox after the resources server's target scrubs, so a pyperclip rollout can read its implementation: no
-      # clean score for it. The official `reward` is unchanged. The first four are the server's default exclusions.
-      clean_exclude_tasks: [six, tenacity, typing_extensions, more-Itertools, pyperclip]
+      # The OpenHands runtime that openhands_agent uploads into the sandbox after the resources server's target scrubs
+      # installs the packages of eleven more tasks of this set (its dependency closure in openhands_agent's uv.lock, which
+      # tests/test_shipped_config.py checks), so a rollout of one can read its implementation: no clean score for them.
+      # The official `reward` is unchanged. The first four are the server's default exclusions.
+      clean_exclude_tasks:
+        [six, tenacity, typing_extensions, more-Itertools, aiofiles, boto, frontmatter, jinja, markdownify, markupsafe,
+         pyjwt, pyperclip, python-dotenv, sortedcontainers, tqdm]
 
 nl2repobench_openhands_agent:
   _inherit_from: openhands_agent
