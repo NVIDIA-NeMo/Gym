@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
@@ -23,6 +25,10 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+from nemo_gym.agents.utils.release_assets import release_checksums
+from nemo_gym.utils.install_lock import install_lock
+from responses_api_agents.miniswe_sandboxed_agent.bootstrap import cached_download
 
 
 LOG = logging.getLogger(__name__)
@@ -82,6 +88,59 @@ def _verify_version(command: str, expected: str | None) -> None:
     actual = (result.stdout or result.stderr).strip().removeprefix("v")
     if actual != expected.removeprefix("v"):
         raise RuntimeError(f"Prime Agent version {actual!r} does not match configured version {expected!r}")
+
+
+async def selected_prime_command(version: str) -> Path:
+    """Return an executable for this release without replacing another worker's Prime installation."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError(f"Expected an exact Prime release, got {version!r}")
+    platform_name = f"{platform.system().lower()}-{_NODE_ARCH}"
+    prefix = Path.home() / ".cache/nemo_gym/prime-agent" / platform_name / version
+    binary = prefix / "bin/prime-agent"
+    if binary.is_file():
+        return binary
+    if existing := shutil.which("prime-agent"):
+        try:
+            await asyncio.to_thread(_verify_version, existing, version)
+        except (OSError, subprocess.CalledProcessError, RuntimeError):
+            pass  # Leave the ambient install untouched and select a private release.
+        else:
+            return Path(existing)
+    release = "PrimeIntellect-ai/prime-agent"
+    digests = await release_checksums(release, version)
+    native = f"prime-agent-{version}-{platform_name}.tar.gz"
+    package = native if native in digests else f"prime-agent-{version}.tgz"
+    if package not in digests:
+        raise ValueError(f"Prime {version} has no verified release for {platform_name}")
+    archive = await cached_download(
+        f"https://github.com/{release}/releases/download/v{version}/{package}", sha256=digests[package]
+    )
+
+    def install() -> None:
+        with install_lock(prefix.parent / f"{version}.lock"):
+            if binary.is_file():
+                return
+            with tempfile.TemporaryDirectory(dir=prefix.parent) as temporary:
+                staging = Path(temporary) / "runtime"
+                bindir = staging / "bin"
+                bindir.mkdir(parents=True)
+                if package == native:
+                    with tarfile.open(archive, "r:gz") as tar:
+                        tar.extractall(bindir, filter="data")
+                else:
+                    if not shutil.which("npm"):
+                        with install_lock(_LOCAL_PREFIX.with_suffix(".lock")):
+                            node = _install_node_locally()
+                        os.environ["PATH"] = str(node) + os.pathsep + os.environ.get("PATH", "")
+                    subprocess.run(
+                        ["npm", "install", "--global", "--prefix", str(staging), "--ignore-scripts", str(archive)],
+                        check=True,
+                    )
+                _verify_version(str(bindir / "prime-agent"), version)
+                staging.rename(prefix)
+
+    await asyncio.to_thread(install)
+    return binary
 
 
 def ensure_prime_agent(version: str | None = None) -> None:

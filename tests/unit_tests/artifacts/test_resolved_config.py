@@ -239,3 +239,34 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
     assert saved["first"] == OmegaConf.to_container(deployed.first)
     assert saved["second"] == OmegaConf.to_container(deployed.second)
     assert saved["stock"] == OmegaConf.to_container(deployed.stock)
+
+
+@pytest.mark.parametrize(
+    ("adapter", "settings", "deployed_settings"),
+    [
+        ("terminus_2_agent", {"harbor_version": "latest"}, {"harbor_version": "0.1.9"}),
+        ("nooa_agent", {"nooa_version": "latest", "harness_repo": "old"}, {"nooa_version": "a" * 40}),
+        ("qwen_code_agent", {"qwen_version": "latest"}, {"qwen_code_version": "1.0.0"}),
+    ],
+)
+def test_wrapper_artifact_uses_adapter_version_fields(tmp_path, adapter, settings, deployed_settings):
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions
+
+    def config(kwargs):
+        return OmegaConf.create(
+            {
+                "server": {
+                    "responses_api_agents": {
+                        "anyswe_agent": {
+                            "agent_server_module": f"responses_api_agents.{adapter}.app",
+                            "agent_kwargs": kwargs,
+                        }
+                    }
+                }
+            }
+        )
+
+    output = tmp_path / "rollouts.jsonl"
+    record_deployed_harness_versions(config(settings), config(deployed_settings), output)
+    saved = yaml.safe_load(resolved_config_path_for(output).read_text())
+    assert saved["server"]["responses_api_agents"]["anyswe_agent"]["agent_kwargs"] == deployed_settings

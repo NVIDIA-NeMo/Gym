@@ -106,7 +106,7 @@ def _validate_npm_templates(manifest: object, lock: object) -> None:
 
 
 def stage_runtime_inputs(
-    *, archive_directory: str, archive_integrities: Mapping[str, str], runtime_identity: str
+    *, archive_directory: str, archive_integrities: Mapping[str, str] | None, runtime_identity: str
 ) -> dict[str, bytes]:
     """Bind locked templates to verified local archives and fingerprint the installation recipe.
 
@@ -125,15 +125,21 @@ def stage_runtime_inputs(
     directory = PurePosixPath(archive_directory)
     if not directory.is_absolute() or directory == PurePosixPath("/") or ".." in directory.parts:
         raise ValueError("Prime archive directory must be an absolute non-root path without parent traversal")
-    if set(archive_integrities) != set(_ARCHIVES):
+    if archive_integrities is not None and set(archive_integrities) != set(_ARCHIVES):
         raise ValueError("Prime runtime requires exactly one integrity for each of its four release archives")
-    for integrity in archive_integrities.values():
+    for integrity in (archive_integrities or {}).values():
         _check_integrity(integrity)
     if not isinstance(runtime_identity, str) or not runtime_identity.strip():
         raise ValueError("Prime runtime identity must include the pinned runtime versions and source hashes")
-    templates = {name: (RUNTIME_DIR / name).read_bytes() for name in _TEMPLATES}
+    # The npm lock belongs to the shipped release. Selected releases use their own package dependencies.
+    templates = {
+        name: (RUNTIME_DIR / name).read_bytes()
+        for name in _TEMPLATES
+        if archive_integrities is not None or not name.endswith(".json")
+    }
     decoded = {name: content.decode("utf-8") for name, content in templates.items()}
-    _validate_npm_templates(json.loads(decoded["package.json"]), json.loads(decoded["package-lock.json"]))
+    if archive_integrities is not None:
+        _validate_npm_templates(json.loads(decoded["package.json"]), json.loads(decoded["package-lock.json"]))
     for name in ("python-constraints.txt", "python-build-constraints.txt"):
         if _MARKER.search(decoded[name]):
             raise ValueError("Prime Python constraints must not contain unresolved placeholders")
@@ -141,9 +147,9 @@ def stage_runtime_inputs(
     # filesystem spaces/quotes without allowing them to change the JSON structure.
     replacement = json.dumps(str(directory))[1:-1]
     staged = {}
-    for name, destination in _TEMPLATES.items():
-        content = decoded[name]
-        if name.endswith(".json"):
+    for name, content in decoded.items():
+        destination = _TEMPLATES[name]
+        if archive_integrities is not None and name.endswith(".json"):
             content = content.replace(_ARCHIVE_DIRECTORY, replacement)
             for archive, marker in _INTEGRITIES.items():
                 content = content.replace(marker, archive_integrities[archive])

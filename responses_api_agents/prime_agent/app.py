@@ -87,7 +87,7 @@ from responses_api_agents.prime_agent.sandbox import (
     PrimeArtifacts,
     PrimeSession,
 )
-from responses_api_agents.prime_agent.setup_prime_agent import ensure_prime_agent
+from responses_api_agents.prime_agent.setup_prime_agent import ensure_prime_agent, selected_prime_command
 
 
 LOG = logging.getLogger(__name__)
@@ -354,20 +354,20 @@ class PrimeAgent(SimpleResponsesAPIAgent):
 
     # Sandbox sessions run the CLI inside the task sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
-    _local_setup: Optional[asyncio.Task] = PrivateAttr(default=None)
+    _local_setup: Optional[asyncio.Task[Path | None]] = PrivateAttr(default=None)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
 
-    async def _ensure_local_runtime(self) -> None:
+    async def _ensure_local_runtime(self) -> Path | None:
         """Install the host CLI on the first host-path call; agent sessions install inside the sandbox instead."""
         if not self.config.command_parts or self.config.command_parts[0] != "prime-agent":
             return
         if self._local_setup is None or (self._local_setup.done() and self._local_setup.exception() is not None):
-            self._local_setup = asyncio.create_task(
-                asyncio.to_thread(ensure_prime_agent, self.config.prime_agent_version)
-            )
-        await asyncio.shield(self._local_setup)
+            version = self.config.prime_agent_version
+            setup = selected_prime_command(version) if version else asyncio.to_thread(ensure_prime_agent)
+            self._local_setup = asyncio.create_task(setup)
+        return await asyncio.shield(self._local_setup)
 
     def _workspace_root(self) -> Path:
         root = Path(self.config.workspace_root).expanduser() / f"prime_agent_{uuid4().hex[:8]}"
@@ -457,8 +457,10 @@ class PrimeAgent(SimpleResponsesAPIAgent):
             models_config = self._build_models_config(rollout_id)
             if models_config:
                 (agent_dir / "models.json").write_text(json.dumps(models_config, indent=2))
-            env = self._env(home)
             cmd = self._build_command(instruction, system_prompt, socket_dir / "daemon.sock")
+            if binary := await self._ensure_local_runtime():
+                cmd[0] = str(binary)
+            env = self._env(home)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(work_dir),
@@ -523,8 +525,6 @@ class PrimeAgent(SimpleResponsesAPIAgent):
             )
         if self.config.model_server is None:
             raise AgentSeedRejectedError("Prime Agent sessions require a sandbox-reachable Gym model_server")
-        if self.config.prime_agent_version not in (None, PRIME_AGENT_VERSION):
-            raise AgentSeedRejectedError(f"Prime Agent sessions pin prime_agent_version {PRIME_AGENT_VERSION}")
         if self.config.command != "prime-agent" or self.config.extra_args or self.config.env:
             raise AgentSeedRejectedError("Prime Agent sessions do not support command, extra_args, or env overrides")
         access = body.sandbox_access
@@ -564,6 +564,7 @@ class PrimeAgent(SimpleResponsesAPIAgent):
                 await provider.aclose()
                 raise
         state = PrimeSession(
+            version=self.config.prime_agent_version or PRIME_AGENT_VERSION,
             request=body,
             provider_name=provider.name,
             sandbox_id=sandbox.sandbox_id,
@@ -657,7 +658,11 @@ class PrimeAgent(SimpleResponsesAPIAgent):
     ) -> SandboxCommand:
         user_message, system_prompt = self._session_conversation(body)
         command = self._build_command(user_message, system_prompt, Path(state.session.session_dir) / "daemon.sock")
-        command[: len(self.config.command_parts)] = [f"{state.runtime}/bin/node", f"{state.runtime}/{CLI}"]
+        command[: len(self.config.command_parts)] = (
+            [f"{state.runtime}/release/prime-agent"]
+            if state.native_release
+            else [f"{state.runtime}/bin/node", f"{state.runtime}/{CLI}"]
+        )
         access = state.request.sandbox_access
         env = {
             key: value
@@ -779,7 +784,7 @@ class PrimeAgent(SimpleResponsesAPIAgent):
             parallel_tool_calls=body.parallel_tool_calls,
             metadata={
                 "harness_execution": "sandbox",
-                "prime_agent_version": PRIME_AGENT_VERSION,
+                "prime_agent_version": state.version,
                 "prime_agent_exit_code": str(return_code),
             },
         )
@@ -816,7 +821,6 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         session_id = self._agent_session_id_from_request(request)
         if session_id is not None:
             return await self._session_response(request, session_id, body)
-        await self._ensure_local_runtime()
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]

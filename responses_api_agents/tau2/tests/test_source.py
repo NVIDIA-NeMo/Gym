@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from responses_api_agents.tau2 import source
 
 
@@ -55,3 +57,18 @@ def test_concurrent_initialization_fetches_tau2_data_once(tmp_path: Path) -> Non
     assert clone_count == 1
     assert source._has_banking_knowledge_data(data_dir)
     assert not (tmp_path / ".tau2_data.lockdir").exists()
+
+
+def test_data_cache_follows_worker_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(source.TAU2_BENCH_REPO_URL_ENV, raising=False)
+    monkeypatch.delenv(source.TAU2_BENCH_REF_ENV, raising=False)
+    assert source.tau2_data_dir(tmp_path) == tmp_path / "tau2_data"
+
+    monkeypatch.setenv(source.TAU2_BENCH_REF_ENV, "release/first")
+    first = source.tau2_data_dir(tmp_path)
+    assert first.parent == tmp_path / "tau2_data_versions"
+    assert source.tau2_data_dir(tmp_path) == first
+    monkeypatch.setenv(source.TAU2_BENCH_REF_ENV, "release/second")
+    second = source.tau2_data_dir(tmp_path)
+    monkeypatch.setenv(source.TAU2_BENCH_REPO_URL_ENV, "https://example.org/other.git")
+    assert len({first, second, source.tau2_data_dir(tmp_path)}) == 3

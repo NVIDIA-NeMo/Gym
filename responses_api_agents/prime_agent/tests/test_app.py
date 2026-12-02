@@ -14,8 +14,10 @@
 # limitations under the License.
 
 import asyncio
+import io
 import json
 import signal
+import tarfile
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -33,6 +35,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseReasoningItem,
 )
+from responses_api_agents.prime_agent import setup_prime_agent
 from responses_api_agents.prime_agent.app import (
     PrimeAgent,
     PrimeAgentConfig,
@@ -59,7 +62,7 @@ def _config(**kwargs) -> PrimeAgentConfig:
 @pytest.fixture(autouse=True)
 def _no_host_install():
     # Host-path tests never install the real CLI; the lazy-install test patches it itself.
-    with patch("responses_api_agents.prime_agent.app.ensure_prime_agent"):
+    with patch("responses_api_agents.prime_agent.app.ensure_prime_agent", return_value=None):
         yield
 
 
@@ -86,7 +89,7 @@ class TestSanity:
 
     def test_host_runtime_installs_on_first_host_call_only(self) -> None:
         agent = _make_agent(prime_agent_version="0.7.0")
-        with patch("responses_api_agents.prime_agent.app.ensure_prime_agent") as ensure:
+        with patch("responses_api_agents.prime_agent.app.selected_prime_command") as ensure:
             # Startup installs nothing on the host: agent sessions install inside the task sandbox.
             agent.model_post_init(None)
             ensure.assert_not_called()
@@ -536,3 +539,39 @@ class TestConfigYaml:
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             assert len(rows) == 5
             assert all(row["reward"] == 1.0 for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_explicit_host_releases_coexist_with_the_ambient_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ambient = tmp_path / "bin"
+    ambient.mkdir()
+    monkeypatch.setenv("PATH", str(ambient))
+    old = ambient / "prime-agent"
+    old.write_text("#!/bin/sh\necho 0.1.0")
+    old.chmod(0o755)
+    monkeypatch.setattr(setup_prime_agent.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup_prime_agent, "_NODE_ARCH", "x64")
+
+    async def release(_repo, version):
+        return {f"prime-agent-{version}-linux-x64.tar.gz": "1" * 64}
+
+    async def download(url, *, sha256):
+        assert sha256 == "1" * 64
+        version = url.split("/")[-2].removeprefix("v")
+        archive = tmp_path / url.rsplit("/", 1)[1]
+        member = tarfile.TarInfo("prime-agent")
+        data = f"#!/bin/sh\necho {version}".encode()
+        member.size, member.mode = len(data), 0o755
+        with tarfile.open(archive, "w:gz") as out:
+            out.addfile(member, io.BytesIO(data))
+        return archive
+
+    lookup = AsyncMock(side_effect=release)
+    monkeypatch.setattr(setup_prime_agent, "release_checksums", lookup)
+    monkeypatch.setattr(setup_prime_agent, "cached_download", download)
+    binaries = [await setup_prime_agent.selected_prime_command(v) for v in ("0.2.0", "0.3.0", "0.2.0", "0.1.0")]
+    assert binaries[0] == binaries[2] and binaries[0] != binaries[1] and binaries[3] == old
+    for binary, version in zip(binaries, ("0.2.0", "0.3.0", "0.2.0", "0.1.0"), strict=True):
+        setup_prime_agent._verify_version(str(binary), version)
+    assert lookup.await_count == 2
