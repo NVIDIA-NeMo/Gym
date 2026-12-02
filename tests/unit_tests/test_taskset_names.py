@@ -229,14 +229,13 @@ def _owning_catalog_names(config_path: Path) -> frozenset[str]:
     """The catalog names a config's tasksets may carry, one of them each; empty when no catalog entry owns the config.
 
     A run preset is matched first by what it runs: the manifests that declare its datasets' files
-    (`hle_diamond/opencode.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the
-    config of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s
-    Claude Code copy), else under the nearest manifest above it. When it runs no manifest's rows and the configs of
-    several manifests sit beside it, it is held to the one of them that its tasksets and routes name. When several
-    manifests declare its files, an entry that grants other tools nests under the one it extends, so the preset may
-    name any of them that is its place's entry or nested under it, or any of them when none is:
-    `hle_diamond/pi_search.yaml` runs the text rows that `hle_diamond/text` runs without tools and its two nested
-    entries run with tools.
+    (`hle_diamond/pi.yaml` runs `hle_diamond/text`'s rows). Otherwise it is matched by where it sits: beside the config
+    of exactly one manifest (`deepsearchqa/configs/deepsearchqa_codex.yaml` beside `deepsearchqa/long_run`'s Claude
+    Code copy), else under the nearest manifest above it. When it runs no manifest's rows and the configs of several
+    manifests sit beside it, it is held to the one of them that its tasksets and routes name. When several manifests
+    declare its files, an entry that gives the model tools nests under the one it extends, so the preset may name any
+    of them that is its place's entry or nested under it, or any of them when none is: `hle_diamond/pi_search.yaml`
+    runs the text rows that `hle_diamond/text` runs without tools and its three nested entries run with tools.
     """
     config_path = config_path.resolve()
     if (name := _catalog_names_by_config().get(config_path)) is not None:
@@ -283,22 +282,29 @@ def test_every_preset_not_held_to_its_dataset_still_needs_the_exception() -> Non
 
 
 def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None:
-    # Three entries run the HLE-Diamond text rows, with no tools, Tavily search, or upstream's web tools. A preset in
-    # `benchmarks/hle_diamond/` that runs those rows may name any of them, but not `hle_diamond`, the entry its
-    # folder holds, whose rows are the full set.
-    text_entries = frozenset({"hle_diamond/text", "hle_diamond/text/tavily_search", "hle_diamond/text/with_tools"})
+    # Four entries run the HLE-Diamond text rows: with no tools, in a code sandbox, with Tavily search, or with
+    # upstream's web tools. A preset in `benchmarks/hle_diamond/` that runs those rows may name any of them, but not
+    # `hle_diamond`, the entry its folder holds, whose rows are the full set.
+    text_entries = frozenset(
+        {
+            "hle_diamond/text",
+            "hle_diamond/text/code_execution",
+            "hle_diamond/text/tavily_search",
+            "hle_diamond/text/with_tools",
+        }
+    )
     assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle_diamond/pi_search.yaml") == text_entries
     assert tasksets_problem("hle_diamond/text/tavily_search", text_entries) is None
     assert tasksets_problem("hle_diamond/text:opencode", text_entries) is None
     assert tasksets_problem("hle_diamond", text_entries) == (
-        "must name one of `hle_diamond/text`, `hle_diamond/text/tavily_search` or `hle_diamond/text/with_tools`, "
-        "each with an optional `:<label>`"
+        "must name one of `hle_diamond/text`, `hle_diamond/text/code_execution`, `hle_diamond/text/tavily_search` or "
+        "`hle_diamond/text/with_tools`, each with an optional `:<label>`"
     )
     # Only the entries at or below its place count: HLE's presets run rows that a suite's entry outside `hle` declares
-    # too, and may name `hle` or `hle/tavily_search`, nested under it, but not the suite's entry.
-    hle_entries = frozenset({"hle", "hle/tavily_search"})
-    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/opencode.yaml").resolve()) > hle_entries
-    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/opencode.yaml") == hle_entries
+    # too, and may name `hle` or an entry nested under it, but not the suite's entry.
+    hle_entries = frozenset({"hle", "hle/code_execution", "hle/tavily_search"})
+    assert _dataset_owners((REPO_ROOT / "benchmarks/hle/pi.yaml").resolve()) > hle_entries
+    assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/pi.yaml") == hle_entries
 
 
 def test_a_dataset_without_a_taskset_does_not_pick_the_entry() -> None:

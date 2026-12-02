@@ -3,8 +3,8 @@
 """Catalog names and tasksets that were renamed, each with the name that replaced it.
 
 A catalog name is a manifest's ``name``: the folder path of its manifest under ``benchmarks/`` or ``environments/``.
-It names a taskset, never the harness that runs it, so a config that only changes the harness is a run preset of its
-taskset's catalog name and has no manifest of its own.
+It names a taskset, never the harness that runs it, so a config that changes only what its benchmark leaves open, such
+as the harness, is a run preset of its taskset's catalog name and has no manifest of its own.
 
 An old name keeps working. The catalog lists only the new name, even where the old name's config is now a run preset,
 and ``gym list``, ``gym env validate``, ``gym env test``, ``gym env publish`` and an evaluation comparison's reward

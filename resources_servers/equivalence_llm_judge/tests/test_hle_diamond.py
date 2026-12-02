@@ -450,6 +450,8 @@ FULL_OPENCODE_DATASET = {
     "num_repeats": 1,
 }
 JUDGE_SERVER = "hle_diamond_equivalence_llm_judge_resources_server"
+# Harnesses that give the model no tools of their own.
+NO_TOOL_HARNESSES = frozenset({"simple_agent"})
 REFERENCE_AGENT = "hle_diamond_opencode_reference_agent"
 FULL_AGENT = "hle_diamond_opencode_full_agent"
 OPENCODE_SCIENCE_DOCKERFILE = (
@@ -811,6 +813,7 @@ class TestConfigs:
             "with_tools/manifest.yaml",
             "text/with_tools/manifest.yaml",
             "text/tavily_search/manifest.yaml",
+            "text/code_execution/manifest.yaml",
         ],
     )
     def test_manifests_mirror_runtime_composition(self, manifest, monkeypatch):
@@ -829,8 +832,8 @@ class TestConfigs:
     TASKSETS = {
         "config.yaml": "hle_diamond",
         "text.yaml": "hle_diamond/text",
-        "opencode.yaml": "hle_diamond/text",
-        "pi.yaml": "hle_diamond/text",
+        "opencode.yaml": "hle_diamond/text/code_execution",
+        "pi.yaml": "hle_diamond/text/code_execution",
         "opencode_search.yaml": "hle_diamond/text/tavily_search",
         "pi_search.yaml": "hle_diamond/text/tavily_search",
         "opencode_reference.yaml": "hle_diamond/text/tavily_search",
@@ -840,13 +843,15 @@ class TestConfigs:
 
     def test_presets_that_share_a_taskset_run_the_same_rows_tool_servers_and_judge(self):
         """Results filed under one taskset are compared as one measurement, so only the harness may differ between
-        the presets that share it; a preset that grants other tool servers belongs to another taskset."""
+        the presets that share it; a preset that grants other tool servers belongs to another taskset, and so does
+        one whose harness gives the model tools where HLE-Diamond gives none."""
         runs: dict[str, set[tuple[str, frozenset[str], str]]] = {}
+        harnesses: dict[str, set[str]] = {}
         for config_file, taskset in self.TASKSETS.items():
             resolved = _resolve(config_file)
-            agent = get_first_server_config_dict(
-                resolved, BenchmarkConfig.from_config_path(HLE_DIAMOND_DIR / config_file, strict=False).agent_name
-            )
+            agent_name = BenchmarkConfig.from_config_path(HLE_DIAMOND_DIR / config_file, strict=False).agent_name
+            agent = get_first_server_config_dict(resolved, agent_name)
+            harnesses.setdefault(taskset, set()).add(next(iter(resolved[agent_name]["responses_api_agents"])))
             assert [dataset["taskset"] for dataset in agent["datasets"]] == [taskset], config_file
             tools = frozenset(
                 next(iter(resolved[server["name"]]["resources_servers"])) for server in agent.get("tool_servers") or ()
@@ -859,10 +864,18 @@ class TestConfigs:
         assert {taskset: tools for taskset, ((_rows, tools, _judge),) in runs.items()} == {
             "hle_diamond": frozenset(),
             "hle_diamond/text": frozenset(),
+            "hle_diamond/text/code_execution": frozenset(),
             "hle_diamond/text/tavily_search": {"tavily_search"},
             "hle_diamond/text/with_tools": {"hle_web_tools"},
             "hle_diamond/with_tools": {"hle_web_tools"},
         }
+        # HLE-Diamond gives the model no tools, so its no-tools tasksets run only the simple agent. A harness that lets
+        # the model run code in its sandbox measures something else and runs the nested code_execution entry, which
+        # OpenCode and Pi share although their built-in tools differ.
+        assert all(harnesses[taskset] <= NO_TOOL_HARNESSES for taskset in ("hle_diamond", "hle_diamond/text")), (
+            harnesses
+        )
+        assert harnesses["hle_diamond/text/code_execution"] == {"opencode_agent", "pi_agent"}
 
 
 class TestReasoningEffort:
