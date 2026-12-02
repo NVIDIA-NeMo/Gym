@@ -45,9 +45,11 @@ from nemo_gym.core import (
     NgFailureEvent,
     TaskId,
 )
-from nemo_gym.sandbox import SandboxAccess, SandboxExecResult
-from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle
+from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResult
+from nemo_gym.sandbox.providers import registry as provider_registry
+from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, SandboxGroupSpec
+from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge import app as math_with_judge_app
@@ -1573,17 +1575,31 @@ class _InstalledRuntime:
 class _ShellOnlyProvider:
     """A provider without ``SupportsSandboxExecArgv``, as E2B is: a real sandbox hands it shell text only.
 
-    Its files live under ``root``, and the check runs with this test's Python.
+    Its files live under ``root``, and the check runs with this test's Python. It applies ``no_network`` and records
+    the specs of the sandboxes it creates and the IDs of those it closes.
     """
 
     name = "shell_only"
+    capabilities = SandboxCapabilities(network_rules=frozenset({"inherit", "no_network"}))
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.commands: list[str] = []
+        self.created: list[SandboxSpec] = []
+        self.closed: list[str] = []
 
     def local(self, path: str) -> Path:
         return self.root / path.lstrip("/")
+
+    def network_options(self, rule: str, hosts: Any, provider_options: Any) -> dict[str, Any]:
+        return {**provider_options, "network": rule}
+
+    async def create(self, spec: SandboxSpec) -> SandboxHandle:
+        self.created.append(spec)
+        return SandboxHandle(sandbox_id=f"own-{len(self.created)}", provider_name=self.name, raw=None)
+
+    async def close(self, handle: SandboxHandle) -> None:
+        self.closed.append(handle.sandbox_id)
 
     async def connect(self, descriptor: Any) -> SandboxHandle:
         return SandboxHandle(sandbox_id=str(descriptor["sandbox_id"]), provider_name=self.name, raw=None)
@@ -1717,6 +1733,58 @@ class TestLentSandboxCheck:
         assert (response.reward, response.mask_sample) == (1.0, False)
         _, flag, script, request = shlex.split(provider.commands[-1])
         assert (flag, Path(script).name, Path(request).name) == ("-I", "library_check.py", "request.json")
+
+    def test_a_request_without_a_loan_is_graded_in_a_fresh_sandbox_of_its_own(
+        self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        # A re-verification lends no sandbox: the check runs in one this server starts with no network, then stops.
+        providers: list[_ShellOnlyProvider] = []
+
+        class _Provider(_ShellOnlyProvider):
+            def __init__(self) -> None:
+                super().__init__(tmp_path)
+                providers.append(self)
+
+        monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "shell_only", _Provider)
+        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        server.server_client.global_config_dict = {"grader_sandbox": {"shell_only": {}}}
+        server.config = server.config.model_copy(
+            update={
+                "name": "math_with_judge",
+                "own_verifier_sandbox": VerifierSandboxConfig(provider="grader_sandbox", ttl_s=60),
+            }
+        )
+        server.check_sandbox_provider()
+        row = self._request("\\boxed{4}").model_dump(mode="json")
+        assert "ng_sandbox_access" not in row
+
+        response = TestClient(server.setup_webserver()).post("/verify", json=row)
+
+        assert response.status_code == 200 and response.json()["reward"] == 1.0
+        ((spec,),) = [provider.created for provider in providers]
+        assert (spec.image, spec.workdir, spec.provider_options["network"]) == (
+            server.config.verifier_sandbox_image,
+            math_with_judge_app.VERIFIER_SANDBOX_WORKDIR,
+            "no_network",
+        )
+        assert providers[0].closed == ["own-1"]
+
+    def test_startup_refuses_an_own_sandbox_its_provider_cannot_cut_off_the_network(
+        self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        class _OpenProvider(_ShellOnlyProvider):
+            capabilities = SandboxCapabilities()
+
+        monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "open", _OpenProvider)
+        server.server_client.global_config_dict = {"grader_sandbox": {"open": {}}}
+        server.config = server.config.model_copy(
+            update={"own_verifier_sandbox": VerifierSandboxConfig(provider="grader_sandbox", ttl_s=60)}
+        )
+
+        with raises(ValueError, match="cannot apply network 'no_network'"):
+            server.check_sandbox_provider()
 
     async def test_the_runtime_is_installed_when_the_sandbox_lacks_it(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch

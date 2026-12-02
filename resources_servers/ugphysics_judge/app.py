@@ -185,6 +185,7 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
         # Mirrors LibraryJudgeMathResourcesServer.verify but routes the
         # extra `solution` / `subject` fields through to `_verify_answer`
         # and the judge prompt.
+        self.refuse_without_verifier_sandbox(body.ng_sandbox_access)
         assistant_responses: List[str] = []
         for output_item in body.response.output:
             if output_item.type != "message":

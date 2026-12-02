@@ -19,13 +19,14 @@ import logging
 import re
 import shlex
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
 from nemo_gym.agents import SandboxPythonRuntime, probe_sandbox_platform
@@ -39,8 +40,9 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.sandbox import SandboxAccess, upload_text
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, upload_text
 from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
     BaseResourcesServerConfig,
     BaseRunRequest,
     BaseVerifyRequest,
@@ -52,6 +54,7 @@ from nemo_gym.server_runtime import (
     VerifierMode,
     borrow,
 )
+from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import call_judge, normalize_math_judge_verdict
@@ -79,6 +82,8 @@ _SANDBOX_CHECK_STARTUP_SECONDS = 60.0
 _LENT_SANDBOX: ContextVar[SandboxAccess | None] = ContextVar("math_with_judge_lent_sandbox", default=None)
 # The working directory of the verifier's sandbox. The check's runtime and files go under the runtime's own directory.
 VERIFIER_SANDBOX_WORKDIR = "/workspace"
+# The provider field of own_verifier_sandbox, where this server starts the sandboxes of requests that lend none.
+_OWN_VERIFIER_SANDBOX_PROVIDER = "own_verifier_sandbox.provider"
 
 
 class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
@@ -96,6 +101,10 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     verifier_sandbox_image: str = "python:3.13-slim"
     # Bounds building (on the first check) and installing the check's Python runtime in a sandbox lent to /verify.
     sandbox_install_timeout_seconds: PositiveFloat = 900.0
+    # For a /verify that lends no sandbox, such as a re-verification: each check runs in a fresh sandbox this server
+    # starts from this block, with no network, from verifier_sandbox_image unless the block names an image, and stops
+    # after the check. Unset, such a request is refused with HTTP 422.
+    own_verifier_sandbox: VerifierSandboxConfig | None = None
 
 
 class LibraryJudgeMathRunRequest(BaseRunRequest):
@@ -104,9 +113,10 @@ class LibraryJudgeMathRunRequest(BaseRunRequest):
 
 
 class LibraryJudgeMathVerifyRequest(LibraryJudgeMathRunRequest, BaseVerifyRequest):
-    # A missing loan is an invalid /verify request, including for subclasses, empty outputs and judge-only answers.
-    ng_sandbox_access: SandboxAccess = Field(
-        exclude=True, description="Sandbox lent by the Environment Server for grading."
+    # Without a loan, the check runs in the server's own_verifier_sandbox. With neither, the request is refused with
+    # HTTP 422 before grading, including for subclasses, empty outputs and judge-only answers.
+    ng_sandbox_access: SandboxAccess | None = Field(
+        default=None, exclude=True, description="Sandbox lent by the Environment Server for grading."
     )
 
 
@@ -444,6 +454,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
     JUDGE_PARSING_ERROR_LABEL: ClassVar[str] = "judge_parsing_error"
 
     config: LibraryJudgeMathResourcesServerConfig
+    # Startup checks that own_verifier_sandbox's provider applies no_network; its sandboxes start through
+    # self.sandboxes.on(...), which applies the rule.
+    owned_sandbox_blocks: ClassVar[Mapping[str, str]] = {"own_verifier_sandbox": _OWN_VERIFIER_SANDBOX_PROVIDER}
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
@@ -468,7 +481,20 @@ Example output: "My final verdict is different [[A!=B]]"."""
         """The verifier's sandbox starts from ``verifier_sandbox_image``; the check's runtime is uploaded into it."""
         return SandboxGroupSpec(image=self.config.verifier_sandbox_image, workdir=VERIFIER_SANDBOX_WORKDIR)
 
+    def refuse_without_verifier_sandbox(self, access: SandboxAccess | None) -> None:
+        """Refuse a /verify that lends no sandbox when this server has no own_verifier_sandbox to grade in.
+
+        It is answered as the request's missing field, HTTP 422, before anything is graded. A subclass whose ``verify``
+        does not call this class's ``verify`` calls this first.
+        """
+        if access is None and self.config.own_verifier_sandbox is None:
+            message = "Field required: grading needs a sandbox lent to /verify, or own_verifier_sandbox configured"
+            raise RequestValidationError(
+                [{"type": "missing", "loc": ("body", NG_SANDBOX_ACCESS_KEY), "msg": message, "input": None}]
+            )
+
     async def verify(self, body: LibraryJudgeMathVerifyRequest) -> LibraryJudgeMathVerifyResponse:
+        self.refuse_without_verifier_sandbox(body.ng_sandbox_access)
         assistant_responses = []
         for output_item in body.response.output:
             if output_item.type != "message":
@@ -487,7 +513,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     body.question, body.expected_answer, combined_response
                 )
         except InconclusiveCheck as error:
-            LOG.warning("math_with_judge could not check the answer in the lent sandbox: %s", error)
+            LOG.warning("math_with_judge could not check the answer in its verifier sandbox: %s", error)
             return LibraryJudgeMathVerifyResponse(**body.model_dump(), **error.masked_grade())
         return LibraryJudgeMathVerifyResponse(
             **body.model_dump(),
@@ -536,9 +562,11 @@ Example output: "My final verdict is different [[A!=B]]"."""
         self, expected_answer: str, generated_answer: str
     ) -> tuple[float, Optional[str]]:
         lent = _LENT_SANDBOX.get()
-        if lent is None:
-            raise RuntimeError("Math-Verify requires a verifier sandbox lent by the Environment Server")
-        return await self._verify_answer_in_lent_sandbox(lent, expected_answer, generated_answer)
+        if lent is not None:
+            return await self._verify_answer_in_lent_sandbox(lent, expected_answer, generated_answer)
+        if self.config.own_verifier_sandbox is not None:
+            return await self._verify_answer_in_own_sandbox(expected_answer, generated_answer)
+        raise RuntimeError("Math-Verify requires a sandbox lent to /verify, or own_verifier_sandbox configured")
 
     async def _verify_answer_in_lent_sandbox(
         self, access: SandboxAccess, expected_answer: str, generated_answer: str
@@ -553,12 +581,26 @@ Example output: "My final verdict is different [[A!=B]]"."""
             InconclusiveCheck: When the sandbox cannot run the check; the caller masks the sample.
             _RuntimeBuildError: When this host cannot build the check's runtime.
         """
+        return await self._bounded_check(
+            lambda: self._check_in_lent_sandbox(access, expected_answer, generated_answer)
+        )
+
+    async def _verify_answer_in_own_sandbox(
+        self, expected_answer: str, generated_answer: str
+    ) -> tuple[float, str | None]:
+        """Run the Math-Verify check in a fresh sandbox of this server's own (own_verifier_sandbox), then stop it.
+
+        It is the lent sandbox's check otherwise, with the same limits and the same errors.
+        """
+        return await self._bounded_check(lambda: self._check_in_own_sandbox(expected_answer, generated_answer))
+
+    async def _bounded_check(
+        self, check: Callable[[], Awaitable[tuple[float, str | None, str]]]
+    ) -> tuple[float, str | None]:
         async with resources_operation(
             self._library_verifier_semaphore, operation="verify", executor="other"
         ) as operation:
-            reward, extracted_answer, outcome = await self._check_in_lent_sandbox(
-                access, expected_answer, generated_answer
-            )
+            reward, extracted_answer, outcome = await check()
             if outcome in ("timeout", "crashed"):
                 operation.outcome = outcome
             return reward, extracted_answer
@@ -574,6 +616,42 @@ Example output: "My final verdict is different [[A!=B]]"."""
             raise
         except Exception as error:
             raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"borrowing the lent sandbox failed: {error!r}") from error
+        try:
+            return await self._check_in_sandbox(sandbox, expected_answer, generated_answer)
+        finally:
+            # A failed release must not replace the grade or the error above it.
+            try:
+                await sandbox.disconnect()
+            except Exception:
+                LOG.warning("math_with_judge could not release its client of the lent sandbox", exc_info=True)
+
+    async def _check_in_own_sandbox(
+        self, expected_answer: str, generated_answer: str
+    ) -> tuple[float, str | None, str]:
+        config = self.config.own_verifier_sandbox
+        assert config is not None
+        owner = self._sandboxes_on(_OWN_VERIFIER_SANDBOX_PROVIDER)
+        key = f"verify/{uuid4().hex}"
+        try:
+            image = config.image or self.config.verifier_sandbox_image
+            sandbox = await owner.create(
+                key, owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
+            )
+        except Exception as error:
+            raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}") from error
+        try:
+            return await self._check_in_sandbox(sandbox, expected_answer, generated_answer)
+        finally:
+            # A failed stop must not replace the grade or the error above it; the sandbox's ttl_s ends it.
+            try:
+                await owner.stop(key)
+            except Exception:
+                LOG.warning("math_with_judge could not stop its verifier sandbox %s", key, exc_info=True)
+
+    async def _check_in_sandbox(
+        self, sandbox: AsyncSandbox, expected_answer: str, generated_answer: str
+    ) -> tuple[float, str | None, str]:
+        """Install the check's runtime in ``sandbox`` unless it has it, then run the check there."""
         try:
             try:
                 if not await LIBRARY_CHECK_RUNTIME.is_installed(sandbox):
@@ -614,13 +692,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
         except (InconclusiveCheck, _RuntimeBuildError):
             raise
         except Exception as error:
-            raise InconclusiveCheck(PROVIDER_REQUEST_FAILED, f"the lent sandbox failed: {error!r}") from error
-        finally:
-            # A failed release must not replace the grade or the error above it.
-            try:
-                await sandbox.disconnect()
-            except Exception:
-                LOG.warning("math_with_judge could not release its client of the lent sandbox", exc_info=True)
+            raise InconclusiveCheck(PROVIDER_REQUEST_FAILED, f"the verifier sandbox failed: {error!r}") from error
         if result.error_type is not None:
             raise InconclusiveCheck(PROVIDER_REQUEST_FAILED, f"the check did not finish: {result.error_type}")
         lines = (result.stdout or "").strip().splitlines()
