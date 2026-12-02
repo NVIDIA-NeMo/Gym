@@ -20,26 +20,32 @@ supervisor. Shell commands run in the sandbox; task tools are the resources serv
 import asyncio
 import time
 from asyncio import Semaphore
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, ClassVar, Dict, List, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, ValidationError, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from nemo_gym.agent_utils.sandbox_session import SandboxSession
-from nemo_gym.base_resources_server import BaseRunRequest
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
+    AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionResponse,
+    AgentOutcome,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxSession,
     SimpleResponsesAPIAgent,
+    resolve_agent_timeout,
+    sandbox_server_url,
 )
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.global_config import get_global_config_dict
-from nemo_gym.openai_utils import (
+from nemo_gym.config import ModelServerRef, get_global_config_dict
+from nemo_gym.core import (
+    AGENT_INVALID_OUTPUT,
+    MODEL_REQUEST_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseInputTokensDetails,
@@ -47,19 +53,23 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseUsage,
     accumulate_response_usage,
 )
-from nemo_gym.rollout_observability import (
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxSpec,
+    create_provider,
+    resolve_provider_config,
+)
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
+    ContextCompactionObservation,
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
-from nemo_gym.sandbox.access import DirectSandboxConnection
-from nemo_gym.sandbox.agent_tools import sandbox_server_url
-from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.sandbox.providers import create_provider
-from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.stirrup_agent.sandbox import StirrupSessionState
 from responses_api_agents.stirrup_agent.stirrup_utils import messages_from_input
 
@@ -135,6 +145,17 @@ def _observations(output: Optional[dict[str, Any]], model_server: ModelServerRef
             records.append(ToolCallObservation.model_validate(tool))
         except Exception as error:
             failed(f"tool_calls[{index}]", error)
+    for index, compaction in enumerate(raw.get("compactions") or []):
+        try:
+            event = ContextCompactionObservation.model_validate(
+                {
+                    **compaction,
+                    "model_calls": [{**ref, "model_ref": model_server} for ref in compaction.get("model_calls", [])],
+                }
+            )
+            records.append(event)
+        except Exception as error:
+            failed(f"compactions[{index}]", error)
     return AgentObservationBundle(source="stirrup", records=records, gaps=gaps)
 
 
@@ -151,6 +172,10 @@ _REMOVED_OPTIONS = [
     "model_id",
     "task",
 ]
+_REMOVED_OPTION_MESSAGE = (
+    "Stirrup config includes removed options that are no longer supported: `{name}`\n"
+    "See migration guide for details: benchmarks/gdpval/README.md"
+)
 
 
 class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
@@ -159,11 +184,19 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     @model_validator(mode="before")
     @classmethod
     def _reject_removed_options(cls, data: Any) -> Any:
-        removed = [f"`{name}`" for name in _REMOVED_OPTIONS if name in (data or {})]
+        removed = [name for name in _REMOVED_OPTIONS if name in (data or {})]
         if removed:
-            raise ValueError(
-                f"Stirrup config includes removed options that are no longer supported: {', '.join(removed)}\n"
-                "See migration guide for details: benchmarks/gdpval/README.md"
+            # One error per option, located at its own key, so a config check names the exact field to delete.
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [
+                    InitErrorDetails(
+                        type=PydanticCustomError("removed_option", _REMOVED_OPTION_MESSAGE, {"name": name}),
+                        loc=(name,),
+                        input=data[name],
+                    )
+                    for name in removed
+                ],
             )
         return data
 
@@ -177,6 +210,14 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "max_completion_tokens. Absorbs the residual gap between our estimate "
         "(messages + tool-schema JSON) and the exact prompt the server sees after chat-template "
         "rendering. See ``nemo_client.DynamicMaxTokensChatCompletionsClient``.",
+    )
+    image_token_estimate: int = Field(
+        default=1536,
+        ge=0,
+        description="Prompt tokens counted for each image when sizing per-call max_completion_tokens; the image's "
+        "base64 bytes are not counted. A model that spends more than this on an image takes the difference out of "
+        "``completion_token_buffer``, so the buffer has to cover n_images * (real tokens per image - this estimate). "
+        "Raise this value to the model's real per-image cost (or raise the buffer) for high-resolution images.",
     )
     context_window_tokens: int = Field(
         default=262144,
@@ -224,6 +265,15 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "recorded in the trajectory, so it is off by default to keep rollouts unsteered; the GDPVal "
         "benchmark config opts in.",
     )
+    context_overflow_recovery: bool = Field(
+        default=False,
+        description="When the model server rejects a request with HTTP 400 or 413 and the structured error "
+        "code `context_length_exceeded`, let Stirrup drop the latest completed turn and send the request "
+        "again instead of ending the episode on the rejection. A dropped turn no longer counts against "
+        "`agent_max_turns`, so only `sandbox_runner_timeout_seconds` bounds repeated recovery. It changes "
+        "which turns a rollout keeps, so it is off by default; a benchmark config opts in. Pair it with the "
+        "model server settings the README lists, so that the code means the prompt alone fills the window.",
+    )
     min_compaction_summary_words: int = Field(
         default=1,
         ge=1,
@@ -231,9 +281,21 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "The generic default rejects only empty output; long-horizon benchmarks can require a "
         "more complete summary.",
     )
+    context_summarization_cutoff: float | None = Field(
+        default=0.7,
+        gt=0,
+        le=1,
+        description="Fraction of the context window (above 0, at most 1) at which Stirrup replaces the history with a "
+        "summary (Stirrup's own default, 0.7). None never summarizes: training on recorded tokens needs one unbroken "
+        "history, so an episode at the context limit ends there.",
+    )
     finish_tool_names: Optional[List[str]] = Field(
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
+    )
+    code_exec: bool = Field(
+        default=True,
+        description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
     )
     sandbox_provider: Optional[str] = Field(
         default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
@@ -248,6 +310,8 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
 
 class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     config: StirrupAgentWrapperConfig
+    # The runner runs inside the sandbox and calls the model server from there.
+    calls_model_from_sandbox: ClassVar[bool] = True
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -317,6 +381,11 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             raise
         return state
 
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        # A rollout stop (POST /rollouts/{rollout_id}/stop) ends the runner under its supervisor, as at the deadline;
+        # the runner reports the run so far, with the turn that was running.
+        return state.session if isinstance(state, StirrupSessionState) else None
+
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, StirrupSessionState):
             raise TypeError("Expected Stirrup session state")
@@ -326,6 +395,16 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             agent_observations=_observations(state.session.artifacts, self.config.model_server),
             resources_cookies=state.resources_cookies,
         )
+
+    def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
+        """Use the SDK HTTP status retained by the sandbox runner; never infer it from error text."""
+        status = native_result.get("model_error_status")
+        if native_result.get("model_error") and type(status) is int and 400 <= status <= 599:
+            return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
+        if native_result.get("invalid_output"):
+            # Output of the policy model the harness cannot use: graded as the model's result, never retried.
+            return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
+        return super().classify_outcome(native_result)
 
     async def _run_sandbox_episode(
         self, body: NeMoGymResponseCreateParamsNonStreaming, state: StirrupSessionState
@@ -351,11 +430,13 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "instructions": params["instructions"],
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
+            "code_exec": self.config.code_exec,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,
             "stop_request_path": state.session.stop_request_path,
             "max_turns": self.config.agent_max_turns,
             "min_compaction_summary_words": self.config.min_compaction_summary_words,
+            "context_summarization_cutoff": self.config.context_summarization_cutoff,
             "client": {
                 "model": model_name,
                 # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
@@ -364,6 +445,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 ),
                 "max_tokens": self.config.context_window_tokens,
                 "completion_token_buffer": self.config.completion_token_buffer,
+                "image_token_estimate": self.config.image_token_estimate,
                 "temperature": self.config.temperature if body.temperature is None else body.temperature,
                 "top_p": self.config.top_p if body.top_p is None else body.top_p,
                 "enable_thinking": self.config.enable_thinking,
@@ -371,28 +453,36 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 "min_completion_tokens": self.config.min_completion_tokens,
                 "prompt_estimator_truncate_history_thinking": self.config.prompt_estimator_truncate_history_thinking,
                 "truncation_recovery": self.config.truncation_recovery,
+                "context_overflow_recovery": self.config.context_overflow_recovery,
             },
         }
+        # A task row's own budget shortens the run; it never extends the configured one.
+        timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.sandbox_runner_timeout_seconds)
         try:
             output = await state.execute(
                 payload,
-                timeout=self.config.sandbox_runner_timeout_seconds,
+                timeout=timeout,
                 close_timeout=self.config.session_close_timeout_seconds,
             )
         except TimeoutError:
-            # The runner normally stops at the deadline and writes its partial report. If the supervisor overran
-            # too, the episode is still a timeout when that report is there, and an infrastructure failure when not.
+            # The runner normally stops at the deadline (or on a rollout stop, which ends it as at the deadline) and
+            # writes its partial report. If the supervisor overran too, the episode is still a timeout when that
+            # report is there, and an infrastructure failure when not.
             artifacts = state.session.artifacts
             if not (isinstance(artifacts, dict) and artifacts.get("stop_reason") == "wall_time"):
                 raise
             state.resources_cookies = artifacts["resources_cookies"]
             output = artifacts
+        stop_reason = output["stop_reason"]
+        if stop_reason == "wall_time" and state.session.expired:
+            # The supervisor ends a run a rollout stop asked for as at its deadline; ng_rollout_stop says so instead.
+            stop_reason = None
         usage = _usage(output["usages"])
         if usage is None and output.get("model_error") and not output["observations"]["model_response_ids"]:
             # The only request was rejected before any processing: a known zero. A request killed in flight may
             # have used tokens, so that case stays unknown.
             usage = _zero_usage()
-        return NeMoGymResponse(
+        response = NeMoGymResponse(
             id=f"stirrup-{state.request.episode_id.capture_key}",
             created_at=int(time.time()),
             model=model_name,
@@ -403,24 +493,31 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             tools=[],
             metadata={
                 "elapsed_seconds": str(output["elapsed_seconds"]),
-                **({"stop_reason": output["stop_reason"]} if output["stop_reason"] else {}),
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+                **({"stop_reason": stop_reason} if stop_reason else {}),
+                # A stop after the finish tool accepted an answer whose acknowledgement the output lacks; graders must
+                # not score the episode as a no-answer.
+                **({"finish_accepted_unreported": "true"} if output.get("finish_accepted") else {}),
             },
             status=output["observations"]["status"],
             error={"code": "server_error", "message": output["model_error"]} if output.get("model_error") else None,
             usage=usage,
         )
+        # A run a rollout stop ended keeps its incomplete status (a stop once the task has ended: completed) and
+        # carries the stop's marker.
+        return self.report_rollout_stop(self.report_outcome(response, output), state.session)
 
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
         agent_session_id = self._agent_session_id_from_request(request)
         if agent_session_id is None:
-            raise HTTPException(409, "Stirrup runs only in agent sessions; use an environment server")
+            raise AgentSessionConflictError("Stirrup runs only in agent sessions; use an environment server")
         path_params = getattr(request, "path_params", None)
         rollout_id = path_params.get("rollout_id") if isinstance(path_params, Mapping) else None
         state = self._require_agent_session(agent_session_id)
         if state.request.episode_id.capture_key != rollout_id:
-            raise HTTPException(409, "Agent-session episode_id does not match the rollout route")
+            raise AgentSessionConflictError("Agent-session episode_id does not match the rollout route")
         if state.task is None:
             # No await until the task and its request binding are installed.
             state.activation_request = body.model_copy(deep=True)
@@ -431,13 +528,13 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
 
             state.task = asyncio.create_task(activate())
         elif body != state.activation_request:
-            raise HTTPException(409, "Stirrup sandbox sessions support one activation; retry the same request")
+            raise AgentSessionConflictError("Stirrup sandbox sessions support one activation; retry the same request")
         # Session close owns cancellation; a disconnected waiter must not cancel the activation.
         return (await asyncio.shield(state.task)).model_copy(deep=True)
-
-    async def run(self, request: Request, body: BaseRunRequest = Body()):
-        raise HTTPException(409, "Stirrup runs only in agent sessions; use an environment server")
 
 
 if __name__ == "__main__":
     StirrupAgentWrapper.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = StirrupAgentWrapper.run_webserver()  # noqa: F401

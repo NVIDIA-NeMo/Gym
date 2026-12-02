@@ -37,19 +37,34 @@ the provider rather than the agent config::
     sandbox:
       opensandbox: { connection: { ... } }
       default_metadata: { sandbox-api: opensandbox-sdk }
+
+A block may also carry a reserved ``volume_sources`` key: a mapping from a Compose
+volume name (an ``external: true`` volume) or a bind-mount host path to the path, under
+the provider's shared storage root, that stands in for it when a Compose group starts::
+
+    sandbox:
+      opensandbox: { shared_storage: { host_path: /mnt/shared } }
+      volume_sources: { pgdata: datasets/pgdata, /var/lib/models: models }
 """
 
+import ipaddress
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from nemo_gym.sandbox.providers.base import SandboxResources, SandboxSpec
+from nemo_gym.sandbox.providers.base import NETWORK_RULES, NetworkRule, SandboxResources, SandboxSpec
 
 
 # Reserved keys inside a sandbox block that are not the provider config.
 SANDBOX_BLOCK_DEFAULT_METADATA_KEY = "default_metadata"
-SANDBOX_BLOCK_RESERVED_KEYS = frozenset({SANDBOX_BLOCK_DEFAULT_METADATA_KEY})
+SANDBOX_BLOCK_VOLUME_SOURCES_KEY = "volume_sources"
+SANDBOX_BLOCK_OWNER_CONCURRENCY_KEY = "owner_concurrency"
+SANDBOX_BLOCK_RESERVED_KEYS = frozenset(
+    {SANDBOX_BLOCK_DEFAULT_METADATA_KEY, SANDBOX_BLOCK_VOLUME_SOURCES_KEY, SANDBOX_BLOCK_OWNER_CONCURRENCY_KEY}
+)
 
 
 def _to_plain_dict(value: Any) -> Any:
@@ -138,7 +153,7 @@ def resolve_provider_config(
     """
     block, source = _resolve_block(sandbox_provider, named_configs)
     if not isinstance(block, Mapping):
-        raise ValueError(f"Sandbox provider config from {source} must be a mapping, got: {block!r}")
+        raise ValueError(f"Sandbox provider config from {source} must be a mapping, got {type(block).__name__}")
 
     provider_keys = _provider_keys(block)
     if len(provider_keys) != 1:
@@ -172,10 +187,130 @@ def resolve_provider_metadata(
     return dict(metadata)
 
 
+class OwnerConcurrency(BaseModel):
+    """How many sandboxes one owner starts, and stops, at once on a provider: a block's ``owner_concurrency``.
+
+    Unset is unbounded, so a server that seeds hundreds of episodes at once starts all of their sandboxes at once.
+    Starts and stops have separate limits, so a stop never waits behind starts.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    starts: int | None = Field(default=None, ge=1)
+    stops: int | None = Field(default=None, ge=1)
+
+
+def resolve_provider_owner_concurrency(
+    sandbox_provider: str | Mapping[str, Any],
+    named_configs: Mapping[str, Any] | None = None,
+) -> OwnerConcurrency:
+    """Return a sandbox block's ``owner_concurrency``, unbounded when the block sets none.
+
+    See :func:`resolve_provider_config` for argument semantics.
+
+    Raises:
+        ValueError: If the block or its ``owner_concurrency`` is invalid.
+    """
+    block, source = _resolve_block(sandbox_provider, named_configs)
+    if not isinstance(block, Mapping):
+        raise ValueError(f"Sandbox provider config from {source} must be a mapping, got: {block!r}")
+    value = block.get(SANDBOX_BLOCK_OWNER_CONCURRENCY_KEY)
+    try:
+        return OwnerConcurrency.model_validate({} if value is None else value)
+    except ValidationError as error:
+        raise ValueError(
+            f"Sandbox '{SANDBOX_BLOCK_OWNER_CONCURRENCY_KEY}' from {source} is invalid: {error}"
+        ) from error
+
+
+def resolve_provider_volume_sources(
+    sandbox_provider: str | Mapping[str, Any],
+    named_configs: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Return a sandbox block's ``volume_sources``: Compose volume names and bind-mount host paths mapped
+    to paths under the provider's shared storage root.
+
+    Returns an empty dict when the block has no ``volume_sources`` key. Keys and values must be
+    non-empty strings. See :func:`resolve_provider_config` for argument semantics.
+    """
+    block, source = _resolve_block(sandbox_provider, named_configs)
+    if not isinstance(block, Mapping):
+        raise ValueError(f"Sandbox provider config from {source} must be a mapping, got: {block!r}")
+
+    return validate_volume_sources(block.get(SANDBOX_BLOCK_VOLUME_SOURCES_KEY), source)
+
+
+def validate_volume_sources(sources: Any, source: str = "the sandbox block") -> dict[str, str]:
+    """``volume_sources`` as a plain dict of non-empty strings; ``None`` is empty. ``source`` names the config
+    in error messages."""
+    sources = _to_plain_dict(sources) if sources is not None else {}
+    if not isinstance(sources, Mapping):
+        raise ValueError(
+            f"Sandbox '{SANDBOX_BLOCK_VOLUME_SOURCES_KEY}' from {source} must be a mapping, got: {sources!r}"
+        )
+    for key, value in sources.items():
+        if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
+            raise ValueError(
+                f"Sandbox '{SANDBOX_BLOCK_VOLUME_SOURCES_KEY}' from {source} maps volume names or host paths to "
+                f"non-empty shared-storage paths, got {key!r}: {value!r}"
+            )
+    return dict(sources)
+
+
+# Provider options replaced by a typed network rule. OpenSandbox and E2B both consume network_policy.
+PROVIDER_NETWORK_OPTIONS = ("network_policy", "network")
+
+
+# One DNS label: letters, digits and inner hyphens.
+_HOST_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
+
+
+def _allowed_host(entry: str) -> str:
+    """``entry`` if egress rules can match it: a host name, ``*.`` and a domain, or an IP address or CIDR block.
+
+    A URL, a ``host:port`` or a path would never match, so the sandbox would silently have no egress to it; a loopback
+    address is the sandbox itself.
+    """
+    try:
+        network = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        network = None
+    if network is not None:
+        if network.is_loopback or network.is_unspecified or network.prefixlen == 0:
+            raise ValueError(f"allowed_hosts entry {entry!r} is a loopback or unspecified address, or every address")
+        return entry
+    name = entry.removeprefix("*.").removesuffix(".")
+    if name.lower() == "localhost" or not all(_HOST_LABEL.fullmatch(label) for label in name.split(".")):
+        raise ValueError(
+            f"allowed_hosts entry {entry!r} is not a host name, '*.' and a domain, or an IP address or CIDR block; "
+            "give it without scheme, port or path"
+        )
+    return entry
+
+
+@dataclass(frozen=True)
+class NetworkRuleOptions:
+    """The provider options that apply one network rule, as the owner's ``OwnedSandboxes.spec`` builds them.
+
+    ``SandboxConfig.spec`` takes them in place of the block's ``provider_options`` only for the rule they were built
+    for, so no other mapping can stand in for a rule.
+    """
+
+    rule: NetworkRule
+    provider_options: Mapping[str, Any]
+
+
 class SandboxConfig(BaseModel):
     """The ``sandbox_config`` settings a server applies to every sandbox it starts.
 
     Servers that need more, such as a fixed image, subclass it with their own fields.
+
+    ``network`` is the egress rule each sandbox starts with (see :data:`~nemo_gym.sandbox.NetworkRule`). The owner's
+    ``OwnedSandboxes.spec`` turns it into the provider's own policy. ``model_server`` names the model server that
+    ``model_only`` and ``model_and_tools`` allow, ``tool_servers`` the servers that ``model_and_tools`` also allows,
+    and ``allowed_hosts`` further hosts any restricted rule allows, such as a dependency proxy; ``hosts_only`` allows
+    only those. A block without ``network`` keeps the provider's default egress, or the ``network_policy`` its
+    ``provider_options`` set, with a deprecation warning from the owner that starts it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -186,6 +321,50 @@ class SandboxConfig(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     metadata: dict[str, str] = Field(default_factory=dict)
     provider_options: dict[str, Any] = Field(default_factory=dict)
+    network: NetworkRule | None = None
+    model_server: str | None = Field(default=None, pattern=r"\S")
+    tool_servers: list[str] = Field(default_factory=list)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _matchable_hosts(cls, hosts: list[str]) -> list[str]:
+        return [_allowed_host(host) for host in hosts]
+
+    @model_validator(mode="after")
+    def _consistent_network(self) -> "SandboxConfig":
+        rule = self.network
+        if rule is not None and rule not in NETWORK_RULES:
+            # A subclass's own network setting, such as partner_if's tool sandbox, keeps its meaning until it moves.
+            # The typed rule's fields would do nothing beside it.
+            typed = [name for name in ("model_server", "tool_servers", "allowed_hosts") if getattr(self, name)]
+            if typed:
+                raise ValueError(
+                    f"{typed} go with a network rule ({', '.join(sorted(NETWORK_RULES))}), not with this block's own "
+                    f"network setting {rule!r}"
+                )
+            return self
+        uses_model = rule in ("model_only", "model_and_tools")
+        if uses_model != (self.model_server is not None):
+            raise ValueError(
+                f"model_server is set exactly for network model_only and model_and_tools, not for {rule!r}"
+            )
+        if (rule == "model_and_tools") != bool(self.tool_servers):
+            raise ValueError(f"tool_servers are set exactly for network model_and_tools, not for {rule!r}")
+        if rule == "hosts_only" and not self.allowed_hosts:
+            raise ValueError("network hosts_only needs allowed_hosts")
+        if self.allowed_hosts and rule in (None, "inherit", "no_network"):
+            raise ValueError(
+                f"allowed_hosts add to a restricted network rule, not to {rule!r}; use hosts_only for only those hosts"
+            )
+        if rule is not None:
+            conflicting = [option for option in PROVIDER_NETWORK_OPTIONS if option in self.provider_options]
+            if conflicting:
+                raise ValueError(
+                    f"network {rule!r} and provider_options {conflicting} both set this sandbox's network; set only "
+                    "network"
+                )
+        return self
 
     @field_validator("resources")
     @classmethod
@@ -200,10 +379,33 @@ class SandboxConfig(BaseModel):
         image: str | None,
         workdir: str | None,
         metadata: Mapping[str, str] | None = None,
-        files: Mapping[str, str] | None = None,
+        files: Mapping[str, str | bytes] | None = None,
         named_configs: Mapping[str, Any] | None = None,
+        network_options: NetworkRuleOptions | None = None,
     ) -> SandboxSpec:
-        """Build the spec of one sandbox; ``metadata`` adds to the provider's and the config's metadata."""
+        """Build the spec of one sandbox; ``metadata`` adds to the provider's and the config's metadata.
+
+        ``network_options`` apply the block's ``network`` rule, such as OpenSandbox's ``network_policy`` or Docker's
+        ``run_args``. Only the owner's ``OwnedSandboxes.spec`` builds them; a subclass that overrides this method
+        passes them on. They replace ``provider_options``, and a restricted rule needs them.
+
+        Raises:
+            ValueError: For a restricted rule without ``network_options`` built for it, so that a block that asks
+                for restricted egress never starts a sandbox with the provider's default egress.
+        """
+        provider_options = dict(self.provider_options)
+        if self.network in NETWORK_RULES and self.network != "inherit":
+            if network_options is None:
+                raise ValueError(
+                    f"network {self.network!r} needs the provider's policy for it: build this spec with the owner's "
+                    "OwnedSandboxes.spec(), not SandboxConfig.spec() alone"
+                )
+            if not isinstance(network_options, NetworkRuleOptions) or network_options.rule != self.network:
+                raise ValueError(
+                    f"network {self.network!r} takes the NetworkRuleOptions the owner built for it, not "
+                    f"{network_options!r}"
+                )
+            provider_options = dict(network_options.provider_options)
         return SandboxSpec(
             image=image,
             ttl_s=self.ttl_s,
@@ -213,5 +415,5 @@ class SandboxConfig(BaseModel):
             files=dict(files or {}),
             metadata=resolve_provider_metadata(sandbox_provider, named_configs) | self.metadata | dict(metadata or {}),
             resources=SandboxResources.from_mapping(self.resources),
-            provider_options=dict(self.provider_options),
+            provider_options=provider_options,
         )

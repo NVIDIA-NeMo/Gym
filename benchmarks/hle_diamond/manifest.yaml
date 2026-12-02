@@ -1,0 +1,57 @@
+name: hle_diamond
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: HLE-Diamond, the 1000-question Humanity's Last Exam subset split into 500 reasoning
+  and 500 knowledge partitions, with prepared multimodal inputs and LLM-as-a-judge grading
+  sliced by partition.
+modality:
+- text
+- image
+licensing: MIT
+authors:
+- rshahbazyan
+maintainers:
+- rimashahbazyan
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- knowledge/knowledge_uncertainty
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+domains:
+- mathematics
+- physics
+- humanities
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: equivalence_llm_judge
+agent_server: simple_agent
+datasets:
+- name: hle_diamond
+  type: benchmark
+  jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl
+  prepare_script: benchmarks/hle_diamond/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/cais/hle-diamond
+  ref: 04eeb7efa7e3e4f83a00cbd5ce436a38fd5dda23  # pragma: allowlist secret
+  reconciled: '2026-10-24'
+lifecycle: active

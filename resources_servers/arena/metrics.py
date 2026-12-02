@@ -133,13 +133,16 @@ class ArenaMetrics:
                 reasoning_only = bool(reasoning) and not response
                 reasoning_only_response_rollouts += int(reasoning_only)
                 incomplete_reason = ((rollout.get("response") or {}).get("incomplete_details") or {}).get("reason")
-                # LMArena v3 and Vision Arena score generation-limit and reasoning-only outputs zero.
-                if rollout.get("category") in {"lmarena_v3", "vision_arena_v1"} and (
+                # LMArena v3/v4 and Vision Arena score generation-limit and reasoning-only outputs zero.
+                if rollout.get("category") in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"} and (
                     incomplete_reason == "max_output_tokens" or (incomplete_reason is None and reasoning_only)
                 ):
                     if incomplete_reason == "max_output_tokens":
-                        # Context-window rejections have no usage because generation never started.
-                        if (rollout.get("response") or {}).get("usage") is None:
+                        response_record = rollout.get("response") or {}
+                        # vllm_model marks a context-window rejection in metadata and reports zero usage;
+                        # rollouts saved before that marker existed show the rejection as missing usage.
+                        marked = (response_record.get("metadata") or {}).get("nemo_gym_context_window_exceeded")
+                        if marked == "true" or (marked is None and response_record.get("usage") is None):
                             context_window_exceeded_rollouts += 1
                         else:
                             max_token_reached_rollouts += 1
@@ -261,8 +264,8 @@ class ArenaMetrics:
                 "Check gen_answer and gen_judgment API errors."
             )
 
-        # Report generation-limit rates for LMArena v3 and Vision Arena only.
-        if any(r.get("category") in {"lmarena_v3", "vision_arena_v1"} for task in tasks for r in task):
+        # Report generation-limit rates for LMArena v3/v4 and Vision Arena only.
+        if any(r.get("category") in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"} for task in tasks for r in task):
             metrics["max_token_reached_rate"] = max_token_reached_rollouts / total_rollouts
             metrics["context_window_exceeded_rate"] = context_window_exceeded_rollouts / total_rollouts
         metrics.update(
