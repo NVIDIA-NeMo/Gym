@@ -27,15 +27,17 @@ from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
+    FailureHeader,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
     NgFailureEvent,
+    observe_scored_despite_failure,
 )
 from responses_api_agents.cvdp_agent import app as cvdp_app
 from responses_api_agents.cvdp_agent.app import (
@@ -478,7 +480,8 @@ class TestAgenticSandboxSpec:
         sent = agent.server_client.post.call_args.kwargs["json"]
         assert "rtl_files" not in sent  # the model wrote nothing: scored as a miss, not masked
 
-    async def test_heavy_agent_sends_replayable_project_changes(self, tmp_path) -> None:
+    @pytest.mark.parametrize("deps_provision", ["archive", "baked"])
+    async def test_heavy_agent_sends_replayable_project_changes(self, tmp_path, deps_provision) -> None:
         import base64
         import hashlib
 
@@ -520,6 +523,8 @@ class TestAgenticSandboxSpec:
         box.exec.return_value = SimpleNamespace(return_code=0, stdout="", stderr="", error_type=None)
         agent = self._target_agent()
         agent.config.prepared_repository_dir = str(tmp_path)
+        agent.config.deps_provision = deps_provision
+        agent._deps_archive = tmp_path / "agent-deps.tar.gz"
         body = self._target_run_request()
         body.verifier_metadata["repository_workspace_sha256"] = digest
         await self._run_to_verification(agent, box, body)
@@ -533,7 +538,21 @@ class TestAgenticSandboxSpec:
         apply_changes(replay, sent["repository_changes"])
         assert snapshot(replay) == snapshot(project)
         box.start_with_setup.assert_awaited_once()
-        box.upload.assert_awaited_once_with(archive, "/code/.nv/repository.tar.gz")
+        box.upload.assert_any_await(archive, "/code/.nv/repository.tar.gz")
+        commands = [call.args[0] for call in box.exec.await_args_list]
+        python = f"{agent._agent_deps_dir()}/bin/python"
+        restore = next(i for i, command in enumerate(commands) if "repository_workspace.py restore" in command)
+        collect = next(i for i, command in enumerate(commands) if "repository_workspace.py collect" in command)
+        harness = next(i for i, command in enumerate(commands) if "agent_runner.py" in command)
+        assert commands[restore].startswith(python + " ")
+        assert commands[collect].startswith(python + " ")
+        assert restore < harness < collect
+        if deps_provision == "archive":
+            unpack = next(i for i, command in enumerate(commands) if command.startswith("tar -xzf "))
+            assert unpack < restore
+            box.upload.assert_any_await(agent._deps_archive, "/code/.nv/agent-deps.tar.gz")
+        else:
+            assert commands[0] == f"test -x {python}"
 
     async def test_present_target_file_is_sent_to_verification(self) -> None:
         box = self._target_box(
@@ -1025,9 +1044,20 @@ class TestSimpleRunAttemptEvidence:
         return body
 
     def _run(
-        self, model_replies: list, parse_failed: list[bool], *, capture: bool = True, max_steps: int | None = None
+        self,
+        model_replies: list,
+        parse_failed: list[bool],
+        *,
+        capture: bool = True,
+        max_steps: int | None = None,
+        limit_replies: list[bool] | None = None,
     ):
-        """Run /run in process: model and resources servers are scripted, the self-call reaches this agent's app."""
+        """Run /run in process: model and resources servers are scripted, the self-call reaches this agent's app.
+
+        ``limit_replies`` names, for each self-call, whether its reply carried a step-limit event. The client merges a
+        reply's events into the /run request's failure log; here the script does, and ``self.run_headers`` keeps the
+        /run's own reply headers.
+        """
         config = CVDPAgentConfig(
             host="0.0.0.0",
             port=8080,
@@ -1041,7 +1071,10 @@ class TestSimpleRunAttemptEvidence:
         server_client = MagicMock(spec=ServerClient)
         server_client.global_config_dict = {"observability_enabled": capture}
         agent = CVDPAgent(config=config, server_client=server_client)
-        client = TestClient(agent.setup_webserver())
+        app = agent.setup_webserver()
+        agent.setup_exception_middleware(app)  # `run_webserver` installs it; it opens the failure log of a request
+        client = TestClient(app)
+        limit_replies = list(limit_replies or [])
         model_requests, verify_payloads, self_replies = [], [], []
         model_replies, parse_failed = list(model_replies), list(parse_failed)
 
@@ -1059,6 +1092,10 @@ class TestSimpleRunAttemptEvidence:
             if server_name == "cvdp_agent":
                 result = client.post(url_path, json=payload)
                 self_replies.append(result.json())
+                if limit_replies and limit_replies.pop(0):
+                    observe_scored_despite_failure(
+                        boundary="agent", failure_kind="agent_limit", failure_reason="cap", stage="agent"
+                    )
                 return reply(result.status_code, result.json())
             if server_name == "policy_model":
                 model_requests.append(payload)
@@ -1078,6 +1115,7 @@ class TestSimpleRunAttemptEvidence:
         }
         result = client.post("/run", json=row)
         assert result.status_code == 200, result.text
+        self.run_headers = result.headers
         return result.json(), model_requests, verify_payloads, self_replies
 
     def test_parse_retry_owns_both_calls_and_reports_the_episode_usage(self) -> None:
@@ -1222,6 +1260,55 @@ class TestSimpleRunAttemptEvidence:
         assert result["response"] == verified[0]["response"]
         assert result["reward"] == 0.0
 
+    @pytest.mark.parametrize(("outcome", "limit_recorded"), [("iteration_limit", True), ("completed", False)])
+    def test_the_iteration_limit_is_recorded_as_scored_despite_failure(
+        self, monkeypatch: pytest.MonkeyPatch, outcome: str, limit_recorded: bool
+    ) -> None:
+        import responses_api_agents.cvdp_agent.app as agent_module
+
+        recorded = []
+        monkeypatch.setattr(agent_module, "observe_scored_despite_failure", lambda **kwargs: recorded.append(kwargs))
+        reply = self._reply("resp_a", "module a; endmodule", (10, 5))
+        if outcome == "iteration_limit":
+            reply["output"] = [{"id": "reason_a", "type": "reasoning", "summary": []}]
+
+        result, _, verified, _ = self._run([reply], [False], max_steps=1)
+
+        assert len(verified) == 1  # verification and the result are as before
+        assert [(call["failure_kind"], call["stage"]) for call in recorded] == (
+            [("agent_limit", "agent")] if limit_recorded else []
+        )
+
+    @pytest.mark.parametrize(
+        ("limit_replies", "parse_failed", "marked"),
+        [
+            ([True, False], [True, False], 0),  # the capped attempt was discarded and the retry finished normally
+            ([True, True], [True, False], 1),  # the retry that is scored was capped too
+            ([False, True], [False], 1),  # no retry: the one attempt is scored
+            ([False, False], [False], 0),
+        ],
+        ids=["recovered", "terminal-after-retry", "single-capped", "never-capped"],
+    )
+    @pytest.mark.parametrize("capture", [True, False])
+    def test_only_the_scored_attempt_marks_the_rollout_as_capped(
+        self, limit_replies: list[bool], parse_failed: list[bool], marked: int, capture: bool
+    ) -> None:
+        # With one attempt only the last reply is used; the extra scripted flag of a one-attempt case is unused.
+        replies = [self._reply(f"resp_{i}", "module a; endmodule", (10, 5)) for i in range(len(parse_failed))]
+        limit_replies = limit_replies[-len(parse_failed) :] if len(parse_failed) == 1 else limit_replies
+
+        result, _, verified, _ = self._run(replies, parse_failed, capture=capture, limit_replies=limit_replies)
+
+        report = FailureHeader.decode(self.run_headers)
+        events = report.events.values() if report is not None else []
+        assert sum(e.operation == "scored_despite_failure" for e in events) == marked
+        # A discarded attempt stays in the report as an ordinary diagnostic, and no failure is selected.
+        assert sum(e.operation == "discarded_attempt" for e in events) == (
+            sum(limit_replies[: len(parse_failed) - 1]) if len(parse_failed) > 1 else 0
+        )
+        assert report is None or report.failure_id is None
+        assert len(verified) == len(parse_failed) and result["reward"] == 0.0  # requests and result as before
+
     def test_recovered_iteration_limit_uses_final_attempt_outcome_and_keeps_both_calls(self) -> None:
         first = self._reply("resp_a", None, None)
         first["output"] = [{"id": "reason_a", "type": "reasoning", "summary": []}]
@@ -1301,3 +1388,40 @@ def test_sandbox_entrypoint_resolver_routes_the_untrained_role(tmp_path: Path, u
         "http://model/ng-rollout/rollout-1/v1",
         f"{untrained_url or 'http://model/ng-rollout/rollout-1'}/v1",
     ]
+
+
+class TestAggregateMetrics:
+    def _agent(self, **overrides) -> CVDPAgent:
+        config = CVDPAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="cvdp_agent",
+            simple_agent=True,
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="cvdp"),
+            **overrides,
+        )
+        return CVDPAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+    async def test_returns_the_resources_server_metrics(self) -> None:
+        agent = self._agent()
+        response = AsyncMock()
+        response.read.return_value = json.dumps({"key_metrics": {"mean/reward": 0.5, "mean/cid002/reward": 0.25}})
+        agent.server_client.post.return_value = response
+        body = AggregateMetricsRequest(verify_responses=[{"_ng_task_index": 0, "reward": 0.5, "category": "cid002"}])
+
+        result = await agent.aggregate_metrics(body)
+
+        agent.server_client.post.assert_called_once_with(server_name="cvdp", url_path="/aggregate_metrics", json=body)
+        assert result.key_metrics == {"mean/reward": 0.5, "mean/cid002/reward": 0.25}
+
+    async def test_skipped_verification_does_not_call_the_resources_server(self) -> None:
+        agent = self._agent(skip_verification=True)
+        body = AggregateMetricsRequest(verify_responses=[{"_ng_task_index": 0, "reward": 0.0}])
+
+        with pytest.warns(RuntimeWarning):
+            result = await agent.aggregate_metrics(body)
+
+        agent.server_client.post.assert_not_called()
+        assert result.key_metrics == {}
