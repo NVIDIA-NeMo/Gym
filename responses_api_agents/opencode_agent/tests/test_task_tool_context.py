@@ -2,15 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """A task's own MCP servers and skills directory in a borrowed-sandbox OpenCode session."""
 
+import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.core import NgFailureEvent
-from responses_api_agents.opencode_agent.app import TASK_CONTEXT_FILE, _task_mcp_servers
+from nemo_gym.core import PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent
+from responses_api_agents.opencode_agent.app import (
+    TASK_CONTEXT_FILE,
+    _task_mcp_servers,
+)
 from responses_api_agents.opencode_agent.runtime import OPENCODE_V2_VERSION
 from responses_api_agents.opencode_agent.tests.test_mcp_grants import grant, read_params
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import seed, setup  # noqa: F401
@@ -40,6 +45,13 @@ def connect(sandbox, names) -> None:
         return await wait_exit()
 
     sandbox.wait_exit = record_then_exit
+
+
+def served(agent) -> FastAPI:
+    """The agent's app as a running server serves it: every reply carries the request's failure report."""
+    app = agent.setup_webserver()
+    agent.setup_exception_middleware(app)
+    return app
 
 
 def launched_config(sandbox) -> dict:
@@ -157,6 +169,40 @@ def test_a_declaration_opencode_cannot_be_given_refuses_the_seed(setup, context,
     assert response.status_code == 422, response.text
     assert reason in response.json()["detail"]
     sandbox.launch.assert_not_awaited()
+
+
+def test_a_task_context_read_that_recovers_still_reports_the_provider_failure(setup, monkeypatch):  # noqa: F811
+    """The retry replaces the failed read, and the seed's reply keeps the provider's event for the environment."""
+    agent, sandbox = setup
+    outage = NgFailureEvent(
+        boundary="sandbox", failure_kind=PROVIDER_UNAVAILABLE, failure_reason="The sandbox could not be reached"
+    )
+    reads = []
+    run_exec = sandbox.run_exec
+
+    async def unreachable_once(command, **kwargs):
+        if TASK_CONTEXT_FILE not in command:
+            return await run_exec(command, **kwargs)
+        reads.append(command)
+        if len(reads) == 1:
+            raise outage
+        stdout = json.dumps({"mcp_servers": [{"name": "playwright", "url": "http://sidecar:1/sse"}]})
+        return SimpleNamespace(return_code=0, stdout=stdout, stderr="", error_type=None)
+
+    sandbox.exec.side_effect = unreachable_once
+    # The wait between the two attempts is not what this test measures.
+    monkeypatch.setattr(
+        "nemo_gym.agents.utils.setup_retry.asyncio", SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout)
+    )
+    with TestClient(served(agent)) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert created.status_code == 200, created.text
+    assert len(reads) == 2
+    report = FailureHeader.decode(created.headers)
+    assert list(report.events) == [outage.event_id]
+    assert report.events[outage.event_id].failure_kind == PROVIDER_UNAVAILABLE
+    # The seed succeeded: the event is an observation, not the reply's own failure.
+    assert report.failure_id is None
 
 
 @pytest.mark.parametrize("failure", [{"return_code": 1}, {"error_type": "sandbox"}])

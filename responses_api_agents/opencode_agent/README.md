@@ -250,9 +250,10 @@ file at seed and declares `supports_task_tool_context`, so the environment serve
   permission profile otherwise denies: the skills are part of the task.
 
 A declaration OpenCode cannot be given (a server without a name or endpoint, a relative `skills_dir`) refuses the
-seed with a 422, and a file that cannot be read fails the seed, rather than run the task without its tools. A session
-in a sandbox the adapter created has no such file. OpenCode 2 sessions do not read it yet and do not declare
-`supports_task_tool_context`, so the environment server keeps refusing those tasks to them.
+seed with a 422, and a file that cannot be read fails the seed, rather than run the task without its tools. A read
+that succeeds on a later attempt keeps the sandbox provider's failure of the earlier one in the seed's failure report.
+A session in a sandbox the adapter created has no such file. OpenCode 2 sessions do not read it yet and do not
+declare `supports_task_tool_context`, so the environment server keeps refusing those tasks to them.
 
 `context_window` and `max_output_tokens` are independent
 config settings; leave room for the prompt in the served model's context. Request-level overrides
