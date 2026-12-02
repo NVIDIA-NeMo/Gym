@@ -1428,14 +1428,16 @@ async def test_an_episode_the_environment_reports_as_a_restart_does_not_hold_up_
     global_config = OmegaConf.create(
         {
             "resources": {"resources_servers": {"test": {"host": "resources", "port": 8000, "entrypoint": "app.py"}}},
-            "agent": {"responses_api_agents": {"test": {"host": "agent", "port": 8001, "entrypoint": "app.py"}}},
+            "agent": {
+                "responses_api_agents": {"simple_agent": {"host": "agent", "port": 8001, "entrypoint": "app.py"}}
+            },
             "environment": {"environment_servers": {"test": {}}},
             "policy": {"responses_api_models": {"test": {}}},
         }
     )
     if source == "mcp_grant":
         # Model an agent-owned sandbox: the MCP token cannot be rebound through a resources restore.
-        global_config.agent.responses_api_agents.test.sandbox_provider = "test_sandbox"
+        global_config.agent.responses_api_agents.simple_agent.sandbox_provider = "test_sandbox"
     episode_client = _EpisodeClient(
         head_server_config=BaseServerConfig(host="head", port=1),
         global_config_dict=global_config,

@@ -227,7 +227,7 @@ def _search_environment_server(
         }
     }
     if agent_tool_servers is not None:
-        client.global_config_dict.agent.responses_api_agents.test.update({"tool_servers": agent_tool_servers})
+        client.global_config_dict.agent.responses_api_agents.simple_agent.update({"tool_servers": agent_tool_servers})
     config = SingleAgentTurnEnvironmentServerConfig.model_validate(
         {**configured.config.model_dump(), "tool_servers": own_tool_servers}
     )
@@ -338,7 +338,7 @@ async def test_an_episode_that_grants_tool_server_tools_is_a_restart() -> None:
 
 def test_a_server_that_grants_an_unknown_tool_server_does_not_start() -> None:
     configured, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update({"tool_servers": [_SEARCH]})
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update({"tool_servers": [_SEARCH]})
 
     with pytest.raises(ValueError, match="unknown server 'search'"):
         SingleAgentTurnEnvironmentServer(config=configured.config, server_client=client)
@@ -377,7 +377,7 @@ def test_a_server_that_grants_tools_no_resources_server_serves_does_not_start(
     if listed_by == "environment":
         config = SingleAgentTurnEnvironmentServerConfig.model_validate({**config.model_dump(), "tool_servers": [ref]})
     else:
-        client.global_config_dict.agent.responses_api_agents.test.update({"tool_servers": [ref]})
+        client.global_config_dict.agent.responses_api_agents.simple_agent.update({"tool_servers": [ref]})
 
     with pytest.raises(ValueError, match=re.escape(error)):
         SingleAgentTurnEnvironmentServer(config=config, server_client=client)
@@ -672,7 +672,7 @@ def _skipping_environment_server(
     *, environment: dict[str, Any], agent: dict[str, Any]
 ) -> tuple[SingleAgentTurnEnvironmentServer, _Client]:
     environment_server, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update(agent)
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update(agent)
     environment_server.config = SingleAgentTurnEnvironmentServerConfig.model_validate(
         {**environment_server.config.model_dump(), **environment}
     )
@@ -723,7 +723,7 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
 
 async def test_the_environment_servers_own_setting_overrides_the_agents() -> None:
     environment_server, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update({"skip_verification": True})
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update({"skip_verification": True})
     environment_server.config = SingleAgentTurnEnvironmentServerConfig.model_validate(
         {**environment_server.config.model_dump(), "skip_verification": False}
     )
@@ -738,7 +738,7 @@ async def test_the_environment_servers_own_setting_overrides_the_agents() -> Non
 @pytest.mark.parametrize("agent_skip", [False, "false"])
 async def test_an_agent_that_does_not_skip_keeps_verifying(agent_skip: bool | str) -> None:
     environment_server, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update(
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update(
         {"skip_verification": agent_skip, "skip_verification_reward": 0.5}
     )
 
@@ -947,7 +947,7 @@ async def test_aggregation_returns_resources_repeat_rows_as_published_when_nothi
 async def test_environment_resources_binding_is_independent_of_the_agents() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
     client.responses[0] = _resources_seed_with_sandbox()
-    client.global_config_dict.agent.responses_api_agents.test.update(
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update(
         {"resources_server": {"type": "resources_servers", "name": "agents_resources"}}
     )
 

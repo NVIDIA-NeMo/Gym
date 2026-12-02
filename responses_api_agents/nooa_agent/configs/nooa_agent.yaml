@@ -12,8 +12,8 @@ nooa_agent:
         agent_class: nooa_bench.bench_agent:BenchAgent
         invocation_adapter: responses_api_agents.nooa_agent.bench_agent_adapter:invoke_bench_agent
         init_kwargs: {}
-        execution_mode: embedded
-        # execution_mode: sandboxed  # Requires Resources-provided sandbox_access.
+        # Bind this template to a task sandbox from Resources or the Environment Server.
+        execution_mode: sandboxed
       max_policy_calls: null
       # Worker ceiling is below the episode timeout; setup can still make the episode deadline fire first.
       sandbox_runner_timeout_seconds: 21420

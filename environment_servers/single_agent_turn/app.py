@@ -51,6 +51,7 @@ from nemo_gym.config import (
     ConfigError,
     ResourcesServerRef,
     get_first_server_config_dict,
+    resolve_server_dir,
 )
 from nemo_gym.core import (
     AGENT_LIMIT,
@@ -146,6 +147,19 @@ _MODEL_ONLY_ENTRYPOINTS = {
         "rewoo_agent.py",
     },
 }
+
+
+def _reviewed_agent_entrypoint(
+    agent_type: str | None, entrypoint: str | None, reviewed: Mapping[str, set[str]]
+) -> bool:
+    if agent_type is None or entrypoint is None or entrypoint not in reviewed.get(agent_type, ()):
+        return False
+    component = Path("responses_api_agents", agent_type)
+    try:
+        path = (resolve_server_dir(component) / entrypoint).resolve(strict=True)
+        return path == (PARENT_DIR / component / entrypoint).resolve()
+    except (ConfigError, OSError, RuntimeError):
+        return False
 
 
 def _model_only_overrides(options: object) -> bool:
@@ -370,8 +384,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     def _check_agent_without_lent_sandbox(
         self, request: SingleAgentTurnRequest, *, resources_tool_transports: Sequence[str], placement: str
     ) -> None:
-        from nemo_gym.server_runtime.supervisor.server_supervisor import _resolve_server_dir
-
         agent_type = self._bound_agent_type()
         instances = self.server_client.global_config_dict
         agent = instances.get(self.config.agent_server.name)
@@ -383,15 +395,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             else _MODEL_ONLY_ENTRYPOINTS
         )
         role = "sandbox-owning" if self.config.require_agent_owned_sandbox else "model-only"
-        if entrypoint not in reviewed.get(agent_type, set()):
-            raise self._attempt_sandbox_refusal(f"{placement} requires a reviewed {role} agent entrypoint")
-        component = Path("responses_api_agents", agent_type)
-        try:
-            path = (_resolve_server_dir(component) / entrypoint).resolve(strict=True)
-        except (ConfigError, OSError, RuntimeError) as error:
-            raise self._attempt_sandbox_refusal(f"Cannot resolve the {placement} agent entrypoint") from error
-        if path != (PARENT_DIR / component / entrypoint).resolve():
-            raise self._attempt_sandbox_refusal(f"{placement} requires the installed {role} agent entrypoint")
+        if not _reviewed_agent_entrypoint(agent_type, entrypoint, reviewed):
+            raise self._attempt_sandbox_refusal(f"{placement} requires a reviewed built-in {role} agent entrypoint")
         if self.config.require_agent_owned_sandbox:
             if not config.get("sandbox_provider"):
                 raise self._attempt_sandbox_refusal(
@@ -853,27 +858,24 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                         self.config.name,
                     )
                     self._warned_unused_direct_http = True
-            require_agent_owned_sandbox = not predicts_calls_only and bool(
+            reviewed_host_agent = _reviewed_agent_entrypoint(
+                agent_type, agent_config.get("entrypoint"), _MODEL_ONLY_ENTRYPOINTS
+            )
+            requires_tool_sandbox = not predicts_calls_only and bool(
                 tools
                 or resources_tool_transports
                 or self.tool_server_names
                 or agent_config.get("tool_accesses")
-                # A harness with its own sandbox can run built-in tools with no external grants.
                 or agent_config.get("sandbox_provider")
-                # These harnesses execute their own tools even when the request and its grants are empty.
-                or agent_type in {"agentic_mme_agent", "agentvista_agent"}
-                or (
-                    agent_type == "langchain_deepagents_agent"
-                    and (
-                        agent_config.get("tool_profile") == "tavily_search"
-                        or agent_config.get("entrypoint", "").rsplit("/", 1)[-1] == "reasoning_search_agent.py"
-                    )
-                )
+            )
+            require_agent_owned_sandbox = (
+                require_agent_owned_sandbox or not reviewed_host_agent or requires_tool_sandbox
             )
             if require_agent_owned_sandbox and not agent_config.get("sandbox_provider"):
                 raise self._attempt_sandbox_refusal(
-                    "Executing tools requires a sandbox. Configure an Environment Server sandbox, lend one from "
-                    "the Resources Server, or configure a sandbox that the agent starts for its harness."
+                    "Executing tools requires a sandbox. Unreviewed harnesses also require one for rows without tools. "
+                    "Configure an Environment Server sandbox, lend one from the Resources Server, or configure "
+                    "a sandbox that the agent starts for its harness."
                 )
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
@@ -1123,7 +1125,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if require_agent_owned_sandbox and not agent_create_http_response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER):
             raise self._attempt_sandbox_refusal(
                 "Executing tools requires a sandbox. The agent's seed did not identify an isolated sandbox "
-                "it started for this session's harness."
+                "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
             )
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:

@@ -67,7 +67,7 @@ def _with_tools(request: Any) -> Any:
 
 def _bind_agent(client: Any, agent_type: str = "simple_agent", **settings: Any) -> None:
     agents = client.global_config_dict.agent.responses_api_agents
-    config = agents.pop("test")
+    config = agents.pop("simple_agent")
     config.update(settings)
     agents[agent_type] = config
 
@@ -235,10 +235,14 @@ async def test_a_row_with_executable_tools_requires_a_sandbox(tool: dict, execut
         ("langchain_deepagents_agent", {"entrypoint": "reasoning_search_agent.py"}),
         ("agentic_mme_agent", {"entrypoint": "app.py"}),
         ("agentvista_agent", {"entrypoint": "app.py"}),
+        ("custom_agent", {"entrypoint": "app.py"}),
+        ("simple_agent", {"entrypoint": "custom.py", "execute_tools": False}),
     ],
-    ids=["Tavily search", "Tavily compatibility entrypoint", "Agentic-MME image tools", "AgentVista search tools"],
+    ids=["Tavily", "Tavily compatibility", "Agentic-MME", "AgentVista", "unknown agent", "unknown entrypoint"],
 )
-async def test_an_agents_builtin_host_tools_require_a_sandbox(agent_type: str, settings: dict[str, str]) -> None:
+async def test_unreviewed_agents_require_a_sandbox_even_without_row_tools(
+    agent_type: str, settings: dict[str, Any]
+) -> None:
     server, client = _environment_server()
     _bind_agent(client, agent_type, **settings)
 

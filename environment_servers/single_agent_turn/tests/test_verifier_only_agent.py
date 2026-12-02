@@ -81,12 +81,12 @@ def test_an_external_component_with_the_same_name_is_not_a_builtin_entrypoint(
     (replacement / "pyproject.toml").touch()
     (replacement / "app.py").touch()
     monkeypatch.setenv("NEMO_GYM_EXTRA_ROOTS", str(tmp_path))
-    with pytest.raises(NgFailureEvent, match="installed model-only agent entrypoint"):
+    with pytest.raises(NgFailureEvent, match="reviewed built-in model-only agent entrypoint"):
         _server().check_verifier_only_agent(_request())
 
 
 def test_verifier_only_rejects_unknown_agent_or_model_configuration() -> None:
-    with pytest.raises(NgFailureEvent, match="reviewed model-only agent entrypoint"):
+    with pytest.raises(NgFailureEvent, match="reviewed built-in model-only agent entrypoint"):
         _server("langgraph_agent", "app.py").check_verifier_only_agent(_request())
     server = _server()
     del server.server_client.global_config_dict.policy_model

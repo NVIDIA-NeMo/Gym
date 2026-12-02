@@ -126,6 +126,8 @@ A network rule allows each named server's whole host, so `model_only` also reach
 
 At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. If the sandbox cannot start, its working directory cannot be created, or a verifier that requires a sandbox cannot borrow its group, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop.
 
+With no task sandbox, the host path accepts only the reviewed built-in entries listed below. Other harnesses need a borrowed sandbox or an agent-owned sandbox identified at seed, including on rows with no tools. The agent-owned sandbox check accepts Gym’s built-in providers except `local`. Custom providers currently require a different placement, such as an Environment Server that lends the sandbox to a compatible agent.
+
 A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
 
 ### A sandbox only for grading
@@ -162,7 +164,9 @@ agent seed before it dispatches the first activation. This lets an offline scien
 
 A Resources Server can declare `verifier_group` for a separate grader with its own image and workdir. The grader
 receives that group's declared files and environment. With an Environment Server–owned agent group, the agent
-keeps its own image, working directory and inputs.
+keeps its own image, working directory and inputs. Without a `verifier_group`, the fresh grader reuses the declared
+initial files, environment and provider options. Declare a `verifier_group` when the agent configuration includes
+agent-only credentials or mounts.
 
 The Environment Server checks the pairing before the agent activates. After the agent closes, it starts one fresh
 group with `no_network`, lends it only to the verifier and releases it after grading. If provisioning or lending
