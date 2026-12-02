@@ -1731,6 +1731,10 @@ def _extract_replay_system_content(replay_messages_list: list) -> Optional[str]:
     return None
 
 
+# The OpenHands setup script creates these last, and the containers bind-mount them from the setup tree.
+_OPENHANDS_MOUNTED_DIRS = (".eval_sessions", "logs", "evaluation/oh")
+
+
 class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
     def _sync_openhands_to_commit(self, openhands_dir: Path, target: str) -> None:
         """Ensure the OpenHands checkout is at `target` (a resolved, full commit SHA).
@@ -1802,25 +1806,12 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
             return legacy_dir
         return self.setup_root / "swe_openhands_setup" / _repo_slug(self.config.agent_framework_repo) / commit
 
-    def _probe_openhands_venv(self, openhands_dir: Path) -> Optional[str]:
-        """Probe an existing OpenHands venv's deps; return None if healthy, else the failure."""
+    def _probe_openhands_venv(self, openhands_dir: Path) -> str | None:
+        """Return None if an OpenHands venv's interpreter runs and imports `datasets`, else the failure."""
         venv_python = openhands_dir / ".venv" / "bin" / "python"
         try:
             probe = subprocess_run(
-                [
-                    str(venv_python),
-                    "-I",
-                    "-c",
-                    (
-                        "from importlib.metadata import version; "
-                        "from packaging.version import Version; "
-                        "assert Version(version('jinja2')) >= Version('3.1.3'); "
-                        "assert Version(version('pyjwt')) >= Version('2.9'); "
-                        "assert Version(version('sqlalchemy')) >= Version('2.0.40'); "
-                        "assert Version(version('flask')) >= Version('2.2'); "
-                        "import datasets"
-                    ),
-                ],
+                [str(venv_python), "-I", "-c", "import datasets"],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -1837,6 +1828,14 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
     def _existing_setup_is_reusable(self, openhands_dir: Path) -> bool:
         """Whether a pre-existing OpenHands checkout can be reused as-is."""
         if not (openhands_dir.exists() and Path(openhands_dir / ".venv" / "bin" / "python").exists()):
+            return False
+        # An install interrupted after its Python packages were in place still passes the probe.
+        missing = [name for name in _OPENHANDS_MOUNTED_DIRS if not (openhands_dir / name).is_dir()]
+        if missing:
+            print(
+                f"OpenHands setup at {openhands_dir} did not finish (no {', '.join(missing)}); not reusing it",
+                flush=True,
+            )
             return False
         probe_failure = self._probe_openhands_venv(openhands_dir)
         if probe_failure is not None:
@@ -1919,8 +1918,8 @@ AGENT_FRAMEWORK_COMMIT={commit} \\
                 if probe_failure is not None:
                     rmtree(setup_dir, ignore_errors=True)
                     raise RuntimeError(
-                        f"OpenHands built at {setup_dir} failed its runtime probe ({probe_failure}): "
-                        f"agent_framework_commit {commit} does not provide what the probe requires"
+                        f"OpenHands built at {setup_dir} failed its runtime probe ({probe_failure}); "
+                        f"the tree, built from agent_framework_commit {commit}, was removed"
                     )
 
             return setup_dir

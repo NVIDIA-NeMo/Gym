@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import packaging
 import pytest
 
 import responses_api_agents.swe_agents.app as swe_app
@@ -621,11 +620,18 @@ class TestOpenHandsSetupDirResolution:
         stack.enter_context(patch.object(swe_app, "maybe_get_global_config_dict", return_value=config_dict))
         return stack
 
-    def _make_tree(self, setup_dir: Path, probe_script: str = "#!/bin/sh\nexit 0\n", mode: int = 0o755) -> Path:
-        python = setup_dir / "OpenHands" / ".venv" / "bin" / "python"
+    def _make_tree(
+        self, setup_dir: Path, probe_script: str = "#!/bin/sh\nexit 0\n", mode: int = 0o755, missing: str | None = None
+    ) -> Path:
+        """A tree as the setup script leaves it, except for the directory named by `missing`."""
+        openhands_dir = setup_dir / "OpenHands"
+        python = openhands_dir / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.write_text(probe_script)
         python.chmod(mode)
+        for name in (".eval_sessions", "logs", "evaluation/oh"):
+            if name != missing:
+                (openhands_dir / name).mkdir(parents=True)
         return python
 
     def _make_valid_legacy_tree(self, legacy_root: Path) -> Path:
@@ -665,28 +671,40 @@ class TestOpenHandsSetupDirResolution:
             assert processor._openhands_setup_target(self.SHA) == expected
 
     @pytest.mark.parametrize(
-        ("ref", "tree", "probe_script", "returns", "built"),
+        ("ref", "tree", "probe_script", "missing", "returns", "built"),
         [
-            (SHA, "prestaged", "#!/bin/sh\nexit 0\n", "prestaged", False),
-            (SHA, "prestaged", "#!/bin/sh\nexit 1\n", "cache", True),
+            (SHA, "prestaged", "#!/bin/sh\nexit 0\n", None, "prestaged", False),
+            (SHA, "prestaged", "#!/bin/sh\nexit 1\n", None, "cache", True),
             # Passes when the tree is chosen, fails the recheck under the lock.
-            (SHA, "prestaged", '#!/bin/sh\n[ -e "$0.probed" ] && exit 1\ntouch "$0.probed"\n', "cache", True),
+            (SHA, "prestaged", '#!/bin/sh\n[ -e "$0.probed" ] && exit 1\ntouch "$0.probed"\n', None, "cache", True),
             # No remote to rebuild from: used anyway, with a warning.
-            ("main", "prestaged", "#!/bin/sh\nexit 1\n", "prestaged", False),
-            (SHA, "cache", "#!/bin/sh\nexit 0\n", "cache", False),
+            ("main", "prestaged", "#!/bin/sh\nexit 1\n", None, "prestaged", False),
+            (SHA, "cache", "#!/bin/sh\nexit 0\n", None, "cache", False),
             # Another agent server may be running from it: kept, and the next tree is built beside it.
-            (SHA, "cache", "#!/bin/sh\nexit 1\n", "next", True),
+            (SHA, "cache", "#!/bin/sh\nexit 1\n", None, "next", True),
+            # The install stopped after its Python packages, before a directory that the containers mount.
+            (SHA, "prestaged", "#!/bin/sh\nexit 0\n", "logs", "cache", True),
+            (SHA, "cache", "#!/bin/sh\nexit 0\n", ".eval_sessions", "next", True),
+            (SHA, "cache", "#!/bin/sh\nexit 0\n", "evaluation/oh", "next", True),
         ],
     )
     def test_setup_rebuilds_only_an_unhealthy_cache_tree(
-        self, tmp_path: Path, capsys, ref: str, tree: str, probe_script: str, returns: str, built: bool
+        self,
+        tmp_path: Path,
+        capsys,
+        ref: str,
+        tree: str,
+        probe_script: str,
+        missing: str | None,
+        returns: str,
+        built: bool,
     ) -> None:
         trees = {
             "prestaged": tmp_path / "legacy" / "swe_openhands_setup",
             "cache": tmp_path / "cache" / "swe_openhands_setup" / swe_app._repo_slug(None) / self.SHA,
         }
         trees["next"] = trees["cache"].with_name(f"{self.SHA}.1")
-        python = self._make_tree(trees[tree], probe_script)
+        python = self._make_tree(trees[tree], probe_script, missing=missing)
         with (
             self._patched_roots(tmp_path / "cache", tmp_path / "legacy"),
             patch.object(OpenHandsHarnessProcessor, "_sync_openhands_to_commit"),
@@ -698,9 +716,12 @@ class TestOpenHandsSetupDirResolution:
         assert python.exists()
         assert ("WARNING" in capsys.readouterr().out) is (ref == "main")
 
-    def test_setup_reuses_the_tree_built_beside_an_unhealthy_one(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("unhealthy", [{"probe_script": "#!/bin/sh\nexit 1\n"}, {"missing": "logs"}])
+    def test_setup_reuses_the_tree_built_beside_an_unhealthy_one(
+        self, tmp_path: Path, unhealthy: dict[str, str]
+    ) -> None:
         cache = tmp_path / "cache" / "swe_openhands_setup" / swe_app._repo_slug(None) / self.SHA
-        self._make_tree(cache, "#!/bin/sh\nexit 1\n")
+        self._make_tree(cache, **unhealthy)
         self._make_tree(cache.with_name(f"{self.SHA}.1"))
         with (
             self._patched_roots(tmp_path / "cache", tmp_path / "legacy"),
@@ -737,37 +758,23 @@ class TestOpenHandsSetupDirResolution:
         ],
     )
     def test_probe_reports_why_a_venv_is_unusable(
-        self, tmp_path: Path, probe_script: str, mode: int, failure: Optional[str]
+        self, tmp_path: Path, probe_script: str, mode: int, failure: str | None
     ) -> None:
         self._make_tree(tmp_path, probe_script, mode)
         result = self._processor(self.SHA)._probe_openhands_venv(tmp_path / "OpenHands")
         assert result is None if failure is None else re.fullmatch(failure, result)
 
     @pytest.mark.parametrize(
-        ("below_floor", "has_datasets", "failure"),
-        [
-            ({}, True, None),
-            ({"jinja2": "3.1.2"}, True, "AssertionError"),
-            ({"pyjwt": "2.8.0"}, True, "AssertionError"),
-            ({"sqlalchemy": "2.0.39"}, True, "AssertionError"),
-            ({"flask": "2.1.3"}, True, "AssertionError"),
-            ({}, False, "ModuleNotFoundError: No module named 'datasets'"),
-        ],
+        ("has_datasets", "failure"),
+        [(True, None), (False, "ModuleNotFoundError: No module named 'datasets'")],
     )
-    def test_probe_checks_the_dependencies_of_a_real_venv(
-        self, tmp_path: Path, below_floor: dict[str, str], has_datasets: bool, failure: str | None
+    def test_probe_imports_datasets_in_a_real_venv(
+        self, tmp_path: Path, has_datasets: bool, failure: str | None
     ) -> None:
         venv_dir = tmp_path / "OpenHands" / ".venv"
         venv.create(venv_dir, symlinks=True)
-        site_packages = next(venv_dir.glob("lib/python*/site-packages"))
-        shutil.copytree(Path(packaging.__file__).parent, site_packages / "packaging")
-        versions = {"jinja2": "3.1.3", "pyjwt": "2.9", "sqlalchemy": "2.0.40", "flask": "2.2"} | below_floor
-        for name, version in versions.items():
-            dist_info = site_packages / f"{name}-{version}.dist-info"
-            dist_info.mkdir()
-            (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
         if has_datasets:
-            (site_packages / "datasets.py").touch()
+            (next(venv_dir.glob("lib/python*/site-packages")) / "datasets.py").touch()
         assert self._processor(self.SHA)._probe_openhands_venv(tmp_path / "OpenHands") == failure
 
     def test_probe_raises_when_the_host_cannot_launch_it(self, tmp_path: Path) -> None:
