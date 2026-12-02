@@ -64,16 +64,18 @@ def deterministic_call(record: Dict[str, Any], rng_holder: Dict[str, Any]) -> It
     import time_machine
 
     global _inside_deterministic_call
-    _install_uuid4_hook()
+    # Everything that can fail on a malformed record runs before the process's RNG is touched.
     rng_state = rng_holder.get(RNG_STATE_KEY)
     if rng_state is None:
         rng_state = random.Random(int(record["seed"], 16)).getstate()
-    saved = random.getstate()
-    random.setstate(rng_state)
     moment = datetime.fromisoformat(record["clock_base"]) + timedelta(seconds=record["calls"])
-    _inside_deterministic_call = True
+    travel = time_machine.travel(moment, tick=False)
+    _install_uuid4_hook()
+    saved = random.getstate()
     try:
-        with time_machine.travel(moment, tick=False):
+        random.setstate(rng_state)
+        _inside_deterministic_call = True
+        with travel:
             yield
     finally:
         _inside_deterministic_call = False

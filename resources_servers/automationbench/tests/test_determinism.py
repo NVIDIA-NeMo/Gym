@@ -10,11 +10,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from resources_servers.automationbench import determinism
 from resources_servers.automationbench.app import DETERMINISM_KEY, new_world_state, run_tool
-from resources_servers.automationbench.tests.test_app import TASK, _post_seed, _seed, _server
+from resources_servers.automationbench.tests.test_app import TASK, _post_seed, _seed, _server, _verify
 
 
 RAW = base64.urlsafe_b64encode(b"To: a@example.com\r\nSubject: hi\r\n\r\nhello").decode()
@@ -120,3 +121,45 @@ def test_rows_without_a_record_are_seeded_from_their_task_id() -> None:
             assert _post_seed(client, _seed(session)).status_code == 200
             seeds.append(server._episodes[session].state[DETERMINISM_KEY]["seed"])
     assert seeds[0] == seeds[1] == determinism.new_record(TASK["task_id"])["seed"]
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("seed", "not-hex"), ("seed", ""), ("clock_base", "yesterday"), ("calls", -1)],
+)
+def test_a_malformed_record_is_refused_at_the_seed(field, value) -> None:
+    record = determinism.new_record("captured", BASE) | {field: value}
+    server = _server(deterministic=True)
+    with TestClient(server.setup_webserver()) as client:
+        assert _post_seed(client, _seed(task=TASK | {"determinism": record})).status_code == 422
+        assert server._episodes == {}
+
+
+@pytest.mark.parametrize("field, value", [("clock_base", "yesterday"), ("seed", "not-hex")])
+def test_a_record_that_cannot_be_entered_leaves_the_process_rng_alone(field, value) -> None:
+    random.seed(7)
+    before = random.getstate()
+    record, holder = determinism.new_record("t", BASE) | {field: value}, {}
+    with pytest.raises(ValueError):
+        with determinism.deterministic_call(record, holder):
+            pass
+    assert random.getstate() == before
+    assert (record["calls"], holder) == (0, {})
+
+
+def test_verify_returns_the_record_the_episode_started_from() -> None:
+    record = determinism.new_record("captured", BASE)
+    server = _server(deterministic=True)
+    with TestClient(server.setup_webserver()) as client:
+        assert _post_seed(client, _seed(task=TASK | {"determinism": record})).status_code == 200
+        assert client.post("/api_search", json={"query": "salesforce opportunity", "top_k": 1}).status_code == 200
+        result = _verify(client)
+    # The live record advanced past call 0; the exported one is the start, so a replay from it is the same episode.
+    assert result["determinism_start"] == record
+
+
+def test_verify_exports_no_record_without_the_option() -> None:
+    server = _server()
+    with TestClient(server.setup_webserver()) as client:
+        assert _post_seed(client, _seed()).status_code == 200
+        assert "determinism_start" not in _verify(client)

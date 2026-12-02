@@ -41,13 +41,16 @@ from nemo_gym.server_runtime import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 from resources_servers.automationbench.determinism import deterministic_call, deterministic_world, new_record
-from resources_servers.automationbench.task_data import TaskData, TaskInfo
+from resources_servers.automationbench.task_data import DeterminismRecord, TaskData, TaskInfo
 
 
 LOG = logging.getLogger(__name__)
 
 # The episode state's live determinism record (`deterministic: true`); it advances with every tool call.
 DETERMINISM_KEY = "_determinism"
+# The record as the episode started from it, kept unchanged: /verify returns it as `determinism_start`, so a capture
+# of the episode can be replayed from the same ids and clock (benchmarks/prefix_pass_k/prepare_automationbench.py).
+DETERMINISM_START_KEY = "_determinism_start"
 
 # The scores /verify reports, in the order the benchmark's rubric computes them: task_completed_correctly reads the
 # partial_credit that partial_credit caches on the state.
@@ -97,6 +100,8 @@ class AutomationBenchVerifyResponse(AutomationBenchVerifyRequest, BaseVerifyResp
     objectives_passed: float = 0.0
     objectives_total: float = 0.0
     assertion_results: Optional[List[Dict[str, Any]]] = Field(default=None, exclude_if=lambda value: value is None)
+    # With `deterministic: true`, the record the episode started from; replaying from it reproduces the episode.
+    determinism_start: Optional[DeterminismRecord] = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @cache
@@ -129,6 +134,7 @@ def new_world_state(info: Dict[str, Any], determinism: Optional[Dict[str, Any]] 
     if determinism is None:
         world = WorldState(**initial_state)
     else:
+        state[DETERMINISM_START_KEY] = dict(determinism)
         state[DETERMINISM_KEY] = dict(determinism)
         world = deterministic_world(initial_state, state[DETERMINISM_KEY], state)
     world.meta.allowed_services = compute_allowed_services(
@@ -253,10 +259,15 @@ class AutomationBenchResourcesServer(SimpleResourcesServer):
                         # verifiers would score the raising function 0.0; that zero is no grade of the answer.
                         LOG.exception("Scoring AutomationBench task %s failed", body.task_id)
                         scores = {"failure_reason": f"AutomationBench rubric raised: {type(error).__name__}: {error}"}
-                verification.retain({"task_name": task_name, **scores})
+                start = state.get(DETERMINISM_START_KEY)
+                verification.retain(
+                    {"task_name": task_name, **scores} | ({"determinism_start": start} if start is not None else {})
+                )
             result = dict(verification.retained)
         task_name = result.pop("task_name")
         fields = {"task_name": task_name, "domain": task_name.split(".", 1)[0]}
+        if "determinism_start" in result:
+            fields["determinism_start"] = result.pop("determinism_start")
         if "failure_reason" in result:
             return AutomationBenchVerifyResponse(
                 **body.model_dump(),
