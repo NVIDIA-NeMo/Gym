@@ -78,6 +78,29 @@ class TestPlanHarborBenchmark:
         with pytest.raises(ConfigError, match=r"no tasks with ids \['gamma'\]"):
             _plan(tmp_path / "work", ["alpha", "gamma"])
 
+    def test_a_task_that_cannot_be_prepared_is_left_out_and_listed(self, harbor: Path, tmp_path: Path) -> None:
+        write_task(harbor / "gamma", dockerfile=PULL_DOCKERFILE, toml="not = [valid", extra={})
+
+        planned = _plan(tmp_path / "work")
+
+        assert planned.task_ids() == ["alpha", "beta"]
+        assert [row["task_id"]["task_id"] for row in planned.rows] == ["alpha", "beta"]
+        assert list(planned.harbor.skipped) == ["gamma"]
+        assert PlannedBenchmark.from_json(planned.to_json()).harbor.skipped == planned.harbor.skipped
+
+    def test_a_selected_task_that_cannot_be_prepared_is_refused(self, harbor: Path, tmp_path: Path) -> None:
+        write_task(harbor / "gamma", dockerfile=PULL_DOCKERFILE, toml="not = [valid", extra={})
+
+        with pytest.raises(ConfigError, match=r"1 selected task\(s\) could not be prepared:\n  gamma: "):
+            _plan(tmp_path / "work", ["alpha", "gamma"])
+
+    @pytest.mark.parametrize("key", ["config_paths", "harbor_target"])
+    def test_overrides_cannot_change_what_the_benchmark_is(self, harbor: Path, tmp_path: Path, key: str) -> None:
+        with pytest.raises(ConfigError, match=f"sets {key} itself; overrides cannot change it"):
+            plan_benchmark("fixture_harbor", work_dir=tmp_path / "work", overrides={key: ["other.yaml"]})
+
+        assert not (tmp_path / "work").exists()
+
     def test_a_work_dir_is_required_because_the_servers_start_from_it(self, harbor: Path) -> None:
         with pytest.raises(ConfigError, match="pass work_dir"):
             plan_benchmark("fixture_harbor")
@@ -305,6 +328,17 @@ class TestServeHarborBenchmark:
 
         with pytest.raises(ConfigError, match="The plan is for benchmark 'fixture_harbor'"):
             with serve_benchmark(other, planned=planned):
+                pass
+        assert _FakeServerSupervisor.started_with is None
+
+    @pytest.mark.parametrize("key", ["config_paths", "harbor_target"])
+    def test_serving_overrides_cannot_change_what_the_benchmark_is(
+        self, harbor: Path, tmp_path: Path, key: str
+    ) -> None:
+        planned = _plan(tmp_path / "work", ["alpha"])
+
+        with pytest.raises(ConfigError, match=f"sets {key} itself; overrides cannot change it"):
+            with serve_benchmark("fixture_harbor", planned=planned, overrides={key: ["other.yaml"]}):
                 pass
         assert _FakeServerSupervisor.started_with is None
 

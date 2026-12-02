@@ -96,11 +96,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
     resolve_agent,
     resolve_sandbox_config,
 )
-from nemo_gym.data.tasks.harbor.registry import (
-    ImageConfigError,
-)
-from nemo_gym.data.tasks.harbor.run_summary import NO_REFERENCE_SOLUTION, output_signatures, write_run_summary
-from nemo_gym.data.tasks.harbor.settings import (  # noqa: F401  (the settings keys stay importable from here)
+from nemo_gym.data.tasks.harbor.prepare_settings import (  # noqa: F401  (the settings keys stay importable from here)
     COMPOSE_OVERLAY_KEY,
     GPU_SANDBOX_PROVIDER_KEY,
     HARBOR_SERVER_KEY,
@@ -110,6 +106,7 @@ from nemo_gym.data.tasks.harbor.settings import (  # noqa: F401  (the settings k
     _block_provider_name,
     _block_shared_storage,
     _block_volume_sources,
+    command_line_source,
     compose_overlay_from_overrides,
     compose_platform_from_overrides,
     gpu_sandbox_provider_from_overrides,
@@ -122,6 +119,10 @@ from nemo_gym.data.tasks.harbor.settings import (  # noqa: F401  (the settings k
     shared_storage_from_overrides,
     volume_sources_from_overrides,
 )
+from nemo_gym.data.tasks.harbor.registry import (
+    ImageConfigError,
+)
+from nemo_gym.data.tasks.harbor.run_summary import NO_REFERENCE_SOLUTION, output_signatures, write_run_summary
 from nemo_gym.data.tasks.harbor.validation_report import (
     _task_digests,
     _validation_key,
@@ -1698,7 +1699,7 @@ def _prepare_for_agent(
             rows_name=_rows_name(agent),
             agent=agent.impl_name,
             allow_unsupported_pairing=pairing_override_from_overrides(overrides),
-            **preparation_settings(overrides, sandbox),
+            **preparation_settings(command_line_source(overrides, sandbox)),
         )
     except (
         HarborTaskError,
@@ -1965,7 +1966,7 @@ def validate_target(
             exclude=_patterns(args, "exclude_tasks"),
             only=_patterns(args, "only_tasks"),
             rows_name=_rows_name(agent),
-            **preparation_settings(preparation, sandbox),
+            **preparation_settings(command_line_source(preparation, sandbox)),
         )
     except (
         HarborTaskError,

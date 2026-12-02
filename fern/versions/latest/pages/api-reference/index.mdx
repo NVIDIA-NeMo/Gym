@@ -170,14 +170,17 @@ with serve_benchmark("terminal_bench_2_1/opencode", model_type="vllm_model", ove
     outcome = await runner.run_task("fix-git")
 ```
 
-- `task_ids` selects tasks of the target by exact id. An id the target does not have, or a task that cannot load, is a
-  `ConfigError`.
+- `task_ids` selects tasks of the target by exact id. An id the target does not have, or a selected task that cannot be
+  prepared, is a `ConfigError`.
+- A task that cannot be prepared (its folder does not load, its image does not build, the sandbox provider cannot run
+  its Compose file) is left out of the plan and listed with the reason in `PlannedBenchmark.harbor.skipped`, as
+  `gym eval run --skip-unloadable` leaves it out.
 - `sandbox` names the sandbox provider, as `--sandbox` does. The `builds:` and sandbox blocks the preparation reads come
-  from the benchmark's config with `overrides` merged on top.
+  from the benchmark's config, then `env.yaml`, then `overrides`, which win as command-line overrides do.
+- `overrides` cannot set `config_paths` or `harbor_target`: the benchmark's config decides both. Use another benchmark.
 - `work_dir` is required. It holds the rows and the configuration files the servers start from, so it must outlive
   `serve_benchmark`. Each plan writes into a directory of its own under it, so two plans never share files.
 - An empty `task_ids` list is a `ConfigError`; pass `None` for every task.
-- `overrides` win over `env.yaml` during preparation, as command-line overrides do.
 - The plan lists each task once, whatever `num_repeats` the benchmark sets; each `run_task` call runs one rollout.
 - `PlannedBenchmark.harbor` records the target, the dataset digests, the images and the configuration files. The task
   digests change with a task folder's content, and every row carries the digest of its whole dataset, so a change to any

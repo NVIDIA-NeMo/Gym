@@ -17,7 +17,11 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.data.tasks.harbor.prepare import HarborBenchmark
 from nemo_gym.environment.assets import asset_config_path
-from nemo_gym.environment.in_process.harbor import require_run_files, resolve_harbor_benchmark
+from nemo_gym.environment.in_process.harbor import (
+    checked_harbor_overrides,
+    require_run_files,
+    resolve_harbor_benchmark,
+)
 from nemo_gym.environment.in_process.overrides import _checked_overrides
 from nemo_gym.environment.in_process.planning import PlannedBenchmark
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
@@ -50,19 +54,22 @@ def serve_benchmark(
 
     A Harbor-backed benchmark (its config sets `harbor_target`) is served from the configuration `plan_benchmark`
     wrote for it, so `planned` is required and must have been planned in this process's file system: the Harbor
-    environment server and the agent start from it, as under `gym eval run --benchmark NAME`.
+    environment server and the agent start from it, as under `gym eval run --benchmark NAME`. Its `overrides` cannot
+    set `config_paths` or `harbor_target`, which the benchmark's config decides.
 
     Returns once every server is ready; raises `ConfigError` if a server or a model endpoint is not, or if
     `registry_port` is in use. Like `gym env start`, it sets this process's Gym configuration, so serve one
     benchmark per process.
     """
+    checked = _checked_overrides(overrides)
     harbor = resolve_harbor_benchmark(benchmark)
     if harbor is None:
         benchmark_paths = [asset_config_path("benchmark", benchmark)]
     else:
+        checked_harbor_overrides(harbor, checked)
         benchmark_paths = _harbor_config_paths(benchmark, harbor, planned)
     config_paths = [*benchmark_paths, asset_config_path("model-type", model_type)]
-    initial = OmegaConf.merge({"config_paths": config_paths}, _checked_overrides(overrides))
+    initial = OmegaConf.merge({"config_paths": config_paths}, checked)
     if registry_port is not None:
         if not 0 < registry_port < 65536:
             raise ConfigError(f"registry_port must be a port number from 1 to 65535, got {registry_port!r}")
