@@ -561,3 +561,57 @@ def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
             sandbox_config=None,
             verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "network": "inherit"},
         )
+
+
+@pytest.mark.parametrize("agent", ["opencode_agent", "pi_agent"])
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_agent_owned_group_requires_an_id_before_activation_then_lends_only_the_grader(
+    agent: str, acknowledged: bool
+) -> None:
+    provider = _Provider()
+    server, client = _lending_server(
+        provider,
+        sandbox_config=None,
+        sandbox_provider=None,
+        require_agent_owned_sandbox=True,
+        verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200},
+    )
+    _bind_agent(client, agent, sandbox_provider="science")
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade"}
+    )
+    if acknowledged:
+        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = "science-container"
+    else:
+        client.responses.pop(2)
+    result = await server.run_request(_with_tools(_request()))
+    assert _agent_seed(client).sandbox_access is None
+    if acknowledged:
+        assert result.failure is None, result.failure
+        assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+        assert provider.rules == [("no_network", [])]
+    else:
+        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+        assert AGENT_PATH not in _paths(client)
+        assert "/verify" not in _paths(client)
+        assert provider.boxes == {}
+
+
+async def test_a_dedicated_verifier_image_gets_its_own_inputs_and_workdir() -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider)
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate",
+        sandbox_group={"image": "agent:1", "workdir": "/agent", "env": {"AGENT_ONLY": "1"}},
+        verifier_group={"image": "grader:2", "workdir": "/grade", "env": {"GRADE_ONLY": "1"}},
+    )
+    result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    agent = provider.boxes["sb-1"]["spec"]
+    grader = provider.boxes["sb-2"]["spec"]
+    assert (agent.image, agent.workdir, agent.env) == ("agent:1", "/agent", {"AGENT_ONLY": "1"})
+    assert (grader.image, grader.workdir, grader.env) == ("grader:2", "/grade", {"GRADE_ONLY": "1"})
+    assert _agent_seed(client).sandbox_access.workdir == "/agent"
+    assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+    assert provider.rules == [("model_only", [MODEL_HOST]), ("no_network", [])]
+    assert provider.running() == []

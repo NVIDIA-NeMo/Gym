@@ -144,7 +144,7 @@ environment_servers:
 ```
 
 The Resources Server must declare `verifier_mode = "separate"`. Supply the verifier's image and working directory
-in `verifier_sandbox` or the Resources seed's `sandbox_group`. The seed can supply grader files, but must omit a
+in `verifier_sandbox` or the Resources seed's group declaration. The seed can supply grader files, but must omit a
 lent sandbox, sidecars and task preparation.
 
 The agent runs on its host with inline messages, a configured Model Server and no tools, tool grants or agent seed
@@ -155,6 +155,14 @@ context. Verifier-only placement accepts these built-in entrypoints under `respo
 - `langgraph_agent/parallel_thinking_agent.py`
 - `langgraph_agent/reflection_agent.py`
 - `langgraph_agent/rewoo_agent.py`
+
+For a native OpenCode or Pi harness with its own sandbox profile, set `require_agent_owned_sandbox: true` alongside
+`verifier_sandbox`. The Environment Server requires a configured agent provider and the live sandbox ID from the
+agent seed before it dispatches the first activation. This lets an offline science harness use its own image.
+
+A Resources Server can declare `verifier_group` for a separate grader with its own image and workdir. The grader
+receives that group's declared files and environment. With an Environment Server–owned agent group, the agent
+keeps its own image, working directory and inputs.
 
 The Environment Server checks the pairing before the agent activates. After the agent closes, it starts one fresh
 group with `no_network`, lends it only to the verifier and releases it after grading. If provisioning or lending
