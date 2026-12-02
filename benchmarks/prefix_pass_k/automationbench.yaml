@@ -1,10 +1,12 @@
 # Prefix pass@K on AutomationBench (function-calling wire, tools served by the resources server).
 #
 # AutomationBench keeps each task's simulated SaaS world in the `automationbench` resources server, which
-# serves the api toolset as `POST /<tool name>` on a session. So the agent runs with `tool_executor:
-# resources_server`: it replays the captured trajectory's tool calls into the session, hands over at the
-# decisive turn, sends the candidate's calls to the same endpoints, and the stock rubric scores the final
-# world (`aa_headline`: 0 if any guardrail breaks, else the share of objectives met; a rollout passes at 1).
+# serves the api toolset as `POST /<tool name>` on a session. The `single_agent_turn_legacy` Environment Server
+# seeds that session from the row, grants the agent its tools (`direct_http`) and the row's prefix
+# (`agent_context`), and verifies and closes the session after the agent's turn. In that turn the agent
+# (`tool_executor: resources_server`) replays the captured trajectory's tool calls into the session, hands over at
+# the decisive turn, and sends the candidate's calls to the same tools; the stock rubric scores the final world
+# (`aa_headline`: 0 if any guardrail breaks, else the share of objectives met; a rollout passes at 1).
 #
 # The decisive turn is NOT the SWE pools' T*. AutomationBench tasks read first and write last, so "the first
 # turn whose replay through T resolves the task" is the final turn in most trajectories. A row's
@@ -13,9 +15,10 @@
 # `max_forwards`), to redo the decisive turn and finish the turns the trajectory still needed. See
 # README.md#automationbench.
 #
-# Rows: `prepare_automationbench.py` (gitignored output). Their tool calls replay under the trajectory's own
-# determinism record, so ids and timestamps match the capture: the resources server runs with
-# `deterministic: true`.
+# Rows: `prepare_automationbench.py` (gitignored output): the rows, and one prefix file per row under
+# `data/automationbench_prefixes/`, which the agent reads from `agent_context_root`. Their tool calls replay
+# under the trajectory's own determinism record, so ids and timestamps match the capture: the resources server
+# runs with `deterministic: true`.
 #
 # Validate before quoting a number (both take zero model turns; run at --num-repeats 1):
 #   gold check (replay 1..N, the whole trajectory; every row MUST score 1):
@@ -25,6 +28,7 @@
 config_paths:
 - responses_api_agents/prefix_pass_k_agent/configs/prefix_pass_k_agent.yaml
 - resources_servers/automationbench/configs/automationbench.yaml
+- environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
 prefix_pass_k_automationbench_resources_server:
   _inherit_from: automationbench_resources_server
@@ -75,6 +79,9 @@ prefix_pass_k_agent_automationbench:
       tool_executor: resources_server
       # No sandbox: the base config's provider would otherwise be resolved at startup.
       sandbox_provider: null
+      # Where the rows' prefix files are (prepare_automationbench.py); relative to the Gym root.
+      agent_context_root: benchmarks/prefix_pass_k/data/automationbench_prefixes
+      # Sessions take tool access from the Environment Server's grant; dataset tooling finds the task schema here.
       resources_server:
         type: resources_servers
         name: prefix_pass_k_automationbench_resources_server
@@ -95,9 +102,14 @@ prefix_pass_k_agent_automationbench:
           num_repeats: 32
 
 prefix_pass_k_agent_automationbench_environment_server:
+  _inherit_from: single_agent_turn_legacy
   environment_servers:
-    legacy_agent:
-      entrypoint: app.py
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_automationbench_resources_server
       agent_server:
         type: responses_api_agents
         name: prefix_pass_k_agent_automationbench
+      resources_tool_transports:
+        - direct_http

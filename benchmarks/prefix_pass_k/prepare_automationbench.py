@@ -27,18 +27,25 @@ renamed `call_<turn>_<i>` in calls and outputs alike: source ids give away the s
 embed long opaque signatures that a base model copies when it continues the transcript. Ids only pair a call with its
 output, so the replay is unchanged.
 
-Each row is the task's AutomationBench row (task_id, info) with:
+Each row is the task's AutomationBench row (task_id, info), which the Environment Server seeds the resources
+server with, plus:
   * responses_create_params: the task's prompt and tools, and no output budget (the model server's applies);
   * determinism: the record the trajectory started from, so its replay mints the same ids and timestamps;
-  * prefix_pass_k: target_turn, max_forwards, prefix (turns 1..T-1), target (T), suffix (T+1..N, for the gold
-    check), and the trajectory's source.
+  * agent_context: the row's prefix file, for the agent's session only (`agent.artifacts.prefix_pass_k`).
+
+The prefix file (`data/automationbench_prefixes/task-<task_idx>.json`, under the agent's `agent_context_root`)
+holds the row's `prefix_pass_k` block: target_turn, max_forwards, prefix (turns 1..T-1), target (T), suffix
+(T+1..N, for the gold check), and the trajectory's source. It travels by reference because prefixes run to
+hundreds of KB, past agent_context's inline limit.
 
     PREFIX_PASS_K_AUTOMATIONBENCH_TRACES=/path/to/traces python -m benchmarks.prefix_pass_k.prepare_automationbench
 
-`..._TRACES` is a comma-separated list of roots, each holding `<run>/rollouts.jsonl` (Gym rollouts of
-`benchmarks/automationbench` run with `deterministic: true`, which export `_determinism_start`); earlier roots win,
-so list a re-collection before the run it replaces. `PREFIX_PASS_K_AUTOMATIONBENCH_POOL`,
-`PREFIX_PASS_K_AUTOMATIONBENCH_TASKS` and `PREFIX_PASS_K_OUTPUT` override the pool, the task rows and the output.
+`..._TRACES` is a comma-separated list of roots, each holding `<run>/rollouts.jsonl`: Gym rollouts of
+`benchmarks/automationbench` with the resources server's `deterministic: true`, whose verify result carries the
+record each episode started from (`determinism_start`). Earlier roots win, so list a re-collection before the run
+it replaces. `PREFIX_PASS_K_AUTOMATIONBENCH_POOL`, `PREFIX_PASS_K_AUTOMATIONBENCH_TASKS`, `PREFIX_PASS_K_OUTPUT`
+and `PREFIX_PASS_K_AUTOMATIONBENCH_PREFIXES` override the pool, the task rows, the rows and the prefix directory;
+a prefix directory moved elsewhere needs the agent's `agent_context_root` moved with it.
 """
 
 import copy
@@ -53,6 +60,7 @@ DATA_DIR = BENCHMARK_DIR / "data"
 OUTPUT_FPATH = DATA_DIR / "prefix_pass_k_automationbench_benchmark.jsonl"
 DEFAULT_POOL_FPATH = DATA_DIR / "automationbench_pilot100.json"
 DEFAULT_TASKS_FPATH = BENCHMARK_DIR.parent / "automationbench" / "data" / "automationbench-600.jsonl"
+DEFAULT_PREFIX_DIR = DATA_DIR / "automationbench_prefixes"
 
 
 def message_text(item: Dict[str, Any]) -> str:
@@ -156,16 +164,35 @@ def find_rollouts(pool: List[Dict[str, Any]], roots: List[Path]) -> Dict[tuple, 
     return found
 
 
+def starting_record(rollout: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The determinism record the captured episode started from.
+
+    The verify result's `determinism_start`, or for captures made before /verify returned it, the record the
+    response's exported state kept.
+    """
+    return rollout.get("determinism_start") or ((rollout.get("response") or {}).get("exported_state") or {}).get(
+        "_determinism_start"
+    )
+
+
+def prefix_file_name(task: Dict[str, Any]) -> str:
+    return f"task-{task['task_idx']}.json"
+
+
 def build_row(entry: Dict[str, Any], task: Dict[str, Any], rollout: Dict[str, Any]) -> Dict[str, Any]:
+    """The row and its `prefix_pass_k` block, as one dict; `split_row` separates them."""
     if task["info"]["task_name"] != entry["task_name"]:
         raise ValueError(f"task {entry['task']} is {task['info']['task_name']}, the pool says {entry['task_name']}")
     turns = neutral_ids(turns_of(rollout["response"]["output"]))
     t = entry["T_first"]
     if call_labels(turns[t - 1]) != entry["gold_calls"]:
         raise ValueError(f"{entry['run']} task {entry['task']} rep {entry['rep']}: turn {t} is not the pool's T_first")
-    record = (rollout["response"].get("exported_state") or {}).get("_determinism_start")
+    record = starting_record(rollout)
     if not record:
-        raise ValueError(f"{entry['run']} task {entry['task']} rep {entry['rep']}: the rollout exports no determinism")
+        raise ValueError(
+            f"{entry['run']} task {entry['task']} rep {entry['rep']}: the rollout carries no determinism_start; "
+            "collect it with the resources server's deterministic: true"
+        )
     return {
         "task_idx": task["task_idx"],
         "task_id": task["task_id"],
@@ -188,7 +215,17 @@ def build_row(entry: Dict[str, Any], task: Dict[str, Any], rollout: Dict[str, An
     }
 
 
-def build(pool_fpath: Path, tasks_fpath: Path, roots: List[Path], output: Path) -> Path:
+def split_row(row: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """The dataset row, which names its prefix file in agent_context, and the prefix file's content."""
+    row = dict(row)
+    spec = row.pop("prefix_pass_k")
+    row["agent_context"] = {"agent": {"artifacts": {"prefix_pass_k": {"path": prefix_file_name(row)}}}}
+    return row, spec
+
+
+def build(
+    pool_fpath: Path, tasks_fpath: Path, roots: List[Path], output: Path, prefix_dir: Optional[Path] = None
+) -> Path:
     pool = json.loads(pool_fpath.read_text())
     with tasks_fpath.open() as f:
         tasks = {row["task_idx"]: row for row in map(json.loads, f)}
@@ -196,12 +233,17 @@ def build(pool_fpath: Path, tasks_fpath: Path, roots: List[Path], output: Path) 
     missing = [(e["run"], e["task"], e["rep"]) for e in pool if (e["run"], e["task"], e["rep"]) not in found]
     if missing:
         raise SystemExit(f"{len(missing)} pool trajectories not found under {roots}, e.g. {missing[:3]}")
+    prefix_dir = prefix_dir or DEFAULT_PREFIX_DIR
     output.parent.mkdir(parents=True, exist_ok=True)
+    prefix_dir.mkdir(parents=True, exist_ok=True)
     with output.open("w") as f:
         for entry in pool:
-            row = build_row(entry, tasks[entry["task"]], found[(entry["run"], entry["task"], entry["rep"])])
+            row, spec = split_row(
+                build_row(entry, tasks[entry["task"]], found[(entry["run"], entry["task"], entry["rep"])])
+            )
+            (prefix_dir / prefix_file_name(row)).write_text(json.dumps(spec))
             f.write(json.dumps(row) + "\n")
-    print(f"wrote {len(pool)} rows -> {output}")
+    print(f"wrote {len(pool)} rows -> {output}, their prefixes -> {prefix_dir}")
     return output
 
 
@@ -217,6 +259,7 @@ def prepare(output: Optional[Path] = None) -> Path:
         Path(os.environ.get("PREFIX_PASS_K_AUTOMATIONBENCH_TASKS", DEFAULT_TASKS_FPATH)),
         [Path(root) for root in traces.split(",")],
         Path(output or os.environ.get("PREFIX_PASS_K_OUTPUT", OUTPUT_FPATH)),
+        Path(os.environ.get("PREFIX_PASS_K_AUTOMATIONBENCH_PREFIXES", DEFAULT_PREFIX_DIR)),
     )
 
 
