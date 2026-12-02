@@ -23,9 +23,11 @@ from nemo_gym._public_api import lazy_exports
 if TYPE_CHECKING:
     from nemo_gym.metrics.metrics_config import Stat
     from nemo_gym.metrics.reward_profile import (
+        MASK_SAMPLE_FIELD,
         AggregateMetricsMixin,
         RewardProfiler,
         add_avg_sample_std_dev,
+        add_perf_metrics,
         compute_aggregate_metrics,
         compute_pass_majority_metrics,
         compute_subset_metrics,
@@ -38,9 +40,11 @@ if TYPE_CHECKING:
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
     "AggregateMetricsMixin": "reward_profile",
+    "MASK_SAMPLE_FIELD": "reward_profile",
     "RewardProfiler": "reward_profile",
     "Stat": "metrics_config",
     "add_avg_sample_std_dev": "reward_profile",
+    "add_perf_metrics": "reward_profile",
     "compute_aggregate_metrics": "reward_profile",
     "compute_pass_majority_metrics": "reward_profile",
     "compute_subset_metrics": "reward_profile",

@@ -15,7 +15,7 @@
 """Public sandbox API for NeMo Gym."""
 
 from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
-from nemo_gym.sandbox.api import AsyncSandbox, AsyncSandboxSidecar, Sandbox, SandboxPty
+from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox, AsyncSandboxSidecar, Sandbox, SandboxPty
 from nemo_gym.sandbox.config import (
     resolve_provider_config,
     resolve_provider_metadata,
@@ -24,9 +24,12 @@ from nemo_gym.sandbox.config import (
 from nemo_gym.sandbox.providers import (
     ConnectableProvider,
     ExecResult,
+    NetworkRule,
+    SandboxCapabilities,
     SandboxCreateError,
     SandboxCreateVerificationError,
     SandboxEndpoint,
+    SandboxExecArgvUnsupportedError,
     SandboxExecResult,
     SandboxHandle,
     SandboxProvider,
@@ -35,10 +38,21 @@ from nemo_gym.sandbox.providers import (
     SandboxPtySpec,
     SandboxResources,
     SandboxSidecarSpec,
+    SandboxSnapshotError,
+    SandboxSnapshotFailedError,
+    SandboxSnapshotInfo,
+    SandboxSnapshotInUseError,
+    SandboxSnapshotNotFoundError,
     SandboxSpec,
     SandboxStatus,
+    SnapshotContent,
+    SupportsSandboxCheckpointPolling,
     SupportsSandboxEndpoint,
+    SupportsSandboxExecArgv,
+    SupportsSandboxExecScopedProcesses,
     SupportsSandboxNetwork,
+    SupportsSandboxNetworkRules,
+    SupportsSandboxParkedPolling,
     SupportsSandboxPauseResume,
     SupportsSandboxPortForwarding,
     SupportsSandboxPty,
@@ -46,10 +60,12 @@ from nemo_gym.sandbox.providers import (
     SupportsSandboxRuntimeRequirements,
     SupportsSandboxSharedStorage,
     SupportsSandboxSidecars,
+    SupportsSandboxSnapshot,
     clamp_resource_requests,
     create_provider,
     get_provider_class,
     list_providers,
+    provider_capabilities,
     register_provider,
 )
 from nemo_gym.sandbox.utils import rewrite_image
@@ -58,6 +74,7 @@ from nemo_gym.sandbox.utils import rewrite_image
 __all__ = [
     "Sandbox",
     "AsyncSandbox",
+    "STOP_TIMEOUT_S",
     "AsyncSandboxCompose",
     "AsyncSandboxSidecar",
     "ConnectableProvider",
@@ -65,6 +82,7 @@ __all__ = [
     "SandboxCreateError",
     "SandboxCreateVerificationError",
     "SandboxEndpoint",
+    "SandboxExecArgvUnsupportedError",
     "SandboxExecResult",
     "SandboxHandle",
     "SandboxProvider",
@@ -74,15 +92,30 @@ __all__ = [
     "SandboxPtySpec",
     "SandboxResources",
     "SandboxSidecarSpec",
+    "SandboxSnapshotError",
+    "SandboxSnapshotFailedError",
+    "SandboxCapabilities",
+    "SandboxSnapshotInfo",
+    "SnapshotContent",
+    "provider_capabilities",
+    "SandboxSnapshotInUseError",
+    "SandboxSnapshotNotFoundError",
     "SandboxSpec",
     "SandboxStatus",
+    "SupportsSandboxCheckpointPolling",
     "SupportsSandboxEndpoint",
+    "SupportsSandboxExecArgv",
+    "SupportsSandboxExecScopedProcesses",
     "SupportsSandboxNetwork",
+    "SupportsSandboxParkedPolling",
     "SupportsSandboxPauseResume",
     "SupportsSandboxPortForwarding",
     "SupportsSandboxRuntimeRequirements",
     "SupportsSandboxSharedStorage",
     "SupportsSandboxSidecars",
+    "SupportsSandboxSnapshot",
+    "NetworkRule",
+    "SupportsSandboxNetworkRules",
     "SupportsSandboxPty",
     "SupportsSandboxPtyAttach",
     "create_provider",
@@ -113,12 +146,19 @@ if TYPE_CHECKING:
         sandbox_platform,
     )
     from nemo_gym.sandbox.compose_fields import service_gpus, service_resources
-    from nemo_gym.sandbox.config import SandboxConfig
+    from nemo_gym.sandbox.config import NetworkRuleOptions, SandboxConfig
+    from nemo_gym.sandbox.failures import sandbox_failure
+    from nemo_gym.sandbox.harness_config import HarnessSandboxConfig
     from nemo_gym.sandbox.providers.apptainer.provider import ApptainerProvider
-    from nemo_gym.sandbox.providers.base import ORPHAN_REAP_TIMEOUT_S
+    from nemo_gym.sandbox.providers.base import (
+        ORPHAN_REAP_TIMEOUT_S,
+        PLACEMENT_GROUP_KEY,
+        sandbox_credentials_rejected,
+    )
     from nemo_gym.sandbox.providers.docker.provider import DockerCreateConfig, DockerProvider
+    from nemo_gym.sandbox.providers.e2b.provider import E2BProvider
     from nemo_gym.sandbox.providers.local.provider import LocalProvider
-    from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider, SandboxBackendUnreachableError
+    from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
     from nemo_gym.sandbox.transfer import (
         TRANSFER_USER,
         SandboxProbeError,
@@ -132,22 +172,36 @@ if TYPE_CHECKING:
         upload_dir,
         upload_path,
     )
-    from nemo_gym.sandbox.utils import CPU_CAP_ENV_VARS, cpu_cap_env, read_text, upload_text
+    from nemo_gym.sandbox.utils import (
+        CPU_CAP_ENV_VARS,
+        MEDIA_DIRECTORY,
+        cpu_cap_env,
+        download_bytes,
+        media_path,
+        read_text,
+        stage_media,
+        upload_bytes,
+        upload_text,
+    )
 
 
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "PLACEMENT_GROUP_KEY": "providers.base",
     "ApptainerProvider": "providers.apptainer.provider",
     "CPU_CAP_ENV_VARS": "utils",
     "DirectSandboxConnection": "access",
     "DockerCreateConfig": "providers.docker.provider",
     "DockerProvider": "providers.docker.provider",
+    "E2BProvider": "providers.e2b.provider",
     "LocalProvider": "providers.local.provider",
+    "MEDIA_DIRECTORY": "utils",
     "ORPHAN_REAP_TIMEOUT_S": "providers.base",
     "OpenSandboxProvider": "providers.opensandbox.provider",
+    "NetworkRuleOptions": "config",
     "SandboxAccess": "access",
-    "SandboxBackendUnreachableError": "providers.opensandbox.provider",
+    "HarnessSandboxConfig": "harness_config",
     "SandboxConfig": "config",
     "SandboxProbeError": "transfer",
     "SandboxTransferError": "transfer",
@@ -157,17 +211,23 @@ _PUBLIC_API = {
     "cpu_cap_env": "utils",
     "deployment_platform": "compose_config",
     "document_volume_sources": "compose_config",
+    "download_bytes": "utils",
     "download_dir": "transfer",
     "download_path": "transfer",
     "exec_as_root": "transfer",
+    "media_path": "utils",
     "opensandbox_shm_labels": "compose_config",
     "read_text": "utils",
     "remote_kind": "transfer",
     "resolve_compose": "compose_config",
+    "sandbox_credentials_rejected": "providers.base",
+    "sandbox_failure": "failures",
     "sandbox_platform": "compose_config",
     "service_gpus": "compose_fields",
     "service_resources": "compose_fields",
+    "stage_media": "utils",
     "upload_archive": "transfer",
+    "upload_bytes": "utils",
     "upload_dir": "transfer",
     "upload_path": "transfer",
     "upload_text": "utils",
