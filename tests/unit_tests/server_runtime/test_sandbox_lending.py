@@ -735,8 +735,11 @@ async def test_release_all_stops_the_lent_sandboxes_while_a_lend_is_still_starti
     assert len(stopped) == 2
 
 
+@pytest.mark.parametrize("stop_fails", [False, True])
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_delegated_verification_stops_only_its_own_group_and_strips_caller_access(cancel: bool) -> None:
+async def test_delegated_verification_stops_only_its_own_group_and_strips_caller_access(
+    cancel: bool, stop_fails: bool
+) -> None:
     config = sandbox_lending.DelegatedVerifierSandboxConfig(
         provider="private", targets={"math"}, image="math-verifier", ttl_s=60
     )
@@ -745,6 +748,9 @@ async def test_delegated_verification_stops_only_its_own_group_and_strips_caller
         connection=sandbox_lending.DirectSandboxConnection(provider_config_ref="private", descriptor={"id": "fresh"}),
         workdir="/tmp",
     )
+    if stop_fails:
+        # The sandbox is left to its ttl_s; the failed stop must not replace the grade or the error above it.
+        owner.stop.side_effect = RuntimeError("stop failed")
     owner_for = MagicMock(return_value=owner)
     incoming = {"question": "two plus two", "ng_sandbox_access": {"id": "caller-owned"}}
     async with sandbox_lending.delegated_verify_body("mcqa", incoming, config=config, owner_for=owner_for) as plain:
@@ -761,7 +767,9 @@ async def test_delegated_verification_stops_only_its_own_group_and_strips_caller
     for _ in range(2):
         with pytest.raises(asyncio.CancelledError if cancel else ConnectionError):
             await grade()
+    async with sandbox_lending.delegated_verify_body("math", incoming, config=config, owner_for=owner_for):
+        pass  # A grade that finished stays finished.
     keys = [call.args[0] for call in owner.create.await_args_list]
-    assert len(set(keys)) == 2
+    assert len(set(keys)) == 3
     assert keys == [call.args[0] for call in owner.stop.await_args_list]
     assert config.network == "no_network" and incoming["ng_sandbox_access"] == {"id": "caller-owned"}

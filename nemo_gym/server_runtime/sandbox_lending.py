@@ -72,7 +72,12 @@ async def delegated_verify_body(
         payload[NG_SANDBOX_ACCESS_KEY] = access.model_dump(mode="json")
         yield payload
     finally:
-        await owner.stop(key)
+        # A failed stop must not replace the grade, an error or a cancellation above it. The owner keeps the key, so
+        # its shutdown stops the sandbox again, and the sandbox's ttl_s ends it otherwise.
+        try:
+            await owner.stop(key)
+        except Exception:
+            LOGGER.warning("The delegated verifier sandbox %s could not be stopped", key, exc_info=True)
 
 
 class LentSandboxes:
