@@ -805,8 +805,8 @@ class TestApp:
         monkeypatch: MonkeyPatch,
         template: str,
     ) -> None:
-        # SymPy's evaluating parser runs what it gets with eval(), so the check runs in a sandbox lent to /verify. When
-        # none is lent, it runs here, and then no text of the answer other than numerals and arithmetic may reach it.
+        # parse_expr runs its input (see the control above), so no text of the answer other than numerals and arithmetic
+        # may reach it, wherever the check runs.
         sentinel = tmp_path / "ran"
         answer = template.format(code=self._code_that_touches(sentinel))
         # A child that timed out or crashed also scores 0, so record that every Math-Verify call on this answer

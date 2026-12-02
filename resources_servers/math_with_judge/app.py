@@ -463,9 +463,10 @@ class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
-    # Math-Verify hands answer text to SymPy's evaluating parser, which runs it with eval(). So the Environment Server
-    # lends /verify a fresh sandbox with no network (separate), from the image verifier_group() declares, and the check
-    # runs there (_verify_answer_in_lent_sandbox). /verify itself and the judge-model fallback stay in this server.
+    # Math-Verify parses LaTeX with latex2sympy2's ANTLR parser and passes SymPy's parse_expr only digits and arithmetic
+    # operators. An answer can still exhaust CPU or memory, as 9^9^9 does, and a parser change could widen what reaches
+    # parse_expr. So the Environment Server lends /verify a fresh sandbox with no network (separate), from the image
+    # verifier_group() declares, and the check runs there. /verify itself and the judge-model fallback stay here.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     # These judge messages are adapted from ones used in Arena Hard.
     # https://github.com/lmarena/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/utils/judge_utils.py
