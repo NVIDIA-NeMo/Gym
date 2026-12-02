@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from typing import TYPE_CHECKING, Any, List
 
 import yaml
 from omegaconf import DictConfig, OmegaConf, open_dict
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator  # noqa: F401  (`nemo_gym._moved_paths` resolves it here)
 from rich.table import Table
 
 from nemo_gym._moved_paths import moved_names_getattr
@@ -64,15 +65,10 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
-from nemo_gym.data.tasks.harbor.build_options import (
-    _block_from_overrides,
-    _merged_cli_config,
-    build_options_from_overrides,
-)
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
 from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
 )
-from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.hub import (
     HubError,
@@ -82,12 +78,9 @@ from nemo_gym.data.tasks.harbor.manifest import (
     ManifestError,
 )
 from nemo_gym.data.tasks.harbor.materialize import (
-    ENVIRONMENT_SERVER_IMPL,
-    ENVIRONMENT_SERVER_INSTANCE,
     write_rows,
 )
 from nemo_gym.data.tasks.harbor.prepare import (
-    DEFAULT_OUTPUT_ROOT,
     HARBOR_TARGET_KEY,
     ORACLE_AGENT,
     AgentSelection,
@@ -97,13 +90,37 @@ from nemo_gym.data.tasks.harbor.prepare import (
     _listed,
     build_run,
     harbor_benchmark,
+    harness_output_limit,
+    output_root_from_overrides,
     prepare_target,
     resolve_agent,
     resolve_sandbox_config,
 )
+from nemo_gym.data.tasks.harbor.prepare_settings import (  # noqa: F401  (the settings keys stay importable from here)
+    COMPOSE_OVERLAY_KEY,
+    GPU_SANDBOX_PROVIDER_KEY,
+    HARBOR_SERVER_KEY,
+    SANDBOX_BLOCK_KEY,
+    SANDBOX_IMAGES_AUTH_KEY,
+    SANDBOX_PROVIDER_OPTIONS_KEY,
+    _block_provider_name,
+    _block_shared_storage,
+    _block_volume_sources,
+    command_line_source,
+    compose_overlay_from_overrides,
+    compose_platform_from_overrides,
+    gpu_sandbox_provider_from_overrides,
+    gpu_shared_storage_from_overrides,
+    gpu_volume_sources_from_overrides,
+    pairing_override_from_overrides,
+    preparation_settings,
+    registry_credentials_from_overrides,
+    sandbox_provider_from_overrides,
+    shared_storage_from_overrides,
+    volume_sources_from_overrides,
+)
 from nemo_gym.data.tasks.harbor.registry import (
     ImageConfigError,
-    credentials_for_image_prefixes,
 )
 from nemo_gym.data.tasks.harbor.run_summary import NO_REFERENCE_SOLUTION, output_signatures, write_run_summary
 from nemo_gym.data.tasks.harbor.validation_report import (
@@ -127,10 +144,8 @@ from nemo_gym.eval.eval_plan import (
     write_eval_plan,
 )
 from nemo_gym.rollouts.health.types import RunHealthConfig
-from nemo_gym.sandbox.compose_config import deployment_platform
-from nemo_gym.sandbox.config import SANDBOX_BLOCK_VOLUME_SOURCES_KEY, validate_volume_sources
-from nemo_gym.server_runtime.supervisor.server_supervisor import RunHelper
-from nemo_gym.utils.path_utils import materialized_path_for
+from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSupervisor
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 
 
 if TYPE_CHECKING:
@@ -276,7 +291,7 @@ class PlanBenchmarkConfig(PrepareBenchmarkConfig):
     Examples:
 
     ```bash
-    gym eval plan --benchmark terminal_bench_2_1/terminus_2 --out plan.json
+    gym eval plan --benchmark terminal_bench_2_1/terminus_2_legacy_agent --out plan.json
     gym eval plan --schema
     ```
     """
@@ -362,7 +377,7 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
 
 @exit_cleanly_on_config_error
 def e2e_rollout_collection():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
     from nemo_gym.rollouts.rollout_collection import (
         E2ERolloutCollectionConfig,
@@ -406,21 +421,18 @@ def e2e_rollout_collection():  # pragma: no cover
         )
 
     # Convert to RolloutCollectionConfig
-    rollout_collection_config_dict = deepcopy(global_config_dict)
-    with open_dict(rollout_collection_config_dict):
-        _validate_prepared_split_file_exists(
-            input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
-        )
-        rollout_collection_config_dict["input_jsonl_fpath"] = str(input_jsonl_fpath)
-
+    _validate_prepared_split_file_exists(
+        input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
+    )
+    requested_config = deepcopy(global_config_dict)
     rollout_collection_config = RolloutCollectionConfig.model_validate(
-        OmegaConf.to_container(rollout_collection_config_dict)
+        {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
     )
 
-    write_resolved_config(global_config_dict, output_fpath)
+    write_resolved_config(requested_config, output_fpath)
 
-    rh = RunHelper()
-    rh.start(None)
+    supervisor = ServerSupervisor()
+    supervisor.start(None)
 
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
@@ -440,7 +452,7 @@ def e2e_rollout_collection():  # pragma: no cover
     print(
         f"""Output artifacts:
 1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
-2. Dataset file used for rollout collection: {rollout_collection_config_dict["input_jsonl_fpath"]}
+2. Dataset file used for rollout collection: {input_jsonl_fpath}
 3. Rollout collection results file: {output_fpath}
 {f"Rollout collection driver: {driver_path}" if driver_path else ""}
 """
@@ -451,6 +463,7 @@ def e2e_rollout_collection():  # pragma: no cover
     collection_completed = False
     interrupted = False
     try:
+        record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
             module_name, _, fn_name = driver_path.partition(":")
             if not module_name or not fn_name:
@@ -490,7 +503,7 @@ def e2e_rollout_collection():  # pragma: no cover
                     disabled=not health_check_enabled,
                 )
         finally:
-            rh.shutdown()
+            supervisor.shutdown()
     _exit_if_terminated()
     try:
         _check_collection_completion(
@@ -517,21 +530,25 @@ def _prepare_run_health_metrics(output: Path) -> dict[str, int | float]:
     from nemo_gym.artifacts.exporters.base import _artifact_version
     from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics, health_source_artifacts
     from nemo_gym.artifacts.run_artifacts import RunArtifacts
-    from nemo_gym.orchestration.recovery import (
+    from nemo_gym.eval.recovery.decision import IdentityState
+    from nemo_gym.eval.recovery.evidence import (
         COLLECT_SCRIPT,
         CollectedEvidence,
-        IdentityState,
-        RecoveryOutcomePolicyConfig,
-        _observed_trial_operations,
-        decide_from_collected,
-        decision_classification,
-        failure_facts,
-        fault_report,
-        response_health,
         select_managed_evidence,
+    )
+    from nemo_gym.eval.recovery.gate import (
+        failure_facts,
+        response_health,
+        trial_verdict,
+    )
+    from nemo_gym.eval.recovery.planner import decide_from_collected
+    from nemo_gym.eval.recovery.policy import RecoveryOutcomePolicyConfig
+    from nemo_gym.eval.recovery.trials import (
+        _observed_trial_operations,
+        decision_classification,
+        fault_report,
         trial_faults,
         trial_population,
-        trial_verdict,
     )
     from nemo_gym.rollouts.rollout_recovery import atomic_output_file, saved_failure_classification
 
@@ -925,7 +942,7 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
 def _saved_run_complete(output: Path) -> bool:
     """Whether the saved Store selection now meets ``check_completion``: unreadable evidence is not complete."""
     from nemo_gym.rollouts import RolloutStore
-    from nemo_gym.rollouts.rollout_recovery import has_only_intentional_gaps
+    from nemo_gym.rollouts.rollout_store import coverage_complete
 
     try:
         store = RolloutStore.read(output, import_legacy=False)
@@ -934,10 +951,7 @@ def _saved_run_complete(output: Path) -> bool:
         coverage = store.coverage()
     except Exception:  # the original rejection stands
         return False
-    completed = coverage["settled"]
-    return completed == coverage["expected"] or has_only_intentional_gaps(
-        expected=coverage["expected"], completed=completed, intentionally_omitted=coverage["intentionally_omitted"]
-    )
+    return coverage_complete(coverage)
 
 
 def _rejudge_saved_judge_failures(
@@ -954,12 +968,19 @@ def _rejudge_saved_judge_failures(
     start of a resumed run, with ``aggregate`` off since its collection aggregates afterwards. The saved results to
     grade again (masked by a judge or verify-transport failure, or never graded) are re-verified in the same pass. A
     pass that cannot run, or fails, leaves the failures masked as before and never fails the collected run.
-    ``complete_only`` recomputes the metrics only when the settled run is complete: a strict run that was rejected as
-    incomplete publishes no score; the saved run's completeness is then read once, after the pass, and returned
-    (always False without ``complete_only``).
+    ``complete_only`` recomputes metrics when the settled run completes, or when the run opts into an incomplete
+    aggregate and nothing remains retryable. Only a complete run exports its score. Completeness is returned
+    (always False without ``complete_only``). Recomputed metrics also refresh the per-agent completion files written
+    during collection; when they cannot be refreshed, the files are removed rather than left with the old scores.
     """
     from nemo_gym.eval.rollout_reverification import rejudge_saved_judge_failures
-    from nemo_gym.rollouts.rollout_collection import RolloutAggregationConfig, RolloutAggregationHelper
+    from nemo_gym.rollouts.rollout_collection import (
+        RolloutAggregationConfig,
+        RolloutAggregationHelper,
+        _credentials_rejected_stop,
+        _quota_exhausted_stop,
+    )
+    from nemo_gym.rollouts.rollout_store import RolloutStore
 
     # The CLI passes the resolved OmegaConf config; callers that build the config themselves pass a plain mapping.
     if isinstance(global_config_dict, DictConfig):
@@ -967,21 +988,47 @@ def _rejudge_saved_judge_failures(
     else:
         run_config = dict(global_config_dict)
     scored = 0
+    raised = False
+    before = _saved_artifact_state(output)
     try:
         scored = asyncio.run(rejudge_saved_judge_failures(run_config, output))
     except Exception as error:  # an optional pass after the run is saved; recovery still sees the failures
+        raised = True
         print(f"Saved judge failures were not re-judged: {type(error).__name__}: {error}", flush=True)
     # A pass that raised after saving its grades can still have completed a strict run: settled completeness,
-    # not a normal return, decides whether its metrics are rebuilt.
+    # not a normal return, decides whether its metrics are rebuilt. A pass can also save evidence without returning
+    # a count: grades before it raised, or new judge failures from re-grades that all failed again. The saved files,
+    # not the count, show that.
+    changed = _saved_artifact_state(output) != before
     complete = complete_only and _saved_run_complete(output)
-    if not scored and not complete:
+    if not scored and not complete and not changed and not (complete_only and raised):
         return complete
     if scored:
         print(f"Re-judged saved judge failures: {scored} rollout(s) settled from their saved answers", flush=True)
     if collection_config.disable_aggregation or not aggregate:
         return complete
     if complete_only and not complete:
-        return complete
+        # Rejudging may produce the first scored row. Decide from the opt-in and settled state, not whether
+        # collection had enough scored rows to write an aggregate. Completion files still require a complete run.
+        _remove_completion_files(output)
+        allow_incomplete = False
+        if collection_config.allow_incomplete_aggregate:
+            try:
+                store = RolloutStore.read(output, import_legacy=False)
+                allow_incomplete = (
+                    store is not None
+                    and store.coverage()["retryable"] == 0
+                    and not _credentials_rejected_stop(store.failures())
+                    and not _quota_exhausted_stop(store.failures())
+                )
+            except Exception:  # unreadable evidence cannot authorize a partial score
+                logger.warning(
+                    "Could not check the saved run's eligibility for an incomplete aggregate.", exc_info=True
+                )
+        if not allow_incomplete:
+            aggregate_metrics_path_for(output).unlink(missing_ok=True)
+            _refresh_settled_source(run_config, output, workdir=output.parent, metrics=False)
+            return complete
     try:
         aggregation = RolloutAggregationConfig.model_validate(
             run_config | {"input_glob": str(output), "output_jsonl_fpath": str(output), "merge_shards": False}
@@ -993,7 +1040,36 @@ def _rejudge_saved_judge_failures(
             f"run `gym eval aggregate +input_glob={output} +output_jsonl_fpath={output} +merge_shards=false`.",
             flush=True,
         )
+        _remove_completion_files(output)
+        if complete_only and not complete:  # an incomplete run's aggregate from before the new grades is stale
+            aggregate_metrics_path_for(output).unlink(missing_ok=True)
+        return complete
+    if complete or not complete_only:
+        _refresh_completion_files(output, run_config)
     return complete
+
+
+def _refresh_completion_files(output: Path, run_config: Mapping[str, Any]) -> None:
+    """Bring the per-agent completion files in line with the run-wide metrics just recomputed in place, or remove them
+    when they cannot be refreshed, rather than leave them with the scores from before the re-judgment."""
+    from nemo_gym.rollouts.rollout_collection import refresh_agent_complete_files
+
+    try:
+        refresh_agent_complete_files(output, OmegaConf.create(run_config))
+    except Exception as error:  # the recomputed run-wide metrics stand; only the per-agent copies are behind them
+        print(
+            f"Per-agent completion files were not refreshed after the re-judgment ({type(error).__name__}: {error}); "
+            f"they are removed, and {output.stem}_aggregate_metrics.json holds every agent's metrics.",
+            flush=True,
+        )
+        _remove_completion_files(output)
+
+
+def _remove_completion_files(output: Path) -> None:
+    """Remove the per-agent completion files of a run whose grades changed after they were written."""
+    from nemo_gym.utils.path_utils import agent_complete_dir_for
+
+    shutil.rmtree(agent_complete_dir_for(output), ignore_errors=True)
 
 
 class _SettledHealthSettings(RunHealthConfig):
@@ -1003,12 +1079,37 @@ class _SettledHealthSettings(RunHealthConfig):
     health_check_workers: int | None = None
     health_check_ignored_checks: List[str] = Field(default_factory=list)
 
+    @field_validator("health_check_ignored_checks", mode="before")
+    @classmethod
+    def _normalize_ignored_checks(cls, value: Any) -> List[str]:
+        """The forms collection and aggregation accept, a comma-separated string included."""
+        from nemo_gym.rollouts.rollout_health import normalize_ignored_checks
+
+        return list(normalize_ignored_checks(value))
+
+
+def _saved_artifact_state(output: Path) -> tuple[Any, ...]:
+    """The rollouts file and failures sidecar as saved, to tell whether a pass changed either."""
+    from nemo_gym.utils.path_utils import failures_path_for
+
+    state = []
+    for path in (output, failures_path_for(output)):
+        try:
+            stat = path.stat()
+            state.append((stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            state.append(None)
+    return tuple(state)
+
 
 def _refresh_settled_source(
-    run_config: DictConfig | Mapping[str, Any], output: Path, *, workdir: Path
+    run_config: DictConfig | Mapping[str, Any], output: Path, *, workdir: Path, metrics: bool = True
 ) -> dict[str, bool]:
     """Recompute the settled run's aggregate metrics in place and rewrite its quality summary from the settled rows,
-    as the run's own completion does after its saved-answer pass.
+    as the run's own completion does after its saved-answer pass. ``metrics=False`` rewrites only the quality summary,
+    for a strict run that stays incomplete and publishes no score.
+
+    The per-agent completion files follow the recomputed metrics, or are removed when they cannot.
 
     A settled run's rollouts file holds superseded outcomes (a masked row and the grade that settled it). A health
     check that selects the Store's attempts itself reads it as it is; an earlier one reads it only through a
@@ -1028,17 +1129,20 @@ def _refresh_settled_source(
         run_config = dict(run_config)
     refreshed = {"metrics_recomputed": False, "health_summary_recomputed": False}
     try:
-        aggregation = RolloutAggregationConfig.model_validate(
-            run_config | {"input_glob": str(output), "output_jsonl_fpath": str(output), "merge_shards": False}
-        )
-        asyncio.run(RolloutAggregationHelper().run_from_config(aggregation))
-        refreshed["metrics_recomputed"] = True
+        if metrics:
+            aggregation = RolloutAggregationConfig.model_validate(
+                run_config | {"input_glob": str(output), "output_jsonl_fpath": str(output), "merge_shards": False}
+            )
+            asyncio.run(RolloutAggregationHelper().run_from_config(aggregation))
+            refreshed["metrics_recomputed"] = True
+            _refresh_completion_files(output, run_config)
     except Exception as error:
         print(
             f"Metrics were not recomputed after the re-judgment ({type(error).__name__}: {error}); "
             f"run `gym eval aggregate +input_glob={output} +output_jsonl_fpath={output} +merge_shards=false`.",
             flush=True,
         )
+        _remove_completion_files(output)
     projection = None
     try:
         settings = _SettledHealthSettings.model_validate(run_config)
@@ -1157,7 +1261,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1168,9 +1272,13 @@ def collect_rollouts():  # pragma: no cover
 
     global_config_dict = get_global_config_dict()
     config = RolloutCollectionConfig.model_validate(global_config_dict)
-    write_resolved_config(global_config_dict, Path(config.output_jsonl_fpath))
+    output_fpath = Path(config.output_jsonl_fpath)
+    write_resolved_config(global_config_dict, output_fpath)
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
+    rch._on_deployment_config = lambda deployed: record_deployed_harness_versions(
+        global_config_dict, deployed, output_fpath
+    )
 
     # A standalone driver starts no supervisor, so it sets up its own telemetry for the `gym.job` span and driver metrics.
     configure_telemetry_env(telemetry_config_from_global_config(global_config_dict))
@@ -1263,9 +1371,13 @@ def export_run() -> None:  # pragma: no cover
     from nemo_gym.rollouts.rollout_recovery import run_lock
 
     artifacts = RunArtifacts(RunExportConfig.model_validate(global_config_dict).rollouts_jsonl_fpath)
-    from nemo_gym.artifacts.exporters.base import BaseExporter
+    from nemo_gym.artifacts.exporters.base import BaseExporter, ExportResult
+    from nemo_gym.rollouts.rollout_store import incomplete_run_export_error
 
-    if isinstance(exporter, BaseExporter) and artifacts.export_done_fpath(name).exists():
+    incomplete = incomplete_run_export_error(artifacts.rollouts_jsonl_fpath) if exporter.publishes_aggregate else None
+    if incomplete is not None:
+        result = ExportResult.failed(incomplete)
+    elif isinstance(exporter, BaseExporter) and artifacts.export_done_fpath(name).exists():
         # An exported run's repeat only verifies its receipt and writes nothing: it must not take the run lock, whose
         # holder record it would overwrite.
         result = exporter.export(artifacts)
@@ -1291,15 +1403,15 @@ def export_run() -> None:  # pragma: no cover
 def reverify_rollouts():  # pragma: no cover
     from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig
 
-    rh = RunHelper()
-    rh.start(None)
+    supervisor = ServerSupervisor()
+    supervisor.start(None)
     try:
         global_config_dict = get_global_config_dict()
         config = RolloutReverificationConfig.model_validate(global_config_dict)
         # The judge-only recovery job's pass settles, refreshes the run and ends with a receipt; any other runs as before.
         _reverify_with_receipt(global_config_dict, config)
     finally:
-        rh.shutdown()  # stop the servers this command started
+        supervisor.shutdown()  # stop the servers this command started
 
 
 @exit_cleanly_on_config_error
@@ -1389,201 +1501,6 @@ def compare() -> None:  # pragma: no cover
     print("\n".join(summary_lines(result, written)))
 
 
-# The top-level block the Harbor environment server reads its provider from by default (`sandbox_provider`).
-SANDBOX_BLOCK_KEY = "sandbox"
-
-
-# Where the server's settings sit in the configuration a command names: the shipped environment server instance
-# every run config inherits from. `gpu_sandbox_provider` names the block GPU-declaring tasks and GPU sidecars run
-# on; `sandbox_provider_options.platform` ({os, arch}) is the platform a service's `platform` must match.
-HARBOR_SERVER_KEY = f"{ENVIRONMENT_SERVER_INSTANCE}.environment_servers.{ENVIRONMENT_SERVER_IMPL}"
-
-
-GPU_SANDBOX_PROVIDER_KEY = f"{HARBOR_SERVER_KEY}.gpu_sandbox_provider"
-
-
-SANDBOX_PROVIDER_OPTIONS_KEY = f"{HARBOR_SERVER_KEY}.sandbox_provider_options"
-
-
-# The job-level Compose overlay (extra Compose files, MCP entries, prompt template), read at prepare so the
-# overlay's images are recorded and its merge checked with the tasks', exactly as the server reads it at seed.
-COMPOSE_OVERLAY_KEY = f"{HARBOR_SERVER_KEY}.compose_overlay"
-
-
-def _block_provider_name(overrides: list[str], sandbox: str | None, block_key: str) -> str | None:
-    """The provider name a top-level sandbox block carries, read from its keys alone (never its values)."""
-    from omegaconf import OmegaConf
-
-    from nemo_gym.sandbox.config import SANDBOX_BLOCK_RESERVED_KEYS
-
-    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
-    block = OmegaConf.select(_merged_cli_config(overrides, files), block_key, throw_on_resolution_failure=False)
-    if block is None or not hasattr(block, "keys"):
-        return None
-    providers = [str(key) for key in block.keys() if key not in SANDBOX_BLOCK_RESERVED_KEYS]
-    return providers[0] if len(providers) == 1 else None
-
-
-def sandbox_provider_from_overrides(overrides: list[str], sandbox: str | None) -> str | None:
-    """The provider name (``opensandbox``, ``docker``, ...) of the ``sandbox:`` block the command names.
-
-    The block comes from the ``--sandbox`` provider file (when given) and the configuration the command line
-    names, merged as :func:`_merged_cli_config` does; only its keys are read, never its values, so provider
-    credentials are not needed for this (the registry credentials prepare does read are the block's
-    ``images.auth``, :func:`registry_credentials_from_overrides`). Prepare checks each Compose task's ``tmpfs``, ``ulimits``,
-    ``sysctls`` and ``security_opt`` against this provider's capabilities. ``None`` when no block names a
-    provider: the check then runs at seed, against the live provider.
-    """
-    return _block_provider_name(overrides, sandbox, SANDBOX_BLOCK_KEY)
-
-
-# The sandbox provider block's image credentials (OpenSandbox's `images.auth`: image prefix to username and
-# password), the one place a deployment names registry credentials; prepare reads private images with the same.
-SANDBOX_IMAGES_AUTH_KEY = "images.auth"
-
-
-def registry_credentials_from_overrides(overrides: list[str], sandbox: str | None) -> dict[str, tuple[str, str]]:
-    """The registry credentials prepare records private images with: the ``sandbox:`` block's ``images.auth``
-    (what the provider pulls those images with at seed), turned into the registry client's prefix-keyed form
-    (:func:`~nemo_gym.data.tasks.harbor.registry.credentials_for_image_prefixes`), so each image is read with the
-    credentials of its longest matching prefix, as the provider pulls it.
-
-    Read from the ``--sandbox`` provider file and the configuration the command names, resolved against them
-    (so ``${gitlab_registry_password}`` comes from ``env.yaml`` as it does at seed), like
-    :func:`volume_sources_from_overrides`. Empty when no block names a provider or the block has no
-    ``images.auth``: prepare then reads registries anonymously, as before. A malformed block is a
-    :class:`ValueError` naming the key.
-    """
-    provider = sandbox_provider_from_overrides(overrides, sandbox)
-    if provider is None:
-        return {}
-    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
-    key = f"{SANDBOX_BLOCK_KEY}.{provider}.{SANDBOX_IMAGES_AUTH_KEY}"
-    return credentials_for_image_prefixes(_block_from_overrides(overrides, key, config_files=files), key)
-
-
-def gpu_sandbox_provider_from_overrides(overrides: list[str], sandbox: str | None) -> str | None:
-    """The provider name of the block GPU-declaring tasks and GPU sidecars run on: the environment server's
-    ``gpu_sandbox_provider`` in the configuration the command names (``GPU_SANDBOX_PROVIDER_KEY``), read like
-    :func:`sandbox_provider_from_overrides` reads the ``sandbox:`` block. ``None`` when no GPU block is set
-    (every service is then checked against the ``sandbox:`` block) or the block does not name one provider."""
-    block = _block_from_overrides(overrides, GPU_SANDBOX_PROVIDER_KEY)
-    if block is None:
-        return None
-    if not isinstance(block, str) or not block:
-        raise ValueError(f"`{GPU_SANDBOX_PROVIDER_KEY}` must name a top-level sandbox block; got {block!r}")
-    return _block_provider_name(overrides, sandbox, block)
-
-
-def pairing_override_from_overrides(overrides: list[str]) -> bool:
-    """Whether the run waives the agent admission checks: ``--allow-unsupported-pairing`` (which the CLI translates
-    to ``+allow_unsupported_pairing=true``), a configuration file the command names that sets the key, or
-    ``NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING``. The same reading as the collector's pairing guard at dispatch
-    (:func:`~nemo_gym.config.global_config.pairing_override_enabled`), so the early admission check of ``prepare_target``
-    and the guard agree on one explicit override."""
-    from omegaconf import OmegaConf
-
-    from nemo_gym.config.global_config import ALLOW_UNSUPPORTED_PAIRING_KEY_NAME, pairing_override_enabled
-
-    block = _block_from_overrides(overrides, ALLOW_UNSUPPORTED_PAIRING_KEY_NAME)
-    return pairing_override_enabled(OmegaConf.create({ALLOW_UNSUPPORTED_PAIRING_KEY_NAME: block}))
-
-
-def compose_platform_from_overrides(overrides: list[str]) -> str:
-    """The platform a Compose service's ``platform`` must match at prepare: the environment server's
-    ``sandbox_provider_options.platform`` (``{os, arch}``) in the configuration the command names, else
-    linux/amd64, exactly as the server reads it at seed (``deployment_platform``).
-
-    Only the ``platform`` subkey is selected and resolved. The sibling options (volumes, credentials, a
-    ``${results_dir}`` the server's configuration parser defaults later) are not needed at prepare and are
-    not evaluated; a block that is not a mapping selects no platform and the default stands, the server's own
-    configuration validation names the malformed block at dispatch."""
-    platform = _block_from_overrides(overrides, f"{SANDBOX_PROVIDER_OPTIONS_KEY}.platform")
-    return deployment_platform({"platform": platform} if platform is not None else None)
-
-
-def compose_overlay_from_overrides(overrides: list[str]) -> HarborComposeOverlay | None:
-    """The environment server's ``compose_overlay`` block in the configuration the command names
-    (``COMPOSE_OVERLAY_KEY``), validated as the server validates it, or ``None`` when the block is absent or null.
-    Prepare merges its files onto every task's Compose document and records their images, so the document the
-    server starts is the one prepare checked; a block that does not validate is a configuration error here."""
-    block = _block_from_overrides(overrides, COMPOSE_OVERLAY_KEY)
-    if block is None:
-        return None
-    if not isinstance(block, Mapping):
-        raise ValueError(
-            f"`{COMPOSE_OVERLAY_KEY}` must be a mapping (files, mcp_servers, prompt_template); got {block!r}"
-        )
-    try:
-        overlay = HarborComposeOverlay.model_validate(block)
-    except ValidationError as exc:
-        raise ValueError(f"`{COMPOSE_OVERLAY_KEY}`: {exc}") from exc
-    return overlay if overlay.configured else None
-
-
-def volume_sources_from_overrides(overrides: list[str], sandbox: str | None) -> dict[str, str] | None:
-    """The ``volume_sources`` of the ``sandbox:`` block the command names, for checking Compose volumes at prepare.
-
-    The block comes from the ``--sandbox`` provider file (when given) and the configuration the command
-    line names, merged as :func:`_block_from_overrides` does. ``None`` when no ``volume_sources`` is
-    configured: prepare then reports every external volume and foreign bind mount as unmapped.
-    """
-    return _block_volume_sources(overrides, sandbox, SANDBOX_BLOCK_KEY)
-
-
-def gpu_volume_sources_from_overrides(overrides: list[str], sandbox: str | None) -> dict[str, str] | None:
-    """The ``volume_sources`` of the block GPU-declaring tasks run on, for checking their Compose volumes at prepare.
-
-    The block is the environment server's ``gpu_sandbox_provider`` in the configuration the command names
-    (``GPU_SANDBOX_PROVIDER_KEY``). ``None`` when no GPU block is set: every task is then checked against
-    the ``sandbox:`` block. An empty mapping when the block is set but carries no ``volume_sources``, which
-    is what the server resolves such a task against.
-    """
-    block = _block_from_overrides(overrides, GPU_SANDBOX_PROVIDER_KEY)
-    if block is None:
-        return None
-    if not isinstance(block, str) or not block:
-        raise ValueError(f"`{GPU_SANDBOX_PROVIDER_KEY}` must name a top-level sandbox block; got {block!r}")
-    return _block_volume_sources(overrides, sandbox, block) or {}
-
-
-def _block_volume_sources(overrides: list[str], sandbox: str | None, block: str) -> dict[str, str] | None:
-    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
-    sources = _block_from_overrides(overrides, f"{block}.{SANDBOX_BLOCK_VOLUME_SOURCES_KEY}", config_files=files)
-    if sources is None:
-        return None
-    return validate_volume_sources(sources, f"the `{block}:` block")
-
-
-def shared_storage_from_overrides(overrides: list[str], sandbox: str | None) -> bool | None:
-    """Whether the ``sandbox:`` block's provider configures shared storage, for checking Compose named volumes and
-    shared logs binds at prepare: OpenSandbox's ``shared_storage.host_path`` under the block's one provider key,
-    read from the ``--sandbox`` provider file and the configuration the command names. ``None`` when the block
-    names no single provider (the adapter then decides at seed); otherwise whether the path is set, which is
-    the one setting the server's provider requires for every such volume."""
-    return _block_shared_storage(overrides, sandbox, SANDBOX_BLOCK_KEY)
-
-
-def gpu_shared_storage_from_overrides(overrides: list[str], sandbox: str | None) -> bool | None:
-    """:func:`shared_storage_from_overrides` for the block GPU-declaring tasks and GPU sidecars run on
-    (``GPU_SANDBOX_PROVIDER_KEY``); ``None`` when no GPU block is set."""
-    block = _block_from_overrides(overrides, GPU_SANDBOX_PROVIDER_KEY)
-    if block is None:
-        return None
-    if not isinstance(block, str) or not block:
-        raise ValueError(f"`{GPU_SANDBOX_PROVIDER_KEY}` must name a top-level sandbox block; got {block!r}")
-    return _block_shared_storage(overrides, sandbox, block)
-
-
-def _block_shared_storage(overrides: list[str], sandbox: str | None, block: str) -> bool | None:
-    provider = _block_provider_name(overrides, sandbox, block)
-    if provider is None:
-        return None
-    files = [resolve_sandbox_config(sandbox)] if sandbox is not None else []
-    host_path = _block_from_overrides(overrides, f"{block}.{provider}.shared_storage.host_path", config_files=files)
-    return bool(host_path)
-
-
 def _patterns(args: argparse.Namespace, name: str) -> list[str]:
     raw = getattr(args, name, None) or ""
     return [part.strip() for part in raw.split(",") if part.strip()]
@@ -1611,6 +1528,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             agent = resolve_agent(agent_name)
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
+        harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
         args._parser.error(str(exc))
     if agent.impl_name == ORACLE_AGENT:
@@ -1625,7 +1543,9 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             f"{_listed(prepared.skipped)}\nUse --skip-unloadable to explicitly run only the loadable subset."
         )
     try:
-        config_path, tokens = build_run(prepared, agent, sandbox=sandbox, overrides=overrides)
+        config_path, tokens = build_run(
+            prepared, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None
+        )
     except (HarborTaskError, OSError) as exc:
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
@@ -1723,10 +1643,45 @@ def _write_summary(
         if callable(expected):
             expected = expected()
         path = write_run_summary(rollouts, expected=expected, **kwargs)
+        hint = _output_limit_hint(json.loads(path.read_text()), kwargs["agent"])
     except Exception:
         logger.warning("Could not write the run summary beside %s", rollouts, exc_info=True)
         return
     print(f"Run summary written to {path}")
+    if hint is not None:
+        print(hint)
+
+
+# A provider's refusal of the requested output limit names the limit parameter and says it is over the model's cap,
+# as OpenAI ("max_tokens is too large: 131072. This model supports at most 32768 completion tokens") and Anthropic
+# ("max_tokens: 64001 > 64000, which is the maximum allowed number of output tokens") word it. A parameter the model
+# does not take ("Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead") is not one.
+_OUTPUT_LIMIT_REFUSAL = re.compile(
+    r"max_(?:completion_|output_|new_)?tokens\b.*?(?:too large|at most|maximum|exceed|cannot be greater than max_model_len)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _output_limit_hint(summary: Mapping[str, Any], agent: AgentSelection) -> str | None:
+    """The next step for rollouts the model endpoint refused for an output-token limit above the model's cap
+    (``model_request_rejected`` with such a provider message), or ``None``.
+
+    Only a harness with its own output-limit setting gets it: ``--max-output-tokens`` is refused for any other.
+    """
+    if not agent.has_output_limit:
+        return None
+    refused = [
+        task
+        for task in summary.get("tasks", [])
+        if task.get("failure_kind") == MODEL_REQUEST_REJECTED
+        and _OUTPUT_LIMIT_REFUSAL.search(str((task.get("failure") or {}).get("message") or ""))
+    ]
+    if not refused:
+        return None
+    return (
+        f"{len(refused)} rollout(s) were not graded: the model endpoint refused the harness's output-token limit as "
+        "above the model's cap (model_request_rejected). Run again with a lower limit: --max-output-tokens <n>."
+    )
 
 
 def _prepare_for_agent(
@@ -1736,24 +1691,15 @@ def _prepare_for_agent(
     try:
         # The `builds:` and `sandbox:` blocks come from the configuration the command names; the run config
         # does not exist yet.
-        build = build_options_from_overrides(overrides)
         prepared = prepare_target(
             args.target,
             exclude=_patterns(args, "exclude_tasks"),
             only=_patterns(args, "only_tasks"),
-            build=build,
-            sandbox_provider=sandbox_provider_from_overrides(overrides, sandbox),
-            gpu_sandbox_provider=gpu_sandbox_provider_from_overrides(overrides, sandbox),
-            compose_platform=compose_platform_from_overrides(overrides),
-            volume_sources=volume_sources_from_overrides(overrides, sandbox),
-            gpu_volume_sources=gpu_volume_sources_from_overrides(overrides, sandbox),
-            shared_storage=shared_storage_from_overrides(overrides, sandbox),
-            gpu_shared_storage=gpu_shared_storage_from_overrides(overrides, sandbox),
-            compose_overlay=compose_overlay_from_overrides(overrides),
+            output_root=output_root_from_overrides(overrides),
             rows_name=_rows_name(agent),
-            registry_credentials=registry_credentials_from_overrides(overrides, sandbox),
             agent=agent.impl_name,
             allow_unsupported_pairing=pairing_override_from_overrides(overrides),
+            **preparation_settings(command_line_source(overrides, sandbox)),
         )
     except (
         HarborTaskError,
@@ -1828,7 +1774,7 @@ def _benchmark_agent(
     if agent_type:
         agent = replace(resolve_agent(agent_type), benchmark_settings=benchmark.agent.benchmark_settings)
         loaded.add(Path(asset_config_path("agent-type", agent_type)).resolve())
-        overrides = [token for token in overrides if not token.startswith("+_selected_langgraph_config=")]
+        overrides = [token for token in overrides if not token.startswith("+_selected_agent_config=")]
     else:
         agent = benchmark.agent
     collection = _without_config_paths(overrides, loaded)
@@ -2009,25 +1955,18 @@ def validate_target(
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
         preparation = preparation_overrides if preparation_overrides is not None else overrides
+        # `+harbor_output_root` (a submitted run's job directory) moves both, as it does for a model's run.
+        output_root = output_root_from_overrides(preparation)
         prepared = prepare_target(
             args.target,
-            output_root=DEFAULT_OUTPUT_ROOT / "validation",
+            output_root=output_root / "validation",
             # A template renders where `gym eval run` renders it: one rendered dataset, one set of records (an image
             # built for it once), while the oracle's rows and results stay under validation/.
-            render_root=DEFAULT_OUTPUT_ROOT,
+            render_root=output_root,
             exclude=_patterns(args, "exclude_tasks"),
             only=_patterns(args, "only_tasks"),
-            build=build_options_from_overrides(preparation),
-            sandbox_provider=sandbox_provider_from_overrides(preparation, sandbox),
-            gpu_sandbox_provider=gpu_sandbox_provider_from_overrides(preparation, sandbox),
-            compose_platform=compose_platform_from_overrides(preparation),
-            volume_sources=volume_sources_from_overrides(preparation, sandbox),
-            gpu_volume_sources=gpu_volume_sources_from_overrides(preparation, sandbox),
-            shared_storage=shared_storage_from_overrides(preparation, sandbox),
-            gpu_shared_storage=gpu_shared_storage_from_overrides(preparation, sandbox),
-            compose_overlay=compose_overlay_from_overrides(preparation),
             rows_name=_rows_name(agent),
-            registry_credentials=registry_credentials_from_overrides(preparation, sandbox),
+            **preparation_settings(command_line_source(preparation, sandbox)),
         )
     except (
         HarborTaskError,
@@ -2151,6 +2090,7 @@ def eval_status(
     artifacts directory, or to None when it names no submission. Artifacts must be visible on the current filesystem. This
     command reads saved progress and does not contact a scheduler or a remote host.
     """
+    from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
     from nemo_gym.rollouts.batch_status import BATCH_STATUS_FNAME
 
     def status_files(directory: Path) -> list[Path]:
@@ -2176,6 +2116,21 @@ def eval_status(
                     continue
                 fact = facts.setdefault(match.group(1), {"receipt": False})
                 fact[key] = True if key == "receipt" else (file.parent / name).read_text().strip()
+        # A post-run export that failed or was interrupted leaves no receipt, and its result file says why. Without
+        # this, a failed export reads as "receipt: missing", the same as one that was never attempted.
+        results_dir = file.parent.parent / EXPORTS_DIRNAME
+        if file.parent.name == ARTIFACTS_DIRNAME and results_dir.is_dir():
+            for result_file in sorted(results_dir.glob(f"*{EXPORT_RESULT_SUFFIX}")):
+                try:
+                    payload = json.loads(result_file.read_text())
+                except (OSError, ValueError):
+                    payload = {"state": "unreadable"}
+                result = {"state": payload.get("state") if isinstance(payload, dict) else "unreadable"}
+                if isinstance(payload, dict) and payload.get("error"):
+                    result["error"] = str(payload["error"])
+                facts.setdefault(result_file.name.removesuffix(EXPORT_RESULT_SUFFIX), {"receipt": False})["result"] = (
+                    result
+                )
         return facts
 
     path = Path(target)
@@ -2230,6 +2185,11 @@ def eval_status(
                 else "missing"
             )
         )
+        for exporter, fact in facts.items():
+            if "result" in fact:
+                result = fact["result"]
+                error = f": {result['error'][:200]}" if result.get("error") else ""
+                print(f"  export {exporter}: {result['state']}{error}")
         if status.get("tracking") == "disabled":
             print(f"  reason: {status.get('reason', 'unknown')}")
             continue
@@ -2262,6 +2222,28 @@ def compare_suite() -> None:
     written = write_suite_reports(result, output, config.report_format)
     print(render_suite_summary(result))
     for path in written:
+        print(f"Wrote: {path}")
+
+
+@exit_cleanly_on_config_error
+def plan_repeats() -> None:
+    """Plan fixed benchmark, model, or suite repeats from direct standard-deviation inputs."""
+    from nemo_gym.eval.comparison.planning.report import (
+        render_repeat_planning_summary,
+        write_repeat_planning_reports,
+    )
+    from nemo_gym.eval.comparison.planning.runner import build_repeat_planning_result, invoked_command
+    from nemo_gym.eval.comparison.planning.schema import RepeatPlanningCLIConfig
+
+    config_dict = get_global_config_dict()
+    if not config_dict.get("repeat_plan_fpath") and not (config_dict.get("help") or config_dict.get("h")):
+        raise ConfigError("gym eval plan-repeats requires --plan PATH.")
+    config = RepeatPlanningCLIConfig.model_validate(config_dict)
+    result = build_repeat_planning_result(config, invoked_command())
+    output_dir = Path(config.output_dirpath) if config.output_dirpath else result.plan_fpath.parent
+    report_paths = write_repeat_planning_reports(result, output_dir, config.report_format)
+    print(render_repeat_planning_summary(result))
+    for path in report_paths:
         print(f"Wrote: {path}")
 
 

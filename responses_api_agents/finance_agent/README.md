@@ -15,7 +15,7 @@ Three fields have no default, so each instance states its own policy:
 | Field | `finance_agent` | `finance_agent_v2` |
 |-------|-----------------|--------------------|
 | `no_tool_call_nudge` | `Continue.` | names `submit_final_result` |
-| `max_time_seconds` | `null` (turn-bounded) | `3600` |
+| `max_time_seconds` | `null` (turn-bounded) | `7200` |
 | `abort_on_tool_error_types` | `[]` (every tool error is fed back) | `[RetryExhaustedError]` |
 
 `continue_if_not_tool_call` defaults to `true` in the agent (eval keeps nudging).
@@ -52,7 +52,8 @@ the legacy JSON error detection. Explicit per-call statuses are saved as a JSON 
 in response metadata under `tool_call_error_status` for stateless reverification.
 Every response
 carries `stop_reason` and `steps` in its metadata so a truncated trajectory is distinguishable from
-a submitted answer. Prose completion also records `final_model_turn_start` so an empty
+a submitted answer. A `stop_reason` of `error` also records `error_cause`: `model_call_failed`,
+`context_overflow` or `tool_aborted`. Prose completion also records `final_model_turn_start` so an empty
 final turn cannot reuse earlier analysis as its answer. Context overflow optionally drops the oldest exchange and retries
 (`truncate_on_overflow`), which is for eval only — during training the full trajectory has to be
 preserved for reward assignment.

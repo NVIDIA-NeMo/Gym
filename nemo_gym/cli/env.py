@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
 import traceback
 from functools import cache
@@ -27,6 +28,7 @@ from shutil import rmtree
 from subprocess import Popen
 from tempfile import TemporaryDirectory
 from time import time
+from types import FrameType
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import rich
@@ -84,7 +86,7 @@ from nemo_gym.environment.validation import (
 from nemo_gym.server_runtime.entrypoint_flags import entrypoint_server_class_names
 from nemo_gym.server_runtime.server_status import StatusCommand
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
-    RunHelper,
+    ServerSupervisor,
     _configured_servers,
     _resolve_server_dir,
 )
@@ -204,7 +206,7 @@ def prefetch(
         print(f"Pre-warming venv for: {dir_path}")
 
         # Run only the setup (venv creation + dep install) — no server start.
-        # Serial execution reduces uv cache size (same reasoning as dry_run in RunHelper.start).
+        # Serial execution reduces uv cache size (same reasoning as dry_run in ServerSupervisor.start).
         setup_cmd = setup_env_command(dir_path, global_config_dict, top_level_path)
         process = run_command(setup_cmd, dir_path, server_name=top_level_path)
         returncode = process.wait()
@@ -241,9 +243,30 @@ def run(
     # Just here for help
     BaseNeMoGymCLIConfig.model_validate(global_config_dict)
 
-    rh = RunHelper()
-    rh.start(global_config_dict_parser_config)
-    rh.run_forever()
+    supervisor = ServerSupervisor()
+    terminated = False
+
+    def _on_sigterm(signum: int, frame: FrameType | None) -> None:
+        nonlocal terminated
+        terminated = True
+        raise KeyboardInterrupt
+
+    # Slurm ends a job with SIGTERM (scancel, the time limit). Python's default action exits without unwinding,
+    # which leaves the servers running and the config file, with its API keys, on disk. Here and not in
+    # `ServerSupervisor.start()`: a trainer calls that off the main thread, where a handler cannot be set.
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        supervisor.start(global_config_dict_parser_config)
+        # When a server uses Ray, the start runs Ray's init, which replaces the handler with one that exits with
+        # status 15. That one unwinds too, so a SIGTERM during the rest of the start still shuts everything down.
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        supervisor.run_forever()
+    except KeyboardInterrupt:
+        if not terminated:
+            raise
+    if terminated:
+        # As a SIGTERM kill would, so a stopped job never looks successful: `run_forever` returns after Ctrl-C.
+        sys.exit(128 + signal.SIGTERM)
 
 
 def _validate_data_single(test_config: TestConfig) -> None:  # pragma: no cover
@@ -1073,6 +1096,8 @@ def publish_environment_manifest() -> None:
         raise ConfigError(f"'{entry.name}' has no manifest and cannot be published.")
 
     validation = validate_environment(entry.manifest_path, entry.config_path)
+    for warning in validation.warnings:
+        rich.print(f"[yellow]Warning:[/yellow] {warning}", file=sys.stderr)
     verifier = _run_manifest_verifier(entry, update_expected=False, validation=validation)
     report = finalize_publication(entry, validation, verifier)
     if command_dict.get(JSON_OUTPUT_KEY_NAME, False):
@@ -1177,7 +1202,7 @@ def _inspect_environment(
     for label, value in (
         ("version", entry.version),
         ("profile", entry.integration_profile),
-        ("modality", entry.modality),
+        ("modality", ", ".join(entry.modality or ())),
         ("licensing", entry.licensing),
         ("lifecycle", entry.lifecycle),
     ):
@@ -1299,7 +1324,11 @@ def list_environments() -> None:
                 f"{attribute} metadata and could not be matched.",
                 file=sys.stderr,
             )
-        entries = [entry for entry in entries if getattr(entry, attribute) == expected]
+        if field == "modality":
+            # A manifest lists every kind of input; the filter keeps entries whose list includes the one asked for.
+            entries = [entry for entry in entries if expected in (entry.modality or ())]
+        else:
+            entries = [entry for entry in entries if getattr(entry, attribute) == expected]
 
     if global_config_dict.get(JSON_OUTPUT_KEY_NAME, False):
         print(json.dumps([_catalog_payload(entry) for entry in entries]))

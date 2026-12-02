@@ -15,17 +15,19 @@
 import asyncio
 import hashlib
 import json
+import logging
+import os
 import re
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, List, Optional
+from typing import Any, ClassVar, List, Literal, Optional
 from uuid import uuid4
 
 import aiohttp
 from fastapi import HTTPException, Request, Response
-from pydantic import ConfigDict, Field, JsonValue, ValidationError
+from pydantic import ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -33,6 +35,7 @@ from nemo_gym.agents import (
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -53,6 +56,9 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -86,6 +92,9 @@ from responses_api_agents.browsecomp_agent.sandbox import (
     BrowsecompSandboxSession,
     SandboxIsolationError,
 )
+
+
+LOG = logging.getLogger(__name__)
 
 
 # Connection retries for the sandboxed loop's model, tool and token-count calls. Gym's client waits 0.5 s between
@@ -178,6 +187,16 @@ _ANSWER_COMMIT_RE = re.compile(
 )
 
 
+# The failure kind of a row masked by ``mask_stop_reasons``: the rollout's own budget (steps, wall clock, context)
+# ended it, which a training framework can tell apart from an infrastructure failure by kind.
+STOP_REASON_FAILURE_KINDS = {
+    "max_steps": AGENT_LIMIT,
+    "timeout": AGENT_TIMEOUT,
+    "context_full": MODEL_CONTEXT_LIMIT,
+    "max_output_tokens": "browsecomp_agent:max_output_tokens",
+}
+
+
 class BrowsecompAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
@@ -193,6 +212,15 @@ class BrowsecompAgentConfig(BaseResponsesAPIAgentConfig):
     # stops, the response carries `timed_out`, and the harness scores the sample 0 without
     # a judge call. None keeps the loop bounded by max_steps only.
     rollout_timeout_s: Optional[float] = Field(default=None, ge=0)
+    # Legacy /run only. A rollout whose response ends with one of these `stop_reason` values comes back with
+    # mask_sample true and its reward kept, so a training framework leaves it out of the loss: for example a run
+    # cut by max_steps, rollout_timeout_s or a full context window, whose 0 says little about the answer. The row
+    # carries the stop's failure kind (STOP_REASON_FAILURE_KINDS) unless the resources server set one. Empty masks
+    # none.
+    mask_stop_reasons: list[Literal[*STOP_REASON_FAILURE_KINDS]] = Field(default_factory=list)
+    # Legacy /run only. When true, a rollout that ended in an agent error (scored 0 with `agent_error`, for example
+    # after /verify answered 5xx) comes back with mask_sample true instead of an unmasked 0.
+    mask_agent_errors: bool = False
     keep_rounds: int = 9999
     nudge_steps: bool = True
     max_context_tokens: int = 196608
@@ -221,6 +249,17 @@ class BrowsecompAgentConfig(BaseResponsesAPIAgentConfig):
     # result) before the reset fires; without progress the reset fires
     # immediately as before. (ported from the reference harness)
     progress: bool = False
+
+    @model_validator(mode="after")
+    def _masks_need_the_run_path(self) -> "BrowsecompAgentConfig":
+        if (self.mask_stop_reasons or self.mask_agent_errors) and not (
+            self.allow_host_execution and self.resources_server is not None
+        ):
+            raise ValueError(
+                "mask_stop_reasons and mask_agent_errors apply only to the legacy /run path, "
+                "which needs allow_host_execution: true and a resources_server"
+            )
+        return self
 
 
 class BrowsecompAgentRunRequest(BaseRunRequest):
@@ -367,12 +406,12 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             if not isinstance(state, BrowsecompSandboxSession):
                 raise TypeError("Expected BrowseComp agent session state")
             if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
-                raise HTTPException(409, "Agent sessions require the seeded attempt-qualified rollout path")
+                raise AgentSessionConflictError("Agent sessions require the seeded attempt-qualified rollout path")
             if state.task is None:
                 state.activation_request = body.model_copy(deep=True)
                 state.task = asyncio.create_task(self._sandbox_responses(request, body, state))
             elif body != state.activation_request:
-                raise HTTPException(409, "BrowseComp sessions support one activation; retry the same request")
+                raise AgentSessionConflictError("BrowseComp sessions support one activation; retry the same request")
             return (await asyncio.shield(state.task)).model_copy(deep=True)
         except Exception as e:
             print(f"[browsecomp][responses_exc] error_type={type(e).__name__} error={str(e)[:300]}", flush=True)
@@ -471,7 +510,16 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                     self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
                 )
                 # Retain ownership before start: failed file delivery can also fail its automatic stop.
+                started = time.monotonic()
                 await sandbox.start(SandboxSpec(**spec))
+                state.started_at = time.monotonic()
+                LOG.info(
+                    "[browsecomp][sandbox_start] role=agent session=%s provider=%s id=%s start_s=%.3f",
+                    body.agent_session_id,
+                    sandbox.provider_name,
+                    sandbox.sandbox_id,
+                    state.started_at - started,
+                )
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:
@@ -511,7 +559,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         """Count a session's prompt without copying the upstream API credential into its sandbox."""
         session_id = self._agent_session_id_from_request(request)
         if session_id is None:
-            raise HTTPException(409, "Token counting requires an active agent session")
+            raise AgentSessionConflictError("Token counting requires an active agent session")
         self._require_agent_session(session_id)
         if not self.config.save_model_call_using_vllm_tokenize_endpoint:
             raise HTTPException(422, "vLLM token counting is disabled")
@@ -660,6 +708,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         loop_started = time.monotonic() if started_at is None else started_at
         deadline = loop_started + self.config.rollout_timeout_s if self.config.rollout_timeout_s is not None else None
         timed_out = False
+        stop_reason = None  # why the loop ended: answered / max_steps / max_output_tokens / context_full / timeout
         model_response = None
 
         # --- Progress board state (ported from the reference harness) ---
@@ -892,6 +941,16 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             usage = accumulate_response_usage(usage, model_response.usage)
 
             if model_response.incomplete_details and model_response.incomplete_details.reason == "max_output_tokens":
+                # The cut is the model's own when it used the whole requested output budget. Otherwise the context
+                # window filled: the model server answers a context overflow with an empty, length-cut response.
+                # The model server echoes the budget it applied, which a training framework's per-call cap
+                # (`_ng_model_sampling`) can lower or set when the request has none.
+                output_budget = model_response.max_output_tokens or new_body.max_output_tokens
+                output_tokens = model_response.usage.output_tokens if model_response.usage else None
+                if output_budget and output_tokens is not None and output_tokens >= output_budget:
+                    stop_reason = "max_output_tokens"
+                else:
+                    stop_reason = "context_full"
                 break
 
             # --- If the model decided to answer (no tool calls), we are done ---
@@ -900,6 +959,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                 o for o in output if o.type == "message" and o.role == "assistant"
             ]
             if not all_fn_calls and all_output_messages:
+                stop_reason = "answered"
                 break
 
             # --- Execute tool calls ---
@@ -1111,6 +1171,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             # Check if max steps is not None and if we have exhausted it.
             if self.config.max_steps and step >= self.config.max_steps:
                 print(f"[browsecomp][max_steps][{qid}] step={step} max_steps={self.config.max_steps}", flush=True)
+                stop_reason = "max_steps"
                 break
 
         # --- Board-answer fallback (ported from an internal reference harness): if the run
@@ -1202,6 +1263,8 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         model_response.num_tool_calls = num_tool_calls
         model_response.pre_reset_warning_steps = pre_reset_warning_steps
         model_response.timed_out = timed_out
+        # For training-side filters and for `mask_stop_reasons` on `/run`.
+        model_response.stop_reason = "timeout" if timed_out else stop_reason
         if timed_out:
             model_response.status = "incomplete"
         return model_response
@@ -1211,8 +1274,10 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
 
         Answers 422 unless ``allow_host_execution`` is true and ``resources_server`` is set. Benchmark configs use
         agent sessions through ``single_agent_turn_legacy`` instead. An empty answer is retried up to
-        ``max_run_retries`` times, and a timed-out rollout scores 0 without the judge. Any error scores 0 with
-        ``agent_error``; an infrastructure error is also marked ``kill_shaped`` for resume.
+        ``max_run_retries`` times. A timed-out rollout is verified like any other, and the resources server scores it
+        0 without the judge; the verify also releases the session's tool sandbox and workspace, which this path never
+        closes. Any error scores 0 with ``agent_error``; an infrastructure error is also marked ``kill_shaped`` for
+        resume. ``mask_stop_reasons`` and ``mask_agent_errors`` set ``mask_sample`` on the returned row.
         """
         if not self.config.allow_host_execution or self.config.resources_server is None:
             raise HTTPException(
@@ -1284,19 +1349,8 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                     )
                     continue
 
-                if response_json.get("timed_out"):
-                    # Past rollout_timeout_s: wrong by construction, so the judge is not called.
-                    last_verify_response = BrowsecompAgentVerifyResponse.model_validate(
-                        body.model_dump()
-                        | {
-                            "response": response_json,
-                            "reward": 0.0,
-                            "num_tool_calls": response_json.get("num_tool_calls", 0),
-                            "reset_count": response_json.get("reset_count", 0),
-                        }
-                    )
-                    break
-
+                # A timed-out rollout goes to /verify too: the resources server scores it 0 without the judge
+                # (wrong by construction) and releases the session's tool sandbox and workspace.
                 verify_request = BrowsecompAgentVerifyRequest.model_validate(
                     body.model_dump() | {"response": response_json}
                 )
@@ -1315,9 +1369,17 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                 break
 
             if last_verify_response is not None:
+                stop_mask = {}
+                stop_reason = (last_response_json or {}).get("stop_reason")
+                if stop_reason is not None and stop_reason in self.config.mask_stop_reasons:
+                    stop_mask["mask_sample"] = True
+                    # A kind the resources server already set (an infrastructure failure) takes precedence.
+                    if getattr(last_verify_response, "failure_kind", None) is None:
+                        stop_mask["failure_kind"] = STOP_REASON_FAILURE_KINDS[stop_reason]
+                        stop_mask["failure_reason"] = f"the rollout stopped on {stop_reason}"
                 # Every row carries timed_out, so its mean is the share of samples stopped by the limit.
                 last_verify_response = last_verify_response.model_copy(
-                    update={"timed_out": int(bool((last_response_json or {}).get("timed_out")))}
+                    update={"timed_out": int(bool((last_response_json or {}).get("timed_out")))} | stop_mask
                 )
             reward = getattr(last_verify_response, "reward", None) if last_verify_response is not None else None
             outcome = "success" if (reward is not None and reward > 0) else "failure"
@@ -1357,14 +1419,16 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             # for legacy consumers.
             # Merged LAST so a stale sentinel echoed from `body` cannot shadow the fresh value.
             routing = {NG_NO_PERSIST_KEY: True, NG_FAILURE_CLASS_KEY: "kill_shaped"} if infra else {}
+            masked = {"mask_sample": True} if self.config.mask_agent_errors else {}
             return BrowsecompAgentVerifyResponse.model_validate(
                 body.model_dump()
                 | {
                     "response": last_response_json,
                     "reward": 0.0,
                     "agent_error": f"{type(e).__name__}: {str(e)[:300]}",
-                    "timed_out": 0,
+                    "timed_out": int(bool(last_response_json.get("timed_out"))),
                 }
+                | masked
                 | routing
             )
 
@@ -1519,8 +1583,20 @@ def _prompt_tokens_from_tokenize_response(tokenize_response: dict) -> int:
     raise KeyError(f"/tokenize response has neither 'count' nor 'tokens'; got keys: {sorted(tokenize_response)}")
 
 
+def _configure_logging() -> None:
+    """Show this server's INFO diagnostics (sandbox lifecycle, cache and phase lines) by default.
+
+    Root stays at WARNING: at INFO the HTTP client logs a line per call. NEMO_GYM_LOG_LEVEL overrides
+    the level of this server's own loggers, for example WARNING to silence the diagnostics."""
+    logging.basicConfig(level=logging.WARNING)
+    for logger_name in (__name__, "responses_api_agents.browsecomp_agent"):
+        logging.getLogger(logger_name).setLevel(os.environ.get("NEMO_GYM_LOG_LEVEL", "INFO").upper())
+
+
 if __name__ == "__main__":
+    _configure_logging()
     BrowsecompAgent.run_webserver()
 elif is_nemo_gym_fastapi_entrypoint(__file__):
     # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    _configure_logging()
     app = BrowsecompAgent.run_webserver()  # noqa: F401

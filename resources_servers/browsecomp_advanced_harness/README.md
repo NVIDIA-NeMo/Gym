@@ -89,12 +89,89 @@ unknown provider, or an unknown `sandbox_config` key refuses the seed with 422.
 configured, or permits the non-isolating `local` provider. It defaults to `false`; production and benchmark configs
 must provide an isolating provider. Configurations with `workspace: none` do not need a tool sandbox.
 
+## Search cache
+
+An optional flat-file cache stores raw search and browse responses so that repeated queries, for example the
+repeats of one task in a training run, skip the provider call. It is off unless `search_cache_dir` is set. Add these
+fields under the resources server's `resources_servers` block:
+
+```yaml
+search_cache_dir: /shared/browsecomp-cache   # unset or empty disables the cache; relative paths resolve
+                                             # against this server's directory
+search_cache_fuzzy_threshold: 0.9            # optional, (0, 1]: serve the closest cached search on an exact miss
+search_cache_read_only: false                # serve from a root you cannot write, without writing to it
+verbose_phase_log: false                     # log every cache get and put, not only the per-rollout totals
+```
+
+- **It changes what the agent retrieves.** Entries are shared across runs and across providers: an Exa entry
+  answers a Tavily run and is formatted as Exa output, without the deep-search `[Deep Answer]`, which only an Exa
+  run of the same search type sees. When both providers write one key, the Exa entry stays: a
+  Tavily write replaces it only when it is a browse page Exa cut at its character cap. Keep the cache off for
+  baselines and score comparisons.
+- **Fuzzy matching serves another query's results** when the two score above the threshold, for example a query
+  about 2018 answered with the cached results for 2019. Search only; browse always matches the URL exactly.
+- **Each hit is checked against the request.** The current run's excluded domains and `max_results` apply to every
+  hit. An Exa search entry answers only the same `exa_search_type`, and only a request that writes pages when it
+  holds page text; a Tavily run with `workspace: per_session` also skips an Exa entry without page text. A browse
+  page that Exa cut at a character budget smaller than this run's live call would keep is a miss: the per-URL
+  budget for Exa, `max_page_bytes` for a Tavily workspace, one character past the per-URL budget for inline
+  Tavily. An Exa page cached without its budget counts as cut at its own length.
+- **Writes are best-effort.** A failed write is logged as `[cache][put_error]` and counted in the `[cache]`
+  summary at `/verify`; the tool call still returns the provider's result. Startup refuses a writable cache on a root
+  this process cannot write, and a read-only cache on a root that does not exist.
+- **Diagnostics.** The server logs the `[cache]` line (this server process's running totals) and the
+  per-rollout `[browsecomp][phases]` line at `/verify`, plus sandbox start and stop lines, at INFO. With fuzzy
+  matching on, each search that the exact key does not answer also logs one `[cache][fuzzy]` line with the query,
+  even with `verbose_phase_log: false`. Their `rid=` is the resources session id.
+  `NEMO_GYM_LOG_LEVEL=WARNING` silences them.
+- **The cache grows without bound.** Nothing evicts entries; prune the directory between experiments as needed.
+- **Fuzzy index.** With fuzzy matching on, each process appends the queries it caches to its own shard under
+  `<root>/index/`. Merge the shards into the read-only SQLite FTS5 index offline, while no run writes to the root.
+  Run the builder with this server's venv, which has `rapidfuzz` (the root venv does not). `gym env start`
+  creates it at `resources_servers/browsecomp_advanced_harness/.venv` unless `uv_venv_dir` is set:
+
+  ```bash
+  resources_servers/browsecomp_advanced_harness/.venv/bin/python \
+    resources_servers/browsecomp_advanced_harness/build_cache_index.py /shared/browsecomp-cache
+  ```
+
+### Cache pack
+
+A cache of millions of entries is millions of small files. `build_cache_pack.py` packs the same entries into 512
+shard file pairs under `<root>/pack/`, on the same filesystem as the cache. Reads try the flat file first and use the
+pack only when the flat file does not exist. Writes still go to flat files.
+
+The server turns the pack on at startup when `<root>/pack/MANIFEST.json` exists, so restart running servers after
+`finalize`. If the manifest names a missing or wrong-size shard file, the server does not start. The server keeps two
+files open for each shard it reads, so a full pack needs 2 x 512 + 256 open files. At startup it raises the soft
+`ulimit -n` to fit, up to the hard limit, and does not start when the hard limit is too low. The startup line
+shows `pack=<generation>`, and the `[cache]` line adds pack hits and pack errors. Run the tool from the Gym root with
+this server's venv:
+
+```bash
+PY=resources_servers/browsecomp_advanced_harness/.venv/bin/python
+$PY -m resources_servers.browsecomp_advanced_harness.build_cache_pack build /shared/browsecomp-cache
+$PY -m resources_servers.browsecomp_advanced_harness.build_cache_pack verify /shared/browsecomp-cache
+$PY -m resources_servers.browsecomp_advanced_harness.build_cache_pack finalize /shared/browsecomp-cache
+```
+
+`build` stages each shard in `$TMPDIR/bcpack-<host>-<pid>/` (or `--tmp-dir`) and leaves it there if it fails. The
+pack needs about the compressed size of the cache, on top of the flat files.
+
+`candidates` lists the flat files that match their packed copy byte for byte. Run it only after `finalize` and a
+server restart. Right before you delete each file, make sure that it still has the listed size, mtime and sha256.
+
+To roll back, run `unpack`, which recreates the missing flat files. Then move `MANIFEST.json` aside and restart the
+servers. Rebuild a finalized pack between runs: stop the servers that read this root first, since they check the
+pack's file sizes only at startup. After deleting flat files, run `unpack` before you rebuild. `build` refuses a shard
+whose pack holds entries that have no flat file, because a rebuild from the flat files alone would drop them.
+
 ## Sessions
 
 Each rollout has its own session: the provider-call metrics that `/verify` reports and, with `workspace: per_session`, the disk workspace that `search` and `browse` write pages to and `bash_command` reads.
 
 - **Environment Server.** `/seed_session` takes a `ResourcesSeedSessionRequest` and keys the session by its `resources_session_id`. The seed is refused with 422 when `task_data` lacks the `question` and `ground_truth` that `/verify` needs, or, with a workspace, when the ID is not a plain directory name. `/close_session` removes the workspace and the metrics, and is idempotent. A close that cannot remove the workspace fails and keeps the session, so the caller can retry it. After a close, a seed for the same ID is refused with 409, and a tool call for it gets 404 (`session_lost`) instead of recreating the workspace. `/verify` of a closed session returns a masked sample (`reward: 0`, `mask_sample: true`, `failure_kind: session_lost`). The reward depends only on the response and the task, so the mask is kept on purpose: a closed session reads the same on every server under the resources session contract. `single_agent_turn` verifies before it closes, so only an out-of-order verify gets the mask.
-- **An agent's `/run`.** `/seed_session` takes the flat row and keys the session by the cookie. `/verify` releases the sandbox and removes the workspace, since this path sends no close. The sandbox starts with the first `bash_command`, not at the seed. A run whose agent never sends `/verify`, as `browsecomp_agent` does after a timeout or an aborted run, keeps its sandbox until the provider's `ttl_s` reclaims it or the server shuts down; Enroot ignores `ttl_s`. Sandboxed runs should use the Environment Server path, which always closes.
+- **An agent's `/run`.** `/seed_session` takes the flat row and keys the session by the cookie. `/verify` releases the sandbox and removes the workspace, since this path sends no close. The sandbox starts with the first `bash_command`, not at the seed. A run whose agent never sends `/verify`, as `browsecomp_agent` does after an aborted run, keeps its sandbox until the provider's `ttl_s` reclaims it or the server shuts down; Enroot ignores `ttl_s`. Sandboxed runs should use the Environment Server path, which always closes.
 
 `/close_session`, and `/verify` on the `/run` path, stop the owned sandbox before deleting its workspace and metrics.
 A failed stop leaves the session available for a retry. `/verify` of an episode session releases nothing,

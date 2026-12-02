@@ -18,21 +18,26 @@ from hydra.core.override_parser.overrides_parser import OverridesParser
 
 from nemo_gym.cli import eval as eval_cli
 from nemo_gym.cli import main as cli_main
+from nemo_gym.eval.recovery.decision import RecoveryAction
+from nemo_gym.eval.recovery.evidence import JUDGE_JOB_JOURNAL_NAME
 from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig
 from nemo_gym.orchestration.api import SubmitConfig
-from nemo_gym.orchestration.executors import slurm as sm
 from nemo_gym.orchestration.executors.connection import LocalConnection
-from nemo_gym.orchestration.executors.slurm import READER_SRUN_ENV, SlurmExecutor
-from nemo_gym.orchestration.executors.slurm_script import build_sbatch_script
+from nemo_gym.orchestration.executors.slurm import SlurmExecutor
+from nemo_gym.orchestration.executors.slurm import chain as slurm_chain
+from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
+from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
+from nemo_gym.orchestration.executors.slurm import scheduler as slurm_scheduler
+from nemo_gym.orchestration.executors.slurm.reader import READER_SRUN_ENV
+from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
 from nemo_gym.orchestration.jobs import MANIFEST_NAME, BenchmarkJob, SubmissionRecord
-from nemo_gym.orchestration.recovery import JUDGE_JOB_JOURNAL_NAME, RecoveryAction
 from nemo_gym.orchestration.submit import inspect_recovery, recover
 from nemo_gym.rollouts.rollout_collection import RolloutAggregationHelper
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from tests.unit_tests.eval.recovery.test_eval_recovery_gate import scored
 from tests.unit_tests.eval.test_reverify_saved_results import verifier as verifier  # noqa: F401 - fixture
 from tests.unit_tests.eval.test_reverify_saved_results import verify_transport_masked
-from tests.unit_tests.orchestration.test_eval_recovery_gate import scored
 from tests.unit_tests.orchestration.test_eval_resubmit import _handle
 from tests.unit_tests.orchestration.test_eval_resubmit import (
     _local_index as _local_index,  # noqa: F401 - autouse fixture
@@ -40,7 +45,12 @@ from tests.unit_tests.orchestration.test_eval_resubmit import (
 
 
 def _model_served_run(
-    tmp_path: Path, *, cpu_pool: bool = False, judge_pool: str | None = None, run: dict | None = None
+    tmp_path: Path,
+    *,
+    cpu_pool: bool = False,
+    judge_pool: str | None = None,
+    run: dict | None = None,
+    prepare: dict | None = None,
 ) -> Path:
     """A submitted run with a vLLM policy on a GPU pool, whose managed Store holds one scored row and one result
     masked by a verify call lost in transport, with its chain accounting complete. With ``judge_pool`` it also serves
@@ -78,6 +88,7 @@ def _model_served_run(
                 "gym_install": {"ref": "a" * 40},
                 "benchmarks": {
                     "bench": {
+                        "prepare": prepare or {},
                         "run": {"config_paths": ["fixture.yaml"], **(run or {})},
                         "resumable": {"max_retries": 3, "max_walltime": "16:00:00"},
                     }
@@ -154,7 +165,9 @@ def judge_slurm_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (bins / stub).chmod(0o755)
     monkeypatch.setenv("PATH", f"{bins}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv(READER_SRUN_ENV, raising=False)
-    monkeypatch.setattr(sm, "installed_gym_commit", lambda: "a" * 40)
+    monkeypatch.setattr(slurm_chain, "installed_gym_commit", lambda: "a" * 40)
+    monkeypatch.setattr(slurm_judge_job, "installed_gym_commit", lambda: "a" * 40)
+    monkeypatch.setattr(slurm_executor, "installed_gym_commit", lambda: "a" * 40)
     return bins
 
 
@@ -256,7 +269,7 @@ def test_recover_queues_a_judge_only_job_on_the_cpu_partition_for_a_model_served
     record = SubmissionRecord.load(json.loads((job_dir.parent / MANIFEST_NAME).read_text()))
     assert record.benchmark_job("bench").job_id == "4242"
     assert "--no-requeue" in (judge_slurm_bin / "sbatch_args").read_text()
-    assert not (job_dir / sm._RESUBMIT_LOCK).exists()
+    assert not (job_dir / slurm_scheduler._RESUBMIT_LOCK).exists()
 
 
 def test_a_served_judge_the_scheduler_refuses_is_not_offered_the_cpu_placement_options(
@@ -502,6 +515,16 @@ def test_the_judge_only_job_does_not_inherit_the_collection_limit(tmp_path, judg
     assert _queued_reverify_config(_queued_script(job_dir)).limit is None
 
 
+def test_the_judge_only_job_prepares_the_benchmark_data_before_it_reverifies(tmp_path, judge_slurm_bin) -> None:
+    # A resources server can read a prepared file when it starts, so the job prepares as the run did.
+    job_dir = _model_served_run(tmp_path, prepare={"config_paths": ["fixture.yaml"]})
+    out = recover(*_handle(job_dir), judge_partition="cpu")
+
+    assert out.dispatched == "reverify", out.decision.reason
+    script = _queued_script(job_dir)
+    assert script.index("gym eval prepare") < script.index("gym eval reverify")
+
+
 @pytest.mark.parametrize("render", ["judge-only job", "judge-only job on a saved CPU pool", "the run's own job"])
 def test_every_gym_command_a_rendered_script_runs_parses_with_the_real_cli(
     tmp_path, judge_slurm_bin, render: str
@@ -535,7 +558,9 @@ def test_an_old_pin_model_served_run_is_rejudged_headless_on_the_installed_revis
 ) -> None:
     """No flags: the plan is made on the installed Gym and its judge-only job runs there, journaled as a repin."""
     monkeypatch.setenv("NEMO_GYM_SUBMIT_NO_REF_CHECK", "true")
-    monkeypatch.setattr(sm, "installed_gym_commit", lambda: "b" * 40)
+    monkeypatch.setattr(slurm_chain, "installed_gym_commit", lambda: "b" * 40)
+    monkeypatch.setattr(slurm_judge_job, "installed_gym_commit", lambda: "b" * 40)
+    monkeypatch.setattr(slurm_executor, "installed_gym_commit", lambda: "b" * 40)
     job_dir = _model_served_run(tmp_path)
 
     out = recover(*_handle(job_dir), judge_partition="cpu")
@@ -682,7 +707,7 @@ def test_a_job_that_appears_between_inspection_and_dispatch_is_waited_for_not_ca
     ],
 )
 def test_a_missing_or_unknown_job_acknowledgement_stays_uncertain(diagnostic) -> None:
-    from nemo_gym.orchestration.executors.judge_profile import placement_refusal
+    from nemo_gym.orchestration.executors.slurm.judge_profile import placement_refusal
 
     assert placement_refusal(diagnostic, served=False) == "other"
     assert placement_refusal(diagnostic, served=True) == "other"

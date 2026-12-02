@@ -213,6 +213,47 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   transcript. Without capture, thinking stays folded and unmatched tool calls remain omitted, unless
   `fold_thinking: false` selects the capture-style transcript.
 - `turns_used` counts assistant messages, not tool calls.
+- Token usage covers every model call the CLI made, its subagents' included. Input counts the
+  prompt cache's reads and writes, and `cached_tokens` is the cache reads, or null when no cache
+  count was reported; `reasoning_tokens` is null, since Anthropic reports none. A run that ends on
+  its own takes it from the result event's `modelUsage` (its `usage` covers the main conversation
+  only). A run cut off at the timeout has no result event; it counts each call once by message id,
+  from Claude Code's session transcripts and its stream: a call that finished counts its final
+  usage, and a call cut off in flight counts the input it was sent with but no output, which is
+  reported only when a call ends. A call cut off before Claude Code recorded it, seconds after it
+  started, is in neither and is not counted. Context compaction is missing, since Claude Code leaves
+  it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
+  long run's input).
+- With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
+  captured calls that their observations name. These are the calls of the assistant records and the
+  summary calls of the compactions: the call whose answer is the persisted summary, and the requests
+  for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
+  compactions too. The usage stays Claude Code's own count, and the observations hold the gap
+  `model_usage_reconciliation_unavailable`, in five cases. A completed compaction has no captured
+  summary call. A call that an invocation names is not captured exactly once. The capture holds a
+  request for a summary that used tokens, that no invocation names and that states the session of
+  one of the activation's invocations, or no session. The invocations name no call. A named call
+  lacks a token count. A request for a summary used tokens where it was answered. A request that was
+  not answered is taken to have used tokens too where the model server began an answer with a
+  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
+  without its last event, raised or was cancelled. A refused request does not leave the usage
+  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
+  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  one whose answer Claude Code did not use only where the run has one invocation, that invocation
+  has a compaction, and the request states the invocation's session in `metadata.user_id`. The
+  requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
+  not answered and that used tokens. It arises with a request that states such a session in a run
+  with several invocations, such as a run with a subagent, and in a run that states no compaction.
+  It also arises with a request that states no session, which can be a request of this activation or
+  of another one, because the capture of a rollout holds the calls of every activation. A request
+  that states the session of another activation does not leave the usage unreconciled.
+- Through a Gym model server, the Anthropic Messages responses carry the cache reads in
+  `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
+  final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
+  the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
+  about 1 call in 135, or 0.7% extra input.
 - Runs set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so Bash has no `run_in_background` option and every
   command runs in the foreground under the Bash tool's timeout. The CLI waits for background tasks before it
   exits, so a backgrounded command would hold the run open after the final answer.
@@ -375,5 +416,8 @@ container runs it, for benchmarks that grade such a harness.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
   system-dependency step for its claude-code agent: curl, bash, nodejs, npm and procps, each installed with
   the first package manager found (apt-get, dnf, yum, apk) when its commands are missing. Agents under
-  Harbor therefore have `node`, `npm`, `ps` and `pkill` even where the task image lacks them. A failed
-  install is logged and Claude Code runs anyway (`system_dependencies_timeout_seconds`, default 1800).
+  Harbor therefore have `node`, `npm`, `ps` and `pkill` even where the task image lacks them. As in
+  Harbor, a failed install (a nonzero package-manager exit, or the step's time limit,
+  `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
+  than graded without those tools. With no supported package manager, Harbor only warns, and so does this
+  step.

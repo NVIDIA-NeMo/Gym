@@ -37,10 +37,12 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    REQUEST_GZIP_SCRIPT,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
@@ -105,8 +107,9 @@ _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
 _DEFAULT_PROVIDER_COMPAT = {"supportsDeveloperRole": False, "supportsReasoningEffort": False}
 # Environment the sandbox adapter sets itself; sandbox_env may not replace it.
 _MANAGED_SANDBOX_ENV = frozenset({"PI_CODING_AGENT_DIR"})
-# Transient model-endpoint failures in Pi's terminal error message (after Pi's own retries), as
-# Pi's retry classifier names them: such a run is retried, never graded.
+# Transient model-endpoint failures in Pi's report of its last model call's error (after Pi's own retries), as
+# Pi's retry classifier names them: such a run is retried, never graded. Matched against the provider's message
+# only, never against the adapter's own process-exit text.
 _MODEL_ENDPOINT_ERROR = re.compile(
     r"\b(429|500|502|503|504|524)\b|overloaded|rate.?limit|too many requests|service.?unavailable|"
     r"server.?error|internal.?error|provider.?returned.?error|network.?error|connection.?(error|refused|"
@@ -118,7 +121,7 @@ _LIVENESS_TIMEOUT_S = 60.0
 
 
 def _reported_model_error(assistant: Mapping[str, Any], cleanup: Mapping[str, Any], *, will_retry: bool) -> bool:
-    """Recognize Pi 0.80.2's final agent_end error report without hiding worker or cleanup failures."""
+    """Recognize the pinned Pi's final agent_end error report without hiding worker or cleanup failures."""
     return (
         cleanup["return_code"] == 0
         and not cleanup["timed_out"]
@@ -160,9 +163,9 @@ def _was_still_working(events: list[tuple[float, dict[str, Any]]]) -> bool:
     A finish tool call that succeeded is a submission; gym_mcp.mjs marks only those results terminal. Pi reports each
     call's result when the call ends, but the turn's tool results only after all of the turn's calls end, so a finish
     call batched with a slower tool shows only in the former. A run whose last reply stopped (`stop` or `length`)
-    without a tool call has ended, and the deadline then cut only Pi's compaction call after the run, unless the reply
-    was an empty `length` reply that Pi counts as a context overflow: Pi compacts to retry it (Pi 0.80.2 then exits
-    with code 1, a failure).
+    without a tool call has ended, and the deadline then cut only Pi's compaction call after the run, unless Pi
+    compacts to retry the `length` reply, as it may for a reply it counts as a context overflow or one cut below the
+    output cap.
     """
     if any(
         event.get("type") == "tool_execution_end"
@@ -184,9 +187,9 @@ def _was_still_working(events: list[tuple[float, dict[str, Any]]]) -> bool:
     last = events[replies[-1]][1]["message"]
     # Pi keeps a provider's `stop` for a reply with tool calls, and then runs them.
     called_tools = any(isinstance(part, dict) and part.get("type") == "toolCall" for part in last.get("content") or [])
-    # pi-ai also counts an empty `length` reply at a full context as an overflow, and Pi compacts to retry it (Pi
-    # 0.80.2 then exits with code 1, a failure). Pi never retries a `stop` reply, so its compaction for an overflow
-    # after one runs after the run has ended.
+    # Pi recovers a `length` reply it counts as a context overflow, or one cut below the output cap, by compacting
+    # (reason `overflow`) and retrying it. Pi never retries a `stop` reply, so its compaction for an overflow after
+    # one runs after the run has ended.
     recovering = last.get("stopReason") == "length" and any(
         event.get("type") == "compaction_start" and event.get("reason") == "overflow"
         for _, event in events[replies[-1] + 1 :]
@@ -672,6 +675,7 @@ class PiMCPServerConfig(BaseModel):
 
 
 class PiAgentConfig(BaseResponsesAPIAgentConfig):
+    gzip_requests_enabled: bool = False
     # Only the direct /run compatibility path calls Resources. Sandbox sessions
     # receive SandboxAccess from EnvironmentServer instead.
     resources_server: Optional[ResourcesServerRef] = None
@@ -772,9 +776,9 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: return a failed run (nonzero or signalled exit, a terminal error, no terminal
     # assistant result) as a gradable `failed` response, as Harbor grades after any agent exit, when
     # the supervisor confirmed cleanup, the runner started Pi, any granted Gym MCP tools loaded, Pi
-    # ended at least one assistant turn, the terminal error is not a transient model-endpoint failure,
-    # and the sandbox still runs and answers a command. A model error Pi reported itself keeps its classified cause for the outcome policy
-    # instead. Anything else stays an execution error.
+    # ended at least one assistant turn, Pi's error for its last model call (if any) is not a transient
+    # model-endpoint failure, and the sandbox still runs and answers a command. A model error Pi reported
+    # itself keeps its classified cause for the outcome policy instead. Anything else stays an execution error.
     verify_after_agent_error: bool = False
 
     @field_validator("sandbox_env", mode="before")
@@ -834,14 +838,18 @@ class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read Pi 0.80.2's terminal assistant error; tested on that pinned version."""
+        """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
+
+        tests/test_outcome.py and the pinned-Pi tests in test_sandbox.py check these against the pinned Pi.
+        """
         if native_result.get("stopReason") != "error":
             return AgentOutcome(failure_kind="unknown")
         message = str(native_result.get("errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
         if match:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=int(match[1]))
-        if message in {"Connection error.", "Connection error", "fetch failed", "Request timed out."}:
+        # Pi appends the underlying cause, as in `Connection error.: connect ECONNREFUSED 127.0.0.1:8000`.
+        if re.match(r"(?:Connection error\.?|fetch failed|Request timed out\.)(?::\s|$)", message):
             return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         return AgentOutcome(failure_kind="unknown")
 
@@ -892,7 +900,7 @@ class PiAgent(SimpleResponsesAPIAgent):
         if self.config.model_server is None:
             raise HTTPException(422, "Pi requires a sandbox-reachable Gym model_server")
         if not self.config.pi_version or not re.fullmatch(r"\d+\.\d+\.\d+", self.config.pi_version):
-            raise HTTPException(422, "Pi requires an exact pi_version, for example 0.80.2")
+            raise HTTPException(422, "Pi requires an exact pi_version, for example 1.5.2")
         if self.config.command != "pi" or self.config.extra_args or self.config.env:
             raise HTTPException(422, "Pi does not support command, extra_args, or env overrides")
 
@@ -956,9 +964,10 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
             if self.config.sandbox_runtime_dir:
+                # Pi's entry script enables Node's compile cache, which would leave files in the task's /tmp.
                 checked = await sandbox.exec(
-                    f"{shlex.quote(runtime + '/node/bin/node')} "
-                    f"{shlex.quote(runtime + '/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js')} --version",
+                    f"NODE_DISABLE_COMPILE_CACHE=1 {shlex.quote(runtime + '/node/bin/node')} "
+                    f"{shlex.quote(runtime + '/pi/node_modules/.bin/pi')} --version",
                     cwd=workdir,
                     timeout_s=self.config.sandbox_install_timeout_seconds,
                 )
@@ -1004,6 +1013,9 @@ class PiAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
+
+    def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        return state.session if isinstance(state, PiSandboxSession) else None
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         """Stop Pi-owned work before verification, retaining the borrowed sandbox."""
@@ -1109,6 +1121,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             extensions.append("prompt-cache-key.mjs")
         if self.config.log_requests:
             extensions.append("request-log.mjs")
+        if self.config.gzip_requests_enabled:
+            extensions.append("request_gzip_extension.mjs")
         return extensions
 
     def _sandbox_payload(
@@ -1118,7 +1132,7 @@ class PiAgent(SimpleResponsesAPIAgent):
         directory = state.session.session_dir
         command = [
             f"{state.runtime}/node/bin/node",
-            f"{state.runtime}/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+            f"{state.runtime}/pi/node_modules/.bin/pi",
             "--print",
             "--mode",
             "json",
@@ -1144,6 +1158,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             "PI_CODING_AGENT_DIR": f"{directory}/home/.pi/agent",
             "PI_SKIP_VERSION_CHECK": "1",
             "PI_TELEMETRY": "0",
+            # Pi's entry script enables Node's compile cache, which would leave files in the task's /tmp.
+            "NODE_DISABLE_COMPILE_CACHE": "1",
             "NEMO_GYM_PI_BASH_TIMEOUT": str(self.config.sandbox_bash_timeout_seconds),
         }
         if "gym_mcp.mjs" in extensions:
@@ -1164,15 +1180,23 @@ class PiAgent(SimpleResponsesAPIAgent):
         }
 
     async def _gradable_agent_error(
-        self, state: PiSandboxSession, error: str, *, cleanup: Any, mcp_failed: bool, answered: bool
+        self,
+        state: PiSandboxSession,
+        error: str,
+        *,
+        cleanup: Any,
+        mcp_failed: bool,
+        answered: bool,
+        provider_error: Optional[str],
     ) -> Optional[str]:
         """Describe a failed Pi run that Resources can still grade, or return None.
 
         The supervisor's confirmed cleanup means Pi ended and nothing it started still runs. A setup
         failure (the runner did not start Pi, Gym's MCP tools did not load, or Pi ended before its first
-        assistant turn, ``answered``, short of its time limit), a transient model-endpoint failure, or a
-        sandbox that no longer runs or answers keeps the run an execution error, so the episode is retried
-        rather than graded.
+        assistant turn, ``answered``, short of its time limit), a transient model-endpoint failure in
+        ``provider_error`` (Pi's message for its last model call's error, even when a process exit replaced it
+        in ``error``), or a sandbox that no longer runs or answers keeps the run an execution error, so the
+        episode is retried rather than graded.
         """
         if cleanup is None or cleanup["error"]:
             return None
@@ -1186,7 +1210,7 @@ class PiAgent(SimpleResponsesAPIAgent):
         ):
             LOG.warning("Pi failed in setup; not grading it: %s", detail)
             return None
-        if _MODEL_ENDPOINT_ERROR.search(error):
+        if provider_error and _MODEL_ENDPOINT_ERROR.search(provider_error):
             LOG.warning("Pi failed on a model endpoint error; not grading it: %s", detail)
             return None
         sandbox = state.session.sandbox
@@ -1243,6 +1267,8 @@ class PiAgent(SimpleResponsesAPIAgent):
         extensions = self._sandbox_extensions(mcp=bool(mcp_servers))
         for extension in extensions:
             files[extension] = Path(__file__).with_name(extension)
+        if self.config.gzip_requests_enabled:
+            files["request_gzip.mjs"] = REQUEST_GZIP_SCRIPT
         payload = self._sandbox_payload(state, prompt=prompt, system=system, extensions=extensions)
         # Pi attaches `@file` arguments, media included, to the prompt it reads from stdin.
         # The paths depend only on the content, so the same task gives Pi the same prompt in every sandbox.
@@ -1323,8 +1349,8 @@ class PiAgent(SimpleResponsesAPIAgent):
                 compaction_started = True
             elif event.get("type") == "compaction_end":
                 # Pi recovers from an overflow by compacting, then retrying. A compaction that started and failed (a 503,
-                # a dropped connection) ends the run with no retry. Pi's verdict that the retry overflowed again comes
-                # with no start.
+                # a dropped connection), after Pi's own retries of the compaction call, ends the run without retrying
+                # the overflowed call. Pi's verdict that the retry overflowed again comes with no start.
                 failure = event.get("errorMessage")
                 if compaction_started and event.get("reason") == "overflow" and isinstance(failure, str):
                     recovery_error = failure
@@ -1366,12 +1392,17 @@ class PiAgent(SimpleResponsesAPIAgent):
         assert cleanup is not None
         model_limit = bool(stop_reasons and stop_reasons[-1] == "error" and context_overflow)
         compaction_failure = None
-        if recovery_error and stop_reasons and stop_reasons[-1] == "error":
+        if recovery_error and stop_reasons and stop_reasons[-1] in ("error", "length"):
             # Pi's overflow recovery failed on its compaction call, so the failed call was never retried, even when
-            # Gym does not count its error as an overflow. Pi wraps the compaction call's error in its own message,
-            # which classify_outcome leaves unknown: retryable by default, even if that call hit the context limit.
+            # Gym does not count its error as an overflow. Pi also recovers a `length` reply cut below the output cap
+            # this way, so that reply is not the run's result either. Pi wraps the compaction call's error in its own
+            # message, which classify_outcome leaves unknown: retryable by default, even if that call hit the context
+            # limit.
             model_limit, terminal_error = False, recovery_error
             compaction_failure = {"stopReason": "error", "errorMessage": recovery_error}
+        # Pi's report of how its last model call failed, kept apart from the process exit that may take its place in
+        # the error below (Pi exiting nonzero before its retry of a 503): the endpoint check reads this report only.
+        provider_error = terminal_error if stop_reasons and stop_reasons[-1] == "error" and not model_limit else None
         terminal = next((event for _, event in reversed(events) if event.get("type") == "agent_end"), {})
         retrying = terminal.get("willRetry") is True
         if model_limit or (stop_reasons and stop_reasons[-1] == "aborted") or (cleanup["timed_out"] and retrying):
@@ -1401,7 +1432,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         if cleanup["timed_out"] and not stop_reasons and cleanup["error"] is None:
             execution_error = None
         error = execution_error or terminal_error
-        assistant = next((m for m in reversed(terminal.get("messages") or []) if m.get("role") == "assistant"), {})
+        # Classify a failed compaction call, not the overflow or cut-off reply it was recovering from.
+        assistant = compaction_failure or next(
+            (m for m in reversed(terminal.get("messages") or []) if m.get("role") == "assistant"), {}
+        )
         reported_error = (
             bool(error) and not execution_error and _reported_model_error(assistant, cleanup, will_retry=retrying)
         )
@@ -1409,7 +1443,12 @@ class PiAgent(SimpleResponsesAPIAgent):
         # A failure Pi reported from the model endpoint is classified below, not graded here.
         if error and not reported_error and self.config.verify_after_agent_error:
             graded_error = await self._gradable_agent_error(
-                state, error, cleanup=cleanup, mcp_failed=mcp_failed, answered=bool(stop_reasons)
+                state,
+                error,
+                cleanup=cleanup,
+                mcp_failed=mcp_failed,
+                answered=bool(stop_reasons),
+                provider_error=provider_error,
             )
             if graded_error is not None:
                 error = None
@@ -1448,8 +1487,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted.
-                **({"stop_reason": "wall_time"} if cleanup["timed_out"] and _was_still_working(events) else {}),
+                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
+                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                **(
+                    {"stop_reason": "wall_time"}
+                    if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
+                    else {}
+                ),
             },
         )
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1470,10 +1514,13 @@ class PiAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source="pi", gaps=[ObservationGap(code="observation_parse_failed")]
             )
-        if graded_error is not None or (incomplete and not error):
+        # The invocation record takes the response's status where Pi's last stop reason does not decide it: a graded
+        # agent error, a failed recovery of an overflowed or cut-off reply (Pi's events still end on that reply), and
+        # a limit stop.
+        if graded_error is not None or compaction_failure is not None or (incomplete and not error):
             for record in state.observations.records:
                 if isinstance(record, AgentInvocation):
-                    record.status = status if graded_error is not None else "incomplete"
+                    record.status = status
         if runtime is None:
             state.observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
         if cleanup["return_code"] is None:
@@ -1489,10 +1536,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             )
         if error:
             if reported_error:
-                # Classify a failed compaction call, not the overflow it was recovering from.
-                return self.report_outcome(response, compaction_failure or assistant)
+                return self.report_outcome(response, assistant)
             raise RuntimeError(f"Pi agent failed: {error}")
-        return response
+        return self.report_rollout_stop(response, state.session)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
@@ -1568,7 +1614,11 @@ class PiAgent(SimpleResponsesAPIAgent):
         # Local callers still get automatic installation. Sandbox sessions never
         # enter this path, so their host does not need Pi, Node, or npm.
         if self._local_setup_task is None:
-            self._local_setup_task = asyncio.create_task(asyncio.to_thread(ensure_pi, self.config.pi_version))
+            # The version check runs the launcher and environment overrides that the run below uses.
+            overrides = {key: value for key, value in self.config.env.items() if value}
+            self._local_setup_task = asyncio.create_task(
+                asyncio.to_thread(ensure_pi, self.config.pi_version, command=self.config.command_parts, env=overrides)
+            )
         setup_task = self._local_setup_task
         try:
             # Share one installation across concurrent local calls. Cancelling
@@ -1659,6 +1709,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         rollout_id: Optional[str] = None,
         collect_observations: bool = True,
     ) -> AgentEpisode:
+        if self.config.gzip_requests_enabled:
+            raise HTTPException(
+                422, "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1749,9 +1803,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             assert isinstance(state, PiSandboxSession)
             rollout_id = request.path_params.get("rollout_id")
             if state.request.episode_id.capture_key != rollout_id:
-                raise HTTPException(409, "Pi activation does not match the seeded session and rollout route")
+                raise AgentSessionConflictError("Pi activation does not match the seeded session and rollout route")
             if state.session.closing:
-                raise HTTPException(409, "Pi session is closing")
+                raise AgentSessionConflictError("Pi session is closing")
             if state.task is None:
                 # Validate and decode only for a new activation: a retry is compared with the stored request, so
                 # its media are never decoded again. Bind the request before the first await so retries join one
@@ -1763,7 +1817,7 @@ class PiAgent(SimpleResponsesAPIAgent):
                     self._sandbox_response(state, validated, prompt=prompt, system=system, media=media)
                 )
             elif body != state.activation_request:
-                raise HTTPException(409, "Pi sandbox sessions support one activation; retry the same request")
+                raise AgentSessionConflictError("Pi sandbox sessions support one activation; retry the same request")
             # Session close owns cancellation. Losing an HTTP waiter must not stop the harness.
             return (await asyncio.shield(state.task)).model_copy(deep=True)
         # AnySWE, AnyTerminal and HarnessAgent pass generic Responses fields here.
@@ -1784,7 +1838,11 @@ class PiAgent(SimpleResponsesAPIAgent):
 
     async def run(self, request: Request, body: PiAgentRunRequest) -> PiAgentVerifyResponse:
         if self._agent_session_id_from_request(request) is not None:
-            raise HTTPException(409, "Pi sessions require EnvironmentServer /run")
+            raise AgentSessionConflictError("Pi sessions require EnvironmentServer /run")
+        if self.config.gzip_requests_enabled:
+            raise HTTPException(
+                422, "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
         if self.config.resources_server is None:
             raise HTTPException(
                 422, "Pi /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
