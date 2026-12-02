@@ -18,6 +18,7 @@ then resolves its external volumes through that provider's own mapping
 """
 
 import asyncio
+import ipaddress
 import logging
 import re
 import shlex
@@ -612,6 +613,18 @@ class AsyncSandboxCompose:
                     raise ValueError(f"Service {name!r} would run as sidecar {sidecar!r}, the name of {taken_by}")
                 sidecar_owners[sidecar] = name
 
+            # Some providers mount one hosts file in all containers of a sandbox.
+            # Refuse conflicting entries before creating the group.
+            shared_hosts = {}
+            for name, hosts in self._visible_hosts(dict.fromkeys(self._plans, "127.0.0.1")).items():
+                if (self.document["services"][name].get("x-sandbox") or {}).get("hosts") == []:
+                    continue
+                for host, address in hosts.items():
+                    ip = ipaddress.ip_address(address)
+                    previous = shared_hosts.setdefault(host.lower(), ip)
+                    if previous != ip:
+                        raise ValueError(f"Conflicting addresses for shared hostname {host!r}: {previous} and {ip}")
+
     @property
     def _volume_helper(self) -> AsyncSandbox | None:
         """The shared-storage init helper on the collection's provider (one per provider that mounts volumes)."""
@@ -1052,7 +1065,10 @@ class AsyncSandboxCompose:
             }
             if container is None:
                 # The sidecars the primary's own spec declared stay reachable through `sidecar(name)`.
-                descriptor["sidecars"] = [{"name": s.name, "image": s.image} for s in primary_spec.sidecars]
+                descriptor["sidecars"] = [
+                    {"name": sidecar.name, "image": sidecar.image, "ports": list(sidecar.ports)}
+                    for sidecar in primary_spec.sidecars
+                ]
             self.services[name] = await AsyncSandbox.connect(descriptor, provider=self.provider, owns_provider=False)
             if container is not None:
                 # The primary's files were delivered when the sandbox was created.

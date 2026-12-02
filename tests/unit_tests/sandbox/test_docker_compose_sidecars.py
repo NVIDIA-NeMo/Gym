@@ -149,6 +149,20 @@ async def test_sidecar_services_cannot_declare_the_same_port():
     assert provider.created == []
 
 
+async def test_sidecar_services_reject_conflicting_addresses_in_the_shared_hosts_file():
+    provider = SidecarProvider()
+    document = {
+        "services": {
+            "web": {"image": "web", "extra_hosts": {"API": "192.0.2.1"}},
+            "db": {"image": "db", "extra_hosts": {"api": "192.0.2.2"}},
+        }
+    }
+    group = make_compose(provider, document, default_command=["sleep", "1"])
+    with pytest.raises(ValueError, match="Conflicting addresses for shared hostname"):
+        await group.start()
+    assert provider.created == []
+
+
 async def test_sidecar_services_cannot_run_on_another_provider():
     provider = SidecarProvider()
     group = make_compose(
@@ -320,12 +334,15 @@ async def test_sidecar_collection_reconnects_each_service_to_its_container(tmp_p
             "db": {"image": "db", "command": ["sleep", "1"]},
         }
     }
-    async with make_compose(provider, document, poll_interval_s=0.01) as group:
+    specs = {"main": SandboxSpec(sidecars=[{"name": "tools", "image": "tools", "ports": [8080]}])}
+    async with make_compose(provider, document, service_specs=specs, poll_interval_s=0.01) as group:
+        assert group.services["main"].sidecar("tools").url() == "http://127.0.0.1:8080"
         descriptor = json.loads(json.dumps(await group.serialize()))
         assert descriptor["services"]["db"]["container"] == "db"
         assert descriptor["services"]["main"]["container"] == ""
 
         connected = await AsyncSandboxCompose.connect(descriptor, provider=provider)
+        assert connected.services["main"].sidecar("tools").url() == "http://127.0.0.1:8080"
         marker = tmp_path / "marker"
         await connected.services["db"].exec(f"touch {marker}")
         assert marker.exists()
