@@ -305,7 +305,15 @@ def close_body(session_id):
 def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeout_seconds, token_capture):
     agent, sandbox = setup
     agent.config.model_timeout_seconds = model_timeout_seconds
-    agent.server_client.global_config_dict["token_id_capture"] = {"enabled": token_capture, "all_agents": True}
+    agent.server_client.global_config_dict["token_id_capture"] = {
+        "enabled": token_capture,
+        "all_agents": True,
+        **(
+            {"parent_resolution": "source_history", "external_staging": True, "rebuild_response": False}
+            if token_capture
+            else {}
+        ),
+    }
     capture_suffix = "/training-token-capture" if token_capture else ""
     with patch.object(agent, "_run_openclaw", AsyncMock(side_effect=AssertionError("host OpenClaw must not run"))):
         with TestClient(agent.setup_webserver()) as client:

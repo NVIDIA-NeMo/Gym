@@ -12,7 +12,11 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
-from responses_api_agents.openclaw_agent.app import parse_openclaw_session
+from responses_api_agents.openclaw_agent.app import (
+    _retained_model_response_id,
+    parse_openclaw_session,
+    parse_openclaw_session_events,
+)
 from responses_api_agents.openclaw_agent.setup_openclaw import DEFAULT_OPENCLAW_VERSION
 from responses_api_agents.openclaw_agent.tests.test_provider_plugin import PLUGIN
 
@@ -241,6 +245,12 @@ async def _run_pinned_cli(tmp_path: Path, *, plugin: Path, workspace: Path) -> l
         )
         transcript = destination / "main/sessions/replay-regression.jsonl"
         items = parse_openclaw_session(transcript.read_text())
+        assert (
+            _retained_model_response_id(
+                parse_openclaw_session_events(transcript.read_text()), items, include_reasoning=False
+            )
+            == "chatcmpl-replay-3"
+        )
         assert [item.name for item in items if item.type == "function_call"] == ["exec"] * 3
         assert [item.output for item in items if item.type == "function_call_output"] == [
             f"replay-evidence-{index}" for index in range(3)
