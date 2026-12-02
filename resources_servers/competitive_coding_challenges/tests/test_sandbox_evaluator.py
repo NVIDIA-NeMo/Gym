@@ -30,7 +30,7 @@ import pytest
 import yaml
 
 from nemo_gym.core import VERIFIER_ERROR
-from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox import CPU_CAP_ENV_VARS, AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec
 from nemo_gym.sandbox.providers import create_provider
 from nemo_gym.server_runtime import OwnedSandboxes, borrow
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
@@ -192,6 +192,8 @@ class TestLentSandbox:
             "config": _EVALUATOR_CONFIG,
             # Every runner in the group locks it, so grades in one group never overlap.
             "lock_path": f"{DEFAULT_WORK_DIR}/.grade.lock",
+            # The runner sets these from the group's own CPUs.
+            "cpu_cap_env_vars": list(CPU_CAP_ENV_VARS),
         }
         command, timeout_s = provider.execs[-1]
         # The runner runs in the grade's own directory, with the image's python, under the server's deadline.
@@ -200,7 +202,9 @@ class TestLentSandbox:
         # The grade started nothing and stopped nothing: the group is its owner's.
         assert len(provider.specs) == 1 and provider.closed == 0
 
-    async def test_the_runner_gets_the_environment_a_fresh_sandbox_starts_with(self) -> None:
+    async def test_the_runner_gets_the_configured_env_but_no_thread_caps_from_this_servers_cpus(self) -> None:
+        """A lent group's CPUs are its owner's, so the thread caps a fresh sandbox of config.resources gets are not
+        sent; the runner sets them from the group's own CPUs (see TestThreadCaps)."""
         envs = []
 
         class _EnvProvider(_FakeProvider):
@@ -216,10 +220,8 @@ class TestLentSandbox:
         await evaluate_in_lent_sandbox(
             sandbox, _entry("int main() {}"), evaluator_config=_EVALUATOR_CONFIG, config=config
         )
-        fresh = _FakeProvider()
-        await _grade_with(fresh, config=config)
 
-        assert envs[-1] == cpu_cap_env(4) | {"EXTRA": "1"} == fresh.specs[0].env
+        assert envs[-1] == {"EXTRA": "1"}
 
     async def test_the_real_runner_grades_in_a_held_local_sandbox_as_in_a_fresh_one(self, tmp_path: Path) -> None:
         test_file = tmp_path / "metadata.json"
@@ -433,6 +435,38 @@ class TestUsableCpus:
             with pytest.raises(FileNotFoundError, match="does not exist"):
                 runner.main(request, tmp_path / "result.json")
         assert not (tmp_path / "result.json").exists()
+
+
+class TestThreadCaps:
+    """In a lent group, the runner sets the thread caps a fresh sandbox gets, from the group's own CPUs."""
+
+    def test_the_runner_caps_threads_at_its_cpus_and_keeps_what_the_sandbox_sets(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        runner = _load_runner()
+        monkeypatch.setattr(runner, "usable_cpus", lambda: 3.5)
+        # Recorded first, so the value the runner sets in this process is removed after the test.
+        monkeypatch.setenv("OMP_NUM_THREADS", "")
+        monkeypatch.delenv("OMP_NUM_THREADS")
+        monkeypatch.setenv("GOMAXPROCS", "1")
+        request = tmp_path / "request.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "entry": {"problem_id": "toy"},
+                    "problem_file": str(tmp_path / "absent.jsonl"),
+                    "config": {"test_batch_size": 2},
+                    "cpu_cap_env_vars": ["OMP_NUM_THREADS", "GOMAXPROCS"],
+                }
+            )
+        )
+
+        # The caps are set before grading starts, which stops here only because the problem file is absent.
+        with pytest.raises(FileNotFoundError):
+            runner.main(request, tmp_path / "result.json")
+
+        assert os.environ["OMP_NUM_THREADS"] == "3"
+        assert os.environ["GOMAXPROCS"] == "1"
 
 
 def test_problem_file_sanitizes_identifiers() -> None:

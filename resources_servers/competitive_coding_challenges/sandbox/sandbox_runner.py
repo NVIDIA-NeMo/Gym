@@ -24,7 +24,8 @@ from each problem's ``run.sh``.
 
 ``REQUEST_JSON`` holds ``entry``, ``problem_file``, ``config`` and, in a sandbox that stays up
 (the verifier group an Environment Server lends), ``lock_path``: a file every runner in it
-locks first, so one grade runs at a time.
+locks first, so one grade runs at a time, and ``cpu_cap_env_vars``: the thread-cap variables to
+set from this sandbox's own CPUs where its environment does not set them.
 """
 
 import asyncio
@@ -188,6 +189,10 @@ def main(request_path: Path, result_path: Path) -> None:
             f"the sandbox has {cpus:g} CPUs, fewer than test_batch_size ({test_batch_size}): give the grading "
             f"sandbox at least {test_batch_size} CPUs or lower test_batch_size"
         )
+    for name in request.get("cpu_cap_env_vars") or ():
+        # Thread caps for what the tests run, from this sandbox's own CPUs: a lent group's are its owner's, which this
+        # server's config does not know. A value the sandbox's environment already sets is kept.
+        os.environ.setdefault(name, str(max(1, int(cpus))))
     if request.get("lock_path"):
         # One grade at a time in a sandbox that stays up: a runner left by an earlier /verify (whose client went away,
         # or that ran on another worker) finishes before this one's tests start their wall-clock limits. The lock is

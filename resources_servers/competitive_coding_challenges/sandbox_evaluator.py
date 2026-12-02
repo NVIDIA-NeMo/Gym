@@ -37,7 +37,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from nemo_gym.sandbox import AsyncSandbox, SandboxProvider, cpu_cap_env
+from nemo_gym.sandbox import CPU_CAP_ENV_VARS, AsyncSandbox, SandboxProvider
 from nemo_gym.verification import (
     RUNNER_FILE,
     SandboxVerificationConfig,
@@ -126,23 +126,28 @@ async def evaluate_in_lent_sandbox(
     The runner, evaluator and request go into a new directory under ``work_dir``, and the runner waits for any
     earlier runner in the group to exit (``lock_path``), so test time limits never share the group's CPUs with
     another grade. The group started from the image this server declared, with no network; its CPUs and memory are
-    the Environment Server's ``verifier_sandbox.resources``, and ``problem_data_dir`` must be mounted or baked in there
-    too.
+    the Environment Server's ``verifier_sandbox.resources``, so the runner sets the thread caps a fresh sandbox gets
+    from its own CPUs, and ``problem_data_dir`` must be mounted or baked in there too.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
+    request = {
+        **_request(entry, evaluator_config, config),
+        "lock_path": lock_path(work_dir),
+        # Set by the runner from the group's own CPUs, not from config.resources, which sizes this server's sandboxes.
+        "cpu_cap_env_vars": list(CPU_CAP_ENV_VARS),
+    }
     return await run_verification_in_sandbox(
         sandbox,
         files=_runner_files(),
-        request={**_request(entry, evaluator_config, config), "lock_path": lock_path(work_dir)},
+        request=request,
         exec_timeout_s=config.exec_timeout_s,
         parse_result=_parse_result,
         work_dir=work_dir,
         python=config.python,
-        # The environment a fresh sandbox of config starts with.
-        env=cpu_cap_env(config.resources.cpu) | config.env,
+        env=dict(config.env),
     )
 
 
