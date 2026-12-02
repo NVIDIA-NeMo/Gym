@@ -232,6 +232,9 @@ _UNCERTAIN_REASON = re.compile(
     r"\?|^(?:maybe|perhaps|possibly)\b|\bI (?:cannot|can't|am not sure|am unsure|am uncertain)\b",
     re.IGNORECASE,
 )
+# Quoted text in an explanation is the question or the answer being graded, not the judge's own doubt: a question mark
+# inside it does not make the grade uncertain. A closing double quote may be lost when the line's edges are stripped.
+_QUOTED = re.compile(r"\"[^\"\n]*(?:\"|$)|“[^”\n]*(?:”|$)|(?<!\w)'[^'\n]*'(?!\w)")
 # A followed by ordinary prose can be an article ("B: A comparison shows ...").
 _GRADE_MENTION = re.compile(r"\b(CORRECT|INCORRECT|NOT_ATTEMPTED|[BC]|A(?!\s+[a-z]))\b")
 
@@ -247,7 +250,7 @@ def parse_judge_grade(judge_text: str) -> str | None:
             token = match.group("grade")
             grade = _LABEL_TO_GRADE.get(token, token)
             reason = match.group("reason") or ""
-            if _UNCERTAIN_REASON.search(reason):
+            if _UNCERTAIN_REASON.search(_QUOTED.sub("", reason).strip()):
                 return None
             if any(_LABEL_TO_GRADE.get(other, other) != grade for other in _GRADE_MENTION.findall(reason)):
                 return None

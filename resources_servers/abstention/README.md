@@ -6,7 +6,7 @@ This is a resources server that trains a policy model to abstain from answering 
 - **Abstain** (configurable, default 0.5): The model outputs `\boxed{[IDK]}` or the LLM judge grades the answer as NOT_ATTEMPTED
 - **Incorrect** (0.0): The model provides an incorrect answer, or an empty final answer (scored without a judge call)
 
-The verifier reads an explicit grade on the first or last line. Uncertainty such as "I cannot mark this CORRECT" or "The grade is B or C" gives no grade, as does a reply cut at the judge's output limit. The server masks that row
+The verifier reads an explicit grade on the first or last line. Uncertainty such as "I cannot mark this CORRECT" or "The grade is B or C" gives no grade, as does a reply cut at the judge's output limit. A question mark inside quoted text, such as the quoted question, is not uncertainty. The server masks that row
 (`mask_sample: true`, `failure_kind: judge_unparseable`), and recovery can judge it again from the saved answer.
 Because a cut reply masks the row, the shipped configuration gives the judge 8192 output tokens, so a judge that
 reasons or explains its grade still finishes it.

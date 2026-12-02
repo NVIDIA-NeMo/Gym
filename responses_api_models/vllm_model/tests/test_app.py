@@ -8413,7 +8413,9 @@ class TestPrefixSupply:
     """
 
     @staticmethod
-    def _server(monkeypatch: MonkeyPatch, *, enabled: bool) -> VLLMModel:
+    def _server(
+        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+    ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
@@ -8423,8 +8425,10 @@ class TestPrefixSupply:
             entrypoint="",
             name="",
             return_token_id_information=enabled,
-            uses_reasoning_parser=False,
+            uses_reasoning_parser=match_chat_tool_reasoning,
+            match_chat_tool_reasoning=match_chat_tool_reasoning,
             supply_prefix_token_ids=enabled,
+            **config_overrides,
         )
         get_global_config_dict_mock = MagicMock(return_value={})
         monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", get_global_config_dict_mock)
@@ -8452,6 +8456,45 @@ class TestPrefixSupply:
                 return_token_id_information=False,
                 uses_reasoning_parser=False,
                 supply_prefix_token_ids=True,
+            )
+
+    @mark.parametrize(
+        ("enabled", "dialect", "extra_body", "expected"),
+        [
+            (False, "chat", None, False),
+            (True, "chat", None, True),
+            (True, "chat", "{}", True),
+            (True, "chat", '{"seed": 1}', True),
+            (True, "chat", '{"messages": []}', True),
+            (True, "responses", None, False),
+        ],
+    )
+    def test_reasoning_equivalence_capture_is_opt_in_for_chat(
+        self, monkeypatch, tmp_path, enabled, dialect, extra_body, expected
+    ) -> None:
+        server = self._server(monkeypatch, enabled=False, match_chat_tool_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        if dialect == "chat":
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[{"role": "user", "content": "Use a tool"}],
+                metadata={"extra_body": extra_body} if extra_body is not None else None,
+            )
+        else:
+            body = NeMoGymResponseCreateParamsNonStreaming(input="Use a tool")
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_chat_tool_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
+    def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
+        with raises(ValueError, match="no messages override"):
+            self._server(
+                monkeypatch,
+                enabled=False,
+                match_chat_tool_reasoning=True,
+                sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
 
     def test_rejects_completions_api_prefix_supply(self) -> None:

@@ -87,6 +87,9 @@ class TestExtractVerdict:
             "C6 fails because no date is given.\nSince 5 of 6 criteria pass, the response is mostly fine.",
             "The response does not follow the rule, so it would fail.",
             "Result: Pass",
+            "I cannot assign a PASS without further evidence.",
+            "A bare yes would PASS, however the",
+            "The response ignored the critique (C1), but the shift is wrong (C4 FAIL).",
         ],
         ids=[
             "passenger",
@@ -97,6 +100,9 @@ class TestExtractVerdict:
             "lowercase-pass",
             "lowercase-fail",
             "mixed-case",
+            "withheld-verdict",
+            "conditional-verdict",
+            "verdict-about-another-criterion",
         ],
     )
     def test_keyword_fallback_reads_only_a_whole_verdict_word(self, text):
@@ -111,6 +117,12 @@ class TestExtractVerdict:
             ("The response gives the date in the required format.\nPASS", "PASS"),
             ("The passenger count is missing.\nVerdict: FAIL", "FAIL"),
             ("The criteria pass and fail in turn.\nFinal: PASS", "PASS"),
+            ("Checked the format.\n**Final Verdict:** FAIL", "FAIL"),
+            ("## Result: PASS (C1 satisfied)", "PASS"),
+            ("Verdict: FAIL - the date is missing", "FAIL"),
+            ("- PASS.", "PASS"),
+            # A JSON block that does not parse still states its result on its own line.
+            ('{\n  "result": "PASS",\n  "explanation": "It says "yes" twice."\n}', "PASS"),
         ],
     )
     def test_keyword_fallback_reads_a_whole_verdict_word(self, text, expected):
@@ -486,6 +498,25 @@ async def test_default_verification_masks_a_judge_reply_cut_at_its_output_limit(
     with pytest.raises(JudgeError, match="cut off") as raised:
         await _server().verify(_request("Yes, and here is more."))
     assert raised.value.failure_kind == JUDGE_UNPARSEABLE
+
+
+@pytest.mark.asyncio
+async def test_disabled_fail_on_unparseable_scores_a_cut_judge_reply_as_fail(monkeypatch):
+    # The cut reply's last words name PASS, but a cut reply has no verdict: with the option off it scores FAIL unread.
+    cut_reply = NeMoGymResponse.model_validate(
+        _response("Checking the criterion.\nA bare yes would PASS, however the").model_dump()
+        | {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+    )
+
+    async def fake_call_judge(*args, **kwargs):
+        return cut_reply
+
+    monkeypatch.setattr("resources_servers.inverse_if.app.call_judge", fake_call_judge)
+    result = await _server(fail_on_unparseable_judge_response=False).verify(_request("Yes, and here is more."))
+
+    assert (result.reward, result.mask_sample) == (0.0, False)
+    [evaluation] = result.rubric_evaluations
+    assert (evaluation.verdict, evaluation.score) == ("FAIL", 0.0)
 
 
 @pytest.mark.asyncio
