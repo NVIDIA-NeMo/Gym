@@ -14,6 +14,7 @@ The record format is deliberately executor-neutral. Nothing in it is named after
 | --- | --- | --- |
 | Run directory on the cluster | `gym-job.json` | The durable copy. |
 | Run directory on the cluster | `resolved-config.yaml` | The config exactly as submitted: interpolations resolved, overrides applied. |
+| Run directory on the cluster | `resolved-config.secrets.yaml` | Owner-only. The credential values `resolved-config.yaml` shows masked. Written only when there is one. |
 | Your machine | `$XDG_CACHE_HOME/nemo-gym/jobs/<gym_job_id>.json`, or `~/.cache/nemo-gym/jobs/<gym_job_id>.json` when `XDG_CACHE_HOME` is unset | A copy of the manifest, so you can list your own submissions. |
 
 The resolved config is the right thing to archive or diff: the config file may have changed since, and the overrides mean nothing without the file they were applied to. It is also what `--resolve-only` prints.
@@ -21,6 +22,8 @@ The resolved config is the right thing to archive or diff: the config file may h
 ### Secrets
 
 In `resolved-config.yaml`, `host:VAR` values are written back as `host:VAR`, never as the value, so the file is safe to share with another account. The resolved values live only in the owner-only `job.sh`. The collector's ingest token is not written to the job directory at all.
+
+A credential given as a value instead, under a key whose name marks it as one (`api_key`, `password`, `secret`, `token`, `*_token` and the like), is written as `****`. That covers a key typed into the config or an override, and an `${oc.env:VAR}` that submit resolved. The value goes to the owner-only `resolved-config.secrets.yaml` beside it, which a resubmit reads back. `host:`/`runtime:` references and `${...}` interpolations stay as written.
 
 ### Write order and failures
 

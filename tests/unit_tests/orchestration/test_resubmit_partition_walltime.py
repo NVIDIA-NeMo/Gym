@@ -91,6 +91,30 @@ def test_a_raise_above_the_partition_max_time_runs_max_time_segments_under_the_r
     assert (slurm_bin / "sinfo_args").read_text().splitlines() == ["-h -o %P %l"]
 
 
+def test_a_raise_writes_a_literal_credential_masked_and_keeps_it_for_the_next_resubmit(tmp_path, slurm_bin):
+    from nemo_gym.orchestration.submit import recover
+
+    literal_key = "sk-" + "a1B2" * 6
+    job_dir = _run(tmp_path)
+    run_dir = job_dir.parent
+    resolved = run_dir / "resolved-config.yaml"
+    # A record written before credentials were masked holds the value itself.
+    saved = yaml.safe_load(resolved.read_text())
+    saved["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] = literal_key
+    resolved.write_text(yaml.safe_dump(saved, sort_keys=False))
+    _sinfo(slurm_bin, "batch* 4:00:00\\nlong 2-00:00:00\\n")
+
+    out = recover(*_handle(job_dir), max_walltime="12:00:00", walltime_reason="slow but healthy policy")
+
+    assert out.ok and out.dispatched == "resubmit", out.decision.reason
+    assert literal_key not in resolved.read_text()
+    assert yaml.safe_load(resolved.read_text())["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "****"
+    secrets = run_dir / "resolved-config.secrets.yaml"
+    assert oct(secrets.stat().st_mode & 0o777) == oct(0o600)
+    config = SlurmExecutor._saved_config(LocalConnection(), run_dir)
+    assert config.driver.benchmarks["gsm8k"].run["judge.api_key"] == literal_key
+
+
 @pytest.mark.parametrize("max_time,segment", [("4:00:00", "04:00:00"), ("1-00:00:00", "12:00:00")])
 def test_a_raise_on_a_run_without_a_chain_cap_sets_the_cap_to_the_raise(tmp_path, slurm_bin, max_time, segment):
     from nemo_gym.orchestration.submit import recover

@@ -30,7 +30,8 @@ A benchmark whose `sbatch` fails is recorded with its error and no job ID. The o
 ```text
 <job.output_path>/gym-job-20260101T120000Z-a1b2c3/
 ├── gym-job.json                 # submission record
-├── resolved-config.yaml         # config as submitted (host: values written as references)
+├── resolved-config.yaml         # config as submitted (host: values written as references, credentials masked)
+├── resolved-config.secrets.yaml # owner-only: the masked credential values, when there are any
 └── <benchmark>/
     ├── job.sh                   # the sbatch script (mode 0600)
     ├── logs/

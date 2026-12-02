@@ -58,6 +58,7 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.config.secret_utils import MASKED_VALUE, looks_like_credential_key
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,53 @@ MANIFEST_NAME = "gym-job.json"
 # disk, which may have changed since, or the overrides, which are meaningless
 # without the file they were applied to.
 RESOLVED_CONFIG_NAME = "resolved-config.yaml"
+# Owner-only, beside the resolved config: the credential values it shows masked, with their paths, so a resubmit
+# can restore them. Written only when the config holds such a value.
+RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
+# A value that names its source rather than holding a secret: an env reference or an interpolation.
+_REFERENCE_PREFIXES = ("host:", "runtime:")
+
+
+def mask_record_credentials(record: object) -> tuple[object, list[dict[str, object]]]:
+    """`record` with every literal credential value masked, and those values with their paths.
+
+    A string under a credential-named key counts, at any depth below it. `host:`/`runtime:` references and `${...}`
+    interpolations name where a value comes from, so they stay readable.
+    """
+    secrets: list[dict[str, object]] = []
+
+    def walk(node: object, path: list[object], under_credential: bool) -> object:
+        if isinstance(node, dict):
+            return {
+                key: walk(value, [*path, key], under_credential or looks_like_credential_key(key))
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [walk(item, [*path, index], under_credential) for index, item in enumerate(node)]
+        if (
+            under_credential
+            and isinstance(node, str)
+            and node not in ("", MASKED_VALUE)
+            and not node.startswith(_REFERENCE_PREFIXES)
+            and "${" not in node
+        ):
+            secrets.append({"path": path, "value": node})
+            return MASKED_VALUE
+        return node
+
+    return walk(record, [], False), secrets
+
+
+def restore_record_credentials(record: object, secrets: list[dict[str, object]]) -> object:
+    """Put the values `mask_record_credentials` took out back into `record`, in place."""
+    for secret in secrets:
+        *parents, last = secret["path"]
+        node = record
+        for step in parents:
+            node = node[step]
+        node[last] = secret["value"]
+    return record
+
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.

@@ -30,13 +30,14 @@ from pathlib import Path
 import yaml
 
 from nemo_gym import __version__
-from nemo_gym.orchestration.api import KubernetesComputeConfig, SubmitConfig
+from nemo_gym.orchestration.api import HOST_ENV_REFS, KubernetesComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
 from nemo_gym.orchestration.executors.kubernetes.script import build_job_manifest, job_name
 from nemo_gym.orchestration.executors.otel import otel_active
 from nemo_gym.orchestration.jobs import (
     BenchmarkJob,
     SubmissionRecord,
+    mask_record_credentials,
     new_gym_job_id,
     utc_now,
     utc_timestamp,
@@ -152,7 +153,12 @@ class KubernetesExecutor(BaseExecutor):
         base_run_dir: Path,
         benchmark_names: list[str],
     ) -> list[tuple[str, dict]]:
-        resolved_config_yaml = yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+        # Written into each Job's spec and its volume, so `host:` values stay references and credentials are masked.
+        # Nothing reads the record back to resubmit here, so the masked values are not kept.
+        record_config, _secrets = mask_record_credentials(
+            config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+        )
+        resolved_config_yaml = yaml.safe_dump(record_config, sort_keys=False)
         manifests = []
         for name in benchmark_names:
             benchmark = config.driver.benchmarks[name]

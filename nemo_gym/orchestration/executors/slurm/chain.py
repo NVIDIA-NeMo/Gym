@@ -123,9 +123,11 @@ from nemo_gym.orchestration.executors.slurm.script import (
 )
 from nemo_gym.orchestration.jobs import (
     RESOLVED_CONFIG_NAME,
+    RESOLVED_CONFIG_SECRETS_NAME,
     ROLLOUTS_FILENAME,
     BenchmarkJob,
     SubmissionRecord,
+    mask_record_credentials,
     utc_now,
     utc_timestamp,
 )
@@ -1244,8 +1246,10 @@ class ChainRecovery:
         script = build_sbatch_script(
             target, benchmark, target.driver.benchmarks[benchmark], target.compute[record.cluster], job_dir
         )
-        resolved = yaml.safe_dump(target.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False)
+        record_config, secrets = mask_record_credentials(target.model_dump(mode="json", context={HOST_ENV_REFS: True}))
+        resolved = yaml.safe_dump(record_config, sort_keys=False)
         old_config = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
+        secrets_path = shlex.quote(str(run_dir / RESOLVED_CONFIG_SECRETS_NAME))
         kinds = [
             kind
             for kind, wanted in (
@@ -1288,6 +1292,16 @@ class ChainRecovery:
             f'_gym_restore_repin() {{ [[ "$_gym_submit_confirmed" == 1 ]] || {{ {restore}; }}; }}',
             f"(umask 077; printf %s {shlex.quote(script)} > job.sh.repin) && mv -f job.sh.repin job.sh "
             "|| fail 'cannot write the rendered job script'",
+            # The masked credentials are written before the config that masks them, so the pair never lacks them.
+            *(
+                [
+                    f"(umask 077; printf %s {shlex.quote(yaml.safe_dump(secrets, sort_keys=False))} "
+                    f"> {secrets_path}.repin) && mv -f {secrets_path}.repin {secrets_path} "
+                    "|| fail 'cannot write the credentials of the rendered resolved config'"
+                ]
+                if secrets
+                else []
+            ),
             f"printf %s {shlex.quote(resolved)} > {old_config}.repin && mv -f {old_config}.repin {old_config} "
             "|| fail 'cannot write the rendered resolved config'",
         ]

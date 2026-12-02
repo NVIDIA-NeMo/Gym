@@ -89,6 +89,7 @@ from nemo_gym.orchestration.executors.slurm_status import (
 from nemo_gym.orchestration.jobs import (
     LOGS_DIRNAME,
     RESOLVED_CONFIG_NAME,
+    RESOLVED_CONFIG_SECRETS_NAME,
     BenchmarkJob,
     JobKey,
     JobRef,
@@ -96,6 +97,7 @@ from nemo_gym.orchestration.jobs import (
     ObservedStatus,
     SubmissionRecord,
     new_gym_job_id,
+    restore_record_credentials,
     utc_now,
     utc_timestamp,
 )
@@ -336,10 +338,17 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
 
     @staticmethod
     def _saved_config(conn: Connection, run_dir: Path) -> SubmitConfig:
-        """The resolved config `persist()` saved for this run, so a resubmit repeats what submit did."""
-        resolved = run_dir / RESOLVED_CONFIG_NAME
-        text = conn.run([f"cat {shlex.quote(str(resolved))}"])
-        return SubmitConfig.model_validate(yaml.safe_load(text), context={SAVED_CONFIG: True})
+        """The resolved config `persist()` saved for this run, so a resubmit repeats what submit did.
+
+        Its masked credentials come back from the owner-only file beside it, read as a second YAML document.
+        """
+        resolved = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
+        secrets = shlex.quote(str(run_dir / RESOLVED_CONFIG_SECRETS_NAME))
+        text = conn.run([f"cat {resolved}; if [ -e {secrets} ]; then echo ---; cat {secrets}; fi"])
+        config, *rest = yaml.safe_load_all(text)
+        if rest:
+            restore_record_credentials(config, rest[0])
+        return SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
 
     def _build_record(
         self,

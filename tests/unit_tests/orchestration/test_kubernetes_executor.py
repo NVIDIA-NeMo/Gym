@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
+import re
 import subprocess
 
 import pytest
+import yaml
 
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
@@ -237,6 +240,25 @@ def test_run_writes_the_local_index(tmp_path, monkeypatch):
 
     index = tmp_path / "cache" / "nemo-gym" / "jobs" / f"{record.gym_job_id}.json"
     assert SubmissionRecord.load(json.loads(index.read_text())) == record
+
+
+def test_the_resolved_config_in_a_job_holds_no_credential_value(tmp_path, monkeypatch):
+    literal_key = "sk-" + "a1B2" * 6
+    host_key = "host-" + "c3D4" * 6
+    monkeypatch.setenv("GYM_TEST_HOST_KEY", host_key)
+    fake = _FakeKubectl([(0, "job.batch/x created", "")])
+    _install(monkeypatch, fake)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    raw = _submit_config(tmp_path, ["bench_a"]).model_dump(mode="json")
+    raw["driver"]["env"] = {"JUDGE_API_KEY": f"lit:{literal_key}", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"}
+
+    KubernetesExecutor().run(SubmitConfig.model_validate(raw))
+
+    (applied,) = [input for _args, input in fake.calls if input]
+    command = json.dumps(yaml.safe_load(applied))
+    encoded = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d > \S*resolved-config\.yaml", command)
+    resolved = yaml.safe_load(base64.b64decode(encoded.group(1)))
+    assert resolved["driver"]["env"] == {"JUDGE_API_KEY": "****", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"}
 
 
 def test_dry_run_returns_none_and_never_calls_kubectl(tmp_path, monkeypatch):

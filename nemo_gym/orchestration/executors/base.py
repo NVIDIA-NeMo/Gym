@@ -34,9 +34,11 @@ from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
 from nemo_gym.orchestration.jobs import (
     MANIFEST_NAME,
     RESOLVED_CONFIG_NAME,
+    RESOLVED_CONFIG_SECRETS_NAME,
     SubmissionEnvironment,
     SubmissionRecord,
     SubmissionTelemetry,
+    mask_record_credentials,
 )
 
 
@@ -251,9 +253,18 @@ class BaseExecutor(ABC):
             record.provenance = {}
 
         def write_resolved_config() -> None:
-            # `host:` values are written as their references, so the record is safe for other readers
-            # (e.g. certification under another account). The resolved secrets stay in job.sh only.
-            record_config = config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+            # `host:` values are written as their references and literal credentials masked, so the record is safe
+            # for other readers (e.g. certification under another account). The masked values go to an owner-only
+            # file beside it, for a resubmit; the resolved secrets stay in job.sh.
+            record_config, secrets = mask_record_credentials(
+                config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+            )
+            if secrets:
+                write_manifest(
+                    Path(record.run_dir) / RESOLVED_CONFIG_SECRETS_NAME,
+                    yaml.safe_dump(secrets, sort_keys=False),
+                    private=True,
+                )
             write_manifest(Path(record.run_dir) / RESOLVED_CONFIG_NAME, yaml.safe_dump(record_config, sort_keys=False))
 
         self._store(record, write_manifest, "Submitted jobs", write_config=write_resolved_config)

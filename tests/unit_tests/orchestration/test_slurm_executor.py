@@ -33,7 +33,12 @@ from nemo_gym.orchestration.executors.slurm.scheduler import (
     _parse_sbatch_results,
     _sbatch_command,
 )
-from nemo_gym.orchestration.jobs import MANIFEST_NAME, RESOLVED_CONFIG_NAME, SubmissionRecord
+from nemo_gym.orchestration.jobs import (
+    MANIFEST_NAME,
+    RESOLVED_CONFIG_NAME,
+    RESOLVED_CONFIG_SECRETS_NAME,
+    SubmissionRecord,
+)
 
 
 def test_sbatch_command_captures_the_status_of_sbatch_not_the_pipeline():
@@ -217,6 +222,82 @@ def test_run_dir_is_readable_by_other_users_but_secrets_are_not(tmp_path, monkey
     assert oct((run_dir / "bench_a" / "job.sh").stat().st_mode & 0o777) == oct(0o600)
     manifest_mode = (run_dir / MANIFEST_NAME).stat().st_mode & 0o777
     assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(manifest_mode)
+
+
+# Made-up values with the shape of real keys.
+_LITERAL_KEY = "sk-" + "a1B2" * 6
+_HOST_KEY = "host-" + "c3D4" * 6
+
+
+def _config_with_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("GYM_TEST_HOST_KEY", _HOST_KEY)
+    return SubmitConfig.model_validate(
+        {
+            "services": {},
+            "compute": {"hsg": {"type": "slurm", "account": "my-account", "hostname": None}},
+            "driver": {
+                "container": "gym:latest",
+                "env": {"JUDGE_API_KEY": f"lit:{_LITERAL_KEY}", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"},
+                "benchmarks": {
+                    "bench_a": {
+                        "run": {
+                            "judge.api_key": _LITERAL_KEY,
+                            "judge.fallback_api_keys": [_LITERAL_KEY],
+                            "judge.token_api_key": "${oc.env:JUDGE_API_KEY}",
+                            "judge.max_tokens": 1024,
+                        }
+                    }
+                },
+            },
+            "job": {"output_path": str(tmp_path / "jobs")},
+            "otel": {"enabled": False},
+        }
+    )
+
+
+def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_config_with_credentials(tmp_path, monkeypatch))
+
+    run_dir = Path(record.run_dir)
+    text = (run_dir / RESOLVED_CONFIG_NAME).read_text()
+    assert _LITERAL_KEY not in text and _HOST_KEY not in text
+    resolved = yaml.safe_load(text)
+    assert resolved["driver"]["env"] == {"JUDGE_API_KEY": "****", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"}
+    run = resolved["driver"]["benchmarks"]["bench_a"]["run"]
+    assert run["judge.api_key"] == "****"
+    assert run["judge.fallback_api_keys"] == ["****"]
+    assert run["judge.token_api_key"] == "${oc.env:JUDGE_API_KEY}"
+    assert run["judge.max_tokens"] == 1024
+    secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
+    assert oct(secrets.stat().st_mode & 0o777) == oct(0o600)
+    assert _LITERAL_KEY in secrets.read_text()
+
+
+def test_a_resubmit_reads_back_the_literal_credentials_the_record_masks(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_credentials(tmp_path, monkeypatch)
+
+    record = SlurmExecutor().run(config)
+    saved = SlurmExecutor._saved_config(LocalConnection(), Path(record.run_dir))
+
+    assert saved.model_dump() == config.model_dump()
+    assert saved.driver.benchmarks["bench_a"].run["judge.api_key"] == _LITERAL_KEY
+
+
+def test_a_config_without_literal_credentials_writes_no_secrets_file(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+
+    assert not (Path(record.run_dir) / RESOLVED_CONFIG_SECRETS_NAME).exists()
 
 
 def test_run_records_a_failed_benchmark_without_disturbing_the_others(tmp_path, monkeypatch):
