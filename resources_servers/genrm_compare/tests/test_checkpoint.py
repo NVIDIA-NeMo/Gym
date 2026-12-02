@@ -304,6 +304,12 @@ async def test_members_masked_alone_get_their_judge_failure_back_after_a_restore
     for index in (2, 3):
         replayed = await asyncio.wait_for(verify_as(restored, sessions[index], member(index)), timeout=0.5)
         assert replayed.reward == outcomes[index].reward
+    # A changed answer: the restored member masked alone gets its judge failure back, and a scored member refuses it.
+    with pytest.raises(JudgeError, match="rollout_index=1 lost a comparison"):
+        await verify_as(restored, sessions[1], member(1, answer="a regenerated answer"))
+    with pytest.raises(HTTPException) as refused:
+        await verify_as(restored, sessions[2], member(2, answer="a regenerated answer"))
+    assert refused.value.status_code == 409
     restored._run_single_comparison.assert_not_awaited()
     await restored.aclose()
 

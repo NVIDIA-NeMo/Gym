@@ -380,7 +380,8 @@ and slots 0–3. The first accepted response for each slot is authoritative.
 - A disconnected request removes only its waiter. Its accepted answer stays available until the group
   completes or fails; an identical retry can reattach.
 - After completion, an identical request returns the cached reward without another judge call.
-- A different response for an occupied slot receives HTTP 409, including after completion.
+- A different response for an occupied slot receives HTTP 409, including after completion. A member masked
+  alone gets its judge failure instead (see [Deadlines and failure handling](#deadlines-and-failure-handling)).
 
 Replay checks the full response payload, not just its ID or answer text. Retrying `/run` can generate a
 different response and therefore conflict. Cached replay is not a fresh evaluation by the judge.
@@ -508,6 +509,12 @@ this.
 - **Reporting:**
   - `/verify` reports `genrm_failed_comparison_rate_per_group` and `genrm_masked_rollout_rate_per_group` on
     each scored member.
+  - Only scored members carry these two fields. So a run-level mean of either field weights each group by its
+    number of scored members, and it leaves out every group whose members were all masked. It is not the share of
+    failed comparisons or masked rollouts over the run. For that, use the per-group rows of
+    `<rollouts>_reward_profiling.jsonl` (a masked member counts in `missing_num_rollouts`, and a group whose
+    members were all masked keeps its row with `num_rollouts: 0`) and the number of `judge_failed` rows in the
+    failures sidecar.
   - Token-usage metrics count completed comparisons only.
   - Each failed comparison is logged when it fails, and each masked member is logged with its reason.
   - In failure reports, a masked member's failure has its failed comparison's Gym failure, such as the judge's
@@ -556,7 +563,8 @@ group still collecting or evaluating exports nothing, and its members rebuild it
 response digest names how the response was serialized; a restore refuses digests saved under a scheme it
 does not know rather than refusing every replay. New answers use `orjson-sorted-sha256`. Checkpoints that saved
 the previous `json-ascii-sha256` digests still restore: those members are compared under their saved scheme, so
-an exact replay gets its outcome and a changed answer is refused, and later checkpoints keep that scheme.
+an exact replay gets its outcome and a changed answer is refused (except for a member masked alone, below), and
+later checkpoints keep that scheme.
 
 While a checkpoint is open, a finished evaluation holds its rewards or judge failure until resume, so no
 member records an outcome after this server exported. If a restored member's session is retired before it
@@ -578,9 +586,12 @@ a member of the newer attempt arrives, the old attempt is judged again and its m
 the caller discards because it replaced the group. If only some members replay, the old attempt fails after
 `cohort_collection_timeout_s` (503), or when the newer attempt supersedes it.
 
-Only groups with an explicit `_ng_group_id` are exported. A member that is started over from its input while
-its restored group still holds continued members gets a conflicting response for its slot; the controller
-must replace the whole group by advancing `_ng_group_attempt`.
+Only groups with an explicit `_ng_group_id` are exported. A restored scored member refuses a changed answer
+(409): a member that is started over from its input while its restored group still holds continued members gets
+a conflicting response for its slot, and the controller must replace the whole group by advancing
+`_ng_group_attempt`. A restored member masked alone (`masked_alone` in its saved state) is the intended
+exception: like a failed group's members, it answers a changed answer with its saved judge failure, so a member
+started over from its input is recorded as masked again.
 
 ### Using the file collector
 
