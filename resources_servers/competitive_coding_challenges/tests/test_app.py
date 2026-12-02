@@ -14,12 +14,17 @@
 # limitations under the License.
 
 import asyncio
+import functools
+import gc
+import json
+import logging
 import sys
 import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from omegaconf import OmegaConf
 
 
 GYM_ROOT = Path(__file__).resolve().parents[3]
@@ -42,16 +47,26 @@ ccc_eval_stub.CCCEvaluator = _StubCCCEvaluator
 sys.modules.setdefault("ccc_eval", ccc_eval_stub)
 
 import resources_servers.competitive_coding_challenges.app as ccc_app
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import ServerClient
-from nemo_gym.core import PROVIDER_UNAVAILABLE, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    PROVIDER_UNAVAILABLE,
+    VERIFIER_ERROR,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+)
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
+from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, ResourcesSeedSessionRequest
 from nemo_gym.verification import SandboxVerificationError
+from resources_servers.competitive_coding_challenges import sandbox_evaluator
 from resources_servers.competitive_coding_challenges.app import (
     CompetitiveCodingChallengesResourcesServer,
     CompetitiveCodingChallengesResourcesServerConfig,
     CompetitiveCodingChallengesVerifyRequest,
 )
-from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY
+from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY, CCCEvaluator
+from resources_servers.competitive_coding_challenges.split_problem_metadata import split_problem_metadata
 
 
 _SANDBOX_CONFIG = {
@@ -776,6 +791,353 @@ class TestSandboxPath:
         assert response.reward == 0.0 and response.mask_sample
         assert response.failure_kind == "verifier_error"
         assert response.details == {"error": "Problem 'prob-1' not found in metadata."}
+
+
+# ---------------------------------------------------------------------------
+# The verifier group an Environment Server lends /verify
+# ---------------------------------------------------------------------------
+
+_ACCESS = {
+    "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "attempt-1"}},
+    "workdir": "/tmp/ccc_verify",
+}
+
+# One toy problem whose "compile" copies the source and whose run.sh passes a test when the source names its expected
+# output, so the real runner grades without a compiler on the test host.
+_TOY_PROBLEM = {
+    "competition_id": "comp-1",
+    "metadata": {
+        "prob-1": {
+            "name": "prob-1",
+            "compile": "#!/bin/bash\ncp graders/prob-1.cpp compiled_solution\n",
+            "run": (
+                "#!/bin/bash\n"
+                'expected=$(tr -d "\\n" < correct_output.txt)\n'
+                'if grep -q "answer=$expected" compiled_solution; then echo 1; else echo 0; fi\n'
+            ),
+            "grader_files": [["graders/grader_config.json", json.dumps({"task_type": "Batch"})]],
+            "subtasks": {
+                "samples": {"aggregation": "min", "score": 5.0, "score_precision": 0, "test_names": ["t1", "t2"]}
+            },
+            "all_tests": {"t1": {"input": "2 3\n", "output": "5\n"}, "t2": {"input": "10 20\n", "output": "30\n"}},
+        }
+    },
+}
+
+
+def _lent_request(text: str = "```cpp\nint main() { return 0; }\n```", sandbox_id: str = "attempt-1", **kwargs):
+    access = {**_ACCESS, "connection": {**_ACCESS["connection"], "descriptor": {"sandbox_id": sandbox_id}}}
+    body = _make_verify_request(text=text, **kwargs).model_dump(mode="json")
+    return CompetitiveCodingChallengesVerifyRequest.model_validate(body | {NG_SANDBOX_ACCESS_KEY: access})
+
+
+class _LentSandbox:
+    """Stands in for the BorrowedSandbox that borrow() returns; records whether its client was released."""
+
+    def __init__(self, disconnect_error: Exception | None = None) -> None:
+        self.disconnected = 0
+        self._disconnect_error = disconnect_error
+
+    async def disconnect(self) -> None:
+        self.disconnected += 1
+        if self._disconnect_error is not None:
+            raise self._disconnect_error
+
+
+def _no_fresh_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _fresh(*_args, **_kwargs):
+        raise AssertionError("a lent group was given, so no sandbox of this server's own may start")
+
+    monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", _fresh)
+
+
+class TestLentVerifierGroup:
+    """verify() in the group the Environment Server starts and lends, and its fallback when none is lent."""
+
+    _RESULT = {"test_case_results": {"samples": {"score": 5.0, "outputs": []}}, "num_tests_run": 2}
+
+    def _server(self, **overrides) -> CompetitiveCodingChallengesResourcesServer:
+        server = _make_server(**overrides)
+        evaluator = MagicMock()
+        evaluator.load_metadata = AsyncMock()
+        evaluator.config = dict(TestSandboxPath._EVALUATOR_CONFIG)
+        server._evaluator = evaluator
+        return server
+
+    def test_the_seed_declares_a_separate_verifier_that_grades_where_a_fresh_sandbox_would(self) -> None:
+        server = _make_server()
+        declaration = server.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
+
+        assert declaration["verifier_mode"] == "separate"
+        group = declaration["sandbox_group"]
+        # The group starts from the image this server grades with in its own sandboxes.
+        assert group.image == server.config.sandbox_config.image
+        # The Environment Server creates the group's working directory before lending it; each grade and the runners'
+        # lock file go under it.
+        assert group.workdir == sandbox_evaluator.DEFAULT_WORK_DIR
+        assert sandbox_evaluator.lock_path(group.workdir).startswith(f"{group.workdir}/")
+        assert (group.sidecars, group.files, group.prepare) == ([], {}, False)
+
+    def test_shipped_pairing_lends_only_a_verifier_group_sized_like_the_servers_own(self) -> None:
+        recipe = OmegaConf.load(RESOURCE_SERVER_DIR / "configs/competitive_coding_challenges.yaml")
+        environment = recipe.competitive_coding_challenges_environment_server.environment_servers
+        config = SingleAgentTurnLegacyEnvironmentServerConfig(
+            **environment.single_agent_turn_legacy,
+            name="competitive_coding_challenges_environment_server",
+            host="127.0.0.1",
+            port=8000,
+        )
+        grader = recipe.competitive_coding_challenges_resources_server.resources_servers.competitive_coding_challenges
+
+        assert config.sandbox_provider is None and config.sandbox_config is None
+        assert config.verifier_sandbox.provider == grader.sandbox_provider
+        # test_batch_size tests run at once under wall-clock limits, on the CPUs and memory a fresh sandbox of this
+        # server's would get.
+        assert config.verifier_sandbox.resources == grader.sandbox_config.resources
+        assert grader.test_batch_size <= config.verifier_sandbox.resources["cpu"]
+        # A tool grant would make the Environment Server refuse the verifier-only placement.
+        assert not config.resources_tool_transports
+        # Each admitted episode holds a group while its grade waits for a slot, so admission bounds the live groups.
+        assert config.max_concurrent_episodes is not None
+        assert config.max_concurrent_episodes <= grader.num_parallel_requests
+
+    def test_the_access_is_read_from_the_wire_key_and_never_dumped(self) -> None:
+        request = _lent_request()
+        assert request.ng_sandbox_access == SandboxAccess.model_validate(_ACCESS)
+        assert NG_SANDBOX_ACCESS_KEY not in request.model_dump()
+        assert NG_SANDBOX_ACCESS_KEY not in json.loads(request.model_dump_json())
+
+    async def test_verify_grades_in_the_lent_group_with_the_real_runner(self, tmp_path, monkeypatch) -> None:
+        """The lent group gets the runner and grades the submission there; this server starts no sandbox."""
+        test_file = tmp_path / "metadata.json"
+        test_file.write_text(json.dumps(_TOY_PROBLEM))
+        split_problem_metadata(str(test_file), tmp_path / "problems")
+        server = _make_server(
+            sandbox_config={
+                "image": "ccc-verifier:test",
+                "resources": {"cpu": 4},
+                "python": sys.executable,
+                "problem_data_dir": str(tmp_path / "problems"),
+            }
+        )
+        server._evaluator = CCCEvaluator(
+            {"test_file": str(test_file), **TestSandboxPath._EVALUATOR_CONFIG, "grade_all_subtasks": False}
+        )
+
+        class _Held(AsyncSandbox):
+            disconnected = 0
+
+            async def disconnect(self) -> None:
+                type(self).disconnected += 1
+
+        held = _Held({"local": {}})
+        await held.start(SandboxSpec())
+        borrowed = []
+
+        async def _borrow(access):
+            borrowed.append(access)
+            return held
+
+        group_dir = tmp_path / "group"
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(
+            ccc_app,
+            "evaluate_in_lent_sandbox",
+            functools.partial(sandbox_evaluator.evaluate_in_lent_sandbox, work_dir=str(group_dir)),
+        )
+        _no_fresh_sandbox(monkeypatch)
+        try:
+            right = await server.verify(_lent_request("```cpp\n// answer=5 answer=30\n```", subtask_score=5.0))
+            wrong = await server.verify(_lent_request("```cpp\n// answer=5\n```", subtask_score=5.0))
+            # Its owner stops it: the grades leave it running.
+            assert (await held.exec("true")).return_code == 0
+        finally:
+            await held.stop()
+
+        assert (right.reward, right.mask_sample, right.num_tests_run) == (1.0, False, 2)
+        assert (wrong.reward, wrong.mask_sample) == (0.0, False)
+        assert borrowed == [SandboxAccess.model_validate(_ACCESS)] * 2
+        assert _Held.disconnected == 2
+        # Each grade ran in its own directory of the group, after locking the group's lock file.
+        assert len([path for path in group_dir.iterdir() if path.is_dir()]) == 2
+        assert (group_dir / ".grade.lock").exists()
+        assert NG_SANDBOX_ACCESS_KEY not in right.model_dump()
+
+    async def test_the_lent_grade_gets_the_entry_and_scoring_flags_of_a_fresh_one(self, monkeypatch) -> None:
+        lent_calls, fresh_calls = [], []
+
+        async def _lent(sandbox, entry, **kwargs):
+            lent_calls.append((sandbox, entry, kwargs))
+            return self._RESULT
+
+        async def _fresh(entry, **kwargs):
+            fresh_calls.append((entry, kwargs))
+            return self._RESULT
+
+        sandbox = _LentSandbox()
+
+        async def _borrow(access):
+            return sandbox
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _lent)
+        monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", _fresh)
+        server = self._server()
+
+        lent = await server.verify(_lent_request(subtask_score=5.0))
+        own = await server.verify(_make_verify_request(subtask_score=5.0))
+
+        assert (lent.reward, own.reward) == (1.0, 1.0)
+        [(lent_sandbox, lent_entry, lent_kwargs)] = lent_calls
+        [(own_entry, own_kwargs)] = fresh_calls
+        assert lent_sandbox is sandbox and lent_entry == own_entry
+        assert lent_kwargs == {"evaluator_config": own_kwargs["evaluator_config"], "config": own_kwargs["config"]}
+        assert sandbox.disconnected == 1
+
+    async def test_a_lent_group_that_cannot_be_borrowed_is_masked_as_provider_unavailable(self, monkeypatch) -> None:
+        async def _borrow(access):
+            raise RuntimeError("provider 'docker' cannot reconnect")
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        _no_fresh_sandbox(monkeypatch)
+
+        response = await self._server().verify(_lent_request())
+
+        assert (response.mask_sample, response.failure_kind, response.reward) == (True, PROVIDER_UNAVAILABLE, 0.0)
+        assert "borrowing the lent sandbox failed" in response.failure_reason
+
+    async def test_a_missing_provider_sdk_fails_the_request_instead_of_masking_every_row(self, monkeypatch) -> None:
+        async def _borrow(access):
+            raise ImportError("no provider SDK")
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        with pytest.raises(ImportError):
+            await self._server().verify(_lent_request())
+
+    async def test_a_failed_release_keeps_the_grade(self, monkeypatch, caplog) -> None:
+        sandbox = _LentSandbox(disconnect_error=TimeoutError())
+
+        async def _borrow(access):
+            return sandbox
+
+        async def _grade(*_args, **_kwargs):
+            return self._RESULT
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _grade)
+
+        response = await self._server().verify(_lent_request(subtask_score=5.0))
+
+        assert (response.reward, response.mask_sample) == (1.0, False)
+        assert sandbox.disconnected == 1
+        assert "could not release its client" in caplog.text
+
+    async def test_grades_in_one_lent_group_run_one_at_a_time(self, monkeypatch) -> None:
+        """A /verify resent after a dropped connection must not run its tests beside the first's."""
+        running, peak, overlap = {}, {}, []
+
+        async def _borrow(access):
+            sandbox = _LentSandbox()
+            sandbox.sandbox_id = access.connection.descriptor["sandbox_id"]
+            return sandbox
+
+        async def _grade(sandbox, *_args, **_kwargs):
+            running[sandbox.sandbox_id] = running.get(sandbox.sandbox_id, 0) + 1
+            peak[sandbox.sandbox_id] = max(peak.get(sandbox.sandbox_id, 0), running[sandbox.sandbox_id])
+            overlap.append(sum(running.values()))
+            await asyncio.sleep(0.05)
+            running[sandbox.sandbox_id] -= 1
+            return self._RESULT
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _grade)
+        server = self._server()
+        await asyncio.wait_for(
+            asyncio.gather(*(server.verify(_lent_request(sandbox_id=name)) for name in ("a-1", "a-1", "a-2"))),
+            timeout=10,
+        )
+
+        # The two grades in a-1's group ran one after the other; a-2's did not wait for them.
+        assert peak == {"a-1": 1, "a-2": 1}
+        assert max(overlap) == 2
+        gc.collect()
+        # No lock outlives the grades that held it.
+        assert len(server._lent_sandbox_locks) == 0
+
+    @pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
+    async def test_num_parallel_requests_bounds_grades_in_lent_groups_and_own_sandboxes(self, monkeypatch, lent):
+        """Tests run under wall-clock limits, so grades at once stay bounded on both paths."""
+        running, peak = [0], [0]
+
+        async def _grade(*_args, **_kwargs):
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+            await asyncio.sleep(0.02)
+            running[0] -= 1
+            return self._RESULT
+
+        async def _borrow(access):
+            return _LentSandbox()
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _grade)
+        monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", _grade)
+        server = self._server(num_parallel_requests=3)
+        requests = [_lent_request(sandbox_id=f"a-{i}") if lent else _make_verify_request() for i in range(10)]
+
+        await asyncio.wait_for(asyncio.gather(*(server.verify(request) for request in requests)), timeout=10)
+
+        assert peak[0] == server.config.num_parallel_requests == 3
+
+    async def test_a_cancelled_lent_grade_releases_its_client_lock_and_slot(self, monkeypatch) -> None:
+        """A /verify whose client went away releases what it held, so a resent /verify grades at once."""
+        lent, started = [], asyncio.Event()
+
+        async def _borrow(access):
+            lent.append(_LentSandbox())
+            return lent[-1]
+
+        async def _stuck(*_args, **_kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _stuck)
+        server = self._server()
+        task = asyncio.create_task(server.verify(_lent_request()))
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        task.cancel()
+        await asyncio.wait([task], timeout=5)
+
+        assert task.cancelled()
+        del task
+        gc.collect()  # a cancelled task that is still referenced keeps its lock alive
+        assert [sandbox.disconnected for sandbox in lent] == [1]
+        assert server._sandbox_semaphore._value == server.config.num_parallel_requests
+        assert len(server._lent_sandbox_locks) == 0
+
+    @pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
+    async def test_a_failed_grade_names_the_sandbox_it_used(self, monkeypatch, caplog, lent) -> None:
+        async def _down(*_args, **_kwargs):
+            raise SandboxVerificationError(VERIFIER_ERROR, "runner failed")
+
+        async def _borrow(access):
+            return _LentSandbox()
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _down)
+        monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", _down)
+
+        with caplog.at_level(logging.WARNING, logger=ccc_app.LOG.name):
+            response = await self._server().verify(_lent_request() if lent else _make_verify_request())
+
+        assert (response.mask_sample, response.failure_kind) == (True, VERIFIER_ERROR)
+        label = "(lent)" if lent else "(own)"
+        assert [record.getMessage() for record in caplog.records if "sandbox verification" in record.getMessage()] == [
+            f"competitive_coding_challenges sandbox verification {label} failed on problem prob-1 (verifier_error): "
+            "runner failed"
+        ]
 
 
 def test_log_appends_wait_for_another_workers_lock(tmp_path) -> None:

@@ -15,6 +15,7 @@
 """Tests for grading competitive-coding submissions in a provider sandbox."""
 
 import asyncio
+import fcntl
 import importlib.util
 import json
 import os
@@ -29,13 +30,15 @@ import pytest
 import yaml
 
 from nemo_gym.core import VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationError
 from resources_servers.competitive_coding_challenges.ccc_eval import _load_metadata_file
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
     _HARNESS_FILES,
     _RUNNER,
+    DEFAULT_WORK_DIR,
     CCCSandboxConfig,
+    evaluate_in_lent_sandbox,
     evaluate_in_sandbox,
     problem_file,
 )
@@ -155,6 +158,140 @@ class TestSandboxLifecycle:
             await _grade_with(provider)
         assert info.value.failure_kind == VERIFIER_ERROR
         assert provider.closed == 1
+
+
+class TestLentSandbox:
+    """The verifier group lent to /verify gets the same runner and request, in a directory of its own."""
+
+    async def test_delivers_the_runner_and_request_into_a_new_directory_and_leaves_the_group(self) -> None:
+        provider = _FakeProvider()
+        sandbox = AsyncSandbox(provider)
+        await sandbox.start(SandboxSpec(image="ccc-verifier:test"))
+        config = CCCSandboxConfig(image="ccc-verifier:test", resources={"cpu": 4}, env={"EXTRA": "1"})
+
+        result = await evaluate_in_lent_sandbox(
+            sandbox, _entry("int main() {}"), evaluator_config=_EVALUATOR_CONFIG, config=config
+        )
+
+        assert result == _RESULT
+        uploads = dict(provider.uploads)
+        call_dir = next(iter(uploads)).rsplit("/", 1)[0]
+        assert call_dir.startswith(f"{DEFAULT_WORK_DIR}/") and "/" not in call_dir.removeprefix(f"{DEFAULT_WORK_DIR}/")
+        assert set(uploads) == {f"{call_dir}/{name}" for name in ("ccc_eval.py", RUNNER_FILE, "request.json")}
+        assert uploads[f"{call_dir}/{RUNNER_FILE}"] == _RUNNER.read_text()
+        assert json.loads(uploads[f"{call_dir}/request.json"]) == {
+            "entry": _entry("int main() {}"),
+            "problem_file": "/data/ccc/comp/toy.jsonl",
+            "config": _EVALUATOR_CONFIG,
+            # Every runner in the group locks it, so grades in one group never overlap.
+            "lock_path": f"{DEFAULT_WORK_DIR}/.grade.lock",
+        }
+        mkdir, runner = provider.execs
+        assert mkdir == (f"mkdir -p {call_dir}", 60)
+        assert runner == (f"cd {call_dir} && python3 {RUNNER_FILE} request.json result.json > runner.log 2>&1", 3600)
+        # The grade started nothing and stopped nothing: the group is its owner's.
+        assert len(provider.specs) == 1 and provider.closed == 0
+
+    async def test_the_runner_gets_the_environment_a_fresh_sandbox_starts_with(self) -> None:
+        envs = []
+
+        class _EnvProvider(_FakeProvider):
+            async def exec(self, handle, command, *, cwd=None, env=None, timeout_s=None, user=None):
+                envs.append(env)
+                return await super().exec(handle, command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+
+        provider = _EnvProvider()
+        sandbox = AsyncSandbox(provider)
+        await sandbox.start(SandboxSpec(image="ccc-verifier:test"))
+        config = CCCSandboxConfig(image="ccc-verifier:test", resources={"cpu": 4}, env={"EXTRA": "1"})
+
+        await evaluate_in_lent_sandbox(
+            sandbox, _entry("int main() {}"), evaluator_config=_EVALUATOR_CONFIG, config=config
+        )
+        fresh = _FakeProvider()
+        await _grade_with(fresh, config=config)
+
+        assert envs[-1] == cpu_cap_env(4) | {"EXTRA": "1"} == fresh.specs[0].env
+
+    async def test_the_real_runner_grades_in_a_held_local_sandbox_as_in_a_fresh_one(self, tmp_path: Path) -> None:
+        test_file = tmp_path / "metadata.json"
+        test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, _TOY_RUN)))
+        split_problem_metadata(str(test_file), tmp_path / "problems")
+        config = CCCSandboxConfig(python=sys.executable, problem_data_dir=str(tmp_path / "problems"))
+        sandbox = AsyncSandbox({"local": {}})
+        await sandbox.start(SandboxSpec())
+        results = {}
+        try:
+            for code in ("// answer=5 answer=30", "// answer=5"):
+                lent = await evaluate_in_lent_sandbox(
+                    sandbox,
+                    _entry(code),
+                    evaluator_config=_EVALUATOR_CONFIG,
+                    config=config,
+                    work_dir=str(tmp_path / "group"),
+                )
+                fresh = await evaluate_in_sandbox(
+                    _entry(code),
+                    evaluator_config=_EVALUATOR_CONFIG,
+                    provider={"local": {}},
+                    config=config,
+                    metadata={},
+                    work_dir=str(tmp_path / "work"),
+                )
+                results[code] = (lent, fresh)
+        finally:
+            await sandbox.stop()
+
+        for lent, fresh in results.values():
+            assert {name: subtask["score"] for name, subtask in lent["test_case_results"].items()} == {
+                name: subtask["score"] for name, subtask in fresh["test_case_results"].items()
+            }
+            assert lent["num_tests_run"] == fresh["num_tests_run"]
+        assert results["// answer=5 answer=30"][0]["test_case_results"]["01-a"]["score"] == 5.0
+        assert results["// answer=5"][0]["test_case_results"]["01-a"]["score"] == 0.0
+        assert (tmp_path / "group" / ".grade.lock").exists()
+
+    def test_a_runner_waits_for_the_runner_that_holds_the_lock(self, tmp_path: Path) -> None:
+        """In a group that stays up, a runner an earlier grade left running finishes before the next one's tests start
+        their wall-clock limits."""
+        test_file = tmp_path / "metadata.json"
+        test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, _TOY_RUN)))
+        split_problem_metadata(str(test_file), tmp_path / "problems")
+        work = tmp_path / "work"
+        work.mkdir()
+        shutil.copy(_RUNNER, work / RUNNER_FILE)
+        for name in _HARNESS_FILES:
+            shutil.copy(_CCC_DIR / name, work / name)
+        lock_path = tmp_path / ".grade.lock"
+        request = {
+            "entry": _entry("// answer=5 answer=30"),
+            "problem_file": problem_file(str(tmp_path / "problems"), "comp", "toy"),
+            "config": _EVALUATOR_CONFIG,
+            "lock_path": str(lock_path),
+        }
+        (work / "request.json").write_text(json.dumps(request))
+        holder = os.open(lock_path, os.O_RDWR | os.O_CREAT)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        process = subprocess.Popen(
+            [sys.executable, "-S", "-E", RUNNER_FILE, "request.json", "result.json"],
+            cwd=work,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=2)
+            assert not (work / "result.json").exists()
+            os.close(holder)  # the earlier runner exits
+            holder = None
+            assert process.wait(timeout=60) == 0
+        finally:
+            if holder is not None:
+                os.close(holder)
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        assert json.loads((work / "result.json").read_text())["test_case_results"]["01-a"]["score"] == 5.0
 
 
 def test_problem_file_sanitizes_identifiers() -> None:

@@ -9,17 +9,20 @@ competitive_coding_challenges_resources_server:
       # Tests of one submission run in parallel in its sandbox. Time limits are wall-clock, so this stays at
       # about half of sandbox_config.resources.cpu: Communication tasks run a manager next to each submission.
       test_batch_size: 4
+      # Grades at once, each in a sandbox of sandbox_config.resources: the lent verifier group or this server's own.
       num_parallel_requests: 16
       time_scale: 2.0
       reward_mode: binary
       # Benchmarks set both to grade every subtask with partial credit, as IOI and NeMo Skills do.
       grade_all_subtasks: false
       partial_credit: false
-      # Every submission compiles and runs in a fresh sandbox; nothing runs on the server's host. Pass a
+      # Every submission compiles and runs in a sandbox with no network; nothing runs on the server's host: the
+      # verifier group the Environment Server lends /verify (competitive_coding_challenges_environment_server
+      # below), or, when none is lent (a re-verification), a fresh sandbox per grade from this provider. Pass a
       # provider config that binds `sandbox`, such as
       # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml, and set CCC_SANDBOX_IMAGE to an
-      # image built from sandbox/Dockerfile. num_parallel_requests caps concurrent sandboxes, and
-      # test_batch_size must not exceed sandbox_config.resources.cpu. See the README ("Sandbox").
+      # image built from sandbox/Dockerfile. test_batch_size must not exceed sandbox_config.resources.cpu.
+      # See the README ("Sandbox").
       sandbox_provider: sandbox
       sandbox_config:
         image: ${oc.env:CCC_SANDBOX_IMAGE,null}
@@ -63,5 +66,23 @@ competitive_coding_challenges_environment_server:
       agent_server:
         type: responses_api_agents
         name: competitive_coding_challenges_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Each admitted episode holds a verifier group while its grade waits for one of the server's
+      # num_parallel_requests slots, so admit no more episodes than that; excess episodes wait at admission.
+      # Raise both together.
+      max_concurrent_episodes: 16
+      queue_timeout_seconds: 21600
+      # Simple Agent only calls the model, in its own process. Just before grading, the Environment Server starts one
+      # group with no network, from the image and working directory competitive_coding_challenges declares, and
+      # lends it to /verify.
+      verifier_sandbox:
+        provider: sandbox
+        # Covers the default episode and cleanup timeouts.
+        ttl_s: 25200
+        # As the server's sandbox_config.resources: test_batch_size tests run at once under wall-clock limits.
+        resources:
+          cpu: 8
+          memory_mib: 16384
+        metadata:
+          benchmark: competitive-coding
+        # The problem data must be at sandbox_config.problem_data_dir in this group too: add the same volume as
+        # sandbox_config.provider_options.volumes here (provider_options.volumes), or bake it into the image.

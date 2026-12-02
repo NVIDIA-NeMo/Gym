@@ -18,21 +18,26 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI
 from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.config import get_global_config_dict
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import SandboxAccess, resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSeedSessionRequest,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    VerifierMode,
+    borrow,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import SandboxVerificationError
@@ -41,7 +46,12 @@ from resources_servers.competitive_coding_challenges.ccc_eval import (
     CCCEvaluator,
     extract_final_code_block,
 )
-from resources_servers.competitive_coding_challenges.sandbox_evaluator import CCCSandboxConfig, evaluate_in_sandbox
+from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
+    DEFAULT_WORK_DIR,
+    CCCSandboxConfig,
+    evaluate_in_lent_sandbox,
+    evaluate_in_sandbox,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -57,6 +67,9 @@ class CompetitiveCodingChallengesVerifyRequest(BaseVerifyRequest):
     subtask: Optional[str] = None
     name: Optional[str] = None
     subtask_score: Optional[float] = None
+    # The verifier group (body key NG_SANDBOX_ACCESS_KEY) the Environment Server starts right before /verify and lends
+    # it; the submission compiles and runs in it. Excluded from dumps, so no response or result carries it.
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 class CompetitiveCodingChallengesVerifyResponse(BaseVerifyResponse):
@@ -119,10 +132,11 @@ class CompetitiveCodingChallengesResourcesServerConfig(BaseResourcesServerConfig
     # Score a `min` subtask as its lowest test score times its points, as IOI does, instead of
     # all-or-nothing. Grading of a subtask stops at the first test that settles its score either way.
     partial_credit: bool = False
-    # Every submission compiles and runs in a fresh sandbox from this provider; nothing runs on the server's host.
-    # Names a top-level sandbox block, such as `sandbox` from
-    # nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml, or is an inline provider mapping.
-    # num_parallel_requests caps concurrent sandboxes.
+    # Every submission compiles and runs in a sandbox; nothing runs on the server's host. In the shipped pairing that
+    # is the verifier group the Environment Server lends /verify, from sandbox_config's image (see sandbox_group). For
+    # a caller that lends none, such as a re-verification, it is a fresh sandbox per grade from this provider: a
+    # top-level sandbox block, such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml,
+    # or an inline provider mapping. num_parallel_requests caps concurrent grades on both paths.
     sandbox_provider: str | dict[str, Any]
     sandbox_config: CCCSandboxConfig = Field(default_factory=CCCSandboxConfig)
 
@@ -146,12 +160,20 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
+    # The verifier compiles and runs the model's code, so it always runs in a sandbox: a fresh group with no network
+    # that the Environment Server starts right before /verify, from the image sandbox_group() declares, and lends it;
+    # or, for a caller that lends none, such as a re-verification, a fresh sandbox of this server's own.
+    verifier_mode: ClassVar[VerifierMode] = "separate"
     config: CompetitiveCodingChallengesResourcesServerConfig
 
     _evaluator: Optional[CCCEvaluator] = PrivateAttr(default=None)
     _log_lock: Optional[Any] = PrivateAttr(default=None)
     _sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str], CCCSandboxConfig]] = PrivateAttr(default=None)
     _sandbox_semaphore: Optional[asyncio.Semaphore] = PrivateAttr(default=None)
+    # One grade at a time per lent group in this process: a /verify the caller resent after a dropped connection
+    # waits for the first instead of running its tests beside it. The runner's lock file keeps grades in a group
+    # from overlapping across workers too, and after a first grade whose client went away.
+    _lent_sandbox_locks: WeakValueDictionary = PrivateAttr(default_factory=WeakValueDictionary)
 
     def _subtask_max_score(self, body: CompetitiveCodingChallengesVerifyRequest) -> Optional[float]:
         if body.subtask_score is not None:
@@ -359,6 +381,11 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             key["total_score"] = agent_metrics["total_score"]
         return key
 
+    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+        """The verifier's group starts from the image this server grades with, and each grade writes under the
+        working directory it would use in a fresh sandbox."""
+        return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=DEFAULT_WORK_DIR)
+
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
         # Fail at startup: a missing or unknown provider would otherwise mask every sample as a verifier error.
@@ -417,11 +444,17 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             }
             if payload.get("total_time") is not None:
                 evaluation_entry["total_time"] = payload["total_time"]
-            details = await self._evaluate_in_sandbox(evaluation_entry)
+            details = await self._evaluate_in_sandbox(evaluation_entry, body.ng_sandbox_access)
             reward = self._compute_reward(body, details)
         except SandboxVerificationError as e:
             # The environment failed, not the policy: exclude the sample rather than score it.
-            LOG.warning("competitive_coding_challenges sandbox verification failed (%s): %s", e.failure_kind, e)
+            LOG.warning(
+                "competitive_coding_challenges sandbox verification (%s) failed on problem %s (%s): %s",
+                "lent" if body.ng_sandbox_access is not None else "own",
+                body.problem_id,
+                e.failure_kind,
+                e,
+            )
             failure_kind, failure_reason = e.failure_kind, str(e)
             details = {"error": str(e)}
         except ImportError:
@@ -473,7 +506,13 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             self._sandbox_target = (provider, metadata, self.config.sandbox_config.with_no_network(provider))
         return self._sandbox_target
 
-    async def _evaluate_in_sandbox(self, entry: dict[str, Any]) -> dict[str, Any]:
+    async def _evaluate_in_sandbox(self, entry: dict[str, Any], access: SandboxAccess | None = None) -> dict[str, Any]:
+        """Grade in the verifier group lent to /verify, or else in a fresh sandbox of this server's own.
+
+        Each grade takes one of ``num_parallel_requests`` slots on both paths, so the tests that run at once stay
+        bounded however many groups the Environment Server lends. Raises ``SandboxVerificationError`` when no sandbox
+        can grade; the submission never runs on this server.
+        """
         await self._evaluator.load_metadata()
         # An unknown problem fails here, before a sandbox exists.
         self._evaluator.get_problem_metadata(entry["problem_id"], entry["competition_id"])
@@ -489,6 +528,8 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             key: self._evaluator.config[key]
             for key in ("test_batch_size", "time_scale", "run_all_tests", "grade_all_subtasks", "partial_credit")
         }
+        if access is not None:
+            return await self._evaluate_in_lent_sandbox(access, entry, evaluator_config, sandbox_config)
         async with self._sandbox_semaphore:
             return await evaluate_in_sandbox(
                 entry,
@@ -497,6 +538,47 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
                 config=sandbox_config,
                 metadata=metadata,
             )
+
+    async def _evaluate_in_lent_sandbox(
+        self,
+        access: SandboxAccess,
+        entry: dict[str, Any],
+        evaluator_config: dict[str, Any],
+        sandbox_config: CCCSandboxConfig,
+    ) -> dict[str, Any]:
+        """Borrow the lent verifier group, grade in it, and release the client; the Environment Server stops it.
+
+        A grade waits for an earlier one in the same group before it takes a slot, so a resent /verify holds no slot
+        while it waits.
+
+        Raises:
+            SandboxVerificationError: ``provider_unavailable`` if the group cannot be borrowed, or as
+                ``evaluate_in_lent_sandbox`` raises.
+        """
+        key = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
+        lock = self._lent_sandbox_locks.setdefault(key, asyncio.Lock())
+        async with lock, self._sandbox_semaphore:
+            try:
+                sandbox = await borrow(access)
+            except ImportError:
+                # A missing provider SDK is a deployment error: masking it would hide it behind every row.
+                raise
+            except Exception as e:
+                raise SandboxVerificationError(
+                    PROVIDER_UNAVAILABLE, f"borrowing the lent sandbox failed: {e!r}"
+                ) from e
+            try:
+                return await evaluate_in_lent_sandbox(
+                    sandbox, entry, evaluator_config=evaluator_config, config=sandbox_config
+                )
+            finally:
+                # A failed release must not replace the grade or the error above it.
+                try:
+                    await sandbox.disconnect()
+                except Exception:
+                    LOG.warning(
+                        "competitive_coding_challenges could not release its client of the lent sandbox", exc_info=True
+                    )
 
     async def _append_log_jsonl(
         self,

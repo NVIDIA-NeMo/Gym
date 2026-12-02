@@ -13,13 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Grade a submission in a fresh provider sandbox: the only place a submission compiles or runs.
+"""Grade a submission in a sandbox, the only place a submission compiles or runs: the verifier group an
+Environment Server lends ``/verify``, or a fresh sandbox of this server's own.
 
 This module runs in the Gym server. Each verification uploads ``sandbox/sandbox_runner.py`` and
 ``ccc_eval.py``, the evaluator, which run only in the sandbox; nothing else from this server is
-uploaded. The server itself only loads problem metadata, for scoring. The upload and run go through
-``nemo_gym.verification.sandbox_verification.run_verification_sandbox``, which raises
-``SandboxVerificationError`` on a sandbox or runner failure so the caller can mask the sample.
+uploaded. The server itself only loads problem metadata, for scoring. A lent group grades through
+``run_verification_in_sandbox`` (``evaluate_in_lent_sandbox``) and a fresh sandbox through
+``run_verification_sandbox`` (``evaluate_in_sandbox``); both raise ``SandboxVerificationError`` on a sandbox or
+runner failure so the caller can mask the sample.
 The problem's grader files and tests are read from ``problem_data_dir``, which must already
 exist in the sandbox (baked into the image or mounted), because full-problem test sets reach
 hundreds of megabytes. Write it with ``split_problem_metadata.py``.
@@ -35,10 +37,11 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from nemo_gym.sandbox import SandboxProvider
+from nemo_gym.sandbox import AsyncSandbox, SandboxProvider, cpu_cap_env
 from nemo_gym.verification import (
     RUNNER_FILE,
     SandboxVerificationConfig,
+    run_verification_in_sandbox,
     run_verification_sandbox,
 )
 
@@ -47,6 +50,7 @@ _CCC_DIR = Path(__file__).parent
 _RUNNER = _CCC_DIR / "sandbox" / RUNNER_FILE
 # The evaluator, uploaded under the same name so the runner can import it.
 _HARNESS_FILES = ("ccc_eval.py",)
+# Each grade writes under its own subdirectory of it, in a fresh sandbox or in a lent group.
 DEFAULT_WORK_DIR = "/tmp/ccc_verify"
 
 
@@ -94,21 +98,69 @@ async def evaluate_in_sandbox(
     metadata: Mapping[str, str],
     work_dir: str = DEFAULT_WORK_DIR,
 ) -> dict[str, Any]:
-    """Sandboxed equivalent of ``CCCEvaluator.eval_single``; raises ``SandboxVerificationError`` on infra failure."""
+    """Sandboxed equivalent of ``CCCEvaluator.eval_single`` in a fresh sandbox, stopped on every path; raises
+    ``SandboxVerificationError`` on infra failure."""
     return await run_verification_sandbox(
         provider=provider,
         config=config,
-        files={
-            RUNNER_FILE: _RUNNER.read_text(encoding="utf-8"),
-            **{name: (_CCC_DIR / name).read_text(encoding="utf-8") for name in _HARNESS_FILES},
-        },
-        request={
-            "entry": entry,
-            "problem_file": problem_file(config.problem_data_dir, entry.get("competition_id"), entry["problem_id"]),
-            "config": dict(evaluator_config),
-        },
+        files=_runner_files(),
+        request=_request(entry, evaluator_config, config),
         exec_timeout_s=config.exec_timeout_s,
         parse_result=_parse_result,
         metadata=metadata,
         work_dir=work_dir,
     )
+
+
+async def evaluate_in_lent_sandbox(
+    sandbox: AsyncSandbox,
+    entry: dict[str, Any],
+    *,
+    evaluator_config: Mapping[str, Any],
+    config: CCCSandboxConfig,
+    work_dir: str = DEFAULT_WORK_DIR,
+) -> dict[str, Any]:
+    """Grade ``entry`` as ``evaluate_in_sandbox`` does, in ``sandbox``, the verifier group an Environment Server lent
+    ``/verify``, and leave it up for its owner to stop.
+
+    The runner, evaluator and request go into a new directory under ``work_dir``, and the runner waits for any
+    earlier runner in the group to exit (``lock_path``), so test time limits never share the group's CPUs with
+    another grade. The group started from the image this server declared, with no network; its CPUs and memory are
+    the Environment Server's ``verifier_sandbox.resources``, and ``problem_data_dir`` must be mounted or baked in there
+    too.
+
+    Raises:
+        SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files,
+            ``verifier_error`` if it could not run the runner or report a valid result.
+    """
+    return await run_verification_in_sandbox(
+        sandbox,
+        files=_runner_files(),
+        request={**_request(entry, evaluator_config, config), "lock_path": lock_path(work_dir)},
+        exec_timeout_s=config.exec_timeout_s,
+        parse_result=_parse_result,
+        work_dir=work_dir,
+        python=config.python,
+        # The environment a fresh sandbox of config starts with.
+        env=cpu_cap_env(config.resources.cpu) | config.env,
+    )
+
+
+def lock_path(work_dir: str) -> str:
+    """The file every runner in a lent group locks first, in the group's working directory."""
+    return f"{work_dir.rstrip('/')}/.grade.lock"
+
+
+def _runner_files() -> dict[str, str]:
+    return {
+        RUNNER_FILE: _RUNNER.read_text(encoding="utf-8"),
+        **{name: (_CCC_DIR / name).read_text(encoding="utf-8") for name in _HARNESS_FILES},
+    }
+
+
+def _request(entry: dict[str, Any], evaluator_config: Mapping[str, Any], config: CCCSandboxConfig) -> dict[str, Any]:
+    return {
+        "entry": entry,
+        "problem_file": problem_file(config.problem_data_dir, entry.get("competition_id"), entry["problem_id"]),
+        "config": dict(evaluator_config),
+    }

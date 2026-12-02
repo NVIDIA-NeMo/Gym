@@ -21,9 +21,14 @@ Grades one submission with ``CCCEvaluator``. ``ProcessSandbox`` runs each of its
 commands the way the NeMo Skills sandbox's ``execute_shell`` does, which is what the
 competitive-coding baselines were scored with. The per-test time and memory limits come
 from each problem's ``run.sh``.
+
+``REQUEST_JSON`` holds ``entry``, ``problem_file``, ``config`` and, in a sandbox that stays up
+(the verifier group an Environment Server lends), ``lock_path``: a file every runner in it
+locks first, so one grade runs at a time.
 """
 
 import asyncio
+import fcntl
 import json
 import os
 import resource
@@ -114,6 +119,11 @@ def _disable_core_dumps() -> None:
 
 def main(request_path: Path, result_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    if request.get("lock_path"):
+        # One grade at a time in a sandbox that stays up: a runner left by an earlier /verify (whose client went away,
+        # or that ran on another worker) finishes before this one's tests start their wall-clock limits. The lock is
+        # held until this process exits; the tests do not inherit it.
+        fcntl.flock(os.open(request["lock_path"], os.O_RDWR | os.O_CREAT, 0o600), fcntl.LOCK_EX)
     # Absolute: ccc_eval cds into per-test directories and exports TMPDIR relative to this path.
     work_dir = request_path.resolve().parent / "work"
     work_dir.mkdir(exist_ok=True)
