@@ -130,7 +130,7 @@ class TestApp:
         request.session = {SESSION_ID_KEY: "rollout-123"}
 
         # Mock the server_client.post to return a successful verification
-        mock_response = AsyncMock()
+        mock_response = AsyncMock(status=200)
         mock_response.json = AsyncMock(return_value={"reward": 1.0, "extracted_answer": "4"})
         server.server_client.post = AsyncMock(return_value=mock_response)
 
@@ -194,6 +194,41 @@ class TestApp:
         assert call_args.kwargs["server_name"] == "custom_math_grader"
         assert call_args.kwargs["json"]["ng_sandbox_access"]["connection"]["descriptor"] == {"id": "grader"}
         assert call_args.kwargs["url_path"] == "/verify"
+        server.tool_manager.cleanup_request.assert_awaited_once_with("rollout-123")
+
+    @pytest.mark.parametrize(
+        ("status", "payload", "exception", "message"),
+        [
+            (503, {"reward": 1.0}, RuntimeError, "custom_math_grader.*HTTP 503"),
+            (302, {"reward": 0.0}, RuntimeError, "custom_math_grader.*HTTP 302"),
+            (
+                422,
+                {"detail": [{"loc": ["body", "ng_sandbox_access"]}]},
+                ValueError,
+                "delegated_verifier_sandbox.targets",
+            ),
+        ],
+    )
+    async def test_rejects_unsuccessful_grader_response(self, status, payload, exception, message) -> None:
+        config = NSToolsConfig(
+            host="127.0.0.1",
+            port=8080,
+            entrypoint="",
+            name="ns_tools",
+            verifiers={"math": ResourcesServerRef(type="resources_servers", name="custom_math_grader")},
+            default_verifier="math",
+        )
+        server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server.tool_manager = MagicMock(spec_set=ToolManager)
+        reply = AsyncMock(status=status)
+        reply.json.return_value = payload
+        server.server_client.post = AsyncMock(return_value=reply)
+        body = MagicMock(spec=NSToolsVerifyRequest)
+        body.verifier_type = None
+        request = MagicMock()
+        request.session = {SESSION_ID_KEY: "rollout-123"}
+        with pytest.raises(exception, match=message):
+            await server.verify(request, body)
         server.tool_manager.cleanup_request.assert_awaited_once_with("rollout-123")
 
     async def test_verify_cleans_up_when_verifier_fails(self) -> None:
@@ -277,7 +312,7 @@ class TestApp:
         )
         server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
-        mock_response = AsyncMock()
+        mock_response = AsyncMock(status=200)
         mock_response.json = AsyncMock(return_value=delegated)
         server.server_client.post = AsyncMock(return_value=mock_response)
 
@@ -331,7 +366,7 @@ class TestApp:
         )
         server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
-        mock_response = AsyncMock()
+        mock_response = AsyncMock(status=200)
         mock_response.json = AsyncMock(return_value={"reward": 0.0})
         server.server_client.post = AsyncMock(return_value=mock_response)
 
@@ -394,7 +429,7 @@ class TestApp:
         )
         server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
-        mock_response = AsyncMock()
+        mock_response = AsyncMock(status=200)
         mock_response.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=mock_response)
 
@@ -721,7 +756,7 @@ async def _real_python_tool_server(
     try:
         await tool_manager.list_all_tools()
         server, _ = _session_server(tool_manager)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         request = MagicMock()
@@ -749,7 +784,7 @@ class TestResourcesSessions:
         verifying = asyncio.Event()
         finish_verification = asyncio.Event()
         reseeding = asyncio.Event()
-        reply = AsyncMock()
+        reply = AsyncMock(status=200)
         reply.json = AsyncMock(return_value={"reward": 1.0})
 
         async def delegate(**kwargs):
@@ -784,7 +819,7 @@ class TestResourcesSessions:
     def test_checkpoint_failed_verify_cleanup_stays_owned_until_retry(self) -> None:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         server.server_client.global_config_dict = {"checkpoint": {"enabled": True, "control_auth_token": "test-only"}}
@@ -812,7 +847,7 @@ class TestResourcesSessions:
         import nemo_gym.server_runtime.base_resources_server as base_resources
 
         server, app = _session_server(FakePythonToolManager())
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         server.server_client.global_config_dict = {"checkpoint": {"enabled": True, "control_auth_token": "test-only"}}
@@ -1102,7 +1137,7 @@ class TestResourcesSessions:
         client = TestClient(app, raise_server_exceptions=False)
         assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200
         assert client.post("/stateful_python_code_exec", json={"code": "x = 1"}).status_code == 200
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         tool_manager.cleanup_error = RuntimeError("sandbox unreachable")
@@ -1227,7 +1262,7 @@ class TestResourcesSessions:
         assert client.post("/stateful_python_code_exec", json={"code": "print(4)"}).status_code == 200
         recorded = server._timing_by_session["rs-1"][0]
         expected_seconds = recorded["execution_time_seconds"]
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(
             side_effect=[RuntimeError("verifier reply lost") if first_call_fails else verifier_reply, verifier_reply]
@@ -1249,7 +1284,7 @@ class TestResourcesSessions:
         client = TestClient(app)
         assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200
         assert client.post("/stateful_python_code_exec", json={"code": "print(2 + 2)"}).status_code == 200
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
 
@@ -1266,7 +1301,7 @@ class TestResourcesSessions:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
         client = TestClient(app)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         assert client.post("/seed_session", json=VERIFY_BODY).status_code == 200
@@ -1292,7 +1327,7 @@ class TestResourcesSessions:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
         client = TestClient(app)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
 
@@ -1320,7 +1355,7 @@ class TestResourcesSessions:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
         client = TestClient(app, raise_server_exceptions=False)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         assert client.post("/seed_session", json=VERIFY_BODY).status_code == 200
@@ -1347,7 +1382,7 @@ class TestResourcesSessions:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
         client = TestClient(app, raise_server_exceptions=False)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         assert client.post("/seed_session", json=VERIFY_BODY).status_code == 200
@@ -1377,7 +1412,7 @@ class TestResourcesSessions:
         manager = FakePythonToolManager()
         server, app = _session_server(manager)
         client = TestClient(app)
-        verifier_reply = AsyncMock()
+        verifier_reply = AsyncMock(status=200)
         verifier_reply.json = AsyncMock(return_value={"reward": 1.0})
         server.server_client.post = AsyncMock(return_value=verifier_reply)
         assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200

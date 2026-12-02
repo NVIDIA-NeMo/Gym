@@ -7,8 +7,6 @@ from collections.abc import Iterator
 from pytest import MonkeyPatch, fixture
 
 from nemo_gym.sandbox import SandboxAccess
-from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, checks_in_lent_sandbox
-from resources_servers.math_with_judge.library_check import check
 
 
 TEST_VERIFIER_ACCESS = SandboxAccess.model_validate(
@@ -22,6 +20,9 @@ TEST_VERIFIER_ACCESS = SandboxAccess.model_validate(
 @fixture
 def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
     """Run the worker entrypoint on trusted test inputs in a forked child, without a provider."""
+    from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, checks_in_lent_sandbox
+    from resources_servers.math_with_judge.library_check import check
+
     actual = LibraryJudgeMathResourcesServer._verify_answer_in_lent_sandbox
 
     async def check_fixture(

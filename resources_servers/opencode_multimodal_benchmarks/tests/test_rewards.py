@@ -6,6 +6,8 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 from resources_servers.opencode_multimodal_benchmarks.rewards import OpenCodeToolRewardConfig, score_opencode_tools
 
 
@@ -378,20 +380,27 @@ async def test_masked_base_verifier_result_preserves_original_response_without_s
     assert "opencode_tool_reward" not in result.model_dump()
 
 
+@pytest.fixture
+def training_verifier_fields(resource, request):
+    if resource != "math_with_judge":
+        return {}
+    pytest.importorskip("math_verify")
+    request.getfixturevalue("math_verifier_session")
+    return {"ng_sandbox_access": TEST_VERIFIER_ACCESS}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resource,answer", [("mcqa", "A"), ("math_with_judge", "2")])
 @pytest.mark.parametrize("correct", [True, False])
 @pytest.mark.parametrize("split_blocks", [False, True])
 async def test_existing_training_graders_shape_real_scores_and_preserve_tool_evidence(
-    resource, answer, correct, split_blocks
+    resource, answer, correct, split_blocks, training_verifier_fields
 ):
     import importlib
     from unittest.mock import MagicMock
 
     from nemo_gym.client import ServerClient
 
-    if resource == "math_with_judge":
-        pytest.importorskip("math_verify")
     component = {"mcqa": "mcqa_tool_rewards", "math_with_judge": "math_tool_rewards"}[resource]
     entrypoint = importlib.import_module(f"resources_servers.{component}.app")
     request_type = entrypoint.ToolRewardVerifyRequest
@@ -419,6 +428,7 @@ async def test_existing_training_graders_shape_real_scores_and_preserve_tool_evi
             "responses_create_params": {"input": []},
             "response": response,
             "expected_answer": answer if correct else ("B" if resource == "mcqa" else "3"),
+            **training_verifier_fields,
             "question": "Solve the task",
             "options": [{"A": "first"}, {"B": "second"}],
             "ng_trajectory": trajectory(),
@@ -483,6 +493,7 @@ async def test_math_judge_records_final_shaped_grade(verdict, base, calls, reply
         response=tool_response("\\boxed{2}"),
         expected_answer="3",
         question="Solve this task",
+        ng_sandbox_access=TEST_VERIFIER_ACCESS,
         ng_trajectory=trajectory(),
     )
     with rollout_context("math-judge-tool-rewards"):
