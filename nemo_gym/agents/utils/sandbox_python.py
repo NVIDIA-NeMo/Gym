@@ -417,7 +417,7 @@ class SandboxPythonRuntime:
     async def _build_site_packages(self, platform: SandboxPlatform, destination: Path) -> None:
         uv = shutil.which("uv")
         if uv is None:
-            raise RuntimeError("Building a sandbox Python runtime requires uv on the Agent Server host")
+            raise RuntimeError("Building a sandbox Python runtime requires uv on the host of the server that builds it")
         LOG.info("Building the %s sandbox runtime for %s into %s", self.harness, platform.wheel_platform, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=".build-", dir=destination.parent))

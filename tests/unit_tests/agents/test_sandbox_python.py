@@ -307,7 +307,7 @@ async def test_the_host_build_requires_uv(host, monkeypatch) -> None:
     monkeypatch.setattr(sandbox_python.shutil, "which", lambda name: None)
     runtime = SandboxPythonRuntime(harness="stirrup", requirements=("stirrup==0.1.12",), import_check="import x")
 
-    with pytest.raises(RuntimeError, match="requires uv on the Agent Server host"):
+    with pytest.raises(RuntimeError, match="requires uv on the host of the server that builds it"):
         await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 35))
 
 
