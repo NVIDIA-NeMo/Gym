@@ -14,6 +14,7 @@ adme_tier5_comparison_agent:
       datasets:
         - name: adme-tier5-comparison
           type: benchmark
+          taskset: litmus-bench/config_adme_comparison
           jsonl_fpath: benchmarks/litmus-bench/data/adme-tier5-comparison_benchmark.jsonl
           prompt_config: null
           prepare_script: benchmarks/litmus-bench/prepare.py

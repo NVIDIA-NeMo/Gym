@@ -14,6 +14,7 @@ chartography_opencode_agent:
       # num_repeats: 10 matches the published protocol (the all-pass rate over ten runs per task).
       - name: chartography_opencode
         type: benchmark
+        taskset: chartography_opencode
         jsonl_fpath: benchmarks/chartography_opencode/data/chartography_opencode_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/chartography_opencode/prepare.py

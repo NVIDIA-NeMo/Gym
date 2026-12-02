@@ -45,6 +45,7 @@ deepswe_opencode_agent:
       datasets:
         - name: deepswe_v1_1
           type: benchmark
+          taskset: deepswe
           jsonl_fpath: benchmarks/deepswe/data/deepswe_benchmark.jsonl
           prepare_script: benchmarks/deepswe/prepare.py
           num_repeats: 10

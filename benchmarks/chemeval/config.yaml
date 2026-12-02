@@ -19,6 +19,7 @@ chemeval:
       datasets:
       - name: chemeval
         type: benchmark
+        taskset: chemeval
         jsonl_fpath: benchmarks/chemeval/data/test.jsonl
         prepare_script: benchmarks/chemeval/prepare.py
         num_repeats: 1

@@ -13,6 +13,7 @@ frontierscience_olympiad_frontierscience_judge_simple_agent:
       datasets:
       - name: frontierscience_olympiad
         type: benchmark
+        taskset: frontierscience_olympiad
         jsonl_fpath: benchmarks/frontierscience_olympiad/data/frontierscience_olympiad_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/frontierscience_olympiad/prepare.py

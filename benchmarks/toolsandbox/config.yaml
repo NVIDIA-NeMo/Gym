@@ -14,6 +14,7 @@ toolsandbox_benchmark_agent:
       datasets:
       - name: toolsandbox
         type: benchmark
+        taskset: toolsandbox
         jsonl_fpath: benchmarks/toolsandbox/data/toolsandbox_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/toolsandbox/prepare.py

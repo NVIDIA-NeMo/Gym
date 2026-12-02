@@ -15,6 +15,7 @@ minif2f_math_formal_lean_simple_agent:
       datasets:
       - name: minif2f
         type: benchmark
+        taskset: minif2f
         jsonl_fpath: benchmarks/minif2f/data/minif2f_benchmark.jsonl
         prompt_config: benchmarks/prompts/lean4/formal-proof-deepseek-prover-v2.yaml
         prepare_script: benchmarks/minif2f/prepare.py

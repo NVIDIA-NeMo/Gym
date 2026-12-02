@@ -16,6 +16,7 @@ aegis_v4_safety_benchmark_simple_agent:
       datasets:
       - name: aegis_v4_safety
         type: benchmark
+        taskset: aegis_v4_safety
         jsonl_fpath: benchmarks/aegis_v4_safety/data/aegis_v4_safety_benchmark.jsonl
         prompt_config: benchmarks/aegis_v4_safety/prompt.yaml
         prepare_script: benchmarks/aegis_v4_safety/prepare.py

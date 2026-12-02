@@ -41,6 +41,7 @@ secque_simple_agent:
       datasets:
         - name: secque
           type: benchmark
+          taskset: secque
           jsonl_fpath: benchmarks/secque/data/secque_benchmark.jsonl
           prompt_config: benchmarks/secque/prompts/default.yaml
           prepare_script: benchmarks/secque/prepare.py

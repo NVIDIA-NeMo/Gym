@@ -15,6 +15,7 @@ proofnet_math_formal_lean_simple_agent:
       datasets:
       - name: proofnet
         type: benchmark
+        taskset: proofnet
         jsonl_fpath: benchmarks/proofnet/data/proofnet_benchmark.jsonl
         prompt_config: benchmarks/prompts/lean4/formal-proof-deepseek-prover-v2.yaml
         prepare_script: benchmarks/proofnet/prepare.py

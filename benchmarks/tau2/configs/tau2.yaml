@@ -26,6 +26,7 @@ tau2_benchmark_agent:
       # configured for each individual domain.
       - name: tau2
         type: benchmark
+        taskset: tau2/configs/tau2
         jsonl_fpath: benchmarks/tau2/data/tau2_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/tau2/prepare.py

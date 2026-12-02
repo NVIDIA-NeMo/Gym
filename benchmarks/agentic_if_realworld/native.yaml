@@ -10,6 +10,7 @@ agentic_if_realworld_resources:
       datasets:
         - name: agentic_if_realworld
           type: benchmark
+          taskset: agentic_if_realworld
           jsonl_fpath: benchmarks/agentic_if_realworld/data/prepared.jsonl
           prepare_script: benchmarks/agentic_if_realworld/prepare.py
           num_repeats: 1

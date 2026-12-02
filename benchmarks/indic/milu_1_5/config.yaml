@@ -20,6 +20,7 @@ milu_1_5_simple_agent:
       datasets:
         - name: milu_1_5
           type: benchmark
+          taskset: indic/milu_1_5
           jsonl_fpath: benchmarks/indic/milu_1_5/data/milu_1_5_benchmark.jsonl
           prepare_script: benchmarks/indic/milu_1_5/prepare.py
           prompt_config: benchmarks/indic/milu_1_5/prompts/default.yaml

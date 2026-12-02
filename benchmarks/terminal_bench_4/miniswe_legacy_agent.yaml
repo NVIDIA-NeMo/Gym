@@ -14,6 +14,7 @@ terminal_bench_4_miniswe:
       datasets:
       - name: terminal_bench_4
         type: benchmark
+        taskset: terminal_bench_4
         jsonl_fpath: benchmarks/terminal_bench_4/data/benchmark.jsonl
         prepare_script: benchmarks/terminal_bench_4/prepare.py
         num_repeats: 1

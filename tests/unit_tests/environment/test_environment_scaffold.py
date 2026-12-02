@@ -34,6 +34,7 @@ from nemo_gym.environment.scaffold import (
 from nemo_gym.environment.validation import validate_environment
 from nemo_gym.rollouts.rollout_collection import _environment_servers_by_agent
 from nemo_gym.verification.verifier_fixture import exercise_verifier_fixture
+from tests.unit_tests.test_taskset_names import taskset_problem
 
 
 @pytest.mark.parametrize("installed_version", ["0.7.0", "0.7.0rc0", "0.7.0rc0+local"])
@@ -92,6 +93,13 @@ def test_scaffolds_and_validates_every_kind_and_profile(
     assert (manifest.requirements.gpu, manifest.requirements.network) == ("unknown", "unknown")
     assert manifest.primary_metric == ("TODO" if benchmark else None)
     assert (manifest.capabilities, manifest.domains) == ("unknown", "unknown")
+    # The config names its taskset after the catalog entry, as the repository's taskset check requires; the
+    # manifest's copy of the dataset does not repeat the manifest's name.
+    config = yaml.safe_load((asset / "config.yaml").read_text(encoding="utf-8"))
+    (dataset,) = config["sample_resources_server"]["resources_servers"]["sample"]["datasets"]
+    assert dataset["taskset"] == ("sample" if benchmark else "sample:example")
+    assert taskset_problem(dataset["taskset"], manifest.name) is None
+    assert "taskset" not in manifest.datasets[0].model_dump()
     report = validate_environment(asset / "manifest.yaml")
     if profile in {IntegrationProfile.CUSTOM_GYM_AGENT_LOOP, IntegrationProfile.EXTERNAL_AGENT_LOOP}:
         assert report.inferred_profile == "unknown"
@@ -819,6 +827,9 @@ def test_reuse_of_a_shipped_scorer_validates_and_routes(tmp_path: Path, scorer: 
     config = yaml.safe_load(result.asset_dir.joinpath("config.yaml").read_text(encoding="utf-8"))
     # Pin the inherit path: if the scorer stopped bundling its server, this test should notice.
     assert config["reused_environment_server"]["_inherit_from"] == f"{scorer}_environment_server"
+    # A reused scorer keeps the dataset on the agent, still named after the catalog entry.
+    (dataset,) = config["reused_agent"]["responses_api_agents"]["simple_agent"]["datasets"]
+    assert dataset["taskset"] == "reused"
     validate_environment(result.asset_dir / "manifest.yaml")
     resolved = _resolve_workloads(tmp_path, result.asset_dir)
     assert _environment_servers_by_agent(resolved) == {"reused_agent": ["reused_environment_server"]}

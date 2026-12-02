@@ -3,8 +3,8 @@
 """Catalog names and tasksets that were renamed, each with the name that replaced it.
 
 A catalog name is a manifest's ``name``: the folder path of its manifest under ``benchmarks/`` or ``environments/``.
-It names a taskset, never the harness that runs it, so a config that only changes the harness is a run preset of its
-taskset's catalog name and has no manifest of its own.
+It names a taskset, never the harness that runs it, so a config that changes only what its benchmark leaves open, such
+as the harness, is a run preset of its taskset's catalog name and has no manifest of its own.
 
 An old name keeps working. The catalog lists only the new name, even where the old name's config is now a run preset,
 and ``gym list``, ``gym env validate``, ``gym env test``, ``gym env publish`` and an evaluation comparison's reward
@@ -106,13 +106,15 @@ def moved_run_preset_warning(old: str, new: str) -> str:
 # it. Results that carry an old name come from runs before the rename; a repository check refuses the old names in
 # configs.
 RENAMED_TASKSETS: dict[str, tuple[str, ...]] = {
+    "agentic_if:benchmark": ("agentic_if",),
     "bird_interact:a_interact": ("bird_interact/lite/a_interact", "bird_interact/full/a_interact"),
     # The BIRD-Interact Environment Server's own example, which is no catalog entry.
     "bird_interact:a_interact_example": ("bird_interact_example:a_interact",),
     "bird_interact:c_interact": ("bird_interact/lite/c_interact", "bird_interact/full/c_interact"),
     "bird_interact:c_interact_example": ("bird_interact_example:c_interact",),
     "mm-coding:opencode": ("mm_coding_opencode",),
-    "officeqa_pro_examples": ("officeqa_pro:examples",),
+    "model_identity:benchmark": ("model_identity", "model_identity:example"),
+    "officeqa_pro_examples": ("officeqa_pro:example",),
     "swebench:multilingual": ("swebench/multilingual",),
     "swebench:multimodal": ("swebench/multimodal",),
     "swebench:pro": ("swebench/pro",),

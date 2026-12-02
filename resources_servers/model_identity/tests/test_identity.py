@@ -1135,7 +1135,7 @@ def test_prepared_panel_materializes_as_actual_episode_requests(tmp_path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     for i, row in enumerate(rows):
         # Gym builds the task from the flat row and the dataset's taskset, as collation does.
-        task = materialize_task(row, taskset="model_identity:benchmark")
+        task = materialize_task(row, taskset="model_identity")
         request = UserSimEpisodeRequest.model_validate(
             {"episode_id": {"rollout_id": f"{i}-0", "attempt": 0}, "task": task}
         )

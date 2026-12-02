@@ -16,6 +16,7 @@ musan_asr_with_pc_simple_agent:
       datasets:
       - name: musan
         type: benchmark
+        taskset: musan
         jsonl_fpath: benchmarks/musan/data/musan_benchmark.jsonl
         prompt_config: benchmarks/musan/prompts/default.yaml
         prepare_script: benchmarks/musan/prepare.py

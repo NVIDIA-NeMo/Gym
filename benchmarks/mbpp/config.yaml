@@ -16,6 +16,7 @@ mbpp_evalplus_simple_agent:
       datasets:
       - name: mbpp
         type: benchmark
+        taskset: mbpp
         jsonl_fpath: benchmarks/mbpp/data/mbpp_benchmark.jsonl
         prompt_config: benchmarks/mbpp/prompts/default.yaml
         prepare_script: benchmarks/mbpp/prepare.py

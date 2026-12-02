@@ -15,6 +15,7 @@ putnam_bench_math_formal_lean_simple_agent:
       datasets:
       - name: putnam_bench
         type: benchmark
+        taskset: putnam_bench
         jsonl_fpath: benchmarks/putnam_bench/data/putnam_bench_benchmark.jsonl
         prompt_config: benchmarks/prompts/lean4/formal-proof-deepseek-prover-v2.yaml
         prepare_script: benchmarks/putnam_bench/prepare.py
