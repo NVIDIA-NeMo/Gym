@@ -38,6 +38,12 @@ starting Gym; the adapter does not install packages or download game assets.
 
 ## Isolation and configuration
 
+The benchmark configs use `single_agent_turn_legacy` to seed an agent session,
+run its author harness, and ask the resources server to verify the result.
+Regenerate prepared JSONL when upgrading from the relay-based configs. The
+prepare scripts now put harness inputs in `agent_context`, with scoring labels
+in `verifier_metadata`.
+
 Some upstream perception scorers evaluate model output as Python. They must
 run inside the provided Bubblewrap isolation boundary, with a clean environment,
 no network, no credentials, read-only source/runtime, and a single read-only

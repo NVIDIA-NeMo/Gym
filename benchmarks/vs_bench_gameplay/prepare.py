@@ -36,7 +36,11 @@ def prepare(output_fpath=OUTPUT, games=GAMES):
                 }
                 if episode is not None:
                     metadata["paper_episode"] = asdict(episode)
-                record = {"responses_create_params": {"input": "VS-Bench gameplay"}, "verifier_metadata": metadata}
+                record = {
+                    "responses_create_params": {"input": "VS-Bench gameplay"},
+                    "verifier_metadata": metadata,
+                    "agent_context": {"agent": {"values": metadata}},
+                }
                 stream.write(json.dumps(record) + "\n")
     temporary.rename(output_fpath)
     return output_fpath

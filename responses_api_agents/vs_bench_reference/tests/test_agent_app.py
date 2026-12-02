@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the Gym /run route through the actual upstream agent process."""
+"""Exercise the session-backed Gym episode through the actual upstream agent process."""
 
 import asyncio
 import json
@@ -11,10 +11,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow.parquet as pq
 import pytest
-from fastapi.testclient import TestClient
 
 from benchmarks.vs_bench.prepare import convert_row
-from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, LegacyAgentEnvironmentServerConfig
+from benchmarks.vs_bench.tests.session_http import episode_client, run_row
 from nemo_gym.client import ServerClient
 from responses_api_agents.vs_bench_reference.app import VSBenchAgentConfig, VSBenchReferenceAgent
 
@@ -78,45 +77,16 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
         max_reasoning_tokens=32000,
     )
     agent = VSBenchReferenceAgent(config=config, server_client=client)
-    with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as agent_http:
-        relay_client = MagicMock(spec=ServerClient)
-        relay_client.global_config_dict = {}
-
-        async def relay_post(**kwargs):
-            path = kwargs["url_path"]
-            if path == "/run":
-                upstream = await asyncio.to_thread(
-                    agent_http.post, path, content=kwargs["data"], headers={"content-type": "application/json"}
-                )
-            else:
-                assert path == "/aggregate_metrics"
-                upstream = await asyncio.to_thread(agent_http.post, path, json=kwargs["json"].model_dump(mode="json"))
-            reply = SimpleNamespace(status=upstream.status_code, headers=upstream.headers)
-            reply.ok = upstream.is_success
-            reply.read = AsyncMock(return_value=upstream.content)
-            return reply
-
-        relay_client.post = AsyncMock(side_effect=relay_post)
-        relay = LegacyAgentEnvironmentServer(
-            config=LegacyAgentEnvironmentServerConfig(
-                name="environment",
-                host="127.0.0.1",
-                port=8081,
-                entrypoint="",
-                agent_server={"type": "responses_api_agents", "name": "vs_bench_reference"},
-            ),
-            server_client=relay_client,
-        )
-        with TestClient(relay.setup_webserver(), raise_server_exceptions=False) as http:
-            response = http.post("/run", json=prepared)
-            assert response.status_code == 200, response.text
-            aggregate = http.post("/aggregate_metrics", json={"verify_responses": [response.json()]})
-            assert aggregate.status_code == 200, aggregate.text
-            metrics = aggregate.json()["agent_metrics"]
-            assert metrics["vs_bench/reasoning/kuhn_poker/count"] == 1
-            assert metrics["vs_bench/reasoning/kuhn_poker/accuracy"] == 1.0
-            assert metrics["vs_bench/reasoning/full_coverage"] is False
-    assert response.status_code == 200, response.text
+    with episode_client(agent) as (http, _):
+        response = run_row(http, prepared)
+        assert response.status_code == 200, response.text
+        assert "reward" in response.json(), response.text
+        aggregate = http.post("/aggregate_metrics", json={"verify_responses": [response.json()]})
+        assert aggregate.status_code == 200, aggregate.text
+        metrics = aggregate.json()["agent_metrics"]
+        assert metrics["vs_bench/reasoning/kuhn_poker/count"] == 1
+        assert metrics["vs_bench/reasoning/kuhn_poker/accuracy"] == 1.0
+        assert metrics["vs_bench/reasoning/full_coverage"] is False
     result = response.json()
     assert result["reward"] == 1.0
     assert result["author_source_variant"] == agent._author_source_variant
@@ -132,7 +102,7 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
 
 
 def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch):
-    from resources_servers.vs_bench_reference.app import VSBenchReferenceConfig, VSBenchReferenceServer
+    from resources_servers.vs_bench_reference.app import VSBenchReferenceServer
 
     raw = next(pq.ParquetFile(DATA / "perception/kuhn_poker.parquet").iter_batches(batch_size=1)).to_pylist()[0]
     prepared = convert_row("perception", "kuhn_poker", 0, raw)
@@ -158,14 +128,6 @@ def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch)
         return json.loads(out)["reward"]
 
     monkeypatch.setattr(VSBenchReferenceServer, "score_perception", score_fixture_only)
-    resource_client = MagicMock(spec=ServerClient)
-    resource_client.global_config_dict = {}
-    resource = VSBenchReferenceServer(
-        config=VSBenchReferenceConfig(
-            name="resource", host="127.0.0.1", port=8002, entrypoint="", author_root=str(AUTHOR), author_python=PYTHON
-        ),
-        server_client=resource_client,
-    )
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
     agent = VSBenchReferenceAgent(
@@ -183,49 +145,40 @@ def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch)
         ),
         server_client=client,
     )
-    with TestClient(resource.setup_webserver(), raise_server_exceptions=False) as scorer:
 
-        async def post(**kwargs):
-            if kwargs["server_name"] == "resource":
-                path = kwargs["url_path"]
-                response = await asyncio.to_thread(scorer.post, path, json=kwargs["json"])
-                reply = SimpleNamespace(
-                    ok=response.is_success, cookies={}, status=response.status_code, headers=response.headers
-                )
-                reply.read = AsyncMock(return_value=response.content)
-                return reply
-            result = {
-                "id": "fixture",
-                "created_at": 0,
-                "model": "test",
-                "object": "response",
-                "status": "completed",
-                "output": [
-                    {
-                        "id": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "type": "message",
-                        "content": [{"type": "output_text", "text": "{}", "annotations": []}],
-                    }
-                ],
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-            }
-            reply = SimpleNamespace(ok=True, cookies={})
-            reply.read = AsyncMock(return_value=json.dumps(result).encode())
-            return reply
+    async def post(**kwargs):
+        result = {
+            "id": "fixture",
+            "created_at": 0,
+            "model": "test",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "{}", "annotations": []}],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        reply = SimpleNamespace(ok=True, cookies={})
+        reply.read = AsyncMock(return_value=json.dumps(result).encode())
+        return reply
 
-        client.post = AsyncMock(side_effect=post)
-        with TestClient(agent.setup_webserver(), raise_server_exceptions=False) as http:
-            response = http.post("/run", json=prepared)
-            resource._author_source_variant = (
-                "upstream" if agent._author_source_variant == "kaz_numpy_labels_v1" else "kaz_numpy_labels_v1"
-            )
-            mismatched = http.post("/run", json=prepared)
+    client.post = AsyncMock(side_effect=post)
+    with episode_client(agent) as (http, resource):
+        response = run_row(http, prepared)
+        resource._author_source_variant = (
+            "upstream" if agent._author_source_variant == "kaz_numpy_labels_v1" else "kaz_numpy_labels_v1"
+        )
+        mismatched = run_row(http, prepared, index=1)
     assert response.status_code == 200, response.text
     assert response.json()["reward"] == 0.0
     assert response.json()["author_model_calls"] == 1
     assert response.json()["author_source_variant"] == agent._author_source_variant
-    assert mismatched.status_code >= 400
+    assert mismatched.json()["_ng_failure_stage"] == "verification"

@@ -4,19 +4,25 @@
 
 Source contract: https://github.com/zelaix/VS-Bench, MIT license, revision
 2c3531cdf91d1b620b4a9015126a242eb305a4d0, agents/prompt_agent.py and
-eval/strategic_reasoning.py and eval/perception.py. Gameplay is not enabled.
+eval/strategic_reasoning.py and eval/perception.py. Gameplay is graded from
+the original runner's terminal returns.
 """
 
 import asyncio
 import json
+import math
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from pydantic import ConfigDict, PrivateAttr
 
+from benchmarks.vs_bench.normalize_gameplay import normalized_gameplay_approx, normalized_pong_approx
+from benchmarks.vs_bench.paper_gameplay_schedule import paper_competitive_episodes
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES, validate_source
 from benchmarks.vs_bench.reference_identity import validate_author_checkout
+from benchmarks.vs_bench.session import get_evidence
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -42,6 +48,10 @@ class VSBenchReasoningRequest(BaseVerifyRequest):
     model_config = ConfigDict(extra="allow")
     verifier_metadata: dict[str, Any]
     author_answer: str | None = None
+
+
+class VSBenchSessionVerifyResponse(BaseVerifyResponse):
+    model_config = ConfigDict(extra="allow")
 
 
 class VSBenchReasoningResponse(VSBenchReasoningRequest, BaseVerifyResponse):
@@ -166,8 +176,35 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             )
         return json.loads(stdout)
 
-    async def verify(self, body: VSBenchReasoningRequest) -> VSBenchReasoningResponse:
+    async def verify(self, body: VSBenchReasoningRequest) -> VSBenchSessionVerifyResponse | VSBenchReasoningResponse:
         metadata = body.verifier_metadata
+        evidence = get_evidence(body.response)
+        if evidence is not None:
+            if metadata.get("author_revision") != AUTHOR_REVISION:
+                raise ValueError("Wrong reference revision")
+            data = body.model_dump(exclude={"author_answer"})
+            if metadata["track"] == "gameplay":
+                returns = evidence["terminal_returns"]
+                seats = evidence["model_seats"]
+                return VSBenchSessionVerifyResponse(
+                    **data,
+                    reward=sum(float(row[seats[0]]) for row in returns) / len(returns),
+                    **evidence,
+                    reward_definition="mean return of first model-controlled seat; raw, not normalized",
+                    response_scope="suite_summary",
+                )
+            if evidence["author_source_variant"] != self._author_source_variant:
+                raise ValueError("Agent and scorer source variants differ")
+            if metadata.get("dataset_revision") != DATASET_REVISION:
+                raise ValueError("Wrong dataset revision")
+            if metadata["track"] == "perception":
+                reward = await self.score_perception(metadata, evidence["author_answer"])
+            elif metadata["track"] == "reasoning":
+                reward = float(evidence["action"] in metadata["next_action"])
+            else:
+                raise ValueError("Unknown VS-Bench track")
+            result_fields = {key: value for key, value in evidence.items() if key != "author_answer"}
+            return VSBenchSessionVerifyResponse(**data, reward=reward, **result_fields)
         if metadata.get("track") == "perception":
             if (
                 metadata.get("author_revision") != AUTHOR_REVISION
@@ -192,6 +229,163 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             parse_outcome=result["outcome"],
             author_source_variant=self._author_source_variant,
         )
+
+    def _gameplay_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        metrics: dict[str, Any] = {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for task in tasks:
+            if len(task) != 1:
+                raise ValueError("Gameplay expects one result per task")
+            result = task[0]
+            game = (result.get("verifier_metadata") or {}).get("game")
+            if game not in GAMES:
+                raise ValueError("Invalid gameplay game")
+            grouped.setdefault(game, []).append(result)
+        complete = 0
+        paper_complete: set[str] = set()
+        normalized_scores: dict[str, float] = {}
+        for game, results in grouped.items():
+            paper = [r for r in results if (r.get("verifier_metadata") or {}).get("paper_episode") is not None]
+            if paper:
+                if len(paper) != len(results) or game not in ("kuhn_poker", "breakthrough"):
+                    raise ValueError("Mixed gameplay protocols")
+                expected = {tuple(asdict(item).values()) for item in paper_competitive_episodes(game)}
+                keys = ("game", "block", "index", "environment_seed", "model_seat")
+                actual = []
+                for row in paper:
+                    meta = row["verifier_metadata"]
+                    ep = meta["paper_episode"]
+                    if meta.get("protocol") != "paper_competitive_v1" or set(ep) != set(keys):
+                        raise ValueError("Invalid paper episode metadata")
+                    identity = tuple(ep[k] for k in keys)
+                    if identity not in expected or row["model_seats"] != [ep["model_seat"]]:
+                        raise ValueError("Incorrect paper episode identity or seat")
+                    actual.append(identity)
+                if len(actual) != len(set(actual)):
+                    raise ValueError("Duplicate paper episodes")
+                metrics[f"vs_bench/gameplay/{game}/episodes"] = len(actual)
+                if set(actual) != expected:
+                    continue
+                paper_complete.add(game)
+                reward = sum(float(r["reward"]) for r in paper) / len(paper)
+                if game == "kuhn_poker":
+                    for block in range(10):
+                        values = [
+                            float(r["reward"])
+                            for r in paper
+                            if r["verifier_metadata"]["paper_episode"]["block"] == block
+                        ]
+                        metrics[f"vs_bench/gameplay/kuhn_poker/block_{block}/raw_mean"] = sum(values) / len(values)
+            else:
+                if len(results) != 1:
+                    raise ValueError("Duplicate gameplay suites")
+                result = results[0]
+                returns = result["terminal_returns"]
+                seats = result["model_seats"]
+                reward = float(result["reward"])
+                metrics[f"vs_bench/gameplay/{game}/episodes"] = len(returns)
+                if (result.get("verifier_metadata") or {}).get("protocol") == "paper_competitive_v1":
+                    if game in ("kuhn_poker", "breakthrough"):
+                        raise ValueError("Paper competitive games require per-episode identities")
+                    if len(returns) != 10:
+                        continue
+                    paper_complete.add(game)
+                if game in ("coin_dilemma", "monster_hunt", "battle_of_the_colors"):
+                    if sorted(seats) != [0, 1] or not returns or any(len(row) <= 1 for row in returns):
+                        raise ValueError("Mixed-motive scores require both model seats")
+                    means = [sum(float(row[seat]) for row in returns) / len(returns) for seat in (0, 1)]
+                    for seat, value in enumerate(means):
+                        metrics[f"vs_bench/gameplay/{game}/raw_seat_{seat}_return"] = value
+                    reward = sum(means) / 2
+                    metrics[f"vs_bench/gameplay/{game}/raw_two_seat_mean"] = reward
+            complete += 1
+            if paper:
+                metrics[f"vs_bench/gameplay/{game}/raw_model_seat_return"] = reward
+            elif game not in ("coin_dilemma", "monster_hunt", "battle_of_the_colors"):
+                metrics[f"vs_bench/gameplay/{game}/raw_first_model_seat_return"] = reward
+            if game == "atari_pong":
+                returns, steps, seats = result["terminal_returns"], result["episode_steps"], result["model_seats"]
+                if not returns or len(returns) != len(steps) or len(seats) != 1:
+                    raise ValueError("Pong requires paired episode returns and steps for one model seat")
+                seat = seats[0]
+                points = sum(float(row[seat]) for row in returns) / len(returns)
+                survival = sum(float(step) for step in steps) / len(steps)
+                metrics["vs_bench/gameplay/atari_pong/model_points"] = points
+                metrics["vs_bench/gameplay/atari_pong/survival_steps"] = survival
+                score = normalized_pong_approx(points, survival)
+            else:
+                score = normalized_gameplay_approx(game, reward)
+            metrics[f"vs_bench/gameplay/{game}/normalized_approx"] = score
+            normalized_scores[game] = score
+        metrics["vs_bench/gameplay/games_completed"] = complete
+        if paper_complete == set(GAMES) and set(normalized_scores) == set(GAMES):
+            metrics["vs_bench/gameplay/normalized_equal_game_mean_approx"] = sum(normalized_scores.values()) / len(
+                GAMES
+            )
+        return metrics
+
+    def _reference_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        """Report author scores per game and a macro only at full coverage."""
+        scores: dict[str, dict[int, float]] = {game: {} for game in GAMES}
+        track = None
+        source_variant = None
+        for task in tasks:
+            if len(task) != 1:
+                raise ValueError("Reference evaluation expects one rollout per question")
+            result = task[0]
+            variant = result.get("author_source_variant")
+            if variant not in ("upstream", "kaz_numpy_labels_v1") or (
+                source_variant is not None and source_variant != variant
+            ):
+                raise ValueError("Missing or mixed VS-Bench source variant")
+            source_variant = variant
+            metadata = result.get("verifier_metadata") or {}
+            row_track = metadata.get("track")
+            if row_track not in ("reasoning", "perception") or (track is not None and row_track != track):
+                raise ValueError("A score aggregate must contain one benchmark track")
+            track = row_track
+            game = metadata.get("game")
+            index = metadata.get("row_index")
+            reward = result.get("reward")
+            limit = 300 if track == "perception" and game == "knights_archers_zombies" else 400
+            if game not in scores or not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < limit:
+                raise ValueError("Invalid game or row identity")
+            if index in scores[game] or not isinstance(reward, (int, float)) or not math.isfinite(reward):
+                raise ValueError("Duplicate question or invalid reward")
+            if track == "reasoning" and reward not in (0, 0.0, 1, 1.0):
+                raise ValueError("Invalid reasoning reward")
+            scores[game][index] = float(reward)
+        if track is None:
+            return {}
+        metric = "accuracy" if track == "reasoning" else "score"
+        metrics: dict[str, Any] = {}
+        for game, values in scores.items():
+            metrics[f"vs_bench/{track}/{game}/count"] = len(values)
+            if values:
+                metrics[f"vs_bench/{track}/{game}/{metric}"] = sum(values.values()) / len(values)
+        complete = all(
+            set(values) == set(range(300 if track == "perception" and game == "knights_archers_zombies" else 400))
+            for game, values in scores.items()
+        )
+        metrics[f"vs_bench/{track}/full_coverage"] = complete
+        if complete:
+            metrics[f"vs_bench/{track}/macro_{metric}"] = sum(sum(v.values()) / len(v) for v in scores.values()) / len(
+                scores
+            )
+        return metrics
+
+    def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        if tasks and tasks[0][0]["verifier_metadata"]["track"] == "gameplay":
+            return self._gameplay_metrics(tasks)
+        return self._reference_metrics(tasks)
+
+    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
+        keys = (
+            "vs_bench/gameplay/normalized_equal_game_mean_approx",
+            "vs_bench/reasoning/macro_accuracy",
+            "vs_bench/perception/macro_score",
+        )
+        return {key: agent_metrics[key] for key in keys if key in agent_metrics}
 
 
 def _fixture_server() -> VSBenchReferenceServer:

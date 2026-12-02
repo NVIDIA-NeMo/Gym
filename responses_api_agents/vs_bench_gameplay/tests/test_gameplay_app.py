@@ -11,12 +11,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientConnectionError
-from fastapi.testclient import TestClient
 
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION
+from benchmarks.vs_bench.tests.session_http import episode_client, run_row
 from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.vs_bench_gameplay import app as gameplay_app
-from responses_api_agents.vs_bench_gameplay.app import GameplayConfig, GameplayRequest, VSBenchGameplayAgent
+from responses_api_agents.vs_bench_gameplay.app import GameplayConfig, VSBenchGameplayAgent
 
 
 AUTHOR = Path(os.environ.get("VS_BENCH_TEST_UPSTREAM", "/nonexistent"))
@@ -35,6 +36,7 @@ def gameplay_agent(tmp_path):
         host="127.0.0.1",
         port=8002,
         entrypoint="",
+        resources_server={"type": "resources_servers", "name": "resource"},
         model_server={"type": "responses_api_models", "name": "policy_model"},
         author_root=str(AUTHOR),
         author_python=PYTHON,
@@ -101,8 +103,13 @@ def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
         "responses_create_params": {"input": "VS-Bench gameplay"},
         "verifier_metadata": {"track": "gameplay", "game": "kuhn_poker", "author_revision": AUTHOR_REVISION},
     }
-    with TestClient(agent.setup_webserver(), raise_server_exceptions=True) as http:
-        response = http.post("/run", json=row)
+
+    def run(http, task, index):
+        task = {**task, "agent_context": {"agent": {"values": task["verifier_metadata"]}}}
+        return run_row(http, task, index=index)
+
+    with episode_client(agent) as (http, _):
+        response = run(http, row, 0)
         assert response.status_code == 200, response.text
         result = response.json()
         assert len(result["terminal_returns"]) == 10
@@ -123,7 +130,7 @@ def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
         # Keep known usage before and after one missing record. A known subset
         # must not appear as the suite's complete token count.
         missing_usage_at = len(calls) + 2
-        mixed_usage = http.post("/run", json=row)
+        mixed_usage = run(http, row, 1)
         assert mixed_usage.status_code == 200, mixed_usage.text
         assert len(calls) > missing_usage_at
         assert mixed_usage.json()["response"]["usage"] is None
@@ -154,7 +161,7 @@ def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
                 },
             },
         }
-        paper_response = http.post("/run", json=paper_row)
+        paper_response = run(http, paper_row, 2)
         assert paper_response.status_code == 200, paper_response.text
         paper_result = paper_response.json()
         assert paper_result["model_seats"] == [0]
@@ -164,14 +171,14 @@ def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
         assert partial.json()["agent_metrics"]["vs_bench/gameplay/kuhn_poker/episodes"] == 1
         assert "vs_bench/gameplay/kuhn_poker/normalized_approx" not in partial.json()["agent_metrics"]
         paper_row["verifier_metadata"]["paper_episode"].update(index=60, model_seat=1)
-        seat_one = http.post("/run", json=paper_row)
+        seat_one = run(http, paper_row, 3)
         assert seat_one.status_code == 200, seat_one.text
         assert seat_one.json()["model_seats"] == [1]
         action = '{"action":"a1a2"}'
         for index, seat in ((0, 0), (10, 1)):
             paper_row["verifier_metadata"]["game"] = "breakthrough"
             paper_row["verifier_metadata"]["paper_episode"].update(game="breakthrough", index=index, model_seat=seat)
-            bt = http.post("/run", json=paper_row)
+            bt = run(http, paper_row, 4 + index)
             assert bt.status_code == 200, bt.text
             assert bt.json()["model_seats"] == [seat]
             assert bt.json()["reward"] in (-1, 1)
@@ -210,13 +217,15 @@ async def test_taskgroup_cancels_sibling_calls_and_reaps_worker(gameplay_agent, 
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     gameplay_agent.server_client.post = AsyncMock(side_effect=policy)
-    body = GameplayRequest.model_validate(
-        {
-            "responses_create_params": {"input": "VS-Bench gameplay"},
-            "verifier_metadata": {"track": "gameplay", "game": "kuhn_poker", "author_revision": AUTHOR_REVISION},
-        }
+    from benchmarks.vs_bench.session import GameplayContext
+
+    monkeypatch.setattr(
+        VSBenchGameplayAgent,
+        "session_context",
+        lambda self, request: GameplayContext(track="gameplay", game="kuhn_poker", author_revision=AUTHOR_REVISION),
     )
-    run = asyncio.create_task(gameplay_agent.run(SimpleNamespace(cookies={}), body))
+    body = NeMoGymResponseCreateParamsNonStreaming(input="VS-Bench gameplay")
+    run = asyncio.create_task(gameplay_agent.responses(SimpleNamespace(cookies={}), body))
     try:
         await asyncio.wait_for(two_calls.wait(), 45)
         if cancel_request:
@@ -314,14 +323,16 @@ async def test_exhausted_author_transport_retry_rejects_suite_with_successful_ca
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(gameplay_app, "read_frame", read_frame)
     gameplay_agent.server_client.post = AsyncMock(side_effect=policy)
-    body = GameplayRequest.model_validate(
-        {
-            "responses_create_params": {"input": "VS-Bench gameplay"},
-            "verifier_metadata": {"track": "gameplay", "game": "kuhn_poker", "author_revision": AUTHOR_REVISION},
-        }
+    from benchmarks.vs_bench.session import GameplayContext
+
+    monkeypatch.setattr(
+        VSBenchGameplayAgent,
+        "session_context",
+        lambda self, request: GameplayContext(track="gameplay", game="kuhn_poker", author_revision=AUTHOR_REVISION),
     )
+    body = NeMoGymResponseCreateParamsNonStreaming(input="VS-Bench gameplay")
     with pytest.raises(RuntimeError, match="policy transport failure"):
-        await asyncio.wait_for(gameplay_agent.run(SimpleNamespace(cookies={}), body), 60)
+        await asyncio.wait_for(gameplay_agent.responses(SimpleNamespace(cookies={}), body), 60)
     assert calls > 1
     assert len(complete) == 1
     assert complete[0]["transport_fallbacks"] == 1

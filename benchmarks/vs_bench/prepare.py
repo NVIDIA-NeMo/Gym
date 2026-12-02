@@ -123,6 +123,23 @@ def convert_row(track: str, game: str, index: int, row: dict, *, reasoning_model
     return {
         "responses_create_params": {"input": source_messages(row["prompt"], reasoning_model=reasoning_model)},
         "verifier_metadata": metadata,
+        "agent_context": {
+            "agent": {
+                "values": {
+                    key: value
+                    for key, value in metadata.items()
+                    if key
+                    in (
+                        "track",
+                        "game",
+                        "author_revision",
+                        "dataset_revision",
+                        "source_prompt_text",
+                        "next_legal_actions",
+                    )
+                }
+            }
+        },
     }
 
 

@@ -4,25 +4,24 @@
 
 The author's MIT-licensed code is invoked from a separate pinned checkout,
 https://github.com/zelaix/VS-Bench at 2c3531cdf91d1b620b4a9015126a242eb305a4d0.
-This prototype supports reasoning and invokes the original perception scorers.
+The resources server grades evidence from the reasoning and perception harnesses.
 """
 
 import asyncio
-import math
 from typing import Any
 
 from aiohttp import ClientError
-from fastapi import Body, Request, Response
-from pydantic import ConfigDict, PrivateAttr
+from fastapi import Body, Request
+from pydantic import PrivateAttr
 
 from benchmarks.vs_bench.author_transport import author_process, model_request, read_frame, write_frame
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES
 from benchmarks.vs_bench.reference_identity import validate_author_checkout
-from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from benchmarks.vs_bench.session import ReferenceContext, VSBenchSessionAgent, with_evidence
+from nemo_gym.agents import BaseResponsesAPIAgentConfig
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
@@ -40,78 +39,11 @@ class VSBenchAgentConfig(BaseResponsesAPIAgentConfig):
     child_message_timeout_seconds: float = 600
 
 
-class VSBenchAgentRunRequest(BaseRunRequest):
-    model_config = ConfigDict(extra="allow")
-    verifier_metadata: dict[str, Any]
-
-
-class VSBenchAgentResponse(BaseVerifyResponse):
-    model_config = ConfigDict(extra="allow")
-    verifier_metadata: dict[str, Any]
-    action: int | None = None
-    author_model_calls: int
-    author_exception_types: list[str]
-    author_source_variant: str
-
-
-class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
+class VSBenchReferenceAgent(VSBenchSessionAgent):
     config: VSBenchAgentConfig
+    agent_context_model = ReferenceContext
     _author_processes: asyncio.Semaphore = PrivateAttr()
     _author_source_variant: str = PrivateAttr()
-
-    def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
-        """Report author scores per game and a macro only at full coverage."""
-        scores: dict[str, dict[int, float]] = {game: {} for game in GAMES}
-        track = None
-        source_variant = None
-        for task in tasks:
-            if len(task) != 1:
-                raise ValueError("Reference evaluation expects one rollout per question")
-            result = task[0]
-            variant = result.get("author_source_variant")
-            if variant not in ("upstream", "kaz_numpy_labels_v1") or (
-                source_variant is not None and source_variant != variant
-            ):
-                raise ValueError("Missing or mixed VS-Bench source variant")
-            source_variant = variant
-            metadata = result.get("verifier_metadata") or {}
-            row_track = metadata.get("track")
-            if row_track not in ("reasoning", "perception") or (track is not None and row_track != track):
-                raise ValueError("A score aggregate must contain one benchmark track")
-            track = row_track
-            game = metadata.get("game")
-            index = metadata.get("row_index")
-            reward = result.get("reward")
-            limit = 300 if track == "perception" and game == "knights_archers_zombies" else 400
-            if game not in scores or not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < limit:
-                raise ValueError("Invalid game or row identity")
-            if index in scores[game] or not isinstance(reward, (int, float)) or not math.isfinite(reward):
-                raise ValueError("Duplicate question or invalid reward")
-            if track == "reasoning" and reward not in (0, 0.0, 1, 1.0):
-                raise ValueError("Invalid reasoning reward")
-            scores[game][index] = float(reward)
-        if track is None:
-            return {}
-        metric = "accuracy" if track == "reasoning" else "score"
-        metrics: dict[str, Any] = {}
-        for game, values in scores.items():
-            metrics[f"vs_bench/{track}/{game}/count"] = len(values)
-            if values:
-                metrics[f"vs_bench/{track}/{game}/{metric}"] = sum(values.values()) / len(values)
-        complete = all(
-            set(values) == set(range(300 if track == "perception" and game == "knights_archers_zombies" else 400))
-            for game, values in scores.items()
-        )
-        metrics[f"vs_bench/{track}/full_coverage"] = complete
-        if complete:
-            metrics[f"vs_bench/{track}/macro_{metric}"] = sum(sum(v.values()) / len(v) for v in scores.values()) / len(
-                scores
-            )
-        return metrics
-
-    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
-        keys = ("vs_bench/reasoning/macro_accuracy", "vs_bench/perception/macro_score")
-        return {key: agent_metrics[key] for key in keys if key in agent_metrics}
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -129,12 +61,9 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
         self._author_processes = asyncio.Semaphore(self.config.max_author_processes)
 
     async def responses(
-        self, request: Request, response: Response, body: NeMoGymResponseCreateParamsNonStreaming = Body()
+        self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
-        raise NotImplementedError("The author agent owns its calls through /run")
-
-    async def run(self, request: Request, body: VSBenchAgentRunRequest) -> VSBenchAgentResponse:
-        meta = body.verifier_metadata
+        meta = self.session_context(request).model_dump(exclude_none=True)
         if (
             (meta.get("author_revision"), meta.get("dataset_revision"))
             != (
@@ -146,7 +75,7 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
         ):
             raise ValueError("Wrong benchmark track or pinned source")
         source_prompt = dict(meta["source_prompt_text"])
-        payload = body.responses_create_params.model_dump(mode="json", exclude_none=True)
+        payload = body.model_dump(mode="json", exclude_none=True)
         images = []
         for message in payload["input"]:
             for part in message["content"]:
@@ -170,7 +99,7 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
             "dataset_row": {"prompt": source_prompt},
         }
         if meta["track"] == "reasoning":
-            task["dataset_row"].update(next_action=meta["next_action"], next_legal_actions=meta["next_legal_actions"])
+            task["dataset_row"]["next_legal_actions"] = meta["next_legal_actions"]
         async with (
             self._author_processes,
             author_process(
@@ -192,7 +121,7 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
                 try:
                     reply = await self.server_client.post(
                         server_name=self.config.model_server.name,
-                        url_path=self.url_path_for_run("/v1/responses", body),
+                        url_path=self.url_path_for_request("/v1/responses", request),
                         json=NeMoGymResponseCreateParamsNonStreaming.model_validate(model_call),
                         cookies=cookies,
                     )
@@ -226,31 +155,10 @@ class VSBenchReferenceAgent(SimpleResponsesAPIAgent):
                 )
             if await process.wait() != 0 or last_response is None or last_call_failed:
                 raise RuntimeError("Author agent did not complete a model call")
-            if meta["track"] == "perception":
-                if self.config.resources_server is None or not isinstance(frame.get("answer"), str):
-                    raise RuntimeError("Perception requires a scorer and a completed author answer")
-                scorer_response = await self.server_client.post(
-                    server_name=self.config.resources_server.name,
-                    url_path=self.url_path_for_run("/verify", body),
-                    json={
-                        **body.model_dump(mode="json"),
-                        "response": last_response.model_dump(mode="json"),
-                        "author_answer": frame["answer"],
-                    },
-                    cookies=cookies,
-                )
-                await raise_for_status(scorer_response)
-                scored = await get_response_json(scorer_response)
-                if scored.get("author_source_variant") != self._author_source_variant:
-                    raise ValueError("Agent and perception scorer source variants differ")
-                score = scored["reward"]
-            else:
-                score = float(frame["correct"])
-            return VSBenchAgentResponse(
-                **body.model_dump(),
-                response=last_response,
-                reward=score,
+            return with_evidence(
+                last_response,
                 action=frame.get("action"),
+                author_answer=frame.get("answer"),
                 author_model_calls=frame["model_calls"],
                 author_exception_types=frame["exception_types"],
                 author_source_variant=self._author_source_variant,

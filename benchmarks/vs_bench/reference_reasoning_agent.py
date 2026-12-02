@@ -65,7 +65,7 @@ async def run(author_root, task, incoming, outgoing):
     agent.max_errors = task["max_errors"]
     if task.get("track", "reasoning") == "reasoning":
         action, info = await agent.predict(task["dataset_row"], environment.regex_patterns)
-        result = {"action": action, "correct": action in task["dataset_row"]["next_action"]}
+        result = {"action": action}
     elif task["track"] == "perception":
         response, info = await agent.perception(task["dataset_row"]["prompt"], environment.schema)
         result = {"answer": response}

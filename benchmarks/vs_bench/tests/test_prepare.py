@@ -239,7 +239,7 @@ class PreparedRowsTest(unittest.TestCase):
                     if answer == "No action.":
                         self.assertEqual(result["type"], "model_request")
                 self.assertEqual(result["type"], "complete")
-                self.assertTrue(result["correct"])
+                self.assertIn(result["action"], raw["next_action"])
                 self.assertEqual(result["model_calls"], 2)
                 self.assertEqual(result["exception_types"], ["RegexError"])
                 self.assertEqual(await process.wait(), 0)

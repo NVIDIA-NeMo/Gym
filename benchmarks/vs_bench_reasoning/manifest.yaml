@@ -27,3 +27,13 @@ model_server: policy_model
 canonical_split: benchmark
 prompt_source: prepared
 lifecycle: active
+maintainers:
+- aroshanghias-nvd
+capabilities:
+- reasoning
+domains:
+- media_entertainment
+requirements:
+  gpu: false
+  network: no-network
+primary_metric: vs_bench/reasoning/macro_accuracy
