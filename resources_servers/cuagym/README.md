@@ -18,6 +18,13 @@ by a per-episode session id (`?sid=`), so:
   task-interference semantics;
 - there is no collision machinery and no cross-episode deployment reset.
 
+For downstream 812-task WebArena benchmark evaluation of checkpoints trained on
+CUA-Gym, use [`benchmarks/webarena`](../../benchmarks/webarena/README.md)
+(`resources_servers/webarena_browser`) against a self-hosted WebArena site
+deployment; see
+[`responses_api_agents/webarena_agent/README.md`](../../responses_api_agents/webarena_agent/README.md#evaluating-trained-checkpoints-on-webarena)
+for the reference evaluation protocol.
+
 ## Self-contained rows, no files
 
 Task rows inline everything the episode needs as code strings (produced by

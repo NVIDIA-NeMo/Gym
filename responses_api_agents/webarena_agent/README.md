@@ -62,6 +62,33 @@ subsequent browser observations. Live-browser verification happens inside
 `/run` before `/close`, so saved rows cannot be reverified later with
 `ng_reward_profile`.
 
+## Evaluating trained checkpoints on WebArena
+
+Training runs against `CUA-Gym-Hub` (`resources_servers/cuagym`), whereas downstream
+812-task WebArena evaluation requires a self-hosted WebArena site deployment
+(the standard WebArena Docker services plus an OpenAI-compatible semantic judge
+for `fuzzy_match` tasks) managed outside this repository.
+
+To evaluate an exported checkpoint within NeMo Gym, use the repository's
+maintained [`benchmarks/webarena`](../../benchmarks/webarena/README.md) profile
+(`benchmarks/webarena/configs/nano_omni.yaml`, backed by
+`resources_servers/webarena_browser`) pointed at your `vllm serve` endpoint and
+self-hosted `WA_*` site URLs.
+
+For reference, the 812-task WebArena progression numbers reported for the
+CUA-Gym recipe use the following protocol against a dedicated self-hosted
+WebArena deployment:
+
+- **Deployment & reset**: one evaluation at a time per WebArena instance, with a
+  full site-state reset and service/map warm-up before every 812-task run; when
+  evaluated without `webarena_browser`'s in-process site locking, non-mutating
+  tasks run first (wave 1) followed by state-mutating tasks (wave 2).
+- **Inference & judge**: `vllm serve` with `--enable-auto-tool-choice
+  --tool-call-parser qwen3_coder --reasoning-parser qwen3`, `temperature: 0.6`,
+  `max_steps: 100`, `8192` max output tokens per turn, `3` recent screenshots
+  (context compaction disabled at evaluation time), and `gpt-4.1` as the
+  `fuzzy_match` judge.
+
 ## Licensing information
 
 Code: Apache 2.0
