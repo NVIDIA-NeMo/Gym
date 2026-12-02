@@ -984,6 +984,53 @@ async def test_a_failed_agent_run_seed_is_never_graded(server, grading, stop_fai
     assert sandbox.stop.await_count >= 1
 
 
+@pytest.mark.parametrize("other", ["episode", "agent_run"])
+async def test_a_failed_agent_run_seed_leaves_an_overlapping_seed_for_the_same_id_alone(server, grading, other):
+    """A seed for the same ID that arrives during a /run seed's setup waits, and keeps its own sandbox and state."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    ok = SimpleNamespace(return_code=0, stdout=f"{BASE_COMMIT}\n", stderr="", error_type=None)
+
+    async def listing_fails_late(command, **kwargs):
+        if "ls-files --others" in command:
+            entered.set()
+            await release.wait()
+            return SimpleNamespace(return_code=128, stdout="", stderr="fatal: not a git repository", error_type=None)
+        return ok
+
+    first, second = FakeSandbox(exec=AsyncMock(side_effect=listing_fails_late)), FakeSandbox()
+    made = iter([first, second])
+
+    async def create(body, files=None, *, for_agent=False, session_id=None):
+        # The two task sandboxes, then a fresh one for each grading run.
+        return registered(server, next(made, None) or FakeSandbox(), session_id)
+
+    server._create_sandbox.side_effect = create
+    request = SimpleNamespace(session={SESSION_ID_KEY: "attempt"})
+    agent_run = asyncio.create_task(server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW)))
+    await asyncio.wait_for(entered.wait(), 5)
+    if other == "episode":
+        overlapping = server.seed_session(SimpleNamespace(session={}), seed())
+    else:  # A retry of the same /run seed.
+        overlapping = server.seed_session(
+            SimpleNamespace(session={SESSION_ID_KEY: "attempt"}), ScaleSWESeedSessionRequest.model_validate(ROW)
+        )
+    overlapping = asyncio.create_task(overlapping)
+    await asyncio.sleep(0)
+    assert not overlapping.done(), "the overlapping seed waits for the /run seed on the same ID"
+    release.set()
+    with pytest.raises(RuntimeError, match="pristine untracked files"):
+        await asyncio.wait_for(agent_run, 5)
+    await asyncio.wait_for(overlapping, 5)
+
+    first.stop.assert_awaited_once()
+    second.stop.assert_not_awaited()
+    assert server._session_id_to_sandbox["attempt"] is second
+    assert server._session_id_to_base_commit["attempt"] == BASE_COMMIT
+    if other == "episode":
+        verified = await server.verify(SimpleNamespace(session={SESSION_ID_KEY: "attempt"}), verify_body())
+        assert verified.reward == 1.0 and verified.mask_sample is False
+
+
 async def test_reseed_during_capture_keeps_the_new_sandbox(server, grading, sandboxes):
     request = SimpleNamespace(session={SESSION_ID_KEY: "cookie"})
     await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
@@ -998,11 +1045,14 @@ async def test_reseed_during_capture_keeps_the_new_sandbox(server, grading, sand
     grading.capture.side_effect = slow_capture
     verifying = asyncio.create_task(server.verify(request, verify_body()))
     await asyncio.wait_for(started.wait(), 5)
-    await server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW))
-    new = server._session_id_to_sandbox["cookie"]
-    assert new is not old
+    reseeding = asyncio.create_task(server.seed_session(request, ScaleSWESeedSessionRequest.model_validate(ROW)))
+    await asyncio.sleep(0)
+    assert not reseeding.done(), "a re-seed waits for the verification on the same session"
     release.set()
     await asyncio.wait_for(verifying, 5)
+    await asyncio.wait_for(reseeding, 5)
+    new = server._session_id_to_sandbox["cookie"]
+    assert new is not old
     assert new.stop.await_count == 0, "the old verification stopped the replacement sandbox"
     assert server._session_id_to_sandbox.get("cookie") is new, "the old verification forgot the replacement sandbox"
     # The re-seed found no sandbox to stop, so the capture's own sandbox is stopped once, after its capture.

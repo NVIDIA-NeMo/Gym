@@ -486,17 +486,19 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
         if isinstance(body, ResourcesSeedSessionRequest):
             return await self._seed_resources_session(request, body)
         session_id = request.session[SESSION_ID_KEY]
-        record = self._task_sessions.get(session_id)
-        if (record is not None and record.seed is not None) or session_id in self._task_session_fences:
-            raise ResourcesSessionConflictError("An agent-run seed cannot replace an episode session")
-        try:
-            return await self._seed_session(session_id, body)
-        except BaseException:
-            # A sandbox whose setup failed is never graded: forget what the capture would read, then stop it. A
-            # stop that fails keeps it registered, so a later seed or shutdown stops it.
-            self._forget_task_sandbox_state(session_id)
-            await self._stop_failed_seed_sandbox(session_id)
-            raise
+        # Under the session's lock, as every seed: another seed for the same ID, such as a retry, waits until this one
+        # is done, so a failed setup's cleanup only reaches its own sandbox.
+        async with self._locked_task_session(session_id) as record:
+            if record.seed is not None or session_id in self._task_session_fences:
+                raise ResourcesSessionConflictError("An agent-run seed cannot replace an episode session")
+            try:
+                return await self._seed_session(session_id, body)
+            except BaseException:
+                # A sandbox whose setup failed is never graded: forget what the capture would read, then stop it. A
+                # stop that fails keeps it registered, so a later seed or shutdown stops it.
+                self._forget_task_sandbox_state(session_id)
+                await self._stop_failed_seed_sandbox(session_id)
+                raise
 
     async def _seed_resources_session(
         self, request: Request, body: ResourcesSeedSessionRequest
