@@ -55,7 +55,10 @@ gym eval run --no-serve \
 Use `--benchmark apex_shortlist/opencode` or `apex_shortlist/pi` for Python tools
 without search. These presets preserve the standard boxed-answer prompt and
 symbolic grading, with 16 dataset repeats per question.
-Keep collection repeats at one.
+Keep collection repeats at one. Each native session must return its agent-owned sandbox ID before activation.
+The Environment Server grades in a separate network-disabled Math-Verify sandbox. Configure the shared
+`sandbox` provider for a packet-level enforcing deployment by setting
+`sandbox.opensandbox.networking.enforces_network_policy: true` in the deployment config.
 
 `apex_shortlist/opencode` runs `opencode_agent` through this benchmark's `single_agent_turn_legacy` Environment
 Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image built from
