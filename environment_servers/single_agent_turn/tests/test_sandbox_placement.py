@@ -314,19 +314,34 @@ async def test_model_only_simple_agent_warns_once_and_omits_only_that_turns_http
     assert [grant.name for grant in _agent_seed(client).tool_accesses] == ["resources.direct_http"]
 
 
-async def test_tools_in_model_overrides_prevent_omitting_the_direct_http_grant(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("transports", [[], ["direct_http"]], ids=["no grant", "legacy HTTP grant"])
+async def test_unsandboxed_model_only_turn_refuses_hosted_tools_from_the_model_config(
+    transports: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    server, client = _environment_server(resources_tool_transports=transports)
     _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
     client.global_config_dict.policy_model = {
-        "responses_api_models": {"vllm_model": {"request_overrides": {"tools": [CODE_INTERPRETER]}}}
+        "responses_api_models": {"openai_model": {"request_overrides": {"tools": [CODE_INTERPRETER]}}}
     }
     result = await server.run_request(_request())
 
     _assert_refused_before_agent(result, client)
     assert "policy_model.request_overrides" in result.failure.failure_reason
     assert "omitting the direct_http grant" not in caplog.text
+
+
+async def test_predicting_a_function_call_refuses_hosted_tools_in_model_request_metadata() -> None:
+    server, client = _environment_server()
+    _bind_agent(client, execute_tools=False)
+    request = _with_tools(_request())
+    request.task.task_input.responses_create_params.metadata = {
+        "extra_body": '{"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}'
+    }
+
+    result = await server.run_request(request)
+
+    _assert_refused_before_agent(result, client)
+    assert "metadata.extra_body" in result.failure.failure_reason
 
 
 @pytest.mark.parametrize("transport", ["direct_http", "mcp"])

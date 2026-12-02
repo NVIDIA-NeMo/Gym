@@ -425,7 +425,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             or (isinstance(params.input, list) and any(item.type != "message" for item in params.input))
         ):
             raise self._attempt_sandbox_refusal(f"{placement} requires inline messages without tool or saved context")
-        extra_body = (params.metadata or {}).get("extra_body")
+        self._check_host_model_overrides(
+            request, config.get("model_server"), placement=placement, require_binding=True
+        )
+
+    def _check_host_model_overrides(
+        self, request: SingleAgentTurnRequest, model_ref: object, *, placement: str, require_binding: bool
+    ) -> None:
+        """Check overrides the model adapter applies after the agent supplies its tool schemas."""
+        extra_body = (request.task.task_input.responses_create_params.metadata or {}).get("extra_body")
         if extra_body is not None:
             try:
                 options = json.loads(extra_body)
@@ -436,15 +444,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
         # Native Responses and Chat adapters can supply tools even when no task declared them. Inspect only the
         # configuration of the model actually bound to this agent, without resolving unrelated credentials or servers.
-        model_ref = config.get("model_server")
         model_name = model_ref.get("name") if isinstance(model_ref, Mapping) else None
-        model = instances.get(model_name) if isinstance(model_name, str) else None
+        model = self.server_client.global_config_dict.get(model_name) if isinstance(model_name, str) else None
         bindings = model.get("responses_api_models") if isinstance(model, Mapping) else None
-        if not isinstance(bindings, Mapping) or len(bindings) != 1:
-            raise self._attempt_sandbox_refusal(f"{placement} requires a configured model server")
-        model_config = next(iter(bindings.values()))
+        model_config = next(iter(bindings.values())) if isinstance(bindings, Mapping) and len(bindings) == 1 else None
         if not isinstance(model_config, Mapping):
-            raise self._attempt_sandbox_refusal(f"{placement} requires a configured model server")
+            if require_binding:
+                raise self._attempt_sandbox_refusal(f"{placement} requires a configured model server")
+            return
         for key in ("extra_body", "request_overrides", "sampling_overrides"):
             overrides = model_config.get(key)
             if overrides is not None and not _model_only_overrides(overrides):
@@ -836,28 +843,18 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 and not TypeAdapter(bool).validate_python(agent_config.get("execute_tools", True))
                 and all(tool["type"] in {"function", "custom", "namespace"} for tool in tools)
             )
-            if (
+            omit_unused_http = (
                 agent_type == "simple_agent"
                 and not tools
                 and not predicts_calls_only
                 and set(resources_tool_transports) == {"direct_http"}
                 and self.config.verifier_sandbox is None
                 and not agent_config.get("sandbox_provider")
-            ):
+            )
+            if omit_unused_http:
                 # Older QA pairings grant Resources HTTP access even on model-only turns. Check the effective
                 # request and seed this attempt without the grant, including if the model emits an unexpected call.
                 resources_tool_transports = []
-                self._check_agent_without_lent_sandbox(
-                    request, resources_tool_transports=resources_tool_transports, placement="Unsandboxed Simple Agent"
-                )
-                if not self._warned_unused_direct_http:
-                    LOGGER.warning(
-                        "Environment Server %r is omitting the direct_http grant for a model-only Simple Agent "
-                        "turn without a sandbox. Remove the unused transport from QA-only recipes or configure "
-                        "a sandbox for tool-using turns.",
-                        self.config.name,
-                    )
-                    self._warned_unused_direct_http = True
             reviewed_host_agent = _reviewed_agent_entrypoint(
                 agent_type, agent_config.get("entrypoint"), _MODEL_ONLY_ENTRYPOINTS
             )
@@ -876,6 +873,22 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "Executing tools requires a sandbox. Unreviewed harnesses also require one for rows without tools. "
                     "Configure an Environment Server sandbox, lend one from the Resources Server, or configure "
                     "a sandbox that the agent starts for its harness."
+                )
+            if omit_unused_http:
+                self._check_agent_without_lent_sandbox(
+                    request, resources_tool_transports=resources_tool_transports, placement="Unsandboxed Simple Agent"
+                )
+                if not self._warned_unused_direct_http:
+                    LOGGER.warning(
+                        "Environment Server %r is omitting the direct_http grant for a model-only Simple Agent "
+                        "turn without a sandbox. Remove the unused transport from QA-only recipes or configure "
+                        "a sandbox for tool-using turns.",
+                        self.config.name,
+                    )
+                    self._warned_unused_direct_http = True
+            elif not require_agent_owned_sandbox and self.config.verifier_sandbox is None:
+                self._check_host_model_overrides(
+                    request, agent_config.get("model_server"), placement="Unsandboxed agent", require_binding=False
                 )
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
