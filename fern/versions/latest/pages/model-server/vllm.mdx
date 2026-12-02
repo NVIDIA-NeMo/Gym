@@ -353,7 +353,7 @@ A call behaves differently than against a vLLM server in three ways:
 
 - **Output budget.** NeMo RL's chat engine lowers an output budget (`max_tokens` or `max_completion_tokens`) that does not fit to what the context window leaves, and refuses only a prompt that fills the window by itself. `refit_output_budget_to_window` and `refit_output_budget_to_prompt` therefore have no call to resend, and VLLMModel does not ask the frontend for a `/tokenize` count.
 - **Request fields.** The frontend refuses, with HTTP 400, vLLM request fields that its own request type lacks, for example `structured_outputs` and `chat_template`. It accepts `stop_token_ids`, `allowed_token_ids`, `bad_words_token_ids`, `cache_salt`, `logprob_token_ids` and `detokenize` but does not hand them to NeMo RL's chat engine, so they have no effect. Both hold on ai-dynamo 1.5.1 and 1.7.
-- **Error messages.** VLLMModel recognizes a context-length refusal, and the acknowledgement of a refused capture call, from the error's message. ai-dynamo 1.5.1 forwards the message of every 4xx error. From ai-dynamo 1.7 the frontend forwards it only for an error raised as one of Dynamo's typed errors, and otherwise sends the status's reason phrase, such as `Bad Request`. A context-length refusal that arrives without its message fails the call instead of returning `finish_reason: "length"`.
+- **Error messages.** VLLMModel recognizes a context-length refusal, and the acknowledgement of a refused capture call, from the error's message. ai-dynamo 1.5.1 forwards the message of every 4xx error. From ai-dynamo 1.7 the frontend forwards it only for an error raised as one of Dynamo's typed errors, and otherwise sends the status's reason phrase, such as `Bad Request`. A context-length refusal that arrives without its message fails the call instead of returning `finish_reason: "length"`. This includes the frontend's own context-length refusals in ai-dynamo 1.7.0, which carry the message `Invalid request` and give the limit and token count only in `details`. Dynamo's main branch, after 1.7.0, words them as OpenAI does ("This model's maximum context length is N tokens. However, your request would use P prompt tokens plus ..."), which VLLMModel recognizes.
 
 ### Token capture through Dynamo
 
@@ -384,6 +384,8 @@ When a conversation exceeds the vLLM model's maximum context length (`max_seq_le
 3. **Responses API mapping**: The `finish_reason: "length"` is converted to `incomplete_details: { reason: "max_output_tokens" }` in the Responses API response returned to the agent.
 
 This is particularly important for multi-turn agentic rollouts where conversation length can grow unpredictably across tool-call turns.
+
+VLLMModel recognizes the refusal by its wording. Besides vLLM's, it reads SGLang's (v0.5.20 to v0.5.23): the tokenizer manager's "The input (N tokens) is longer than the model's context length" and "Requested token count exceeds the model's maximum context length", and the scheduler's "Input length (N tokens) exceeds the maximum allowed length (M tokens)". The scheduler's limit is SGLang's input cap, a few tokens below the window (or the KV cache, when smaller), so the refusal counts as the prompt's overflow and its limit is not taken for the window. It also reads NeMo RL's chat engine behind a Dynamo frontend, and the Dynamo frontend's own refusals in the wording its main branch uses after ai-dynamo 1.7.0 (see [Use VLLMModel through a Dynamo frontend](#use-vllmmodel-through-a-dynamo-frontend) for 1.7.0).
 
 ### How to detect truncated responses
 

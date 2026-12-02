@@ -5846,12 +5846,36 @@ _VLLM_032_PROMPT_CHARACTERS_32768 = json.dumps(
         "the length of the input prompt."
     }
 )
-_SGLANG_INPUT_OVER_WINDOW_32767 = json.dumps(
+# SGLang v0.5.20 to v0.5.23. The scheduler refuses a prompt at its input cap, `max_req_input_len`, which is the window
+# less 6 tokens for a 32768-token window (python/sglang/srt/managers/utils.py, validate_input_length).
+_SGLANG_INPUT_CAP_32762 = json.dumps(
     {
-        "message": "Input length (32800 tokens) exceeds the maximum allowed length (32767 tokens). This model's "
-        "maximum context length is 32767 tokens on this server. Use a shorter input or enable --allow-auto-truncate."
+        "message": "Input length (32800 tokens) exceeds the maximum allowed length (32762 tokens). Use a shorter "
+        "input or enable --allow-auto-truncate."
     }
 )
+# SGLang's main branch, unreleased after v0.5.23, adds OpenAI's sentence to the same refusal, naming the input cap.
+_SGLANG_MAIN_INPUT_CAP_32762 = json.dumps(
+    {
+        "message": "Input length (32800 tokens) exceeds the maximum allowed length (32762 tokens). This model's "
+        "maximum context length is 32762 tokens on this server. Use a shorter input or enable --allow-auto-truncate."
+    }
+)
+# SGLang's tokenizer manager, v0.5.20 to v0.5.23 (python/sglang/srt/managers/tokenizer_manager.py,
+# _validate_one_request): a prompt that fills the window, and a prompt and budget that overflow it together.
+_SGLANG_INPUT_OVER_CONTEXT_32768 = json.dumps(
+    {"message": "The input (32800 tokens) is longer than the model's context length (32768 tokens)."}
+)
+_SGLANG_TOTAL_OVER_CONTEXT_32768 = json.dumps(
+    {
+        "message": "Requested token count exceeds the model's maximum context length of 32768 tokens. You requested "
+        "a total of 32868 tokens: 100 tokens from the input messages and 32768 tokens for the completion. Please "
+        "reduce the number of tokens in the input messages or the completion to fit within the limit."
+    }
+)
+# The OpenAI wording a Dynamo frontend renders from a context-length refusal's limit and counts after ai-dynamo 1.7.0
+# (lib/llm/src/http/service/error.rs on Dynamo's main branch). ai-dynamo 1.7.0 answers the same refusals with the
+# message "Invalid request" and the numbers in `details`.
 _DYNAMO_FRONTEND_MESSAGES_OVER_WINDOW_32768 = json.dumps(
     {
         "message": "This model's maximum context length is 32768 tokens. However, your messages resulted in 32800 "
@@ -5863,6 +5887,14 @@ _DYNAMO_FRONTEND_REQUEST_TOTAL_32768 = json.dumps(
     {
         "message": "This model's maximum context length is 32768 tokens. However, your request resulted in 40000 "
         "tokens. Please reduce the length of the messages or the requested output."
+    }
+)
+# Its rendering of the combined-budget refusal an SGLang worker's limits call for: the prompt fits, the budget does not.
+_DYNAMO_FRONTEND_COMBINED_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your request would use 100 prompt "
+        "tokens plus 32768 requested output tokens (32868 tokens total). Please reduce the length of the messages or "
+        "the requested output."
     }
 )
 
@@ -5904,9 +5936,13 @@ _DYNAMO_FRONTEND_REQUEST_TOTAL_32768 = json.dumps(
         ({"max_tokens": 40000}, _PROMPT_OVER_WINDOW_32768, ("context_length_exceeded",) * 2),
         ({"max_tokens": 32768}, _VLLM_032_PROMPT_AT_LEAST_32768, ("context_length_exceeded",) * 2),
         ({"max_tokens": 32768}, _VLLM_032_PROMPT_CHARACTERS_32768, ("context_length_exceeded",) * 2),
-        ({"max_tokens": 32768}, _SGLANG_INPUT_OVER_WINDOW_32767, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_INPUT_CAP_32762, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_MAIN_INPUT_CAP_32762, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_INPUT_OVER_CONTEXT_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_TOTAL_OVER_CONTEXT_32768, ("invalid_output_token_parameter",) * 2),
         ({"max_tokens": 32768}, _DYNAMO_FRONTEND_MESSAGES_OVER_WINDOW_32768, ("context_length_exceeded",) * 2),
         ({"max_tokens": 32768}, _DYNAMO_FRONTEND_REQUEST_TOTAL_32768, ("invalid_output_token_parameter",) * 2),
+        ({"max_tokens": 32768}, _DYNAMO_FRONTEND_COMBINED_32768, ("invalid_output_token_parameter",) * 2),
         ({}, _WINDOW_32768, ("context_length_exceeded",) * 2),
         (
             {"max_tokens": 40000},
@@ -5926,9 +5962,13 @@ _DYNAMO_FRONTEND_REQUEST_TOTAL_32768 = json.dumps(
         "prompt-over-window-budget-over",
         "vllm-0.32-prompt-at-least-budget-equal",
         "vllm-0.32-prompt-characters-budget-equal",
-        "sglang-input-over-window-budget-over",
+        "sglang-input-cap-budget-equal",
+        "sglang-main-input-cap-budget-equal",
+        "sglang-input-over-context-budget-equal",
+        "sglang-total-over-context-budget-equal",
         "dynamo-frontend-messages-over-window-budget-equal",
         "dynamo-frontend-request-total-budget-equal",
+        "dynamo-frontend-combined-budget-equal",
         "no-budget",
         "no-window-named",
     ],
@@ -6022,7 +6062,9 @@ async def test_a_budget_larger_than_the_named_window_is_an_invalid_parameter(
             32800,
         ),
         (json.loads(_DYNAMO_PROMPT_FILLS_WINDOW_8192)["message"], 8200, 8200),
-        (json.loads(_SGLANG_INPUT_OVER_WINDOW_32767)["message"], 32800, 32800),
+        (json.loads(_SGLANG_INPUT_CAP_32762)["message"], 32800, 32800),
+        (json.loads(_SGLANG_MAIN_INPUT_CAP_32762)["message"], 32800, 32800),
+        (json.loads(_SGLANG_INPUT_OVER_CONTEXT_32768)["message"], None, None),
         (
             "Requested token count exceeds the model's maximum context length of 32768 tokens. You requested a total "
             "of 40000 tokens: 32800 tokens from the input messages and 7200 tokens for the completion. Please reduce "
@@ -6044,6 +6086,7 @@ async def test_a_budget_larger_than_the_named_window_is_an_invalid_parameter(
             32800,
             32800,
         ),
+        (json.loads(_DYNAMO_FRONTEND_COMBINED_32768)["message"], 100, 100),
         (json.loads(_DYNAMO_FRONTEND_REQUEST_TOTAL_32768)["message"], None, None),
     ],
     ids=[
@@ -6058,10 +6101,13 @@ async def test_a_budget_larger_than_the_named_window_is_an_invalid_parameter(
         "vllm-decoder-prompt",
         "nemo-rl-prompt-length",
         "sglang-scheduler-input-length",
+        "sglang-main-scheduler-input-length",
+        "sglang-tokenizer-input-over-context",
         "sglang-tokens-from-the-input-messages",
         "dynamo-frontend-messages-resulted-in",
         "dynamo-frontend-would-use-prompt-tokens",
         "megatron-messages-resulted-in",
+        "dynamo-frontend-combined",
         "dynamo-frontend-request-total",
     ],
 )
@@ -10058,6 +10104,23 @@ _REFIT_STATED_PROMPT_V029 = (
     "prompt contains 100 input tokens, for a total of 131172 tokens. Please reduce the length of the input prompt "
     "or the number of requested output tokens."
 )
+# SGLang v0.5.20's tokenizer manager and the OpenAI wording of a Dynamo frontend after ai-dynamo 1.7.0 state the prompt
+# too.
+_REFIT_STATED_PROMPT_SGLANG = (
+    "Requested token count exceeds the model's maximum context length of 8192 tokens. You requested a total of "
+    "131172 tokens: 100 tokens from the input messages and 131072 tokens for the completion. Please reduce the number "
+    "of tokens in the input messages or the completion to fit within the limit."
+)
+_REFIT_STATED_PROMPT_DYNAMO = (
+    "This model's maximum context length is 8192 tokens. However, your request would use 100 prompt tokens plus "
+    "131072 requested output tokens (131172 tokens total). Please reduce the length of the messages or the requested "
+    "output."
+)
+# SGLang v0.5.20's scheduler refusing a prompt at its input cap, the 8192-token window less 6 tokens.
+_REFIT_SGLANG_INPUT_CAP = (
+    "Input length (9000 tokens) exceeds the maximum allowed length (8186 tokens). Use a shorter input or enable "
+    "--allow-auto-truncate."
+)
 _REFIT_NO_PROMPT_COUNT = (
     "max_tokens=131072 cannot be greater than max_model_len=8192. Please request fewer output tokens."
 )
@@ -10145,7 +10208,11 @@ def test_refit_output_budget_to_window_is_on_by_default(monkeypatch: MonkeyPatch
     ],
     ids=["chat-max-completion-tokens", "chat-max-tokens", "completions-max-tokens", "completions-alias"],
 )
-@mark.parametrize("message", [_REFIT_STATED_PROMPT, _REFIT_STATED_PROMPT_V029], ids=["vllm-0.10", "vllm-0.29"])
+@mark.parametrize(
+    "message",
+    [_REFIT_STATED_PROMPT, _REFIT_STATED_PROMPT_V029, _REFIT_STATED_PROMPT_SGLANG, _REFIT_STATED_PROMPT_DYNAMO],
+    ids=["vllm-0.10", "vllm-0.29", "sglang-0.5.20", "dynamo-frontend"],
+)
 async def test_a_budget_over_the_window_is_refitted_once_from_the_stated_prompt(
     monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, budget_key: str, sent_key: str, message: str
 ) -> None:
@@ -10265,11 +10332,20 @@ async def test_a_budget_that_fits_is_sent_once_without_tokenize(
             "(8180 in the messages, 2048 in the completion). Please reduce the length of the messages or completion.",
             "context_length_exceeded",
         ),
+        # SGLang's scheduler names its input cap, which is not the window: the prompt alone reached it.
+        (131072, _REFIT_SGLANG_INPUT_CAP, "context_length_exceeded"),
         # No window is named, so there is nothing to fit the budget to.
         (131072, "Please reduce the length of the messages or completion: context length exceeded.", None),
         (131072, "max_tokens must be at least 1, got -6677.", None),
     ],
-    ids=["prompt-over-window", "input-length", "prompt-within-margin", "window-not-named", "no-window-max-tokens"],
+    ids=[
+        "prompt-over-window",
+        "input-length",
+        "prompt-within-margin",
+        "sglang-input-cap",
+        "window-not-named",
+        "no-window-max-tokens",
+    ],
 )
 async def test_a_refusal_the_budget_cannot_fix_keeps_todays_handling(
     monkeypatch: MonkeyPatch, use_completions_api: bool, budget: int, message: str, category: str | None
@@ -10765,6 +10841,9 @@ async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overfl
         (_REFIT_WINDOW, _REFIT_BUDGET_FILLS_WINDOW_V029, "invalid_output_token_parameter"),
         (_REFIT_FITTING_BUDGET, _REFIT_OVERFLOW_TOGETHER, "context_length_exceeded"),
         (131072, "Input length (9000) exceeds model's maximum context length (8192).", "context_length_exceeded"),
+        (131072, _REFIT_STATED_PROMPT_SGLANG, "invalid_output_token_parameter"),
+        (131072, _REFIT_STATED_PROMPT_DYNAMO, "invalid_output_token_parameter"),
+        (131072, _REFIT_SGLANG_INPUT_CAP, "context_length_exceeded"),
     ],
     ids=[
         "budget-over-window",
@@ -10772,6 +10851,9 @@ async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overfl
         "budget-equal-to-window",
         "prompt-and-budget-overflow-together",
         "prompt-over-window",
+        "sglang-budget-over-window",
+        "dynamo-frontend-budget-over-window",
+        "sglang-input-cap",
     ],
 )
 async def test_a_propagated_length_refusal_carries_the_code_of_its_recorded_category(

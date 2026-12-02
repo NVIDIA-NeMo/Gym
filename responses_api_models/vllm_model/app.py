@@ -152,6 +152,13 @@ _CONTEXT_WINDOW_MARKERS = (
     "exceeds the available context size",
     "is larger than the max context size",
 )
+# SGLang's scheduler (v0.5.20 to v0.5.23) refuses a prompt at its input cap: "Input length (N tokens) exceeds the
+# maximum allowed length (M tokens). Use a shorter input or enable --allow-auto-truncate." M is SGLang's
+# `max_req_input_len`, the window less a few reserved tokens, or the KV pool when that is smaller, so it is not read as
+# the window. The prompt alone reaches M, so the refusal is the prompt's overflow whatever the window.
+_SGLANG_INPUT_CAP_REFUSAL = re.compile(
+    r"Input length \(\d+ tokens\) exceeds the maximum allowed length \(\d+ tokens\)"
+)
 # Phrases vLLM uses when the request's own output-token parameter is invalid ("max_tokens must be
 # at least 1", "max_completion_tokens=N cannot be greater than max_model_len"). Lowering the
 # parameter fixes these; shortening the prompt does not.
@@ -173,7 +180,7 @@ _REPORTING_ONLY_SAMPLING_OVERRIDES = frozenset({"logprobs", "top_logprobs"})
 
 def _names_context_window(message: str) -> bool:
     """Whether an engine's error body says the request exceeds the context window."""
-    if any(marker in message for marker in _CONTEXT_WINDOW_MARKERS):
+    if any(marker in message for marker in _CONTEXT_WINDOW_MARKERS) or _SGLANG_INPUT_CAP_REFUSAL.search(message):
         return True
     # llama.cpp supplies a dedicated error type, unlike vLLM's BadRequestError.
     try:
@@ -247,8 +254,10 @@ _CONTEXT_WINDOW_SIZE = re.compile(
 # How an engine states the prompt's length in a length refusal: vLLM's "(N in the messages, M in the completion)",
 # vLLM 0.29's "your prompt contains N input tokens", "your request has N input tokens", the prompt-only checks'
 # "Input length (N)" and "decoder prompt (length N)", NeMo RL's chat engine's "Prompt length (N) fills or exceeds",
-# SGLang's "Input length (N tokens)" and "N tokens from the input messages", and a Dynamo frontend's "your messages
-# resulted in N tokens" and "would use N prompt tokens" (not "your request resulted in N tokens", a total).
+# SGLang's "Input length (N tokens)" (its scheduler) and "N tokens from the input messages" (its tokenizer manager),
+# and the OpenAI wording a Dynamo frontend renders after ai-dynamo 1.7.0: "your messages resulted in N tokens" and
+# "would use N prompt tokens" (not "your request resulted in N tokens", a total). ai-dynamo 1.7.0 itself answers its
+# own context-length refusal with the message "Invalid request" and the numbers in `details`, which no pattern reads.
 _PROMPT_TOKEN_COUNT = re.compile(
     r"(\d+) (?:tokens )?in the messages"
     r"|(?:prompt contains|request has) (\d+) input tokens"
