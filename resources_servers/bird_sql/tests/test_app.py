@@ -186,6 +186,47 @@ def test_sqlite_refuses_a_provider_without_verifier_isolation(tmp_path, monkeypa
         BirdSqlResourcesServer(config=config, server_client=server_client())
 
 
+@pytest.mark.parametrize(
+    ("placement", "memory_mib", "paired_with", "refused"),
+    [
+        ("verifier_sandbox", 3072, "bird_sql_resources_server", True),
+        ("verifier_sandbox", "3072", "bird_sql_resources_server", True),
+        ("sandbox_config", 2048, "bird_sql_resources_server", True),
+        ("verifier_sandbox", 4096, "bird_sql_resources_server", False),
+        ("verifier_sandbox", 1024, "other_resources_server", False),
+    ],
+    ids=[
+        "verifier_sandbox_at_the_cap",
+        "interpolated_text_at_the_cap",
+        "agent_sandbox_below_the_cap",
+        "room_above_the_cap",
+        "another_server",
+    ],
+)
+def test_startup_refuses_a_paired_verifier_group_without_memory_above_the_cap(
+    tmp_path, monkeypatch, placement, memory_mib, paired_with, refused
+):
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    client = server_client()
+    environment = {"resources_server": {"type": "resources_servers", "name": paired_with}}
+    environment[placement] = {"provider": "sandbox", "resources": {"cpu": 1, "memory_mib": memory_mib}}
+    client.global_config_dict = {
+        "bird_sql_environment_server": {"environment_servers": {"single_agent_turn_legacy": environment}},
+        "cache_dir": str(tmp_path),
+    }
+    settings = local_sandbox_settings(tmp_path)
+    settings["sandbox_config"]["memory_limit_mib"] = 3072
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1", port=20099, entrypoint="", name="bird_sql_resources_server", **settings
+    )
+
+    if refused:
+        with pytest.raises(ValueError, match=rf"{memory_mib} MiB of memory, not above .*memory_limit_mib \(3072\)"):
+            BirdSqlResourcesServer(config=config, server_client=client)
+    else:
+        BirdSqlResourcesServer(config=config, server_client=client)
+
+
 # ---------------------------------------------------------------------------
 # extract_sql_from_response
 # ---------------------------------------------------------------------------

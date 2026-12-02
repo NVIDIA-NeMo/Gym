@@ -30,7 +30,7 @@ import logging
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
@@ -282,6 +282,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             self._sqlite_sandbox_config = self.config.sandbox_config.with_no_network(self._sandbox_provider)
             # sandbox_config.metadata, such as the shipped benchmark label, goes over these in each sandbox.
             self._sandbox_metadata = resolve_provider_metadata(self.config.sandbox_provider, named_configs)
+            self._check_paired_verifier_memory(named_configs)
         elif self.config.dialect == "spark":
             # Imported here so the default SQLite path needs neither pandas nor pyspark/JVM.
             from resources_servers.bird_sql.setup_bird_spark import ensure_bird_spark
@@ -298,6 +299,32 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             else:
                 check_bird_postgres(self._databases_dir, self.config.postgres_dsn)
             self._postgres = PostgresPool(self.config.postgres_dsn, self.config.max_concurrency)
+
+    def _check_paired_verifier_memory(self, named_configs: Mapping[str, Any]) -> None:
+        """Refuse an Environment Server pairing whose verifier group has no memory above the runner's cap.
+
+        The shipped pairing aliases ``sandbox_config.resources``, but a YAML alias is copied when the file loads, so an
+        override of one side does not reach the other. A large query can kill a group without room above
+        ``memory_limit_mib``, masking a row that a fresh sandbox, such as a re-verification's, scores as the model's.
+        """
+        limit = self.config.sandbox_config.memory_limit_mib
+        if limit is None:
+            return
+        for instance, block in named_configs.items():
+            servers = block.get("environment_servers") if isinstance(block, Mapping) else None
+            for server in servers.values() if isinstance(servers, Mapping) else ():
+                if (server.get("resources_server") or {}).get("name") != self.config.name:
+                    continue
+                # Without verifier_sandbox, the verifier group starts from the agent's sandbox_config.
+                group = server.get("verifier_sandbox") or server.get("sandbox_config") or {}
+                memory = (group.get("resources") or {}).get("memory_mib")
+                # An environment-variable interpolation arrives as text.
+                if memory is not None and float(memory) <= limit:
+                    raise ValueError(
+                        f"{instance} lends bird_sql a verifier group with {memory} MiB of memory, not above "
+                        f"sandbox_config.memory_limit_mib ({limit}): set its verifier_sandbox.resources together with "
+                        "bird_sql's sandbox_config.resources"
+                    )
 
     def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from the image this server grades with, and each grade writes under

@@ -82,7 +82,9 @@ a query also matched a question whose gold result is empty.
   (`resources.cpu: 1`), so a gold query near the limit can time out (masked) where a larger host did not.
   `sandbox_config.memory_limit_mib` caps the runner's address space, so a query that needs more memory fails as the
   model's error instead of killing the sandbox. The verifier group gets the Environment Server's
-  `verifier_sandbox.resources`, which the shipped pairing aliases to bird_sql's own.
+  `verifier_sandbox.resources`, which the shipped pairing aliases to bird_sql's own. A YAML alias is a copy made when
+  the file loads, so an override of `sandbox_config.resources` must also set the pairing's
+  `verifier_sandbox.resources`; startup refuses a paired group whose memory is not above `memory_limit_mib`.
 - **Concurrency.** `max_concurrency` (32) bounds the grades that one bird_sql worker runs at once, in lent groups and
   fresh sandboxes alike. The Environment Server starts a group before `/verify` takes a slot, so the shipped pairing
   admits at most that many episodes (`max_concurrent_episodes: 32`); excess episodes wait at admission. Both limits are

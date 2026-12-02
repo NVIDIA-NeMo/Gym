@@ -26,7 +26,8 @@ bird_sql_resources_server:
         # Remote providers (OpenSandbox) give up on a sandbox not ready by then; the image is small. Applies to
         # bird_sql's own sandboxes (the startup probe, grades nothing lends a group for), not the lent group.
         ready_timeout_s: 180
-        # The pairing's verifier group below reuses these resources and metadata.
+        # The pairing's verifier group below reuses these resources and metadata. An alias is a copy made when this
+        # file loads, so an override of either side must set the other too.
         resources: &grader_resources
           cpu: 1
           memory_mib: 4096
@@ -83,7 +84,8 @@ bird_sql_environment_server:
         # Covers the default episode and cleanup timeouts.
         ttl_s: 25200
         # bird_sql's own sandbox_config.resources and metadata: the per-query timeouts run on this CPU, and memory
-        # stays above the runner's memory_limit_mib. YAML aliases, since an interpolation cannot follow the instance
-        # birdbench renames.
+        # stays above the runner's memory_limit_mib, which bird_sql checks at startup. YAML aliases, since an
+        # interpolation cannot follow the instance birdbench renames; they are copied when this file loads, so an
+        # override of either side must set the other too.
         resources: *grader_resources
         metadata: *grader_metadata
