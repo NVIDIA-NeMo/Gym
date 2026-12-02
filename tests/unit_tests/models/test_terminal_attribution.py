@@ -38,6 +38,7 @@ from nemo_gym.models.token_capture.delivery import (
     finalize_rollout_token_capture,
 )
 from nemo_gym.models.token_capture.fingerprint import FINGERPRINT_VERSION, assistant_fingerprint
+from nemo_gym.models.token_capture.lineage import stamp_continuation
 from nemo_gym.models.token_capture.records import (
     EngineRefusalRecord,
     ParentResolutionStatus,
@@ -273,6 +274,28 @@ def test_cumulative_fingerprint_reading_from_a_lineage_aware_writer():
     ]
     att = resolve_terminal(entries, _response(transcript))
     assert att.attributed and att.model_call_id == "call2" and att.method == "content_cumulative"
+
+
+def test_projected_parent_key_does_not_replace_cumulative_terminal_key():
+    tool_turn = {
+        "role": "assistant",
+        "content": "<think>Look up the fixture.</think>",
+        "tool_calls": [
+            {"id": "call-tool", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ],
+    }
+    terminal = _entry("final", [1, 2], [3, 4], text="final answer")
+    unrelated = _entry("other", [1, 2], [5, 6], text="other answer")
+    stamp_continuation(terminal, [tool_turn], match_chat_tool_reasoning=True)
+    assert terminal.parent_lookup_fingerprint != terminal.continuation_fingerprint
+    transcript = [
+        tool_turn,
+        _assistant_item("final answer"),
+        {"type": "function_call_output", "call_id": "observer", "output": "seen"},
+    ]
+    att = resolve_terminal([unrelated, terminal], _response(transcript))
+
+    assert att.attributed and att.model_call_id == "final" and att.method == "content_cumulative"
 
 
 def test_identical_retries_collapse_to_one_call():
