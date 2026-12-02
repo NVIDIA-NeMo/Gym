@@ -129,7 +129,7 @@ def _environment_server(
             "resources": {"resources_servers": {"test": {"host": "resources", "port": 8000, "entrypoint": "app.py"}}},
             "agent": {
                 "responses_api_agents": {
-                    "simple_agent": {
+                    "test": {
                         "host": "agent",
                         "port": 8001,
                         "entrypoint": "app.py",

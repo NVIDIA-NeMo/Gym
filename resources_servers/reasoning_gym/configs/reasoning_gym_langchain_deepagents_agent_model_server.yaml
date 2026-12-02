@@ -1,6 +1,3 @@
-# Unsupported for sandboxed episodes: the Tavily graph executes search in the agent process.
-# The Environment Server refuses this pairing at seed until the search graph runs in a sandbox.
-#
 # Runs the reasoning_gym benchmark against a LangChain deepagents graph hosted as a native Gym
 # responses_api_agents server, so model calls go through Gym's own model_server (on-policy) rather than
 # the agent bringing its own model.
