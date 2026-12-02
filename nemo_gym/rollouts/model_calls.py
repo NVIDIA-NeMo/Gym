@@ -110,8 +110,9 @@ def iter_capture_requests(
     """Yield ``(call_index, model_call_id, request)`` for each readable line of one rollout's capture, in order.
 
     ``request`` is the parsed request body, or the raw body when it was not a JSON object, as the trajectory
-    projects it. Requests of consecutive calls share their common items. With ``openings`` each request holds only
-    how its conversation opens (``CaptureStore.iter_openings``), so no history is rebuilt.
+    projects it. Requests of consecutive calls share their common items. With ``openings`` each request is only the
+    key of how its conversation opens, ``{OPENING_KEY: key}`` (``CaptureStore.iter_openings``): no history is rebuilt
+    and no blob is read.
     """
     exchanges = store.iter_openings(rollout_id) if openings else store.iter_available(rollout_id)
     with closing(exchanges):

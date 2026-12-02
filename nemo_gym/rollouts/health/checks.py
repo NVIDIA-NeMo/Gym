@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
+from nemo_gym.models.capture_format import opening_key
 from nemo_gym.rollouts.health.types import (
     ROLLOUT_INDEX_KEY,
     TASK_INDEX_KEY,
@@ -307,7 +308,7 @@ class PayloadUnavailable(Exception):
         self.findings = list(findings)
 
 
-# For the record being evaluated: the opening (`_conversation_head`) of the request a ``payload_ref`` names, read
+# For the record being evaluated: the opening key (`_conversation_head`) of the request a ``payload_ref`` names, read
 # from the run's captures. It raises ``PayloadUnavailable`` when the line cannot be read; ``None`` without captures.
 REFERENCED_CONVERSATION_HEADS: ContextVar[Callable[[dict[str, Any]], Any] | None] = ContextVar(
     "REFERENCED_CONVERSATION_HEADS", default=None
@@ -820,8 +821,9 @@ def _model_chains(calls: Sequence[dict[str, Any]]) -> dict[Any, list[dict[str, A
     return chains
 
 
-def _conversation_head(call: dict[str, Any]) -> Any:
-    """How the conversation a call continues opens: its instructions, system prompt, or first message.
+def _conversation_head(call: dict[str, Any]) -> str | None:
+    """A key for how the conversation a call continues opens: its instructions, system prompt, or first message
+    (``opening_key``).
 
     Calls of one conversation share it; another conversation on the same model server, such as a user simulator's,
     opens differently. A call whose request was not captured has none. A request the row only references is read
@@ -833,15 +835,7 @@ def _conversation_head(call: dict[str, Any]) -> Any:
         if read_head is None:
             raise PayloadUnavailable(f"request of model call {call.get('model_call_id')} is only referenced")
         return read_head(call["payload_ref"])
-    if not isinstance(request, dict):
-        return None
-    for key in ("instructions", "system"):
-        if request.get(key):
-            return request[key]
-    items = request.get("messages", request.get("input"))
-    if isinstance(items, list):
-        return items[0] if items else None
-    return items or None
+    return opening_key(request)
 
 
 def _same_conversation(call: dict[str, Any], other: dict[str, Any]) -> bool:

@@ -42,7 +42,6 @@ from nemo_gym.rollouts.health.checks import (
     PayloadUnavailable,
     _bind_policy_call_views,
     _canonical_trajectory,
-    _conversation_head,
     _ended_on_failed_call,
     _is_failed,
     _is_failed_attempt,
@@ -153,24 +152,26 @@ def _worker(payload: _WorkerInput) -> RolloutDigest:
 
 
 def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
-    """Read the openings (`_conversation_head`) of the requests ``payload_ref`` entries name.
+    """Read the opening keys (`_conversation_head`) of the requests ``payload_ref`` entries name.
 
-    Only openings are read (``CaptureStore.iter_openings``), so no history is rebuilt. Each capture file is read
-    once, on the first reference into it, in each capture dir that holds it until the line holds the named call.
+    Only opening keys are read (``CaptureStore.iter_openings``): no history is rebuilt, no blob is read, and each
+    line keeps only its key. Each capture file is read once, on the first reference into it, in each capture dir
+    that holds it until the line holds the named call.
     """
     # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
+    from nemo_gym.models.capture_format import OPENING_KEY
     from nemo_gym.rollouts.model_calls import capture_file_stores, iter_capture_requests
 
     stores: dict[str, list[Any]] = {}
-    # Per capture file and position in ``stores``: each line's model call id and opening; None when unreadable.
-    heads: dict[tuple[str, int], dict[int, tuple[str | None, Any]] | None] = {}
+    # Per capture file and position in ``stores``: each line's model call id and opening key; None when unreadable.
+    heads: dict[tuple[str, int], dict[int, tuple[str | None, str | None]] | None] = {}
 
-    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, Any]] | None:
+    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, str | None]] | None:
         if (capture_file, position) not in heads:
             store, rollout_id = stores[capture_file][position]
             try:
                 heads[capture_file, position] = {
-                    index: (model_call_id, _conversation_head({"request": request}))
+                    index: (model_call_id, request.get(OPENING_KEY) if isinstance(request, dict) else None)
                     for index, model_call_id, request in iter_capture_requests(store, rollout_id, openings=True)
                 }
             except OSError as error:

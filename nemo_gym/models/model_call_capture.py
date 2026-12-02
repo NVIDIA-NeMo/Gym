@@ -627,12 +627,12 @@ class CaptureStore:
         return self._iter_decoded(rollout_id, CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads))
 
     def iter_openings(self, rollout_id: str) -> Iterator[tuple[int, dict[str, Any] | None]]:
-        """``iter_available`` with each request cut to how its conversation opens (``CaptureOpeningReader``).
+        """``iter_available`` with each request replaced by ``{OPENING_KEY: opening_key(request)}``.
 
-        Memory grows with the number of calls, not with their histories. A line is ``None`` only when its opening
-        cannot be read.
+        No history is rebuilt and no blob is read (``CaptureOpeningReader``), so memory grows with the number of
+        calls, not with what their requests hold. A line is ``None`` only when its opening cannot be read.
         """
-        return self._iter_decoded(rollout_id, CaptureOpeningReader(self.blob_dir_for(rollout_id)))
+        return self._iter_decoded(rollout_id, CaptureOpeningReader())
 
     def _iter_decoded(
         self, rollout_id: str, reader: CaptureReader | CaptureOpeningReader
