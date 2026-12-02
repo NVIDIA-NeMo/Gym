@@ -129,7 +129,7 @@ def _lending_server(
         client.slow_path = "/ng-rollout/rollout-a2/v1/responses"
     server = SingleAgentTurnEnvironmentServer(config=config, server_client=client)
     if provider is not None:
-        server._owned_sandboxes["sandbox_provider"] = OwnedSandboxes(
+        server._owned_sandboxes[server._primary_sandbox_provider_field] = OwnedSandboxes(
             provider,
             state_dir=None,
             server_name="environment",

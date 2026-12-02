@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
@@ -16,6 +17,7 @@ from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
 
+from nemo_gym import PARENT_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
@@ -46,6 +48,7 @@ from nemo_gym.config import (
     AgentServerRef,
     AggregateMetrics,
     AggregateMetricsRequest,
+    ConfigError,
     ResourcesServerRef,
     get_first_server_config_dict,
 )
@@ -131,6 +134,35 @@ RUN_STOP_WAIT_SECONDS = 120.0
 # was answered, RUN_STOP_WAIT_SECONDS after the stop was sent, so the run may have gone on after its task ended.
 TASK_END_STOP_METADATA_KEY = "ng_task_end_stop"
 TASK_END_STOP_UNCONFIRMED = "unconfirmed"
+
+
+# These entrypoints perform inference and deterministic control flow without executing a task operation.
+_MODEL_ONLY_ENTRYPOINTS = {
+    "simple_agent": {"app.py"},
+    "langgraph_agent": {
+        "orchestrator_agent.py",
+        "parallel_thinking_agent.py",
+        "reflection_agent.py",
+        "rewoo_agent.py",
+    },
+}
+
+
+def _model_only_overrides(options: object) -> bool:
+    """Check provider request overrides that are merged after the typed Responses request."""
+    if not isinstance(options, Mapping):
+        return False
+    # Input, stored context or a second request envelope could introduce tools unseen by the agent.
+    if any(
+        key in options
+        for key in ("input", "messages", "extra_body", "metadata", "prompt", "conversation", "previous_response_id")
+    ):
+        return False
+    return (
+        not any(options.get(key) for key in ("tools", "functions", "tool_resources", "mcp_servers"))
+        and options.get("tool_choice") in (None, "auto", "none")
+        and options.get("function_call") in (None, "auto", "none")
+    )
 
 
 class ToolSession(BaseModel):
@@ -320,6 +352,73 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         instance = self.server_client.global_config_dict.get(self.config.agent_server.name)
         agents = instance.get("responses_api_agents") if isinstance(instance, (dict, DictConfig)) else None
         return next(iter(agents), None) if isinstance(agents, (dict, DictConfig)) and len(agents) == 1 else None
+
+    def check_verifier_only_agent(self, request: SingleAgentTurnRequest) -> None:
+        """Allow host model calls only for reviewed built-in entrypoints with no task or server tool capabilities."""
+        from nemo_gym.server_runtime.supervisor.server_supervisor import _resolve_server_dir
+
+        agent_type = self._bound_agent_type()
+        instances = self.server_client.global_config_dict
+        agent = instances.get(self.config.agent_server.name)
+        config = agent["responses_api_agents"][agent_type] if agent_type else {}
+        entrypoint = config.get("entrypoint")
+        if entrypoint not in _MODEL_ONLY_ENTRYPOINTS.get(agent_type, set()):
+            raise self._attempt_sandbox_refusal("verifier_sandbox requires a reviewed model-only agent entrypoint")
+        component = Path("responses_api_agents", agent_type)
+        try:
+            path = (_resolve_server_dir(component) / entrypoint).resolve(strict=True)
+        except (ConfigError, OSError, RuntimeError) as error:
+            raise self._attempt_sandbox_refusal("Cannot resolve the verifier_sandbox agent entrypoint") from error
+        if path != (PARENT_DIR / component / entrypoint).resolve():
+            raise self._attempt_sandbox_refusal("verifier_sandbox requires the installed model-only agent entrypoint")
+
+        task = request.task.task_input
+        params = task.responses_create_params
+        if (
+            params.tools
+            or task.agent_seed_context is not None
+            or self.config.resources_tool_transports
+            or self.tool_server_names
+            or any(config.get(field) for field in ("tools", "tool_accesses", "tool_servers", "sandbox_provider"))
+        ):
+            raise self._attempt_sandbox_refusal(
+                "verifier_sandbox requires a model-only agent with no tools, grants, agent context or agent sandbox"
+            )
+
+        if (
+            params.tool_choice not in ("auto", "none")
+            or params.prompt is not None
+            or params.conversation is not None
+            or params.previous_response_id is not None
+            or (isinstance(params.input, list) and any(item.type != "message" for item in params.input))
+        ):
+            raise self._attempt_sandbox_refusal(
+                "verifier_sandbox requires inline messages without tool or saved context"
+            )
+        extra_body = (params.metadata or {}).get("extra_body")
+        if extra_body is not None:
+            try:
+                options = json.loads(extra_body)
+            except (TypeError, ValueError) as error:
+                raise self._attempt_sandbox_refusal("verifier_sandbox requires valid metadata.extra_body") from error
+            if not _model_only_overrides(options):
+                raise self._attempt_sandbox_refusal("verifier_sandbox requires model-only metadata.extra_body")
+
+        # Native Responses and Chat adapters can supply tools even when no task declared them. Inspect only the
+        # configuration of the model actually bound to this agent, without resolving unrelated credentials or servers.
+        model_ref = config.get("model_server")
+        model_name = model_ref.get("name") if isinstance(model_ref, Mapping) else None
+        model = instances.get(model_name) if isinstance(model_name, str) else None
+        bindings = model.get("responses_api_models") if isinstance(model, Mapping) else None
+        if not isinstance(bindings, Mapping) or len(bindings) != 1:
+            raise self._attempt_sandbox_refusal("verifier_sandbox requires a configured model server")
+        model_config = next(iter(bindings.values()))
+        if not isinstance(model_config, Mapping):
+            raise self._attempt_sandbox_refusal("verifier_sandbox requires a configured model server")
+        for key in ("extra_body", "request_overrides", "sampling_overrides"):
+            overrides = model_config.get(key)
+            if overrides is not None and not _model_only_overrides(overrides):
+                raise self._attempt_sandbox_refusal(f"verifier_sandbox requires model-only {model_name}.{key}")
 
     def _check_mcp_server_names(self) -> None:
         """Refuse a pairing that grants two MCP endpoints listed under one name: every harness names a tool after
@@ -724,7 +823,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "Executing tools requires a sandbox. Configure an Environment Server sandbox, lend one from "
                     "the Resources Server, or configure a sandbox that the agent starts for its harness."
                 )
-        tool_accesses = await self._seed_tool_servers(request, handles)
+        # The verifier-only seed rejects any tool grants before the agent runs. It opens no tool sessions.
+        tool_accesses = (
+            [] if self.config.verifier_sandbox is not None else await self._seed_tool_servers(request, handles)
+        )
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
             request,
             key=self._attempt_sandbox_key(handles),
