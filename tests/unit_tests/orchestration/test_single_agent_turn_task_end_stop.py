@@ -25,11 +25,10 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.config.global_config import ROLLOUT_STOP_AGENT_TYPES
 from nemo_gym.server_runtime.base_resources_server import (
-    NEMO_GYM_MCP_SESSION_TOKEN_HEADER,
     RESOURCES_TASK_STATE_PATH,
     RESOURCES_TASK_STATE_RELEASE_PATH,
 )
-from tests.helpers.single_agent_turn import _request, _sandbox_access
+from tests.helpers.single_agent_turn import _request
 
 
 ACTIVATION_PATH = "/ng-rollout/rollout-a2/v1/responses"
@@ -140,21 +139,8 @@ class _Client(ServerClient):
         if kwargs.get("_control"):
             self.control.append(f"POST {url_path}")
         if url_path == "/seed_session":
-            session_id = body["resources_session_id"]
-            return _Response(
-                {
-                    "resources_session_id": session_id,
-                    "sandbox_access": _sandbox_access(session_id),
-                    "resources_tools": {
-                        "server_name": "company",
-                        "headers": {NEMO_GYM_MCP_SESSION_TOKEN_HEADER: session_id},
-                    },
-                },
-                {"resources": "seeded"},
-            )
+            return _Response({"resources_session_id": body["resources_session_id"]}, {"resources": "seeded"})
         if url_path == "/v1/agent_sessions":
-            assert body["sandbox_access"]["connection"]["kind"] == "direct"
-            assert [tool["kind"] for tool in body["tool_accesses"]] == ["mcp"]
             return _Response({"agent_session_id": body["agent_session_id"]}, {"agent": "seeded"})
         if url_path == ACTIVATION_PATH:
             if not self.run_ends_alone:
@@ -234,7 +220,7 @@ def _server(agent_type: str = "codex_agent", **client_fields: Any) -> tuple[Sing
         resources_server={"type": "resources_servers", "name": "resources"},
         agent_server={"type": "responses_api_agents", "name": "agent"},
         cleanup_timeout_seconds=10,
-        resources_tool_transports=["mcp"],
+        resources_tool_transports=["direct_http"],
         end_on_task_state=True,
     )
     return SingleAgentTurnEnvironmentServer(config=config, server_client=client), client

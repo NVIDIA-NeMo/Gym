@@ -37,7 +37,7 @@ async def test_default_benchagent_runs_and_serializes_module_locals(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     config = default_config()
-    assert config.nooa.execution_mode == "sandboxed"
+    assert config.nooa.execution_mode == "embedded"
     wrong_directory = tmp_path / "wrong-working-directory"
     wrong_directory.mkdir()
     # A sandbox worker also uses the in-process engine. Only the agent server's
