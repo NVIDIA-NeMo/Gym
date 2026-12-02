@@ -14,15 +14,16 @@
 # limitations under the License.
 """Gym's mirror of Harbor's ``task.toml`` and its copy of Harbor's hashing follow Harbor at a recorded revision.
 
-``fixtures/harbor_task_format.json`` is Harbor's ``TaskConfig`` schema and the hashes of the definitions
-``harbor_compat.py`` copies, written by ``scripts/harbor_task_format_snapshot.py`` from a Harbor checkout. These
-tests compare Gym with that file, so they need neither the network nor the ``harbor`` package.
+``fixtures/harbor_task_format.json`` is written by ``scripts/harbor_task_format_snapshot.py`` from a Harbor
+checkout: Harbor's ``TaskConfig`` schema, the default each field resolves to, the hashes of the definitions
+``harbor_compat.py`` copies, and the expressions Harbor builds a task image name with. These tests compare Gym
+with that file, so they need neither the network nor the ``harbor`` package.
 
 When Harbor changes its task format, refresh the snapshot (the script's docstring has the command). Every field
 the mirror does not follow then fails here by name. Follow it in ``models.py``, or record it in
 :data:`KNOWN_GAPS` (to fix) or :data:`ACCEPTED_DIFFERENCES` (kept on purpose).
 
-The schema says which keys Harbor reads, what each accepts and its default. It does not carry the rules Harbor
+The snapshot says which keys Harbor reads, what each accepts and its default. It does not carry the rules Harbor
 checks in validators (for example which ``allowed_hosts`` entries are valid); the script's ``--check`` covers part
 of that by parsing Harbor's own example tasks with the mirror.
 """
@@ -80,11 +81,23 @@ MIRRORED_MODELS: list[tuple[str, type[HarborSettings]]] = [
 ]
 # Harbor models the mirror has no class for: `[task]` is kept as a plain table (`PackageInfo` and its `Author`),
 # and a `tpu` table is refused (`TpuSpec`).
-# Their fields are pinned so that a change inside them is looked at too.
+# What Harbor says about each of their fields is pinned, so that a change inside them is looked at too.
 UNMIRRORED_MODELS = {
-    "Author": {"email", "name"},
-    "PackageInfo": {"authors", "description", "keywords", "name", "version"},
-    "TpuSpec": {"topology", "type"},
+    "Author": {
+        "email": {"accepts": ["string"], "required": False, "default": None, "bounds": {}},
+        "name": {"accepts": ["string"], "required": True, "bounds": {}},
+    },
+    "PackageInfo": {
+        "authors": {"accepts": ["array<Author>"], "required": False, "default": [], "bounds": {}},
+        "description": {"accepts": ["string"], "required": False, "default": "", "bounds": {}},
+        "keywords": {"accepts": ["array<string>"], "required": False, "default": [], "bounds": {}},
+        "name": {"accepts": ["string"], "required": True, "bounds": {}},
+        "version": {"accepts": ["string"], "required": False, "default": None, "bounds": {"minLength": 1}},
+    },
+    "TpuSpec": {
+        "topology": {"accepts": ["string"], "required": True, "bounds": {}},
+        "type": {"accepts": ["string"], "required": True, "bounds": {"minLength": 1}},
+    },
 }
 
 # Fields the mirror does not follow yet: how each differs today, and why it matters. Each is an expected failure,
@@ -101,13 +114,27 @@ KNOWN_GAPS = {
         "key with an unknown-key warning",
     ),
 }
-# Definitions `harbor_compat.py` copies that Harbor has changed since the copy was taken.
+# Definitions `harbor_compat.py` copies that Harbor has changed since the copy was taken, if any: for each, the hash
+# of the copy, the hash of Harbor's definition, and how the two differ. Both hashes are pinned, so an expected
+# failure covers that pair alone: a further change to the copy or to Harbor's definition fails the run.
 KNOWN_VENDORED_GAPS = {
     "environment_content_hash": (
+        "704db8de3d4b4ddcd97af8076c02909069048d3ab7fe549c236ab7bf03c812cb",
+        "f28c006cf999cc63b339e76da48e7f9c0bab4d6f785477dafc01127984bc0d81",
         "Harbor hashes files in chunks and widens the length prefix when a file is 4 GiB or larger (since 0.24.0); "
         "the copy is Harbor 0.22.0's, which reads each file whole and raises OverflowError on such a file. Both "
-        "give the same hash for smaller files"
+        "give the same hash for smaller files",
     ),
+}
+# Harbor fields the mirror has no field for (a known gap, a refused table, or a legacy spelling it renames), with
+# what Harbor says about each. The mirror cannot be compared with them, so a change to one in Harbor shows here.
+UPSTREAM_ONLY_FIELDS = {
+    # Read by the mirror as the legacy spelling of `network_mode`.
+    "EnvironmentConfig.allow_internet": {"accepts": ["boolean"], "required": False, "default": None, "bounds": {}},
+    # Refused by name.
+    "EnvironmentConfig.tpu": {"accepts": ["TpuSpec"], "required": False, "default": None, "bounds": {}},
+    # A known gap.
+    "MCPServerConfig.headers": {"accepts": ["object<string>"], "required": False, "default": {}, "bounds": {}},
 }
 
 # Differences the mirror keeps on purpose, pinned so that a change on either side is noticed.
@@ -115,10 +142,10 @@ ACCEPTED_DIFFERENCES = {
     # `[task]` is not validated: Gym names a task after its folder, not after `[task].name`.
     "TaskConfig.task in HarborTaskConfig": [
         "Harbor accepts PackageInfo, the mirror object<any>",
-        "Harbor's default is None, the mirror has none",
+        "Harbor's default is None, the mirror's {}",
     ],
     # The mirror resolves at load the defaults Harbor resolves at run time: no steps, and the `mean` roll-up.
-    "TaskConfig.steps in HarborTaskConfig": ["Harbor's default is None, the mirror has none"],
+    "TaskConfig.steps in HarborTaskConfig": ["Harbor's default is None, the mirror's []"],
     "TaskConfig.multi_step_reward_strategy in HarborTaskConfig": ["Harbor's default is None, the mirror's 'mean'"],
     # A bare string is read as the artifact's `source` by a validator, which the mirror's schema does not show.
     "TaskConfig.artifacts in HarborTaskConfig": [
@@ -198,6 +225,48 @@ def _bounds(prop: dict[str, Any]) -> dict[str, Any]:
     return bounds
 
 
+# The mirror class that stands for a Harbor model: the first listed, except inside a step, whose agent and verifier
+# have classes of their own.
+_MIRROR_CLASS = {harbor: mirror.__name__ for harbor, mirror in reversed(MIRRORED_MODELS)}
+_MIRROR_CLASS_IN_STEP = {"AgentConfig": "HarborTaskStepAgent", "VerifierConfig": "HarborTaskStepVerifier"}
+
+
+def _in_mirror_classes(value: Any, harbor_name: str) -> Any:
+    """Harbor's default ``value`` of a field of ``harbor_name``, with each model in it named by the mirror class that
+    must stand there. The mirror's own default is compared with this as it is, so a default built from the wrong
+    one of two classes that mirror the same Harbor model differs."""
+    if isinstance(value, dict):
+        named = {key: _in_mirror_classes(item, harbor_name) for key, item in value.items()}
+        if "$model" in named:
+            in_step = _MIRROR_CLASS_IN_STEP if harbor_name == "StepConfig" else {}
+            named["$model"] = in_step.get(named["$model"], _MIRROR_CLASS.get(named["$model"], named["$model"]))
+        return named
+    return [_in_mirror_classes(item, harbor_name) for item in value] if isinstance(value, list) else value
+
+
+# What a task that omits a key gets, on each side: plain defaults and the ones a factory builds, which a JSON schema
+# leaves out. The mirror's are read from its classes by the function that wrote the snapshot's.
+HARBOR_DEFAULTS: dict[str, dict[str, Any]] = SNAPSHOT["resolved_defaults"]
+MIRROR_DEFAULTS: dict[str, dict[str, Any]] = snapshot_script.resolved_defaults(HarborTaskConfig)
+_REQUIRED = object()
+# Harbor fields the mirror has no field for, filled in by `_differences`.
+UPSTREAM_ONLY: set[str] = set()
+
+
+def _harbor_field(name: str) -> dict[str, Any]:
+    """What Harbor says about its field ``Model.field``: what it accepts, whether a task must set it, its default
+    when it need not, and its bounds."""
+    model, field = name.split(".")
+    prop = _model_schema(HARBOR_SCHEMA, model)["properties"][field]
+    required = field not in HARBOR_DEFAULTS[model]
+    return {
+        "accepts": sorted(_accepted(prop, HARBOR_SCHEMA, {})),
+        "required": required,
+        **({} if required else {"default": HARBOR_DEFAULTS[model][field]}),
+        "bounds": _bounds(prop),
+    }
+
+
 def _differences() -> dict[str, list[str]]:
     """Every field of every mirrored model, with how the mirror differs from Harbor (nothing when it does not)."""
     found: dict[str, list[str]] = {}
@@ -211,9 +280,11 @@ def _differences() -> dict[str, list[str]]:
                 differences.append("not in Harbor")
                 continue
             if field not in our_fields:
-                # A key the mirror renames before validation is read, under its current spelling.
+                # A key the mirror renames before validation is read, under its current spelling. Either way the
+                # mirror has no field to compare, so Harbor's own is pinned in `UPSTREAM_ONLY_FIELDS`.
                 if field not in mirror.deprecated_keys:
                     differences.append("not in the mirror")
+                UPSTREAM_ONLY.add(f"{harbor_name}.{field}")
                 continue
             theirs, mine = harbor_fields[field], our_fields[field]
             accepted = [
@@ -222,17 +293,15 @@ def _differences() -> dict[str, list[str]]:
             ]
             if accepted[0] != accepted[1]:
                 differences.append(f"Harbor accepts {accepted[0]}, the mirror {accepted[1]}")
-            if (field in harbor.get("required", [])) != (field in ours.get("required", [])):
+            # A field with no resolved default is required.
+            defaults = [
+                _in_mirror_classes(HARBOR_DEFAULTS[harbor_name].get(field, _REQUIRED), harbor_name),
+                MIRROR_DEFAULTS[mirror.__name__].get(field, _REQUIRED),
+            ]
+            if (defaults[0] is _REQUIRED) != (defaults[1] is _REQUIRED):
                 differences.append("required in one, optional in the other")
-            elif theirs.get("default") != mine.get("default") or ("default" in theirs) != ("default" in mine):
-                defaults = [repr(prop["default"]) if "default" in prop else None for prop in (theirs, mine)]
-                differences.append(
-                    f"Harbor's default is {defaults[0]}, the mirror's {defaults[1]}"
-                    if defaults[1]
-                    else f"Harbor's default is {defaults[0]}, the mirror has none"
-                    if defaults[0]
-                    else f"Harbor has no default, the mirror's is {defaults[1]}"
-                )
+            elif defaults[0] != defaults[1]:
+                differences.append(f"Harbor's default is {defaults[0]!r}, the mirror's {defaults[1]!r}")
             bounds = [_bounds(theirs), _bounds(mine)]
             if bounds[0] != bounds[1]:
                 differences.append(f"Harbor has {bounds[0] or 'no bounds'}, the mirror {bounds[1] or 'no bounds'}")
@@ -277,7 +346,8 @@ def test_every_harbor_model_is_mirrored_or_named():
     harbor_models = {name for name, model in HARBOR_SCHEMA["$defs"].items() if "enum" not in model} | {"TaskConfig"}
     assert harbor_models == {name for name, _ in MIRRORED_MODELS} | set(UNMIRRORED_MODELS)
     for name, fields in UNMIRRORED_MODELS.items():
-        assert set(HARBOR_SCHEMA["$defs"][name]["properties"]) == fields, name
+        harbor_fields = sorted(HARBOR_SCHEMA["$defs"][name]["properties"])
+        assert {field: _harbor_field(f"{name}.{field}") for field in harbor_fields} == fields, name
 
 
 @pytest.mark.parametrize(
@@ -306,7 +376,7 @@ def test_mcp_server_headers_are_read():
 @pytest.mark.parametrize(
     "name",
     [
-        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=KNOWN_VENDORED_GAPS[name]))
+        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=KNOWN_VENDORED_GAPS[name][2]))
         if name in KNOWN_VENDORED_GAPS
         else name
         for name in sorted(snapshot_script.VENDORED_DEFINITIONS)
@@ -318,8 +388,20 @@ def test_vendored_definition_is_harbors(name):
     assert snapshot_script.definition_hash(source, name) == SNAPSHOT["vendored_definitions"][name]
 
 
+@pytest.mark.parametrize("name", sorted(KNOWN_VENDORED_GAPS))
+def test_a_known_vendored_gap_is_between_the_two_recorded_definitions(name):
+    local, upstream, _ = KNOWN_VENDORED_GAPS[name]
+    assert snapshot_script.definition_hash(Path(harbor_compat.__file__).read_text(), name) == local
+    assert SNAPSHOT["vendored_definitions"][name] == upstream
+
+
+def test_harbor_fields_the_mirror_has_no_field_for_are_as_recorded():
+    assert {name: _harbor_field(name) for name in sorted(UPSTREAM_ONLY)} == UPSTREAM_ONLY_FIELDS
+
+
 def test_task_image_is_named_as_harbor_names_it():
     """Harbor's Docker environment names a task's image ``hb__<environment id>`` through its sanitiser; an image
-    either framework built is found by the other only while both compose that name."""
-    assert SNAPSHOT["image_name_expression"] == '_sanitize_docker_image_name(f"hb__{self.environment_id}")'
+    either framework built is found by the other only while both compose that name. The snapshot holds every
+    expression there that builds a name with that prefix, whole: a suffix or a wrapping call would be a change."""
+    assert SNAPSHOT["image_name_expressions"] == ["_sanitize_docker_image_name(f'hb__{self.environment_id}')"]
     assert image_name("0123ABCD", None) == harbor_compat.sanitize_docker_image_name("hb__0123ABCD") == "hb__0123abcd"

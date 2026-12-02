@@ -1,7 +1,121 @@
 {
   "commit": "cf4bd0043f4e3a91847edf1b799343caf74cf182",
-  "image_name_expression": "_sanitize_docker_image_name(f\"hb__{self.environment_id}\")",
+  "image_name_expressions": [
+    "_sanitize_docker_image_name(f'hb__{self.environment_id}')"
+  ],
   "license": "Apache-2.0",
+  "resolved_defaults": {
+    "AgentConfig": {
+      "allowed_hosts": null,
+      "network_mode": null,
+      "timeout_sec": null,
+      "user": null
+    },
+    "ArtifactConfig": {
+      "destination": null,
+      "exclude": [],
+      "service": null
+    },
+    "Author": {
+      "email": null
+    },
+    "EnvironmentConfig": {
+      "allow_internet": null,
+      "allowed_hosts": null,
+      "build_timeout_sec": 600.0,
+      "cpus": null,
+      "docker_image": null,
+      "env": {},
+      "gpu_types": null,
+      "gpus": null,
+      "healthcheck": null,
+      "mcp_servers": [],
+      "memory_mb": null,
+      "network_mode": "public",
+      "os": "linux",
+      "skills_dir": null,
+      "storage_mb": null,
+      "tpu": null,
+      "workdir": null
+    },
+    "HealthcheckConfig": {
+      "interval_sec": 5.0,
+      "retries": 3,
+      "start_interval_sec": 5.0,
+      "start_period_sec": 0.0,
+      "timeout_sec": 30.0
+    },
+    "MCPServerConfig": {
+      "args": [],
+      "command": null,
+      "headers": {},
+      "transport": "sse",
+      "url": null
+    },
+    "PackageInfo": {
+      "authors": [],
+      "description": "",
+      "keywords": [],
+      "version": null
+    },
+    "SolutionConfig": {
+      "env": {}
+    },
+    "StepConfig": {
+      "agent": {
+        "$model": "AgentConfig",
+        "set": {}
+      },
+      "artifacts": [],
+      "healthcheck": null,
+      "min_reward": null,
+      "verifier": {
+        "$model": "VerifierConfig",
+        "set": {}
+      }
+    },
+    "TaskConfig": {
+      "agent": {
+        "$model": "AgentConfig",
+        "set": {}
+      },
+      "artifacts": [],
+      "environment": {
+        "$model": "EnvironmentConfig",
+        "set": {}
+      },
+      "metadata": {},
+      "multi_step_reward_strategy": null,
+      "schema_version": "1.4",
+      "solution": {
+        "$model": "SolutionConfig",
+        "set": {}
+      },
+      "source": null,
+      "steps": null,
+      "task": null,
+      "verifier": {
+        "$model": "VerifierConfig",
+        "set": {}
+      }
+    },
+    "TpuSpec": {},
+    "VerifierCollectConfig": {
+      "service": "main",
+      "timeout_sec": 60.0,
+      "user": null
+    },
+    "VerifierConfig": {
+      "allowed_hosts": null,
+      "collect": [],
+      "env": {},
+      "environment": null,
+      "environment_mode": null,
+      "network_mode": null,
+      "timeout_sec": 600.0,
+      "user": null
+    }
+  },
   "revision": "v0.27.0-13-gcf4bd004",
   "source": "https://github.com/harbor-framework/harbor",
   "task_config_schema": {

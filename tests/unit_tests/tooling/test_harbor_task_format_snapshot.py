@@ -42,12 +42,18 @@ class EnvironmentConfig(BaseModel):
 
 
 class TaskConfig(BaseModel):
-    environment: EnvironmentConfig = Field(default_factory=EnvironmentConfig)
+    environment: EnvironmentConfig = Field(default_factory={environment_default})
 """
 
 
 def write_checkout(
-    root: Path, *, extra_field: str = "", sanitizer_body: str = "return name.lower()", image_prefix: str = "hb__"
+    root: Path,
+    *,
+    extra_field: str = "",
+    sanitizer_body: str = "return name.lower()",
+    image_prefix: str = "hb__",
+    image_suffix: str = "",
+    environment_default: str = "EnvironmentConfig",
 ) -> Path:
     """A folder with the files the script reads from a Harbor checkout, at a commit of its own."""
     files = {
@@ -55,7 +61,9 @@ def write_checkout(
         "src/harbor/__init__.py": "raise RuntimeError('the package itself is never imported')\n",
         "src/harbor/models/__init__.py": "",
         "src/harbor/models/task/__init__.py": "",
-        "src/harbor/models/task/config.py": TASK_CONFIG.format(extra_field=extra_field),
+        "src/harbor/models/task/config.py": TASK_CONFIG.format(
+            extra_field=extra_field, environment_default=environment_default
+        ),
         "src/harbor/environments/definition.py": (
             "_CONTENT_HASH_IGNORE_NAMES = frozenset({'.git'})\n\n\n"
             "def environment_content_hash(environment_dir):\n    return 'hash'\n"
@@ -63,7 +71,8 @@ def write_checkout(
         "src/harbor/environments/docker/docker.py": (
             f"def _sanitize_docker_image_name(name):\n    {sanitizer_body}\n\n\n"
             "def main_image_name(self):\n"
-            f'    return _sanitize_docker_image_name(f"{image_prefix}{{self.environment_id}}")\n'
+            "    # Harbor's image name.\n"
+            f'    return _sanitize_docker_image_name(f"{image_prefix}{{self.environment_id}}"){image_suffix}\n'
         ),
         "examples/tasks/plain/task.toml": '[environment]\ndocker_image = "ubuntu:24.04"\n',
     }
@@ -127,7 +136,12 @@ def test_snapshot_records_the_revision_and_the_schema_without_prose(tmp_path, sn
     }
     assert "title" not in environment
     assert sorted(snapshot["vendored_definitions"]) == sorted(snapshot_script.VENDORED_DEFINITIONS)
-    assert snapshot["image_name_expression"] == snapshot_script.IMAGE_NAME_EXPRESSION
+    assert snapshot["image_name_expressions"] == ["_sanitize_docker_image_name(f'hb__{self.environment_id}')"]
+    # A default a factory builds is recorded as the model it builds and what it sets beyond that model's defaults.
+    assert snapshot["resolved_defaults"] == {
+        "TaskConfig": {"environment": {"$model": "EnvironmentConfig", "set": {}}},
+        "EnvironmentConfig": {"docker_image": None, "description": ""},
+    }
     # Reading the checkout leaves nothing in it, and the stand-in for `toml` does not outlive the read.
     assert not list(checkout.rglob("__pycache__"))
     assert ("toml" in sys.modules) == (importlib.util.find_spec("toml") is not None)
@@ -172,14 +186,115 @@ def test_check_fails_when_a_vendored_definition_changed(tmp_path, snapshot_path,
     assert '"sanitize_docker_image_name"' in out and '"task_config_schema"' not in out
 
 
-def test_check_fails_when_harbor_names_the_task_image_another_way(tmp_path, snapshot_path, capsys):
+@pytest.mark.parametrize(
+    ("change", "now"),
+    [
+        ({"image_prefix": "harbor__"}, "[]"),
+        # The old expression is still in the text; the name Harbor produces is not the old one.
+        ({"image_suffix": ' + "-amd64"'}, """_sanitize_docker_image_name(f'hb__{self.environment_id}') + '-amd64'"""),
+        ({"image_suffix": ".upper()"}, """_sanitize_docker_image_name(f'hb__{self.environment_id}').upper()"""),
+    ],
+)
+def test_check_fails_when_harbor_names_the_task_image_another_way(tmp_path, snapshot_path, capsys, change, now):
     snapshot_script.main([str(write_checkout(tmp_path / "harbor"))])
-    changed = write_checkout(tmp_path / "changed", image_prefix="harbor__")
+    changed = write_checkout(tmp_path / "changed", **change)
 
     assert snapshot_script.main([str(changed), "--check"]) == 1
     out = capsys.readouterr().out
-    assert '-  "image_name_expression": "_sanitize_docker_image_name' in out
-    assert '+  "image_name_expression": null' in out
+    assert '"image_name_expressions"' in out and '"task_config_schema"' not in out
+    assert snapshot_script.image_name_expressions((changed / snapshot_script.IMAGE_NAME_SOURCE).read_text()) == (
+        [] if now == "[]" else [now]
+    )
+
+
+def test_image_name_expressions_ignore_comments_and_layout():
+    plain = 'def name(self):\n    return _sanitize(f"hb__{self.environment_id}")\n'
+    spaced = (
+        "def name(self):\n"
+        '    # was: _sanitize(f"hb__{self.id}") + "-old"\n'
+        "    return _sanitize(\n"
+        '        f"hb__{self.environment_id}"\n'
+        "    )\n"
+    )
+    assert snapshot_script.image_name_expressions(plain) == snapshot_script.image_name_expressions(spaced)
+    # A keyword argument is recorded, not the call it is passed to; a name without the prefix is not recorded.
+    call = 'infra = Infra(main_image_name=_sanitize(f"hb__{self.environment_id}"), other=f"sb__{self.id}")\n'
+    assert snapshot_script.image_name_expressions(call) == ["_sanitize(f'hb__{self.environment_id}')"]
+
+
+@pytest.mark.parametrize(
+    "second_producer",
+    [
+        'name = "hb__{}".format(self.environment_id)',
+        'name = "hb__%s" % self.environment_id',
+        'name = "hb__" + self.environment_id',
+        'name = f"{registry}/hb__{self.environment_id}"',
+        'push(f"hb__{self.environment_id}")',
+        'name += "-hb__"',
+    ],
+)
+def test_image_name_expressions_record_every_way_a_prefixed_name_is_built(second_producer):
+    """A name Harbor starts to build beside the first one, however it is written, is a change."""
+    first = 'def name(self):\n    return _sanitize(f"hb__{self.environment_id}")\n'
+    both = first + f"\n\ndef other(self, registry):\n    {second_producer}\n    return name\n"
+    assert len(snapshot_script.image_name_expressions(both)) == len(snapshot_script.image_name_expressions(first)) + 1
+
+
+def test_a_set_default_is_recorded_in_one_order():
+    class Model(snapshot_script.BaseModel):
+        tags: frozenset[str] = frozenset({"b", "a", "c"})
+
+    assert snapshot_script.resolved_defaults(Model) == {"Model": {"tags": ["a", "b", "c"]}}
+
+
+def test_check_fails_when_a_factory_default_changes_and_the_schema_does_not(tmp_path, snapshot_path, capsys):
+    snapshot_script.main([str(write_checkout(tmp_path / "harbor"))])
+    changed = write_checkout(
+        tmp_path / "changed", environment_default='lambda: EnvironmentConfig(docker_image="ubuntu:24.04")'
+    )
+    assert snapshot_script.task_config_schema(changed) == snapshot_script.task_config_schema(tmp_path / "harbor")
+
+    assert snapshot_script.main([str(changed), "--check"]) == 1
+    out = capsys.readouterr().out
+    assert '"$model": "EnvironmentConfig"' in out and '+          "docker_image": "ubuntu:24.04"' in out
+    assert '"properties"' not in out
+
+
+def test_prose_is_stripped_from_the_schema_but_not_from_literal_values():
+    schema = {
+        "title": "Model",
+        "properties": {
+            "title": {"title": "Title", "type": "string", "description": "prose"},
+            "labels": {
+                "description": "prose",
+                "default": {"description": "first", "title": "first"},
+                "examples": [{"title": "kept"}],
+                "enum": [{"description": "kept"}],
+            },
+        },
+    }
+    assert snapshot_script._without_prose(schema) == {
+        "properties": {
+            "title": {"type": "string"},
+            "labels": {
+                "default": {"description": "first", "title": "first"},
+                "examples": [{"title": "kept"}],
+                "enum": [{"description": "kept"}],
+            },
+        },
+    }
+    # A field or a model named like a literal keyword is still a schema, and loses its prose.
+    named = {
+        "properties": {"default": {"title": "Default", "type": "string"}},
+        "$defs": {"enum": {"title": "E"}},
+        # A pattern or a model named like an annotation is a name, and what it maps to is a schema.
+        "patternProperties": {"title": {"title": "T", "type": "string"}},
+    }
+    assert snapshot_script._without_prose(named) == {
+        "properties": {"default": {"type": "string"}},
+        "$defs": {"enum": {}},
+        "patternProperties": {"title": {"type": "string"}},
+    }
 
 
 def test_check_fails_when_the_mirror_does_not_read_an_example_task(tmp_path, snapshot_path, capsys):

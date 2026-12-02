@@ -20,8 +20,9 @@ carries a copy of two Harbor functions (`nemo_gym/data/tasks/harbor/harbor_compa
 (`tests/unit_tests/data/tasks/harbor/test_harbor_upstream_format.py`):
 
 - the JSON schema of Harbor's `TaskConfig`, without its descriptions and titles;
-- a hash of each Harbor function and constant `harbor_compat.py` copies, and whether Harbor still names a task's
-  image `hb__<environment id>` through them;
+- the default each field of those models resolves to, including the ones a factory builds, which the schema omits;
+- a hash of each Harbor function and constant `harbor_compat.py` copies, and the expressions Harbor's Docker
+  environment builds a task's image name with;
 - Harbor's version, commit and `git describe` revision.
 
 Run it on the Harbor revision to compare with:
@@ -49,9 +50,10 @@ import sys
 import tomllib
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from pydantic_core import to_jsonable_python
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -70,9 +72,13 @@ VENDORED_DEFINITIONS = {
 # How Harbor's Docker environment names a task's image from the two functions above. Gym composes the same name
 # (`nemo_gym/data/tasks/harbor/build_compose.py`), so a change here changes which image both look for.
 IMAGE_NAME_SOURCE = "src/harbor/environments/docker/docker.py"
-IMAGE_NAME_EXPRESSION = '_sanitize_docker_image_name(f"hb__{self.environment_id}")'
+IMAGE_NAME_PREFIX = "hb__"
 # JSON schema annotations that carry Harbor's prose, not the format.
 _PROSE_KEYS = ("description", "title")
+# JSON schema keywords whose keys are names (of fields, models or patterns), not keywords.
+_NAME_MAPS = ("properties", "$defs", "definitions", "patternProperties", "dependentSchemas")
+# JSON schema keywords whose value is data, not a schema: a key named like an annotation inside it is kept.
+_LITERAL_KEYS = ("default", "const", "enum", "examples")
 
 
 def definition_hash(source: str, name: str) -> str:
@@ -92,22 +98,109 @@ def definition_hash(source: str, name: str) -> str:
     raise LookupError(f"No top-level definition of {name}")
 
 
+def _names_image(expression: ast.AST) -> bool:
+    """Whether ``expression`` holds a string with the image prefix itself, not through a keyword argument of a call
+    inside it: that argument is the expression to record, and the call around it is not."""
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        return IMAGE_NAME_PREFIX in expression.value
+    return any(_names_image(child) for child in ast.iter_child_nodes(expression) if not isinstance(child, ast.keyword))
+
+
+def image_name_expressions(source: str) -> list[str]:
+    """Every expression in ``source`` that is assigned, returned, passed by keyword or stands alone as a statement
+    and holds a string with :data:`IMAGE_NAME_PREFIX`, as Python writes it back.
+
+    The whole expression is recorded, so a suffix, a wrapping call, another prefix, or a second expression that
+    builds a name with the prefix is a change; a ``#`` comment or a change of layout is not. A docstring or a log
+    message that mentions the prefix is such an expression too, so adding one reports a change that a person
+    then reads and accepts.
+
+    Only these expressions are seen. Not seen: a name altered after it is built (``name += "-amd64"`` on a later
+    line); a change to what ``environment_id`` is; a name built without the prefix or from a prefix assembled
+    from pieces (``"hb" + "__"``); and a prefixed string that is none of the above, such as a walrus in an ``if``
+    test, a ``with`` item, a ``for`` iterable or a parameter default.
+    """
+    holders = ast.keyword | ast.Return | ast.Assign | ast.AnnAssign | ast.AugAssign | ast.Expr
+    return sorted(
+        {
+            ast.unparse(node.value)
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, holders) and node.value is not None and _names_image(node.value)
+        }
+    )
+
+
 def _without_prose(node: Any, *, names_are_fields: bool = False) -> Any:
     """``node`` without description and title annotations. Keys of a ``properties`` or ``$defs`` object are field
-    and model names, so they are kept whatever they are called."""
+    and model names, so they are kept whatever they are called, and so is everything inside a literal value such
+    as a ``default``."""
     if isinstance(node, list):
         return [_without_prose(item) for item in node]
     if not isinstance(node, dict):
         return node
     return {
-        key: _without_prose(value, names_are_fields=key in ("properties", "$defs"))
+        key: value
+        if key in _LITERAL_KEYS and not names_are_fields
+        else _without_prose(value, names_are_fields=key in _NAME_MAPS)
         for key, value in node.items()
         if names_are_fields or key not in _PROSE_KEYS
     }
 
 
-def task_config_schema(checkout: Path) -> dict[str, Any]:
-    """The JSON schema of the checkout's ``TaskConfig``.
+def _nested_models(annotation: Any) -> list[type[BaseModel]]:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return [annotation]
+    return [model for argument in get_args(annotation) for model in _nested_models(argument)]
+
+
+def _default_value(value: Any) -> Any:
+    """``value`` as JSON. A model instance is written as its class and the fields that differ from that class's own
+    defaults, so a default-constructed model reads the same however many fields it has."""
+    if isinstance(value, BaseModel):
+        own = {
+            name: field.get_default(call_default_factory=True)
+            for name, field in type(value).model_fields.items()
+            if not field.is_required()
+        }
+        differing = {
+            name: _default_value(getattr(value, name))
+            for name in type(value).model_fields
+            if name not in own or getattr(value, name) != own[name]
+        }
+        return {"$model": type(value).__name__, "set": differing}
+    if isinstance(value, dict):
+        return {str(key): _default_value(item) for key, item in value.items()}
+    if isinstance(value, set | frozenset):
+        # A set has no order of its own; the snapshot must read the same on every run.
+        return sorted((_default_value(item) for item in value), key=json.dumps)
+    if isinstance(value, list | tuple):
+        return [_default_value(item) for item in value]
+    return to_jsonable_python(value)
+
+
+def resolved_defaults(model: type[BaseModel]) -> dict[str, dict[str, Any]]:
+    """For ``model`` and every model its fields hold, by class name: the default of each field that has one.
+
+    A JSON schema states a plain default and omits one a ``default_factory`` builds, so a factory that starts to
+    return something else leaves the schema as it was. This reads what a task that omits the key gets.
+    """
+    defaults: dict[str, dict[str, Any]] = {}
+    pending = [model]
+    while pending:
+        current = pending.pop()
+        if current.__name__ in defaults:
+            continue
+        defaults[current.__name__] = {
+            name: _default_value(field.get_default(call_default_factory=True))
+            for name, field in current.model_fields.items()
+            if not field.is_required()
+        }
+        pending += [nested for field in current.model_fields.values() for nested in _nested_models(field.annotation)]
+    return defaults
+
+
+def load_task_config(checkout: Path) -> type[BaseModel]:
+    """The checkout's ``TaskConfig`` class.
 
     The ``harbor`` package is registered empty, so only the task model's modules are imported from the checkout:
     Harbor's own ``__init__`` needs the package installed. Harbor's module imports ``toml`` to write ``task.toml``
@@ -136,7 +229,12 @@ def task_config_schema(checkout: Path) -> dict[str, Any]:
         sys.dont_write_bytecode = write_bytecode
         if stand_in:
             del sys.modules["toml"]
-    return _without_prose(TaskConfig.model_json_schema())
+    return TaskConfig
+
+
+def task_config_schema(checkout: Path) -> dict[str, Any]:
+    """The JSON schema of the checkout's ``TaskConfig``, without its prose."""
+    return _without_prose(load_task_config(checkout).model_json_schema())
 
 
 def _git(checkout: Path, *args: str) -> str:
@@ -148,7 +246,7 @@ def _git(checkout: Path, *args: str) -> str:
 
 def read_snapshot(checkout: Path) -> dict[str, Any]:
     """The snapshot of ``checkout``, as written to :data:`SNAPSHOT_PATH`."""
-    schema = task_config_schema(checkout)
+    task_config = load_task_config(checkout)
     vendored: dict[str, str] = {}
     for name, (path, upstream_name) in VENDORED_DEFINITIONS.items():
         try:
@@ -167,10 +265,9 @@ def read_snapshot(checkout: Path) -> dict[str, Any]:
         # The commit relative to Harbor's latest release tag: the version alone does not say whether it is the tag.
         "revision": _git(checkout, "describe", "--tags", "--always"),
         "vendored_definitions": vendored,
-        "image_name_expression": (
-            IMAGE_NAME_EXPRESSION if IMAGE_NAME_EXPRESSION in (checkout / IMAGE_NAME_SOURCE).read_text() else None
-        ),
-        "task_config_schema": schema,
+        "image_name_expressions": image_name_expressions((checkout / IMAGE_NAME_SOURCE).read_text()),
+        "resolved_defaults": resolved_defaults(task_config),
+        "task_config_schema": _without_prose(task_config.model_json_schema()),
     }
 
 
@@ -223,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
 
     committed = json.loads(SNAPSHOT_PATH.read_text())
     # The revision alone moving is not a change of format.
-    compared = ("vendored_definitions", "image_name_expression", "task_config_schema")
+    compared = ("vendored_definitions", "image_name_expressions", "resolved_defaults", "task_config_schema")
     changed = {key for key in compared if snapshot[key] != committed.get(key)}
     if changed:
         print(f"Harbor's task format changed since {committed['version']} ({committed['revision']}):")
