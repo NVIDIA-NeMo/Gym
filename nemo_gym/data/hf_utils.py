@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from datasets import load_dataset
 from datasets.exceptions import DatasetNotFoundError
-from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, get_token, hf_hub_download
+from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, constants, get_token, hf_hub_download
 from huggingface_hub.errors import RemoteEntryNotFoundError, RepositoryNotFoundError
 from huggingface_hub.utils import HfHubHTTPError
 
@@ -51,6 +51,14 @@ def hf_dataset_access_error_message(repo_id: str, *, token_used: bool) -> str:
         f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>\n"
         "or export HF_TOKEN, or run `hf auth login`."
     )
+
+
+def _token_in_use(hf_token: str | None) -> bool:
+    """Whether the Hub client sent a token: the explicit one, else an implicit one unless implicit tokens are off."""
+    if hf_token:
+        return True
+    # With implicit tokens disabled the client sent none, so do not look one up (the lookup can itself fail).
+    return not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN and bool(get_token())
 
 
 def create_huggingface_client(token: str) -> HfApi:  # pragma: no cover
@@ -143,7 +151,7 @@ def download_hf_dataset_as_jsonl(
 
     except (DatasetNotFoundError, RepositoryNotFoundError) as e:
         raise HuggingFaceDatasetAccessError(
-            hf_dataset_access_error_message(config.repo_id, token_used=bool(config.hf_token or get_token()))
+            hf_dataset_access_error_message(config.repo_id, token_used=_token_in_use(config.hf_token))
         ) from e
     except Exception as e:
         print(f"[Nemo-Gym] - Error downloading/converting dataset: {e}")

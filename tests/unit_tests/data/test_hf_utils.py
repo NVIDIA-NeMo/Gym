@@ -77,6 +77,7 @@ class TestDownloadHFDatasetAsJsonl:
 
         monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", refuse)
         monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", lambda: cached_token)
+        monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
 
         with pytest.raises(HuggingFaceDatasetAccessError) as exc_info:
             download_hf_dataset_as_jsonl(
@@ -93,6 +94,47 @@ class TestDownloadHFDatasetAsJsonl:
         assert "env.yaml:\n  hf_token: <your_hf_token>" in message
         assert "https://huggingface.co/datasets/org/gated" in message
         assert isinstance(exc_info.value.__cause__, DatasetNotFoundError)
+
+    @pytest.mark.parametrize(
+        ("hf_token", "implicit_disabled", "expected"),
+        [
+            (None, True, "without a Hugging Face token"),
+            ("hf_fake", True, "with the Hugging Face token in use"),  # pragma: allowlist secret
+            (None, False, "with the Hugging Face token in use"),
+        ],
+    )
+    def test_disabled_implicit_token_is_not_looked_up(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hf_token: str | None,
+        implicit_disabled: bool,
+        expected: str,
+    ) -> None:
+        """With HF_HUB_DISABLE_IMPLICIT_TOKEN the client sends no implicit token, so the message must not look one up
+        (the lookup can raise); an explicit token still counts, and with the flag off a cached token counts."""
+        lookups = []
+
+        def get_token() -> str:
+            lookups.append(True)
+            return "hf_cached"  # pragma: allowlist secret
+
+        def refuse(repo_id: str, **_: object) -> None:
+            raise DatasetNotFoundError(f"Dataset '{repo_id}' is a gated dataset on the Hub.")
+
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", refuse)
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", get_token)
+        monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", implicit_disabled)
+
+        with pytest.raises(HuggingFaceDatasetAccessError, match=expected) as exc_info:
+            download_hf_dataset_as_jsonl(
+                DownloadJsonlDatasetHuggingFaceConfig(
+                    repo_id="org/gated", split="train", output_fpath=str(tmp_path / "train.jsonl"), hf_token=hf_token
+                )
+            )
+
+        assert isinstance(exc_info.value.__cause__, DatasetNotFoundError)
+        assert lookups == ([] if implicit_disabled or hf_token else [True])
 
     @pytest.mark.parametrize("error_type", [GatedRepoError, RepositoryNotFoundError])
     def test_refused_artifact_names_hf_token(
