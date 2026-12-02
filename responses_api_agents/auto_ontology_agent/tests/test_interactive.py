@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
+import openai
 import pytest
 
 from responses_api_agents.auto_ontology_agent import c_interact, episode_runner
@@ -160,6 +162,7 @@ def _fake_auto_ontology(monkeypatch: pytest.MonkeyPatch, actions: list[Any]) -> 
         session.steps.append((turn_type, options))
         return actions.pop(0)
 
+    react_loop = types.SimpleNamespace(invoke_with_retry=lambda *args, **kwargs: "reply")
     interactive = types.SimpleNamespace(
         AskUserAction=AskUserAction,
         SubmitSQLAction=SubmitSQLAction,
@@ -177,11 +180,39 @@ def _fake_auto_ontology(monkeypatch: pytest.MonkeyPatch, actions: list[Any]) -> 
         "auto_ontology.utils": types.SimpleNamespace(
             get_data_objects_retriever=lambda: "data", get_semantic_objects_retriever=lambda: None
         ),
+        # The ReAct loop the pipeline runs, whose model calls the runner watches.
+        "auto_ontology.retrieval.text_to_sql": types.ModuleType("auto_ontology.retrieval.text_to_sql"),
+        "auto_ontology.retrieval.text_to_sql.react": types.SimpleNamespace(loop=react_loop),
+        "auto_ontology.retrieval.text_to_sql.react.loop": react_loop,
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(episode_runner, "episode_environment", lambda task: {})
     return created
+
+
+def give_up_on_the_model(monkeypatch: pytest.MonkeyPatch, *, status: int) -> None:
+    """Make the fake pipeline's step run its ReAct loop, whose model call fails and is given up on: the loop ends with
+    "model_error" and the pipeline returns an empty submission, as Auto Ontology's does."""
+    request = httpx.Request("POST", "http://model/v1/chat/completions")
+    error = openai.InternalServerError("unavailable", response=httpx.Response(status, request=request), body=None)
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise error
+
+    loop = sys.modules["auto_ontology.retrieval.text_to_sql.react.loop"]
+    monkeypatch.setattr(loop, "invoke_with_retry", fail)
+    interactive = sys.modules["auto_ontology.retrieval.interactive"]
+    step = interactive.step
+
+    def failing_step(session: _Session, **kwargs: Any) -> Any:
+        try:
+            loop.invoke_with_retry()
+        except openai.InternalServerError:
+            session.path_state["react_end_reason"] = "model_error"
+        return step(session, **kwargs)
+
+    monkeypatch.setattr(interactive, "step", failing_step)
 
 
 def _task(tmp_path: Path, kind: str, text: str, **turn: Any) -> dict[str, Any]:
@@ -251,6 +282,20 @@ def test_a_turn_that_never_submits_stops_at_its_step_limit(monkeypatch: pytest.M
 
     assert (result["reason"], result["sql"], result["tool_calls"]) == ("step_limit", None, 4)
     assert result["submit_reply"] is None
+
+
+def test_a_turn_whose_model_call_failed_reports_it_rather_than_submit_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[dict] = []
+    monkeypatch.setattr(episode_runner, "call_tool", lambda endpoint, arguments: sent.append(arguments))
+    _fake_auto_ontology(monkeypatch, [SubmitSQLAction("")])
+    give_up_on_the_model(monkeypatch, status=503)
+
+    result = episode_runner.run(_task(tmp_path, "phase_1", "Show the active members."))
+
+    assert (result["reason"], result["sql"], sent) == ("model_error", None, [])
+    assert result["model_failure"]["status_code"] == 503
 
 
 @pytest.mark.parametrize(

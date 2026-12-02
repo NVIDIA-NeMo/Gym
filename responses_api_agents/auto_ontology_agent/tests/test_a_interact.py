@@ -30,6 +30,7 @@ from responses_api_agents.auto_ontology_agent.tests.test_interactive import (
     AskUserAction,
     SubmitSQLAction,
     _fake_auto_ontology,
+    give_up_on_the_model,
 )
 
 
@@ -363,6 +364,29 @@ def test_with_no_query_at_all_nothing_is_paid_for(monkeypatch: pytest.MonkeyPatc
     result = episode_runner.run(_task())
 
     assert (result["reason"], sent) == ("empty_sql", [])
+
+
+def test_a_first_generation_whose_model_call_failed_reports_it_rather_than_score_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A service outage on the first SQL generation is the outcome policy's to decide, not a scored empty answer."""
+    sent = _server(monkeypatch, [])
+    _fake_auto_ontology(monkeypatch, [SubmitSQLAction("")])
+    give_up_on_the_model(monkeypatch, status=503)
+
+    result = episode_runner.run(_task())
+
+    assert (result["reason"], result["sql"], sent) == ("model_error", None, [])
+    assert result["model_failure"]["status_code"] == 503
+
+
+def test_an_empty_answer_with_no_model_failure_is_still_scored(monkeypatch: pytest.MonkeyPatch) -> None:
+    _server(monkeypatch, [])
+    _fake_auto_ontology(monkeypatch, [SubmitSQLAction("")])
+
+    result = episode_runner.run(_task())
+
+    assert (result["reason"], result["model_failure"]) == ("empty_sql", None)
 
 
 def test_a_submission_that_spends_the_budget_ends_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
