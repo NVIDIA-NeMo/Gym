@@ -22,6 +22,7 @@ import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.models.capture_format import opening_key
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
@@ -2602,11 +2603,49 @@ def test_reading_a_referenced_opening_does_not_rebuild_other_histories(tmp_path:
     short_peak, short_heads = heads(tmp_path / "short", 40)
     long_peak, long_heads = heads(tmp_path / "long", 80)
 
-    assert short_heads == long_heads == [opening, opening]
+    key = opening_key({"input": [opening]})
+    assert short_heads == long_heads == [key, key]
     # 40 more calls add about 3.3 MB of history and screenshots; their openings add well under 1% of that.
     history_growth = rebuilt(tmp_path / "long") - rebuilt(tmp_path / "short")
     assert history_growth > 3_000_000
     assert long_peak - short_peak < history_growth / 100
+
+
+def test_reading_referenced_openings_keeps_none_of_the_first_messages(tmp_path: Path) -> None:
+    """Each call opens its own conversation with a large first message and a screenshot, under the same short
+    instructions, which are the opening the comparison uses. Scanning the capture keeps only a key per call."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    def capture(directory: Path, calls: int) -> None:
+        store = CaptureStore(directory, capture_format="delta")
+        for index in range(calls):
+            first = {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"{index} " + "m" * 131_072},
+                    {"type": "input_image", "image_url": _screenshot(index + 1, 16_384)},
+                ],
+            }
+            request = {"instructions": "agent", "input": [first]}
+            store.record("0-0", {"model_call_id": f"c{index}", "model_ref": _POLICY_REF, "request": request})
+
+    def heads(directory: Path, calls: int) -> tuple[int, object]:
+        read = health._referenced_conversation_heads([directory])
+        refs = [
+            {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"}
+            for index in (0, calls - 1)
+        ]
+        return _traced_peak(lambda: [read(ref) for ref in refs])
+
+    capture(tmp_path / "short", 160)
+    capture(tmp_path / "long", 320)
+    short_peak, short_heads = heads(tmp_path / "short", 160)
+    long_peak, long_heads = heads(tmp_path / "long", 320)
+
+    key = opening_key({"instructions": "agent"})
+    assert short_heads == long_heads == [key, key]
+    # The 160 more first messages hold over 23 MB; reading their openings adds only their keys.
+    assert long_peak - short_peak < 1_000_000
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])

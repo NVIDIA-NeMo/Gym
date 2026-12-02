@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Reading only how each call's conversation opens (``CaptureStore.iter_openings``), in either capture format."""
+"""Reading only the key of how each call's conversation opens (``CaptureStore.iter_openings``), in either format."""
 
 import base64
 import hashlib
@@ -10,7 +10,7 @@ from typing import Any
 import orjson
 import pytest
 
-from nemo_gym.models.capture_format import CAPTURE_FORMAT_KEY, OPENING_FIELDS
+from nemo_gym.models.capture_format import CAPTURE_FORMAT_KEY, OPENING_KEY, opening_key
 from nemo_gym.models.model_call_capture import CaptureStore
 
 
@@ -71,18 +71,9 @@ def _record_session(store: CaptureStore, rollout_id: str = "0-0", calls: int = 5
     store.record(rollout_id, {"model_call_id": "raw", "request": None, "request_raw": "not json"})
 
 
-def _expected_opening(request: Any) -> dict | None:
-    if not isinstance(request, dict):
-        return None
-    return {
-        name: value[:1] if isinstance(value, list) else value
-        for name, value in request.items()
-        if name in OPENING_FIELDS
-    }
-
-
 @pytest.mark.parametrize("capture_format", ["full", "delta"])
-def test_each_opening_is_the_rebuilt_requests_opening(tmp_path: Path, capture_format: str) -> None:
+def test_each_opening_key_is_the_rebuilt_requests_key(tmp_path: Path, capture_format: str) -> None:
+    """Keys read without the history or blobs equal the keys of the requests rebuilt in full, images included."""
     store = CaptureStore(tmp_path, capture_format=capture_format)
     _record_session(store)
 
@@ -95,32 +86,48 @@ def test_each_opening_is_the_rebuilt_requests_opening(tmp_path: Path, capture_fo
         (index, model_call_id) for index, model_call_id, _ in rebuilt
     ]
     for (_, exchange), (_, _, request) in zip(openings, rebuilt, strict=True):
-        assert exchange["request"] == _expected_opening(request)
+        # A request that was not a JSON object (the raw call) has no opening to key.
+        assert exchange["request"] == ({OPENING_KEY: opening_key(request)} if isinstance(request, dict) else None)
         assert "request_raw" not in exchange
-    # The agent's opening carries its screenshot, read back from its blob in the delta format.
-    assert openings[0][1]["request"]["input"] == [_opening_message()]
+
+
+def test_an_opening_image_gives_one_key_inline_and_as_a_blob() -> None:
+    message = _opening_message()
+    blobbed = {**message, "content": [message["content"][0], {"type": "input_image", "image_url": None}]}
+    digest = hashlib.sha256(_image(0).encode()).hexdigest()
+    stand_in = {
+        **message,
+        "content": [message["content"][0], {"type": "input_image", "image_url": f"sha256:{digest}"}],
+    }
+
+    assert opening_key({"input": [message]}) == opening_key({"input": [stand_in]})
+    assert opening_key({"input": [message]}) != opening_key({"input": [blobbed]})
+    assert opening_key({"input": [message]}) != opening_key({"input": [_step(0)]})
 
 
 @pytest.mark.parametrize("capture_format", ["full", "delta"])
-def test_calls_of_one_conversation_share_their_opening(tmp_path: Path, capture_format: str) -> None:
+def test_calls_of_one_conversation_share_their_key(tmp_path: Path, capture_format: str) -> None:
     store = CaptureStore(tmp_path, capture_format=capture_format)
     _record_session(store)
 
-    agent = [exchange for _, exchange in store.iter_openings("0-0") if exchange["model_call_id"].startswith("agent")]
+    keys: dict[str, set] = {}
+    for _, exchange in store.iter_openings("0-0"):
+        conversation = exchange["model_call_id"].split("-")[0]
+        if conversation in ("agent", "simulator"):
+            keys.setdefault(conversation, set()).add(exchange["request"][OPENING_KEY])
 
-    first = agent[0]["request"]["input"][0]
-    assert all(exchange["request"]["input"][0] is first for exchange in agent)
+    assert len(keys["agent"]) == len(keys["simulator"]) == 1
+    assert keys["agent"] != keys["simulator"]
+    # The agent's opening is its instructions, as for the comparison the key serves.
+    assert keys["agent"] == {opening_key({"instructions": "You are a computer-use agent. " * 20})}
 
 
-def test_only_the_blobs_an_opening_holds_are_read(tmp_path: Path) -> None:
-    """Blobs later in the history are never read: with them gone, every opening still reads, the full reader not."""
+def test_no_blob_is_read(tmp_path: Path) -> None:
+    """With every blob gone, every opening key still reads; the full reader cannot rebuild those lines."""
     store = CaptureStore(tmp_path, capture_format="delta")
     _record_session(store)
     expected = [exchange["request"] for _, exchange in store.iter_openings("0-0")]
-    opening_blob = hashlib.sha256(_image(0).encode()).hexdigest()
-    later_blobs = [path for path in store.blob_dir_for("0-0").iterdir() if path.name != opening_blob]
-    assert later_blobs
-    for path in later_blobs:
+    for path in store.blob_dir_for("0-0").iterdir():
         path.unlink()
 
     assert [exchange["request"] for _, exchange in store.iter_openings("0-0")] == expected
@@ -132,6 +139,7 @@ def _write_lines(store: CaptureStore, *lines: dict) -> None:
 
 
 _VALID = {"model_call_id": "valid", "request": {"input": [{"role": "user", "content": "task"}]}}
+_VALID_OPENING = {**_VALID, "request": {OPENING_KEY: opening_key(_VALID["request"])}}
 
 
 @pytest.mark.parametrize(
@@ -140,18 +148,18 @@ _VALID = {"model_call_id": "valid", "request": {"input": [{"role": "user", "cont
         {"version": 2, "blobs": 42},
         {"version": 2, "blobs": [[["request", [], 0], "0" * 64]]},
         {"version": 2, "blobs": [["request", "0" * 64]]},
+        {"version": 2, "blobs": [[["request", "input", 0, "content"], "not a digest"]]},
         {"version": 2, "base_model_call_id": "unknown", "history_key": "input", "shared_prefix": 1},
-        {"version": 2, "blobs": [[["request", "input", 0, "content"], "0" * 64]]},
         {"version": 99},
     ],
-    ids=["blobs_not_a_list", "list_path_step", "path_not_a_list", "unknown_base", "missing_blob", "unknown_version"],
+    ids=["blobs_not_a_list", "list_path_step", "path_not_a_list", "bad_digest", "unknown_base", "unknown_version"],
 )
 def test_a_line_whose_opening_cannot_be_rebuilt_is_unreadable_alone(tmp_path: Path, spec: dict) -> None:
     store = CaptureStore(tmp_path, capture_format="delta")
     damaged = {"model_call_id": "damaged", "request": {"input": [{"role": "user", "content": None}]}}
     _write_lines(store, {**damaged, CAPTURE_FORMAT_KEY: spec}, _VALID)
 
-    assert list(store.iter_openings("0-0")) == [(0, None), (1, {**_VALID})]
+    assert list(store.iter_openings("0-0")) == [(0, None), (1, _VALID_OPENING)]
 
 
 def test_a_shared_prefix_longer_than_the_base_history_is_unreadable(tmp_path: Path) -> None:
