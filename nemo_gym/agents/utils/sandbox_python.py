@@ -351,9 +351,11 @@ class SandboxPythonRuntime:
         """Build the runtime for the sandbox's platform on this host if needed, then upload and publish it.
 
         ``platform`` is the sandbox's, if the caller has probed it already. ``timeout_s`` bounds the whole
-        installation, including a build that another seed started. Raises ``RuntimeError`` when the platform is
-        unsupported, the host build or download fails, or the runtime fails its import check in the sandbox, and
-        ``TimeoutError`` when ``timeout_s`` runs out.
+        installation, including a build that another seed started. Raises ``SandboxRuntimeInstallError``, a
+        ``RuntimeError``, when the platform is unsupported or a command in the sandbox fails, such as the runtime's
+        import check; its ``error_type`` names a transport failure, and otherwise ``return_code`` is the command's exit
+        status. Raises ``RuntimeError`` when the host build or download fails, and ``TimeoutError`` when ``timeout_s``
+        runs out.
         """
         try:
             async with asyncio.timeout(timeout_s):
@@ -417,7 +419,9 @@ class SandboxPythonRuntime:
     async def _build_site_packages(self, platform: SandboxPlatform, destination: Path) -> None:
         uv = shutil.which("uv")
         if uv is None:
-            raise RuntimeError("Building a sandbox Python runtime requires uv on the host of the server that builds it")
+            raise RuntimeError(
+                "Building a sandbox Python runtime requires uv on the host of the server that builds it"
+            )
         LOG.info("Building the %s sandbox runtime for %s into %s", self.harness, platform.wheel_platform, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=".build-", dir=destination.parent))

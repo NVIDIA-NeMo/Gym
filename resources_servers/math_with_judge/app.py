@@ -67,8 +67,8 @@ _LIBRARY_CHECK = Path(__file__).with_name("library_check.py")
 # The check's private Python in the verifier's sandbox, built on this host. It pins Math-Verify and everything it
 # installs to the versions this server's lock installs (TestCheckRuntime keeps them equal), not to the whole server
 # environment, so an unrelated version bump keeps the runtime's directory and a runtime baked into the image matches.
-# PyPI ships antlr4-python3-runtime 4.9.3 only as source: a direct URL is the one kind of requirement the runtime builds
-# on this host, and it is pure Python.
+# PyPI ships antlr4-python3-runtime 4.9.3 only as source: a direct URL is the one kind of requirement the runtime
+# builds on this host, and it is pure Python.
 LIBRARY_CHECK_RUNTIME = SandboxPythonRuntime(
     harness="math_with_judge_verifier",
     requirements=(
@@ -108,10 +108,11 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     # Additional address space the verifier child may allocate in the Linux grading sandbox.
     library_verifier_memory_limit_mb: PositiveInt | None = 4096
     library_verifier_max_concurrency: PositiveInt = 32
-    # The image of the verifier's sandbox. The check's Python runtime is uploaded into it, so the image needs only bash,
-    # tar with gzip, an executable /tmp, and glibc 2.17 or later or musl, on x86_64 or aarch64.
+    # The image of the verifier's sandbox. The check's Python runtime is uploaded into it, so the image needs only
+    # uname, bash, tar with gzip, an executable /tmp, and musl or glibc 2.17 or later that getconf or ldd reports, on
+    # x86_64 or aarch64.
     verifier_sandbox_image: str = "python:3.13-slim"
-    # Bounds building (on the first check) and installing the check's Python runtime in a sandbox lent to /verify.
+    # Bounds building (on the first check) and installing the check's Python runtime in the verifier's sandbox.
     sandbox_install_timeout_seconds: PositiveFloat = 900.0
     # For a /verify that lends no sandbox, such as a re-verification: each check runs in a fresh sandbox this server
     # starts from this block, with no network, from verifier_sandbox_image unless the block names an image, and stops
@@ -440,8 +441,8 @@ def _image_refusal(reason: str) -> HTTPException:
     """HTTP 422 for a verifier image that cannot run the check's runtime: every sandbox of it fails alike."""
     return HTTPException(
         422,
-        f"The verifier image cannot run the check's runtime: {reason}. It needs bash, tar with gzip, an executable "
-        "/tmp, and glibc 2.17 or later or musl.",
+        f"The verifier image cannot run the check's runtime: {reason}. It needs uname, bash, tar with gzip, an "
+        "executable /tmp, and musl or glibc 2.17 or later that getconf or ldd reports.",
     )
 
 
@@ -466,10 +467,10 @@ class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
-    # Math-Verify parses LaTeX with latex2sympy2's ANTLR parser and passes SymPy's parse_expr only digits and arithmetic
-    # operators. An answer can still exhaust CPU or memory, as 9^9^9 does, and a parser change could widen what reaches
-    # parse_expr. So the Environment Server lends /verify a fresh sandbox with no network (separate), from the image
-    # verifier_group() declares, and the check runs there. /verify itself and the judge-model fallback stay here.
+    # Math-Verify parses LaTeX with latex2sympy2's ANTLR parser and passes SymPy's parse_expr only digits and
+    # arithmetic operators. An answer can still exhaust CPU or memory, as 9^9^9 does, and a parser change could widen
+    # what reaches parse_expr. So the Environment Server lends /verify a fresh sandbox with no network (separate), from
+    # the image verifier_group() declares, and the check runs there. /verify itself and the judge stay here.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     # These judge messages are adapted from ones used in Arena Hard.
     # https://github.com/lmarena/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/utils/judge_utils.py
@@ -497,8 +498,8 @@ Example output: "My final verdict is different [[A!=B]]"."""
     JUDGE_PARSING_ERROR_LABEL: ClassVar[str] = "judge_parsing_error"
 
     config: LibraryJudgeMathResourcesServerConfig
-    # Startup checks that own_verifier_sandbox's provider applies no_network; its sandboxes start through
-    # self.sandboxes.on(...), which applies the rule.
+    # Startup checks that own_verifier_sandbox's provider applies no_network; its sandboxes start through this server's
+    # owner for that provider field, which applies the rule.
     owned_sandbox_blocks: ClassVar[Mapping[str, str]] = {"own_verifier_sandbox": _OWN_VERIFIER_SANDBOX_PROVIDER}
 
     def model_post_init(self, context: Any) -> None:
@@ -775,7 +776,8 @@ Example output: "My final verdict is different [[A!=B]]"."""
             }
             await upload_text(sandbox, path=f"{directory}/library_check.py", text=_LIBRARY_CHECK.read_text())
             await upload_text(sandbox, path=f"{directory}/request.json", text=json.dumps(request))
-            # Shell text, like every other command here: E2B, Daytona, Enroot and bwrap cannot run an argument list.
+            # Shell text, like every other command here: only the Docker, Apptainer, local and OpenSandbox (SDK 1.1 or
+            # later) providers run an argument list.
             check = [LIBRARY_CHECK_RUNTIME.python, "-I", f"{directory}/library_check.py", f"{directory}/request.json"]
             result = await sandbox.exec(
                 shlex.join(check),
