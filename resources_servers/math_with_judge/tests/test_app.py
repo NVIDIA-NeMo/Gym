@@ -13,23 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import importlib.metadata
 import json
 import multiprocessing as mp
 import shlex
 import subprocess
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import HTTPException
 from math_verify.errors import TimeoutException
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from pytest import MonkeyPatch, approx, fixture, mark, raises, skip
 from sympy import sympify
 from sympy.parsing import sympy_parser
 
 from nemo_gym.agents import SandboxRuntimeInstallError
+from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -2024,3 +2029,29 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
     wire = reply.model_dump()
     assert wire["verifier_mode"] == "separate"
     assert wire["verifier_group"]["image"] == "python:3.13-slim"
+
+
+class TestCheckRuntime:
+    def test_the_runtime_pins_math_verify_and_all_it_installs_at_this_servers_versions(self) -> None:
+        # The sandbox must run what this server's own tests run; a lock bump of one of these fails here, not at /verify.
+        runtime = math_with_judge_app.LIBRARY_CHECK_RUNTIME
+        pins = dict(pin.split("==") for pin in runtime.constraints or ())
+        closure, todo = set(), ["math-verify", "antlr4-python3-runtime"]
+        while todo:
+            name = canonicalize_name(todo.pop())
+            if name not in closure:
+                closure.add(name)
+                requirements = map(Requirement, importlib.metadata.requires(name) or ())
+                todo += [r.name for r in requirements if r.marker is None or r.marker.evaluate({"extra": ""})]
+        assert {canonicalize_name(name): version for name, version in pins.items()} == {
+            name: importlib.metadata.version(name) for name in closure
+        }
+        (antlr4,) = [requirement for requirement in runtime.requirements if requirement.startswith("antlr4")]
+        assert f"/antlr4-python3-runtime-{pins['antlr4-python3-runtime']}.tar.gz#" in antlr4
+
+    def test_the_runtime_directory_ignores_other_packages_of_this_server(self, monkeypatch: MonkeyPatch) -> None:
+        # Otherwise any unrelated bump moves the directory, and a runtime baked into the image stops matching.
+        runtime = math_with_judge_app.LIBRARY_CHECK_RUNTIME
+        directory = replace(runtime).directory
+        monkeypatch.setattr(sandbox_python, "_agent_environment_pins", lambda: ("unrelated==9.9",))
+        assert replace(runtime).directory == directory

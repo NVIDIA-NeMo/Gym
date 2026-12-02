@@ -64,9 +64,11 @@ LOG = logging.getLogger(__name__)
 
 # The server uploads this standalone Math-Verify entrypoint into the sandbox lent to /verify.
 _LIBRARY_CHECK = Path(__file__).with_name("library_check.py")
-# The check's private Python in the lent sandbox, built on this host from this server's package versions.
-# Math-Verify's LaTeX parser pins antlr4-python3-runtime 4.9.*, which PyPI ships only as source: a direct URL is the
-# one kind of requirement the runtime builds on this host, and it is pure Python.
+# The check's private Python in the verifier's sandbox, built on this host. It pins Math-Verify and everything it
+# installs to the versions this server's lock installs (TestCheckRuntime keeps them equal), not to the whole server
+# environment, so an unrelated version bump keeps the runtime's directory and a runtime baked into the image matches.
+# PyPI ships antlr4-python3-runtime 4.9.3 only as source: a direct URL is the one kind of requirement the runtime builds
+# on this host, and it is pure Python.
 LIBRARY_CHECK_RUNTIME = SandboxPythonRuntime(
     harness="math_with_judge_verifier",
     requirements=(
@@ -75,6 +77,13 @@ LIBRARY_CHECK_RUNTIME = SandboxPythonRuntime(
         "antlr4-python3-runtime-4.9.3.tar.gz#sha256=f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b",
     ),
     import_check="import math_verify, latex2sympy2_extended, sympy",
+    constraints=(
+        "math-verify==0.8.0",
+        "latex2sympy2-extended==1.10.2",
+        "sympy==1.14.0",
+        "mpmath==1.3.0",
+        "antlr4-python3-runtime==4.9.3",
+    ),
 )
 # Time the runtime's interpreter may take to start and import Math-Verify before the check's own timeout starts.
 _SANDBOX_CHECK_STARTUP_SECONDS = 60.0
