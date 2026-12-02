@@ -65,6 +65,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
 from nemo_gym.data.tasks.harbor.build_options import (
     _block_from_overrides,
     _merged_cli_config,
@@ -97,6 +98,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
     _listed,
     build_run,
     harbor_benchmark,
+    harness_output_limit,
     output_root_from_overrides,
     prepare_target,
     resolve_agent,
@@ -363,7 +365,7 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
 
 @exit_cleanly_on_config_error
 def e2e_rollout_collection():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
     from nemo_gym.rollouts.rollout_collection import (
         E2ERolloutCollectionConfig,
@@ -407,18 +409,15 @@ def e2e_rollout_collection():  # pragma: no cover
         )
 
     # Convert to RolloutCollectionConfig
-    rollout_collection_config_dict = deepcopy(global_config_dict)
-    with open_dict(rollout_collection_config_dict):
-        _validate_prepared_split_file_exists(
-            input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
-        )
-        rollout_collection_config_dict["input_jsonl_fpath"] = str(input_jsonl_fpath)
-
+    _validate_prepared_split_file_exists(
+        input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
+    )
+    requested_config = deepcopy(global_config_dict)
     rollout_collection_config = RolloutCollectionConfig.model_validate(
-        OmegaConf.to_container(rollout_collection_config_dict)
+        {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
     )
 
-    write_resolved_config(global_config_dict, output_fpath)
+    write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
     supervisor.start(None)
@@ -441,7 +440,7 @@ def e2e_rollout_collection():  # pragma: no cover
     print(
         f"""Output artifacts:
 1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
-2. Dataset file used for rollout collection: {rollout_collection_config_dict["input_jsonl_fpath"]}
+2. Dataset file used for rollout collection: {input_jsonl_fpath}
 3. Rollout collection results file: {output_fpath}
 {f"Rollout collection driver: {driver_path}" if driver_path else ""}
 """
@@ -452,6 +451,7 @@ def e2e_rollout_collection():  # pragma: no cover
     collection_completed = False
     interrupted = False
     try:
+        record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
             module_name, _, fn_name = driver_path.partition(":")
             if not module_name or not fn_name:
@@ -1249,7 +1249,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1260,9 +1260,13 @@ def collect_rollouts():  # pragma: no cover
 
     global_config_dict = get_global_config_dict()
     config = RolloutCollectionConfig.model_validate(global_config_dict)
-    write_resolved_config(global_config_dict, Path(config.output_jsonl_fpath))
+    output_fpath = Path(config.output_jsonl_fpath)
+    write_resolved_config(global_config_dict, output_fpath)
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
+    rch._on_deployment_config = lambda deployed: record_deployed_harness_versions(
+        global_config_dict, deployed, output_fpath
+    )
 
     # A standalone driver starts no supervisor, so it sets up its own telemetry for the `gym.job` span and driver metrics.
     configure_telemetry_env(telemetry_config_from_global_config(global_config_dict))
@@ -1707,6 +1711,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             agent = resolve_agent(agent_name)
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
+        harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
         args._parser.error(str(exc))
     if agent.impl_name == ORACLE_AGENT:
@@ -1721,7 +1726,9 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             f"{_listed(prepared.skipped)}\nUse --skip-unloadable to explicitly run only the loadable subset."
         )
     try:
-        config_path, tokens = build_run(prepared, agent, sandbox=sandbox, overrides=overrides)
+        config_path, tokens = build_run(
+            prepared, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None
+        )
     except (HarborTaskError, OSError) as exc:
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
@@ -1819,10 +1826,45 @@ def _write_summary(
         if callable(expected):
             expected = expected()
         path = write_run_summary(rollouts, expected=expected, **kwargs)
+        hint = _output_limit_hint(json.loads(path.read_text()), kwargs["agent"])
     except Exception:
         logger.warning("Could not write the run summary beside %s", rollouts, exc_info=True)
         return
     print(f"Run summary written to {path}")
+    if hint is not None:
+        print(hint)
+
+
+# A provider's refusal of the requested output limit names the limit parameter and says it is over the model's cap,
+# as OpenAI ("max_tokens is too large: 131072. This model supports at most 32768 completion tokens") and Anthropic
+# ("max_tokens: 64001 > 64000, which is the maximum allowed number of output tokens") word it. A parameter the model
+# does not take ("Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead") is not one.
+_OUTPUT_LIMIT_REFUSAL = re.compile(
+    r"max_(?:completion_|output_|new_)?tokens\b.*?(?:too large|at most|maximum|exceed|cannot be greater than max_model_len)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _output_limit_hint(summary: Mapping[str, Any], agent: AgentSelection) -> str | None:
+    """The next step for rollouts the model endpoint refused for an output-token limit above the model's cap
+    (``model_request_rejected`` with such a provider message), or ``None``.
+
+    Only a harness with its own output-limit setting gets it: ``--max-output-tokens`` is refused for any other.
+    """
+    if not agent.has_output_limit:
+        return None
+    refused = [
+        task
+        for task in summary.get("tasks", [])
+        if task.get("failure_kind") == MODEL_REQUEST_REJECTED
+        and _OUTPUT_LIMIT_REFUSAL.search(str((task.get("failure") or {}).get("message") or ""))
+    ]
+    if not refused:
+        return None
+    return (
+        f"{len(refused)} rollout(s) were not graded: the model endpoint refused the harness's output-token limit as "
+        "above the model's cap (model_request_rejected). Run again with a lower limit: --max-output-tokens <n>."
+    )
 
 
 def _prepare_for_agent(

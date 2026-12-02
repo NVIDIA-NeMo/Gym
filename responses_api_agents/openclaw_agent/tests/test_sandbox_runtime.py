@@ -704,7 +704,7 @@ async def test_an_image_whose_helper_does_not_load_with_the_newer_glibc_either_i
     unchanged = _newer_glibc(task.root / "newer-glibc.tar.gz", patchelf="#!/bin/sh\nexit 0\n")
     monkeypatch.setattr(sandbox_runtime, "_newer_glibc_archive", AsyncMock(return_value=unchanged))
 
-    with pytest.raises(ExecToolUnavailableError, match=EXEC_TOOL_UNAVAILABLE):
+    with pytest.raises(ExecToolUnavailableError, match=f"OpenClaw {VERSION} {EXEC_TOOL_UNAVAILABLE}"):
         await _upload(task)
 
     assert not task.runtime.exists() and _leftovers(task) == []
@@ -927,20 +927,6 @@ def test_the_installer_leaves_a_node_whose_exec_helper_loads_as_it_was_unpacked(
     assert done.returncode == 0, done.stderr
     assert sorted(os.listdir(image.runtime)) == ["node", "openclaw"]
     assert not log.exists()
-
-
-def test_the_installer_never_publishes_a_node_whose_exec_helper_still_does_not_load(image) -> None:
-    setup = _setup(image, _fake_node(image))
-    # This patchelf changes nothing, so the helper does not load under the newer glibc either.
-    _newer_glibc(setup / "glibc.tar.gz", patchelf="#!/bin/sh\nexit 0\n")
-
-    done = _install(image, setup)
-
-    # Exit 3 with this wording is the installer's verdict on the image, apart from a failed step.
-    assert done.returncode == 3, done.stderr
-    assert f"OpenClaw {VERSION} {EXEC_TOOL_UNAVAILABLE}" in done.stderr
-    assert not image.runtime.exists()
-    assert not setup.exists()
 
 
 def test_the_installer_reports_a_patched_node_that_does_not_start_as_a_failed_step(image) -> None:
