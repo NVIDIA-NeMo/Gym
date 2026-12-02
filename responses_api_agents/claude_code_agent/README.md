@@ -231,13 +231,16 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   usage stays Claude Code's own count, and the observations hold the gap
   `model_usage_reconciliation_unavailable`, in five cases: a completed compaction has no captured
   summary call; a call that an invocation names is not captured exactly once; the capture holds an
-  answered request for a summary that no invocation names; the invocations name no call; or a named
-  call lacks a token count. The agent names a request for a summary whose answer Claude Code did not
-  use only where the run has one invocation, that invocation has a compaction, and the request
-  states the invocation's session in `metadata.user_id`, as the requests of Claude Code 2.1.312 do. So
-  the third case arises with such a request in a run with several invocations, such as a run with a
-  subagent, in a run that states no compaction, and where the rollout's capture holds a request for a
-  summary of another activation, used or not.
+  answered request for a summary that no invocation names and that states the session of one of
+  the activation's invocations, or no session; the invocations name no call; or a named call lacks
+  a token count. The agent names a request for a summary whose answer Claude Code did not use only
+  where the run has one invocation, that invocation has a compaction, and the request states the
+  invocation's session in `metadata.user_id`, as the requests of Claude Code 2.1.312 do. So the
+  third case arises with a request that states such a session in a run with several invocations,
+  such as a run with a subagent, and in a run that states no compaction. It also arises with a
+  request that states no session, which can be a request of this activation or of another one,
+  because the capture of a rollout holds the calls of every activation. A request that states the
+  session of another activation does not leave the usage unreconciled.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
 - Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's

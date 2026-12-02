@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 
 SOURCE = "claude_code"
-# Compaction format compatibility: tested with Claude Code 2.1.108.
+# Compaction format compatibility: tested with Claude Code 2.1.108 and 2.1.312.
 # This covers the request markers and persisted summary prefix/suffix below;
 # revalidate them together when changing the runtime version.
 _COMPACTION_PROMPT_MARKERS = (
@@ -136,12 +136,14 @@ def _request_session(call: ModelCallRecord) -> str | None:
     """Return the session that the call's request states, or None.
 
     Claude Code 2.1.312 sends ``metadata.user_id`` with every request: the JSON text of an object whose
-    ``session_id`` names its session. The invocation of that session has the same id.
+    ``session_id`` names its session. The invocation of that session has the same id. A ``session_id`` that is
+    empty or no string states no session.
     """
     try:
-        return json.loads(call.request["metadata"]["user_id"])["session_id"]
+        session = json.loads(call.request["metadata"]["user_id"])["session_id"]
     except (KeyError, TypeError, ValueError):
         return None
+    return session if isinstance(session, str) and session else None
 
 
 def _messages_text(response: Any) -> str | None:
@@ -504,9 +506,9 @@ def extract_claude_code_observations(
                     and previous_compaction[1] != is_summary
                 ):
                     prior = previous_compaction[2]
-                elif is_summary:
+                elif is_summary and (boundary_id := _summary_boundary_id(event, events_by_id)) is not None:
                     # The boundary record of this summary, which is not the record before it.
-                    prior = boundary_compactions.get(_summary_boundary_id(event, events_by_id))
+                    prior = boundary_compactions.get(boundary_id)
                 if prior is not None:
                     for field in ("observed_at", "trigger", "tokens_before", "tokens_after", "summary"):
                         if getattr(prior, field) is None:
@@ -772,7 +774,12 @@ def associate_claude_code_compaction_calls(
     bundle: AgentObservationBundle,
     calls: list[ModelCallRecord],
 ) -> AgentObservationBundle:
-    """Associate hidden summary calls only when Claude's persisted summary matches exactly."""
+    """Name the summary calls of the compactions, which no assistant record of the transcript names.
+
+    A completed compaction takes the one captured request for a summary whose answer matches its persisted summary
+    exactly. A request for a summary whose answer Claude Code did not use becomes a call of the invocation where
+    the run has one invocation, that invocation has a compaction and the request states the invocation's session.
+    """
     if bundle.source != SOURCE:
         return bundle
 
@@ -896,10 +903,11 @@ def associate_claude_code_compaction_calls(
             for index, call in enumerate(calls)
             if is_unowned_summary_call(index, model_refs) and _request_session(call) == invocation.invocation_id
         ]
-        # The failed attempts take the calls in their order where every completed compaction has its call and
-        # there are as many calls as failed attempts.
-        failed = [compaction for compaction in compactions if compaction.outcome == "failed"]
-        completed = [compaction for compaction in compactions if compaction.outcome == "completed"]
+        # The invocation's failed attempts that name no call take the calls in their order where every completed
+        # compaction of the invocation has its call and there are as many calls as such attempts.
+        own = [compaction for compaction in compactions if compaction.invocation_id == invocation.invocation_id]
+        failed = [compaction for compaction in own if compaction.outcome == "failed" and not compaction.model_calls]
+        completed = [compaction for compaction in own if compaction.outcome == "completed"]
         attempts = failed if len(failed) == len(unowned) and all(c.model_calls for c in completed) else []
         for position, index in enumerate(unowned):
             call = calls[index]
@@ -934,14 +942,16 @@ def captured_claude_code_usage(
 
     - a completed compaction names no summary call (an attempt that did not complete needs none);
     - a reference of an invocation does not match exactly one captured call;
-    - the capture holds an answered request for a summary that no invocation names;
+    - the capture holds an answered request for a summary that no invocation names and that can be a request of
+      this bundle: it states the session of one of the invocations, or no session;
     - the invocations name no call;
     - a named call lacks a token count.
 
     ``associate_claude_code_compaction_calls`` names an unowned request for a summary only where the run has one
     invocation, that invocation has a compaction and the request states its session. So the third case arises in a
-    run with several invocations, in a run without a compaction, and with a request of another activation of the
-    rollout.
+    run with several invocations, in a run without a compaction, and with a request that states no session. The
+    capture of a rollout holds the calls of every activation, and a request that states the session of another
+    activation is not counted.
     """
     if any(
         isinstance(record, ContextCompactionObservation) and record.outcome == "completed" and not record.model_calls
@@ -968,7 +978,13 @@ def captured_claude_code_usage(
         if len(matches) != 1:
             return None
         resolved.add(matches[0])
-    if any(index not in resolved and _is_answered_compaction_request(call) for index, call in enumerate(calls)):
+    invocation_ids = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
+    if any(
+        index not in resolved
+        and _is_answered_compaction_request(call)
+        and ((session := _request_session(call)) is None or session in invocation_ids)
+        for index, call in enumerate(calls)
+    ):
         return None
     if not resolved or any(
         calls[index].tokens_in is None or calls[index].tokens_out is None or calls[index].tokens_total is None

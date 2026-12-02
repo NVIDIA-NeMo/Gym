@@ -711,14 +711,20 @@ def _capture(*calls: dict) -> list[ModelCallRecord]:
     return [ModelCallRecord.model_validate(call | tokens | {"call_index": index}) for index, call in enumerate(calls)]
 
 
+def _stating_session(call: dict, session: object) -> dict:
+    """Return the captured call with a request that states ``session`` as a request of Claude Code 2.1.312 does."""
+    call["request"]["metadata"] = {"user_id": json.dumps({"device_id": "d", "session_id": session})}
+    return call
+
+
 def _unused_summary_call(call_id: str, block: dict, session: str | None = "session") -> dict:
     """Return a captured summary call whose answer is ``block``, which is not the persisted summary.
 
-    Its request states ``session`` as a request of Claude Code 2.1.312 does, or no session for None.
+    Its request states ``session``, or no session for None.
     """
     call = _captured_call(call_id, f"msg-{call_id}", compact=True)
     if session is not None:
-        call["request"]["metadata"] = {"user_id": json.dumps({"device_id": "d", "session_id": session})}
+        _stating_session(call, session)
     return call | {"response": {"id": f"msg-{call_id}", "content": [block]}}
 
 
@@ -933,12 +939,103 @@ def test_unused_summary_call_of_another_activation_joins_no_invocation_of_this_o
         "session": ["msg-1", *(["unused"] if stated else []), "call-summary", "msg-last"],
         "other": ["msg-1-other", "call-summary-other", "msg-last-other"],
     }
-    # For each activation the capture holds a summary call that it does not name: the other activation's.
+    # For each activation the capture holds a summary call that it does not name and that states no session: the
+    # other activation's.
     assert [captured_claude_code_usage(bundle, calls) for bundle in bundles] == [None, None]
     together = AgentObservationBundle(
         source="claude_code", records=[record for bundle in bundles for record in bundle.records]
     )
     assert "model_call_reference_conflict" not in {gap.code for gap in join_agent_model_calls(together, calls).gaps}
+
+
+@pytest.mark.parametrize("other_compacts", [False, True], ids=["one compaction", "a compaction in each"])
+def test_summary_call_that_states_another_activation_keeps_the_usage_reconciled(
+    tmp_path: Path, other_compacts: bool
+) -> None:
+    """One capture holds the calls of every activation of a rollout. A summary call whose request states the session
+    of the other activation is not a call that this activation fails to name, so the usage of each activation is
+    the sum of its own calls."""
+    _kept_messages_transcript(tmp_path / "session", turns=1)
+    first = [
+        _captured_call("call-1", "msg-1"),
+        _captured_call("call-summary", "msg-summary", compact=True),
+        _captured_call("call-last", "msg-last"),
+    ]
+    second = [_captured_call("call-1-other", "msg-1-other")]
+    if other_compacts:
+        _kept_messages_transcript(tmp_path / "other", turns=1, session="other")
+        second += [
+            _captured_call("call-summary-other", "msg-summary-other", compact=True),
+            _captured_call("call-last-other", "msg-last-other"),
+        ]
+    else:
+        _write(
+            tmp_path / "other" / "projects" / "work" / "other.jsonl",
+            _event("other", "user", "2026-07-22T10:00:00Z", "prompt", uuid="prompt-other"),
+            _assistant("other", "2026-07-22T10:00:01Z", "msg-1-other", {"type": "text", "text": "ok"}),
+        )
+    calls = _capture(
+        *(_stating_session(call, "session") for call in first),
+        *(_stating_session(call, "other") for call in second),
+    )
+
+    usages = []
+    for session in ("session", "other"):
+        bundle = extract_claude_code_observations(tmp_path / session, model_ref=MODEL_REF)
+        usages.append(captured_claude_code_usage(associate_claude_code_compaction_calls(bundle, calls), calls))
+
+    assert [(usage.input_tokens, usage.output_tokens) for usage in usages] == [
+        (10 * len(first), 2 * len(first)),
+        (10 * len(second), 2 * len(second)),
+    ]
+
+
+@pytest.mark.parametrize("session_id", [123, "", ["session"]], ids=["a number", "empty", "a list"])
+def test_summary_request_with_an_unusable_session_id_leaves_usage_unreconciled(
+    tmp_path: Path, session_id: object
+) -> None:
+    """A session id that is empty or no string states no session. A request for a summary with such an id can be
+    a request of this activation, so the sum over the named calls is not the usage."""
+    _write(
+        tmp_path / "projects" / "work" / "session.jsonl",
+        _event("session", "user", "2026-07-22T10:00:00Z", "prompt", uuid="prompt"),
+        _assistant("session", "2026-07-22T10:00:01Z", "msg-1", {"type": "text", "text": "ok"}),
+    )
+    bundle = extract_claude_code_observations(tmp_path, model_ref=MODEL_REF)
+    unnamed = _stating_session(_unused_summary_call("unused", NO_SUMMARY_BLOCK, session=None), session_id)
+    calls = _capture(_captured_call("call-1", "msg-1"), unnamed)
+
+    assert captured_claude_code_usage(associate_claude_code_compaction_calls(bundle, calls), calls) is None
+
+
+@pytest.mark.parametrize("attempt", ["of another invocation", "with a call"])
+def test_unused_summary_call_joins_only_an_attempt_of_the_invocation_that_names_no_call(attempt: str) -> None:
+    """A request for a summary whose answer was not used becomes the call of a failed attempt only where the
+    attempt belongs to the one invocation and names no call. A failed attempt of an invocation that the bundle
+    does not hold takes none, and a failed attempt keeps the call that it names."""
+    bundle = _compaction_bundle()
+    [invocation] = _records(bundle, AgentInvocation)
+    earlier = ModelCallRef(model_call_id="call-earlier")
+    if attempt == "with a call":
+        invocation.model_calls.insert(1, earlier)
+        failed = ContextCompactionObservation(invocation_id="root", outcome="failed", model_calls=[earlier])
+    else:
+        failed = ContextCompactionObservation(invocation_id="other", outcome="failed")
+    bundle.records.append(failed)
+    calls = _capture(
+        _captured_call("call-before", "msg-before"),
+        *([_unused_summary_call("call-earlier", REASONING_ALONE, session="root")] if failed.model_calls else []),
+        _unused_summary_call("unused", REASONING_ALONE, session="root"),
+        _captured_call("call-compact", "msg-compact", compact=True),
+        _captured_call("call-after", "msg-after"),
+    )
+
+    associated = associate_claude_code_compaction_calls(bundle, calls)
+
+    [_, attempt_after] = _records(associated, ContextCompactionObservation)
+    assert attempt_after.model_calls == failed.model_calls
+    [invocation] = _records(associated, AgentInvocation)
+    assert "unused" in [reference.model_call_id for reference in invocation.model_calls]
 
 
 def test_summary_request_without_compaction_leaves_usage_unreconciled(tmp_path: Path) -> None:
