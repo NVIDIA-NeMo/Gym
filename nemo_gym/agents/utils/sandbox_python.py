@@ -5,9 +5,10 @@
 
 The sandbox needs no network, no ``uv`` and no Python of its own. For each sandbox platform, the host downloads a
 pinned python-build-standalone CPython and checks its SHA-256, then installs the harness's requirements for that
-platform with ``uv`` into a separate site-packages archive. Packages are pinned to the versions installed in this
-Agent Server's environment, so the sandbox runs the versions the adapter is tested with, or to a lock the adapter
-passes when its harness is not the one installed with the server. Requirements given as
+platform with ``uv`` into a separate site-packages archive. A runtime without requirements, which runs only the
+standard library, gets an empty site-packages archive, and its host needs no ``uv``. Packages are pinned to the
+versions installed in this Agent Server's environment, so the sandbox runs the versions the adapter is tested with, or
+to a lock the adapter passes when its harness is not the one installed with the server. Requirements given as
 direct URLs, such as a harness pinned to a commit, are built from source on the host; every other package must
 publish a wheel for the sandbox's platform. Both archives are cached on the host under ``sandbox_python`` in Gym's
 ``cache_dir``.
@@ -270,7 +271,8 @@ class SandboxPythonRuntime:
     ``"import run_agent, mcp"``. ``overrides`` are the uv overrides the adapter's own environment is installed with,
     such as the lines of its ``overrides.txt``. ``constraints`` pins the runtime's packages instead of this Agent
     Server's environment, for a harness whose versions differ from the ones the server itself runs, such as the lines
-    of a ``uv pip compile`` lock of ``requirements``.
+    of a ``uv pip compile`` lock of ``requirements``. A runtime without ``requirements`` installs no packages with
+    ``uv``, and with ``constraints=()`` its directory depends on the CPython build alone.
     """
 
     harness: str
@@ -292,7 +294,8 @@ class SandboxPythonRuntime:
         A runtime found there, such as one an earlier session left in this sandbox, was built from the same inputs and
         is reused. The key covers every pinned version, by default every index-installed version in this Agent
         Server's environment, so a runtime baked into an image is reused only by an Agent Server environment with
-        exactly those versions. The adapter may keep its own harness files here, beside ``python/``.
+        exactly those versions, unless ``constraints`` pins them. The adapter may keep its own harness files here,
+        beside ``python/``.
         """
         inputs = [self.python_version, _PYTHON_RELEASE, self.requirements, self.overrides, self.pins]
         key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:16]
