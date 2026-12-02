@@ -41,18 +41,18 @@ def extract_data_urls(
     *,
     min_chars: int = BLOB_MIN_CHARS,
     digests: dict[int, str] | None = None,
-    keys: frozenset[str] | None = None,
+    fields: frozenset[tuple[str, ...]] | None = None,
 ) -> Any:
     """``value`` with data URLs of at least ``min_chars`` replaced by ``None``; appends ``[path, sha256, text]``.
 
     Containers are copied only where something inside them changed, so the caller's value is never modified.
     ``digests`` caches each string object's hash by identity for one walk, so a URL object named in several
-    places is hashed once; the caller keeps the walked value alive while it is in use. With ``keys``, only a URL held
-    under one of those object keys is replaced, for a caller whose readers accept ``None`` only there.
+    places is hashed once; the caller keeps the walked value alive while it is in use. With ``fields``, only a URL
+    whose path ends in one of those key sequences is replaced (``("image_url", "url")`` matches
+    ``{"image_url": {"url": ...}}``), for a caller whose readers accept ``None`` only there.
     """
     if isinstance(value, str):
-        named = keys is None or (bool(path) and path[-1] in keys)
-        if named and len(value) >= min_chars and DATA_URL_PATTERN.match(value):
+        if len(value) >= min_chars and DATA_URL_PATTERN.match(value) and _ends_in(path, fields):
             digest = digests.get(id(value)) if digests is not None else None
             if digest is None:
                 digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -67,7 +67,7 @@ def extract_data_urls(
             if not isinstance(item, (str, dict, list)):
                 continue
             path.append(key)
-            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, keys=keys)
+            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, fields=fields)
             path.pop()
             if replaced is not item:
                 changed = changed if changed is not None else dict(value)
@@ -79,7 +79,7 @@ def extract_data_urls(
             if not isinstance(item, (str, dict, list)):
                 continue
             path.append(index)
-            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, keys=keys)
+            replaced = extract_data_urls(item, path, blobs, min_chars=min_chars, digests=digests, fields=fields)
             path.pop()
             if replaced is not item:
                 changed_list = changed_list if changed_list is not None else list(value)
@@ -88,12 +88,19 @@ def extract_data_urls(
     return value
 
 
+def _ends_in(path: list[Any], fields: frozenset[tuple[str, ...]] | None) -> bool:
+    if fields is None:
+        return True
+    return any(len(path) >= len(field) and tuple(path[-len(field) :]) == field for field in fields)
+
+
 def write_blob(directory: Path, digest: str, text: str) -> bool:
     """Write a blob once and atomically; returns whether this call wrote it (``False`` when it was already there).
 
-    The blob's data is fsynced here. Its name is durable once the caller runs ``fsync_directory(directory)``, which
-    it does once for all the blobs it wrote, before writing a reference to any of them, so a reference never names
-    a partial or missing file.
+    The blob's data is fsynced here. Its name is durable once ``fsync_directory(directory)`` succeeds. A caller runs
+    that once, after its writes and before it writes any reference, even when every blob it names was already there:
+    an earlier writer's directory fsync may have failed after the rename. So a reference never names a partial or
+    missing file.
     """
     target = directory / digest
     if target.exists():

@@ -16,9 +16,10 @@
 
 A finished row can hold the same screenshot several times: in the agent's observation records, in the
 trajectory's invocation conversation and in its tool call outputs, and, with inline model-call payloads, in every
-later request. With ``row_media: reference`` the evidence keys of a row (``ROW_MEDIA_KEYS``) keep ``null`` where a
-data URL of at least ``BLOB_MIN_CHARS`` characters was, the URL is written once per rollout as a blob named by its
-SHA-256, and the row lists every replaced place under ``ng_row_media``, outside the payload:
+later request. With ``row_media: reference`` the evidence keys of a row (``ROW_MEDIA_KEYS``) keep ``null`` where an
+image field (``ROW_MEDIA_FIELDS``) held a data URL of at least ``BLOB_MIN_CHARS`` characters, the URL is written once
+per rollout as a blob named by its SHA-256, and the row lists every replaced place under ``ng_row_media``, outside
+the payload:
 
 .. code-block:: json
 
@@ -34,6 +35,7 @@ changed. :func:`restore_row_media` gives back the row exactly as it was before.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Iterable, Sequence
@@ -71,9 +73,11 @@ ROLLOUTS_ROOT: RowMediaRoot = "rollouts_dir"
 # The evidence keys Gym attaches to a row. The harness output and the task input stay as the harness returned them:
 # verification recovery and training read them.
 ROW_MEDIA_KEYS = (NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY, "ng_model_call_capture", NG_VERIFIER_INVOCATIONS_KEY)
-# The fields whose data URLs are referenced: image and file fields, which readers accept as null. A data URL held as
-# text (a tool output or message that is a bare string) stays inline, since its field must stay a string.
-ROW_MEDIA_FIELDS = frozenset({"image_url", "url", "file_data", "uri"})
+# The image fields whose data URLs are referenced, as the keys that end their path: a Responses image or screenshot
+# keeps its URL in ``image_url``, a Chat Completions image part in ``image_url.url``. Their schemas accept null. Other
+# data URLs stay inline, since their fields must stay strings: a file's ``file_data``, a video's URL, and a URL held as
+# text (a tool output or message that is the URL itself).
+ROW_MEDIA_FIELDS = frozenset({("image_url",), ("image_url", "url")})
 # One name of a relative path: any file name a rollouts file can have (spaces, "@" and "+" included), but no
 # separator, and no leading dot, so "." and ".." can never step out of the root.
 _DIR_PART = re.compile(r"[^/\\\x00.][^/\\\x00]*")
@@ -185,7 +189,7 @@ def reference_row_media(
     blobs already present (another copy in this row, or the delta capture of the same rollout) are not written
     again. The row keeps ``null`` in each replaced place and lists it under ``ng_row_media``, after its other keys.
     A row that already references some media keeps those references and adds the new ones. Raises ``OSError``
-    when a blob cannot be written; the row is then unchanged.
+    when a blob cannot be written or its directory cannot be synced; the row is then unchanged.
     """
     existing = row_media_references(record)
     if existing is not None and (existing.root, existing.dir) != (location.root, location.dir):
@@ -196,7 +200,7 @@ def reference_row_media(
     for key in ROW_MEDIA_KEYS:
         if key in record:
             value = extract_data_urls(
-                record[key], [key], found, min_chars=min_chars, digests=digests, keys=ROW_MEDIA_FIELDS
+                record[key], [key], found, min_chars=min_chars, digests=digests, fields=ROW_MEDIA_FIELDS
             )
             if value is not record[key]:
                 replaced[key] = value
@@ -211,9 +215,9 @@ def reference_row_media(
         if write_blob(directory, digest, text):
             written += 1
             written_bytes += len(text)
-    if written:
-        # One directory fsync makes every new blob durable before the row names them.
-        fsync_directory(directory)
+    # One directory fsync makes every blob's name durable before the row names them, including blobs that were
+    # already there: their writer's fsync may have failed after the rename.
+    fsync_directory(directory)
     record.update(replaced)
     entries = [list(entry) for entry in existing.blobs] if existing is not None else []
     entries.extend([path, digest] for path, digest, _ in found)
@@ -245,9 +249,10 @@ def restore_row_media(
 
     ``capture_dirs`` are the run's ``model_call_capture_dir`` candidates and ``rollouts_dir`` the directory of the
     rollouts file (:func:`row_media_dirs` finds both from a rollouts file). Without ``in_place`` only the
-    containers on a restored path are copied, so the caller's row is unchanged. Each blob is read once and its text
-    shared by every place that names it. A row without ``ng_row_media`` is returned as it is. Raises
-    ``RowMediaUnavailable`` naming the blob and the directories searched when one cannot be read.
+    containers on a restored path are copied, so the caller's row is unchanged. Each blob is read once, checked
+    against its SHA-256, and its text shared by every place that names it, so the restored row is fixed by the row's
+    own bytes. A row without ``ng_row_media`` is returned as it is. Raises ``RowMediaUnavailable`` naming the blob
+    and the directories searched when one cannot be read or does not match its digest.
     """
     references = row_media_references(record)
     if references is None:
@@ -264,13 +269,18 @@ def restore_row_media(
         text = texts.get(digest)
         if text is None:
             for directory in candidates:
+                blob = directory / digest
                 try:
-                    text = (directory / digest).read_bytes().decode("utf-8")
-                    break
+                    data = blob.read_bytes()
                 except FileNotFoundError:
                     continue
-                except (OSError, UnicodeDecodeError) as error:
-                    raise RowMediaUnavailable(f"row media blob {directory / digest} is unreadable: {error}") from error
+                except OSError as error:
+                    raise RowMediaUnavailable(f"row media blob {blob} is unreadable: {error}") from error
+                # Bytes that match the digest are the UTF-8 text that was hashed.
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise RowMediaUnavailable(f"row media blob {blob} is unreadable: it does not match its SHA-256")
+                text = data.decode("utf-8")
+                break
             if text is None:
                 searched = ", ".join(str(directory) for directory in candidates) or "no directory"
                 raise RowMediaUnavailable(

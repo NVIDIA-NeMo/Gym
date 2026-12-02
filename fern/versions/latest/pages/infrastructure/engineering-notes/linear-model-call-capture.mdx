@@ -132,9 +132,10 @@ run above, a row two hours in was 344 MB, of which model calls took 4 MB; rows l
 
 `row_media: reference` (opt-in; `inline` is the default) stores each image of a finished row once. In the evidence
 keys (`ng_agent_observations`, `ng_trajectory`, `ng_model_call_capture`, `ng_verifier_invocations`), every base64
-`data:` URL of at least 1 KiB in an image or file field (`image_url`, `url`, `file_data`, `uri`) is replaced by
-`null`, and the row lists each replaced place under one key after its other keys. A URL held as text, such as a tool
-output that is the URL itself, stays inline, because its field must stay a string:
+`data:` URL of at least 1 KiB in an image field (`image_url`, or a Chat Completions image part's `image_url.url`) is
+replaced by `null`, and the row lists each replaced place under one key after its other keys. Other data URLs stay
+inline, because their fields must stay strings: a file's `file_data`, a video's URL, and a URL held as text, such as
+a tool output that is the URL itself:
 
 ```json
 "ng_row_media": {"version": 1, "root": "model_call_capture_dir", "dir": "blobs/7-0",

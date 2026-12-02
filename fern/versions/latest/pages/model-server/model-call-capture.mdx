@@ -381,7 +381,7 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
 | `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
 | `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` keeps call metadata only. |
-| `row_media` | `str` | `inline` | Where rollout rows keep large `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
+| `row_media` | `str` | `inline` | Where rollout rows keep large image `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
 
 You can put the same settings in a YAML config instead:
 

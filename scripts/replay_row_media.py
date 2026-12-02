@@ -17,10 +17,10 @@
 ``convert`` reads one row of a ``rollouts.jsonl`` (by ``--offset``/``--length``, or by ``--line``, streaming to it),
 references its media into a blob directory under ``--out-dir`` as collection would, appends the new row to
 ``--out-dir``/rollouts.jsonl, restores it from the blobs and checks that the restored row serializes to the same
-bytes as the original. The source is only read. With ``--capture-dir`` it also counts how many of the row's images
-the run's delta capture already holds under ``blobs/<rollout_id>/``, which a row written with that capture dir
-would not store again. It prints one JSON report: sizes, image counts, timings, and the process's current and peak
-RSS after each phase.
+bytes as the original. The source is only read: an ``--out-dir`` whose rollouts.jsonl is the source is refused.
+With ``--capture-dir`` it also counts how many of the row's images the run's delta capture already holds under
+``blobs/<rollout_id>/``, which a row written with that capture dir would not store again. It prints one JSON report:
+sizes, image counts, timings, and the process's current and peak RSS after each phase.
 
 Run it under a memory cap; rows of long sessions reach gigabytes::
 
@@ -135,7 +135,14 @@ def convert(
     line: Optional[int] = None,
     capture_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Reference one row's media under ``out_dir``, restore it, and verify it; return the report."""
+    """Reference one row's media under ``out_dir``, restore it, and verify it; return the report.
+
+    Raises ``ValueError`` before writing anything when ``out_dir``/rollouts.jsonl is the source itself (the same
+    path, a symlink to it, or a hard link), since the source is only read.
+    """
+    rows_out = out_dir / "rollouts.jsonl"
+    if _same_file(rows_out, source):
+        raise ValueError(f"{rows_out} is the source file; give --out-dir a directory that does not hold it")
     report: dict[str, Any] = {"source": str(source), "line": line, "offset": offset}
     started = _start()
     raw = _read_line(source, offset, length, line)
@@ -151,7 +158,6 @@ def convert(
     if rollout_id is None:
         raise ValueError("the row names no rollout id")
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows_out = out_dir / "rollouts.jsonl"
     location = rollouts_media_location(rows_out, rollout_id)
 
     started = _start()
@@ -208,6 +214,16 @@ def convert(
     return report
 
 
+def _same_file(path: Path, source: Path) -> bool:
+    """Whether ``path`` names ``source``: the same resolved path, or (when it exists) the same file by inode."""
+    if path.resolve() == source.resolve():
+        return True
+    try:
+        return os.path.samefile(path, source)
+    except FileNotFoundError:
+        return False
+
+
 def _paths_by_key(entries: list[Any]) -> dict[str, int]:
     """How many references fall under each place, with list indexes folded: where the copies were."""
     counts: dict[str, int] = {}
@@ -228,14 +244,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     convert_parser.add_argument("--line", type=int)
     convert_parser.add_argument("--capture-dir", type=Path)
     args = parser.parse_args(argv)
-    report = convert(
-        args.source,
-        args.out_dir,
-        offset=args.offset,
-        length=args.length,
-        line=args.line,
-        capture_dir=args.capture_dir,
-    )
+    try:
+        report = convert(
+            args.source,
+            args.out_dir,
+            offset=args.offset,
+            length=args.length,
+            line=args.line,
+            capture_dir=args.capture_dir,
+        )
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     json.dump(report, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0 if report["restored_identical"] else 1
