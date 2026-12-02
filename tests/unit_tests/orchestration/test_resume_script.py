@@ -652,6 +652,51 @@ def test_a_chain_stopped_at_the_walltime_cap_exits_non_zero_and_marks_the_run_in
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("scancel_fails", ["", "300"])
+def test_a_follow_up_stopped_at_the_walltime_cap_cancels_the_sentinel_queued_for_it(tmp_path, scancel_fails):
+    _write_inventory(tmp_path)
+    (tmp_path / ".gym_accumulated_walltime").write_text("3590")
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / ".gym_followup_queued.100").write_text("200\n")
+    (tmp_path / ".gym_followup_sentinel.100").write_text("300\n")
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_walltime="01:00:00"), "TIMEOUT", scancel_fails=scancel_fails)
+
+    assert result.returncode == 1, result.stdout
+    assert "REACHED_WORK" not in result.stdout
+    assert _scancel_calls(tmp_path) == ["300"]
+    if scancel_fails:
+        assert "WARNING: could not cancel sentinel 300" in result.stdout
+    else:
+        assert "Cancelled sentinel 300 of job 100: job 200 recorded its stop" in result.stdout
+    # The stop and the chain stay as recorded: the sentinel would have found them and exited.
+    assert "walltime cap" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert (tmp_path / ".gym_job_chain").read_text() == "100\n200\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("case", ["another_follow_up", "sentinel_takes_over"])
+def test_a_stop_keeps_a_sentinel_that_is_not_queued_for_this_job(tmp_path, case):
+    _write_inventory(tmp_path)
+    (tmp_path / ".gym_accumulated_walltime").write_text("3590")
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / ".gym_followup_sentinel.100").write_text("300\n")
+    if case == "another_follow_up":
+        (tmp_path / ".gym_followup_queued.100").write_text("201\n")
+        extra_env = None
+    else:
+        # Sentinel 200 takes the place of follow-up 777, which died unrecorded; it is not 777's follow-up.
+        (tmp_path / ".gym_followup_queued.100").write_text("777\n")
+        extra_env = _sentinel_of("14")
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_walltime="01:00:00"), "TIMEOUT", extra_env=extra_env)
+
+    assert result.returncode == 1, result.stdout
+    assert "walltime cap" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert _scancel_calls(tmp_path) == []
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 def test_a_chain_stop_names_the_open_rollouts_from_the_coverage_report(tmp_path):
     _write_inventory(tmp_path)
     (tmp_path / ".gym_accumulated_walltime").write_text("3590")
