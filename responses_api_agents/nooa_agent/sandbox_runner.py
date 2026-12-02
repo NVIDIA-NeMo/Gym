@@ -137,7 +137,7 @@ class SandboxNOOARunner:
         """Execute once, preserving evidence without allowing it to override failure.
 
         A worker the supervisor stopped at its deadline fails with the harness's limit as its cause, and the work it
-        saved is the response of that failure."""
+        saved is the response of that failure. A run that had already ended and published its result keeps it."""
         try:
             capture_failure: Exception | None = None
             try:
@@ -178,11 +178,13 @@ class SandboxNOOARunner:
                 if (
                     published is not None
                     and published.error is None
-                    and published.termination_reason is NOOATerminationReason.MODEL_REJECTED
+                    and published.response is not None
                     and cleanup["error"] is None
                 ):
-                    # The worker publishes its result before it closes its clients. A model rejection that ended
-                    # the run is the run's outcome, whether or not closing then reached the deadline.
+                    # The worker publishes its result before it closes its clients. A result it published without
+                    # an error of its run is how that run ended: a finished answer, one of its own limits or a
+                    # model rejection. It is the run's outcome, whether or not closing then reached the deadline.
+                    # A worker the supervisor stopped publishes its work with a cancellation instead.
                     request.model_cookies.update(published.model_cookies)
                     request.resource_cookies.update(published.resource_cookies)
                     return published.run_result()

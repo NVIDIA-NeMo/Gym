@@ -886,17 +886,15 @@ def stopped_artifact() -> SandboxResult:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", ["checkpoint", "result", "stopped-result"])
+@pytest.mark.parametrize("saved", ["checkpoint", "stopped-result"])
 async def test_worker_deadline_fails_with_its_limit_and_returns_the_saved_work(saved: str) -> None:
     r, s = runner()
     s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
     if saved == "checkpoint":
         s.files[r.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
-    elif saved == "stopped-result":
+    else:
         # The usual case: the supervisor's SIGTERM at the deadline makes the worker publish a cancelled result.
         s.files[r.directory + "/result.json"] = stopped_artifact().model_dump_json()
-    else:
-        s.files[r.directory + "/result.json"] = artifact().model_dump_json()
     request = payload().request
     with pytest.raises(NOOARunFailure, match="exceeded its execution deadline") as caught:
         await r.run(request)
@@ -1216,3 +1214,45 @@ async def test_model_rejection_the_worker_published_is_the_outcome_when_closing_
     assert result.episode.response == rejected_artifact().response
     assert request.model_cookies == {"model": "new"}
     await r.close()
+
+
+def published_artifact(ending: str) -> SandboxResult:
+    """What the worker publishes when its run ended on its own: a response and no error of the run."""
+    from responses_api_agents.nooa_agent.result import set_response_lifecycle
+
+    if ending == "rejected":
+        return rejected_artifact()
+    reason = NOOATerminationReason.MAX_ITERATIONS_EXCEEDED if ending == "own-limit" else None
+    work = artifact()
+    return work.model_copy(
+        update={"response": set_response_lifecycle(work.response, reason, None), "termination_reason": reason}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "own-limit", "rejected"])
+async def test_result_the_worker_published_is_the_same_outcome_when_closing_reached_the_deadline(ending: str) -> None:
+    """The worker publishes its result before it closes its clients, so the deadline can pass after the run ended."""
+    published = published_artifact(ending)
+    results = []
+    for timed_out in (False, True):
+        r, s = runner()
+        s.files[r.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+        s.files[r.directory + "/result.json"] = published.model_dump_json()
+        request = payload().request
+        results.append(await r.run(request))
+        assert request.model_cookies == {"model": "new"}
+        assert request.resource_cookies == {"resource": "new"}
+        await r.close()
+    ordinary, at_deadline = results
+    assert at_deadline == ordinary
+    assert at_deadline.termination_reason is published.termination_reason
+    assert at_deadline.episode.response == published.response
+    assert (
+        at_deadline.episode.response.status
+        == {
+            "completed": "completed",
+            "own-limit": "incomplete",
+            "rejected": "failed",
+        }[ending]
+    )

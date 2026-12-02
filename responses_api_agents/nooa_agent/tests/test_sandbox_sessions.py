@@ -484,6 +484,52 @@ async def test_model_rejection_published_before_the_deadline_keeps_its_outcome(s
     await close(instance)
 
 
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("ending", ["completed", "own-limit"])
+async def test_run_that_ended_before_closing_reached_the_deadline_keeps_its_outcome(
+    setup, ending: str, timed_out: bool
+) -> None:
+    import json
+
+    from nemo_gym.agents import (
+        AGENT_OUTCOME_METADATA_KEY,
+        AgentOutcomePolicyConfig,
+        OutcomeAction,
+        agent_outcome_policy,
+    )
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        cleanup_receipt,
+        published_artifact,
+    )
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    # The worker publishes its result before it closes its clients, so the supervisor's deadline can pass after
+    # the run ended: the receipt says the worker was stopped, the result says what the run produced.
+    sandbox.files[runner.directory + "/result.json"] = published_artifact(ending).model_dump_json()
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    response, report = await respond_with_failure_report(instance)
+    # The same published result gives the same response under both receipts: the run's own ending, not a limit.
+    assert response.status == ("completed" if ending == "completed" else "incomplete")
+    assert response.error is None
+    assert response.output == artifact().response.output
+    assert AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
+    # It carries no cause, so a deployment that excludes runs stopped at their time limit still verifies it.
+    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+    for config in (AgentOutcomePolicyConfig(), excluded):
+        assert agent_outcome_policy(response, config=config) is OutcomeAction.VERIFY
+    assert report is None
+    state = instance._require_agent_session("session")
+    assert state.worker_failure_event is None
+    assert state.resources_cookies == {"resource": "new"}
+    receipt = await close(instance)
+    codes = {gap.code for gap in receipt.agent_observations.gaps}
+    assert NOOATerminationReason.TIMEOUT_EXCEEDED not in codes
+    assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
+
+
 @pytest.mark.parametrize("death", ["killed", "killed-without-saved-work", "crashed", "own-error"])
 async def test_worker_that_ran_and_died_returns_a_failed_response_with_its_cause(setup, death: str) -> None:
     import json
