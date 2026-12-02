@@ -55,11 +55,11 @@ Then mount `benchmarks/ioi26/data/problems` read-only at `/data/ccc`, for exampl
 `ccc_docker.yaml` (`<problem_dir>` set to the absolute path of `benchmarks/ioi26/data/problems`), which mounts it
 in both.
 
-The pairing admits `max_concurrent_episodes` episodes at once per Environment Server worker, model generation
-included: 16 as shipped, 4 with the CCC README's Docker example, which the run below uses. Send that many at a time
-(`--concurrency`); the rest would wait at admission. To generate more at once, raise `max_concurrent_episodes` and
-`num_parallel_requests` together, and `--concurrency` with them, as the CCC README's
-[Sandbox](../../resources_servers/competitive_coding_challenges/README.md#sandbox) section describes.
+The pairing admits 16 episodes at once per Environment Server worker (`max_concurrent_episodes`), model generation
+included, so the run below sends 16 at a time (`--concurrency 16`); the rest would wait at admission. To generate more
+at once, raise `max_concurrent_episodes`, and `--concurrency` with it, as the CCC README's
+[Sandbox](../../resources_servers/competitive_coding_challenges/README.md#sandbox) section describes for your
+provider.
 
 ## Running
 
@@ -77,7 +77,7 @@ gym eval run --no-serve \
   --prompt-config benchmarks/prompts/generic/default.yaml \
   --output results/ioi_rollouts.jsonl \
   --num-repeats 50 \
-  --concurrency 4 \
+  --concurrency 16 \
   --temperature 1.0 \
   --top-p 0.95 \
   --max-output-tokens 131072 \

@@ -25,6 +25,11 @@ uv run python examples/nemo_gym/run_grpo_nemo_gym.py --config path/to/grpo.yaml 
 The OpenSandbox router must enforce egress rules; without `enforces_network_policy: true` the server refuses to start
 (see [Sandbox](#sandbox)).
 
+Training through this server's pairing, `competitive_coding_challenges_environment_server`, admits at most
+`max_concurrent_episodes` (16) episodes at once per Environment Server worker, model generation included, so that cap
+also bounds the rollouts generated at once. Raise it with `num_parallel_requests` for larger batches (see
+[Sandbox](#sandbox), "Concurrency").
+
 Please see the resources server YAML for settings that can be modified, such as:
 ```yaml
 competitive_coding_challenges:
@@ -70,7 +75,8 @@ Each verification runs in a sandbox with no network, started from the image buil
 - **In the shipped pairing**, `competitive_coding_challenges_environment_server` (and the IOI benchmarks' pairings,
   which inherit it), the Environment Server starts one verifier sandbox per episode just before grading, from the
   image and working directory this server declares, and lends it to `/verify`. Its CPUs and memory are the pairing's
-  `verifier_sandbox.resources`, the same as `sandbox_config.resources`. The server uploads the files into a new
+  `verifier_sandbox.resources`, which the shipped config aliases to `sandbox_config.resources`. The server uploads the
+  files into a new
   directory in it and leaves it running; the Environment Server stops it. Runners in one verifier sandbox take a lock
   file first, so a `/verify` that is sent again never runs its tests beside the first one's.
 - **When nothing is lent**, for example during `gym eval reverify` or a direct `/verify`, the server starts a fresh
@@ -137,27 +143,26 @@ Where each part runs:
      resources_servers:
        competitive_coding_challenges:
          # Every grade on this host shares its CPUs, and one grade can keep all of its sandbox's busy: keep
-         # num_parallel_requests x resources.cpu (8) within the host's CPUs, here 4 x 8 = 32. Lower
-         # max_concurrent_episodes below with it.
+         # num_parallel_requests x resources.cpu (8) within the host's CPUs, here 4 x 8 = 32. The pairing still admits
+         # 16 episodes: an episode waiting for a grade only keeps a sleeping container.
          num_parallel_requests: 4
          sandbox_config:
            provider_options:
-             volumes:
+             volumes: &problem_data
                - <problem_dir>:/data/ccc:ro
 
    competitive_coding_challenges_environment_server:
      environment_servers:
        single_agent_turn_legacy:
-         max_concurrent_episodes: 4
          verifier_sandbox:
            provider_options:
-             volumes:
-               - <problem_dir>:/data/ccc:ro
+             volumes: *problem_data
    ```
 
    Both sandboxes run with `--network none`; the default Docker provider config allows that. Docker refuses a
    container with more CPUs than the host has, so on a host with fewer than 8 CPUs lower `resources.cpu` in both
-   `sandbox_config` and `verifier_sandbox`, keeping it at least `test_batch_size`.
+   `sandbox_config` and the pairing's `verifier_sandbox`, keeping it at least `test_batch_size`. The shipped config's
+   alias does not carry an override of one into the other, so set both, or use an anchor in your file as above.
 
    This example is for NVIDIA's OpenSandbox cells on AWS, with the problem data in their shared S3
    bucket:
@@ -178,13 +183,13 @@ Where each part runs:
        competitive_coding_challenges:
          sandbox_config:
            image: <registry>/ccc-verifier@sha256:<digest>
-           metadata:
+           metadata: &sandbox_metadata
              # Grants CAP_SYS_RESOURCE so run.sh can lift the stack limit (see below).
              nemo.nvidia.com/sys-resource: "true"
              # Don't mount the whole shared bucket; mount only the problem data.
              nemo.nvidia.com/s3-hostpath: "false"
            provider_options:
-             volumes:
+             volumes: &problem_data
                - name: ccc-data
                  host:
                    path: /mnt/s3/data/<prefix holding problem_dir>
@@ -195,50 +200,51 @@ Where each part runs:
      environment_servers:
        single_agent_turn_legacy:
          verifier_sandbox:
-           metadata:
-             nemo.nvidia.com/sys-resource: "true"
-             nemo.nvidia.com/s3-hostpath: "false"
+           metadata: *sandbox_metadata
            provider_options:
-             volumes:
-               - name: ccc-data
-                 host:
-                   path: /mnt/s3/data/<prefix holding problem_dir>
-                 mountPath: /data/ccc
-                 readOnly: true
+             volumes: *problem_data
    ```
 
    Keys left out keep the server's defaults, such as `resources` (8 CPUs, 16 GiB),
    `test_batch_size` (4) and the deny-all `network_policy`. The verifier sandbox takes its image
-   from `sandbox_config.image`, and its `resources` from the pairing, which match the server's.
+   from `sandbox_config.image`, and its `resources` and `metadata` from the pairing, which the
+   shipped config aliases to the server's.
 
    Time limits are wall-clock, so `test_batch_size` may not exceed `sandbox_config.resources.cpu`
    (8 by default); Communication tasks run a manager and the submission per test, so about half the
-   CPUs keeps them from competing. The runner checks the CPUs of the sandbox it runs in, which for a
-   lent verifier sandbox come from the pairing's `verifier_sandbox.resources`: with fewer than
-   `test_batch_size`, it does not grade, and the row is masked as `verifier_error`. E2B fixes a
-   sandbox's CPUs when its template is built and ignores `resources`, so build the template with at
-   least `test_batch_size` CPUs.
+   CPUs keeps them from competing. Before grading, the runner checks the CPUs it may use: its CPU
+   affinity, capped by the smallest CPU quota on its cgroup or any parent up to the cgroup mount
+   (`cpu.max`, or `cpu.cfs_quota_us` on cgroup v1). In a lent verifier sandbox they come from the
+   pairing's `verifier_sandbox.resources`. With fewer than `test_batch_size`, it does not grade, and
+   the row is masked as `verifier_error`. In a lent sandbox the runner also sets the thread-count
+   variables a fresh sandbox gets, such as `OMP_NUM_THREADS`, from those CPUs. E2B fixes a sandbox's
+   CPUs when its template is built and ignores `resources`, so build the template with at least
+   `test_batch_size` CPUs.
 
    **Concurrency.** `num_parallel_requests` (16) caps the grades each server worker runs at once,
-   in lent verifier sandboxes and in its own. The shipped pairing admits at most 16 episodes at
-   once per Environment Server worker (`max_concurrent_episodes`), and the rest wait at admission:
-   each admitted episode holds a verifier sandbox until its grade gets a slot, so this keeps the
-   verifier sandboxes at 16, each with 8 CPUs and 16 GiB. The cap covers the whole episode, model
-   generation included, so long generations, such as IOI's, run 16 at a time per worker; send
-   episodes at that rate (`gym eval run --concurrency 16`). To run more at once, raise
-   `max_concurrent_episodes` and `num_parallel_requests` together, keeping `max_concurrent_episodes`
-   times the Environment Server's workers within `num_parallel_requests` times this server's
-   workers, and make sure the provider can run that many sandboxes of `sandbox_config.resources`.
-   Docker's CPU limit is a cap, not a reservation, so every grade on one Docker host shares its
-   CPUs. A grade can keep all of its sandbox's CPUs busy (Communication tasks run several processes
-   per test), so keep `num_parallel_requests` times `sandbox_config.resources.cpu` within the host's
-   CPUs, as in the Docker example above.
+   in lent verifier sandboxes and in its own. The shipped pairing admits at most
+   `max_concurrent_episodes` (16) episodes at once per Environment Server worker, and the rest wait
+   at admission. The cap covers the whole episode, model generation included, for evaluation and
+   for training through this pairing alike, so long generations, such as IOI's, run 16 at a time
+   per worker; send episodes at that rate (`gym eval run --concurrency 16`). An admitted episode
+   holds its verifier sandbox from the end of its generation until `/verify` replies, waiting for a
+   grade slot when they are all busy. So on a provider that reserves CPUs and memory for every
+   sandbox, such as OpenSandbox on Kubernetes, `max_concurrent_episodes` is the knob that bounds
+   what waiting sandboxes reserve: keep it, times the Environment Server's workers, within
+   `num_parallel_requests` times this server's workers, raise both together, and make sure the
+   provider can run that many sandboxes of `sandbox_config.resources`. On Docker a waiting sandbox
+   only sleeps, so keep `max_concurrent_episodes` at or above `num_parallel_requests` and lower only
+   `num_parallel_requests` to fit the host. Docker's CPU limit is a cap, not a reservation, so every
+   grade on one Docker host shares its CPUs, and a grade can keep all of its sandbox's CPUs busy
+   (Communication tasks run several processes per test): keep `num_parallel_requests` times
+   `sandbox_config.resources.cpu` within the host's CPUs, as in the Docker example above.
 
    **Network.** Both the server's own sandboxes and the lent verifier sandbox start with no network.
    Docker (with its default network settings or `network: none`), E2B, and OpenSandbox with a router
    that enforces egress (`sandbox.opensandbox.networking.enforces_network_policy: true`) can do this.
-   Enroot, Apptainer, bwrap and `local` cannot: the server refuses them at startup, and the
-   Environment Server refuses the verifier sandbox when an episode starts.
+   Every other provider cannot, including Enroot, Apptainer, bwrap, `local`, Daytona, OpenShell and
+   ECS Fargate: the server refuses them at startup, and the Environment Server refuses the verifier
+   sandbox when an episode starts.
 
    The sandbox must let `run.sh` raise the stack limit (`ulimit -s unlimited`): its hard
    `RLIMIT_STACK` must be unlimited, or the process needs `CAP_SYS_RESOURCE`. Otherwise
@@ -269,10 +275,11 @@ networking and the shared work directory mounted, or a plain host process under 
 executor. It cannot keep one submission away from another's files or from the network.
 
 - A config that does not name a provider and an image fails at startup instead of grading elsewhere.
-- A provider that cannot start a sandbox with no network (Enroot, Apptainer, bwrap, `local`) is refused, so
+- A provider that cannot start a sandbox with no network is refused: every provider but Docker, E2B and OpenSandbox
+  with an enforcing router, including Enroot, Apptainer, bwrap, `local`, Daytona, OpenShell and ECS Fargate. So
   clusters that ran CCC through Enroot need Docker, E2B or an enforcing OpenSandbox router.
-- An Environment Server that pairs this server must be able to start the verifier sandbox: `verifier_sandbox`, as in
-  the shipped pairing, or `sandbox_config`. Otherwise every episode is refused when it starts.
+- An Environment Server that pairs this server must start the verifier sandbox with `verifier_sandbox`, as the
+  shipped pairing does. Otherwise every episode is refused when it starts.
 - `shared_dir`, `local_compile_dir`, `CCC_SHARED_TEMP_DIR`, `CCC_LOCAL_COMPILE_DIR`, `SHARED_TEMP_DIR`,
   `LOCAL_COMPILE_DIR`, `NEMO_SKILLS_SANDBOX_HOST` and `NEMO_SKILLS_SANDBOX_PORT` are no longer read.
 - The default `test_batch_size` is 4 (it was 32), so it fits the default 8 sandbox CPUs.
