@@ -127,7 +127,7 @@ is `opencode.yaml`), and `hle/opencode_search` and `hle/pi_search`, which add Ta
 Pi share each of these tasksets although their built-in tools differ, and the 14,400 s budget, which HLE does not
 set, goes with the harness. `gym list benchmarks` lists `opencode.yaml` as `hle/code_execution` and
 `opencode_search.yaml` as `hle/tavily_search`; `--benchmark hle/opencode` and `hle/opencode_search` still select
-them. The deprecated `*_legacy_agent` presets keep `hle`.
+them. Each deprecated `*_legacy_agent` preset takes the taskset of the session preset it copies.
 
 `hle/opencode` and `hle/opencode_search` run `opencode_agent` through this benchmark's `single_agent_turn_legacy`
 Environment Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image

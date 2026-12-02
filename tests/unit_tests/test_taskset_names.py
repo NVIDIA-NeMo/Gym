@@ -287,6 +287,21 @@ def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None
     assert _owning_catalog_names(REPO_ROOT / "benchmarks/hle/pi.yaml") == hle_entries
 
 
+@pytest.mark.parametrize("folder", ["apex_shortlist", "hle", "hle_diamond"])
+def test_a_relay_copy_names_the_taskset_of_the_preset_it_copies(folder: str) -> None:
+    # A deprecated `*_legacy_agent` copy runs the tasks, tools and scoring of the session preset it copies, only behind
+    # the legacy_agent relay, so it files its results under the same taskset.
+    def tasksets(config_path: Path) -> set[str]:
+        datasets = _datasets(_composed(config_path.resolve()))
+        return {str(dataset.get("taskset")) for dataset in datasets if dataset.get("taskset") is not None}
+
+    copies = sorted((REPO_ROOT / "benchmarks" / folder).glob("*_legacy_agent.yaml"))
+    assert copies
+    for copy in copies:
+        preset = copy.with_name(copy.name.removesuffix("_legacy_agent.yaml") + ".yaml")
+        assert tasksets(copy) == tasksets(preset) != set(), copy.relative_to(REPO_ROOT)
+
+
 def test_a_dataset_without_a_taskset_does_not_pick_the_entry() -> None:
     # The GLM judge config also composes the Arena resources server's `validation` set, which names no taskset and
     # sits at `lmarena_v3`'s data file; the preset runs `lmarena_v3/nano35`'s rows.

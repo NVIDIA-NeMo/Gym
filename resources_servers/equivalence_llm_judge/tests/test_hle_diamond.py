@@ -428,6 +428,17 @@ LISTED_BENCHMARKS = {
         "hle_diamond_pi_agent",
         "benchmarks/hle_diamond/prompts/opencode.yaml",
     ),
+    # The search copies restate the dataset with their search preset's taskset.
+    "hle_diamond/opencode_search_legacy_agent": (
+        "hle_diamond_text",
+        "hle_diamond_opencode_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
+    "hle_diamond/pi_search_legacy_agent": (
+        "hle_diamond_text",
+        "hle_diamond_pi_agent",
+        "benchmarks/hle_diamond/prompts/opencode.yaml",
+    ),
     "hle_diamond/opencode_reference_legacy_agent": (
         "hle_diamond_text",
         "hle_diamond_opencode_reference_agent",
@@ -826,7 +837,8 @@ class TestConfigs:
         assert (loaded.licensing, loaded.authors) == ("MIT", ["rshahbazyan"])
         assert "1000" in loaded.description and "LLM-as-a-judge" in loaded.description
 
-    # The taskset of every preset but the deprecated relay presets, which keep the tasksets they had.
+    # The taskset of every preset. A deprecated `*_legacy_agent` copy takes the taskset of the session preset it
+    # copies; `opencode_full` and `opencode_search_full` copy none and keep `hle_diamond` (NOT_HELD_TO_THEIR_DATASET).
     TASKSETS = {
         "config.yaml": "hle_diamond",
         "text.yaml": "hle_diamond/text",
@@ -837,6 +849,11 @@ class TestConfigs:
         "opencode_reference.yaml": "hle_diamond/text/tavily_search",
         "opencode_hle_tools.yaml": "hle_diamond/text/with_tools",
         "opencode_hle_tools_full.yaml": "hle_diamond/with_tools",
+        "opencode_legacy_agent.yaml": "hle_diamond/text/code_execution",
+        "pi_legacy_agent.yaml": "hle_diamond/text/code_execution",
+        "opencode_search_legacy_agent.yaml": "hle_diamond/text/tavily_search",
+        "pi_search_legacy_agent.yaml": "hle_diamond/text/tavily_search",
+        "opencode_reference_legacy_agent.yaml": "hle_diamond/text/tavily_search",
     }
 
     def test_presets_that_share_a_taskset_run_the_same_rows_tool_servers_and_judge(self):
@@ -873,7 +890,12 @@ class TestConfigs:
         assert all(harnesses[taskset] <= NO_TOOL_HARNESSES for taskset in ("hle_diamond", "hle_diamond/text")), (
             harnesses
         )
-        assert harnesses["hle_diamond/text/code_execution"] == {"opencode_agent", "pi_agent"}
+        assert harnesses["hle_diamond/text/code_execution"] == {
+            "opencode_agent",
+            "pi_agent",
+            "opencode_sandboxed_agent",
+            "pi_sandboxed_agent",
+        }
 
 
 class TestReasoningEffort:
@@ -1155,6 +1177,8 @@ class TestLocalDockerOverride:
             "opencode_hle_tools.yaml",
             "opencode_legacy_agent.yaml",
             "pi_legacy_agent.yaml",
+            "opencode_search_legacy_agent.yaml",
+            "pi_search_legacy_agent.yaml",
             "opencode_reference_legacy_agent.yaml",
             "opencode_full.yaml",
             "opencode_hle_tools_full.yaml",
