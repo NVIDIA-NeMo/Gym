@@ -986,10 +986,14 @@ class TestApp:
         session_key_headers: list[str] | None = None,
         return_token_id_information: bool = False,
         dynamo_frontend: bool = False,
+        session_assignment: str = "hash",
+        num_workers: int | None = None,
     ):
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
+            num_workers=num_workers,
+            session_assignment=session_assignment,
             base_url="http://api.openai.com/v1",
             api_key="dummy_key",  # pragma: allowlist secret
             model="dummy_model",
@@ -2244,6 +2248,196 @@ class TestApp:
             await server.chat_completions(request, body)
 
         assert server._resolve_client(request) is refusing
+
+    def _setup_assignment_server(
+        self, monkeypatch: MonkeyPatch, session_assignment: str = "fewest_calls_in_flight"
+    ) -> tuple[VLLMModel, asyncio.Event]:
+        """A server over two engines that hold every chat call until the returned event is set."""
+        server = self._setup_server(monkeypatch, session_assignment=session_assignment)
+        release = asyncio.Event()
+
+        async def held_completion(**kwargs):
+            await release.wait()
+            return self._served_completion("served")
+
+        server._clients = [MagicMock(spec=NeMoGymAsyncOpenAI, base_url=f"http://engine-{i}/v1") for i in range(2)]
+        for client in server._clients:
+            client.create_chat_completion = AsyncMock(side_effect=held_completion)
+        return server, release
+
+    def _start_chat_call(self, server: VLLMModel, session_id: str) -> asyncio.Task:
+        body = NeMoGymChatCompletionCreateParamsNonStreaming(
+            model="dummy_model", messages=[NeMoGymChatCompletionUserMessageParam(role="user", content="hi")]
+        )
+        return asyncio.ensure_future(server.chat_completions(self._request_for_session(session_id), body))
+
+    @staticmethod
+    async def _until_engines_received(server: VLLMModel, calls: int) -> None:
+        """Wait until the engines have been sent ``calls`` chat calls in all."""
+        while sum(client.create_chat_completion.await_count for client in server._clients) != calls:
+            await asyncio.sleep(0)
+
+    def _sessions_hashing_to(self, endpoint: int, count: int) -> list[str]:
+        sessions = [f"session-{i}" for i in range(400) if self._hashed_client_idx(f"session-{i}", 2) == endpoint]
+        assert len(sessions) >= count
+        return sessions[:count]
+
+    @mark.parametrize(
+        "session_assignment, expected", [("hash", [0] * 6), ("fewest_calls_in_flight", [0, 1, 0, 1, 0, 1])]
+    )
+    async def test_a_new_session_goes_to_the_endpoint_with_the_fewest_calls_in_flight(
+        self, monkeypatch: MonkeyPatch, session_assignment: str, expected: list[int]
+    ) -> None:
+        server, release = self._setup_assignment_server(monkeypatch, session_assignment)
+        # Every key hashes to the first endpoint, so the hash gives it all six sessions at once.
+        sessions = self._sessions_hashing_to(0, 6)
+
+        calls = []
+        for sent, session_id in enumerate(sessions, start=1):
+            calls.append(self._start_chat_call(server, session_id))
+            await self._until_engines_received(server, sent)
+        placed = [server._clients.index(server._session_id_to_client[session_id]) for session_id in sessions]
+        release.set()
+        await asyncio.gather(*calls)
+
+        assert placed == expected
+        assert sum(server._calls_in_flight.values()) == 0
+
+    async def test_sessions_whose_first_calls_arrive_together_are_split(self, monkeypatch: MonkeyPatch) -> None:
+        server, release = self._setup_assignment_server(monkeypatch)
+
+        calls = [self._start_chat_call(server, session_id) for session_id in self._sessions_hashing_to(1, 4)]
+        await self._until_engines_received(server, 4)
+        in_flight = [server._calls_in_flight[client.base_url] for client in server._clients]
+        release.set()
+        await asyncio.gather(*calls)
+
+        assert in_flight == [2, 2]
+
+    async def test_a_session_keeps_its_endpoint_while_that_endpoint_is_the_busier_one(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        server, release = self._setup_assignment_server(monkeypatch)
+        first, second, third = self._sessions_hashing_to(0, 3)
+        calls = [self._start_chat_call(server, first)]
+        await self._until_engines_received(server, 1)
+        calls.append(self._start_chat_call(server, second))
+        await self._until_engines_received(server, 2)
+        release.set()
+        await asyncio.gather(*calls)
+        release.clear()
+
+        # Two calls of the second session make its endpoint the busier one; its calls stay there,
+        # and a new session takes the idle endpoint.
+        calls = [self._start_chat_call(server, second), self._start_chat_call(server, second)]
+        await self._until_engines_received(server, 4)
+        calls.append(self._start_chat_call(server, third))
+        await self._until_engines_received(server, 5)
+        in_flight = [server._calls_in_flight[client.base_url] for client in server._clients]
+        release.set()
+        await asyncio.gather(*calls)
+
+        assert in_flight == [1, 2]
+        assert [server._clients.index(server._session_id_to_client[s]) for s in (first, second, third)] == [0, 1, 0]
+
+    def test_idle_endpoints_split_new_sessions_by_their_hash(self, monkeypatch: MonkeyPatch) -> None:
+        server, _ = self._setup_assignment_server(monkeypatch)
+        sessions = self._sessions_hashing_to(0, 3) + self._sessions_hashing_to(1, 3)
+
+        placed = [server._clients.index(server._resolve_client(self._request_for_session(s))) for s in sessions]
+
+        assert placed == [0, 0, 0, 1, 1, 1]
+
+    async def test_a_call_that_fails_or_is_cancelled_stops_counting(self, monkeypatch: MonkeyPatch) -> None:
+        server, release = self._setup_assignment_server(monkeypatch)
+        failing, cancelled = server._clients
+        failing.create_chat_completion = AsyncMock(
+            side_effect=_engine_bad_request_error("Internal Server Error", status=500)
+        )
+        first, second = self._sessions_hashing_to(0, 2)
+
+        with raises(ClientResponseError):
+            await self._start_chat_call(server, first)
+        server._session_id_to_client[second] = cancelled
+        call = self._start_chat_call(server, second)
+        await self._until_engines_received(server, 2)
+        held = sum(server._calls_in_flight.values())
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+        assert held == 1
+        assert sum(server._calls_in_flight.values()) == 0
+
+    def test_assignment_by_calls_in_flight_needs_one_worker(self, monkeypatch: MonkeyPatch) -> None:
+        by_load = self._setup_server(monkeypatch, session_assignment="fewest_calls_in_flight", num_workers=2)
+        by_hash = self._setup_server(monkeypatch, num_workers=2)
+
+        assert "session_assignment=fewest_calls_in_flight" in by_load.multiple_workers_unsupported_reason()
+        assert by_hash.multiple_workers_unsupported_reason() is None
+        with raises(ValueError, match="needs num_workers=1: session_assignment=fewest_calls_in_flight"):
+            nemo_gym.server_runtime.base_server.refuse_unsupported_num_workers(by_load)
+
+    def test_assigned_by_calls_in_flight_a_failed_endpoint_takes_only_its_trial_call(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            session_assignment="fewest_calls_in_flight",
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+        )
+        failed = server._clients[0]
+        server._note_endpoint_failure(failed)
+
+        new_clients = {server._resolve_client(self._request_for_session(f"new-{i}")) for i in range(64)}
+        assert new_clients == set(server._clients) - {failed}
+        # Once the interval has run out the failed endpoint is a candidate again, for one session.
+        clock[0] += 60.0
+        trial_clients = [server._resolve_client(self._request_for_session(f"trial-{i}")) for i in range(64)]
+        assert trial_clients.count(failed) <= 1
+        server._calls_in_flight.update({client.base_url: 1 for client in server._clients[1:]})
+        clock[0] += 60.0
+        assert server._resolve_client(self._request_for_session("least-busy")) is failed
+        assert server._resolve_client(self._request_for_session("next")) is not failed
+
+    def test_assigned_by_calls_in_flight_a_moved_session_returns_to_the_endpoint_it_was_first_given(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        clock = [1000.0]
+        monkeypatch.setattr("responses_api_models.vllm_model.app.monotonic", lambda: clock[0])
+        server = self._setup_routing_server(
+            monkeypatch,
+            route_around=True,
+            session_assignment="fewest_calls_in_flight",
+            endpoint_failure_threshold=1,
+            endpoint_retry_after_s=60.0,
+        )
+        # The other endpoints are busy, so the session is first given the one its key does not hash to.
+        session_id = self._sessions_hashing_to(0, 1)[0]
+        request = self._request_for_session(session_id)
+        own = server._clients[3]
+        server._calls_in_flight.update({client.base_url: 1 for client in server._clients[:3]})
+        assert server._resolve_client(request) is own
+        server._calls_in_flight.clear()
+
+        server._note_endpoint_failure(own)
+        moved = server._resolve_client(request)
+        assert moved is not own
+        clock[0] += 59.0
+        assert server._resolve_client(request) is moved
+        # The moved session is what tries its own endpoint once the interval has run out; a failed
+        # trial sends it to a serving endpoint again.
+        clock[0] += 1.0
+        assert server._resolve_client(request) is own
+        server._note_endpoint_failure(own)
+        assert server._resolve_client(request) is not own
+        clock[0] += 60.0
+        assert server._resolve_client(request) is own
+        server._note_endpoint_success(own)
+        assert server._resolve_client(request) is own
 
     @mark.parametrize("forward", [False, True])
     async def test_chat_completions_forwards_session_id_as_conversation_id(
