@@ -3,7 +3,9 @@
 """Tests for the BIRD verifier sandbox: the runner that grades inside it, and the sandbox lifecycle around it."""
 
 import asyncio
+import fcntl
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -149,6 +151,47 @@ class TestRunner:
         assert "is missing in the sandbox" in process.stderr
         assert result is None
         assert not (tmp_path / "absent.sqlite").exists()
+
+    def test_a_runner_waits_for_the_runner_that_holds_the_lock(self, tmp_path, database):
+        """In a sandbox that stays up, a runner an earlier grade left running finishes before the next one's queries
+        start their timeouts."""
+        work = tmp_path / "work"
+        work.mkdir()
+        for name in ("sandbox_runner.py", "eval_utils.py"):
+            shutil.copy(SERVER_DIR / name, work / name)
+        lock_path = tmp_path / ".grade.lock"
+        request = {
+            "database": str(database),
+            "gold_sql": "SELECT x FROM t",
+            "pred_sql": "SELECT x FROM t",
+            "timeout_s": 10.0,
+            "memory_limit_mib": None,
+            "delete_database": False,
+            "lock_path": str(lock_path),
+        }
+        (work / "request.json").write_text(json.dumps(request))
+        holder = os.open(lock_path, os.O_RDWR | os.O_CREAT)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        process = subprocess.Popen(
+            [sys.executable, "-S", "-E", "sandbox_runner.py", "request.json", "result.json"],
+            cwd=work,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=2)
+            assert not (work / "result.json").exists()
+            os.close(holder)  # the earlier runner exits
+            holder = None
+            assert process.wait(timeout=60) == 0
+        finally:
+            if holder is not None:
+                os.close(holder)
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        assert json.loads((work / "result.json").read_text())["match"] is True
 
     @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux, as in the sandbox")
     def test_memory_cap_turns_a_huge_allocation_into_a_failed_model_query(self, tmp_path, database):
@@ -383,6 +426,8 @@ class TestLentSandbox:
             "memory_limit_mib": 3072,
             "delete_database": True,
             "database_bytes": database.stat().st_size,
+            # Every runner in the group locks it, so grades in one group never overlap.
+            "lock_path": "/tmp/bird_sql/.grade.lock",
         }
         # The database goes into the grade's own directory after the files, before the runner.
         assert database_uploads(provider) == [(database, f"{work_dir}/TestDB.sqlite")]

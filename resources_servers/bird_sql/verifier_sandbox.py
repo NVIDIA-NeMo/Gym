@@ -137,15 +137,17 @@ async def grade_in_lent_sandbox(
 ) -> SqliteGrade:
     """Grade one answer in ``sandbox``, the verifier group an Environment Server lent ``/verify``, and leave it up.
 
-    The runner, request and database go into a new directory under ``config.work_dir``, as in a fresh sandbox. The
-    group started from the image this server declared, with no network; its CPU and memory are the Environment
-    Server's ``verifier_sandbox.resources``, and its owner stops it.
+    The runner, request and database go into a new directory under ``config.work_dir``, as in a fresh sandbox, and
+    the runner waits for any earlier runner in the group to exit (``lock_path``), so its query timeouts never share
+    the group's CPU. The group started from the image this server declared, with no network; its CPU and memory are
+    the Environment Server's ``verifier_sandbox.resources``, and its owner stops it.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files or the database,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
     request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
+    request["lock_path"] = f"{config.work_dir.rstrip('/')}/.grade.lock"
     return await run_verification_in_sandbox(
         sandbox,
         files=_RUNNER_SOURCES,

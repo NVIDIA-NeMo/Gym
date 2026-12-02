@@ -8,14 +8,16 @@ them with before, so a query is executed, timed out and compared exactly as it w
 
 ``request.json`` holds ``database`` (path of the SQLite file, relative to this directory or absolute), ``gold_sql``,
 ``pred_sql``, ``timeout_s`` (per query), ``memory_limit_mib`` (address-space cap, or null), ``delete_database``
-(remove the file afterwards, for a copy uploaded for this grade) and ``database_bytes`` (the uploaded copy's expected
-size, or null). The database is opened read-only, so a query that writes fails as a query.
+(remove the file afterwards, for a copy uploaded for this grade), ``database_bytes`` (the uploaded copy's expected
+size, or null) and, in a sandbox that stays up, ``lock_path`` (a file every runner in it locks, so one grades at a
+time). The database is opened read-only, so a query that writes fails as a query.
 
 ``result.json`` gets ``{"match": bool, "error": tag or null, "sqlite_version": str}``, with the tags of
 ``execute_and_compare``. A nonzero exit means the sandbox could not grade.
 """
 
 import asyncio
+import fcntl
 import json
 import os
 import resource
@@ -71,6 +73,11 @@ def main() -> None:
         if hard != resource.RLIM_INFINITY:
             limit = min(limit, hard)  # a process may not raise its hard limit
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if request.get("lock_path"):
+        # One grade at a time in a sandbox that stays up, such as the verifier group an Environment Server lends: a
+        # runner left by an earlier /verify (whose client went away, or that ran on another worker) finishes before
+        # this one's queries start their timeouts. The lock is held until this process exits.
+        fcntl.flock(os.open(request["lock_path"], os.O_RDWR | os.O_CREAT, 0o600), fcntl.LOCK_EX)
     result = asyncio.new_event_loop().run_until_complete(_grade(request))
     Path(result_path).write_text(json.dumps(result))
     # Not asyncio.run(): its teardown joins the worker thread, and a query whose deadline passed may still hold it.

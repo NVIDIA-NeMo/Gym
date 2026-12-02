@@ -266,8 +266,9 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         else:
             self._databases_dir = ensure_bird_sql(base_dir)
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
-        # One grade at a time per lent group: a /verify the caller resent after a dropped connection waits for the
-        # first instead of sharing the group's CPU and memory with it, which could time out or kill a query.
+        # One grade at a time per lent group in this process: a /verify the caller resent after a dropped connection
+        # waits for the first instead of uploading the database again beside it. The runner's lock file keeps grades
+        # from overlapping in the group across workers too, and after a first grade whose client went away.
         self._lent_sandbox_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._spark_sessions: Dict[str, Any] = {}
         self._verified_count = 0
