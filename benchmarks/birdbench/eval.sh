@@ -238,8 +238,13 @@ if [[ "${DIALECT}" == "sqlite" ]]; then
     SANDBOX_ARGS=(--config "${SANDBOX_CONFIG}")
 else
     # Spark and PostgreSQL grade on their engines in the Resources Server, so the Environment Server starts no
-    # verifier sandbox (bird_sql declares none for them).
-    SANDBOX_ARGS=("++birdbench_bird_sql_environment_server.environment_servers.single_agent_turn_legacy.verifier_sandbox=null")
+    # verifier sandbox (bird_sql declares none for them), and the episode cap that bounds those sandboxes goes too.
+    ENVIRONMENT_SERVER="birdbench_bird_sql_environment_server.environment_servers.single_agent_turn_legacy"
+    SANDBOX_ARGS=(
+        "++${ENVIRONMENT_SERVER}.verifier_sandbox=null"
+        "++${ENVIRONMENT_SERVER}.max_concurrent_episodes=null"
+        "++${ENVIRONMENT_SERVER}.queue_timeout_seconds=null"
+    )
 fi
 mkdir -p "${OUTPUT_DIR}"
 
