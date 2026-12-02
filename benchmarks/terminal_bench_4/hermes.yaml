@@ -27,3 +27,10 @@ harbor_environment_server:
       # Hermes's sandbox install may take up to its sandbox_install_timeout_seconds (900 s); the server's default
       # allowance (300 s) would end a slow install as a task deadline.
       harness_setup_allowance_s: 900
+      # A Hermes process that ran and was killed before it wrote its output is returned as a failed response
+      # with the cause agent_run_error. Grade the sandbox as the run left it; the server's default policy
+      # would fail the task without grading it. One stopped at its time limit has the cause agent_limit, which
+      # that default already grades.
+      agent_outcome_policy:
+        by_failure_kind:
+          agent_run_error: verify

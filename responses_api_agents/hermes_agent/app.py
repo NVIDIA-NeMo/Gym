@@ -42,6 +42,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    NothingCapturedError,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -54,6 +55,7 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -183,6 +185,10 @@ def _model_rejection_status(error: object) -> int | None:
 
 # Tolerance for clock skew between the agent host and the sandbox supervisor's deadline.
 _DEADLINE_SLACK_SEC = 2.0
+# Marks the result of a Hermes process that was killed before it wrote its output; Hermes never writes this key.
+_KILLED_RESULT_KEY = "gym_process_killed"
+# The ``operation`` of the harness failure reported for a Hermes process that ended without its output.
+_RUN_OPERATION = "hermes.run"
 
 
 def _agent_deadline_passed(result: dict[str, Any], *, elapsed: float, timeout: float) -> bool:
@@ -506,9 +512,49 @@ class HermesAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
+def _ended_without_output(state: HermesSandboxSession, error: BaseException) -> dict[str, Any] | None:
+    """The result of a Hermes process the supervisor saw end before it wrote its output, or ``None``.
+
+    Only an output the sandbox confirmed absent counts: a transfer that failed says nothing about the file. Stopped
+    at its deadline, the process used its whole budget: a time-limit result with no transcript. Ended otherwise, it
+    ran and was killed only when the worker's waiting parent recorded the signal that ended it and the exit status
+    is the one a shell reports for that signal (128 plus its number). Both are failed results whose cause the
+    environment's outcome policy decides on. Any other exit without output may be a harness that never started,
+    and stays an error: the exit status alone does not say, because a process that exits with 137 of its own
+    accord and one that SIGKILL ended report the same status.
+    """
+    cleanup, capture_error = state.session.cleanup, state.session.capture_error
+    if not isinstance(capture_error, NothingCapturedError):
+        return None
+    if error is not capture_error and error.__cause__ is not capture_error:
+        return None
+    if cleanup is None or not cleanup["cleanup_confirmed"] or cleanup["error"]:
+        return None
+    if cleanup["timed_out"]:
+        return {
+            "messages": [],
+            "completed": False,
+            "interrupted": True,
+            "stop_reason": "wall_time",
+            "error": "Hermes reached its time limit before it wrote its output",
+        }
+    killed_by = state.worker_signal
+    if killed_by is not None and cleanup["return_code"] == 128 + killed_by:
+        return {
+            "messages": [],
+            "completed": False,
+            "failed": True,
+            _KILLED_RESULT_KEY: True,
+            "error": f"Hermes was killed before it wrote its output (signal {killed_by})",
+        }
+    return None
+
+
 class HermesAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Map the Hermes worker's result flags and errors to Gym outcome kinds."""
+        if native_result.get(_KILLED_RESULT_KEY):
+            return AgentOutcome(failure_kind=AGENT_RUN_ERROR)
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
@@ -873,10 +919,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             if result.get("error") or result.get("failed")
             else ("completed" if result.get("completed", True) else "incomplete")
         )
+        # A run stopped at its time limit did not finish, also when it left no transcript and carries an error.
+        time_limited = result.get("stop_reason") == "wall_time"
         records: list[AgentInvocation | ToolCallObservation] = [
             AgentInvocation(
                 invocation_id="root",
-                status="incomplete" if context_limited else invocation_status,
+                status="incomplete" if context_limited or time_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
                 conversation=normalize_hermes_messages(messages),
             )
@@ -962,6 +1010,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         )
         timeout = self._agent_timeout_sec(body)
         timed_out = False
+        ended_failure: NgFailureEvent | None = None
         started = monotonic()
         try:
             output = await state.execute(
@@ -995,10 +1044,29 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
             timed_out = True
             output = artifacts
+        except Exception as error:
+            # A Hermes process that ran and ended without its output is returned with its cause, not raised.
+            ended = _ended_without_output(state, error)
+            if ended is None:
+                raise
+            LOG.warning("Hermes session %s ended without output: %s", agent_session_id, error)
+            output = {"result": ended}
+            # The response carries the cause for the outcome policy; this keeps the failed run itself on record
+            # when that policy goes on to grade it.
+            ended_failure = NgFailureEvent(
+                boundary=FailureBoundary.HARNESS,
+                failure_kind=self.classify_outcome(ended).failure_kind,
+                failure_reason=ended["error"],
+                operation=_RUN_OPERATION,
+                stage="agent",
+            )
         result = output.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
-        state.observed_failures = _model_call_timeout_failures(output.get("observations"))
+        state.observed_failures = [
+            *([ended_failure] if ended_failure is not None else []),
+            *_model_call_timeout_failures(output.get("observations")),
+        ]
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
         runtime = state.runtime_info

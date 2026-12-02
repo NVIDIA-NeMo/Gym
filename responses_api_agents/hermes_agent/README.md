@@ -154,6 +154,24 @@ each dropped call, and the response's failure report carries it as an observed h
 (`model_transport_error`, operation `model_request`, stage `agent`) numbered within its invocation. It is an
 observation: the response keeps its status and the episode is not retried because of it.
 
+A sandboxed Hermes process that ends before it writes its output is returned as well, as a `failed` response with
+its cause, once the sandbox confirms that the output file is absent. Stopped at its deadline, the cause is
+`agent_limit`: the shared `agent_outcome_policy` verifies it, as it does any agent limit, and a deployment that
+excludes timed-out runs maps `agent_limit` to `fail`. Killed by a signal, the cause is `agent_run_error`: the
+shared policy fails it without grading or repeating it, and a deployment maps `agent_run_error` to `verify` or
+`retry` in `agent_outcome_policy.by_failure_kind`. Either way the response's failure report carries the run as a
+harness failure (operation `hermes.run`, stage `agent`), also when the policy goes on to grade it.
+
+An exit status does not say that a signal ended the process: one that exits with 137 of its own accord and one
+that SIGKILL ended report the same status. So the worker runs under a small waiting parent, which records in
+`worker_exit.json` beside the output whether a signal or an exit code ended it, and the run counts as killed only
+with a recorded signal that matches the exit status. The parent forks before Hermes is loaded, so an
+out-of-memory kill takes the worker and leaves the parent to write the record. A kill that takes the parent too
+(a command that kills every Python process, for example) leaves no record. Any exit without output and without
+that record, such as 1, 255 or an unexplained 137, may be a harness that never started, and stays an error. So
+does an output that could not be read: one that is there is read once more, and a second failure is the
+transfer's own error; one in a folder the sandbox user cannot search is not taken for absent.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.

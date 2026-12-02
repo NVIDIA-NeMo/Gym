@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.request
@@ -60,6 +61,136 @@ def _run(payload: dict, session: Path) -> dict:
     if process.returncode:
         raise RuntimeError(output.get("error") or process.stderr)
     return output
+
+
+def worker_cli(session: Path, worker_body: str, *, launcher: tuple[str, ...] = ()) -> subprocess.Popen:
+    """Start the worker's command line with ``worker_body`` standing in for the Hermes conversation.
+
+    ``worker_body`` is the body of a function that gets ``input_path`` and ``output_path`` and returns the worker's
+    exit code. Everything around it is the worker's own start: its ``main()``, the fork and the waiting parent.
+    """
+    driver = f"""
+import importlib.util, os, pathlib, signal, sys, time
+spec = importlib.util.spec_from_file_location("sandbox_runner", {sandbox_runner.__file__!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+def worker(input_path, output_path):
+{textwrap.indent(textwrap.dedent(worker_body).strip(), "    ")}
+module._run_worker = worker
+sys.argv = ["sandbox_runner.py", {str(session / "input.json")!r}, {str(session / "output.json")!r}]
+raise SystemExit(module.main())
+"""
+    return subprocess.Popen(
+        [*launcher, sys.executable, "-I", "-c", driver], cwd=session, stderr=subprocess.PIPE, text=True
+    )
+
+
+def worker_exit_record(session: Path) -> dict | None:
+    record = session / sandbox_runner.WORKER_EXIT_FILE
+    return json.loads(record.read_text()) if record.exists() else None
+
+
+@pytest.mark.parametrize(
+    "worker_body, status, record",
+    [
+        ("return 0", 0, {"exit_code": 0}),
+        ("return 143", 143, {"exit_code": 143}),
+        ("os._exit(137)", 137, {"exit_code": 137}),
+        ("os.kill(os.getpid(), signal.SIGKILL)", 137, {"signal": 9}),
+        ("os.kill(os.getpid(), signal.SIGTERM)", 143, {"signal": 15}),
+    ],
+    ids=["finished", "exited-143", "exited-137", "killed", "terminated"],
+)
+def test_the_waiting_parent_records_whether_a_signal_or_an_exit_code_ended_the_worker(
+    tmp_path, worker_body, status, record
+) -> None:
+    """The process that launched the worker gets one status for a worker a signal ended and for a worker that
+    exited with 128 plus that signal's number. Only the record says which it was. A record an earlier run left
+    is replaced."""
+    (tmp_path / sandbox_runner.WORKER_EXIT_FILE).write_text(json.dumps({"signal": 31}))
+
+    process = worker_cli(tmp_path, worker_body)
+    _, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == status, stderr
+    assert worker_exit_record(tmp_path) == record
+
+
+def test_a_stop_signal_sent_to_the_waiting_parent_reaches_the_worker(tmp_path) -> None:
+    """The supervisor sends TERM to the process it started, which is the waiting parent. The worker saves its
+    work on TERM, so the parent passes the signal on and ends with the worker's own exit code."""
+    process = worker_cli(
+        tmp_path,
+        """
+        received = []
+        signal.signal(signal.SIGTERM, lambda *_: received.append("term"))
+        pathlib.Path("ready").touch()
+        while not received:
+            time.sleep(0.01)
+        pathlib.Path("saved").write_text(str(os.getpid()))
+        return 7
+        """,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "ready").exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "ready").exists(), "the worker never started"
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=30)
+
+    assert process.returncode == 7, stderr
+    assert int((tmp_path / "saved").read_text()) != process.pid
+    assert worker_exit_record(tmp_path) == {"exit_code": 7}
+
+
+def test_a_kill_that_takes_the_waiting_parent_too_leaves_no_record(tmp_path) -> None:
+    """Without the parent nobody saw how the worker ended, so there is no evidence, also not a stale one."""
+    (tmp_path / sandbox_runner.WORKER_EXIT_FILE).write_text(json.dumps({"signal": 9}))
+
+    process = worker_cli(tmp_path, "os.kill(os.getppid(), signal.SIGKILL); time.sleep(0.2); return 0")
+    process.communicate(timeout=60)
+
+    assert process.returncode == -signal.SIGKILL
+    assert worker_exit_record(tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor contract")
+@pytest.mark.parametrize(
+    "worker_body, record",
+    [("os.kill(os.getpid(), signal.SIGKILL)", {"signal": 9}), ("return 137", {"exit_code": 137})],
+    ids=["killed", "exited-137"],
+)
+def test_the_supervisor_receipt_is_the_same_for_a_killed_worker_and_one_that_exited_137(
+    tmp_path, worker_body, record
+) -> None:
+    """Under the real supervisor both workers leave the receipt of an exit with 137; the record tells them apart."""
+    process = worker_cli(
+        tmp_path,
+        worker_body,
+        launcher=(
+            "bash",
+            str(SUPERVISOR_SCRIPT),
+            "--timeout",
+            "60",
+            "--cleanup-timeout",
+            "5",
+            "--stop-file",
+            str(tmp_path / STOP_REQUEST_FILE),
+            "--receipt",
+            str(tmp_path / "cleanup.json"),
+            "--",
+        ),
+    )
+    _, stderr = process.communicate(timeout=60)
+
+    receipt = json.loads((tmp_path / "cleanup.json").read_text())
+    assert (receipt["return_code"], receipt["timed_out"], receipt["cleanup_confirmed"]) == (137, False, True), stderr
+    assert worker_exit_record(tmp_path) == record
 
 
 def test_sandbox_iteration_limit_stays_on_child_when_observations_are_imported() -> None:

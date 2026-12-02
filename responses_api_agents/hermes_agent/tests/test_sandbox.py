@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AgentOutcomePolicyConfig,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    NothingCapturedError,
     OutcomeAction,
     SandboxPythonRuntime,
     SandboxSession,
@@ -635,6 +636,105 @@ async def test_close_preserves_interrupted_observations_before_release(
         await asyncio.gather(running, return_exceptions=True)
 
 
+async def test_an_output_counts_as_missing_only_when_the_sandbox_can_see_that_it_is(state, local_runner):
+    """The collector's own question to the sandbox, on real files: no session folder, a folder without the file."""
+    directory = Path(state.session.session_dir)
+    state.session.read_output_log = AsyncMock(return_value="runner stderr")
+    shutil.rmtree(directory)
+    with pytest.raises(NothingCapturedError, match="exited without output"):
+        await state.collect_artifacts()
+    directory.mkdir()
+    with pytest.raises(NothingCapturedError, match="exited without output"):
+        await state.collect_artifacts()
+
+
+@pytest.mark.parametrize(
+    "record, recorded_signal",
+    [
+        (None, None),
+        ({"signal": 9}, 9),
+        ({"exit_code": 137}, None),
+        ({"signal": "9"}, None),
+        ({"signal": 0}, None),
+        ([9], None),
+    ],
+    ids=["no-record", "signal", "exit-code", "not-a-number", "no-signal", "not-an-object"],
+)
+async def test_the_collector_reads_the_signal_the_waiting_parent_recorded(
+    state, local_runner, record, recorded_signal
+):
+    """With the output confirmed missing, the record beside it is the only evidence of how the worker ended."""
+    directory = Path(state.session.session_dir)
+    state.session.read_output_log = AsyncMock(return_value="runner stderr")
+    if record is not None:
+        (directory / "worker_exit.json").write_text(json.dumps(record))
+
+    with pytest.raises(NothingCapturedError):
+        await state.collect_artifacts()
+
+    assert state.worker_signal == recorded_signal
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and searches everything, so no path is hidden from it")
+async def test_an_output_in_a_folder_the_user_cannot_search_is_not_a_missing_output(state, local_runner):
+    """The file is there, the transfer cannot reach it, and ``[ -e ]`` alone would call it absent: the collector
+    keeps the read's own error, so no run without output is made up from it."""
+    directory = Path(state.session.session_dir)
+    (directory / "output.json").write_text(json.dumps({"result": {"messages": []}}))
+    (directory / "worker_exit.json").write_text(json.dumps({"signal": 9}))
+    directory.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match="Hermes output could not be read: PermissionError") as raised:
+            await state.collect_artifacts()
+    finally:
+        directory.chmod(0o700)
+
+    assert not isinstance(raised.value, NothingCapturedError)
+    assert isinstance(raised.value.__cause__, PermissionError)
+    assert state.worker_signal is None
+    assert (directory / "output.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The process supervisor requires Linux")
+@pytest.mark.parametrize("ending", ["killed", "exited-137", "exited-143"])
+async def test_a_worker_a_signal_ended_is_told_from_one_that_exited_with_the_same_status(
+    agent, state, local_runner, monkeypatch, tmp_path, ending
+):
+    """The real launch, supervisor, receipt and collector around a worker that is killed, and around one that
+    exits with the status a kill reports. Only the first is returned with its cause; the others stay errors."""
+    how = {
+        "killed": "os.kill(os.getpid(), signal.SIGKILL)",
+        "exited-137": "137",
+        "exited-143": "143",
+    }[ending]
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import importlib.util, os, signal, sys\n"
+        f"spec = importlib.util.spec_from_file_location('sandbox_runner', {hermes_sandbox._SANDBOX_RUNNER!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(module)\n"
+        f"module._run_worker = lambda *_: {how}\n"
+        "raise SystemExit(module.main())\n"
+    )
+    monkeypatch.setattr(hermes_sandbox, "_SANDBOX_RUNNER", str(worker))
+    agent._session_records["session"] = _AgentSessionRecord(state=state, episode_id=state.request.episode_id)
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    try:
+        if ending == "killed":
+            response = await agent.responses(request(state), body)
+            assert response.status == "failed"
+            assert response.error.message.endswith("Hermes was killed before it wrote its output (signal 9)")
+            policy = AgentOutcomePolicyConfig(by_failure_kind={"agent_run_error": "verify"})
+            assert agent_outcome_policy(response, config=policy) == OutcomeAction.VERIFY
+        else:
+            with pytest.raises(RuntimeError, match="Hermes sandbox runner exited without output"):
+                await agent.responses(request(state), body)
+        assert state.session.cleanup["return_code"] == (143 if ending == "exited-143" else 137)
+        assert state.session.cleanup["timed_out"] is False
+    finally:
+        await state.close(2)
+
+
 async def test_close_can_recover_a_stop_claim_with_no_receipt(agent, state, local_runner):
     directory = Path(state.session.session_dir)
     # The first close won the claim but was interrupted before publishing its receipt.
@@ -1045,6 +1145,9 @@ async def test_exec_reads_final_output_after_confirmed_cleanup(agent, state, out
     events = []
 
     async def execute(command, **kwargs):
+        if "echo absent" in command:
+            # The collector asks whether the output file is there before it calls the output missing.
+            return SimpleNamespace(stdout="absent\n", stderr="", return_code=0, error_type=None)
         events.append("exec")
         return SimpleNamespace(stdout="runner stderr", stderr="", return_code=0, error_type=None)
 
@@ -1054,6 +1157,9 @@ async def test_exec_reads_final_output_after_confirmed_cleanup(agent, state, out
         if path.endswith("/cleanup.json"):
             events.append("cleanup")
             return {"cleanup_confirmed": True, "error": None}
+        if path.endswith("/worker_exit.json"):
+            # No waiting parent left a record of how the worker ended.
+            raise FileNotFoundError(path)
         assert path.endswith("/output.json")
         events.append("output")
         if not output_available:
