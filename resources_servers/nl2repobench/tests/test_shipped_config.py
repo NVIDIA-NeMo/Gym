@@ -73,7 +73,9 @@ def _openhands_runtime_distributions() -> set[str]:
     for package in lock["package"]:
         packages.setdefault(_normalize(package["name"]), []).append(package)
     other_platforms = ("sys_platform == 'win32'", "sys_platform == 'darwin'", "platform_system == 'Windows'")
-    pending = [(_normalize(re.split(r"[=@\s\[]", requirement, maxsplit=1)[0]), ()) for requirement in RUNTIME.requirements]
+    pending = [
+        (_normalize(re.split(r"[=@\s\[]", requirement, maxsplit=1)[0]), ()) for requirement in RUNTIME.requirements
+    ]
     seen: set[tuple[str, tuple[str, ...]]] = set()
     while pending:
         name, extras = pending.pop()
