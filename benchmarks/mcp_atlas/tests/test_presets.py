@@ -3,9 +3,9 @@
 """The harness presets (benchmarks/mcp_atlas/<harness>.yaml), composed as `gym eval run --benchmark mcp_atlas/<harness>
 --agent-type <harness>` composes them: the preset, then the config `--agent-type` loads.
 
-Each runs its harness on config.yaml's resources server, backend, judge and tasks; the five sandboxed harnesses take the
-task's tools over MCP, NOOA over direct HTTP. Each preset names its own agent and environment server, so presets compose
-with each other and with other benchmarks in one run."""
+Each runs its harness on config.yaml's resources server, backend, judge and tasks, in a sandbox of its own, and takes the
+task's tools over MCP. Each preset names its own agent and environment server, so presets compose with each other and
+with other benchmarks in one run."""
 
 import json
 from pathlib import Path
@@ -22,16 +22,13 @@ from nemo_gym.config.global_config import _load_config_yaml
 GYM = Path(__file__).resolve().parents[3]
 BENCHMARK = GYM / "benchmarks" / "mcp_atlas"
 # preset -> (the config `--agent-type` loads, the agent implementation)
-MCP_PRESETS = {
+PRESETS = {
     "codex": ("responses_api_agents/codex_agent/configs/codex_agent.yaml", "codex_agent"),
     "hermes": ("responses_api_agents/hermes_agent/configs/hermes_agent.yaml", "hermes_agent"),
     "openclaw": ("responses_api_agents/openclaw_agent/configs/openclaw_agent.yaml", "openclaw_agent"),
     "opencode": ("responses_api_agents/opencode_agent/configs/opencode_agent.yaml", "opencode_agent"),
     "pi": ("responses_api_agents/pi_agent/configs/pi_agent.yaml", "pi_agent"),
 }
-# `--agent-type nooa_agent` loads a config whose environment server leaves its resources server unset, which no
-# preset can drop since that config loads after it; nooa_sandboxed drops it and adds an unbound instance, `agent`.
-PRESETS = MCP_PRESETS | {"nooa": ("responses_api_agents/nooa_agent/configs/nooa_sandboxed.yaml", "nooa_agent")}
 # The max_model_len the presets' context settings assume.
 SERVED = 262144
 # Each sandboxed harness stops on its own after this long.
@@ -122,35 +119,25 @@ def test_the_preset_runs_the_tasks_once_on_its_harness(preset: str, monkeypatch:
     assert benchmark is not None and benchmark.agent_name == instance
 
     # One agent and one environment server run the tasks: the harness's. simple_agent is gone, with its rows.
-    agents = _instances(config, "responses_api_agents")
-    environments = _instances(config, "environment_servers")
-    if preset == "nooa":
-        # nooa_sandboxed's unbound instance gets a generated relay but no rows, so nothing runs on it.
-        assert agents == [instance, "agent"]
-        assert not config.agent.responses_api_agents.nooa_agent.get("datasets")
-        environments.remove("agent_environment_server")
-    else:
-        assert agents == [instance]
-    assert environments == [f"mcp_atlas_{preset}_environment_server"]
+    assert _instances(config, "responses_api_agents") == [instance]
+    assert _instances(config, "environment_servers") == [f"mcp_atlas_{preset}_environment_server"]
     harness = _harness(config, preset)
     assert harness.resources_server.name == _resources(preset)
     assert [dataset.type for dataset in harness.datasets] == ["benchmark"]
     environment = _environment(config, preset)
     assert (environment.agent_server.name, environment.resources_server.name) == (instance, _resources(preset))
 
-    # The resources server (backend, sandbox, limits) and judge are config.yaml's; the MCP presets also serve its tools
-    # over MCP.
+    # The resources server (backend, sandbox, limits) and judge are config.yaml's, which also serves its tools over MCP.
     served = _settings(config, _resources(preset))
     expected = _settings(base, "mcp_atlas")
-    if preset != "nooa":
-        expected["resources_servers"]["mcp_atlas"]["expose_tools_over_mcp"] = True
+    expected["resources_servers"]["mcp_atlas"]["expose_tools_over_mcp"] = True
     assert served == expected
     assert _settings(config, "mcp_atlas_judge_model") == _settings(base, "mcp_atlas_judge_model")
     # `--agent-type` accepts it: every row runs on an agent of the selected harness.
     parser._raise_on_ignored_agent_type(config, parser._agent_instances(_load_config_yaml(GYM / agent_config)))
 
 
-@pytest.mark.parametrize("preset", sorted(MCP_PRESETS))
+@pytest.mark.parametrize("preset", sorted(PRESETS))
 def test_a_sandboxed_harness_gets_the_tools_over_mcp_and_rows_it_accepts(
     preset: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -190,20 +177,6 @@ def test_pi_tool_names_fit_its_64_character_limit(monkeypatch: pytest.MonkeyPatc
     assert max(len(f"mcp_atlas_{name}") for name in names) > 64
 
 
-def test_nooa_takes_the_rows_tools_over_direct_http(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, config = compose("nooa", monkeypatch)
-    _, base = _compose(["benchmarks/mcp_atlas/config.yaml"], monkeypatch)
-    harness = _harness(config, "nooa")
-    assert list(_environment(config, "nooa").resources_tool_transports) == ["direct_http"]
-    # The resources server lends no sandbox, which sandboxed mode needs.
-    assert harness.nooa.execution_mode == "embedded"
-    assert harness.context_window == SERVED
-    # config.yaml's rows, and simple_agent's step limit.
-    simple_agent = base.mcp_atlas_benchmark_simple_agent.responses_api_agents.simple_agent
-    assert OmegaConf.to_container(harness.datasets) == OmegaConf.to_container(simple_agent.datasets)
-    assert harness.max_policy_calls == simple_agent.max_steps
-
-
 @pytest.mark.parametrize("preset", sorted(PRESETS))
 def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The deadline covers the task sandbox's start, the harness's sandbox, its run and the judge; episodes beyond the
@@ -215,10 +188,6 @@ def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: p
     cap = server.sandbox_max_concurrency
 
     assert environment.max_concurrent_episodes == cap and environment.queue_timeout_seconds >= 86400
-    if preset == "nooa":
-        # Embedded NOOA has no wall-clock limit of its own: its call limit and the deadline bound it.
-        assert environment.default_episode_timeout_seconds >= server.sandbox_startup_timeout_s + HARNESS_S
-        return
     # No episode waits for an agent slot with its deadline running (Hermes and Codex default to 32, OpenCode to 8).
     assert harness.concurrency >= cap
     stop = harness.sandbox_runner_timeout_seconds if preset == "hermes" else harness.timeout
@@ -235,7 +204,7 @@ def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: p
         assert harness[mcp_timeout] > server.tool_call_timeout_s
 
 
-@pytest.mark.parametrize("preset", sorted(MCP_PRESETS))
+@pytest.mark.parametrize("preset", sorted(PRESETS))
 def test_a_reply_always_fits_the_served_context(preset: str, monkeypatch: pytest.MonkeyPatch) -> None:
     _, config = compose(preset, monkeypatch)
     harness = _harness(config, preset)
