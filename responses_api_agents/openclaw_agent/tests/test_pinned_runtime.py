@@ -59,6 +59,7 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         agent, sandbox = setup
+        agent.config.strip_reasoning = False
         agent.config.openclaw_version = DEFAULT_OPENCLAW_VERSION
         agent.server_client._build_server_base_url.return_value = f"http://127.0.0.1:{runner.addresses[0][1]}"
         directory = tmp_path / "session"

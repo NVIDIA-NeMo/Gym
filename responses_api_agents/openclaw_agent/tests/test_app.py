@@ -1343,14 +1343,23 @@ def test_envelope_reasoning_total_is_not_reported() -> None:
     assert usage["reasoning_tokens"] is None
 
 
-def test_generated_config_requests_streaming_usage_and_keeps_tools_direct() -> None:
-    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy_model"))
+@pytest.mark.parametrize(
+    ("settings", "replay"),
+    [
+        ({}, False),
+        ({"strip_reasoning": False}, True),
+        ({"openclaw_config": {"strip_reasoning": False}}, True),
+        ({"strip_reasoning": False, "openclaw_config": {"strip_reasoning": True}}, False),
+    ],
+)
+def test_generated_config_requests_streaming_usage_and_keeps_tools_direct(settings, replay) -> None:
+    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy_model"), **settings)
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         cfg = agent._build_openclaw_config({})
-    assert cfg["models"]["providers"]["nemo"]["models"][0]["compat"] == {
-        "supportsUsageInStreaming": True,
-        "requiresReasoningContentOnAssistantMessages": True,
-    }
+    compat = cfg["models"]["providers"]["nemo"]["models"][0]["compat"]
+    assert compat["supportsUsageInStreaming"] is True
+    assert compat.get("requiresReasoningContentOnAssistantMessages", False) is replay
+    assert "strip_reasoning" not in cfg
     # 2026.11.5 would otherwise hide MCP and other non-coding tools behind tool_search.
     assert cfg["tools"]["toolSearch"] is False
     agent.config.openclaw_config = {"tools": {"toolSearch": True}}

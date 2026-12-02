@@ -28,6 +28,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from responses_api_agents.pinchbench.tests.test_app import make_agent
 
 
@@ -56,6 +58,14 @@ def _generate_openclaw_config(tmp_path: Path, **agent_kwargs) -> dict:
         check=True,
     )
     return json.loads(config_path.read_text())
+
+
+@pytest.mark.parametrize(("overrides", "replay"), [({}, False), ({"strip_reasoning": False}, True)])
+def test_inline_reasoning_replay(tmp_path, overrides, replay):
+    config = _generate_openclaw_config(tmp_path, **overrides)
+    model = config["models"]["providers"]["custom"]["models"][0]
+    assert model["reasoning"] is replay
+    assert model["compat"].get("requiresReasoningContentOnAssistantMessages", False) is replay
 
 
 def _seeded_agent(config: dict) -> dict:

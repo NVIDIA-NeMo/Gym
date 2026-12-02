@@ -22,6 +22,9 @@
 #               BRAVE_API_KEY TAVILY_API_KEY PINCHBENCH_MAX_TOKENS
 #               PINCHBENCH_CONTEXT_WINDOW TIMEOUT_MULT
 set -uo pipefail
+if [[ "${PINCHBENCH_STRIP_REASONING:-1}" == "0" ]]; then
+    export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import=file:///opt/replay_inline_reasoning.mjs"
+fi
 
 SKILL=/opt/pinchbench-skill
 BASE="${PINCHBENCH_WORK_BASE:-/sandbox}"

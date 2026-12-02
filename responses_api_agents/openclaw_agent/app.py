@@ -661,6 +661,9 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     timeout: int = Field(default=900, gt=0)
     model_timeout_seconds: int = Field(default=600, gt=0)
     extra_args: list[str] = []
+    strip_reasoning: bool = Field(
+        default=True, description="Strip inline model reasoning from subsequent OpenClaw requests."
+    )
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     context_window: Optional[int] = None
     max_output_tokens: Optional[int] = None
@@ -701,6 +704,15 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     # Per-request timeout of a sandbox session's MCP tool grants (OpenClaw's mcp.servers.<name>.timeout).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_strip_reasoning_override(cls, values: Any) -> Any:
+        if isinstance(values, dict) and isinstance(overrides := values.get("openclaw_config"), dict):
+            if "strip_reasoning" in overrides:
+                overrides = overrides.copy()
+                return {**values, "strip_reasoning": overrides.pop("strip_reasoning"), "openclaw_config": overrides}
+        return values
 
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
@@ -1094,7 +1106,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         ]
         payload = {
             "config": session_config,
-            "replay_inline_reasoning": bool(self.config.model_server),
+            "replay_inline_reasoning": bool(self.config.model_server) and not self.config.strip_reasoning,
             "settings": _SESSION_SETTINGS,
             "command": command,
             "prompt": f"{system}\n\n{prompt}" if system else prompt,
@@ -1582,8 +1594,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "reasoning": True,
                 "input": ["text"],
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
-                "compat": {"supportsUsageInStreaming": True, "requiresReasoningContentOnAssistantMessages": True},
+                "compat": {"supportsUsageInStreaming": True},
             }
+            if not self.config.strip_reasoning:
+                model_entry["compat"]["requiresReasoningContentOnAssistantMessages"] = True
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window
             if self.config.max_output_tokens is not None:
@@ -1628,6 +1642,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if self.config.node_bin_dir:
             env["PATH"] = f"{self.config.node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env.update({k: v for k, v in self.config.env.items() if v})
+        if self.config.model_server and not self.config.strip_reasoning:
+            preload = Path(__file__).with_name("replay_inline_reasoning.mjs").as_uri()
+            env["NODE_OPTIONS"] = f"{env.get('NODE_OPTIONS', '')} --import={preload}".strip()
         return env
 
     async def _export_sessions(
@@ -1791,9 +1808,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         home = work_dir / ".openclaw-home"
         home.mkdir(parents=True, exist_ok=True)
         env = self._env(home)
-        if self.config.model_server:
-            preload = Path(__file__).with_name("replay_inline_reasoning.mjs").as_uri()
-            env["NODE_OPTIONS"] = f"{env.get('NODE_OPTIONS', '')} --import={preload}".strip()
 
         try:
             code, _, stderr = await self._run_exec(

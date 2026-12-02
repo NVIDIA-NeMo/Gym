@@ -8,6 +8,8 @@ pinchbench_agent:
       # One sandbox per task (the isolation boundary, mirrors swe_agents/harbor). Each
       # sandbox runs its OWN in-sandbox OpenClaw gateway — the only mode (at openclaw
       # 2026.6.5 `openclaw agent` needs a gateway to persist transcripts).
+      # Set false to replay inline model reasoning after a tool call.
+      strip_reasoning: true
       openclaw_mode: gateway
       gateway_token: pinchbench-local
       # Per-task sandbox via Gym's provider-neutral Sandbox API (PR #1377). Provider is

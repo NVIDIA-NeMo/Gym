@@ -81,6 +81,9 @@ class PinchBenchAgentConfig(BaseResponsesAPIAgentConfig):
     judge_api_key: str
     judge_model_server: Optional[ModelServerRef] = None
 
+    strip_reasoning: bool = Field(
+        default=True, description="Strip inline model reasoning from subsequent OpenClaw requests."
+    )
     openclaw_mode: Literal["gateway"] = "gateway"
     gateway_token: str = "pinchbench-local"
 
@@ -214,6 +217,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
             else self.config.judge_base_url
         )
         env = {
+            "PINCHBENCH_STRIP_REASONING": "1" if self.config.strip_reasoning else "0",
             "TASK_ID": task_id,
             "MODEL_NAME": self.config.model_name,
             "MODEL_BASE_URL": model_base_url,
@@ -350,6 +354,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                 "max_tokens": max_tokens,
                 "max_completion_tokens": max_tokens,
             }
+            replay_reasoning = os.environ.get("PINCHBENCH_STRIP_REASONING") == "0"
             custom_provider = {
                 "baseUrl": base_url,
                 "apiKey": api_key,
@@ -359,7 +364,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                         "id": model_id,
                         "name": model_id,
                         "input": ["text"],
-                        "reasoning": True,
+                        "reasoning": replay_reasoning,
                         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                         "contextWindow": context_window,
                         "contextTokens": context_window,
@@ -368,12 +373,13 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                         "compat": {
                             "requiresStringContent": True,
                             "supportsUsageInStreaming": True,
-                            "requiresReasoningContentOnAssistantMessages": True,
                             "maxTokensField": "max_tokens",
                         },
                     }
                 ],
             }
+            if replay_reasoning:
+                custom_provider["models"][0]["compat"]["requiresReasoningContentOnAssistantMessages"] = True
             if provider_timeout_s is not None:
                 custom_provider["timeoutSeconds"] = provider_timeout_s
             if provider_headers is not None:
