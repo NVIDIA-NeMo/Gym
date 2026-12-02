@@ -29,9 +29,11 @@ RecordToolCall = Callable[[str, dict[str, Any]], AbstractContextManager[Any]]
 
 
 class TaskToolSetupError(RuntimeError):
-    """A task MCP server this sandbox can never start: the command the task declares is not in it.
+    """A task MCP server this run can never give the agent, found before the model is called.
 
-    Running the task again meets the same sandbox image, so the run is refused instead of retried as an outage.
+    Either the command the task declares is not in the sandbox, or a field the agent's constructor assigns hides
+    the server. Running the task again meets the same sandbox image and the same agent, so the run is refused
+    instead of retried as an outage or returned as a failed run.
     """
 
 
@@ -228,11 +230,13 @@ def validate_task_tool_bindings(agent: Any, tools: Mapping[str, MCPTool]) -> Non
     """Reject an instance field, created by ``__init__``, that hides a task MCP tool.
 
     The seed can only check the agent class. A field its constructor assigns is seen here, on the instance, before
-    the agent is invoked; the field keeps its value and the run fails.
+    the agent is invoked; the field keeps its value and the run is refused with ``TaskToolSetupError``.
     """
     for attribute, tool in tools.items():
         if inspect.getattr_static(agent, attribute, None) is not tool:
-            raise ValueError(f"agent instance field {attribute!r} conflicts with the task's MCP server of that name")
+            raise TaskToolSetupError(
+                f"agent instance field {attribute!r} conflicts with the task's MCP server of that name"
+            )
 
 
 def name_task_skills(agent: Any, skills_dir: str | None) -> None:

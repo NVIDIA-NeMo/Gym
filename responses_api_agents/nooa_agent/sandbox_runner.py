@@ -193,6 +193,7 @@ class SandboxNOOARunner:
                     # Likewise a dependency outage the worker published stays that outage.
                     raise ConnectionError(published.error.message)
                 if published is not None and published.error is not None and published.error.kind == "setup":
+                    # And a task MCP server the worker refused before any model call stays that refusal.
                     raise TaskToolSetupError(published.error.message)
                 evidence = published or self.checkpoint
                 # A worker stopped by the supervisor's SIGTERM publishes its work as a cancelled result. A fatal
@@ -229,7 +230,7 @@ class SandboxNOOARunner:
                 if self.artifact.error.kind == "transient":
                     raise ConnectionError(detail)
                 if self.artifact.error.kind == "setup":
-                    # A task MCP server the sandbox can never start: the run is refused, not repeated.
+                    # A task MCP server the worker can never give the agent: the run is refused, not repeated.
                     raise TaskToolSetupError(detail)
                 if self.artifact.error.kind == "fatal":
                     # The worker's own report that its run ended in an error that is not a dependency outage.

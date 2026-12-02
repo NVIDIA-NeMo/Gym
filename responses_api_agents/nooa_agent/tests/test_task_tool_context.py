@@ -398,9 +398,69 @@ async def test_a_field_the_constructor_assigns_cannot_hide_a_task_server(tmp_pat
         )
     )
     if collides:
-        with pytest.raises(ValueError, match="'call_counter' conflicts with the task's MCP server"):
+        # No later attempt meets another agent: a setup refusal, like a command the sandbox lacks.
+        with pytest.raises(TaskToolSetupError, match="'call_counter' conflicts with the task's MCP server") as refused:
             await run
+        assert not is_transient_infrastructure_error(refused.value)
         assert not calls
     else:
         assert (await run).return_value == "done"
         assert calls
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_a_field_that_hides_a_task_server_refuses_the_request_under_either_receipt(
+    setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    timed_out,
+):
+    """What the worker publishes for the collision reaches the caller as one refusal, deadline or not."""
+    from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
+    from responses_api_agents.nooa_agent.tests import test_runner
+
+    model_request = AsyncMock(side_effect=AssertionError("the model must not be called"))
+    monkeypatch.setattr(entrypoint, "request", model_request)
+    # The worker itself, with the agent whose constructor assigns `call_counter` and the stdio counter server.
+    published = await entrypoint.execute(
+        payload().model_copy(
+            update={
+                "request": NOOARunRequest(
+                    responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="question"),
+                    model_url_path="/v1/responses",
+                    task_mcp_servers=[counter(tmp_path)],
+                ),
+                "invocation": NOOAInvocationConfig(
+                    agent_class=f"{__name__}:LabelledAgent",
+                    invocation_adapter=f"{test_runner.__name__}:invoke_policy",
+                ),
+            }
+        )
+    )
+    model_request.assert_not_awaited()
+    assert published.response is None
+    assert published.error.kind == "setup"
+    assert "'call_counter' conflicts with the task's MCP server" in published.error.message
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    sandbox.files[runner.directory + "/result.json"] = published.model_dump_json()
+    # Closing can run into the deadline after the worker published the refusal.
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    with pytest.raises(HTTPException) as refused:
+        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    # Not a 5xx the environment would repeat, and not a failed response its outcome policy could verify.
+    assert refused.value.status_code == 422
+    assert refused.value.detail == published.error.message
+    report = FailureHeader.decode(refused.value.headers)
+    event = report.events[report.failure_id]
+    assert (event.boundary, event.stage, event.operation, event.failure_kind) == (
+        "harness",
+        "agent",
+        "harness.setup",
+        "agent_run_error",
+    )
+    assert "agent instance field 'call_counter'" in event.failure_reason
+    assert instance._require_agent_session("session").worker_failure_event is None
+    await close(instance)

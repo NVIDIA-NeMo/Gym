@@ -238,8 +238,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             raise
         except Exception as error:
             if isinstance(error, TaskToolSetupError):
-                # The task declares a tool server its own sandbox cannot start. The request is refused with a
-                # status the environment does not retry, and the reply names the refusal as its failure.
+                # The task declares a tool server this run cannot give the agent: its sandbox cannot start it, or
+                # a field of the agent hides it. The request is refused with a status the environment does not
+                # retry, and the reply names the refusal as its failure.
                 refusal = NgFailureEvent(
                     boundary=FailureBoundary.HARNESS,
                     failure_kind=AGENT_RUN_ERROR,
