@@ -34,10 +34,10 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
-from aiohttp import ClientError, ClientTimeout, ContentTypeError
+from aiohttp import ClientError, ClientResponse, ClientTimeout, ContentTypeError
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint_if_cancelled
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from nemo_skills.mcp.servers.python_tool import DirectPythonTool
 from nemo_skills.mcp.tool_manager import ToolManager
@@ -47,7 +47,7 @@ from pydantic import ConfigDict, Field
 from nemo_gym.client import SESSION_ID_KEY, raise_for_status
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ResourcesServerRef
-from nemo_gym.sandbox import SandboxAccess
+from nemo_gym.sandbox import SandboxAccess, get_provider_class, resolve_provider_config
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -56,8 +56,10 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     ResourcesSessionLostError,
     SimpleResourcesServer,
+    is_retryable_dependency_status,
     lost_session_verification,
 )
+from nemo_gym.server_runtime.owned_sandboxes import check_provider
 from nemo_gym.server_runtime.sandbox_lending import (
     DELEGATED_VERIFIER_SANDBOX_BLOCKS,
     DelegatedVerifierSandboxConfig,
@@ -66,6 +68,35 @@ from nemo_gym.server_runtime.sandbox_lending import (
 
 
 logger = logging.getLogger(__name__)
+
+
+async def _verifier_failure(name: str, response: ClientResponse) -> Exception:
+    """The error for a delegated verifier's non-2xx reply, keeping whether a later attempt can pass.
+
+    A status a later attempt may clear (408, 425, 429 and 5xx), and any other non-4xx status, stays a plain error,
+    answered with HTTP 500 and retried by the Environment Server. Any other 4xx fails every attempt alike, so it is
+    passed on with its status, which the Environment Server does not retry.
+    """
+    if not 400 <= response.status < 500 or is_retryable_dependency_status(response.status):
+        return RuntimeError(f"Verifier {name!r} returned HTTP {response.status}")
+    try:
+        detail = (await response.json()).get("detail")
+    except (AttributeError, ContentTypeError, ValueError):
+        detail = None
+    if (
+        response.status == 422
+        and isinstance(detail, list)
+        and any(isinstance(item, dict) and item.get("loc") == ["body", "ng_sandbox_access"] for item in detail)
+    ):
+        return HTTPException(
+            422,
+            f"Verifier {name!r} requires a sandbox loan. Add its instance name to delegated_verifier_sandbox.targets "
+            "and configure a lending provider.",
+        )
+    return HTTPException(
+        response.status, f"Verifier {name!r} refused the request with HTTP {response.status}: {detail!r}"
+    )
+
 
 # Like Skills' LocalSandbox.delete_session: 3 attempts, 2 s apart, each bounded by a 10 s timeout.
 _DELETE_ATTEMPTS = 3
@@ -278,6 +309,18 @@ class NSToolsVerifyResponse(BaseVerifyResponse):
 
 class NSToolsResourcesServer(SimpleResourcesServer):
     owned_sandbox_blocks = DELEGATED_VERIFIER_SANDBOX_BLOCKS
+
+    def check_sandbox_provider(self) -> None:
+        """Also refuse at startup a ``delegated_verifier_sandbox`` whose provider cannot lend a sandbox.
+
+        Each delegated /verify lends that block's sandbox to the grader, so such a provider would fail every request.
+        """
+        super().check_sandbox_provider()
+        delegated = self.config.delegated_verifier_sandbox
+        if delegated is not None:
+            ((name, provider_config),) = resolve_provider_config(delegated.provider, self._global_config()).items()
+            check_provider(get_provider_class(name), lends=True, provider_config=provider_config)
+
     config: NSToolsConfig
     tool_manager: Optional[Any] = None
     _tool_name_map: Dict[str, str] = {}  # Maps tool names to qualified names
@@ -636,21 +679,8 @@ class NSToolsResourcesServer(SimpleResourcesServer):
             owner_for=self._sandboxes_on,
         ) as payload:
             response = await self.server_client.post(server_name=verifier_ref.name, url_path="/verify", json=payload)
-            if response.status == 422:
-                try:
-                    error = await response.json()
-                except (ContentTypeError, ValueError):
-                    error = {}
-                detail = error.get("detail") if isinstance(error, dict) else None
-                if isinstance(detail, list) and any(
-                    isinstance(item, dict) and item.get("loc") == ["body", "ng_sandbox_access"] for item in detail
-                ):
-                    raise ValueError(
-                        f"Verifier {verifier_ref.name!r} requires a sandbox loan. Add its instance name to "
-                        "delegated_verifier_sandbox.targets and configure a lending provider."
-                    )
             if not 200 <= response.status < 300:
-                raise RuntimeError(f"Verifier {verifier_ref.name!r} returned HTTP {response.status}")
+                raise await _verifier_failure(verifier_ref.name, response)
             result = await response.json()
 
         if "reward" not in result:

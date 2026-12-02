@@ -27,7 +27,7 @@ from app import (
     NSToolsToolManager,
     NSToolsVerifyRequest,
 )
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from nemo_skills.mcp.servers.python_tool import DirectPythonTool
 from nemo_skills.mcp.tool_manager import ToolManager
@@ -41,7 +41,9 @@ from nemo_gym.client import (
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ResourcesServerRef
 from nemo_gym.core import JUDGE_FAILED, JUDGE_UNPARSEABLE, VERIFIER_ERROR, EpisodeId, NeMoGymResponse, TaskId
+from nemo_gym.sandbox import SandboxCapabilities
 from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
+from nemo_gym.sandbox.providers import registry as provider_registry
 from nemo_gym.server_runtime import (
     BaseSeedSessionRequest,
     ResourcesCloseSessionRequest,
@@ -49,6 +51,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
     check_resources_session_contract,
+    is_retryable_dependency_status,
 )
 from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.server_runtime.sandbox_lending import DelegatedVerifierSandboxConfig
@@ -200,11 +203,13 @@ class TestApp:
         ("status", "payload", "exception", "message"),
         [
             (503, {"reward": 1.0}, RuntimeError, "custom_math_grader.*HTTP 503"),
+            (429, {"reward": 1.0}, RuntimeError, "custom_math_grader.*HTTP 429"),
             (302, {"reward": 0.0}, RuntimeError, "custom_math_grader.*HTTP 302"),
+            (400, {"detail": "malformed"}, HTTPException, "custom_math_grader.*HTTP 400.*malformed"),
             (
                 422,
                 {"detail": [{"loc": ["body", "ng_sandbox_access"]}]},
-                ValueError,
+                HTTPException,
                 "delegated_verifier_sandbox.targets",
             ),
         ],
@@ -230,6 +235,65 @@ class TestApp:
         with pytest.raises(exception, match=message):
             await server.verify(request, body)
         server.tool_manager.cleanup_request.assert_awaited_once_with("rollout-123")
+
+    @pytest.mark.parametrize(
+        ("status", "payload", "answered"),
+        [
+            (422, {"detail": [{"loc": ["body", "ng_sandbox_access"]}]}, 422),
+            (400, {"detail": "malformed"}, 400),
+            (503, {}, 500),
+        ],
+    )
+    def test_a_grader_refusal_stays_terminal_and_an_outage_stays_retryable(self, status, payload, answered) -> None:
+        # The Environment Server retries a 5xx; a refusal every attempt repeats must reach it as a 4xx.
+        server, app = _session_server(FakePythonToolManager())
+        client = TestClient(app, raise_server_exceptions=False)
+        reply = AsyncMock(status=status)
+        reply.json.return_value = payload
+        server.server_client.post = AsyncMock(return_value=reply)
+        assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200
+
+        response = client.post("/verify", json=VERIFY_BODY)
+
+        assert response.status_code == answered
+        assert is_retryable_dependency_status(response.status_code) == (status == 503)
+
+    @pytest.mark.parametrize("reconnect", ["never", "always"])
+    def test_startup_refuses_a_delegated_sandbox_its_provider_cannot_lend(self, monkeypatch, reconnect) -> None:
+        class _Provider:
+            name = "delegated_test"
+            capabilities = SandboxCapabilities(network_rules=frozenset({"inherit", "no_network"}), reconnect=reconnect)
+
+            def network_options(self, rule: str, hosts: Any, provider_options: Any) -> dict[str, Any]:
+                return {**provider_options, "network": rule}
+
+            async def serialize_handle(self, handle: Any, *, scope: str | None = None) -> dict[str, Any]:
+                return {}
+
+            async def connect(self, descriptor: Any) -> Any:
+                return None
+
+        monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "delegated_test", _Provider)
+        config = NSToolsConfig(
+            host="127.0.0.1",
+            port=8080,
+            entrypoint="",
+            name="ns_tools",
+            verifiers={"math": ResourcesServerRef(type="resources_servers", name="custom_math_grader")},
+            default_verifier="math",
+            delegated_verifier_sandbox=DelegatedVerifierSandboxConfig(
+                targets={"custom_math_grader"}, image="python:3.13-slim", provider="grader_sandbox", ttl_s=60
+            ),
+        )
+        server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server.server_client.global_config_dict = {"grader_sandbox": {"delegated_test": {}}}
+
+        if reconnect == "always":
+            server.check_sandbox_provider()
+        else:
+            # Every /verify would lend this block's sandbox to the grader and fail the same way.
+            with pytest.raises(ValueError, match="cannot lend a sandbox"):
+                server.check_sandbox_provider()
 
     async def test_verify_cleans_up_when_verifier_fails(self) -> None:
         verifiers = {
