@@ -7,10 +7,28 @@ kind: benchmark
 integration_profile: custom-gym-verifier
 domain: agent
 description: 100 main-split questions scored by exact final-answer matching.
-modality: image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- katerynaCh
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/spatial_temporal_reasoning
+- multimodal_input_understanding/cross_modal_understanding
+domains:
+- general
+primary_metric: accuracy
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -29,3 +47,7 @@ datasets:
 model_server: policy_model
 canonical_split: zerobench
 prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/jonathan-roberts1/zerobench
+  ref: 8fcdfd9138c802cac52b774b36946e70f738f500  # pragma: allowlist secret
+  reconciled: '2026-11-13'

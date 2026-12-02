@@ -253,7 +253,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             # Resolved once, so a missing or malformed sandbox block fails startup instead of every grade.
             named_configs = self.server_client.global_config_dict
             self._sandbox_provider = resolve_provider_config(self.config.sandbox_provider, named_configs)
-            self._sandbox_provider = self.config.sandbox_config.no_network_provider(self._sandbox_provider)
+            self._sqlite_sandbox_config = self.config.sandbox_config.with_no_network(self._sandbox_provider)
             self._sandbox_metadata = {
                 **resolve_provider_metadata(self.config.sandbox_provider, named_configs),
                 "benchmark": "bird_sql",
@@ -301,7 +301,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         try:
             sqlite_version = await probe_sandbox(
                 provider=self._sandbox_provider,
-                config=self.config.sandbox_config,
+                config=self._sqlite_sandbox_config,
                 database=database,
                 db_id=database.parent.name,
                 sql_execution_timeout_s=self.config.sql_execution_timeout_s,
@@ -481,7 +481,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             try:
                 return await grade_in_fresh_sandbox(
                     provider=self._sandbox_provider,
-                    config=self.config.sandbox_config,
+                    config=self._sqlite_sandbox_config,
                     database=db_path,
                     db_id=body.db_id,
                     gold_sql=body.gt_sql,

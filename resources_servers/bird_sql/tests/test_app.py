@@ -124,7 +124,7 @@ def local_sandbox_settings(tmp_path: Path) -> dict:
     Only tests use it; the local provider has no isolation.
     """
     return {
-        "sandbox_provider": {"docker": {"create": {"network": "none"}}},
+        "sandbox_provider": {"e2b": {}},
         "sandbox_config": {
             "python": sys.executable,
             "work_dir": str(tmp_path / "verify"),
@@ -161,6 +161,7 @@ def server_with_mocked_dbs(tmp_path, monkeypatch):
     server = BirdSqlResourcesServer(config=config, server_client=server_client())
     # Exercise the real runner on the fixture database without provisioning a container.
     server._sandbox_provider = {"local": {"workspace_root": str(tmp_path / "sandboxes")}}
+    server._sqlite_sandbox_config = config.sandbox_config
     return server
 
 
@@ -170,7 +171,7 @@ def test_sqlite_refuses_a_provider_without_verifier_isolation(tmp_path, monkeypa
     config = BirdSqlResourcesServerConfig(
         host="127.0.0.1", port=20099, entrypoint="", sandbox_provider={provider: {}}
     )
-    with pytest.raises(ValueError, match="cannot enforce no_network"):
+    with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
         BirdSqlResourcesServer(config=config, server_client=server_client())
 
 

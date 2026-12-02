@@ -50,9 +50,9 @@ a query also matched a question whose gold result is empty.
   is uploaded into each sandbox (dev's largest is about 600 MB). To skip the upload, set
   `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that holds
   `<db_id>/<db_id>.sqlite`.
-- **Limits.** The verifier forces Docker's network to `none` and disables Internet on E2B. On OpenSandbox,
-  set `sandbox.opensandbox.networking.enforces_network_policy=true` on an enforcing router and retain the shipped
-  deny-all policy. Other providers are refused at startup. The runner
+- **Limits.** The verifier applies the provider's `no_network` rule. Docker must use its default network configuration
+  or `network: none`; E2B denies outbound traffic. On OpenSandbox, use a router that enforces sandbox egress and set
+  `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused. The runner
   needs none, and a query cannot open a connection: Python's `sqlite3` loads no extensions and runs one statement
   per call. Each query keeps `sql_execution_timeout_s`, now on the sandbox's CPU (`resources.cpu: 1`), so a gold
   query near the limit can time out (masked) where a larger host did not. `sandbox_config.memory_limit_mib` caps
