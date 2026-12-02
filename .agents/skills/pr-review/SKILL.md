@@ -123,9 +123,10 @@ Apply the checks for the areas the diff touches.
   `TODO` values. For an existing manifest, review the affected declarations
   without requiring unrelated metadata backfilling. A config that only
   changes the harness is a run preset and gets no manifest; one that changes
-  the rows, prompt wording, scoring or environment tools, or runs the same
-  harness under other limits, gets its own. A harness's own system prompt,
-  built-in tools, run budget and prompt placement count as the harness. A
+  the rows, prompt wording, scoring, environment tools or a limit the
+  benchmark sets (a turn or time budget, or a tool cap) gets its own. A
+  harness's own system prompt, built-in tools and prompt placement count as
+  the harness, and so does its run budget where the benchmark sets none. A
   `*_legacy_agent` config gets no new manifest. A preset's agent is added to a declared
   `allowed_agents` only with a representative rollout that shows the pairing
   works, as the
