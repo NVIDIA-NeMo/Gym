@@ -2273,14 +2273,23 @@ class TestAgentSelector:
         assert agent.sandbox_config.image == "ubuntu:24.04"
         assert agent.resources_server.name == "gpqa_mcqa_resources_server"
 
-    def test_env_yaml_block_for_the_benchmarks_own_agent_still_tunes_it_under_a_selection(
-        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("selection", "max_steps"),
+        [
+            # `--agent-type` loads the agent's shipped config in place of the benchmark's agent, settings included.
+            (["--agent-type", "simple_agent"], None),
+            # The plain name keeps a benchmark that already runs the agent, with the setting env.yaml gives it.
+            (["--agent", "simple_agent"], 7),
+        ],
+    )
+    def test_env_yaml_block_for_the_benchmarks_own_agent_does_not_collide_with_a_selection_of_its_type(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, selection: list[str], max_steps: int | None
     ) -> None:
         """Composition reuses the instance's name when the selected agent is the benchmark's own type; an
         env.yaml block for that instance is a setting of the benchmark, not an override held for composition."""
         dotenv = tmp_path / "env.yaml"
         dotenv.write_text("gpqa_mcqa_simple_agent:\n  responses_api_agents:\n    simple_agent:\n      max_steps: 7\n")
-        argv = ["eval", "run", "--benchmark", "gpqa", "--agent-type", "simple_agent", "--model-type", "vllm_model"]
+        argv = ["eval", "run", "--benchmark", "gpqa", *selection, "--model-type", "vllm_model"]
         _, hydra_overrides = _dispatch_for(monkeypatch, argv)
         monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
         resolved = gc.GlobalConfigDictParser().parse(
@@ -2298,6 +2307,49 @@ class TestAgentSelector:
         )
         agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
         assert agents == {"gpqa_mcqa_simple_agent": "simple_agent"}
+        assert resolved.gpqa_mcqa_simple_agent.responses_api_agents.simple_agent.get("max_steps") == max_steps
+
+    def test_agent_naming_the_workloads_type_is_refused_when_a_loaded_config_composes_another_agent(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The benchmark's agent is a Simple Agent, but a config the run loads composes another agent in its
+        place, so the workload no longer runs the named type and the name is not a no-op."""
+        template = "responses_api_agents/non_executing_simple_agent/configs/non_executing_simple_agent.yaml"
+        argv = ["env", "validate", "--benchmark", "aime24", "--model-type", "vllm_model", "--config", template]
+        composed = self._resolve(monkeypatch, *argv)
+        agents = {agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(composed)}
+        assert agents == {"non_executing_simple_agent"}
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv, "--agent", "simple_agent")
+        assert "2 agent instances leave their 'resources_server' unset" in str(error.value)
+        # Without the other config, the plain name keeps the benchmark's own Simple Agent.
+        kept = self._resolve(monkeypatch, *argv[:-2], "--agent", "simple_agent")
+        assert {agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(kept)} == {"simple_agent"}
+
+    @pytest.mark.parametrize(
+        ("override", "expected"),
+        [
+            ([], "gpqa_mcqa_simple_agent"),
+            (["++agent_name=some_other_instance"], "some_other_instance"),
+            (["++agent_name=null"], None),
+        ],
+    )
+    def test_agent_naming_an_instance_leaves_an_explicit_agent_name_as_given(
+        self, monkeypatch: MonkeyPatch, override: list[str], expected: str | None
+    ) -> None:
+        """A wrapper that appends its own routing override to a command with a default `--agent` keeps it."""
+        argv = [
+            "eval",
+            "run",
+            "--benchmark",
+            "gpqa",
+            "--model-type",
+            "vllm_model",
+            "--agent",
+            "gpqa_mcqa_simple_agent",
+        ]
+        resolved = self._resolve(monkeypatch, *argv, *override)
+        assert resolved.get("agent_name") == expected
 
     def test_agent_type_warning_names_the_selection_that_loads_the_same_config(self, monkeypatch: MonkeyPatch) -> None:
         """`--agent NAME` keeps a workload that already runs NAME, so it is not the same selection."""

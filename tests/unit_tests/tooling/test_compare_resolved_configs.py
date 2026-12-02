@@ -69,14 +69,31 @@ def test_a_config_that_does_not_resolve_is_recorded_with_its_error(compare, monk
     assert "defines no other agent instance to rehost it on" in record["message"]
 
 
-def test_normalize_leaves_out_ports_and_the_checkout_path(compare) -> None:
+def test_normalize_leaves_out_the_checkout_path_and_keeps_ports(compare) -> None:
     node = {"port": 18866, "host": "127.0.0.1", "paths": ["/checkout/benchmarks/x.yaml"], "limit": 18866}
     assert compare.normalize(node, "/checkout") == {
-        "port": "<port>",
+        "port": 18866,
         "host": "127.0.0.1",
         "paths": ["<root>/benchmarks/x.yaml"],
         "limit": 18866,
     }
+
+
+def test_a_port_a_config_writes_is_part_of_the_comparison(
+    compare, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A resolution is offline, so its generated ports are one placeholder; a port that differs is authored."""
+
+    def dump(name: str, port: int) -> Path:
+        record = {"resolved": {"server": {"images": {"calendar": {"port": port}}}}}
+        path = tmp_path / name
+        path.write_text(json.dumps({"x.yaml": compare.normalize(record, "/checkout")}))
+        return path
+
+    same = compare.diff(dump("a.json", 8003), dump("b.json", 8003))
+    changed = compare.diff(dump("a.json", 8003), dump("c.json", 9999))
+    capsys.readouterr()
+    assert (same, changed) == (0, 1)
 
 
 def test_differences_name_each_kind_of_change(compare) -> None:

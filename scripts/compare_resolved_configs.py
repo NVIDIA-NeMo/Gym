@@ -34,7 +34,6 @@ import contextlib
 import io
 import json
 import logging
-import re
 import sys
 import warnings
 from pathlib import Path
@@ -56,8 +55,6 @@ RUN_VALUES = {
     "policy_api_key": "unused",
     "policy_model_name": "policy-model",
 }
-# Each parse picks free ports, so they differ between any two runs.
-_PORT = re.compile(r"^\d{4,5}$")
 
 
 def config_paths(root: Path) -> list[str]:
@@ -66,12 +63,13 @@ def config_paths(root: Path) -> list[str]:
 
 
 def normalize(node: object, root: str) -> object:
-    """Drop what differs between two resolutions of one config by one checkout: ports and the checkout's path."""
+    """Drop what differs between two resolutions of one config by two checkouts: the checkout's path.
+
+    Ports stay: an offline resolution gives every generated port the same placeholder, so a port that differs
+    is one a config wrote.
+    """
     if isinstance(node, dict):
-        return {
-            key: "<port>" if key == "port" and _PORT.match(str(value)) else normalize(value, root)
-            for key, value in node.items()
-        }
+        return {key: normalize(value, root) for key, value in node.items()}
     if isinstance(node, list):
         return [normalize(value, root) for value in node]
     if isinstance(node, str):

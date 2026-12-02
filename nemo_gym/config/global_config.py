@@ -1549,7 +1549,14 @@ the check."""
         in_configs = {name for extra_config in extra_configs for name in extra_config}
         bound = [instance for instance in bound if instance.name in in_configs]
         names = sorted({instance.name for instance in bound} | self._composed_instance_names(merged))
-        return names, {instance.agent_type for instance in bound}
+        # An unbound agent the config files load is put in place of the bound ones, so its type is the one
+        # the workload runs.
+        composed_types = {
+            instance.agent_type
+            for instance in self._agent_instances(merged)
+            if instance.name in in_configs and self._is_unbound_agent(instance.server_config)
+        }
+        return names, composed_types or {instance.agent_type for instance in bound}
 
     def _config_for_named_agent(
         self, name: str, config_path: str, workload_agent_types: set[str]
@@ -2409,7 +2416,8 @@ Pass each config with --config (it builds the list for you), e.g.:
             if named_agent in loaded_instances:
                 # The workload's own instance: the one to collect from. A command that only starts the servers
                 # has nothing to select, and starts the workload as its configs wrote it.
-                if not named_agent_only_selects:
+                # An `agent_name` the command line also gives is the more specific choice, null included.
+                if not named_agent_only_selects and "agent_name" not in cli_global_config_dict:
                     cli_global_config_dict["agent_name"] = named_agent
             elif named_agent_config_path is not None:
                 # Selected as `--agent-type` selects it: loaded after the other configs and checked below. The
@@ -2432,7 +2440,7 @@ Pass each config with --config (it builds the list for you), e.g.:
             else:
                 # Neither: kept as the instance name it was before this flag could select an agent, so a run that
                 # does not route by agent name resolves as it did. `unknown_agent_name_advice` reports it.
-                cli_global_config_dict["agent_name"] = named_agent
+                cli_global_config_dict.setdefault("agent_name", named_agent)
 
         if selected_sandbox_config_path:
             # The selected provider becomes the only provider of the blocks of the same name that this run
