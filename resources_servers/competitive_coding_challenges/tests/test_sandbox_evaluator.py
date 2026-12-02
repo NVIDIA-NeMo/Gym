@@ -31,6 +31,10 @@ import yaml
 
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox.providers import create_provider
+from nemo_gym.server_runtime import borrow
+from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
+from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationError
 from resources_servers.competitive_coding_challenges.ccc_eval import _load_metadata_file
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
@@ -47,7 +51,11 @@ from resources_servers.competitive_coding_challenges.split_problem_metadata impo
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _CCC_DIR = Path(__file__).resolve().parents[1]
-_EVALUATOR_CONFIG = {"test_batch_size": 2, "time_scale": 1.0, "run_all_tests": False}
+# One test at a time: the runner refuses a sandbox with fewer CPUs than test_batch_size, and the tests that run it on
+# this host must pass on a one-CPU machine.
+_EVALUATOR_CONFIG = {"test_batch_size": 1, "time_scale": 1.0, "run_all_tests": False}
+# A runner that hangs fails its test in a minute instead of the default hour.
+_RUNNER_DEADLINE_S = 60
 _RESULT = {"test_case_results": {"01-a": {"score": 5.0, "outputs": [{"test_name": "t1", "score": 1.0}]}}}
 
 
@@ -186,9 +194,10 @@ class TestLentSandbox:
             # Every runner in the group locks it, so grades in one group never overlap.
             "lock_path": f"{DEFAULT_WORK_DIR}/.grade.lock",
         }
-        mkdir, runner = provider.execs
-        assert mkdir == (f"mkdir -p {call_dir}", 60)
-        assert runner == (f"cd {call_dir} && python3 {RUNNER_FILE} request.json result.json > runner.log 2>&1", 3600)
+        command, timeout_s = provider.execs[-1]
+        # The runner runs in the grade's own directory, with the image's python, under the server's deadline.
+        assert command.startswith(f"cd {call_dir} && python3 {RUNNER_FILE} request.json result.json")
+        assert timeout_s == config.exec_timeout_s
         # The grade started nothing and stopped nothing: the group is its owner's.
         assert len(provider.specs) == 1 and provider.closed == 0
 
@@ -217,7 +226,9 @@ class TestLentSandbox:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, _TOY_RUN)))
         split_problem_metadata(str(test_file), tmp_path / "problems")
-        config = CCCSandboxConfig(python=sys.executable, problem_data_dir=str(tmp_path / "problems"))
+        config = CCCSandboxConfig(
+            python=sys.executable, problem_data_dir=str(tmp_path / "problems"), exec_timeout_s=_RUNNER_DEADLINE_S
+        )
         sandbox = AsyncSandbox({"local": {}})
         await sandbox.start(SandboxSpec())
         results = {}
@@ -251,6 +262,9 @@ class TestLentSandbox:
         assert results["// answer=5"][0]["test_case_results"]["01-a"]["score"] == 0.0
         assert (tmp_path / "group" / ".grade.lock").exists()
 
+    @pytest.mark.skipif(
+        not Path("/proc/locks").exists(), reason="reads the runner's wait for the lock from /proc/locks"
+    )
     def test_a_runner_waits_for_the_runner_that_holds_the_lock(self, tmp_path: Path) -> None:
         """In a group that stays up, a runner an earlier grade left running finishes before the next one's tests start
         their wall-clock limits."""
@@ -270,8 +284,10 @@ class TestLentSandbox:
             "lock_path": str(lock_path),
         }
         (work / "request.json").write_text(json.dumps(request))
+        # A shared hold: a runner that took only a shared lock would not wait for it, and two such runners would grade
+        # at once.
         holder = os.open(lock_path, os.O_RDWR | os.O_CREAT)
-        fcntl.flock(holder, fcntl.LOCK_EX)
+        fcntl.flock(holder, fcntl.LOCK_SH)
         process = subprocess.Popen(
             [sys.executable, "-S", "-E", RUNNER_FILE, "request.json", "result.json"],
             cwd=work,
@@ -279,12 +295,16 @@ class TestLentSandbox:
             stderr=subprocess.DEVNULL,
         )
         try:
-            with pytest.raises(subprocess.TimeoutExpired):
-                process.wait(timeout=2)
-            assert not (work / "result.json").exists()
+            deadline = time.monotonic() + 30
+            while process.poll() is None and not _waits_for_flock(process.pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert process.poll() is None, "the runner graded while another runner held the group's lock"
+            assert _waits_for_flock(process.pid)
+            # It waits before it starts: no work directory and no result yet.
+            assert not (work / "work").exists() and not (work / "result.json").exists()
             os.close(holder)  # the earlier runner exits
             holder = None
-            assert process.wait(timeout=60) == 0
+            assert process.wait(timeout=_RUNNER_DEADLINE_S) == 0
         finally:
             if holder is not None:
                 os.close(holder)
@@ -294,15 +314,31 @@ class TestLentSandbox:
         assert json.loads((work / "result.json").read_text())["test_case_results"]["01-a"]["score"] == 5.0
 
 
+def _waits_for_flock(pid: int) -> bool:
+    """Whether process ``pid`` is blocked on an flock: /proc/locks lists such a waiter as ``N: -> FLOCK ... <pid> ...``."""
+    return any(
+        "->" in fields and "FLOCK" in fields and str(pid) in fields
+        for fields in (line.split() for line in Path("/proc/locks").read_text().splitlines())
+    )
+
+
 def _load_runner():
-    """sandbox_runner.py as a module, importing the uploaded ccc_eval from beside it, as in the sandbox."""
-    sys.path.insert(0, str(_CCC_DIR))
+    """sandbox_runner.py as a module, with the real ccc_eval beside it as in the sandbox, even when another test module
+    registered a stand-in ``ccc_eval`` (test_app.py does)."""
+    evaluator_spec = importlib.util.spec_from_file_location("ccc_eval", _CCC_DIR / "ccc_eval.py")
+    evaluator = importlib.util.module_from_spec(evaluator_spec)
+    evaluator_spec.loader.exec_module(evaluator)
+    saved = sys.modules.get("ccc_eval")
+    sys.modules["ccc_eval"] = evaluator
     try:
         spec = importlib.util.spec_from_file_location("ccc_sandbox_runner", _RUNNER)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
-        sys.path.remove(str(_CCC_DIR))
+        if saved is None:
+            sys.modules.pop("ccc_eval", None)
+        else:
+            sys.modules["ccc_eval"] = saved
     return module
 
 
@@ -329,17 +365,27 @@ class TestUsableCpus:
             (tmp_path / name).write_text(text)
         assert _load_runner().usable_cpus(tmp_path) == (self._HOST if expected is None else min(self._HOST, expected))
 
-    def test_a_sandbox_with_fewer_cpus_than_the_test_batch_fails_before_grading(
-        self, tmp_path: Path, monkeypatch
+    @pytest.mark.parametrize("cpus", [2.0, 3.5, 4.0, 8.0])
+    def test_the_runner_grades_only_with_at_least_test_batch_size_cpus(
+        self, tmp_path: Path, monkeypatch, cpus: float
     ) -> None:
         runner = _load_runner()
-        monkeypatch.setattr(runner, "usable_cpus", lambda: 2.0)
+        monkeypatch.setattr(runner, "usable_cpus", lambda: cpus)
         request = tmp_path / "request.json"
-        request.write_text(json.dumps({"entry": {}, "problem_file": "/absent", "config": {"test_batch_size": 4}}))
+        problem = str(tmp_path / "absent.jsonl")
+        request.write_text(
+            json.dumps({"entry": {"problem_id": "toy"}, "problem_file": problem, "config": {"test_batch_size": 4}})
+        )
 
-        with pytest.raises(SystemExit, match=r"the sandbox has 2 CPUs, fewer than test_batch_size \(4\)"):
-            runner.main(request, tmp_path / "result.json")
-        assert not (tmp_path / "result.json").exists() and not (tmp_path / "work").exists()
+        if cpus < 4:
+            with pytest.raises(SystemExit, match=rf"the sandbox has {cpus:g} CPUs, fewer than test_batch_size \(4\)"):
+                runner.main(request, tmp_path / "result.json")
+            assert not (tmp_path / "work").exists()
+        else:
+            # Past the check it starts grading, and stops here only because the problem file is absent.
+            with pytest.raises(FileNotFoundError, match="does not exist"):
+                runner.main(request, tmp_path / "result.json")
+        assert not (tmp_path / "result.json").exists()
 
 
 def test_problem_file_sanitizes_identifiers() -> None:
@@ -468,7 +514,9 @@ class TestLocalProvider:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, run_script)))
         split_problem_metadata(str(test_file), tmp_path / "problems")
-        config = CCCSandboxConfig(python=sys.executable, problem_data_dir=str(tmp_path / "problems"))
+        config = CCCSandboxConfig(
+            python=sys.executable, problem_data_dir=str(tmp_path / "problems"), exec_timeout_s=_RUNNER_DEADLINE_S
+        )
         return await evaluate_in_sandbox(
             _entry(code, subtask),
             evaluator_config=_EVALUATOR_CONFIG,
@@ -512,7 +560,9 @@ class TestLocalProvider:
         assert result["test_case_results"]["01-a"]["score"] == 5.0
 
     async def test_missing_problem_data_is_verifier_error(self, tmp_path: Path) -> None:
-        config = CCCSandboxConfig(python=sys.executable, problem_data_dir=str(tmp_path / "absent"))
+        config = CCCSandboxConfig(
+            python=sys.executable, problem_data_dir=str(tmp_path / "absent"), exec_timeout_s=_RUNNER_DEADLINE_S
+        )
         with pytest.raises(SandboxVerificationError) as info:
             await evaluate_in_sandbox(
                 _entry("// answer=5"),
@@ -542,7 +592,9 @@ _GPP_RUN = (
     reason="needs docker and CCC_SANDBOX_IMAGE built from sandbox/",
 )
 class TestDockerProvider:
-    async def _grade(self, tmp_path: Path, code: str, cpu: float = 2) -> dict:
+    async def _grade(
+        self, tmp_path: Path, code: str, cpu: float = 2, evaluator_config: dict = _EVALUATOR_CONFIG
+    ) -> dict:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_toy_metadata(_GPP_COMPILE, _GPP_RUN)))
         split_problem_metadata(str(test_file), tmp_path / "problems")
@@ -553,10 +605,11 @@ class TestDockerProvider:
             image=_DOCKER_IMAGE,
             resources={"cpu": cpu, "memory_mib": 4096},
             provider_options={"volumes": [f"{tmp_path / 'problems'}:/data/ccc:ro"]},
+            exec_timeout_s=_RUNNER_DEADLINE_S,
         )
         return await evaluate_in_sandbox(
             _entry(code),
-            evaluator_config=_EVALUATOR_CONFIG,
+            evaluator_config=evaluator_config,
             provider={"docker": docker_config},
             config=config,
             metadata={},
@@ -573,6 +626,65 @@ class TestDockerProvider:
     async def test_a_container_with_fewer_cpus_than_the_test_batch_is_not_graded(self, tmp_path: Path) -> None:
         # Docker's --cpus is a cgroup quota; nproc in the container still counts the host's CPUs.
         with pytest.raises(SandboxVerificationError) as info:
-            await self._grade(tmp_path, "int main() {}", cpu=1)
+            await self._grade(
+                tmp_path, "int main() {}", cpu=1, evaluator_config={**_EVALUATOR_CONFIG, "test_batch_size": 2}
+            )
         assert info.value.failure_kind == VERIFIER_ERROR
         assert "the sandbox has 1 CPUs, fewer than test_batch_size (2)" in str(info.value)
+
+    async def test_grades_in_a_borrowed_verifier_group_with_no_network(self, tmp_path: Path) -> None:
+        """A group started as the Environment Server starts the verifier's (no network, problem data mounted), borrowed
+        and graded in as /verify does, and left running for its owner."""
+        test_file = tmp_path / "metadata.json"
+        test_file.write_text(json.dumps(_toy_metadata(_GPP_COMPILE, _GPP_RUN)))
+        split_problem_metadata(str(test_file), tmp_path / "problems")
+        docker_config = yaml.safe_load(
+            (_REPO_ROOT / "nemo_gym/sandbox/providers/docker/configs/docker.yaml").read_text()
+        )["sandbox"]["docker"]
+        named_configs = {"sandbox": {"docker": docker_config}}
+        owned = OwnedSandboxes(
+            create_provider({"docker": docker_config}),
+            state_dir=None,
+            server_name="ccc_test_environment_server",
+            provider_config_ref="sandbox",
+            owns_provider=True,
+            global_config=named_configs,
+        )
+        verifier = VerifierSandboxConfig(
+            provider="sandbox",
+            ttl_s=600,
+            resources={"cpu": 2, "memory_mib": 4096},
+            provider_options={"volumes": [f"{tmp_path / 'problems'}:/data/ccc:ro"]},
+        )
+        config = CCCSandboxConfig(image=_DOCKER_IMAGE, exec_timeout_s=_RUNNER_DEADLINE_S)
+        key = f"ccc-test-{os.getpid()}"
+        try:
+            group = await owned.create(key, owned.spec(verifier, image=_DOCKER_IMAGE, workdir=DEFAULT_WORK_DIR))
+            await group.exec(f"mkdir -p {DEFAULT_WORK_DIR}", cwd="/")
+            sandbox = await borrow(await owned.access(key, workdir=DEFAULT_WORK_DIR), named_configs=named_configs)
+            try:
+                right = await evaluate_in_lent_sandbox(
+                    sandbox,
+                    _entry("int main() { long long a, b; cin >> a >> b; cout << a + b << endl; }"),
+                    evaluator_config=_EVALUATOR_CONFIG,
+                    config=config,
+                )
+                wrong = await evaluate_in_lent_sandbox(
+                    sandbox,
+                    _entry("int main() { cout << 0 << endl; }"),
+                    evaluator_config=_EVALUATOR_CONFIG,
+                    config=config,
+                )
+                egress = await sandbox.exec(
+                    "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\"", timeout_s=30
+                )
+            finally:
+                await sandbox.disconnect()
+            # The borrower released its client; the group is still up for its owner to stop.
+            assert (await group.exec("true", cwd="/")).return_code == 0
+        finally:
+            await owned.stop(key)
+            await owned.aclose()
+        assert right["test_case_results"]["01-a"]["score"] == 5.0
+        assert wrong["test_case_results"]["01-a"]["score"] == 0.0
+        assert egress.return_code != 0

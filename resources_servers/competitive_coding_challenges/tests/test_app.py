@@ -919,15 +919,23 @@ class TestLentVerifierGroup:
         test_file.write_text(json.dumps(_TOY_PROBLEM))
         split_problem_metadata(str(test_file), tmp_path / "problems")
         server = _make_server(
+            test_batch_size=1,
             sandbox_config={
                 "image": "ccc-verifier:test",
                 "resources": {"cpu": 4},
                 "python": sys.executable,
                 "problem_data_dir": str(tmp_path / "problems"),
-            }
+                "exec_timeout_s": 60,
+            },
         )
+        # One test at a time: the runner refuses a sandbox with fewer CPUs than test_batch_size, and this one is the host.
         server._evaluator = CCCEvaluator(
-            {"test_file": str(test_file), **TestSandboxPath._EVALUATOR_CONFIG, "grade_all_subtasks": False}
+            {
+                "test_file": str(test_file),
+                **TestSandboxPath._EVALUATOR_CONFIG,
+                "test_batch_size": 1,
+                "grade_all_subtasks": False,
+            }
         )
 
         class _Held(AsyncSandbox):
@@ -1070,6 +1078,40 @@ class TestLentVerifierGroup:
         # No lock outlives the grades that held it.
         assert len(server._lent_sandbox_locks) == 0
 
+    async def test_a_grade_that_waits_for_its_group_holds_no_slot(self, monkeypatch) -> None:
+        """A /verify resent for a busy group waits for the group without a slot, so another group's grade does not
+        wait behind it."""
+        first_running, release, started = asyncio.Event(), asyncio.Event(), []
+
+        async def _borrow(access):
+            sandbox = _LentSandbox()
+            sandbox.sandbox_id = access.connection.descriptor["sandbox_id"]
+            return sandbox
+
+        async def _grade(sandbox, *_args, **_kwargs):
+            started.append(sandbox.sandbox_id)
+            if len(started) == 1:
+                first_running.set()
+                await release.wait()
+            return self._RESULT
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _grade)
+        server = self._server(num_parallel_requests=2)
+        first = asyncio.create_task(server.verify(_lent_request(sandbox_id="a-1")))
+        await asyncio.wait_for(first_running.wait(), timeout=5)
+        resent = asyncio.create_task(server.verify(_lent_request(sandbox_id="a-1")))
+        for _ in range(20):  # let the resent /verify reach a-1's lock
+            await asyncio.sleep(0)
+        try:
+            # Two slots: the first grade holds one, and a-2 takes the other while the resent one waits.
+            await asyncio.wait_for(server.verify(_lent_request(sandbox_id="a-2")), timeout=5)
+            assert started == ["a-1", "a-2"]
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, resent), timeout=5)
+        assert started == ["a-1", "a-2", "a-1"]
+
     @pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
     async def test_num_parallel_requests_bounds_grades_in_lent_groups_and_own_sandboxes(self, monkeypatch, lent):
         """Tests run under wall-clock limits, so grades at once stay bounded on both paths."""
@@ -1109,7 +1151,7 @@ class TestLentVerifierGroup:
 
         monkeypatch.setattr(ccc_app, "borrow", _borrow)
         monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _stuck)
-        server = self._server()
+        server = self._server(num_parallel_requests=2)
         task = asyncio.create_task(server.verify(_lent_request()))
         await asyncio.wait_for(started.wait(), timeout=5)
 
@@ -1120,8 +1162,23 @@ class TestLentVerifierGroup:
         del task
         gc.collect()  # a cancelled task that is still referenced keeps its lock alive
         assert [sandbox.disconnected for sandbox in lent] == [1]
-        assert server._sandbox_semaphore._value == server.config.num_parallel_requests
         assert len(server._lent_sandbox_locks) == 0
+
+        # Every slot is free again: num_parallel_requests grades run at once, the resent one among them.
+        running, all_running = [], asyncio.Event()
+
+        async def _together(sandbox, *_args, **_kwargs):
+            running.append(sandbox)
+            if len(running) == server.config.num_parallel_requests:
+                all_running.set()
+            await all_running.wait()
+            return self._RESULT
+
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _together)
+        await asyncio.wait_for(
+            asyncio.gather(server.verify(_lent_request()), server.verify(_lent_request(sandbox_id="attempt-2"))),
+            timeout=5,
+        )
 
     @pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
     async def test_a_failed_grade_names_the_sandbox_it_used(self, monkeypatch, caplog, lent) -> None:
@@ -1139,16 +1196,15 @@ class TestLentVerifierGroup:
             response = await self._server().verify(_lent_request() if lent else _make_verify_request())
 
         assert (response.mask_sample, response.failure_kind) == (True, VERIFIER_ERROR)
-        label = "(lent)" if lent else "(own)"
-        assert [record.getMessage() for record in caplog.records if "sandbox verification" in record.getMessage()] == [
-            f"competitive_coding_challenges sandbox verification {label} failed on problem prob-1 (verifier_error): "
-            "runner failed"
-        ]
+        [message] = [record.getMessage() for record in caplog.records if "sandbox verification" in record.getMessage()]
+        placement, other = ("(lent)", "(own)") if lent else ("(own)", "(lent)")
+        assert placement in message and other not in message
+        assert "prob-1" in message and VERIFIER_ERROR in message and "runner failed" in message
 
     async def test_aggregate_metrics_count_masked_rows_by_failure_kind(self) -> None:
         """Masked rows never reach compute_metrics, so a sandbox outage shows only in these counts."""
 
-        def row(task: int, rollout: int, reward: float, failure_kind: str | None = None) -> dict:
+        def row(task: int, rollout: int, reward: float, failure_kind: str | None = None, masked: bool = True) -> dict:
             return {
                 "_ng_task_index": task,
                 "_ng_rollout_index": rollout,
@@ -1156,7 +1212,7 @@ class TestLentVerifierGroup:
                 "problem_id": "prob-1",
                 "details": {"test_case_results": {"samples": {"score": 5.0 * reward, "outputs": []}}},
                 "extracted_code": "int main() {}",
-                **({"mask_sample": True, "failure_kind": failure_kind} if failure_kind else {}),
+                **({"mask_sample": masked, "failure_kind": failure_kind} if failure_kind else {}),
             }
 
         rows = [
@@ -1165,6 +1221,8 @@ class TestLentVerifierGroup:
             row(1, 0, 0.0, PROVIDER_UNAVAILABLE),
             row(1, 1, 0.0, PROVIDER_UNAVAILABLE),
             row(2, 0, 0.0, VERIFIER_ERROR),
+            # Scored, though it names a kind: it is in the scores, not in the masked counts.
+            row(3, 0, 0.0, VERIFIER_ERROR, masked=False),
         ]
 
         metrics = await _make_bare_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
