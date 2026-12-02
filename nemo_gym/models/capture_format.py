@@ -44,6 +44,7 @@ import orjson
 from nemo_gym.utils.data_url_blobs import (  # noqa: F401  (BLOB_DIR_NAME, BLOB_MIN_CHARS: this module's interface)
     BLOB_DIR_NAME,
     BLOB_MIN_CHARS,
+    DATA_URL_PATTERN,
     SHA256_HEX_PATTERN,
     extract_data_urls,
     fsync_directory,
@@ -442,34 +443,70 @@ def _step(value: Any, step: Any) -> Any:
     raise CaptureDecodeError(f"blob path step {step!r} does not resolve")
 
 
-# The request fields a conversation's opening is read from: its instructions or system prompt, or else the first
-# item of its history.
+# The request fields a conversation's opening is read from, in order: its instructions or system prompt when set,
+# or else the first item of its history (``messages`` before ``input``).
 OPENING_FIELDS = ("instructions", "system", *HISTORY_KEYS)
+# The field a reader of openings (``CaptureOpeningReader``) leaves in each exchange's request.
+OPENING_KEY = "opening_key"
+
+
+def opening_key(request: Any) -> str | None:
+    """A key for how a request's conversation opens: two calls continue one conversation only if their keys are equal.
+
+    The opening is the request's ``instructions`` or ``system`` prompt when set, or else the first item of its
+    history (``messages``, else ``input``). Large ``data:`` URLs count by their SHA-256, the name of the blob the delta
+    format stores them in, so an image inline and the same image in a blob give one key. None when there is no
+    opening.
+    """
+    if not isinstance(request, dict):
+        return None
+    for name in ("instructions", "system"):
+        if request.get(name):
+            return _value_key(request[name])
+    items = request.get("messages", request.get("input"))
+    if isinstance(items, list):
+        return _value_key(items[0]) if items else None
+    return _value_key(items) if items else None
+
+
+def _value_key(value: Any) -> str:
+    return hashlib.blake2b(orjson.dumps(_media_as_digests(value), default=str), digest_size=_DIGEST_SIZE).hexdigest()
+
+
+def _media_as_digests(value: Any) -> Any:
+    """``value`` with each data URL a delta line would store as a blob replaced by ``sha256:<digest>``."""
+    if isinstance(value, str):
+        if len(value) >= BLOB_MIN_CHARS and DATA_URL_PATTERN.match(value):
+            return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+        return value
+    if isinstance(value, dict):
+        return {name: _media_as_digests(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_media_as_digests(item) for item in value]
+    return value
 
 
 class CaptureOpeningReader:
-    """Reads how each line's conversation opens, line by line in file order, without rebuilding any history.
+    """Reads the ``opening_key`` of each line's request, line by line in file order, without rebuilding any history.
 
-    Each returned exchange's request keeps only its ``OPENING_FIELDS`` as the rebuilt request holds them, each
-    history cut to its first item, and ``request_raw`` is dropped. A delta line takes its opening from the earlier
-    call it extends, so only blobs inside an opening are read, and equal openings are held once: memory grows with
-    the number of calls, not with their histories. A line raises ``CaptureDecodeError`` when its opening cannot be
-    rebuilt; a missing blob outside the opening goes unnoticed. Treat the exchanges as read-only.
+    Each returned exchange's request is ``{OPENING_KEY: key}`` and ``request_raw`` is dropped. A delta line takes the
+    parts of its opening it does not hold from the earlier call it extends. No blob is read: an image in an opening
+    counts by the digest its blob is named by. The reader keeps a few keys per call, so its memory grows with the
+    number of calls, not with what their requests hold. A line raises ``CaptureDecodeError`` when its opening cannot
+    be rebuilt. Treat the exchanges as read-only.
     """
 
-    def __init__(self, blob_dir: Path) -> None:
-        # Reads and keeps the blobs openings hold.
-        self._blob_reader = CaptureReader(blob_dir)
-        # Per call: its request cut to its opening, and the length of each history it held.
-        self._openings: dict[str, tuple[dict[str, Any], dict[str, int]]] = {}
-        self._distinct: dict[bytes, Any] = {}
+    def __init__(self) -> None:
+        # Per call: for each opening field it has, ("value", key) for instructions, system and a history that is not
+        # a list, or ("list", key of the first item, length) for a history list. Keys are None for empty fields.
+        self._fields: dict[str, dict[str, tuple[Any, ...]]] = {}
 
     def decode(self, line: dict[str, Any]) -> dict[str, Any]:
-        """The exchange a parsed line stores, its request cut to its opening."""
+        """The exchange a parsed line stores, its request replaced by ``{OPENING_KEY: key}``."""
         spec = line.pop(CAPTURE_FORMAT_KEY, None)
         line.pop("request_raw", None)
         request = line.get("request")
-        base: tuple[dict[str, Any], dict[str, int]] | None = None
+        base: dict[str, tuple[Any, ...]] | None = None
         key, shared, inherited = None, 0, []
         if spec is not None:
             if not isinstance(spec, dict) or spec.get("version") != DELTA_FORMAT_VERSION:
@@ -482,11 +519,12 @@ class CaptureOpeningReader:
                 key = spec.get("history_key")
                 if not isinstance(request, dict) or key not in HISTORY_KEYS or not isinstance(request.get(key), list):
                     raise CaptureDecodeError("a delta line needs a request with a history field")
-                base = self._openings.get(base_id) if isinstance(base_id, str) else None
+                base = self._fields.get(base_id) if isinstance(base_id, str) else None
                 if base is None:
                     raise CaptureDecodeError(f"base call {base_id!r} is not an earlier readable line of this capture")
                 shared = spec.get("shared_prefix")
-                if type(shared) is not int or not 0 <= shared <= base[1].get(key, -1):
+                held = base.get(key, ())
+                if type(shared) is not int or len(held) != 3 or not 0 <= shared <= held[2]:
                     raise CaptureDecodeError("shared_prefix does not fit the base call's history")
             blobs = spec.get("blobs", [])
             if not isinstance(blobs, list):
@@ -495,53 +533,55 @@ class CaptureOpeningReader:
                 if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], list):
                     raise CaptureDecodeError("malformed blob reference")
                 path, digest = entry
-                if not all(type(step) in (str, int) for step in path):
+                if not all(isinstance(step, str) or type(step) is int for step in path):
                     raise CaptureDecodeError(f"malformed blob path {path!r}")
+                if not isinstance(digest, str) or not SHA256_HEX_PATTERN.fullmatch(digest):
+                    raise CaptureDecodeError(f"malformed blob digest {digest!r}")
                 if _in_opening(path, request, extended=key if shared else None):
-                    _set_path(line, path, self._blob_reader._blob(digest))
+                    # The image counts by the digest its blob is named by, as ``opening_key`` counts it inline.
+                    _set_path(line, path, f"sha256:{digest}")
         if not isinstance(request, dict):
             line["request"] = None
             return line
-        opening: dict[str, Any] = {}
-        lengths: dict[str, int] = {}
+        fields: dict[str, tuple[Any, ...]] = {}
         for name in OPENING_FIELDS:
             if base is not None and name == key:
                 items = request[name]
-                opening[name] = base[0][name] if shared else [self._held_once(item) for item in items[:1]]
-                lengths[name] = shared + len(items)
+                first = base[name][1] if shared else (_value_key(items[0]) if items else None)
+                fields[name] = ("list", first, shared + len(items))
             elif base is not None and name in inherited:
-                if name not in base[0]:
+                if name not in base:
                     raise CaptureDecodeError(f"inherited field {name!r} is not on the base call")
-                opening[name] = base[0][name]
-                if name in base[1]:
-                    lengths[name] = base[1][name]
+                fields[name] = base[name]
             elif name in request:
                 value = request[name]
-                if isinstance(value, list):
-                    opening[name] = [self._held_once(item) for item in value[:1]]
-                    lengths[name] = len(value)
+                if isinstance(value, list) and name in HISTORY_KEYS:
+                    fields[name] = ("list", _value_key(value[0]) if value else None, len(value))
                 else:
-                    opening[name] = self._held_once(value)
+                    fields[name] = ("value", _value_key(value) if value else None)
         model_call_id = line.get("model_call_id")
         if isinstance(model_call_id, str):
-            self._openings[model_call_id] = (opening, lengths)
-        line["request"] = dict(opening)
+            self._fields[model_call_id] = fields
+        line["request"] = {OPENING_KEY: _opening_key_of(fields)}
         return line
 
-    def _held_once(self, value: Any) -> Any:
-        """``value``, or an earlier equal one: calls of one conversation then share their opening."""
-        if not isinstance(value, (dict, list, str)):
-            return value
-        return self._distinct.setdefault(_digest(value), value)
+
+def _opening_key_of(fields: dict[str, tuple[Any, ...]]) -> str | None:
+    """``opening_key`` from the keys of a request's opening fields, in the same order."""
+    for name in ("instructions", "system"):
+        if name in fields and fields[name][1] is not None:
+            return fields[name][1]
+    history = fields.get("messages", fields.get("input"))
+    return history[1] if history is not None else None
 
 
 def _in_opening(path: list[Any], request: Any, *, extended: str | None) -> bool:
-    """Whether a delta line's blob ``path`` lies inside its request's opening.
+    """Whether a delta line's blob ``path`` lies inside the part of its request an opening can be read from.
 
     ``extended`` names the history whose first item the line takes from the call it extends.
     """
     if len(path) < 2 or path[0] != "request" or path[1] not in OPENING_FIELDS or not isinstance(request, dict):
         return False
-    if not isinstance(request.get(path[1]), list):
+    if path[1] not in HISTORY_KEYS or not isinstance(request.get(path[1]), list):
         return True
     return path[1] != extended and len(path) > 2 and type(path[2]) is int and path[2] == 0
