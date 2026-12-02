@@ -1030,14 +1030,16 @@ async def test_verify_grades_in_the_lent_group_with_the_real_runner(server_with_
 
 @pytest.mark.asyncio
 async def test_a_failed_grade_in_the_lent_group_is_retried_there_then_masked(server_with_mocked_dbs, monkeypatch):
-    """Each attempt borrows the lent group again and grades in a new directory of it; nothing runs on this host."""
-    lent, attempts = _LentSandbox(), []
+    """Each attempt borrows the lent group again and grades in a new directory of it, on the database an earlier attempt
+    of the same /verify uploaded there; nothing runs on this host."""
+    lent, attempts, deliveries = _LentSandbox(), [], []
 
     async def _borrow(access):
         return lent
 
     async def _grade(sandbox, **kwargs):
         attempts.append(sandbox)
+        deliveries.append(kwargs["delivered"])
         raise SandboxVerificationError(VERIFIER_ERROR, "runner was killed")
 
     monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
@@ -1050,6 +1052,7 @@ async def test_a_failed_grade_in_the_lent_group_is_retried_there_then_masked(ser
 
     assert attempts == [lent] * (server_with_mocked_dbs.config.inconclusive_verification_retries + 1)
     assert lent.disconnected == len(attempts)
+    assert all(delivery is deliveries[0] for delivery in deliveries)
     assert (resp.reward, resp.mask_sample, resp.evaluation_completed) == (0.0, True, False)
     assert (resp.failure_kind, resp.failure_reason) == (VERIFIER_ERROR, FailureCode.SANDBOX_ERROR)
     assert _observed_verifier_failures(log) == [

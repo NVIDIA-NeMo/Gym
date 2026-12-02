@@ -78,6 +78,7 @@ from resources_servers.bird_sql.eval_utils import (
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
+    LentDelivery,
     SqliteGrade,
     grade_in_fresh_sandbox,
     grade_in_lent_sandbox,
@@ -522,11 +523,13 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         the answer never runs on this server.
         """
         access = body.ng_sandbox_access
+        # The database an attempt uploaded into the lent group, which the next attempts grade on.
+        delivered = LentDelivery()
         attempts = self.config.inconclusive_verification_retries + 1
         for attempt in range(1, attempts + 1):
             try:
                 if access is not None:
-                    return await self._grade_in_lent_sandbox(access, body, db_path, pred_sql)
+                    return await self._grade_in_lent_sandbox(access, body, db_path, pred_sql, delivered)
                 return await grade_in_fresh_sandbox(
                     provider=self._sandbox_provider,
                     config=self._sqlite_sandbox_config,
@@ -552,7 +555,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     raise
 
     async def _grade_in_lent_sandbox(
-        self, access: SandboxAccess, body: BirdSqlVerifyRequest, db_path: Path, pred_sql: str
+        self, access: SandboxAccess, body: BirdSqlVerifyRequest, db_path: Path, pred_sql: str, delivered: LentDelivery
     ) -> SqliteGrade:
         """Borrow the lent verifier group, grade in it, and release the client; the Environment Server stops it.
 
@@ -581,6 +584,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     gold_sql=body.gt_sql,
                     pred_sql=pred_sql,
                     sql_execution_timeout_s=self.config.sql_execution_timeout_s,
+                    delivered=delivered,
                 )
             finally:
                 # A failed release must not replace the grade or the error above it.

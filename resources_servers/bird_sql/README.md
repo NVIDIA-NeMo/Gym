@@ -84,8 +84,11 @@ a query also matched a question whose gold result is empty.
   grades. It does not check the Environment Server's `verifier_sandbox` provider: a group that cannot start fails its
   episode there, as a retryable infrastructure failure, before `/verify` is called.
 - **Failures.** A grade whose sandbox cannot start or be borrowed, take the files, run the runner or report a
-  result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group,
-  which runs one grade at a time, or on a fresh sandbox. If every attempt fails, the row is masked with
+  result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group, on
+  the database copy an earlier attempt of the same `/verify` uploaded there, or on a fresh sandbox. The lent group
+  runs one grade at a time: a runner that an earlier `/verify` left running there (its client went away, or a timed
+  out exec stopped only the client) finishes first, and a lent grade's deadline is twice a fresh one's to leave room
+  for that wait. If every attempt fails, the row is masked with
   `failure_reason: sandbox_error`, `evaluation_completed: false` and `failure_kind` `provider_unavailable` or
   `verifier_error`. Gym leaves masked rows out of every score, so the aggregate metrics count them apart, by
   `failure_reason`: `masked/sandbox_error_count`, beside `coverage/masked_rollouts`. Nothing falls back to running the

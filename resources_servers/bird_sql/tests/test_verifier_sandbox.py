@@ -20,6 +20,7 @@ from nemo_gym.sandbox.testing import FakeSandboxProvider
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
+    LentDelivery,
     SqliteGrade,
     grade_in_fresh_sandbox,
     grade_in_lent_sandbox,
@@ -496,7 +497,9 @@ async def lent_sandbox(provider: ScriptedProvider) -> AsyncSandbox:
     return sandbox
 
 
-async def grade_lent(sandbox: AsyncSandbox, database: Path, **config) -> SqliteGrade:
+async def grade_lent(
+    sandbox: AsyncSandbox, database: Path, delivered: LentDelivery | None = None, **config
+) -> SqliteGrade:
     return await grade_in_lent_sandbox(
         sandbox,
         config=BirdSqlSandboxConfig(**config),
@@ -505,7 +508,28 @@ async def grade_lent(sandbox: AsyncSandbox, database: Path, **config) -> SqliteG
         gold_sql="SELECT x FROM t",
         pred_sql="SELECT 1",
         sql_execution_timeout_s=30.0,
+        delivered=delivered,
     )
+
+
+def requests_in_order(provider: ScriptedProvider) -> list[tuple[str, dict]]:
+    """Each grade's directory and request, in the order they were uploaded."""
+    paths = [target for _source, target in provider.uploads if target.endswith("/request.json")]
+    return [(path.removesuffix("/request.json"), json.loads(provider.texts[path])) for path in paths]
+
+
+class FirstUploadFails(ScriptedProvider):
+    """The first database upload breaks off; later ones go through."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed_once = False
+
+    async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
+        if target_path.endswith(".sqlite") and not self.failed_once:
+            self.failed_once = True
+            raise OSError("connection reset during the upload")
+        await super().upload_file(handle, source_path, target_path)
 
 
 class TestLentSandbox:
@@ -532,7 +556,8 @@ class TestLentSandbox:
             "pred_sql": "SELECT 1",
             "timeout_s": 30.0,
             "memory_limit_mib": 3072,
-            "delete_database": True,
+            # Kept for a retry of the same /verify; the Environment Server stops the group once /verify replies.
+            "delete_database": False,
             "database_bytes": database.stat().st_size,
             "immutable": False,
             # Every runner in the group locks it, so grades in one group never overlap.
@@ -545,7 +570,8 @@ class TestLentSandbox:
         # The group gets the pinned runtime, and the runner runs on it.
         assert runtime.installs == [sandbox]
         assert runner[0].startswith(f"cd {work_dir} && {runtime.python} sandbox_runner.py request.json result.json")
-        assert runner[1]["timeout_s"] == runner_timeout_s(30.0)
+        # Room for one runner an earlier /verify left running in the group, then this one.
+        assert runner[1]["timeout_s"] == 2 * runner_timeout_s(30.0)
         # The thread caps a fresh sandbox of the same resources starts with.
         assert runner[1]["env"] == cpu_cap_env(1)
         # Nothing was started for the grade, and the group is left for its owner to stop.
@@ -564,6 +590,36 @@ class TestLentSandbox:
         # The image's copy may be on a read-only mount.
         assert request["immutable"] is True
         assert database_uploads(provider) == []
+
+    @pytest.mark.asyncio
+    async def test_a_retry_grades_on_the_copy_the_first_attempt_uploaded(self, database):
+        provider = ScriptedProvider(execution=SandboxExecResult(stdout=None, stderr="Killed", return_code=137))
+        sandbox = await lent_sandbox(provider)
+        delivered = LentDelivery()
+
+        for _ in range(2):
+            with pytest.raises(SandboxVerificationError):
+                await grade_lent(sandbox, database, delivered=delivered)
+
+        (first_dir, first), (_second_dir, second) = requests_in_order(provider)
+        assert database_uploads(provider) == [(database, f"{first_dir}/TestDB.sqlite")]
+        assert (first["database"], second["database"]) == ("TestDB.sqlite", f"{first_dir}/TestDB.sqlite")
+        assert first["delete_database"] is second["delete_database"] is False
+
+    @pytest.mark.asyncio
+    async def test_an_upload_that_failed_is_tried_again_by_the_retry(self, database):
+        provider = FirstUploadFails()
+        sandbox = await lent_sandbox(provider)
+        delivered = LentDelivery()
+
+        with pytest.raises(SandboxVerificationError):
+            await grade_lent(sandbox, database, delivered=delivered)
+        assert delivered.database is None
+        assert await grade_lent(sandbox, database, delivered=delivered) == SqliteGrade(match=True, error=None)
+
+        [(_first_dir, _first), (second_dir, second)] = requests_in_order(provider)
+        assert database_uploads(provider) == [(database, f"{second_dir}/TestDB.sqlite")]
+        assert second["database"] == "TestDB.sqlite" and delivered.database == f"{second_dir}/TestDB.sqlite"
 
     @pytest.mark.asyncio
     async def test_a_group_that_has_the_runtime_is_not_given_it_again(self, database, runtime):
@@ -624,8 +680,9 @@ class TestLentSandbox:
             await sandbox.stop()
         assert (grade.match, grade.error) == (expected.match, expected.error)
         assert grade.sqlite_version == sqlite3.sqlite_version
-        # Only the uploaded copy is deleted, and the writing query never reached the original.
-        assert list((tmp_path / "work").glob("*/TestDB.sqlite")) == []
+        # The uploaded copy stays for a retry, and the writing query never reached it or the original.
+        [copy] = (tmp_path / "work").glob("*/TestDB.sqlite")
+        assert sqlite3.connect(str(copy)).execute("SELECT count(*) FROM t").fetchone() == (3,)
         assert sqlite3.connect(str(database)).execute("SELECT count(*) FROM t").fetchone() == (3,)
 
 

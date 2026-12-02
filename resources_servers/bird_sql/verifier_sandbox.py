@@ -74,6 +74,14 @@ class BirdSqlSandboxConfig(SandboxVerificationConfig):
         return self
 
 
+@dataclass
+class LentDelivery:
+    """What one ``/verify`` has put in the lent group: the path of the row's database once an attempt uploaded it, so
+    a retry in the group grades on that copy instead of uploading the database again."""
+
+    database: str | None = None
+
+
 @dataclass(frozen=True)
 class SqliteGrade:
     """The runner's verdict: ``error`` is ``None`` or a tag of ``eval_utils.execute_and_compare``."""
@@ -157,31 +165,41 @@ async def grade_in_lent_sandbox(
     gold_sql: str,
     pred_sql: str,
     sql_execution_timeout_s: float,
+    delivered: LentDelivery | None = None,
 ) -> SqliteGrade:
     """Grade one answer in ``sandbox``, the verifier group an Environment Server lent ``/verify``, and leave it up.
 
-    The runner, request and database go into a new directory under ``config.work_dir``, as in a fresh sandbox, and
-    the runner waits for any earlier runner in the group to exit (``lock_path``), so its query timeouts never share
-    the group's CPU. The group started from the image this server declared, with no network; its CPU and memory are
-    the Environment Server's ``verifier_sandbox.resources``, and its owner stops it.
+    The runner and request go into a new directory under ``config.work_dir``, as in a fresh sandbox, and the database
+    too, unless an earlier attempt of the same ``/verify`` (``delivered``) already uploaded it; that copy is kept for
+    retries, and the Environment Server stops the group once ``/verify`` replies. The runner waits for any earlier
+    runner in the group to exit (``lock_path``), so its query timeouts never share the group's CPU, and its deadline
+    leaves room for one such wait. The group started from the image this server declared, with no network; its CPU
+    and memory are the Environment Server's ``verifier_sandbox.resources``.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files or the database,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
+    delivered = delivered if delivered is not None else LentDelivery()
     request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
     request["lock_path"] = f"{config.work_dir.rstrip('/')}/.grade.lock"
+    # Kept for a retry, which grades on it; the group is stopped once /verify replies.
+    request["delete_database"] = False
+    if deliver_database is not None and delivered.database is not None:
+        request["database"], deliver_database = delivered.database, None
 
     async def setup(held: AsyncSandbox, call_dir: str) -> None:
         await _ensure_runtime(held, config)
         if deliver_database is not None:
             await deliver_database(held, call_dir)
+            delivered.database = f"{call_dir}/{database.name}"
 
     return await run_verification_in_sandbox(
         sandbox,
         files=_RUNNER_SOURCES,
         request=request,
-        exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
+        # Room for one runner that an earlier /verify left running in the group to finish, then this one.
+        exec_timeout_s=2 * runner_timeout_s(sql_execution_timeout_s),
         parse_result=parse_grade,
         work_dir=config.work_dir,
         python=_python(config),
