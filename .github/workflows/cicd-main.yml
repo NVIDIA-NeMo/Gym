@@ -156,7 +156,7 @@ jobs:
 
   # Conformance is published separately as an optional check.
   harness_conformance:
-    name: Harness conformance (non-blocking)
+    name: Harness conformance
     needs: [pre-flight, classify_changes]
     uses: ./.github/workflows/harness-conformance.yml
     permissions:

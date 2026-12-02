@@ -235,7 +235,7 @@ def test_custom_check_is_separate_from_required_ci_and_probe_permissions():
     main = yaml.safe_load((root / ".github/workflows/cicd-main.yml").read_text())["jobs"]
     workflow = yaml.safe_load((root / ".github/workflows/harness-conformance.yml").read_text())
     assert main["harness_conformance"]["needs"] == ["pre-flight", "classify_changes"]
-    assert main["harness_conformance"]["name"] == "Harness conformance (non-blocking)"
+    assert main["harness_conformance"]["name"] == "Harness conformance"
     assert "harness_conformance" in main["Nemo_CICD_Test"]["needs"]
     assert "harness_conformance" not in main["notify-failure"]["needs"]
     assert workflow["permissions"] == {"contents": "read"}

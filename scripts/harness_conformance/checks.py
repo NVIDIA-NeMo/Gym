@@ -25,7 +25,7 @@ from .feedback import failure_details, reproduction
 from .registry import HARNESSES
 
 
-CHECK_NAME = "Harness conformance (non-blocking)"
+CHECK_NAME = "Harness conformance report (advisory)"
 ARTIFACT_PREFIX = "harness-conformance"
 RESULT_FILE = f"probes/{CI_RESULT}"
 JOB_NAMES = {harness: f"{harness} conformance probes" for harness in HARNESSES}

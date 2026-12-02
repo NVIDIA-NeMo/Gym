@@ -150,7 +150,7 @@ adapter tests, then runs the full scenario suite. Setup/test failures and gated
 execution errors fail the job; measured conformance failures remain valid results.
 Download `harness-conformance-<harness>-<run>-<attempt>` for setup/test logs and `probes/`.
 
-The reporter posts **Harness conformance (non-blocking)**, an optional check separate
+The reporter posts **Harness conformance report (advisory)**, an optional check separate
 from `Nemo_CICD_Test`. The required `Nemo_CICD_Test` gate independently checks the
 selected Simple Agent, Hermes and NOOA artifacts. Each must have a passing P0 result
 for the tested revision. Missing or unavailable measurements fail the gate. It passes when all selected harnesses pass the P0 scenario gate,
