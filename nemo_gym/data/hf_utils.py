@@ -18,12 +18,39 @@ from pathlib import Path
 
 import yaml
 from datasets import load_dataset
-from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, hf_hub_download
-from huggingface_hub.errors import RemoteEntryNotFoundError
+from datasets.exceptions import DatasetNotFoundError
+from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, get_token, hf_hub_download
+from huggingface_hub.errors import RemoteEntryNotFoundError, RepositoryNotFoundError
 from huggingface_hub.utils import HfHubHTTPError
 
 from nemo_gym.config.config_types import DownloadJsonlDatasetHuggingFaceConfig, UploadJsonlDatasetHuggingFaceConfig
+from nemo_gym.config.global_config import HF_TOKEN_KEY_NAME
 from nemo_gym.config.server_metadata import visit_resources_server
+
+
+class HuggingFaceDatasetAccessError(PermissionError):
+    """Hugging Face refused access to a dataset repository: it is private, gated, or does not exist."""
+
+
+def hf_dataset_access_error_message(repo_id: str, *, token_used: bool) -> str:
+    """Say why a dataset repository could not be read and how to set `hf_token` for it."""
+    url = f"https://huggingface.co/datasets/{repo_id}"
+    if token_used:
+        cause = f"Could not access dataset {repo_id!r} with the Hugging Face token in use."
+        fix = "Check that the token has read access to it, or set one that does in env.yaml:"
+    else:
+        cause = (
+            f"Could not access dataset {repo_id!r} without a Hugging Face token. "
+            "Public datasets download without one; this one needs one."
+        )
+        fix = "Set a read token (https://huggingface.co/settings/tokens) in env.yaml:"
+    return (
+        f"{cause}\n"
+        f"The repository is private, gated, or does not exist. If it is gated, accept its terms at {url}.\n"
+        f"{fix}\n"
+        f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>\n"
+        "or export HF_TOKEN, or run `hf auth login`."
+    )
 
 
 def create_huggingface_client(token: str) -> HfApi:  # pragma: no cover
@@ -62,6 +89,9 @@ def download_hf_dataset_as_jsonl(
     Download a HF dataset and save as JSONL.
     If `artifact_fpath` is provided, downloads that specific file using `hf_hub_download`.
     Otherwise, uses datasets.load_dataset() to handle structured datasets.
+
+    `hf_token` is optional: public repositories download without one. When Hugging Face refuses access, this raises
+    `HuggingFaceDatasetAccessError` naming `hf_token` and how to set it.
     """
     try:
         # artifact_fpath - download raw jsonl file
@@ -111,6 +141,10 @@ def download_hf_dataset_as_jsonl(
                     split_data.to_json(str(output_file))
                     print(f"[Nemo-Gym] - Downloaded {split_name} split to: {output_file}")
 
+    except (DatasetNotFoundError, RepositoryNotFoundError) as e:
+        raise HuggingFaceDatasetAccessError(
+            hf_dataset_access_error_message(config.repo_id, token_used=bool(config.hf_token or get_token()))
+        ) from e
     except Exception as e:
         print(f"[Nemo-Gym] - Error downloading/converting dataset: {e}")
         raise

@@ -459,7 +459,9 @@ class DownloadJsonlDatasetHuggingFaceConfig(JsonlDatasetHuggingFaceIdentifer, Ba
         description="Exact local file path where the downloaded dataset will be saved. Requires `artifact_fpath` or `split`. Overrides output_dirpath.",
     )
     # Must match `nemo_gym.config.global_config.HF_TOKEN_KEY_NAME`
-    hf_token: Optional[str] = Field(default=None, description="HuggingFace API token for authentication.")
+    hf_token: Optional[str] = Field(
+        default=None, description="HuggingFace API token. Needed only for private or gated repositories."
+    )
     split: Optional[Literal["train", "validation", "test"]] = Field(
         default=None, description="Dataset split to download. Omit to download all available splits."
     )
