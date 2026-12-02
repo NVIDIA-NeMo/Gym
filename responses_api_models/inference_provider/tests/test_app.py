@@ -810,6 +810,11 @@ async def test_responses_note_the_finish_reason_for_the_model_call_record(finish
 
 
 class TestRequestBounds:
+    def test_single_send_limit_reaches_the_provider_client(self):
+        assert _make_server(max_total_http_attempts=1)._client.max_total_http_attempts == 1
+        with pytest.raises(ValueError):
+            _make_server(max_total_http_attempts=2)
+
     def test_the_provider_call_is_unbounded_by_default(self) -> None:
         client = _make_server()._client
 
