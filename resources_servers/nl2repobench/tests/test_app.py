@@ -193,7 +193,9 @@ def test_loopback_model_endpoint_is_rejected(monkeypatch: MonkeyPatch, task_asse
         server._provider_options(phase="agent")
 
 
-@pytest.mark.parametrize(("mode", "enforce"), [("no_internet_preinstalled", False), ("official", True)])
+@pytest.mark.parametrize(
+    ("mode", "enforce"), [("no_internet_preinstalled", False), ("official", True), ("block_target_v2", False)]
+)
 def test_restricted_modes_refuse_a_provider_without_network_policies(
     monkeypatch: MonkeyPatch, task_assets: Path, mode: str, enforce: bool
 ) -> None:
@@ -206,7 +208,8 @@ def test_restricted_modes_refuse_a_provider_without_network_policies(
     )
     server = NL2RepoBenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
-    # Docker ignores network_policy, so the agent would get open egress: the seed is refused instead.
+    # Docker ignores network_policy, so the agent would get open egress (block_target_v2: its domain rules would go
+    # unenforced): the seed is refused instead, before any sandbox starts.
     with pytest.raises(ResourcesSeedRejectedError, match="'docker' cannot apply"):
         server._provider_options(phase="agent")
     assert server._provider_options(phase="verifier") == {}
@@ -490,14 +493,17 @@ def test_upstream_restore_command_deletes_agent_packaging_and_tests_but_keeps_im
     assert not (image_ws / "pkg" / "setup.cfg").exists()
 
 
-def test_by_default_the_agents_root_files_are_kept_as_upstream_grades_them(tmp_path: Path) -> None:
-    """Off by default: an agent's own root conftest.py (agents write one for their tests) is graded as upstream does,
-    so the official reward stays comparable with upstream and with earlier runs."""
+def test_by_default_only_the_agents_root_conftest_is_kept_as_upstream_grades_it(tmp_path: Path) -> None:
+    """By default an agent's own root conftest.py (agents write one for their tests) is graded as upstream does, so the
+    official reward stays comparable; its root pytest.py, sitecustomize.py, usercustomize.py and *.pth, which have no
+    role in verification, are always deleted."""
     image_ws = tmp_path / "workspace"
     image_ws.mkdir()
     agent = tmp_path / "agent"
     agent.mkdir()
     (agent / "conftest.py").write_text("agent fixtures", encoding="utf-8")
+    for name in ("pytest.py", "sitecustomize.py", "usercustomize.py", "evil.pth"):
+        (agent / name).write_text("agent hook", encoding="utf-8")
     tar_path = tmp_path / "workspace.tar.gz"
     subprocess.run(["tar", "czf", str(tar_path), "-C", str(agent), "."], check=True)
 
@@ -508,12 +514,14 @@ def test_by_default_the_agents_root_files_are_kept_as_upstream_grades_them(tmp_p
 
     assert result.returncode == 0, result.stderr
     assert (image_ws / "conftest.py").read_text(encoding="utf-8") == "agent fixtures"
-    assert "-maxdepth 1" not in command
+    for name in ("pytest.py", "sitecustomize.py", "usercustomize.py", "evil.pth"):
+        assert not (image_ws / name).exists(), name
 
 
 def test_upstream_restore_command_deletes_agent_hooks_that_would_run_inside_grading(tmp_path: Path) -> None:
     """With PYTHONPATH=/workspace, a root pytest.py, sitecustomize.py, usercustomize.py, *.pth or conftest.py of the
-    agent would run inside the grading session. They are dropped; nested files and the image's own are untouched."""
+    agent would run inside the grading session. With remove_agent_conftest they are all dropped; nested files and the
+    image's own are untouched."""
     image_ws = tmp_path / "workspace"
     image_ws.mkdir()
     (image_ws / "conftest.py").write_text("real conftest", encoding="utf-8")
@@ -531,7 +539,7 @@ def test_upstream_restore_command_deletes_agent_hooks_that_would_run_inside_grad
         tar_path=str(tar_path),
         workspace=str(image_ws),
         stage=str(tmp_path / "stage"),
-        remove_agent_hook_files=True,
+        remove_agent_conftest=True,
     )
     result = subprocess.run(command, shell=True, capture_output=True, text=True)
 
@@ -1281,7 +1289,8 @@ async def test_a_failed_stop_after_verify_keeps_the_session_for_a_later_close(
 ) -> None:
     server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
     agent_sandbox = server._agent_sessions["test-session"].sandbox
-    agent_sandbox.stop.side_effect = [RuntimeError("provider down"), None]
+    # Stopped after collection, then again as verification ends: both fail.
+    agent_sandbox.stop.side_effect = [RuntimeError("provider down"), RuntimeError("provider down"), None]
     create_sandbox.side_effect = [_grading_sandbox()]
 
     response = await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
@@ -1290,22 +1299,51 @@ async def test_a_failed_stop_after_verify_keeps_the_session_for_a_later_close(
     assert server.has_session_state("test-session")  # kept: the handle is still reachable
     close = ResourcesCloseSessionRequest(resources_session_id="test-session", episode_id=EpisodeId(rollout_id="r"))
     await server.close_resources_session(close)
-    assert agent_sandbox.stop.await_count == 2
+    assert agent_sandbox.stop.await_count == 3
     assert not server.has_session_state("test-session")
 
 
 async def test_a_failed_stop_after_verify_is_retried_at_shutdown(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
     server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
     agent_sandbox = server._agent_sessions["test-session"].sandbox
-    agent_sandbox.stop.side_effect = [RuntimeError("provider down"), None]
+    agent_sandbox.stop.side_effect = [RuntimeError("provider down"), RuntimeError("provider down"), None]
     create_sandbox.side_effect = [_grading_sandbox()]
     await server.verify(request, NL2RepoBenchVerifyRequest.model_validate(_request()))
     assert server.has_session_state("test-session")
 
     await server.shutdown()
 
-    assert agent_sandbox.stop.await_count == 2
+    assert agent_sandbox.stop.await_count == 3
     assert server._agent_sessions == {}
+
+
+async def test_a_repeated_verify_returns_the_first_score_instead_of_a_lost_session(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """A client that lost the first response replays /verify: it gets the same score, and nothing is graded twice."""
+    server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
+    create_sandbox.side_effect = [_grading_sandbox()]
+    body = NL2RepoBenchVerifyRequest.model_validate(_request())
+
+    first = await server.verify(request, body)
+    second = await server.verify(request, body)
+
+    assert first.reward == 1.0 and not getattr(first, "mask_sample", False)
+    assert second == first
+    assert create_sandbox.await_count == 2  # the agent sandbox and one grading sandbox
+
+
+async def test_concurrent_verifies_of_one_session_share_one_grading(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, request, create_sandbox = await _seeded_server(task_assets, monkeypatch)
+    create_sandbox.side_effect = [_grading_sandbox()]
+    body = NL2RepoBenchVerifyRequest.model_validate(_request())
+
+    first, second = await asyncio.gather(server.verify(request, body), server.verify(request, body))
+
+    assert first.reward == 1.0 and second == first
+    assert create_sandbox.await_count == 2
 
 
 async def test_a_close_cannot_interrupt_the_workspace_snapshot(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
