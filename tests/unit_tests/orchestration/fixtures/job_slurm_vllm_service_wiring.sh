@@ -120,6 +120,7 @@ GYM_CMD=(
     '+Qwen3-235B-A22B-Instruct-2507-FP8.responses_api_models.vllm_model.base_url=http://${oc.env:GYM_SERVICE_JUDGE_HOST}:8100/v1'
     +Qwen3-235B-A22B-Instruct-2507-FP8.responses_api_models.vllm_model.model=Qwen3-235B-A22B-Instruct-2507-FP8
     +Qwen3-235B-A22B-Instruct-2507-FP8.responses_api_models.vllm_model.api_key=dummy
+    +extra_grader.responses_api_models.openai_model.entrypoint=app.py
     +extra_grader.responses_api_models.openai_model.openai_base_url=https://grader.example.com/v1
     +extra_grader.responses_api_models.openai_model.openai_model=my-grader
     +extra_grader.responses_api_models.openai_model.openai_api_key=dummy

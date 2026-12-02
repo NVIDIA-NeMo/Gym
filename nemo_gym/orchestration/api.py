@@ -948,26 +948,36 @@ class SubmitConfig(_StrictModel):
                     )
 
         for name, service in self.services.items():
-            if (
-                not isinstance(service, DeclarativeServiceConfig)
-                and service.health_check is not None
-                and service.health_check.start == "after_components"
-                and not service.components(name)
-            ):
-                raise ValueError(f"Service '{name}' sets health_check.start: after_components but has no components.")
+            if isinstance(service, DeclarativeServiceConfig):
+                continue
+            for path, part in walk_components(name, service):
+                if (
+                    part.health_check is not None
+                    and part.health_check.start == "after_components"
+                    and not part.components(path)
+                ):
+                    raise ValueError(
+                        f"Service '{path}' sets health_check.start: after_components but has no components."
+                    )
 
         by_variable: dict[str, str] = {}
         for name, service in self.services.items():
             if isinstance(service, DeclarativeServiceConfig):
                 continue
             for path, _ in walk_components(name, service):
-                first = by_variable.setdefault(bash_var(path), path)
-                if first != path:
+                first = by_variable.get(bash_var(path))
+                if first is not None:
+                    if first == path:
+                        raise ValueError(
+                            f"Component path '{path}' is claimed twice: a top-level service name contains `/` and "
+                            "equals the path of another service's component. Rename the service."
+                        )
                     raise ValueError(
                         f"Components '{first}' and '{path}' both map to the variable name {bash_var(path)} "
                         f"(exported as GYM_SERVICE_{bash_var(path)}_HOST). "
                         "Rename a service so the names differ in letters or digits, not only in `-`, `_` or `/`."
                     )
+                by_variable[bash_var(path)] = path
 
         for service_name, service in self.deployed_services.items():
             if service.placement is None:

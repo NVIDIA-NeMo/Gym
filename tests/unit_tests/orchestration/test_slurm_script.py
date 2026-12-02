@@ -3950,13 +3950,28 @@ def test_a_router_that_starts_after_its_components_waits_for_each_tier_first(tmp
     script = build_sbatch_script(
         config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
     )
-    router_step = script.index("srun", script.index("Wait for policy-decode"))
+    router_step = script.index("# service: policy\n")
     assert script.index("Wait for policy-prefill") < script.index("Wait for policy-decode") < router_step
+    assert "vllm-router" in _step(script, "policy")
     assert "POLICY_PREFILL_PID=" in script[: script.index("Wait for policy-prefill")]
     default = build_sbatch_script(
         _pd_config(tmp_path), "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "jobs" / "b"
     )
     assert default.index("Wait for policy-prefill") > default.index("POLICY_PID=")
+
+
+def test_a_service_named_like_a_component_path_is_refused(tmp_path):
+    services = _pd_services()
+    services["policy/prefill"] = _vllm(8100, "gpu", tensor_parallel_size=4)
+    with pytest.raises(ValueError, match="claimed twice"):
+        _pd_config(tmp_path, services=services)
+
+
+def test_start_after_components_on_a_tier_is_refused(tmp_path):
+    services = _pd_services()
+    services["policy"]["prefill"]["health_check"] = {"start": "after_components"}
+    with pytest.raises(ValueError, match="policy/prefill.*has no components"):
+        _pd_config(tmp_path, services=services)
 
 
 def test_start_after_components_on_a_service_without_components_is_refused(tmp_path):

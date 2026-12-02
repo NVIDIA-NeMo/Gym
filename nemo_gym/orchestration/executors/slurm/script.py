@@ -566,13 +566,22 @@ def _render_gym_exports(config: SubmitConfig, compute: SlurmComputeConfig) -> li
     """
     offsets = _pool_offsets(compute)
     driver_node = _driver_node(config, compute)
+    total_nodes, _ = _node_totals(compute)
     lines = ["# Gym exports: the allocation's nodes, and the host and port of every component."]
     lines += [f'export GYM_NODE_{i}="${{gym_nodes[{i}]}}"' for i in range(_node_totals(compute)[0])]
     for name, service in config.services.items():
         if isinstance(service, DeclarativeServiceConfig):
             continue
         for path, part in walk_components(name, service):
-            node = offsets[part.node_pool][0] if part.node_pool is not None else driver_node
+            if part.node_pool is not None:
+                node = offsets[part.node_pool][0]
+            else:
+                api_node = (
+                    _vllm_api_node(part, compute, driver_node, total_nodes)
+                    if isinstance(part, VllmServiceConfig)
+                    else None
+                )
+                node = driver_node if api_node is None else api_node
             lines.append(f'export {service_host_env_var(path)}="${{gym_nodes[{node}]}}"')
             lines.append(f"export {service_port_env_var(path)}={part.port}")
     if otel_active(config):
@@ -1389,6 +1398,19 @@ def build_sbatch_script(
             for path, part in walk_components(name, service)[:-1]
             if part.health_check
         ]
+        for path, part in walk_components(name, service)[:-1]:
+            if isinstance(part, VllmNodeServiceConfig) and part.server_per_node and part.health_check:
+                start, count = offsets[part.node_pool]
+                waits += [
+                    render_health_check(
+                        f"{component_step_name(path)}-node{i}",
+                        part.health_check.port,
+                        part.health_check.path,
+                        part.health_check.timeout_seconds,
+                        _probe_host(start + i),
+                    )
+                    for i in range(1, count)
+                ]
         return "\n".join([*waits, step])
 
     service_commands = "\n\n".join(
