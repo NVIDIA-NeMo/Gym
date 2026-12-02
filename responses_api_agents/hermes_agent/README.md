@@ -200,8 +200,10 @@ do not reuse sampled tokens for different model-visible text.
 The strict default returned-history policy may reject rewritten output and is not changed automatically.
 
 Every policy and compression call declares `ng_capture_parent_resolution: source_history` in request metadata.
-The vLLM Model Server consumes this bookkeeping field and rejects external fingerprint capture with HTTP 422
-before inference; evaluation without token capture remains available. The current segment integration cannot
+The vLLM Model Server consumes this bookkeeping field and rejects fingerprint capture with HTTP 422 before
+inference. It also rejects inline training-token requests without a correlated source-history capture, so
+rewritten tool turns cannot silently lose their original samples. For evaluation without capture, set
+`return_token_id_information: false`. The current segment integration cannot
 retain both rewritten prompts and earlier sampled tokens, so segment training is unsupported for this harness.
 The existing forest path is verified with scripted sampled calls and the actual local training planner/finalizer;
 real-model and external-worker qualification remain pending.

@@ -4,24 +4,28 @@
 """Harness capture requirements reject incompatible training before inference."""
 
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+import nemo_gym.client.server_client
 import nemo_gym.models.base_responses_api_model as base_model
+from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymChatCompletionCreateParamsNonStreaming, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models.token_capture import CaptureContext, reset_token_sink, set_token_sink
-from responses_api_models.vllm_model.app import VLLMModel, _consume_capture_parent_requirement
+from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig, _consume_capture_parent_requirement
 from responses_api_models.vllm_model.tests.test_framework_context import make_capture_harness
 
 
 @pytest.mark.parametrize("mode", [None, "fingerprint", "source_history"])
+@pytest.mark.parametrize("returns_token_ids", [False, True])
 @pytest.mark.parametrize(
     "body_type", [NeMoGymChatCompletionCreateParamsNonStreaming, NeMoGymResponseCreateParamsNonStreaming]
 )
 @pytest.mark.parametrize("requirement", [None, "source_history", "fingerprint", "unknown"])
-def test_internal_capture_requirement_is_validated_and_consumed(mode, body_type, requirement):
+def test_internal_capture_requirement_is_validated_and_consumed(mode, returns_token_ids, body_type, requirement):
     kwargs = (
         {"messages": [{"role": "user", "content": "task"}]}
         if body_type is NeMoGymChatCompletionCreateParamsNonStreaming
@@ -40,14 +44,19 @@ def test_internal_capture_requirement_is_validated_and_consumed(mode, body_type,
     )
     try:
         rejected = (
-            requirement not in (None, "source_history") or requirement == "source_history" and mode == "fingerprint"
+            requirement not in (None, "source_history")
+            or requirement == "source_history"
+            and mode == "fingerprint"
+            or requirement == "source_history"
+            and mode is None
+            and returns_token_ids
         )
         if rejected:
             with pytest.raises(HTTPException) as error:
-                _consume_capture_parent_requirement(body)
+                _consume_capture_parent_requirement(body, returns_token_ids=returns_token_ids)
             assert error.value.status_code == 422
         else:
-            _consume_capture_parent_requirement(body)
+            _consume_capture_parent_requirement(body, returns_token_ids=returns_token_ids)
             assert body.metadata == {"keep": "value"}
     finally:
         if token is not None:
@@ -61,6 +70,40 @@ def test_internal_only_metadata_is_omitted_from_the_backend_body():
     _consume_capture_parent_requirement(body)
     assert "metadata" not in body.model_dump(exclude_unset=True)
     assert body.messages == [{"role": "user", "content": "task"}]
+
+
+@pytest.mark.parametrize("dialect", ["chat/completions", "responses"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_inline_tokens_without_source_capture_are_rejected_before_inference(monkeypatch, dialect, stream):
+    monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", lambda: {})
+    server = VLLMModel(
+        config=VLLMModelConfig(
+            host="127.0.0.1",
+            port=0,
+            name="policy",
+            entrypoint="",
+            base_url="http://worker.test/v1",
+            api_key="test-key",
+            model="test-model",
+            return_token_id_information=True,
+            uses_reasoning_parser=False,
+        ),
+        server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+    )
+    engine = AsyncMock(side_effect=AssertionError("Uncaptured rewritten history must not reach inference"))
+    monkeypatch.setattr(VLLMModel, "_engine_chat_completion", engine)
+    app = server.setup_webserver()
+    server.setup_exception_middleware(app)
+    body = {
+        "messages" if dialect == "chat/completions" else "input": [{"role": "user", "content": "task"}],
+        "metadata": {"ng_capture_parent_resolution": "source_history"},
+        "stream": stream,
+    }
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/" + dialect, json=body)
+    assert response.status_code == 422, response.text
+    assert "inline token arrays alone" in response.text
+    engine.assert_not_awaited()
 
 
 @pytest.mark.parametrize("dialect", ["chat/completions", "responses"])

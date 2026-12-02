@@ -127,6 +127,8 @@ def _set_aside_unlisted_reasoning_effort(request: Request, body: Dict[str, Any])
 
 def _consume_capture_parent_requirement(
     body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming,
+    *,
+    returns_token_ids: bool = False,
 ) -> None:
     """Validate and consume a harness's capture requirement before parent lookup."""
     key = "ng_capture_parent_resolution"
@@ -139,6 +141,13 @@ def _consume_capture_parent_requirement(
             detail="metadata.ng_capture_parent_resolution supports only 'source_history'.",
         )
     context = current_capture_context()
+    if context is None and returns_token_ids:
+        raise HTTPException(
+            status_code=422,
+            detail="This harness requires source-history capture to preserve its original sampled tool turns. "
+            "Enable token_id_capture and use a correlated capture route; inline token arrays alone cannot "
+            "represent its rewritten history. For uncaptured evaluation, set return_token_id_information=false.",
+        )
     if context is not None and context.parent_resolution_mode != "source_history":
         raise HTTPException(
             status_code=422,
@@ -1113,7 +1122,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     def _validate_capture_request(
         self, body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> None:
-        _consume_capture_parent_requirement(body)
+        _consume_capture_parent_requirement(body, returns_token_ids=self.config.return_token_id_information)
         context = current_capture_context()
         if context is None or context.parent_resolution_mode != "source_history":
             return
@@ -1488,7 +1497,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
-        _consume_capture_parent_requirement(body)
+        _consume_capture_parent_requirement(body, returns_token_ids=self.config.return_token_id_information)
         if self.config.is_responses_native:
             return await self._responses_native(request, body)
 
@@ -2096,7 +2105,7 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def chat_completions(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()
     ) -> NeMoGymChatCompletion:
-        _consume_capture_parent_requirement(body)
+        _consume_capture_parent_requirement(body, returns_token_ids=self.config.return_token_id_information)
         if self.config.use_completions_api:
             return await self._chat_completions_via_completions_api(request, body)
 
