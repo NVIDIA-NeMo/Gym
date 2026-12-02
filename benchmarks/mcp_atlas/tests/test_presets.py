@@ -200,7 +200,10 @@ def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: p
     # A tool call the harness abandons keeps the session busy until the resources server's own deadline, so the
     # harness waits that long and the model reads the server's timeout message.
     mcp_timeout = {"pi": "sandbox_mcp_timeout_seconds"}.get(preset, "mcp_tool_timeout_seconds")
-    if preset != "hermes":
+    if preset == "openclaw":
+        # The agent writes this as mcp.servers.<name>.timeout, which OpenClaw 2026.11.5 refuses.
+        assert harness.get(mcp_timeout) is None
+    elif preset != "hermes":
         assert harness[mcp_timeout] > server.tool_call_timeout_s
 
 

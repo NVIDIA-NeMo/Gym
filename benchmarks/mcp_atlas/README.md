@@ -29,7 +29,7 @@ gym eval run \
 | --- | --- | --- | --- | --- |
 | `opencode` | `opencode_agent` | `mcp_atlas_<tool>` (MCP) | 32,768 / 229,376 | `timeout` 2,400 s |
 | `openclaw` | `openclaw_agent` | `mcp_atlas__<tool>` (MCP) | 32,768 / 262,144 | `timeout` 2,400 s |
-| `hermes` | `hermes_agent` | `mcp_mcp_atlas_<tool>` (MCP) | 32,768 / 262,144 | `max_turns` 256, 2,400 s |
+| `hermes` | `hermes_agent` | `mcp__mcp_atlas__<tool>`, `-` as `_` (MCP) | 32,768 / 262,144 | `max_turns` 256, 2,400 s |
 | `pi` | `pi_agent` | `atlas_<tool>` (MCP) | 32,768 / 229,376 | `timeout` 2,400 s |
 | `codex` | `codex_agent` | the `mcp__mcp_atlas` namespace (MCP) | none / 262,144, compacts at 196,608 | `timeout` 2,400 s |
 
@@ -50,11 +50,12 @@ gym eval run \
   the output limit.
 - **Time.** Each episode has 7,200 s (`default_episode_timeout_seconds`) for the task sandbox's start (up to
   `sandbox_startup_timeout_s`, 600 s), the harness's sandbox and runtime, the harness's run and the judge. Each
-  harness stops on its own at 2,400 s and is scored on its last message. A harness waits 1,900 s for one
-  MCP tool call, longer than the resources server's `tool_call_timeout_s` (1,860 s): the server serializes a rollout's
-  calls, so a call the harness abandoned would hold the next one anyway, and the model reads the server's own
-  timeout message instead. Hermes stops at 256 turns, `simple_agent`'s `max_steps`; the resources server ends every
-  harness's tool use at 100 calls.
+  harness stops on its own at 2,400 s and is scored on its last message. OpenCode, Pi and Codex wait 1,900 s for one
+  MCP tool call, longer than the resources server's `tool_call_timeout_s` (1,860 s): the server serializes a
+  rollout's calls, so a call the harness abandoned would hold the next one anyway, and the model reads the server's
+  own timeout message instead. OpenClaw keeps its own MCP request timeout: the agent writes `mcp_tool_timeout_seconds`
+  under a key OpenClaw 2026.11.5 refuses. Hermes stops at 256 turns, `simple_agent`'s `max_steps`; the resources
+  server ends every harness's tool use at 100 calls.
 - **Concurrency.** An environment server starts at most `sandbox_max_concurrency` episodes at once (32), the task
   sandboxes its resources server runs; later episodes wait in the queue (`queue_timeout_seconds` 86,400) before their
   deadline starts, and each harness runs that many sessions. Presets selected together share `mcp_atlas`'s
