@@ -21,7 +21,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BOT = "@svcnvidia-nemo-ci"
-PROTECTED_PATTERNS = {".github/", ".gitlab/", "docker/", "/pyproject.toml", "/uv.lock"}
+PROTECTED_PATTERNS = {".github/", ".gitlab/", "/docker/", "/pyproject.toml", "/uv.lock"}
 
 
 def _enforced_rules() -> dict[str, list[str]]:
