@@ -121,8 +121,11 @@ while [[ $# -gt 0 ]]; do
         --model) MODEL="$2"; shift 2 ;;
         --output_dir|--output-dir) OUTPUT_DIR="$2"; shift 2 ;;
         --max-output-tokens) MAX_OUTPUT_TOKENS="$2"; shift 2 ;;
+        --max-output-tokens=*) MAX_OUTPUT_TOKENS="${1#*=}"; shift ;;
         --temperature) TEMPERATURE="$2"; shift 2 ;;
+        --temperature=*) TEMPERATURE="${1#*=}"; shift ;;
         --top-p) TOP_P="$2"; shift 2 ;;
+        --top-p=*) TOP_P="${1#*=}"; shift ;;
         --num-repeats) NUM_REPEATS="$2"; shift 2 ;;
         --model-url) MODEL_URL="$2"; shift 2 ;;
         --model-api-key) MODEL_API_KEY="$2"; shift 2 ;;
