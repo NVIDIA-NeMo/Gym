@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -2651,3 +2652,57 @@ class TestEvalResubmitFractionFlagsHelp:
         assert "trial gate fails" not in help_text
         assert help_text.count("reported under criteria with applied: false") == 2
         assert "reported in warnings; it does not change the verdict" in help_text
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_SUBMIT_CONFIG = """\
+services: {svc: {container: "gym:latest", type: vllm, model: org/model}}
+compute: {cluster: {type: slurm, account: my-account, hostname: foo}}
+driver: {container: "gym:latest", benchmarks: {gsm8k: {}}}
+job: {output_path: /tmp/gym-jobs}
+"""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Imports the config module, which registers Gym's resolvers, and parses the config through hydra.main.
+        ["list", "agents"],
+        # Swaps the oc.env resolver in and back out around the check.
+        [
+            "env",
+            "validate",
+            "--server-types",
+            "resources_servers",
+            "--allow-job-time-values",
+            "--config",
+            str(_REPO_ROOT / "resources_servers/example_single_tool_call/configs/example_single_tool_call.yaml"),
+            "--config",
+            str(_REPO_ROOT / "responses_api_models/openai_model/configs/openai_model.yaml"),
+        ],
+        # Composes the submit config with Hydra's initialize_config_dir.
+        ["eval", "submit", "--config", "{tmp_path}/submit.yaml", "--resolve-only"],
+    ],
+    ids=["list", "env-validate-job-time-values", "eval-submit"],
+)
+def test_a_gym_command_prints_no_deprecation_warning(command: list[str], tmp_path: Path) -> None:
+    """A gym command prints no deprecation warning from Gym or any dependency, such as a deprecated OmegaConf or Hydra
+    call. Each command runs in a fresh process with every warning shown, because Gym registers its resolvers once per
+    process at import."""
+    (tmp_path / "submit.yaml").write_text(_SUBMIT_CONFIG)
+    gym_cli = "from nemo_gym.cli.main import main; main()"
+    argv = [sys.executable, "-c", gym_cli, *(part.format(tmp_path=tmp_path) for part in command)]
+
+    result = subprocess.run(
+        argv,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONWARNINGS": "always"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not re.findall(
+        r"^.*Warning: .*(?:deprecated|will be removed).*$", result.stderr, flags=re.MULTILINE | re.IGNORECASE
+    )
