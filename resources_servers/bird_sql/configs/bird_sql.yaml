@@ -26,10 +26,12 @@ bird_sql_resources_server:
         # Remote providers (OpenSandbox) give up on a sandbox not ready by then; the image is small. Applies to
         # bird_sql's own sandboxes (the startup probe, grades nothing lends a group for), not the lent group.
         ready_timeout_s: 180
-        # The pairing's verifier group below reuses these resources (&grader_resources).
+        # The pairing's verifier group below reuses these resources and metadata.
         resources: &grader_resources
           cpu: 1
           memory_mib: 4096
+        metadata: &grader_metadata
+          benchmark: bird_sql
         # The runner's address-space cap, below memory_mib: a query that needs more fails as the model's error.
         memory_limit_mib: 3072
         provider_options:
@@ -80,8 +82,8 @@ bird_sql_environment_server:
         provider: sandbox
         # Covers the default episode and cleanup timeouts.
         ttl_s: 25200
-        # bird_sql's own sandbox_config.resources: the per-query timeouts run on this CPU, and memory stays above the
-        # runner's memory_limit_mib. A YAML alias, since an interpolation cannot follow the instance birdbench renames.
+        # bird_sql's own sandbox_config.resources and metadata: the per-query timeouts run on this CPU, and memory
+        # stays above the runner's memory_limit_mib. YAML aliases, since an interpolation cannot follow the instance
+        # birdbench renames.
         resources: *grader_resources
-        metadata:
-          benchmark: bird_sql
+        metadata: *grader_metadata

@@ -280,10 +280,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             named_configs = self.server_client.global_config_dict
             self._sandbox_provider = resolve_provider_config(self.config.sandbox_provider, named_configs)
             self._sqlite_sandbox_config = self.config.sandbox_config.with_no_network(self._sandbox_provider)
-            self._sandbox_metadata = {
-                **resolve_provider_metadata(self.config.sandbox_provider, named_configs),
-                "benchmark": "bird_sql",
-            }
+            # sandbox_config.metadata, such as the shipped benchmark label, goes over these in each sandbox.
+            self._sandbox_metadata = resolve_provider_metadata(self.config.sandbox_provider, named_configs)
         elif self.config.dialect == "spark":
             # Imported here so the default SQLite path needs neither pandas nor pyspark/JVM.
             from resources_servers.bird_sql.setup_bird_spark import ensure_bird_spark

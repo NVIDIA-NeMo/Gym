@@ -840,7 +840,7 @@ async def test_verify_sends_the_row_database_and_both_queries_to_the_sandbox(
         "SELECT nope FROM t",
     )
     assert seen["sql_execution_timeout_s"] == 10.0
-    assert seen["metadata"] == {"benchmark": "bird_sql", "db_id": "TestDB"}
+    assert seen["metadata"] == {"db_id": "TestDB"}
     # The server's own sandbox starts with the configured provider's no_network rule.
     assert seen["config"].provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
 
@@ -1012,6 +1012,8 @@ def test_shipped_pairing_allocates_only_the_grader():
     assert config.verifier_sandbox.provider == grader.sandbox_provider
     # The per-query timeouts run on the same CPU as in a fresh sandbox, and the runner's cap fits in its memory.
     assert config.verifier_sandbox.resources == grader.sandbox_config.resources
+    # Both placements carry the same labels, from one copy in the config.
+    assert config.verifier_sandbox.metadata == grader.sandbox_config.metadata == {"benchmark": "bird_sql"}
     assert grader.sandbox_config.memory_limit_mib < config.verifier_sandbox.resources["memory_mib"]
     # A tool grant would make the Environment Server refuse the verifier-only placement.
     assert not config.resources_tool_transports
