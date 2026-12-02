@@ -158,8 +158,18 @@ def test_selected_npm_cli_retries_partial_install_and_keeps_releases_separate(mo
     monkeypatch.setenv("NEMO_GYM_SELECTED_NPM_CLI", "example")
     monkeypatch.setenv("PATH", os.environ["PATH"])
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(install_lock_module.shutil, "which", lambda _: "/usr/bin/npm")
+    node = tmp_path / "node"
+    lock = tmp_path / "default-install.lock"
+    monkeypatch.setattr(install_lock_module.shutil, "which", lambda _: str(node) if node.exists() else None)
     installs = []
+
+    def install_node():
+        # A default installer must wait while the selected installer extracts their shared Node runtime.
+        with lock.open("a") as handle, pytest.raises(BlockingIOError):
+            flags = install_lock_module.fcntl.LOCK_EX | install_lock_module.fcntl.LOCK_NB
+            install_lock_module.fcntl.flock(handle, flags)
+        node.mkdir()
+        return node
 
     def npm(args, *, check):
         prefix = Path(args[args.index("--prefix") + 1])
@@ -177,7 +187,7 @@ def test_selected_npm_cli_retries_partial_install_and_keeps_releases_separate(mo
 
     def select(version):
         return install_lock_module.ensure_selected_npm_cli(
-            "example", "example", version, install_node=lambda: pytest.fail("npm exists")
+            "example", "example", version, install_node=install_node, node_lock=lock
         )
 
     with pytest.raises(subprocess.CalledProcessError):

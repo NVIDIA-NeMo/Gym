@@ -192,7 +192,9 @@ def _require_version(version: str) -> None:
 
 def ensure_opencode(version: str = OPENCODE_VERSION) -> None:
     """Install OpenCode if absent and require the configured release."""
-    if ensure_selected_npm_cli(_OPENCODE_PKG, "opencode", version, install_node=_install_node_locally):
+    if ensure_selected_npm_cli(
+        _OPENCODE_PKG, "opencode", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+    ):
         return
     if shutil.which("opencode"):
         _require_version(version)

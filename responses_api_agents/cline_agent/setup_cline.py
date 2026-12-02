@@ -98,7 +98,9 @@ def _install_node_locally() -> Path:
 
 def ensure_cline(version: str | None = None) -> None:
     """Ensure ``cline`` is on PATH at the requested version, installing it if necessary."""
-    if ensure_selected_npm_cli(_CLINE_PKG, "cline", version, install_node=_install_node_locally):
+    if ensure_selected_npm_cli(
+        _CLINE_PKG, "cline", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+    ):
         return
     # Host calls install lazily in each worker. Serialize both the version check and installation,
     # then let waiting workers discover the installed binary even when its directory was not on PATH.

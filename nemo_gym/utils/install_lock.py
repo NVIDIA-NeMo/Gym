@@ -141,7 +141,7 @@ def adopt_recorded_install(marker: Path, executable: str, *, version: Optional[s
 
 
 def ensure_selected_npm_cli(
-    package: str, command: str, version: str | None, *, install_node: Callable[[], Path]
+    package: str, command: str, version: str | None, *, install_node: Callable[[], Path], node_lock: Path
 ) -> bool:
     """Select a private npm prefix for a launch that explicitly requested this CLI."""
     if os.environ.get("NEMO_GYM_SELECTED_NPM_CLI") != command or not version:
@@ -153,7 +153,7 @@ def ensure_selected_npm_cli(
     binary = binary_dir / command
     manifest = prefix / "node_modules" / package / "package.json"
     if not shutil.which("npm"):
-        with install_lock(prefix.parent / "node.lock"):
+        with install_lock(node_lock):
             os.environ["PATH"] = str(install_node()) + os.pathsep + os.environ.get("PATH", "")
     ready = prefix / ".gym-install-complete"
     with install_lock(prefix.parent / f"{version}.lock"):

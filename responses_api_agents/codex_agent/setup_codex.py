@@ -77,7 +77,9 @@ def ensure_node() -> None:
 
 def ensure_codex(version: str | None = None) -> None:
     """Ensure ``codex`` is on PATH, installing it if necessary."""
-    if ensure_selected_npm_cli(_CODEX_PKG, "codex", version, install_node=_install_node_locally):
+    if ensure_selected_npm_cli(
+        _CODEX_PKG, "codex", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+    ):
         return
     if shutil.which("codex"):
         return

@@ -86,7 +86,9 @@ def _install_node_locally() -> Path:
 
 def ensure_kilo(version: str | None = None) -> None:
     """Ensure ``kilo`` is on PATH, installing @kilocode/cli via npm if necessary."""
-    if ensure_selected_npm_cli(_KILO_PKG, "kilo", version, install_node=_install_node_locally):
+    if ensure_selected_npm_cli(
+        _KILO_PKG, "kilo", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+    ):
         return
     if shutil.which("kilo"):
         return

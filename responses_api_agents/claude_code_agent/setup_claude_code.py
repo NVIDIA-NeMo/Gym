@@ -69,7 +69,9 @@ def _install_node_locally() -> Path:
 
 def ensure_claude_code(version: str | None = None) -> None:
     """Ensure ``claude`` is on PATH, installing it if necessary."""
-    if ensure_selected_npm_cli(_CLAUDE_PKG, "claude", version, install_node=_install_node_locally):
+    if ensure_selected_npm_cli(
+        _CLAUDE_PKG, "claude", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
+    ):
         return
     if shutil.which("claude"):
         return
