@@ -2155,18 +2155,18 @@ async def test_verifier_uses_shared_class_override_for_actions_and_saved_result(
 def _environment_seed(
     session_id: str = "resources-session-1", task: str = "example-task"
 ) -> ResourcesSeedSessionRequest:
-    """The seed single_agent_turn_legacy sends for a prepared DeepSWE row."""
+    """The seed single_agent_turn sends for a prepared DeepSWE row."""
     row = _request()
     return ResourcesSeedSessionRequest(
         resources_session_id=session_id,
         episode_id=EpisodeId(rollout_id="rollout-1"),
-        task_id=TaskId(taskset="deepswe_opencode_resources_server", task_id=task),
+        task_id=TaskId(taskset="deepswe", task_id=task),
         task_data={key: row[key] for key in ("task_id", "image", "verifier_metadata")} | {"split": "test"},
     )
 
 
 def _environment_verify_body(seed: ResourcesSeedSessionRequest) -> dict:
-    """The flat verify body single_agent_turn_legacy sends with the seed's session cookie."""
+    """The verify body single_agent_turn sends with the seed's session cookie."""
     return seed.task_data | {key: _request()[key] for key in ("responses_create_params", "response")}
 
 

@@ -3,7 +3,7 @@
 
 """DeepSWE v1.1 resources server.
 
-The server serves two kinds of seed. An Environment Server such as ``single_agent_turn_legacy`` seeds an episode
+The server serves two kinds of seed. An Environment Server such as ``single_agent_turn`` seeds an episode
 session with a ``ResourcesSeedSessionRequest`` and hands the agent sandbox to the agent through ``sandbox_access``;
 the session lifecycle (verify once, close, expiry, shutdown) is ``SandboxSessionResourcesServer``'s. An agent that
 runs the episode itself through ``/run`` seeds with the flat task row and gets the sandbox handle back.
