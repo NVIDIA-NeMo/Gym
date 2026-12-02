@@ -100,14 +100,15 @@ _HEALTH_WAIT_MULTI = """\
 echo "Waiting for {name} at {url}..."
 {name_upper}_READY=0
 for _i in $(seq 1 {max_attempts}); do
+    # Checked before the probe: another job's server on the same port would answer for a step that died.
+    if [ -n "${{{name_upper}_PID:-}}" ] && ! kill -0 ${name_upper}_PID 2>/dev/null; then
+        echo "  {name} died during startup."
+        exit 1
+    fi
     if curl -sf "{url}{path}" > /dev/null 2>&1; then
         echo "  {name} ready."
         {name_upper}_READY=1
         break
-    fi
-    if [ -n "${{{name_upper}_PID:-}}" ] && ! kill -0 ${name_upper}_PID 2>/dev/null; then
-        echo "  {name} died during startup."
-        exit 1
     fi
     sleep 5
 done
@@ -207,7 +208,7 @@ def render_vllm_ray_symmetric_run(inner_cmd: str, total_nodes: int, resource_fla
     )
 
 
-def render_health_check(name: str, port: int, path: str, timeout: int, host: str = "localhost") -> str:
+def render_health_check(name: str, port: int | str, path: str, timeout: int, host: str = "localhost") -> str:
     """`host` is emitted verbatim so it may be a shell expansion: a service pinned to
     a node pool answers on that pool's head, not on the node running this script."""
     return _HEALTH_WAIT_MULTI.format(

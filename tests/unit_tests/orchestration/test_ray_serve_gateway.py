@@ -251,3 +251,19 @@ def test_build_instance_command_extra_args_split_into_separate_tokens():
     )
     assert "--max-model-len" in cmd
     assert cmd[cmd.index("--max-model-len") + 1] == "8192"
+
+
+def test_parse_args_expands_the_jobs_collector_port(monkeypatch):
+    # The traces flag reaches the gateway inside quotes, with the job's collector port still a shell variable.
+    monkeypatch.setenv("GYM_OTEL_HTTP_PORT", "5502")
+    args = parse_args(
+        [
+            "--model",
+            "m",
+            "--port",
+            "8000",
+            "--extra-args",
+            "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces",
+        ]
+    )
+    assert args.extra_args == "--otlp-traces-endpoint http://localhost:5502/v1/traces"

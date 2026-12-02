@@ -18,7 +18,10 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,10 +33,8 @@ from nemo_gym.orchestration.api import LOCAL_NODE_METRICS, SubmitConfig
 from nemo_gym.orchestration.executors import otel as obs_module
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.otel import (
-    COLLECTOR_HEALTH_PORT,
+    FIXED_COLLECTOR_PORTS,
     NODE_METRICS_FILTER,
-    OTLP_GRPC_PORT,
-    OTLP_HTTP_PORT,
     collector_config_path,
     otel_active,
     render_collector_config,
@@ -515,16 +516,29 @@ def test_collector_log_level_does_not_print_batches():
     assert _rendered()["service"]["telemetry"]["logs"]["level"] == "info"
 
 
-def test_collector_receives_otlp_for_the_job_processes():
+def test_collector_receives_otlp_on_the_ports_the_job_picked():
     protocols = _rendered()["receivers"]["otlp"]["protocols"]
-    assert protocols["grpc"]["endpoint"] == f"0.0.0.0:{OTLP_GRPC_PORT}"
-    assert protocols["http"]["endpoint"] == f"0.0.0.0:{OTLP_HTTP_PORT}"
+    assert protocols["grpc"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_GRPC_PORT}"
+    assert protocols["http"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HTTP_PORT}"
 
 
-def test_collector_exposes_a_health_check():
+def test_collector_exposes_a_health_check_on_the_job_port():
     doc = _rendered()
-    assert doc["extensions"]["health_check"]["endpoint"] == f"0.0.0.0:{COLLECTOR_HEALTH_PORT}"
+    assert doc["extensions"]["health_check"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HEALTH_PORT}"
     assert doc["service"]["extensions"] == ["health_check"]
+
+
+def test_collector_opens_no_self_metrics_listener():
+    # otelcol's own metrics default to a fixed localhost:8888 listener, which a second job on the node cannot bind.
+    assert _rendered()["service"]["telemetry"]["metrics"] == {"level": "none"}
+
+
+def test_collector_config_for_a_job_sh_without_job_ports_keeps_the_fixed_ports():
+    doc = yaml.safe_load(render_collector_config(_config(), "scicode", BENCH_DIR, job_ports=False))
+    grpc, http, health = FIXED_COLLECTOR_PORTS
+    assert doc["receivers"]["otlp"]["protocols"]["grpc"]["endpoint"] == f"0.0.0.0:{grpc}"
+    assert doc["receivers"]["otlp"]["protocols"]["http"]["endpoint"] == f"0.0.0.0:{http}"
+    assert doc["extensions"]["health_check"]["endpoint"] == f"0.0.0.0:{health}"
 
 
 def test_collector_config_never_contains_the_token_value(monkeypatch):
@@ -675,7 +689,7 @@ def test_local_only_script_keeps_collection_without_forwarding_the_token():
     script = _script(_config(otel={"remote_export": False}, driver=_DRIVER_WITH_INSTALL))
     assert "--output=logs/otel_collector-$SLURM_JOB_ID.log" in script
     assert "NEMO_GYM_OTEL_ENABLED=1" in _driver_line(script)
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in _driver_line(script)
+    assert 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"' in script
     assert "OTEL_TOKEN" not in script
     assert "DRIVER_RC=$?" in script
 
@@ -689,9 +703,117 @@ def test_script_copies_a_binary_on_shared_storage_and_never_runs_it_there():
     assert "--container" not in line
 
 
+def _picked_collector_ports(script: str, job_id: int) -> tuple[int, int, int]:
+    """Run job.sh's port selection as it runs on the collector's node, and read the ports it exported.
+
+    The job directory's collector config is the one submit wrote, unless a test wrote another one already.
+    """
+    start = script.index("# Telemetry collector ports for this job")
+    end = script.index("\n", script.index('echo "Telemetry collector ports:'))
+    block = script[start:end] + '\necho "$GYM_OTEL_GRPC_PORT $GYM_OTEL_HTTP_PORT $GYM_OTEL_HEALTH_PORT"'
+    if str(collector_config_path(BENCH_DIR)) in block:
+        with tempfile.TemporaryDirectory() as directory:
+            current = Path(directory) / "collector.yaml"
+            current.write_text(render_collector_config(_config(), "scicode", BENCH_DIR))
+            return _picked_collector_ports(block.replace(str(collector_config_path(BENCH_DIR)), str(current)), job_id)
+    picked = subprocess.run(
+        ["bash", "-c", block],
+        env={"PATH": os.environ["PATH"], "SLURM_JOB_ID": str(job_id)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    grpc, http, health = (int(port) for port in picked.stdout.split()[-3:])
+    return grpc, http, health
+
+
+def test_two_jobs_on_one_node_get_different_collector_ports():
+    script = _script(_config())
+    first, second = _picked_collector_ports(script, 1000), _picked_collector_ports(script, 1001)
+    assert not set(first) & set(second)
+    for ports in (first, second):
+        assert ports[1:] == (ports[0] + 1, ports[0] + 2)
+        assert all(4320 <= port <= 5599 for port in ports)
+
+
+def test_the_collector_skips_ports_another_process_already_holds():
+    script = _script(_config())
+    free = _picked_collector_ports(script, 2000)
+    holder = socket.socket()
+    try:
+        holder.bind(("127.0.0.1", free[1]))
+        holder.listen()
+        taken = _picked_collector_ports(script, 2000)
+    finally:
+        holder.close()
+    assert free[1] not in taken and taken != free
+
+
+def test_the_collector_leaves_the_ports_of_the_jobs_own_services_free():
+    # Job id 372 starts at the slot 5436-5438, and port 5437 is the policy's: it starts after the collector.
+    services = {"policy": {"type": "vllm", "container": "vllm:latest", "model": "/checkpoint", "port": 5437}}
+    picked = _picked_collector_ports(_script(_config(services=services)), 372)
+    assert 5437 not in picked
+    assert picked == (5439, 5440, 5441)
+
+
+def test_a_collector_config_from_an_older_launcher_keeps_the_fixed_ports(tmp_path):
+    # A resubmit by a launcher from before the per-job ports writes a collector config on the fixed ones.
+    bench_dir = tmp_path / "gym-job-x" / "scicode"
+    (bench_dir / "otel").mkdir(parents=True)
+    config = _config()
+    (bench_dir / "otel" / "collector.yaml").write_text(
+        render_collector_config(config, "scicode", bench_dir, job_ports=False)
+    )
+    assert _picked_collector_ports(_script(config, bench_dir), 1000) == FIXED_COLLECTOR_PORTS
+
+
+def test_the_driver_sends_to_the_port_the_job_picked():
+    script = _script(_config(driver=_DRIVER_WITH_INSTALL))
+    export = 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"'
+    # Exported once the ports are picked and before any step starts, so the driver and its servers inherit it.
+    assert script.index("# Telemetry collector ports for this job") < script.index(export)
+    assert script.index(export) < script.index("logs/otel_collector-") < script.index(_driver_line(script))
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in _driver_line(script)
+
+
+def test_a_dead_collector_fails_its_health_check_even_when_its_port_answers():
+    # Another job's collector answers on the port while this job's collector step has already exited.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    server = subprocess.Popen(
+        [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 10
+    while subprocess.run(["curl", "-sf", f"http://127.0.0.1:{port}/"], capture_output=True).returncode != 0:
+        assert time.monotonic() < deadline, "the stand-in collector never answered"
+        time.sleep(0.1)
+    try:
+        script = _script(_config())
+        start = script.index("# Wait for otel_collector")
+        end = script.index("fi\n", script.index("did not become healthy", start)) + 3
+        check = "sleep 0 & OTEL_COLLECTOR_PID=$!; wait $OTEL_COLLECTOR_PID\n" + script[start:end]
+        result = subprocess.run(
+            ["bash", "-c", check],
+            env={"PATH": os.environ["PATH"], "GYM_OTEL_HEALTH_PORT": str(port)},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    finally:
+        server.terminate()
+        server.wait()
+    assert result.returncode == 1
+    assert "otel_collector died during startup" in result.stdout
+
+
 def test_script_health_checks_the_collector_before_the_model_service():
     script = _script(_config())
-    assert f"Waiting for otel_collector at http://localhost:{COLLECTOR_HEALTH_PORT}" in script
+    assert "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}" in script
     assert script.index("Waiting for otel_collector") < script.index("Waiting for policy")
     assert "seq 1 60" in script  # 300s / 5s
 
@@ -762,7 +884,8 @@ def test_script_switches_on_gym_lens_telemetry_toward_the_collector():
     assert "NEMO_GYM_OTEL_ENABLED=1" in line
     assert "NEMO_GYM_OTEL_RUN_ID=gym-job-20260921T100000Z-abc123" in line  # pragma: allowlist secret
     assert "NEMO_GYM_OTEL_SPAN_GROUPS=default,verify" in line
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in line
+    # The endpoint is the job's own collector port, which job.sh exports for every step.
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
     assert _sync_extras(script) == " --extra telemetry --extra ray"
 
@@ -822,7 +945,6 @@ def test_script_ships_gym_logs_by_default_and_can_switch_them_off():
     # OTEL_EXPORTER_OTLP_PROTOCOL like the span and metric exporters, so logs follow the shared
     # endpoint and protocol in every environment.
     assert "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" not in line
-    assert "OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318" in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
     off = _config(driver=_DRIVER_WITH_INSTALL, otel={"gym_logs": False})
     assert "NEMO_GYM_OTEL_LOGS_ENABLED=0" in _driver_line(_script(off))
@@ -843,7 +965,7 @@ def test_vllm_traces_are_off_by_default():
 
 def test_vllm_traces_point_the_engine_at_the_collector_over_http():
     line = _policy_line(_script(_config(otel={"vllm_traces": True})))
-    assert f"--otlp-traces-endpoint http://localhost:{OTLP_HTTP_PORT}/v1/traces" in line
+    assert "--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces" in line
     assert "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf" in line
     assert "OTEL_SERVICE_NAME=gym-vllm/policy" in line
 

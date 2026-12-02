@@ -41,11 +41,16 @@ from nemo_gym.orchestration.api import (
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
     COLLECTOR_FILE_SIGNALS,
-    COLLECTOR_HEALTH_PORT,
+    COLLECTOR_GRPC_PORT_ENV,
+    COLLECTOR_HEALTH_PORT,  # noqa: F401  # still importable from here, as before the per-job ports
+    COLLECTOR_HEALTH_PORT_ENV,
+    COLLECTOR_HTTP_PORT_ENV,
     COLLECTOR_LOCAL_DIR_ENV,
     COLLECTOR_LOCAL_DIR_PREFIX,
+    COLLECTOR_PORT_RANGE,
     COLLECTOR_SERVICE_NAME,
     FINAL_SCRAPE_GRACE_SECONDS,
+    FIXED_COLLECTOR_PORTS,
     GYM_TELEMETRY_EXTRA,
     SHUTDOWN_WAIT_SECONDS,
     collector_config_path,
@@ -792,6 +797,91 @@ def _collector_command(config: SubmitConfig, remote_bench_dir: Path) -> str:
     return f"sh -c {shlex.quote(script)}"
 
 
+# The per-job collector ports, picked on the collector's node. Each attempt takes three consecutive ports from a slot
+# that starts at the job id, and skips a slot when a port in it already answers on the node or is reserved for one of
+# the job's own services, which start after the collector.
+_COLLECTOR_PORT_PROBE = """\
+slots=$(( ({high} - {low} + 1) / 3 ))
+for attempt in $(seq 0 {attempts}); do
+    base=$(( {low} + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
+    free=1
+    for port in $base $((base + 1)) $((base + 2)); do
+        case " {reserved} " in *" $port "*) free=0 ;; esac
+        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; fi
+    done
+    if [ $free -eq 1 ]; then echo $base; exit 0; fi
+done
+exit 1"""
+
+_COLLECTOR_PORTS = """\
+# Telemetry collector ports for this job: another job on the node may hold the ports a fixed choice would take.
+# A collector config from a launcher that predates them listens on the fixed ports instead.
+if grep -qF -- {marker} {collector_config}; then
+    GYM_OTEL_PORT_BASE=$({probe}) || GYM_OTEL_PORT_BASE=
+else
+    GYM_OTEL_PORT_BASE={fixed}
+fi
+if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+    echo "ERROR: no free telemetry collector ports in {low}-{high} on the collector's node." >&2
+    exit 1
+fi
+export {grpc}=$GYM_OTEL_PORT_BASE {http}=$((GYM_OTEL_PORT_BASE + 1)) {health}=$((GYM_OTEL_PORT_BASE + 2))
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:${http}"
+echo "Telemetry collector ports: OTLP gRPC ${grpc}, OTLP HTTP ${http}, health ${health}"
+"""
+_COLLECTOR_PORT_ATTEMPTS = 50
+
+
+def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
+    """Ports the job's own services and scrape targets will listen on, so the collector does not take one first."""
+    obs = config.otel
+    ports = {obs.gpu_metrics_port, obs.node_metrics_port, 6379, 8265}  # Ray's GCS and dashboard
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (key == "port" or key.endswith("_port")) and isinstance(item, int) and not isinstance(item, bool):
+                    ports.add(item)
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for service in config.deployed_services.values():
+        collect(service.model_dump())
+    return sorted(port for port in ports if port is not None)
+
+
+def _render_collector_ports(
+    config: SubmitConfig, remote_bench_dir: Path, driver_node: int | None, account: str | None
+) -> str:
+    """Pick and export the job's collector ports, on the node the collector runs on (see _render_collector_service)."""
+    low, high = COLLECTOR_PORT_RANGE
+    probe = _COLLECTOR_PORT_PROBE.format(
+        low=low,
+        high=high,
+        attempts=_COLLECTOR_PORT_ATTEMPTS - 1,
+        reserved=" ".join(str(port) for port in _collector_reserved_ports(config)),
+    )
+    command = f"bash -c {shlex.quote(probe)}"
+    if driver_node:
+        account_flag = f" --account={shlex.quote(account)}" if account else ""
+        command = (
+            f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1{account_flag} {command}'
+        )
+    return _COLLECTOR_PORTS.format(
+        marker=shlex.quote(f"${{env:{COLLECTOR_HEALTH_PORT_ENV}}}"),
+        collector_config=shlex.quote(str(collector_config_path(remote_bench_dir))),
+        fixed=FIXED_COLLECTOR_PORTS[0],
+        probe=command,
+        low=low,
+        high=high,
+        grpc=COLLECTOR_GRPC_PORT_ENV,
+        http=COLLECTOR_HTTP_PORT_ENV,
+        health=COLLECTOR_HEALTH_PORT_ENV,
+    )
+
+
 def _render_collector_service(
     config: SubmitConfig,
     remote_bench_dir: Path,
@@ -816,7 +906,7 @@ def _render_collector_service(
         if obs.container is not None
         else {}
     )
-    return _render_service_command(
+    return _render_collector_ports(config, remote_bench_dir, driver_node, account) + _render_service_command(
         COLLECTOR_SERVICE_NAME,
         obs.container,
         command,
@@ -840,7 +930,7 @@ def _render_collector_health_check(config: SubmitConfig, driver_node: int | None
     # The collector runs beside the driver (see _render_collector_service).
     return render_health_check(
         COLLECTOR_SERVICE_NAME,
-        COLLECTOR_HEALTH_PORT,
+        f"${{{COLLECTOR_HEALTH_PORT_ENV}}}",
         "/",
         config.otel.health_check_timeout_seconds,
         _probe_host(driver_node or 0),

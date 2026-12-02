@@ -21,6 +21,30 @@ gym_nodes=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))
 export GYM_POOL_PREFILL_NODES="$(IFS=,; echo "${gym_nodes[*]:0:4}")"
 export GYM_POOL_DECODE_NODES="$(IFS=,; echo "${gym_nodes[*]:4:6}")"
 
+# Telemetry collector ports for this job: another job on the node may hold the ports a fixed choice would take.
+# A collector config from a launcher that predates them listens on the fixed ports instead.
+if grep -qF -- '${env:GYM_OTEL_HEALTH_PORT}' /jobs/swebench_pro/otel/collector.yaml; then
+    GYM_OTEL_PORT_BASE=$(bash -c 'slots=$(( (5599 - 4320 + 1) / 3 ))
+for attempt in $(seq 0 49); do
+    base=$(( 4320 + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
+    free=1
+    for port in $base $((base + 1)) $((base + 2)); do
+        case " 5600 5601 6379 8000 8001 8002 8265 9100 9400 13345 13346 " in *" $port "*) free=0 ;; esac
+        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; fi
+    done
+    if [ $free -eq 1 ]; then echo $base; exit 0; fi
+done
+exit 1') || GYM_OTEL_PORT_BASE=
+else
+    GYM_OTEL_PORT_BASE=4317
+fi
+if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+    echo "ERROR: no free telemetry collector ports in 4320-5599 on the collector's node." >&2
+    exit 1
+fi
+export GYM_OTEL_GRPC_PORT=$GYM_OTEL_PORT_BASE GYM_OTEL_HTTP_PORT=$((GYM_OTEL_PORT_BASE + 1)) GYM_OTEL_HEALTH_PORT=$((GYM_OTEL_PORT_BASE + 2))
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"
+echo "Telemetry collector ports: OTLP gRPC $GYM_OTEL_GRPC_PORT, OTLP HTTP $GYM_OTEL_HTTP_PORT, health $GYM_OTEL_HEALTH_PORT"
 # service: otel_collector
 env OTEL_TOKEN=${OTEL_TOKEN} SLURM_JOB_ID=${SLURM_JOB_ID} srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --account=acct --output=logs/otel_collector-$SLURM_JOB_ID.log sh -c 'src=$(command -v otelcol-contrib) || { echo "OTel collector binary not found: "otelcol-contrib >&2; exit 127; }; dir=$(mktemp -d "/tmp/gym-otel-$SLURM_JOB_ID.XXXXXX") && cp "$src" "$dir"/otelcol-contrib || exit 1; export GYM_OTEL_LOCAL_DIR="$dir"; trap "kill -TERM \$pid 2>/dev/null" TERM INT; "$dir"/otelcol-contrib --config /jobs/swebench_pro/otel/collector.yaml & pid=$!; wait $pid; rc=$?; while kill -0 $pid 2>/dev/null; do wait $pid; rc=$?; done; trap "" TERM INT; for s in metrics traces logs; do if [ -e "$dir/$s.jsonl" ]; then cat "$dir/$s.jsonl" >> /jobs/swebench_pro/otel/"$s.jsonl" && rm -f "$dir/$s.jsonl"; fi; done; rm -f "$dir"/otelcol-contrib; rmdir "$dir" 2>/dev/null; exit $rc' &
 OTEL_COLLECTOR_PID=$!
@@ -55,17 +79,18 @@ srun --overlap --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --no-container-
 POLICY_PID=$!
 
 # Wait for otel_collector (try multiple health endpoints)
-echo "Waiting for otel_collector at http://localhost:4319..."
+echo "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}..."
 OTEL_COLLECTOR_READY=0
 for _i in $(seq 1 60); do
-    if curl -sf "http://localhost:4319/" > /dev/null 2>&1; then
-        echo "  otel_collector ready."
-        OTEL_COLLECTOR_READY=1
-        break
-    fi
+    # Checked before the probe: another job's server on the same port would answer for a step that died.
     if [ -n "${OTEL_COLLECTOR_PID:-}" ] && ! kill -0 $OTEL_COLLECTOR_PID 2>/dev/null; then
         echo "  otel_collector died during startup."
         exit 1
+    fi
+    if curl -sf "http://localhost:${GYM_OTEL_HEALTH_PORT}/" > /dev/null 2>&1; then
+        echo "  otel_collector ready."
+        OTEL_COLLECTOR_READY=1
+        break
     fi
     sleep 5
 done
@@ -79,14 +104,15 @@ fi
 echo "Waiting for policy-prefill at http://localhost:8001..."
 POLICY_PREFILL_READY=0
 for _i in $(seq 1 12); do
+    # Checked before the probe: another job's server on the same port would answer for a step that died.
+    if [ -n "${POLICY_PREFILL_PID:-}" ] && ! kill -0 $POLICY_PREFILL_PID 2>/dev/null; then
+        echo "  policy-prefill died during startup."
+        exit 1
+    fi
     if curl -sf "http://localhost:8001/health" > /dev/null 2>&1; then
         echo "  policy-prefill ready."
         POLICY_PREFILL_READY=1
         break
-    fi
-    if [ -n "${POLICY_PREFILL_PID:-}" ] && ! kill -0 $POLICY_PREFILL_PID 2>/dev/null; then
-        echo "  policy-prefill died during startup."
-        exit 1
     fi
     sleep 5
 done
@@ -100,14 +126,15 @@ fi
 echo "Waiting for policy-decode at http://${gym_nodes[4]}:8002..."
 POLICY_DECODE_READY=0
 for _i in $(seq 1 12); do
+    # Checked before the probe: another job's server on the same port would answer for a step that died.
+    if [ -n "${POLICY_DECODE_PID:-}" ] && ! kill -0 $POLICY_DECODE_PID 2>/dev/null; then
+        echo "  policy-decode died during startup."
+        exit 1
+    fi
     if curl -sf "http://${gym_nodes[4]}:8002/health" > /dev/null 2>&1; then
         echo "  policy-decode ready."
         POLICY_DECODE_READY=1
         break
-    fi
-    if [ -n "${POLICY_DECODE_PID:-}" ] && ! kill -0 $POLICY_DECODE_PID 2>/dev/null; then
-        echo "  policy-decode died during startup."
-        exit 1
     fi
     sleep 5
 done
@@ -121,14 +148,15 @@ fi
 echo "Waiting for policy at http://localhost:8000..."
 POLICY_READY=0
 for _i in $(seq 1 12); do
+    # Checked before the probe: another job's server on the same port would answer for a step that died.
+    if [ -n "${POLICY_PID:-}" ] && ! kill -0 $POLICY_PID 2>/dev/null; then
+        echo "  policy died during startup."
+        exit 1
+    fi
     if curl -sf "http://localhost:8000/health" > /dev/null 2>&1; then
         echo "  policy ready."
         POLICY_READY=1
         break
-    fi
-    if [ -n "${POLICY_PID:-}" ] && ! kill -0 $POLICY_PID 2>/dev/null; then
-        echo "  policy died during startup."
-        exit 1
     fi
     sleep 5
 done
@@ -152,7 +180,7 @@ GYM_CMD=(
     +require_complete=True
 )
 if [ "${_gym_resubmit:-${GYM_RESUBMIT:-}}" = 1 ]; then if [ "${_gym_keep_budget:-${GYM_RESUBMIT_KEEP_BUDGET:-}}" = 1 ]; then GYM_CMD+=(++resume_from_cache=True); else GYM_CMD+=(++resubmit=True ++resume_from_cache=True); fi; fi
-env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/swebench_pro srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/swebench_pro:/jobs/swebench_pro --account=acct --container-image=img --output=logs/driver-$SLURM_JOB_ID.log "${GYM_CMD[@]}" &
+env NEMO_GYM_OTEL_ENABLED=1 NEMO_GYM_OTEL_RUN_ID=jobs NEMO_GYM_OTEL_SPAN_GROUPS=default,verify NEMO_GYM_OTEL_LOGS_ENABLED=1 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf NEMO_GYM_BENCH_DIR=/jobs/swebench_pro srun --overlap --no-container-mount-home --nodelist="${gym_nodes[0]}" --nodes=1 --ntasks=1 --container-mounts=/jobs/swebench_pro:/jobs/swebench_pro --account=acct --container-image=img --output=logs/driver-$SLURM_JOB_ID.log "${GYM_CMD[@]}" &
 _gym_driver_pid=$!
 _gym_service_exited() {
     # A successful run tears its services down as the driver ends: if the driver is already gone, its status stands.

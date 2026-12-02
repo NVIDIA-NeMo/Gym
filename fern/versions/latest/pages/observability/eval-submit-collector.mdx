@@ -81,8 +81,18 @@ After the driver exits, the script waits one scrape interval so the final counte
 signals the collector process (not its `srun`) on its node, waits for a clean shutdown, and exits with the
 driver's return code. Once the collector stops, its step appends the node-local jsonl to the job directory.
 
+Each job picks its own collector ports when it starts: three consecutive free ports between 4320 and 5599
+on the collector's node (OTLP gRPC, OTLP HTTP, health), starting from a slot set by the Slurm job id and
+skipping ports that are in use or that the job's own services will take. The script exports them as
+`GYM_OTEL_GRPC_PORT`, `GYM_OTEL_HTTP_PORT` and `GYM_OTEL_HEALTH_PORT`, with `OTEL_EXPORTER_OTLP_ENDPOINT` for
+Gym's servers; the collector config reads them as `${env:...}`, and the health check
+probes the job's own health port, so two jobs on one node never send to each other's collector. The
+collector's own metrics are off (`service.telemetry.metrics.level: none`), so it opens no listener on 8888. The
+health check fails as soon as the collector's step has exited, even when another process answers on the port.
+A collector config written by a launcher from before the per-job ports keeps the fixed ports 4317-4319.
+
 With `vllm_traces: true`, each vLLM service whose API server runs on the collector's node is started
-with `--otlp-traces-endpoint http://localhost:4318/v1/traces`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf`
+with `--otlp-traces-endpoint http://localhost:${GYM_OTEL_HTTP_PORT}/v1/traces`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf`
 (vLLM defaults to gRPC) and `OTEL_SERVICE_NAME=<component>/<service>`, so its spans carry the same
 display identity as its scraped metrics. A service's own `extra_args` and `env` are kept, and an
 explicit `OTEL_SERVICE_NAME` in the service's `env` wins. Only a service with a single API server on the
@@ -102,7 +112,7 @@ that is not Gym's is left alone, and an id the span already carries is never ove
 | Model services (`type: vllm`, ...) | Prometheus scrape of `localhost:<port>/metrics` | `vllm:<name>` is renamed to `vllm_<name>` after parsing so histogram and counter types survive |
 | `dcgm-exporter`, `node_exporter` | Prometheus scrape on the node when the ports are set | per-GPU activity, memory and power; CPU, memory, network |
 | vLLM request spans (`vllm_traces: true`) | `vllm serve --otlp-traces-endpoint` to the collector's OTLP/HTTP port | one `llm_request` span per request with queue, prefill, decode and end-to-end time, time to first token and token counts; a child of the Gym model server's call, so it sits inside the rollout's trace. Needs the OpenTelemetry SDK in the vLLM image (the `vllm/vllm-openai` images have it); off by default because it roughly doubles a run's span volume |
-| Gym's servers (nemo-lens) | OTLP on `localhost:4317` (gRPC) and `:4318` (HTTP) | `gym.rollout.duration_ms`, `gym.verify.*`, FastAPI request metrics, one trace per rollout, log records with trace ids; see [Metrics](/main/observability/metrics) and [Span Groups](/main/observability/span-groups) |
+| Gym's servers (nemo-lens) | OTLP/HTTP on `localhost:$GYM_OTEL_HTTP_PORT`, the job's own port | `gym.rollout.duration_ms`, `gym.verify.*`, FastAPI request metrics, one trace per rollout, log records with trace ids; see [Metrics](/main/observability/metrics) and [Span Groups](/main/observability/span-groups) |
 | Spans, as metrics | `span_metrics` connector | every span becomes a duration histogram and a call counter (`traces_span_metrics_*`) keyed by span name, producer and, for sandboxes, provider, so sandbox start/exec latency and error rates need no metric of their own. Remote export only: the local `traces.jsonl` holds the spans themselves |
 
 Every batch carries resource attributes the dashboards filter on: `user`, `run_id` (the gym job id),

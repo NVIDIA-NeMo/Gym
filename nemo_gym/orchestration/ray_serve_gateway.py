@@ -70,7 +70,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--extra-args", default="", help="Raw extra flags appended verbatim to `vllm serve`.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # The traces flag names the job's collector port as a shell variable, which reaches the gateway unexpanded. It is
+    # expanded here, in the process job.sh started, not in a Serve replica.
+    args.extra_args = os.path.expandvars(args.extra_args)
+    return args
 
 
 def free_local_port() -> int:
