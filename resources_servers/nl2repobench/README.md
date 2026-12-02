@@ -62,11 +62,11 @@ snapshot instead of `git diff`:
    before the row is masked.
 4. The tarball is uploaded and restored into `/workspace`. With `grading_protocol: gym_strict` (the server's default; the shipped benchmark configs set `upstream`) it is
    extracted as is; with `upstream` the agent's packaging files and its files at the held-out test paths are deleted
-   first, as NL2RepoBench's own post-processor does. With `remove_agent_hook_files: true` (off by default, as upstream),
-   a `pytest.py`, `sitecustomize.py`, `usercustomize.py`, `*.pth` or `conftest.py` at the workspace root is deleted
-   too: with `PYTHONPATH=/workspace` they run inside the grading session and could rewrite outcomes. Agents do write a
-   root `conftest.py` for their own tests (about 1-2% of rows in our upstream runs), so turning it on changes `reward`
-   for those rows.
+   first, as NL2RepoBench's own post-processor does. A `pytest.py`, `sitecustomize.py`, `usercustomize.py` or `*.pth`
+   at the workspace root is deleted too: with `PYTHONPATH=/workspace` they would run inside the grading session and
+   could rewrite outcomes, and none has a role in verification (no agent wrote one in our upstream runs). With
+   `remove_agent_conftest: true` (off by default, as upstream) a root `conftest.py` is deleted as well. Agents do write
+   one for their own tests (about 1-2% of rows in our upstream runs), so turning it on changes `reward` for those rows.
 5. The task's `test_commands.json` commands (e.g. `pip install -e .` followed by a `pytest` invocation) are run in
    `/workspace`. Under `gym_strict`, if a non-final command (typically an install step) fails, the remaining commands
    are skipped, `verifier_error` records which one failed, and the row is `evaluation_completed=True` with
@@ -83,12 +83,14 @@ snapshot instead of `git diff`:
   the reference project can pass the held-out tests, including under `no_internet_preinstalled` and `block_target_v2`.
   Treat every mode other than `official` as an upper bound that narrows the leak, not as leak-proof. Denying egress in
   the verifier needs a check that each task's install commands work offline; that has not been done.
-- By default, as upstream, an agent's root `conftest.py`, `pytest.py`, `sitecustomize.py`, `usercustomize.py` or
-  `*.pth` runs inside the grading session and could change outcomes; set `remove_agent_hook_files: true` to delete them
-  before grading (for training rewards, for example).
+- By default, as upstream, an agent's root `conftest.py` runs inside the grading session and could change outcomes; set
+  `remove_agent_conftest: true` to delete it before grading (for training rewards, for example).
+- The agent's package is imported into the same pytest process that grades it, so code that runs at import can still
+  tamper with the session. Neither score is proof against a package written to game the tests.
 - `reward` follows upstream's parser, which sums every "N passed" line, so tests that print pytest summaries inflate it.
-  It is not safe as a training reward; use `clean_reward` for that, and note it is `None` for tasks whose implementation
-  ships inside the task image's pip or setuptools.
+  `clean_reward` is safer as a training reward, not safe: it reads only each pytest command's outer summary line, but
+  shares the limit above, and it is `None` for tasks whose implementation ships inside the task image's pip or
+  setuptools.
 - `clean_reward` reads each pytest command's outer summary line, which pytest 5.1 and newer print with a duration
   ("in 0.12s"); older pytest formats are not matched.
 - The guard wrappers (`block_target`, `block_target_v2`) keep the real binaries at `<tool>.nl2repobench-real` on the
@@ -133,7 +135,9 @@ seeded `start.md` (`OFFLINE_SPEC_NOTICE`), so the other modes never claim the sa
 `enforce_agent_no_network` and `agent_network_mode` decide the agent sandbox's egress; see the benchmark README for
 the table. In the no-internet modes the policy is deny-all except the resolved model-server host, and a
 `provider_options.network_policy` inherited from the sandbox config may not widen it: a `defaultAction` other than
-`deny` is refused at seed time.
+`deny` is refused at seed time. The no-internet modes and `block_target_v2` (whose deny rules are a network policy)
+need a provider that applies `network_policy` (OpenSandbox); on any other provider the seed is refused before a
+sandbox starts.
 
 ## No oracle/golden-patch mode
 

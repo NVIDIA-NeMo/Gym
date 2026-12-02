@@ -109,6 +109,28 @@ def test_the_refusal_does_not_name_the_real_binary_kept_beside_the_wrapper(tmp_p
     assert "nl2repobench-real" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("tool", "args", "shown"),
+    [
+        ("python3", ("-m", "pip", "install", "six"), "python3 -m pip install six"),
+        ("uv", ("pip", "install", "six"), "uv pip install six"),
+    ],
+)
+def test_the_python_and_uv_refusal_does_not_name_the_real_binary_either(
+    tmp_path: Path, tool: str, args: tuple[str, ...], shown: str
+) -> None:
+    kept = tmp_path / f"{tool}.nl2repobench-real"
+    kept.write_text("#!/usr/bin/env bash\necho REAL_CALLED\n")
+    kept.chmod(kept.stat().st_mode | stat.S_IEXEC)
+    wrapper = _render(_GUARD_SCRIPT_TEMPLATE_MODULE_AWARE, target="six", real_path=kept, tool_name=tool)
+
+    result = _run(wrapper, *args)
+
+    assert result.returncode == 1
+    assert f"blocked '{shown}'" in result.stderr
+    assert "nl2repobench-real" not in result.stderr
+
+
 def test_blanket_template_passes_through_unrelated_calls(tmp_path: Path) -> None:
     real = _fake_real_binary(tmp_path, name="pip")
     wrapper = _render(_GUARD_SCRIPT_TEMPLATE, target="six", real_path=real)

@@ -130,7 +130,7 @@ if $is_pkg_fetch; then
   for arg in "${{args[@]}}"; do
     a=$(norm "$arg")
     if [[ "$a" == *"$TARGET"* ]]; then
-      echo "nl2repobench guard: blocked '$(basename "$REAL") $*' - matches guarded task target '$TARGET' (package-fetch shape)" >&2
+      echo "nl2repobench guard: blocked '$(basename "$REAL" .nl2repobench-real) $*' - matches guarded task target '$TARGET' (package-fetch shape)" >&2
       exit 1
     fi
   done
@@ -424,11 +424,14 @@ _UPSTREAM_PACKAGE_FILES = (
     "MANIFEST.in",
 )
 # Files at the workspace root that would run inside the grading session (PYTHONPATH=/workspace puts the root first on
-# sys.path, and pytest loads a root conftest.py): an agent-written pytest.py, sitecustomize.py, usercustomize.py,
-# *.pth or conftest.py could rewrite outcomes or print a summary line both parsers trust. Upstream's grader does not
-# delete them, and agents do write a root conftest.py for their own tests (about 1-2% of rows in our upstream runs), so
-# deleting them changes `reward` for those rows: it is opt-in (remove_agent_hook_files).
-_AGENT_HOOK_FILES = ("pytest.py", "sitecustomize.py", "usercustomize.py", "*.pth", "conftest.py")
+# sys.path): an agent-written pytest.py, sitecustomize.py, usercustomize.py or *.pth could rewrite outcomes or print a
+# summary line both parsers trust. None of them has a role in a task's verification, so the upstream protocol always
+# deletes them; no agent wrote one at the root in our upstream runs, so `reward` stays comparable.
+_AGENT_STARTUP_HOOK_FILES = ("pytest.py", "sitecustomize.py", "usercustomize.py", "*.pth")
+# pytest also loads a root conftest.py, but agents do write one for their own tests (about 1-2% of rows in our upstream
+# runs) and upstream's grader keeps it, so deleting it changes `reward` for those rows: it is opt-in
+# (remove_agent_conftest).
+_AGENT_CONFTEST = "conftest.py"
 _UPSTREAM_STAGE_DIR = "/tmp/nl2repobench_agent_workspace"
 _UPSTREAM_PASSED_RE = re.compile(r"(\d+) passed")
 _UPSTREAM_FAILED_RE = re.compile(r"(\d+) failed")
@@ -442,7 +445,7 @@ def _upstream_restore_command(
     workspace: str = "/workspace",
     stage: str = _UPSTREAM_STAGE_DIR,
     *,
-    remove_agent_hook_files: bool = False,
+    remove_agent_conftest: bool = False,
 ) -> str:
     """Extract the agent tar to a staging dir, apply upstream's deletions, then overlay it onto the workspace.
 
@@ -451,7 +454,8 @@ def _upstream_restore_command(
     survive wherever the agent's copies were deleted.
     """
     names = " -o ".join(f"-name {shlex.quote(name)}" for name in _UPSTREAM_PACKAGE_FILES)
-    hooks = " -o ".join(f"-name {shlex.quote(name)}" for name in _AGENT_HOOK_FILES)
+    hook_files = _AGENT_STARTUP_HOOK_FILES + ((_AGENT_CONFTEST,) if remove_agent_conftest else ())
+    hooks = " -o ".join(f"-name {shlex.quote(name)}" for name in hook_files)
     test_paths = [
         f"{stage}/{path.strip('/')}"
         for path in test_files
@@ -463,12 +467,8 @@ def _upstream_restore_command(
         # `-type l` too: find does not follow links, so -delete removes the link itself. Left in, an agent's setup.py
         # symlink would replace the image's real packaging file in the overlay below.
         f"find {stage} \\( -type f -o -type l \\) \\( {names} \\) -delete; "
-        + (
-            f"find {stage} -maxdepth 1 \\( -type f -o -type l \\) \\( {hooks} \\) -delete; "
-            if remove_agent_hook_files
-            else ""
-        )
-        + f"{remove_tests}"
+        f"find {stage} -maxdepth 1 \\( -type f -o -type l \\) \\( {hooks} \\) -delete; "
+        f"{remove_tests}"
         f"tar -C {stage} -cf - . | tar -C {shlex.quote(workspace)} -xf -"
     )
 
@@ -556,10 +556,10 @@ class NL2RepoBenchResourcesServerConfig(BaseResourcesServerConfig):
     # Tasks whose clean_reward is None (left out of mean/clean_reward): targets no scrub can remove. Defaults to the
     # upstream tasks vendored inside pip/setuptools; set [] or another list for other task sets. Added 2026-11-02.
     clean_exclude_tasks: list[str] = Field(default_factory=lambda: list(_UPSTREAM_VENDORED_TARGETS))
-    # grading_protocol=upstream: also delete an agent-written root pytest.py, sitecustomize.py, usercustomize.py, *.pth
-    # or conftest.py before grading, so none runs inside the grading session (see _AGENT_HOOK_FILES). Off by default:
-    # upstream keeps them, and the official `reward` stays comparable with upstream and with earlier runs.
-    remove_agent_hook_files: bool = False
+    # grading_protocol=upstream: also delete an agent-written root conftest.py before grading, so it does not run inside
+    # the grading session (see _AGENT_CONFTEST). Off by default: upstream keeps it, and the official `reward` stays
+    # comparable with upstream and with earlier runs. The other root hook files are always deleted.
+    remove_agent_conftest: bool = False
     # no_internet_preinstalled only: grade in verify_image_override instead of the agent's task image. Needed when the task
     # image ships the reference repo under /workspace (the verifier extracts the agent workspace over /workspace without
     # wiping it). Off by default. Added 2026-10-24.
@@ -780,6 +780,18 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         # shutdown stops them again instead of leaving them to their TTL. Keyed by id(sandbox); (sandbox, task, phase).
         self._unstopped_sandboxes: dict[int, tuple[AsyncSandbox, str, str]] = {}
 
+    def _require_network_policy_provider(self, mode: str) -> None:
+        """Refuse a mode that needs network_policy on a provider that cannot apply it, before any sandbox exists."""
+        provider_name = next(iter(resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())))
+        if provider_name != "opensandbox":
+            # Only OpenSandbox applies network_policy; any other provider would silently give the agent open egress
+            # (or, for block_target_v2, leave its domain rules unenforced), so the seed is refused instead (422, not
+            # retried).
+            raise ResourcesSeedRejectedError(
+                f"agent_network_mode={mode!r} restricts egress, which sandbox provider {provider_name!r} cannot "
+                "apply; use the opensandbox provider or an open-egress mode"
+            )
+
     def _provider_options(self, *, phase: str) -> dict[str, Any]:
         options = deepcopy(self.config.sandbox_config.get("provider_options", {}))
         mode = self.config.agent_network_mode
@@ -798,6 +810,7 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         if mode == "block_target_v2":
             # Default-allow egress plus deny rules for source-hosting domains (guard_v2.DENY_EGRESS_TARGETS); the
             # pip/git/curl/python wrappers installed in _create_sandbox do the package-aware part.
+            self._require_network_policy_provider(mode)
             options["network_policy"] = network_policy_for_v2(options.get("network_policy"))
             return options
         if mode == "block_target":
@@ -808,14 +821,7 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
             return options
         # mode == "no_internet_preinstalled", or mode == "official" with
         # enforce_agent_no_network=True: deny-all except the policy_model host below.
-        provider_name = next(iter(resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())))
-        if provider_name != "opensandbox":
-            # Only OpenSandbox applies network_policy; any other provider would silently give the agent open egress,
-            # so the seed is refused instead (422, not retried).
-            raise ResourcesSeedRejectedError(
-                f"agent_network_mode={mode!r} restricts egress, which sandbox provider {provider_name!r} cannot "
-                "apply; use the opensandbox provider or an open-egress mode"
-            )
+        self._require_network_policy_provider(mode)
 
         # Deny-all except the model host, whatever provider_options inherited: an allow-all default or any allow rule
         # would break that contract, so the policy is rebuilt. Inherited deny rules are redundant but harmless; kept.
@@ -1326,7 +1332,7 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         if upstream:
             extract_result = await sandbox.exec(
                 _upstream_restore_command(
-                    task.test_files.files, remove_agent_hook_files=self.config.remove_agent_hook_files
+                    task.test_files.files, remove_agent_conftest=self.config.remove_agent_conftest
                 ),
                 cwd="/",
                 timeout_s=300,
@@ -1406,10 +1412,28 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         )
 
     async def verify(self, request: Request, body: NL2RepoBenchVerifyRequest) -> NL2RepoBenchVerifyResponse:
+        session_id = str(request.session.get(SESSION_ID_KEY, "unknown"))
+        # The base holds the session lock for the whole verification and keeps its result for the close retry window,
+        # so a repeated /verify (a client replaying a request whose response was lost) waits for the first and returns
+        # its score instead of grading again against a session the first already released.
+        async with self.verifying(session_id) as verification:
+            if verification.retained is not None:
+                return verification.retained.model_copy(deep=True)
+            response = await self._verify_session(body, session_id, lost=verification.is_lost)
+            if not verification.is_lost:
+                verification.retain(response.model_copy(deep=True))
+            return response
+
+    async def _verify_session(
+        self, body: NL2RepoBenchVerifyRequest, session_id: str, *, lost: bool
+    ) -> NL2RepoBenchVerifyResponse:
+        """Collect the session's workspace, release its agent sandbox, and grade the workspace in a fresh sandbox.
+
+        Runs inside ``verifying``, which holds the session lock; ``lost`` masks the row without collecting anything.
+        """
         task = _resolve_task(body, self._task_store, registry_template=self.config.task_image_registry_template)
         current_task_id = task_id(task)
         current_task_image = task_image(task, registry_template=self.config.task_image_registry_template)
-        session_id = str(request.session.get(SESSION_ID_KEY, "unknown"))
         sandbox_handle = body.sandbox_handle
 
         workspace_error: str | None = None
@@ -1418,72 +1442,69 @@ class NL2RepoBenchResourcesServer(SimpleResourcesServer):
         workspace_tar = b""
         workspace_collection_time_s = 0.0
 
-        # The same lock /close_session holds while it releases, so a close cannot interrupt the snapshot, and the
-        # session is read inside it: a close that held the lock has finished by now, and its stopped sandbox is gone
-        # from the table. Kept in the table until a stop succeeds, so a failed teardown stays reachable for a retry.
-        async with self.session_lock(session_id):
-            agent_session = self._agent_sessions.get(session_id)
-            if agent_session is None:
-                workspace_error = f"no agent session found for session {session_id!r}"
-                masked = lost_session_verification(workspace_error, failure_kind=SESSION_LOST)
-            else:
-                sandbox_handle = agent_session.sandbox_handle
-                started = monotonic()
+        # The caller holds the session lock /close_session takes while it releases, so a close cannot interrupt the
+        # snapshot: a close that held the lock has finished by now, and its stopped sandbox is gone from the table. The
+        # agent sandbox is stopped right after collection; a failed stop keeps it registered for verifying's retry.
+        agent_session = None if lost else self._agent_sessions.get(session_id)
+        if agent_session is None:
+            workspace_error = f"no agent session found for session {session_id!r}"
+            masked = lost_session_verification(workspace_error, failure_kind=SESSION_LOST)
+        else:
+            sandbox_handle = agent_session.sandbox_handle
+            started = monotonic()
+            try:
+                if agent_session.task_id != current_task_id:
+                    raise RuntimeError(
+                        f"NL2RepoBench session task {agent_session.task_id!r} does not match verify task "
+                        f"{current_task_id!r}"
+                    )
+                if agent_session.image != current_task_image:
+                    raise RuntimeError(
+                        f"NL2RepoBench session image {agent_session.image!r} does not match verify image "
+                        f"{current_task_image!r}"
+                    )
+                collected, collect_error = await self._collect_workspace(agent_session.sandbox, agent_session.workdir)
+                if collect_error is not None:
+                    workspace_error = collect_error
+                else:
+                    workspace_tar = collected or b""
+            except (NgFailureEvent, WorkspaceCollectionInfrastructureError) as error:
+                # The provider failed, not the agent: an attributed masked row, and no verifier runs.
+                print(
+                    f"NL2RepoBench workspace collection failed for {current_task_id}: {format_exc()}",
+                    file=sys.stderr,
+                )
+                workspace_error = f"{type(error).__name__}: {error}"
+                masked = {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "failure_kind": error.failure_kind if isinstance(error, NgFailureEvent) else VERIFIER_ERROR,
+                    "failure_reason": f"NL2RepoBench could not collect the agent's workspace: {workspace_error}",
+                }
+            except Exception as error:
+                # Any other failure here is this server's (a download error, a mismatched verify request), not
+                # the agent's: masked like the provider failures above, never scored 0.
+                print(
+                    f"Failed to collect NL2RepoBench workspace for {current_task_id}: {format_exc()}",
+                    file=sys.stderr,
+                )
+                workspace_error = f"{type(error).__name__}: {error}"
+                masked = {
+                    "reward": 0.0,
+                    "mask_sample": True,
+                    "failure_kind": VERIFIER_ERROR,
+                    "failure_reason": f"NL2RepoBench could not collect the agent's workspace: {workspace_error}",
+                }
+            finally:
+                workspace_collection_time_s = monotonic() - started
                 try:
-                    if agent_session.task_id != current_task_id:
-                        raise RuntimeError(
-                            f"NL2RepoBench session task {agent_session.task_id!r} does not match verify task "
-                            f"{current_task_id!r}"
-                        )
-                    if agent_session.image != current_task_image:
-                        raise RuntimeError(
-                            f"NL2RepoBench session image {agent_session.image!r} does not match verify image "
-                            f"{current_task_image!r}"
-                        )
-                    collected, collect_error = await self._collect_workspace(
-                        agent_session.sandbox, agent_session.workdir
-                    )
-                    if collect_error is not None:
-                        workspace_error = collect_error
-                    else:
-                        workspace_tar = collected or b""
-                except (NgFailureEvent, WorkspaceCollectionInfrastructureError) as error:
-                    # The provider failed, not the agent: an attributed masked row, and no verifier runs.
+                    await self.release_session_state(session_id)
+                except Exception:
                     print(
-                        f"NL2RepoBench workspace collection failed for {current_task_id}: {format_exc()}",
+                        f"Failed to stop the NL2RepoBench agent sandbox for {current_task_id}; a later "
+                        f"/close_session or shutdown retries: {format_exc()}",
                         file=sys.stderr,
                     )
-                    workspace_error = f"{type(error).__name__}: {error}"
-                    masked = {
-                        "reward": 0.0,
-                        "mask_sample": True,
-                        "failure_kind": error.failure_kind if isinstance(error, NgFailureEvent) else VERIFIER_ERROR,
-                        "failure_reason": f"NL2RepoBench could not collect the agent's workspace: {workspace_error}",
-                    }
-                except Exception as error:
-                    # Any other failure here is this server's (a download error, a mismatched verify request), not
-                    # the agent's: masked like the provider failures above, never scored 0.
-                    print(
-                        f"Failed to collect NL2RepoBench workspace for {current_task_id}: {format_exc()}",
-                        file=sys.stderr,
-                    )
-                    workspace_error = f"{type(error).__name__}: {error}"
-                    masked = {
-                        "reward": 0.0,
-                        "mask_sample": True,
-                        "failure_kind": VERIFIER_ERROR,
-                        "failure_reason": f"NL2RepoBench could not collect the agent's workspace: {workspace_error}",
-                    }
-                finally:
-                    workspace_collection_time_s = monotonic() - started
-                    try:
-                        await self.release_session_state(session_id)
-                    except Exception:
-                        print(
-                            f"Failed to stop the NL2RepoBench agent sandbox for {current_task_id}; a later "
-                            f"/close_session or shutdown retries: {format_exc()}",
-                            file=sys.stderr,
-                        )
 
         workspace_sha256 = hashlib.sha256(workspace_tar).hexdigest()
         workspace_bytes = len(workspace_tar)
