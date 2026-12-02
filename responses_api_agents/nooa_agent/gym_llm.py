@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 import aiohttp
-from nooa.agents.summarization import summary_fork_active
+from nooa.agents import summarization
 from nooa.unifiedllm import (
     AssistantPart,
     AssistantReasoning,
@@ -46,6 +46,13 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
 )
 from nemo_gym.trajectory import ModelCallRef, ObservationGap
+
+
+# Earlier NOOA revisions expose the same task-local marker without the accessor.
+if hasattr(summarization, "summary_fork_active"):
+    summary_fork_active = summarization.summary_fork_active
+else:
+    summary_fork_active = summarization._in_summary_fork.get
 
 
 class GymModelClient(Protocol):

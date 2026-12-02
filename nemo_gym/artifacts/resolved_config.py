@@ -20,7 +20,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_gym.config.global_config import AGENT_SERVER_TYPE_KEY_NAME, GlobalConfigDictParser
-from nemo_gym.config.harness_version import harness_version_location
+from nemo_gym.config.harness_version import SOURCE_REPOSITORIES, harness_version_field, harness_version_location
 from nemo_gym.config.secret_utils import hide_secrets_in_container
 from nemo_gym.utils.path_utils import resolved_config_path_for
 
@@ -71,7 +71,7 @@ def record_deployed_harness_versions(
             snapshot[instance.name] = OmegaConf.to_container(deployed_config[instance.name], resolve=False)
         if location is None:
             continue
-        name, block = location
+        agent, block = location
         deployed = instance.server_config
         saved = snapshot[instance.name][AGENT_SERVER_TYPE_KEY_NAME][instance.agent_type]
         if block is not None:
@@ -79,7 +79,16 @@ def record_deployed_harness_versions(
             if not deployed and block not in saved:
                 continue
             saved = saved.setdefault(block, {})
-        for field in (f"{name}_version", "hermes_repo") if name == "hermes" else (f"{name}_version",):
+        version_field = harness_version_field(agent)
+        assert version_field is not None
+        fields = [version_field]
+        if version_field == "hermes_version":
+            fields.append("hermes_repo")
+        elif agent in SOURCE_REPOSITORIES:
+            fields.append("harness_repo")
+        elif agent == "qwen_code_agent":
+            fields.append("qwen_version")  # Older configurations use this alias.
+        for field in fields:
             if field in deployed:
                 saved[field] = deployed[field]
             else:

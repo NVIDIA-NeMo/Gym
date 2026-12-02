@@ -16,7 +16,7 @@ cline_agent:
       model: ${policy_model_name}
       # Caps the Cline runs this agent server has in flight at once, across task sandboxes.
       concurrency: 32
-      # Sessions need an exact version whose platform checksums the adapter pins (see README).
+      # Sessions use an exact release with a published platform checksum (see README).
       cline_version: 3.0.55
       # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
       sandbox_provider: null

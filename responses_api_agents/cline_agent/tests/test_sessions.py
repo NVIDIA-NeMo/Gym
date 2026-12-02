@@ -230,7 +230,6 @@ def local_state(tmp_path):
         ),
         ({"cline_version": None}, {}, "Cline sandbox sessions require an exact cline_version, for example 3.0.55"),
         ({"cline_version": "3.0"}, {}, "Cline sandbox sessions require an exact cline_version, for example 3.0.55"),
-        ({"cline_version": "9.9.9"}, {}, "Cline 9.9.9 has no pinned runtime checksums; supported: 3.0.55"),
         ({"model_server": None}, {}, "Cline sandbox sessions require a Gym model_server and its model name"),
         ({"model": None}, {}, "Cline sandbox sessions require a Gym model_server and its model name"),
         (

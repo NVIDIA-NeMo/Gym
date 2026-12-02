@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from fastapi import Body, Request
 from nemo_fabric import Fabric, FabricConfig, RunRequest
+from packaging.version import Version
 from pydantic import ConfigDict, Field, PositiveInt
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
@@ -37,6 +38,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils.install_lock import install_lock
 
 
 LOG = logging.getLogger(__name__)
@@ -463,6 +465,7 @@ def _turns_used(output: dict[str, Any]) -> int:
 
 
 class NeMoFabricAgentConfig(BaseResponsesAPIAgentConfig):
+    nemo_fabric_version: str | None = None
     resources_server: ResourcesServerRef
     model_server: ModelServerRef
     adapter_id: str
@@ -532,14 +535,23 @@ class NeMoFabricAgent(SimpleResponsesAPIAgent):
         self.sem = Semaphore(self.config.concurrency)
         if self.config.adapter_project:
             project = Path(__file__).parent / self.config.adapter_project
-            self._adapter_python = str(project / ".venv" / "bin" / "python")
-            # The project pins its packages exactly instead of keeping a lock, so install it as plain requirements.
-            subprocess.run(["uv", "venv", "--allow-existing", ".venv"], cwd=project, check=True)
-            subprocess.run(
-                ["uv", "pip", "install", "--python", self._adapter_python, "-r", "pyproject.toml"],
-                cwd=project,
-                check=True,
-            )
+            venv = project / ".venv"
+            requirements = ["-r", "pyproject.toml"]
+            if self.config.adapter_project == "hermes_env":
+                if self.config.nemo_fabric_version:
+                    # Each Fabric release requires the matching Hermes adapter. Its Relay dependency can vary by release.
+                    version = str(Version(self.config.nemo_fabric_version))
+                    requirements.append(f"nemo-fabric-adapters-hermes=={version}")
+                    venv = project / ".harness-versions" / version / ".venv"
+                else:
+                    requirements.extend(["--extra", "default"])
+            venv.parent.mkdir(parents=True, exist_ok=True)
+            self._adapter_python = str(venv / "bin" / "python")
+            with install_lock(venv.with_suffix(".lock")):
+                subprocess.run(["uv", "venv", "--allow-existing", str(venv)], cwd=project, check=True)
+                subprocess.run(
+                    ["uv", "pip", "install", "--python", self._adapter_python, *requirements], cwd=project, check=True
+                )
 
     def _resources_server_base_url(self) -> str:
         config = get_first_server_config_dict(

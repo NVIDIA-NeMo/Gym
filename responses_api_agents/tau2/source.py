@@ -14,6 +14,7 @@
 # limitations under the License.
 """Helpers for fetching the Tau2/Tau3 source data used by the Gym bridge."""
 
+import hashlib
 import os
 import shutil
 import time
@@ -41,6 +42,14 @@ def get_tau2_bench_repo_url() -> str:
 
 def get_tau2_bench_ref() -> str:
     return os.environ.get(TAU2_BENCH_REF_ENV, DEFAULT_TAU2_BENCH_REF)
+
+
+def tau2_data_dir(agent_dir: Path) -> Path:
+    """Keep explicitly selected repositories and refs in separate data caches."""
+    if TAU2_BENCH_REPO_URL_ENV not in os.environ and TAU2_BENCH_REF_ENV not in os.environ:
+        return agent_dir / "tau2_data"
+    source = f"{get_tau2_bench_repo_url()}\0{get_tau2_bench_ref()}"
+    return agent_dir / "tau2_data_versions" / hashlib.sha256(source.encode()).hexdigest()
 
 
 def _has_banking_knowledge_data(data_dir: Path) -> bool:

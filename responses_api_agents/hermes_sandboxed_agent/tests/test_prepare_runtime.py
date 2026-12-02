@@ -24,6 +24,9 @@ def test_requested_version_controls_checkout_and_cache(tmp_path):
     commits = []
     for version in ("first", "second"):
         (source / "version").write_text(version)
+        if version == "second":
+            (source / "uv.lock").write_text("test release lock")
+            git("add", "uv.lock")
         git("add", "version")
         git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", version)
         commits.append(git("rev-parse", "HEAD"))
@@ -50,7 +53,12 @@ install_python_packages() {
     local site="$DEPS_DIR/lib/python3.13/site-packages"
     mkdir -p "$site"
     printf '%s\n' "$DEPS_DIR/hermes-src" > "$site/__editable__hermes.pth"
-    echo installed >> "$DEPS_DIR/builds"
+    if [[ " $* " == *" -r "* ]]; then
+        grep -q 'test release lock' "$DEPS_DIR/hermes-requirements.txt"
+        [[ " $* " == *" --no-deps "* ]]
+    else
+        echo installed >> "$DEPS_DIR/builds"
+    fi
 }
 """)
     runtime = tmp_path / "runtime"
@@ -58,7 +66,19 @@ install_python_packages() {
     ripgrep.parent.mkdir(parents=True)
     ripgrep.write_text("#!/bin/sh\nexit 0\n")
     ripgrep.chmod(0o755)
-    env = os.environ | {"DEPS_DIR": str(runtime), "HERMES_REPO_URL": str(source)}
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/bash\nset -eu\n"
+        '[[ "$1" == export && "$2" == --project && " $* " == *" --frozen "* ]]\n'
+        'project="$3"\nwhile [[ "$1" != --output-file ]]; do shift; done\n'
+        'cat "$project/uv.lock" > "$2"\n'
+    )
+    uv.chmod(0o755)
+    env = os.environ | {
+        "DEPS_DIR": str(runtime),
+        "HERMES_REPO_URL": str(source),
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+    }
     for requested, expected, builds in (
         (commits[0], commits[0], 1),
         ("experiment", commits[1], 2),
@@ -76,3 +96,4 @@ install_python_packages() {
         actual = subprocess.check_output(["git", "-C", str(runtime / "hermes-src"), "rev-parse", "HEAD"], text=True)
         assert actual.strip() == expected
         assert len((runtime / "builds").read_text().splitlines()) == builds
+    assert (runtime / "hermes-requirements.txt").read_text() == "test release lock"

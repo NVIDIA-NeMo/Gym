@@ -26,6 +26,7 @@ from sympy import sympify
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputItem,
@@ -446,6 +447,8 @@ class TestApp:
         first_part = "$1"
         first_part_item = self._create_response_output_message(first_part)
         first_model_response = NeMoGymResponse(**self._create_response("first_part_id", first_part_item))
+        # Session harnesses can return the original prompt alongside the generated messages.
+        first_model_response.output.insert(0, NeMoGymEasyInputMessage(role="user", content=r"Try \boxed{x + 1}."))
         not_equal_verify_request = LibraryJudgeMathVerifyRequest(
             responses_create_params=deepcopy(model_create_params),
             response=first_model_response.model_copy(deep=True),
