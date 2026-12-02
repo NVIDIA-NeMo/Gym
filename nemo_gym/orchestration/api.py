@@ -30,6 +30,7 @@ from pydantic import (
     model_validator,
 )
 
+from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.orchestration.config_base import (
     ENV_VAR_NAME_RE,
     SAVED_CONFIG,
@@ -535,6 +536,7 @@ class SubmitConfig(StrictModel):
                     )
                 by_variable[bash_var(path)] = path
 
+        saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
         for service_name, service in self.deployed_services.items():
             if service.placement is None:
                 service.placement = sole_compute
@@ -624,12 +626,14 @@ class SubmitConfig(StrictModel):
 
             from nemo_gym.orchestration.planner import check_capacity
 
-            check_capacity(service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve)
+            # A saved config was accepted when it was submitted: a rule added since must not lock its run out of
+            # recovery and resubmission.
+            if not saved_config:
+                check_capacity(service_name, service, service_nodes, service_pools, service_gpus, is_ray_serve)
 
         self._validate_pd_services(compute)
 
         # A saved config holds the policy binding, and the resolved references, that submit settled.
-        saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
         if not saved_config:
             self._reject_pool_variable_references()
         if isinstance(compute, SlurmComputeConfig) and len(compute.node_pools) > 1:
@@ -844,3 +848,6 @@ class SubmitConfig(StrictModel):
                     f"vllm_pd service '{name}' pins its router to node_pool '{pd.node_pool}', but the driver reaches "
                     f"it over localhost and runs on the first node. Pin it to '{pools[0]}' or leave node_pool unset."
                 )
+
+
+__getattr__ = moved_names_getattr(__name__)

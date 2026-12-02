@@ -210,6 +210,18 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"
         ),
     },
+    "nemo_gym.orchestration.api": {
+        # The service types moved to services.py, and the strict-model and host-reference helpers to config_base.py.
+        **_names(
+            "nemo_gym.orchestration.services",
+            "0.8.0",
+            "BaseServiceConfig HealthCheckConfig",
+        ),
+        **_names("nemo_gym.orchestration.config_base", "0.8.0", "HOST_ENV_REFS RUNTIME_ENV_PREFIX"),
+        "_StrictModel": MovedPath(new="nemo_gym.orchestration.config_base:StrictModel", since="0.8.0"),
+        "_HostEnvRefs": MovedPath(new="nemo_gym.orchestration.config_base:HostEnvRefs", since="0.8.0"),
+        "_ENV_VAR_NAME_RE": MovedPath(new="nemo_gym.orchestration.config_base:ENV_VAR_NAME_RE", since="0.8.0"),
+    },
     "nemo_gym.eval.eval_plan": {
         # The planner's private id lookup, replaced by the shared row_task_id (which also reads materialized rows).
         "_row_task_id": MovedPath(new="nemo_gym.data.task_selection:row_task_id", since="0.8.0"),

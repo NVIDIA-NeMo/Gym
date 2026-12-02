@@ -98,6 +98,22 @@ def test_a_pd_service_is_planned_as_its_components_with_the_router_as_front():
     assert "nixl_side_channel_port" in by_path["llm/prefill"].ports
 
 
+def test_a_saved_config_with_a_group_larger_than_a_node_still_loads():
+    from nemo_gym.orchestration.config_base import SAVED_CONFIG
+
+    config = SubmitConfig.model_validate(
+        {
+            "services": {"policy": _vllm(8000, "gpu", tensor_parallel_size=16)},
+            "compute": {"hsg": {"type": "slurm", "account": "a", "node_pools": POOLS}},
+            "driver": {"container": "g", "benchmarks": {"b": {"run": {"policy_model": {}}}}},
+            "job": {"output_path": "/jobs"},
+            "otel": {"enabled": False},
+        },
+        context={SAVED_CONFIG: True},
+    )
+    assert config.services["policy"].tensor_parallel_size == 16
+
+
 def test_a_tensor_parallel_group_never_spans_nodes():
     with pytest.raises(ValueError, match=r"tensor_parallel_size=16.*exceeds gpus_per_node \(8\).*share one node"):
         _config({"policy": _vllm(8000, "gpu", tensor_parallel_size=16)})
