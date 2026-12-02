@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import subprocess
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +30,7 @@ from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExec
 from nemo_gym.server_runtime import MCPToolAccess
 from responses_api_agents.hermes_agent import app as hermes_app
 from responses_api_agents.hermes_agent import task_context as hermes_task_context
+from responses_api_agents.hermes_agent.runtime import host_python
 from responses_api_agents.hermes_agent.task_context import (
     READ_TASK_CONTEXT_OPERATION,
     TASK_CONTEXT_FILE,
@@ -382,10 +384,14 @@ async def test_one_name_for_a_grant_and_a_task_server_is_one_server(agent, monke
     "disabled, context, withheld",
     [
         (["skills"], {"skills_dir": "/app/skills"}, "skills"),
+        (["skills_tools"], {"skills_dir": "/app/skills"}, "skills_tools"),
         (["docs", "web"], {"mcp_servers": [url_server("docs")]}, "docs"),
+        (["mcp-docs", "web"], {"mcp_servers": [url_server("docs")]}, "mcp-docs"),
         (["skills", "docs"], {"mcp_servers": [url_server("docs")], "skills_dir": "/app/skills"}, "docs, skills"),
+        (["*"], {"skills_dir": "/app/skills"}, r"\*"),
+        (["all"], {"mcp_servers": [url_server("docs")]}, "all"),
     ],
-    ids=["skills", "mcp-server", "both"],
+    ids=["skills", "skills-older-name", "mcp-server", "mcp-server-canonical-name", "both", "wildcard", "all"],
 )
 async def test_a_task_whose_tools_the_configuration_disables_refuses_the_seed(  # noqa: F811
     agent, monkeypatch, disabled, context, withheld
@@ -401,5 +407,50 @@ async def test_a_task_whose_tools_the_configuration_disables_refuses_the_seed(  
 
     # The same configuration serves a task that declares none of them.
     await agent._check_task_tools(SimpleNamespace(), {})
-    agent.config.disabled_toolsets = ["web"]
+    # Another server's toolset, under either of its names, and another built-in toolset hide nothing of this task.
+    agent.config.disabled_toolsets = ["web", "search", "mcp-search"]
     await agent._check_task_tools(SimpleNamespace(), context)
+
+
+def test_the_entries_that_hide_task_tools_are_the_ones_hermes_resolves_that_way():
+    """The pinned Hermes itself says which ``disabled_toolsets`` entries take the skill tools or an MCP server's
+    tools away: each toolset it knows, its older toolset names, both wildcards and both names of the server."""
+    probe = """
+import json
+import model_tools
+from tools.registry import registry
+from toolsets import TOOLSETS
+
+# As Hermes registers a connected MCP server: its tools under mcp-<server>, with the bare name as an alias.
+schema = {"name": "mcp__sample__value", "description": "", "parameters": {"type": "object", "properties": {}}}
+registry.register(name="mcp__sample__value", toolset="mcp-sample", schema=schema, handler=lambda *a, **k: "")
+registry.register_toolset_alias("sample", "mcp-sample")
+every = model_tools._select_tool_names(None, None, True)
+removed = {}
+for entry in sorted({*TOOLSETS, *model_tools._LEGACY_TOOLSET_MAP, "all", "*", "sample", "mcp-sample"}):
+    removed[entry] = sorted(every - model_tools._select_tool_names(None, [entry], True))
+print(json.dumps({"every": sorted(every), "removed": removed}))
+"""
+    with tempfile.TemporaryDirectory() as hermes_home:
+        answer = subprocess.check_output(
+            [str(host_python()), "-I", "-c", probe], text=True, env={**os.environ, "HERMES_HOME": hermes_home}
+        )
+    tools = json.loads(answer.strip().splitlines()[-1])
+    skill_tools = {"skills_list", "skill_view", "skill_manage"}
+    assert skill_tools | {"mcp__sample__value"} <= set(tools["every"])
+    assert len(tools["removed"]) > 50
+
+    for entry, removed in tools["removed"].items():
+        hides_skills = bool(skill_tools & set(removed))
+        hides_server = "mcp__sample__value" in removed
+        assert bool(hermes_app._withheld_task_toolsets([entry], server_names=[], has_skills=True)) == hides_skills, (
+            entry
+        )
+        assert (
+            bool(hermes_app._withheld_task_toolsets([entry], server_names=["sample"], has_skills=False))
+            == hides_server
+        ), entry
+    hiding = {
+        entry for entry, removed in tools["removed"].items() if (skill_tools | {"mcp__sample__value"}) & set(removed)
+    }
+    assert hiding == {"all", "*", "skills", "skills_tools", "sample", "mcp-sample"}

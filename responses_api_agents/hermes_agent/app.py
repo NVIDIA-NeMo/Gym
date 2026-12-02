@@ -305,6 +305,32 @@ def _indistinguishable_mcp_servers(server_names: Iterable[str]) -> list[list[str
     return sorted(sorted(names) for names in by_prefix.values() if len(names) > 1)
 
 
+# Entries of ``disabled_toolsets`` that take a task's tools away, as Hermes resolves them. ``all`` and ``*`` name
+# every toolset. The skill tools are the ``skills`` toolset, which Hermes also accepts as ``skills_tools``.
+_EVERY_TOOLSET = frozenset({"all", "*"})
+_SKILL_TOOLSETS = frozenset({"skills", "skills_tools"})
+
+
+def _withheld_task_toolsets(disabled: Iterable[str], *, server_names: Iterable[str], has_skills: bool) -> list[str]:
+    """The entries of ``disabled`` that would hide tools the task declares.
+
+    Hermes subtracts the disabled toolsets after the ones it enables. It registers an MCP server's tools as the
+    toolset ``mcp-<server>`` and accepts the bare server name for it.
+    """
+    servers = set(server_names)
+    withheld = []
+    for entry in sorted(set(disabled)):
+        if entry in _EVERY_TOOLSET:
+            hides = bool(servers) or has_skills
+        elif entry in _SKILL_TOOLSETS:
+            hides = has_skills
+        else:
+            hides = entry in servers or entry.removeprefix("mcp-") in servers
+        if hides:
+            withheld.append(entry)
+    return withheld
+
+
 def _model_call_timeout_failures(raw_observations: object) -> list[NgFailureEvent]:
     """The model calls Hermes dropped at its stale timeout, as failures the harness observed.
 
@@ -760,9 +786,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 + "; ".join(" and ".join(names) for names in indistinguishable)
             )
         # The worker passes disabled_toolsets on, and Hermes applies it after the toolsets it enables.
-        disabled = set(self.config.disabled_toolsets or [])
-        withheld = sorted(disabled & set(servers)) + (
-            ["skills"] if skills_dir is not None and "skills" in disabled else []
+        withheld = _withheld_task_toolsets(
+            self.config.disabled_toolsets or [], server_names=servers, has_skills=skills_dir is not None
         )
         if withheld:
             raise AgentSeedRejectedError(
