@@ -491,7 +491,9 @@ def test_the_rows_are_the_relay_presets_questions_without_its_system_prompt_and_
     (dataset,) = settings(config, AGENT)["datasets"]
     (relay_dataset,) = settings(relay, RELAY_AGENT)["datasets"]
 
+    # The session preset is the catalog entry browsecomp/builtin_search; the deprecated relay preset keeps browsecomp.
     assert dataset == relay_dataset | {
+        "taskset": "browsecomp/builtin_search",
         "jsonl_fpath": "benchmarks/browsecomp/data/browsecomp_opencode_benchmark.jsonl",
         "prepare_script": "benchmarks/browsecomp/prepare_opencode.py",
     }
