@@ -1914,7 +1914,8 @@ COMMANDS = {
             _value_flag(
                 "settle-receipt",
                 "settle_receipt_fpath",
-                "With --settle-into-source: write the judge-only recovery job's receipt to this file.",
+                "With --settle-into-source: write the judge-only recovery job's receipt to this file. The pass then "
+                "recomputes the source run's aggregate metrics after the settlement and does not aggregate --output.",
                 quote=True,
             ),
             _bool_flag(

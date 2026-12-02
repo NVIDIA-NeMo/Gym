@@ -234,9 +234,9 @@ class RolloutReverificationConfig(RemovedRolloutOptionsMixin, UploadRolloutsConf
         default=None,
         description=(
             "Recovery-only: with settle_into_source, where the judge-only recovery job writes its receipt. After the "
-            "settlement the source run's aggregate metrics and quality summary are recomputed from the settled rows, "
-            "and the receipt records what was selected, judged, settled and left as it was; a pass that fails leaves "
-            "a failed receipt naming the error."
+            "settlement the source run's aggregate metrics and quality summary are recomputed from the settled rows "
+            "(the re-verified output itself is not aggregated), and the receipt records what was selected, judged, "
+            "settled and left as it was; a pass that fails leaves a failed receipt naming the error."
         ),
     )
 
@@ -2141,7 +2141,15 @@ class RolloutReverificationHelper(BaseModel):
             export_rollouts([_rollout_for_export(r) for r in results])
 
         # Compute and write aggregate metrics via /aggregate_metrics on each agent server
-        if config.disable_aggregation:
+        if config.settle_receipt_fpath is not None:
+            # The judge-only job recomputes the source run's metrics once it has settled. Aggregating this output first
+            # adds nothing, and a server that refuses an incomplete row set would fail the pass before it settles.
+            print(
+                "Skipping the aggregate metrics of the re-verified output: the source run's are recomputed after "
+                "the settlement."
+            )
+            aggregate_metrics_fpath = None
+        elif config.disable_aggregation:
             print(
                 "Skipping aggregate-metrics computation because disable_aggregation=True. "
                 "Run `gym eval aggregate` after all shards finish to compute the global metrics."
