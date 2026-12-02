@@ -75,10 +75,12 @@ from nemo_gym.data.tasks.harbor.build_plan import (
     BuildError,
 )
 from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
+from nemo_gym.data.tasks.harbor.entries import entry_target
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.hub import (
     HubError,
     datasets_dir,
+    is_hub_ref,
 )
 from nemo_gym.data.tasks.harbor.manifest import (
     ManifestError,
@@ -1537,6 +1539,28 @@ def sandbox_provider_from_overrides(overrides: list[str], sandbox: str | None) -
     return _block_provider_name(overrides, sandbox, SANDBOX_BLOCK_KEY)
 
 
+def require_sandbox_block(overrides: list[str], sandbox: str | None, *, target: str) -> None:
+    """Refuse a task-folder run whose configuration names no sandbox provider, before any server starts.
+
+    Task containers have no default provider: the ``sandbox:`` block comes from ``--sandbox <provider>`` or from the
+    configuration the command names, and the run config points the server's ``sandbox_provider`` at it. Without a
+    block naming one provider, the environment server would stop at startup with an error about the merged config
+    that does not name the flag. A ``target`` that is a local path that does not exist is left to preparation, so
+    the user learns about the wrong path first.
+
+    Raises:
+        ValueError: naming ``--sandbox`` when no ``sandbox:`` block names one provider.
+    """
+    if not is_hub_ref(target) and entry_target(target) is None and not Path(target).expanduser().exists():
+        return
+    if _block_provider_name(overrides, sandbox, SANDBOX_BLOCK_KEY) is None:
+        raise ValueError(
+            f"No sandbox provider for the task containers (the configuration has no `{SANDBOX_BLOCK_KEY}:` block "
+            "naming one provider). Pass --sandbox docker to run them on this machine's Docker, or name another "
+            "provider, e.g. --sandbox opensandbox."
+        )
+
+
 # The sandbox provider block's image credentials (OpenSandbox's `images.auth`: image prefix to username and
 # password), the one place a deployment names registry credentials; prepare reads private images with the same.
 SANDBOX_IMAGES_AUTH_KEY = "images.auth"
@@ -1709,8 +1733,10 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             if not agent_name:
                 args._parser.error("A Harbor target needs `--agent <harness>` (for example `--agent hermes_agent`)")
             agent = resolve_agent(agent_name)
-        if sandbox is not None:
-            resolve_sandbox_config(sandbox)
+        # A benchmark's run loads its config too, so its preparation overrides hold everything the server reads.
+        require_sandbox_block(
+            preparation_overrides if preparation_overrides is not None else overrides, sandbox, target=args.target
+        )
         harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
         args._parser.error(str(exc))
@@ -2145,9 +2171,8 @@ def validate_target(
     try:
         agent = agent or resolve_agent(ORACLE_AGENT)
         sandbox = getattr(args, "sandbox", None)
-        if sandbox is not None:
-            resolve_sandbox_config(sandbox)
         preparation = preparation_overrides if preparation_overrides is not None else overrides
+        require_sandbox_block(preparation, sandbox, target=args.target)
         # `+harbor_output_root` (a submitted run's job directory) moves both, as it does for a model's run.
         output_root = output_root_from_overrides(preparation)
         prepared = prepare_target(

@@ -70,7 +70,9 @@ them. Either command takes `--exclude-tasks <name or glob>` to leave a task out.
 `None of the <n> dispatched rollouts produced a result {...}. Inspect <failures file>; the run has no score to report.`
 
 **Cause.** Every episode failed before a result row existed, most often because no sandbox could be created: Docker
-is not installed, `--sandbox` was left out, or the provider's endpoint or key is wrong.
+is not installed or not running, or the provider's endpoint or key is wrong. (When neither `--sandbox` nor the
+configuration supplies a `sandbox:` block, the command stops before any episode, with
+`No sandbox provider for the task containers`.)
 
 **Fix.** Read the failures file the message names, or each task's `failure.message` in the
 [run summary](/main/reference/task-folder-storage#the-run-summary). Pass `--sandbox <provider>` and check the provider
