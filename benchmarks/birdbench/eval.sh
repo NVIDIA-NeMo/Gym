@@ -232,13 +232,10 @@ if [[ "${DIALECT}" != "sqlite" || "${SPLIT}" != "dev" || "${VERSION}" != "dev_20
         DIALECT_ARGS+=("+birdbench_bird_sql_resources_server.resources_servers.bird_sql.spark_warehouse_dir=resources_servers/bird_sql/.bird_sql/spark_warehouse_${SPLIT}")
     fi
 fi
-SANDBOX_ARGS=(--config "${SANDBOX_CONFIG}")
-case "${SANDBOX_CONFIG}" in
-    *nemo_gym/sandbox/providers/docker/configs/docker.yaml)
-        # Grading needs no network, and Docker ignores bird_sql's network_policy: cut it in the provider block.
-        SANDBOX_ARGS+=("++sandbox.docker.create.network=none")
-        ;;
-esac
+SANDBOX_ARGS=()
+if [[ "${DIALECT}" == "sqlite" ]]; then
+    SANDBOX_ARGS=(--config "${SANDBOX_CONFIG}")
+fi
 mkdir -p "${OUTPUT_DIR}"
 
 # Reuses ${PREPARED_JSONL} when it exists and prepare.py's is_prepared_data_current() accepts it (a Spark file
@@ -268,7 +265,7 @@ gym eval run \
     --max-output-tokens "${MAX_OUTPUT_TOKENS}" \
     --num-repeats "${NUM_REPEATS}" \
     --concurrency "${CONCURRENCY}" \
-    "${SANDBOX_ARGS[@]}" \
+    ${SANDBOX_ARGS[@]+"${SANDBOX_ARGS[@]}"} \
     "${MODEL_ARGS[@]}" \
     ${DIALECT_ARGS[@]+"${DIALECT_ARGS[@]}"} \
     ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || EVAL_STATUS=$?
