@@ -502,7 +502,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
         # Checks in a row that could not run, with none run since: see _bounded_check.
         self._inconclusive_in_a_row = 0
-        # Bound concurrent checks and runtime uploads across the verifier sandboxes.
+        # Bounds the verifier sandboxes this server uses at once, from borrow or start to release. The host's share of
+        # each is the runtime upload and the provider's calls, while the check runs on the sandbox's CPU, so a slot held
+        # only around the check would leave the uploads unbounded.
         self._library_verifier_semaphore = MeteredSemaphore(
             self.config.library_verifier_max_concurrency,
             component="resources_server",
@@ -720,7 +722,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
                         raise _RuntimeBuildError(
                             f"building the check's runtime on this host failed: {error}"
                         ) from error
-                    await LIBRARY_CHECK_RUNTIME.install(sandbox, timeout_s=self.config.sandbox_install_timeout_seconds)
+                    await LIBRARY_CHECK_RUNTIME.install(
+                        sandbox, timeout_s=self.config.sandbox_install_timeout_seconds, platform=platform
+                    )
             except _RuntimeBuildError:
                 raise
             except SandboxRuntimeInstallError as error:

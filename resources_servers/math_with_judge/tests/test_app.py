@@ -1578,7 +1578,8 @@ class _InstalledRuntime:
             raise self.build_error
         return Path("python.tar.gz"), Path("site-packages.tar.gz")
 
-    async def install(self, sandbox: Any, *, timeout_s: float) -> None:
+    async def install(self, sandbox: Any, *, timeout_s: float, platform: Any = None) -> None:
+        self.platform = platform
         if self.install_error is not None:
             raise self.install_error
         self.installed = True
@@ -1818,6 +1819,8 @@ class TestLentSandboxCheck:
         response = await server.verify(self._request("\\boxed{4}"))
 
         assert runtime.installed and response.reward == 1.0
+        # The platform this server probed for the build is the one installed; the sandbox is not probed twice.
+        assert runtime.platform == "linux-x86_64" and math_with_judge_app.probe_sandbox_platform.await_count == 1
 
     @mark.parametrize(
         ("borrow_error", "sandbox_kwargs", "install_error", "failure_kind"),

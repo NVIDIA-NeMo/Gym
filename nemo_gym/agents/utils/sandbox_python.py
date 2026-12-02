@@ -86,6 +86,8 @@ _MACHINES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64
 _MANYLINUX_LEVELS = (40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 28, 17)
 # The build in progress for each cached archive, so concurrent cold-cache seeds in this process share one build.
 _BUILDS: dict[Path, asyncio.Task[None]] = {}
+# The inode, size and modification time of each cached Python archive whose checksum this process has verified.
+_VERIFIED_ARCHIVES: dict[Path, tuple[int, int, int]] = {}
 
 
 class SandboxRuntimeInstallError(RuntimeError):
@@ -235,9 +237,13 @@ async def _python_archive(platform: SandboxPlatform, *, version: str = PYTHON_VE
             partial.unlink(missing_ok=True)
 
     await _cached(path, download)
-    # The cache outlives this process, so check the bytes that are about to be uploaded.
-    if await asyncio.to_thread(_sha256, path) != expected:
-        raise RuntimeError(f"Cached Python build {path} does not match its pinned checksum; delete it to retry")
+    # The cache outlives this process, so check the bytes that are about to be uploaded: once per file, unless it changes.
+    stat = path.stat()
+    stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _VERIFIED_ARCHIVES.get(path) != stamp:
+        if await asyncio.to_thread(_sha256, path) != expected:
+            raise RuntimeError(f"Cached Python build {path} does not match its pinned checksum; delete it to retry")
+        _VERIFIED_ARCHIVES[path] = stamp
     return path
 
 
@@ -339,16 +345,20 @@ class SandboxPythonRuntime:
         )
         return check.return_code == 0 and check.error_type is None
 
-    async def install(self, sandbox: AsyncSandbox, *, timeout_s: float) -> None:
+    async def install(
+        self, sandbox: AsyncSandbox, *, timeout_s: float, platform: SandboxPlatform | None = None
+    ) -> None:
         """Build the runtime for the sandbox's platform on this host if needed, then upload and publish it.
 
-        ``timeout_s`` bounds the whole installation, including a build that another seed started. Raises
-        ``RuntimeError`` when the platform is unsupported, the host build or download fails, or the runtime fails
-        its import check in the sandbox, and ``TimeoutError`` when ``timeout_s`` runs out.
+        ``platform`` is the sandbox's, if the caller has probed it already. ``timeout_s`` bounds the whole
+        installation, including a build that another seed started. Raises ``RuntimeError`` when the platform is
+        unsupported, the host build or download fails, or the runtime fails its import check in the sandbox, and
+        ``TimeoutError`` when ``timeout_s`` runs out.
         """
         try:
             async with asyncio.timeout(timeout_s):
-                platform = await probe_sandbox_platform(sandbox)
+                if platform is None:
+                    platform = await probe_sandbox_platform(sandbox)
                 python_archive, site_packages_archive = await self.archives(platform)
                 setup = f"{self.directory}/.setup-{uuid4().hex}"
                 try:
