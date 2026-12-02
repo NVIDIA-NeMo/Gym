@@ -1,0 +1,54 @@
+name: birdbench/auto_ontology_agent
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: coding
+description: BIRD dev (1534 SQLite tasks) answered by Auto Ontology's ReAct agent, which searches its own catalog of the
+  databases and writes its own prompts and tools, in a sandbox per episode from the catalog image built by
+  benchmarks/birdbench/auto_ontology/build_image.sh. bird_sql grades the submitted query by unordered result-set
+  equality.
+modality:
+- text
+licensing: unknown
+authors:
+- ffrujeri
+maintainers:
+- ffrujeri
+capabilities:
+- coding
+- coding/data_query_coding
+- reasoning
+- reasoning/quantitative_reasoning
+- data_analysis
+- data_analysis/tabular_data_analysis
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+domains:
+- computer_science
+- data_science
+- general
+primary_metric: pass@1[avg-of-1]/accuracy
+# The catalog's embedding and reranking endpoint, and a sandbox provider that runs the catalog image.
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../auto_ontology_agent.yaml
+resources_server: bird_sql
+agent_server: auto_ontology_agent
+datasets:
+- name: birdbench
+  type: benchmark
+  jsonl_fpath: benchmarks/birdbench/data/birdbench_sqlite_dev_auto_ontology_agent.jsonl
+  prepare_script: benchmarks/birdbench/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: dev
+prompt_source: agent
+lifecycle: active
