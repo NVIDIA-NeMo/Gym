@@ -84,6 +84,7 @@ from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
     RESOURCES_TASK_STATE_PATH,
     RESOURCES_TASK_STATE_RELEASE_PATH,
+    VERIFIER_TIMEOUT_RETRIES_HEADER,
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
     CheckpointMode,
@@ -1364,10 +1365,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 by_id.setdefault(invocation.invocation_id, invocation)
             return list(by_id.values())
 
-        retries = self.config.verifier_retries if handles.resources_verify_step_type == "replay" else 0
+        decision = self.config.verifier_timeout_decision()
+        budget = self.config.verifier_retries if decision.action == OutcomeAction.RETRY else 0
+        # Spend the same budget at one boundary. A verifier that cannot replay the HTTP request
+        # may still be able to retry its own operation with the captured answer.
+        replay = handles.resources_verify_step_type == "replay"
+        retries = budget if replay else 0
+        local_retries = 0 if replay else budget
         for attempt in range(retries + 1):
             try:
-                result = await self._request_verification(body, handles.resources_cookies)
+                result = await self._request_verification(body, handles.resources_cookies, local_retries)
             except Exception as error:
                 invocations = retain(_failed_verifier_invocations(error))
                 if not isinstance(error, NgFailureEvent) or not error.event.is_verifier_timeout:
@@ -1398,7 +1405,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             ):
                 action, attribution = result.failure_outcome_action, result.failure_outcome_attribution
             else:
-                decision = self.config.verifier_timeout_decision()
                 action, attribution = decision.action, decision.attribution
             if action == OutcomeAction.RETRY and attempt < retries:
                 continue
@@ -1421,7 +1427,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 },
             ) from cause
 
-    async def _request_verification(self, body: dict[str, Any], cookies: dict[str, str]) -> SingleAgentTurnResult:
+    async def _request_verification(
+        self, body: dict[str, Any], cookies: dict[str, str], local_retries: int
+    ) -> SingleAgentTurnResult:
         limit = self.config.verifier_timeout_seconds
         timer = asyncio.timeout(limit)
         try:
@@ -1431,7 +1439,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     url_path="/verify",
                     json=body,
                     cookies=cookies,
-                    headers={CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"},
+                    headers={
+                        CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1",
+                        VERIFIER_TIMEOUT_RETRIES_HEADER: str(local_retries),
+                    },
                 )
                 content = await response.read()
                 await raise_boundary_failure(response, content=content)

@@ -37,15 +37,15 @@ script stays an inconclusive, masked result after the bound as before.
 When GNU `timeout` stops tests on the model's patch, DeepSWE reports `verifier_timeout` at the
 `verification` stage. The event records the task's configured limit (`verifier.timeout_sec`).
 
-The OpenCode benchmark recipe sets the resources server's
-`outcome_policy.by_stage.verification.by_failure_kind.verifier_timeout` to `retry`. DeepSWE then tests the
-same collected patch in a fresh sandbox, up to `inconclusive_verification_retries` additional times (default 2).
-If the patch still times out, the recipe returns an unresolved `retry` and single-agent-turn applies its verification policy. Its default `retry`
-requests a fresh rollout. Set the environment policy to `count_as_zero` to grade the timeout zero, or `fail`
-to stop ungraded. Each timeout remains observable, including those recovered by a later attempt.
+In a single-agent-turn episode, the environment's verification policy decides what happens on timeout.
+With the default `retry`, DeepSWE can test the same captured patch in a fresh sandbox inside `/verify`.
+The environment's `verifier_retries` limits the additional timeout attempts and the existing
+`inconclusive_verification_retries` bounds all additional sandbox attempts in that call. If the limit is
+reached, DeepSWE returns the selected failure ungraded and collection can retry the rollout. With
+`count_as_zero` or `fail`, the environment settles the first timeout. Each occurrence remains observable.
 
-A settled `count_as_zero` or `fail` from DeepSWE is preserved by single-agent-turn, including its attribution. Direct resources-server callers receive DeepSWE's own decision. Without the recipe override its default for this
-kind is `count_as_zero`. Provider-only timeouts and a golden patch past its limit stay inconclusive.
+Standalone resources-server calls use DeepSWE's own grading policy, which defaults to a counted zero for
+a confirmed test timeout on a model patch. Provider-only timeouts and golden-patch deadlines remain inconclusive.
 
 ## Oracle checkpoint
 

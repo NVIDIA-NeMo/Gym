@@ -31,8 +31,11 @@ environment_servers:
 ```
 
 With `retry`, the environment retries the same answer up to `verifier_retries` additional times (default one)
-when the resources server declares verification replayable at session seed. Other verifiers proceed directly
-to a fresh rollout attempt. Collection uses its existing rollout attempt budget. An exhausted timeout gets
+when the resources server declares verification replayable at session seed. Otherwise it sends the allowance in the
+`X-NG-Verifier-Timeout-Retries` request header. A verifier that can safely retry inside one call may spend that
+allowance on the same answer. Zero requests no internal timeout retries. On a replayable HTTP call the header
+is always zero, so both boundaries cannot spend the same budget. If verification still times out or the verifier
+does not support a same-answer retry, a retryable failure requests a fresh rollout. Collection uses its existing rollout attempt budget. An exhausted timeout gets
 one unhealthy verdict. Each firing remains visible even when a later attempt succeeds.
 
 Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment uses this policy for its own timer and for unresolved timeouts returned by the resources server.

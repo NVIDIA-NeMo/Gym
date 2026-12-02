@@ -619,12 +619,14 @@ def _rollout_server(task_assets: Path, monkeypatch: MonkeyPatch, *, verifier_res
     return server, created
 
 
-async def _verify(server) -> tuple:
+async def _verify(server, *, timeout_retries=None) -> tuple:
     request = MagicMock()
     request.session = {SESSION_ID_KEY: "test-session"}
     await server.seed_session(request, DeepSWESeedSessionRequest.model_validate(_request()))
     with RequestFailureLog.capture() as log:
-        response = await server.verify(request, DeepSWEVerifyRequest.model_validate(_request()))
+        response = await server.verify(
+            request, DeepSWEVerifyRequest.model_validate(_request()), timeout_retries=timeout_retries
+        )
     return response, log
 
 
@@ -1413,15 +1415,12 @@ async def test_the_deadlines_own_rule_and_an_explicit_fail_decide_over_the_bound
 async def test_deadline_retry_uses_the_same_patch_and_preserves_every_attempt(task_assets, monkeypatch, recovers):
     deadline = VerifierResult(evaluation_completed=True, reward=0, verifier_timeout_s=1, verifier_exit_code=124)
     second = VerifierResult(evaluation_completed=True, reward=1) if recovers else deadline
-    policy = _config(task_assets, verification_policy={"by_failure_kind": {VERIFIER_TIMEOUT: "retry"}}).outcome_policy
     server, sandboxes = _rollout_server(
         task_assets,
         monkeypatch,
         verifier_results=[deadline, second],
-        inconclusive_verification_retries=1,
-        outcome_policy=policy,
     )
-    response, log = await _verify(server)
+    response, log = await _verify(server, timeout_retries=1)
     assert response.verification_attempts == 2
     assert response.evaluation_completed is recovers
     assert response.mask_sample is not recovers
@@ -1434,9 +1433,8 @@ async def test_deadline_retry_uses_the_same_patch_and_preserves_every_attempt(ta
     if recovers:
         assert response.reward == 1 and response.failure_kind is None
     else:
-        row = response.model_dump()
-        assert row["failure_outcome_action"] == "retry" and row["_ng_failure_terminal"] is False
-        assert row["_ng_failure_id"] in log.report.events
+        assert response.failure_outcome_action is None and response.failure_outcome_attribution is None
+        assert response.failure_report.failure_id in log.report.events
 
 
 def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(task_assets: Path) -> None:
@@ -1458,7 +1456,7 @@ def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(ta
 @pytest.mark.parametrize(
     "policy,message",
     [
-        ({"by_failure_kind": {VERIFIER_TIMEOUT: "verify"}}, "supports only count_as_zero, fail, retry"),
+        ({"by_failure_kind": {VERIFIER_TIMEOUT: "verify"}}, "supports only count_as_zero, fail"),
         ({"by_failure_kind": {"verifier_error": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"by_failure_class": {"model": "count_as_zero"}}, "verification policy supports only fail, retry"),
         ({"default_action": "count_as_zero"}, "verification policy supports only fail, retry"),
@@ -2298,6 +2296,29 @@ def test_environment_session_lends_the_agent_sandbox_and_verify_grades_its_captu
 
     sandboxes[0].stop.assert_awaited_once()
     assert server._session_id_to_sandbox == {} and server._episode_agent_sandboxes == {}
+
+
+@pytest.mark.parametrize("allowance,attempts", [(0, 1), (10, 3)])
+def test_environment_owned_timeout_returns_ungraded_with_bounded_attempts(
+    task_assets, monkeypatch, allowance, attempts
+):
+    from nemo_gym.server_runtime import VERIFIER_TIMEOUT_RETRIES_HEADER
+
+    server, _, capture = _session_server(task_assets, monkeypatch)
+    server._run_verifier.return_value = VerifierResult(evaluation_completed=False, reward=0, verifier_timeout_s=1)
+    seed = _environment_seed()
+    with TestClient(server.setup_webserver()) as client:
+        assert client.post("/seed_session", json=seed.model_dump(mode="json")).is_success
+        response = client.post(
+            "/verify", json=_environment_verify_body(seed), headers={VERIFIER_TIMEOUT_RETRIES_HEADER: str(allowance)}
+        )
+    assert response.is_success, response.text
+    result = DeepSWEVerifyResponse.model_validate(response.json())
+    assert result.verification_attempts == server._run_verifier.await_count == attempts
+    capture.assert_awaited_once()
+    assert result.mask_sample and not result.evaluation_completed
+    assert result.failure_outcome_action is None and result.failure_outcome_attribution is None
+    assert result.failure_report.events[result.failure_report.failure_id].is_verifier_timeout
 
 
 def test_failed_stop_after_capture_is_retried_with_the_captured_patch(

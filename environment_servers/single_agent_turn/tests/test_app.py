@@ -1722,7 +1722,7 @@ async def test_verify_says_that_the_resources_session_is_closed_afterwards() -> 
     [verify_call] = [call for _, path, call in client.calls if path == "/verify"]
     paths = [path for _, path, _ in client.calls]
     # So the Resources Server keeps the session tracked until the close, which then runs its close handler.
-    assert verify_call["headers"] == {"x-ng-checkpoint-close-follows": "1"}
+    assert verify_call["headers"]["x-ng-checkpoint-close-follows"] == "1"
     assert paths.index("/close_session") > paths.index("/verify")
 
 
@@ -2267,6 +2267,25 @@ async def test_replayable_verification_retries_the_same_answer_and_keeps_the_fir
     assert origin.event_id in row["_ng_failure_events"]
     summary = summarize_timeouts([read_rollout_timing(row)])
     assert (summary.observed_events, summary.timed_out) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "step,action,delegated",
+    [("wait", "retry", 3), ("replay", "retry", 0), ("wait", "fail", 0), ("wait", "count_as_zero", 0)],
+)
+async def test_verifier_timeout_retries_are_spent_at_one_boundary(step, action, delegated):
+    from nemo_gym.core import StageOutcomePolicyConfig
+    from nemo_gym.server_runtime import VERIFIER_TIMEOUT_RETRIES_HEADER
+
+    environment, client = _environment_server()
+    client.responses[0].headers["x-ng-checkpoint-verify"] = step
+    environment.config.verifier_retries = 3
+    environment.config.outcome_policy = StageOutcomePolicyConfig(
+        by_stage={"verification": {"by_failure_kind": {"verifier_timeout": action}}}
+    )
+    await environment.run_request(_request())
+    [verify] = [kwargs for _, path, kwargs in client.calls if path == "/verify"]
+    assert verify["headers"][VERIFIER_TIMEOUT_RETRIES_HEADER] == str(delegated)
 
 
 async def test_a_transport_timeout_before_the_verification_deadline_keeps_its_own_cause():

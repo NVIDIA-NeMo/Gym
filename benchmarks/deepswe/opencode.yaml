@@ -12,12 +12,6 @@ deepswe_opencode_resources_server:
   _inherit_from: deepswe_resources_server
   resources_servers:
     deepswe:
-      # Re-test the collected patch in a fresh verifier sandbox before requesting another rollout.
-      outcome_policy:
-        by_stage:
-          verification:
-            by_failure_kind:
-              verifier_timeout: retry
       sandbox_model_server:
         type: responses_api_models
         name: policy_model
