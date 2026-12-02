@@ -13,7 +13,9 @@ import pytest
 from nemo_gym import rollout_reverification
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.rollout_reverification import (
+    OutputPaths,
     RolloutReverificationConfig,
+    _prepare_payloads,
     bind_judge_failures,
     due_judge_failures,
     rejudge_saved_judge_failures,
@@ -27,6 +29,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
 
@@ -160,6 +163,60 @@ def test_a_rejudgment_that_fails_again_spends_a_failure_attempt(tmp_path, classe
         store.close_rejudgment(identity, pending.operation_id)
 
     assert RolloutStore.read(output)._state.failure_count(identity) == spent + 1
+
+
+def test_a_rejudgment_that_fails_again_is_saved_once_without_inline_media(tmp_path):
+    media = {"ng_agent_observations": {"records": [{"conversation": [{"content": [{"image_url": DATA_URL}]}]}]}}
+    output, _ = _run(tmp_path, judge_failures=1, evidence=media)
+    # The judge failure as the run saved it, which is what a re-judging pass binds.
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["ng_agent_observations"]["records"][0]["conversation"][0]["content"][0]["image_url"] == REFERENCE
+    identity = logical_rollout_id(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        # The verifier's reply echoes the task's request, image included.
+        again = failure | {
+            "_ng_failure_id": "judge-0-again",
+            "responses_create_params": request_with(DATA_URL),
+            "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+        }
+        assert store.record_rejudgment(failure, again)
+        # A pass that runs again after an interruption finds the settlement already saved.
+        assert store.record_rejudgment(failure, again) is False
+        store.close_rejudgment(identity, pending.operation_id)
+
+    [settled] = RolloutStore.read(output).failures()
+    assert settled["_ng_failure_id"] == "judge-0-again"
+    assert settled["responses_create_params"] == request_with(REFERENCE)
+
+
+def test_a_judge_failure_is_judged_again_with_its_full_input(tmp_path):
+    # A judge that reads the task's image gets it from the materialized inputs, not from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(
+        output, lambda: (rows, RunManifest.create(source, rows, {}, {})), resume=False
+    ) as store:
+        [row] = store.pending()
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "judge_failed", "_ng_failure_id": "j-0", "response": ANSWER})
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["responses_create_params"] == request_with(REFERENCE)
+
+    [payload] = _prepare_payloads(
+        materialized_path_for(output),
+        output,
+        OutputPaths(output=tmp_path / "out.jsonl", failures=tmp_path / "out_failures.jsonl"),
+        resume_from_cache=False,
+        selected_rollouts=[failure],
+    )
+
+    assert payload["responses_create_params"] == request_with(DATA_URL)
+    assert payload["response"] == ANSWER
 
 
 @pytest.mark.parametrize("classes", JUDGE_CLASSES)

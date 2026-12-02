@@ -14,6 +14,7 @@
 # limitations under the License.
 """The rollout rows a run writes: the private keys that mark a row, and the row as it is exported."""
 
+import hashlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -40,6 +41,10 @@ NG_NO_GENERATION_METADATA = {"ng_no_generation": "true"}
 # Set only by Gym, on the result it builds for a row the dispatch budget never started.
 NG_DISPATCH_DRAINED_KEY = "_ng_dispatch_drained"
 _MODEL_CALL_PAYLOAD_KEYS = ("request", "response", "request_raw", "response_raw")
+# Recovery and re-judging grade the answer a failed attempt saved under these keys, so a failure row keeps them exactly.
+_SAVED_ANSWER_KEYS = frozenset({"response", "_ng_failure_response", "_ng_failure_partial_response"})
+# A base64 data URL longer than this is replaced by a reference in a failure row.
+_MAX_INLINE_MEDIA_CHARS = 1024
 
 
 def is_no_generation_placeholder(response: Mapping[str, Any]) -> bool:
@@ -60,6 +65,42 @@ def _strip_capture_payloads(result: dict[str, Any]) -> None:
         if isinstance(call, dict):
             for key in _MODEL_CALL_PAYLOAD_KEYS:
                 call.pop(key, None)
+
+
+def _media_reference(data_url: str) -> str | None:
+    """The reference that replaces a base64 data URL (its media type, decoded size and the SHA-256 of its payload),
+    or None for a data URL that is not base64."""
+    header, _, payload = data_url.partition(",")
+    if not header.endswith(";base64"):
+        return None
+    media_type = header.removeprefix("data:").split(";", 1)[0] or "text/plain"
+    size = len(payload) * 3 // 4 - (len(payload) - len(payload.rstrip("=")))
+    return f"<omitted {media_type}: {size} bytes, sha256 {hashlib.sha256(payload.encode()).hexdigest()}>"
+
+
+def _without_inline_media(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a failure row in which every long base64 data URL is replaced by a reference to it.
+
+    Every attempt of a rollout saves its own failure row, and a trajectory repeats an image in each model request after
+    the one that added it, so inline media can grow one row to hundreds of megabytes. The task's own media stay in the
+    run's materialized inputs. Values under a saved-answer key are kept exactly, at any depth.
+    """
+    references: dict[str, str] = {}
+
+    def omit(value: Any) -> Any:
+        if isinstance(value, str):
+            if len(value) <= _MAX_INLINE_MEDIA_CHARS or not value.startswith("data:"):
+                return value
+            if value not in references:
+                references[value] = _media_reference(value) or value
+            return references[value]
+        if isinstance(value, dict):
+            return {key: item if key in _SAVED_ANSWER_KEYS else omit(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [omit(item) for item in value]
+        return value
+
+    return omit(row)
 
 
 def _rollout_for_export(result: dict[str, Any]) -> dict[str, Any]:

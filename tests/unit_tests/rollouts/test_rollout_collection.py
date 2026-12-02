@@ -16966,6 +16966,33 @@ class TestRunRecordWriter:
         if record_omitted:
             assert failures[1][TASK_INDEX_KEY_NAME] == 2 and failures[1][NG_OMITTED_ROLLOUT_KEY] is True
 
+    def test_failure_and_omitted_rows_are_written_without_inline_media(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+        from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
+
+        monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "3")
+        writer = _RunRecordWriter(tmp_path, "step_1", record_omitted_rollouts=True)
+        evidence = {"ng_trajectory": {"model_calls": [{"request": request_with(DATA_URL)}]}}
+        scored = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0, **evidence}
+        failed = {
+            TASK_INDEX_KEY_NAME: 1,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            NG_FAILURE_CLASS_KEY: "agent_run_error",
+            **evidence,
+        }
+        interrupted = {TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 0, NG_NO_PERSIST_KEY: True, **evidence}
+
+        for result in (scored, failed, interrupted):
+            writer.write(result)
+
+        assert self._lines(writer.rollouts_fpath) == [scored]
+        failures = self._lines(writer.failures_fpath)
+        assert [row[TASK_INDEX_KEY_NAME] for row in failures] == [1, 2]
+        for row in failures:
+            assert row["ng_trajectory"] == {"model_calls": [{"request": request_with(REFERENCE)}]}
+
     def test_the_sink_receives_each_record_as_the_shard_holds_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

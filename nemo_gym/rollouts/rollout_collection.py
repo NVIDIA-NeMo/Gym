@@ -62,6 +62,7 @@ from nemo_gym.artifacts.rollout_rows import (
     NG_NO_PERSIST_KEY,
     NG_TERMINAL_KEY,
     _rollout_for_export,
+    _without_inline_media,
 )
 from nemo_gym.artifacts.run_files import AGGREGATION_ERROR_KEY
 from nemo_gym.config.config_types import (
@@ -1566,14 +1567,17 @@ class _RunRecordWriter:
                 if self._status_expected is not None and self._status_written >= self._status_expected:
                     self.flush_status()
                 return None
-            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted_rollout_record(result))
+            omitted = _without_inline_media(omitted_rollout_record(result))
+            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted)
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
             line = orjson.dumps(
-                result
-                if NG_FAILURE_MAX_ATTEMPTS_KEY in result
-                else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
+                _without_inline_media(
+                    result
+                    if NG_FAILURE_MAX_ATTEMPTS_KEY in result
+                    else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
+                )
             )
         else:
             kind, fpath, line = "rollout", self.rollouts_fpath, orjson.dumps(result)
