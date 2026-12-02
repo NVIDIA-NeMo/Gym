@@ -58,6 +58,16 @@ receipts and analysis all remain private. Keep capture/output directories outsid
 Git; they contain the input traces. Leave `upload_rollouts` disabled. Published
 code or review evidence may contain synthetic cases and aggregate statistics only.
 
+The adaptive driver writes its result files (`rollouts.jsonl`, its summary, run
+record, aggregate metrics, `resolved-config.yaml` and
+`rollouts_materialized_inputs.jsonl`) readable by their owner only. When other
+accounts must read a run, for example to validate it, set the Resources Server's
+`output_permissions: umask`: the process umask then decides who else can read
+those files and a new output directory; only the owner can write them. An
+existing output directory keeps its permissions. Receipts and the judge cache
+stay private. Choose a umask and a parent directory that admit only people
+cleared for the input traces.
+
 ## Measurement contract
 
 The policy receives the exact frozen single-user-message wrapper containing the
@@ -149,14 +159,14 @@ It cannot generate a missing cached judgement. Both execution
 profiles reject judge receipt directories inside Git.
 
 The adaptive driver saves the actual resolved configuration beside the output
-as `resolved-config.yaml`, with secrets masked and private permissions. Resume
+as `resolved-config.yaml`, with secrets masked and the result files' permissions. Resume
 preserves that original snapshot, including when changed settings are rejected.
 Keep it with `.run.json`: Gym's generic redactor also masks token-named budget
 fields, whose fixed schedule remains in the run fingerprint and this contract.
 
 Before dispatch, the driver atomically saves the selected logical task inventory
-as `rollouts_materialized_inputs.jsonl` beside the output, with private
-permissions. Adaptive delivery attempts do not add inventory rows. Health reports
+as `rollouts_materialized_inputs.jsonl` beside the output, with the result
+files' permissions. Adaptive delivery attempts do not add inventory rows. Health reports
 use this inventory for expected and missing counts; the benchmark summary still
 uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.

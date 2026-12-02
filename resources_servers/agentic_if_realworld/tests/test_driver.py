@@ -5,6 +5,7 @@
 import asyncio
 import copy
 import json
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -33,20 +34,29 @@ from responses_api_agents.simple_agent.tests.test_app import _make_agent, _mock_
 
 
 @pytest.mark.parametrize(
-    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple",
+    "complete_stage,fail_last_dispatch,interrupted,fresh_resume,multiple,shared",
     [
-        (1, False, False, False, False),
-        (3, False, False, False, False),
-        (None, False, False, False, False),
-        (None, True, False, False, False),
-        (1, False, True, False, False),
-        (1, False, False, True, False),
-        (1, False, False, False, True),
+        (1, False, False, False, False, False),
+        (3, False, False, False, False, False),
+        (None, False, False, False, False, False),
+        (None, True, False, False, False, False),
+        (1, False, True, False, False, False),
+        (1, False, False, True, False, False),
+        (1, False, False, False, True, False),
+        (1, False, False, False, False, True),
     ],
 )
 @pytest.mark.parametrize("reasoning_effort", [None, "max"])
 def test_adaptive_capture_selected_parameters_and_resume(
-    tmp_path, monkeypatch, complete_stage, fail_last_dispatch, interrupted, fresh_resume, multiple, reasoning_effort
+    tmp_path,
+    monkeypatch,
+    complete_stage,
+    fail_last_dispatch,
+    interrupted,
+    fresh_resume,
+    multiple,
+    shared,
+    reasoning_effort,
 ):
     monkeypatch.setattr(gym_commit, "installed_gym_commit", lambda: "runtime-revision")
     # Keep checkout-wide identity fixed while exercising adaptive dispatch and resume.
@@ -272,6 +282,13 @@ def test_adaptive_capture_selected_parameters_and_resume(
             }
         },
     }
+    result_mode = 0o600
+    if shared:
+        # The process umask decides who reads the result files; this is what umask 027 leaves.
+        resource = settings["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
+        resource["output_permissions"] = "umask"
+        monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
+        result_mode = 0o640
     if fresh_resume:
         prewritten = OmegaConf.create(settings)
         recursively_hide_secrets(prewritten)
@@ -285,9 +302,9 @@ def test_adaptive_capture_selected_parameters_and_resume(
     inventory_bytes = inventory_path.read_bytes()
     inventory = [json.loads(line) for line in inventory_bytes.splitlines()]
     assert len(inventory) == (2 if interrupted or multiple else 1)
-    assert inventory_path.stat().st_mode & 0o077 == 0
+    assert inventory_path.stat().st_mode & 0o777 == result_mode
     assert all(
-        (tmp_path / name).stat().st_mode & 0o077 == 0
+        (tmp_path / name).stat().st_mode & 0o777 == result_mode
         for name in ["out.jsonl", "out.summary.json", "out_aggregate_metrics.json"]
     )
     assert all("_ng_attempt_index" not in row for row in inventory)
@@ -444,7 +461,10 @@ def test_adaptive_capture_selected_parameters_and_resume(
     assert run_settings["profile"] == (
         "adaptive_first_complete_max_effort_v1" if reasoning_effort else "adaptive_first_complete_v1"
     )
-    assert snapshot.observability_enabled is True and snapshot_path.stat().st_mode & 0o077 == 0
+    assert snapshot.observability_enabled is True and snapshot_path.stat().st_mode & 0o777 == result_mode
+    assert (tmp_path / "out.run.json").stat().st_mode & 0o777 == result_mode
+    # Receipts and journals stay private whatever the result files' permissions are.
+    assert all(path.stat().st_mode & 0o077 == 0 for path in verifier.receipt_dir.rglob("*.json"))
     snapshot_bytes = snapshot_path.read_bytes()
     last_stage = complete_stage if complete_stage is not None else len(core.PHASES) - 1
     assert [(seed, cap) for seed, cap, _ in calls] == list(core.PHASES[: last_stage + 1])
@@ -676,3 +696,14 @@ def test_pending_resume_binds_runtime_inputs(tmp_path, monkeypatch, change):
         with pytest.raises(RetryableTransportError, match="before dispatch"):
             asyncio.run(run_cell(dataset, "synthetic", **args, resume=True))
         assert generate.await_count == 2 and verify.await_count == 0
+
+
+@pytest.mark.parametrize("umask,mode", [(0o027, 0o640), (0o077, 0o600), (0o022, 0o644), (0o000, 0o644)])
+def test_umask_read_mode_follows_the_process_umask_without_changing_it(umask, mode):
+    previous = os.umask(umask)
+    try:
+        # Group and others get at most read access, even under a umask that would let them write.
+        assert rollout_driver.umask_read_mode() == mode
+        assert os.umask(umask) == umask
+    finally:
+        os.umask(previous)

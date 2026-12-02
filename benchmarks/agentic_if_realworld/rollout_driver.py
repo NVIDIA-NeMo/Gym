@@ -104,6 +104,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
     directory = private_path(Path(resource["receipt_dir"]))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Result files stay private unless the operator lets the process umask decide who reads them.
+    shared = resource.get("output_permissions", "private") == "umask"
+    output_mode = umask_read_mode() if shared else 0o600
     if raw_receipt:
         policy = {
             **{k: model[k] for k in ["endpoint", "model", "api_key_env"]},
@@ -159,7 +162,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     published_before = output.exists()
     if published_before and not config.resume_from_cache:
         raise ValueError("Existing rollout output requires explicit resume or a new run directory")
-    output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output.parent.mkdir(parents=True, exist_ok=True, mode=0o755 if shared else 0o700)
     lock = (directory / ".lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -194,6 +197,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         if not snapshot_path.exists():
             # JSON is valid YAML; reuse the atomic private receipt writer.
             write(snapshot_path, OmegaConf.to_container(snapshot, resolve=True))
+        # A resume keeps both files' bytes; their permissions follow this run's setting like the other result files.
+        inventory.chmod(output_mode)
+        snapshot_path.chmod(output_mode)
         # failures halt admission; deferred (receipted transport) failures wait for a resume while other tasks run.
         results, failures, deferred, validated_results = [], [], [], {}
         writing_failed = False
@@ -430,8 +436,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     finally:
                         stream.close()
                 if publish:
+                    staged_output.chmod(output_mode)
                     staged_output.replace(output)
                     for report in Path(pending).glob("*.json"):
+                        report.chmod(output_mode)
                         report.replace(output.parent / report.name)
     finally:
         lock.close()
@@ -506,3 +514,10 @@ async def write_aggregate_metrics(output: Path, records: list[dict], client: Ser
             }
         ],
     )
+
+
+def umask_read_mode() -> int:
+    """Return the read permissions the process umask leaves a new file; only its owner may write it."""
+    umask = os.umask(0o077)  # Python reads the umask only by setting it; keep new files private meanwhile.
+    os.umask(umask)
+    return 0o644 & ~umask
