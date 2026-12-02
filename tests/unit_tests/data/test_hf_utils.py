@@ -119,6 +119,8 @@ class TestDownloadHFDatasetAsJsonl:
             (None, False, _NO_TOKEN_MESSAGE + "\nor export HF_TOKEN.", True),
             # With implicit tokens off, HF_TOKEN is ignored: do not suggest it, and do not look a token up.
             (None, True, _NO_TOKEN_MESSAGE, False),
+            # A blank hf_token (spaces only) is sent as no token, so the message must not say a token was set.
+            ("   ", False, _NO_TOKEN_MESSAGE + "\nor export HF_TOKEN.", True),
             ("hf_x", False, _HF_TOKEN_MESSAGE, False),  # pragma: allowlist secret
             ("hf_x", True, _HF_TOKEN_MESSAGE, False),  # pragma: allowlist secret
         ],
