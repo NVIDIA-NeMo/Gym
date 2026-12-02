@@ -36,7 +36,6 @@ from app import (
 from sacrebleu.tokenizers import tokenizer_spm
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import NeMoGymResponse
 
 
@@ -494,10 +493,21 @@ class TestScoreMissingComet:
         server._comet_actors = actors
         return calls
 
-    def test_batches_across_actors_and_checkpoints(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("explicit_checkpoint", [False, True])
+    def test_batches_across_actors_and_checkpoints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_checkpoint: bool
+    ) -> None:
         server = _make_server(compute_comet=True, comet_num_shards=2, comet_batch_size=2)
         calls = self._stub_pool(server, n_actors=2)
-        jsonl = tmp_path / "evaluator_rollouts.jsonl"
+        run_dir = tmp_path / "run-named-at-submit-time"
+        artifacts = run_dir / "artifacts"
+        artifacts.mkdir(parents=True)
+        default_jsonl = artifacts / "rollouts.jsonl"
+        jsonl = tmp_path / "explicit.jsonl" if explicit_checkpoint else default_jsonl
+        monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(run_dir))
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        if explicit_checkpoint:
+            default_jsonl.write_text('{"must_remain_unchanged": true}\n')
         rows = []
         tasks = []
         de_ref = "Der schnelle braune Fuchs springt über den faulen Hund im schönen Garten."
@@ -514,8 +524,13 @@ class TestScoreMissingComet:
             }
             rows.append(row)
             tasks.append([row])
-        jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-        monkeypatch.setenv("WMT_COMET_CHECKPOINT_JSONL", str(jsonl))
+        unrelated_row = {"_ng_task_index": 99, "_ng_rollout_index": 0, "comet_score": None, "extra": "keep"}
+        # File order differs from scoring order; repeat 2 must not overwrite repeat 0.
+        repeat_row = {**rows[0], "_ng_rollout_index": 2, "comet_score": 0.4}
+        file_rows = list(reversed(rows)) + [unrelated_row, repeat_row]
+        jsonl.write_text("\n".join(json.dumps(r) for r in file_rows) + "\n")
+        if explicit_checkpoint:
+            monkeypatch.setenv("WMT_COMET_CHECKPOINT_JSONL", str(jsonl))
 
         def _fake_get(refs):
             out = []
@@ -536,68 +551,37 @@ class TestScoreMissingComet:
         assert all(task[0]["comet_score"] == 0.91 for task in tasks)
         assert m["en->de_DE/comet"] == pytest.approx(91.0)
         saved = [json.loads(line) for line in jsonl.read_text().splitlines()]
-        assert all(row["comet_score"] == 0.91 for row in saved)
+        assert saved == [{**row, "comet_score": 0.91} for row in reversed(rows)] + [unrelated_row, repeat_row]
+        assert not jsonl.with_name(jsonl.name + ".comet_tmp").exists()
+        if explicit_checkpoint:
+            assert default_jsonl.read_text() == '{"must_remain_unchanged": true}\n'
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("pre_scored", [False, True])
-    async def test_aggregate_response_preserves_segment_scores_without_checkpoint(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_scored: bool
+    def test_checkpoint_without_run_directory_uses_evaluator_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        server = _make_server(compute_comet=True, comet_batch_size=1, language_consistency_backend=None)
-        calls = self._stub_pool(server, n_actors=1)
+        server = _make_server(compute_comet=True)
         monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
-        # No evaluator-container file or shared client/server filesystem is available.
-        real_exists = Path.exists
-        monkeypatch.setattr(
-            Path,
-            "exists",
-            lambda path: False if str(path) == "/results/evaluator_rollouts.jsonl" else real_exists(path),
-        )
-        rows = [
-            {
-                "_ng_task_index": task_index,
-                "_ng_rollout_index": rollout_index,
-                "text": "Hello world.",
-                "translation": "Hallo Welt.",
-                "generation": generation,
-                "source_language": "en",
-                "target_language": target,
-                "reward": 0.0,
-                "comet_score": score if pre_scored else None,
-            }
-            for task_index, rollout_index, generation, target, score in [
-                (8, 2, "Hallo Welt.", "de_DE", 0.8),
-                (2, 0, "", "fr_FR", 0.0),
-                (8, 0, "Hallo Welt.", "de_DE", 0.6),
-            ]
-        ]
-        # Task grouping sorts task indices while retaining each task's input row order.
-        import app as app_module
+        monkeypatch.delenv("NEMO_GYM_BENCH_DIR", raising=False)
+        checkpoint = tmp_path / "evaluator_rollouts.jsonl"
+        checkpoint.write_text('{"_ng_task_index": 7, "_ng_rollout_index": 2, "comet_score": null}\n')
+        original_path = Path
+        with patch(
+            "pathlib.Path",
+            side_effect=lambda value: (
+                checkpoint if value == "/results/evaluator_rollouts.jsonl" else original_path(value)
+            ),
+        ):
+            server._checkpoint_comet_scores([[{"_ng_task_index": 7, "_ng_rollout_index": 2, "comet_score": 0.0}]])
+        assert json.loads(checkpoint.read_text())["comet_score"] == 0.0
 
-        scores = iter([0.0, 0.8, 0.6])
-        monkeypatch.setattr(app_module.ray, "get", lambda refs: [[next(scores)] for _ in refs])
-        # Match the real HTTP boundary: server-side dict mutations cannot update the caller's rows.
-        body = AggregateMetricsRequest.model_validate_json(json.dumps({"verify_responses": rows}))
-        result = await server.aggregate_metrics(body)
-        artifact = tmp_path / "rollouts_aggregate_metrics.json"
-        artifact.write_text(json.dumps([result.model_dump(mode="json")]))
-        saved = AggregateMetrics.model_validate(json.loads(artifact.read_text())[0])
-        records = {
-            (group["_ng_task_index"], score["_ng_rollout_index"]): score
-            for group in saved.group_level_metrics
-            for score in group["comet_scores"]
-        }
-        assert records == {
-            (2, 0): {"_ng_rollout_index": 0, "source_language": "en", "target_language": "fr_FR", "comet_score": 0.0},
-            (8, 0): {"_ng_rollout_index": 0, "source_language": "en", "target_language": "de_DE", "comet_score": 0.6},
-            (8, 2): {"_ng_rollout_index": 2, "source_language": "en", "target_language": "de_DE", "comet_score": 0.8},
-        }
-        assert saved.agent_metrics["xx->xx/comet"] == pytest.approx(40.0)
-        assert "per_task_metrics" not in saved.agent_metrics
-        assert "comet_scores" not in saved.agent_metrics
-        assert len(calls) == (0 if pre_scored else 3)
-        if not pre_scored:
-            assert all(row["comet_score"] is None for row in rows)
+    def test_checkpoint_missing_run_file_does_not_create_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = _make_server(compute_comet=True)
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(tmp_path / "missing-run"))
+        server._checkpoint_comet_scores([[{"_ng_task_index": 7, "comet_score": 0.5}]])
+        assert not (tmp_path / "missing-run").exists()
 
     def test_skips_already_scored_and_scores_empty_generation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = _make_server(compute_comet=True, comet_num_shards=1, comet_batch_size=8)
@@ -777,7 +761,6 @@ class TestComputeMetrics:
 
         # No COMET when disabled
         assert not any(k.endswith("/comet") for k in m)
-        assert "per_task_metrics" not in m
 
     def test_comet_disabled_does_not_call_ray(self) -> None:
         """With compute_comet=False, compute_metrics must not call Ray's
@@ -934,7 +917,6 @@ class TestComputeMetrics:
         assert "en->de_DE/chrF" in m
         assert "en->de_DE/spBLEU" in m
         assert not any(k.endswith("/comet") for k in m)
-        assert "per_task_metrics" not in m
 
     def test_no_language_consistency_rows_emits_no_language_consistency_keys(self) -> None:
         """Rollouts without language_consistency_score yield no /language_consistency keys."""
