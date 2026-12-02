@@ -246,7 +246,8 @@ AGENT_SERVER_REF_KEY_NAME = "agent_server"
 ENVIRONMENT_SERVER_TYPE_KEY_NAME = "environment_servers"
 # Agent types whose servers implement agent sessions (`_seed_agent_session_state`), so an environment server
 # such as `single_agent_turn_legacy` can drive them. Config composition cannot import agent apps to ask,
-# so this list is the source of truth; a unit test keeps it in step with the agent apps.
+# so this list is the source of truth; a unit test keeps it in step with the agent apps. An agent that inherits
+# sessions from a listed agent (a subclass) may be listed too, so its swaps keep agent sessions.
 AGENT_SESSION_AGENT_TYPES = frozenset(
     {
         "agentic_mme_agent",
@@ -1227,6 +1228,11 @@ Duplicate config paths:
             agent_name = (server.get(AGENT_SERVER_REF_KEY_NAME) or {}).get("name")
             if agent_name not in agent_names:
                 continue
+            if server.get("sandbox_provider") is not None or server.get("sandbox_config") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "
                 f"that agent type has no agent sessions, or its swap template runs on the host through /run."
