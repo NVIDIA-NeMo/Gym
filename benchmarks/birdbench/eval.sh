@@ -41,7 +41,7 @@
 #                                            data. Not gym's own `--split` (that one is fixed to `benchmark`).
 #   --sandbox-config PATH                  Default: nemo_gym/sandbox/providers/docker/configs/docker.yaml. The provider
 #                                            config whose `sandbox` block the server starts its verifier sandboxes from
-#                                            (SQLite dialect), e.g. nemo_gym/sandbox/providers/enroot/configs/enroot.yaml.
+#                                            (SQLite dialect), e.g. nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml.
 #   --concurrency N                        Default: 8. Caps concurrent in-flight requests
 #                                            (nemo_gym's own retry on 429/502/503/504/520 has no
 #                                            upper bound and no backoff growth -- see

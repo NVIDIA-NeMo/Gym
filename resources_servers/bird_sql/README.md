@@ -43,15 +43,16 @@ a query also matched a question whose gold result is empty.
   `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. The server refuses to start
   without it.
 - **Image and database.** `sandbox_config.image` (default `python:3.13.14-slim-trixie`) needs Python 3.11+ with
-  `sqlite3`, and the shell its provider runs commands with (bash for Enroot, E2B and OpenSandbox, so not Alpine).
+  `sqlite3`, and the shell its provider runs commands with (bash for E2B and OpenSandbox, so not Alpine).
   Its SQLite version decides which SQL functions a query can call, so keep it pinned. The default image has SQLite
   3.46.1, which lacks `IF()` (added in 3.48), while a server's own uv-managed Python may have a newer SQLite. A model
   answer using `IF()` now fails as the model's error; `IIF()` and `CASE` work. The row's database
   is uploaded into each sandbox (dev's largest is about 600 MB). To skip the upload, set
   `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that holds
   `<db_id>/<db_id>.sqlite`.
-- **Limits.** No network: `provider_options.network_policy` denies all egress on OpenSandbox and E2B; on Docker set
-  `network: none` in the provider block (`benchmarks/birdbench/eval.sh` does); Enroot cannot cut it. The runner
+- **Limits.** The verifier forces Docker's network to `none` and disables Internet on E2B. On OpenSandbox,
+  set `sandbox.opensandbox.networking.enforces_network_policy=true` on an enforcing router and retain the shipped
+  deny-all policy. Other providers are refused at startup. The runner
   needs none, and a query cannot open a connection: Python's `sqlite3` loads no extensions and runs one statement
   per call. Each query keeps `sql_execution_timeout_s`, now on the sandbox's CPU (`resources.cpu: 1`), so a gold
   query near the limit can time out (masked) where a larger host did not. `sandbox_config.memory_limit_mib` caps
