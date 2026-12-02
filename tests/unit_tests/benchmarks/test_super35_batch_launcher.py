@@ -463,7 +463,8 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
             assert env[key] == value, (benchmark, key)
 
 
-def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("devices", [None, "rdma_vf_rail0,rdma_vf_rail1", ""])
+def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.MonkeyPatch, devices: str | None) -> None:
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("PWD", "/scratch/gym")
     config = GlobalConfigDictParser().parse(
@@ -471,8 +472,7 @@ def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.Monke
             initial_global_config_dict=OmegaConf.create(
                 {
                     "config_paths": [str(BENCHMARK / "build_container_configs/current_sota_aga.yaml")],
-                    "slurm": {"account": "aga-account", "partition": "aga-batch", "qos": "aga-qos"},
-                    "shared_run_warmup_env_vars": {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8"},
+                    "shared_run_warmup_env_vars": {} if devices is None else {"MOONCAKE_DEVICE_NAMES": devices},
                 }
             ),
             skip_load_from_cli=True,
@@ -480,13 +480,24 @@ def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.Monke
             offline=True,
         )
     )
-    assert dict(config.slurm_run) == {"account": "aga-account", "partition": "aga-batch", "qos": "aga-qos"}
+    expected_devices = "rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3" if devices is None else devices
     for stage in (config.warmup, config.run):
-        assert stage.env.MOONCAKE_DEVICE_NAMES == "mlx5_7,mlx5_8"
-        assert stage.env.MC_TE_FILTERS == "mlx5_7,mlx5_8"
-        assert stage.env.UCX_NET_DEVICES == "REPLACE_WITH_AGA_UCX_DEVICES"
+        assert stage.env.MOONCAKE_DEVICE_NAMES == expected_devices
+        assert stage.env.MC_TE_FILTERS == expected_devices
+        assert stage.env.UCX_NET_DEVICES == expected_devices
+        assert (
+            not {
+                "NCCL_IB_HCA",
+                "NCCL_IB_ADDR_FAMILY",
+                "NCCL_IB_TIMEOUT",
+                "NCCL_SOCKET_IFNAME",
+                "NCCL_IB_ADAPTIVE_ROUTING",
+                "NCCL_DEBUG",
+                "NCCL_NET_PLUGIN",
+            }
+            & stage.env.keys()
+        )
         assert stage.env.LOCAL_RIPGREP_BINARY_PATH == "/scratch/gym/results/rg"
-        assert stage.env.SLURM_COMMENT == ""
         assert stage.env.MOUNTS == "/scratch:/scratch,/scratch/gym:/scratch/gym,/scratch/gym:/opt/Gym"
     assert config.warmup.env.MODEL == config.run.env.MODEL
     assert config.warmup.env.NUM_PREFILL_NODES == config.warmup.env.NUM_DECODE_NODES == 1

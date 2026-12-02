@@ -4,43 +4,41 @@
 config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
 
-# Replace REPLACE_WITH_* values before submitting. Account/partition/QOS must
-# be valid together; build/warmup and run can use separate Slurm settings.
 slurm:
-  account: REPLACE_WITH_AGA_ACCOUNT
-  partition: REPLACE_WITH_AGA_GPU_PARTITION
-  qos: REPLACE_WITH_AGA_GPU_QOS
+  account: nemotron_n4_post
+  partition: batch
+  qos: short
   container-mounts: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD}
 
 slurm_run:
-  account: ${slurm.account}
-  partition: ${slurm.partition}
-  qos: ${slurm.qos}
+  account: nemotron_n4_post
+  partition: batch
+  qos: short
 
 shared_run_warmup_env_vars:
-  # Check inside a compute-node container with ibv_devices/ibv_devinfo.
-  # Mooncake wants bare device names; UCX may need device:port entries.
-  # Alternatively use MOONCAKE_DEVICE_NAMES: "" and UCX_NET_DEVICES: all for
-  # discovery. Keep the filter aligned with the selected devices.
-  MOONCAKE_DEVICE_NAMES: REPLACE_WITH_AGA_RDMA_DEVICES
+  # AGA's cluster NCCL_IB_HCA selects these VF rails. Use the same devices
+  # for Mooncake/UCX, without NCCL's leading '=' exact-match marker.
+  MOONCAKE_DEVICE_NAMES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
   MC_TE_FILTERS: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
-  UCX_NET_DEVICES: REPLACE_WITH_AGA_UCX_DEVICES
+  UCX_NET_DEVICES: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
   UCX_TLS: rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc
   UCX_RNDV_SCHEME: get_zcopy
   UCX_RNDV_THRESH: "0"
-  # Retain GB200 defaults; confirm NVLink/MNNVL support and the registration
+  # Retain the existing defaults; confirm NVLink/MNNVL support and the registration
   # path on AGA. Each switch can now be disabled without editing the launcher.
   NCCL_CUMEM_ENABLE: "1"
   NCCL_MNNVL_ENABLE: "1"
   NCCL_NVLS_ENABLE: "1"
   WITH_NVIDIA_PEERMEM: "0"
-  # If needed, set NCCL_SOCKET_IFNAME/GLOO_SOCKET_IFNAME here; the launcher
-  # already preserves them. Do not reuse another node's VLLM_HOST_IP.
+  # Inherit AGA's managed NCCL_IB_HCA, NCCL_IB_ADDR_FAMILY, NCCL_IB_TIMEOUT,
+  # NCCL_SOCKET_IFNAME, NCCL_IB_ADAPTIVE_ROUTING, NCCL_DEBUG and NCCL_NET_PLUGIN.
+  # Do not duplicate or override them here. Their NCCL settings do not configure
+  # Mooncake/UCX's address-family or GID selection.
 
   SEGMENT: 1
-  SLURM_COMMENT: ""
-  SBATCH_CPU_PARTITION: REPLACE_WITH_AGA_CPU_PARTITION
-  SBATCH_CPU_QOS: REPLACE_WITH_AGA_CPU_QOS
+  SLURM_COMMENT: '{"OccupiedIdleGPUsJobReaper":{"exemptIdleTimeMins":"720","reason":"benchmarking","description":"POR - https://nvaiinfa.aha.io/ideas/ideas/NMP-I-791"}}'
+  SBATCH_CPU_PARTITION: cpu
+  SBATCH_CPU_QOS: batch
   MOUNTS: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
   # Copy the same pinned x86_64 ripgrep binary here; it runs in the sandbox.
   # Check the sandbox connection in env.yaml too. Its /mnt/s3-data runtime

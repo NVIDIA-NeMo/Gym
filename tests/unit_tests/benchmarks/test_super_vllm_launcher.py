@@ -413,6 +413,7 @@ srun() {
             for disk in (False, True)
             for network in (
                 {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8", "WITH_NVIDIA_PEERMEM": "1"},
+                {"MOONCAKE_DEVICE_NAMES": "rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3"},
                 {"MOONCAKE_DEVICE_NAMES": ""},
                 {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8", "MC_TE_FILTERS": "mlx5_8"},
                 {"MOONCAKE_DEVICE_NAMES": "mlx5_7", "MC_TE_FILTERS": ""},
@@ -1359,7 +1360,13 @@ printf '%s\n' "${VLLM_CACHE_ROOT-unset}" "${VLLM_ENABLE_STARTUP_PLAN-unset}" "${
             "NCCL_CUMEM_ENABLE": "0",
             "NCCL_MNNVL_ENABLE": "0",
             "NCCL_NVLS_ENABLE": "0",
-            "NCCL_SOCKET_IFNAME": "eth1",
+            "NCCL_IB_HCA": "=rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3",
+            "NCCL_IB_ADDR_FAMILY": "AF_INET6",
+            "NCCL_IB_TIMEOUT": "20",
+            "NCCL_SOCKET_IFNAME": "eth0",
+            "NCCL_IB_ADAPTIVE_ROUTING": "1",
+            "NCCL_DEBUG": "WARN",
+            "NCCL_NET_PLUGIN": "spcx",
             "GLOO_SOCKET_IFNAME": "eth1",
         }
         for devices in ("mlx5_7:1,mlx5_8:1", "all"):
