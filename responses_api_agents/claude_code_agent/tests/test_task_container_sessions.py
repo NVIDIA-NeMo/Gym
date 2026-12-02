@@ -63,6 +63,23 @@ async def launch(monkeypatch, instance, prompt="Fix the code", result=RESULT, *,
     return execute.await_args.args[0], response
 
 
+def transcript_archive(record):
+    """The archive of native transcripts that a sandbox session collects, with a transcript of one record."""
+    transcript = json.dumps(record).encode()
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
+        info = tarfile.TarInfo("projects/work/session.jsonl")
+        info.size = len(transcript)
+        archive.addfile(info, io.BytesIO(transcript))
+    return archive_bytes.getvalue()
+
+
+# The record that Claude Code 2.1.312 writes for the prompt into a session's transcript, with the fields that the
+# observation extraction reads from it. One record of a session is the smallest transcript from which the extraction
+# builds an invocation.
+PROMPT_RECORD = {"type": "user", "sessionId": "session", "message": {"role": "user", "content": "Fix the code"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("on_stdin", [False, True])
 async def test_instruction_reaches_the_cli_on_stdin_when_configured(monkeypatch, on_stdin):
@@ -154,7 +171,9 @@ OUTPUT_LIMIT_RESULT = failed_result(
 @pytest.mark.asyncio
 async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
     instance = agent(anthropic_base_url="https://model.example")
-    _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT)
+    state = sandbox_session()
+    transcripts = transcript_archive(PROMPT_RECORD)
+    _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT, state=state, transcripts=transcripts)
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
     assert response.error is None and response.metadata is None
@@ -162,6 +181,9 @@ async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
     # Every request of that turn got a response, so the turn is no transport error.
     _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
     assert instance.classify_outcome(metadata).failure_kind == "unknown"
+    # The invocation that the observation extraction builds from the transcript states the same ending.
+    invocation = next(record for record in state.observations.records if isinstance(record, AgentInvocation))
+    assert (invocation.status, invocation.error_type) == ("incomplete", "max_output_tokens")
 
 
 # The messages with which vLLM refuses a request above the model's context window, as the tests of the vLLM model
@@ -199,23 +221,6 @@ PROMPT_TOO_LONG_RESULT = failed_result(
         "conversation cannot be compacted; reduce attached files/tools or start with less context."
     ),
 )
-
-
-def transcript_archive(record):
-    """The archive of native transcripts that a sandbox session collects, with a transcript of one record."""
-    transcript = json.dumps(record).encode()
-    archive_bytes = io.BytesIO()
-    with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
-        info = tarfile.TarInfo("projects/work/session.jsonl")
-        info.size = len(transcript)
-        archive.addfile(info, io.BytesIO(transcript))
-    return archive_bytes.getvalue()
-
-
-# The record that Claude Code 2.1.312 writes for the prompt into a session's transcript, with the fields that the
-# observation extraction reads from it. One record of a session is the smallest transcript from which the extraction
-# builds an invocation.
-PROMPT_RECORD = {"type": "user", "sessionId": "session", "message": {"role": "user", "content": "Fix the code"}}
 
 
 @pytest.mark.asyncio
