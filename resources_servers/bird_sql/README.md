@@ -65,6 +65,10 @@ a query also matched a question whose gold result is empty.
     `cpython-3.13.14+20260805-<arch>-unknown-linux-<libc>-install_only_stripped.tar.gz` (`x86_64` and `gnu` for the
     default image on an x86-64 host) from the python-build-standalone release `20260805` elsewhere and put it there;
     its SHA-256 is still checked. Without it, startup fails and says the download failed, not the sandbox.
+  - **In the image.** A grading image that already holds the runtime gets no upload. The runtime's directory depends
+    only on the pinned build: print it with `python -c "from resources_servers.bird_sql.verifier_sandbox import
+    GRADER_RUNTIME; print(GRADER_RUNTIME.directory)"` and unpack the archive above into it, unless the provider
+    mounts over `/tmp`.
 - **Database.** The row's database is uploaded into each grade's directory (dev's largest is about 600 MB). To skip
   the upload, set `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that
   holds `<db_id>/<db_id>.sqlite`; the Environment Server's `verifier_sandbox` needs the same mount. Such a copy is

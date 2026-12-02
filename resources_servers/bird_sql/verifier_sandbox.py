@@ -34,8 +34,12 @@ _HERE = Path(__file__).parent
 _RUNNER_SOURCES = {name: (_HERE / name).read_text() for name in ("sandbox_runner.py", "eval_utils.py")}
 # The runner's interpreter: the pinned CPython build (3.13.14, with SQLite 3.53.1) that uv also gives this server's own
 # environment, so a query gets the functions and the query planner the host grader had, whatever SQLite the image has.
-# Built once on this host (downloaded and checked; see SandboxPythonRuntime) and uploaded once into each sandbox.
-GRADER_RUNTIME = SandboxPythonRuntime(harness="bird-sql-grader", requirements=(), import_check="import sqlite3")
+# Built once on this host (downloaded and checked; see SandboxPythonRuntime) and uploaded once into each sandbox. It
+# has no packages, so no constraints: its directory depends only on the CPython build, and a copy baked into an image
+# there stays in use when this server's dependencies change.
+GRADER_RUNTIME = SandboxPythonRuntime(
+    harness="bird-sql-grader", requirements=(), import_check="import sqlite3", constraints=()
+)
 # Covers the upload and unpacking in the sandbox, and the host's one download of the CPython build (about 35 MB). A
 # fresh sandbox lives ready_timeout_s, the runner's deadline and 300 s more (run_verification_sandbox), so the install
 # ends inside those 300 s and leaves time for the database upload.

@@ -3,6 +3,7 @@
 """Tests for the BIRD verifier sandbox: the runner that grades inside it, and the sandbox lifecycle around it."""
 
 import asyncio
+import dataclasses
 import fcntl
 import json
 import os
@@ -20,6 +21,7 @@ from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
 from nemo_gym.sandbox.testing import FakeSandboxProvider
 from nemo_gym.verification import SandboxVerificationError
+from resources_servers.bird_sql.verifier_sandbox import GRADER_RUNTIME as PINNED_RUNTIME
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
     GraderRuntimeError,
@@ -758,6 +760,15 @@ class TestLentSandbox:
         [copy] = (tmp_path / "work").glob("*/TestDB.sqlite")
         assert sqlite3.connect(str(copy)).execute("SELECT count(*) FROM t").fetchone() == (3,)
         assert sqlite3.connect(str(database)).execute("SELECT count(*) FROM t").fetchone() == (3,)
+
+
+def test_a_runtime_baked_into_the_image_stays_found_when_dependencies_change(monkeypatch):
+    """The grader's runtime has no packages, so its directory depends on the CPython build alone."""
+    directories = set()
+    for pins in ((), ("aiohttp==3.0.0",), ("aiohttp==3.14.5", "pydantic==2.0.0")):
+        monkeypatch.setattr("nemo_gym.agents.utils.sandbox_python._agent_environment_pins", lambda pins=pins: pins)
+        directories.add(dataclasses.replace(PINNED_RUNTIME).directory)
+    assert directories == {PINNED_RUNTIME.directory}
 
 
 def test_the_memory_cap_must_stay_below_the_sandbox_memory():
