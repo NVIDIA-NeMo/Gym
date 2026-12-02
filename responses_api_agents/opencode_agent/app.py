@@ -82,6 +82,7 @@ from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     EpisodeId,
+    FailureHeader,
     MediaFile,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -96,6 +97,7 @@ from nemo_gym.core import (
     NgFailureEvent,
     SandboxFailureDetails,
     UnsupportedContentError,
+    failure_report_for,
     observe_failure,
     split_text_and_media,
 )
@@ -269,6 +271,10 @@ def _restored_trajectory(saved: Mapping[str, Any], rollout_id: str) -> Trajector
         }
     )
 
+
+# The failure event's operation when a required MCP server did not connect, or was never confirmed, before the model
+# call.
+_MCP_CONNECT_OPERATION = "opencode.mcp_connect"
 
 # OpenCode keys each MCP tool `<grant>_<tool>`, with every character outside this class of either part written as `_`
 # (McpCatalog.toolName in OpenCode 1.17.11), and a tool under a key already taken replaces the earlier one silently.
@@ -3726,7 +3732,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if failure is not None:
             raise failure
         if error and not reported_error:
-            raise HTTPException(502, format_error_message(error, stderr=state.stderr))
+            detail = format_error_message(error, stderr=state.stderr)
+            if mcp_failed:
+                # Required tools that did not connect, or were never confirmed, are the harness's own failure: the
+                # reply selects it, so a caller can tell this 502 from another gateway error.
+                unavailable = NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation=_MCP_CONNECT_OPERATION,
+                    stage="agent",
+                    failure_reason=error[:2000],
+                )
+                raise HTTPException(502, detail, headers=FailureHeader.encode(failure_report_for(unavailable)))
+            raise HTTPException(502, detail)
         reported_message = None
         if reported_error and not context_limit:
             reported_message = _provider_error_message(native_result["error"])

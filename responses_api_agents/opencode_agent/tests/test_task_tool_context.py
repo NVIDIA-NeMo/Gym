@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.core import PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent
+from nemo_gym.core import AGENT_ROUTE_FAILED, PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent
 from responses_api_agents.opencode_agent.app import (
     TASK_CONTEXT_FILE,
     _task_mcp_servers,
@@ -136,13 +136,23 @@ def test_a_task_server_that_does_not_connect_fails_the_run(setup):  # noqa: F811
         return await wait_exit()
 
     sandbox.wait_exit = fail_then_exit
-    with TestClient(agent.setup_webserver()) as client:
+    with TestClient(served(agent)) as client:
         assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
     assert result.status_code == 502
     assert result.json()["detail"] == (
         "Required Gym MCP tools could not be initialized: playwright: failed (connection refused)"
     )
+    # The reply selects a harness failure for the activation, with what the connection check saw.
+    report = FailureHeader.decode(result.headers)
+    failure = report.events[report.failure_id]
+    assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
+        "harness",
+        AGENT_ROUTE_FAILED,
+        "agent",
+        "opencode.mcp_connect",
+    )
+    assert failure.failure_reason == result.json()["detail"]
 
 
 @pytest.mark.parametrize(

@@ -236,7 +236,8 @@ fails after about 300 seconds, Bun's default `fetch` timeout. Before the first m
 their status: a required grant that did not connect fails the activation, and an optional one is
 reported as an `mcp_server_skipped` gap. A run that called the model but left no readable status
 also fails, because nothing confirms its required tools; a run that failed for another reason keeps
-that cause.
+that cause. Either failure answers 502, and its failure report selects a harness event of the
+`agent` stage with the operation `opencode.mcp_connect`, so a caller can tell it from another 502.
 
 A Harbor task can declare tools of its own: `[[environment.mcp_servers]]` and `skills_dir`, which the `harbor`
 environment server leaves in `/tmp/.nemo-gym/task.json` in the borrowed sandbox. An OpenCode 1 session reads that
