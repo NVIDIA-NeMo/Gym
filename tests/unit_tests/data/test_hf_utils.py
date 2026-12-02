@@ -20,7 +20,8 @@ from datasets.exceptions import DatasetNotFoundError
 from huggingface_hub.errors import GatedRepoError, RemoteEntryNotFoundError, RepositoryNotFoundError
 
 import nemo_gym.data.hf_utils
-from nemo_gym.config.config_types import DownloadJsonlDatasetHuggingFaceConfig
+from nemo_gym.cli.utils import exit_cleanly_on_config_error
+from nemo_gym.config.config_types import ConfigError, DownloadJsonlDatasetHuggingFaceConfig
 from nemo_gym.data.hf_utils import HfApi, HuggingFaceDatasetAccessError, download_hf_dataset_as_jsonl
 
 
@@ -38,86 +39,104 @@ class _FakeDataset:
         Path(path).write_text('{"responses_create_params": {"input": "q"}}\n')
 
 
+_GATED = "Could not access dataset 'org/gated'"
+_REPO_LINE = (
+    "The repository is private, gated, or does not exist. "
+    "If it is gated, accept its terms at https://huggingface.co/datasets/org/gated.\n"
+)
+_NO_TOKEN_MESSAGE = (
+    f"{_GATED} without a Hugging Face token. Public datasets download without one; a private or gated one needs one.\n"
+    + _REPO_LINE
+    + "Check the repository id. If it is right, set a read token (https://huggingface.co/settings/tokens) in env.yaml:\n"
+    "  hf_token: <your_hf_token>"
+)
+_HF_TOKEN_MESSAGE = (
+    f"{_GATED} with the `hf_token` that is set.\n"
+    + _REPO_LINE
+    + "Check the repository id and that this token has read access to it, or set one that does:\n"
+    "  hf_token: <your_hf_token>"
+)
+_IMPLICIT_TOKEN_MESSAGE = (
+    f"{_GATED} with the Hugging Face token from HF_TOKEN or the token file.\n"
+    + _REPO_LINE
+    + "Check the repository id and that this token has read access to it, or set one that does in env.yaml "
+    "(it takes precedence):\n"
+    "  hf_token: <your_hf_token>"
+)
+
+
+def _config(
+    path: str, tmp_path: Path, hf_token: str | None, repo_id: str = "org/public"
+) -> DownloadJsonlDatasetHuggingFaceConfig:
+    """A download config for each of the four download paths."""
+    fields = {
+        "artifact": {"artifact_fpath": "train.jsonl", "output_fpath": str(tmp_path / "out.jsonl")},
+        "split_to_file": {"split": "train", "output_fpath": str(tmp_path / "train.jsonl")},
+        "split_to_dir": {"split": "train", "output_dirpath": str(tmp_path)},
+        "all_splits_to_dir": {"output_dirpath": str(tmp_path)},
+    }[path]
+    return DownloadJsonlDatasetHuggingFaceConfig(repo_id=repo_id, hf_token=hf_token, **fields)
+
+
 class TestDownloadHFDatasetAsJsonl:
-    def test_public_split_downloads_without_token(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        calls = []
-
-        def fake_load_dataset(repo_id: str, *, split: str, token: str | None) -> _FakeDataset:
-            calls.append((repo_id, split, token))
-            return _FakeDataset()
-
-        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fake_load_dataset)
-        output = tmp_path / "validation.jsonl"
-
-        download_hf_dataset_as_jsonl(
-            DownloadJsonlDatasetHuggingFaceConfig(repo_id="org/public", split="validation", output_fpath=str(output))
-        )
-
-        assert calls == [("org/public", "validation", None)]
-        assert output.read_text().startswith('{"responses_create_params"')
-
+    @pytest.mark.parametrize("path", ["artifact", "split_to_file", "split_to_dir", "all_splits_to_dir"])
     @pytest.mark.parametrize(
-        ("hf_token", "cached_token", "expected"),
+        ("hf_token", "sent"),
         [
-            (None, None, "without a Hugging Face token"),
-            ("hf_fake", None, "with the Hugging Face token in use"),  # pragma: allowlist secret
-            (None, "hf_cached", "with the Hugging Face token in use"),  # pragma: allowlist secret
+            (None, None),
+            # `+hf_token=$HF_TOKEN` with HF_TOKEN unset gives ""; sent as-is, "Bearer " fails every request.
+            ("", None),
+            ("   ", None),
+            ("hf_x", "hf_x"),  # pragma: allowlist secret
         ],
     )
-    def test_refused_split_names_hf_token(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        hf_token: str | None,
-        cached_token: str | None,
-        expected: str,
+    def test_token_reaches_every_download_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, hf_token: str | None, sent: str | None
     ) -> None:
-        def refuse(repo_id: str, **_: object) -> None:
-            raise DatasetNotFoundError(f"Dataset '{repo_id}' is a gated dataset on the Hub.")
+        """Public repositories download with no token, and a configured token reaches the Hub on every path."""
+        tokens = []
+        cached_file = tmp_path / "cached.jsonl"
+        cached_file.write_text("{}\n")
 
-        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", refuse)
-        monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", lambda: cached_token)
-        monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
+        def fake_hf_hub_download(*, token: str | None, **_: object) -> str:
+            tokens.append(token)
+            return str(cached_file)
 
-        with pytest.raises(HuggingFaceDatasetAccessError) as exc_info:
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/gated",
-                    split="train",
-                    output_fpath=str(tmp_path / "train.jsonl"),
-                    hf_token=hf_token,
-                )
-            )
+        def fake_load_dataset(repo_id: str, *, token: str | None, split: str | None = None) -> object:
+            tokens.append(token)
+            return _FakeDataset() if split else {"train": _FakeDataset()}
 
-        message = str(exc_info.value)
-        assert expected in message
-        assert "env.yaml:\n  hf_token: <your_hf_token>" in message
-        assert "https://huggingface.co/datasets/org/gated" in message
-        assert isinstance(exc_info.value.__cause__, DatasetNotFoundError)
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "hf_hub_download", fake_hf_hub_download)
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fake_load_dataset)
+
+        download_hf_dataset_as_jsonl(_config(path, tmp_path, hf_token))
+
+        assert tokens == [sent]
 
     @pytest.mark.parametrize(
-        ("hf_token", "implicit_disabled", "expected"),
+        ("hf_token", "implicit_disabled", "expected", "looked_up"),
         [
-            (None, True, "without a Hugging Face token"),
-            ("hf_fake", True, "with the Hugging Face token in use"),  # pragma: allowlist secret
-            (None, False, "with the Hugging Face token in use"),
+            (None, False, _NO_TOKEN_MESSAGE + "\nor export HF_TOKEN.", True),
+            # With implicit tokens off, HF_TOKEN is ignored: do not suggest it, and do not look a token up.
+            (None, True, _NO_TOKEN_MESSAGE, False),
+            ("hf_x", False, _HF_TOKEN_MESSAGE, False),  # pragma: allowlist secret
+            ("hf_x", True, _HF_TOKEN_MESSAGE, False),  # pragma: allowlist secret
         ],
     )
-    def test_disabled_implicit_token_is_not_looked_up(
+    def test_refused_download_names_hf_token(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         hf_token: str | None,
         implicit_disabled: bool,
         expected: str,
+        looked_up: bool,
     ) -> None:
-        """With HF_HUB_DISABLE_IMPLICIT_TOKEN the client sends no implicit token, so the message must not look one up
-        (the lookup can raise); an explicit token still counts, and with the flag off a cached token counts."""
         lookups = []
 
-        def get_token() -> str:
+        def get_token() -> None:
             lookups.append(True)
-            return "hf_cached"  # pragma: allowlist secret
+            return None
 
         def refuse(repo_id: str, **_: object) -> None:
             raise DatasetNotFoundError(f"Dataset '{repo_id}' is a gated dataset on the Hub.")
@@ -126,15 +145,28 @@ class TestDownloadHFDatasetAsJsonl:
         monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", get_token)
         monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", implicit_disabled)
 
-        with pytest.raises(HuggingFaceDatasetAccessError, match=expected) as exc_info:
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/gated", split="train", output_fpath=str(tmp_path / "train.jsonl"), hf_token=hf_token
-                )
-            )
+        with pytest.raises(HuggingFaceDatasetAccessError) as exc_info:
+            download_hf_dataset_as_jsonl(_config("split_to_file", tmp_path, hf_token, repo_id="org/gated"))
 
+        assert str(exc_info.value) == expected
+        assert lookups == ([True] if looked_up else [])
         assert isinstance(exc_info.value.__cause__, DatasetNotFoundError)
-        assert lookups == ([] if implicit_disabled or hf_token else [True])
+        assert isinstance(exc_info.value, PermissionError)
+
+    def test_refused_with_implicit_token_names_its_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse(repo_id: str, **_: object) -> None:
+            raise DatasetNotFoundError(f"Dataset '{repo_id}' is a gated dataset on the Hub.")
+
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", refuse)
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", lambda: "hf_cached")
+        monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
+
+        with pytest.raises(HuggingFaceDatasetAccessError) as exc_info:
+            download_hf_dataset_as_jsonl(_config("split_to_file", tmp_path, None, repo_id="org/gated"))
+
+        assert str(exc_info.value) == _IMPLICIT_TOKEN_MESSAGE
 
     @pytest.mark.parametrize("error_type", [GatedRepoError, RepositoryNotFoundError])
     def test_refused_artifact_names_hf_token(
@@ -145,13 +177,26 @@ class TestDownloadHFDatasetAsJsonl:
 
         monkeypatch.setattr(nemo_gym.data.hf_utils, "hf_hub_download", refuse)
         monkeypatch.setattr(nemo_gym.data.hf_utils, "get_token", lambda: None)
+        monkeypatch.setattr(nemo_gym.data.hf_utils.constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", True)
 
-        with pytest.raises(HuggingFaceDatasetAccessError, match="without a Hugging Face token"):
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/private", artifact_fpath="train.jsonl", output_fpath=str(tmp_path / "train.jsonl")
-                )
-            )
+        with pytest.raises(HuggingFaceDatasetAccessError) as exc_info:
+            download_hf_dataset_as_jsonl(_config("artifact", tmp_path, None, repo_id="org/gated"))
+
+        assert str(exc_info.value) == _NO_TOKEN_MESSAGE
+        assert isinstance(exc_info.value.__cause__, error_type)
+
+    def test_cli_prints_the_message_without_a_traceback(self, capsys: pytest.CaptureFixture[str]) -> None:
+        @exit_cleanly_on_config_error
+        def command() -> None:
+            raise HuggingFaceDatasetAccessError(_NO_TOKEN_MESSAGE)
+
+        assert issubclass(HuggingFaceDatasetAccessError, ConfigError)
+        with pytest.raises(SystemExit) as exc_info:
+            command()
+
+        assert exc_info.value.code == 1
+        out = capsys.readouterr().out
+        assert "Error:" in out and "hf_token: <your_hf_token>" in out and "Traceback" not in out
 
     @pytest.mark.parametrize(
         "error",
@@ -169,31 +214,8 @@ class TestDownloadHFDatasetAsJsonl:
         monkeypatch.setattr(nemo_gym.data.hf_utils, "hf_hub_download", fail)
 
         with pytest.raises(type(error)) as exc_info:
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/public", artifact_fpath="missing.jsonl", output_fpath=str(tmp_path / "x.jsonl")
-                )
-            )
+            download_hf_dataset_as_jsonl(_config("artifact", tmp_path, None))
         assert not isinstance(exc_info.value, HuggingFaceDatasetAccessError)
-
-    def test_empty_token_downloads_as_no_token(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """`+hf_token=$HF_TOKEN` with HF_TOKEN unset gives an empty string; the Hub client would send `Bearer ` and the
-        request would fail, so an empty token must be passed as None."""
-        calls = []
-
-        def fake_load_dataset(repo_id: str, *, split: str, token: str | None) -> _FakeDataset:
-            calls.append(token)
-            return _FakeDataset()
-
-        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fake_load_dataset)
-
-        download_hf_dataset_as_jsonl(
-            DownloadJsonlDatasetHuggingFaceConfig(
-                repo_id="org/public", split="validation", output_fpath=str(tmp_path / "v.jsonl"), hf_token=""
-            )
-        )
-
-        assert calls == [None]
 
     @pytest.mark.parametrize(
         "error",
@@ -201,6 +223,7 @@ class TestDownloadHFDatasetAsJsonl:
             # What `datasets` raises on the split path for 403, 429 and 5xx responses, and with the network down.
             FileNotFoundError("Couldn't find any data file at org/public."),
             ConnectionError("Couldn't reach 'org/public' on the Hub (LocalEntryNotFoundError)"),
+            ValueError('Unknown split "test".'),
         ],
     )
     def test_other_split_errors_pass_through(
@@ -212,23 +235,5 @@ class TestDownloadHFDatasetAsJsonl:
         monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fail)
 
         with pytest.raises(type(error)) as exc_info:
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/public", split="train", output_fpath=str(tmp_path / "train.jsonl")
-                )
-            )
-        assert not isinstance(exc_info.value, HuggingFaceDatasetAccessError)
-
-    def test_unknown_split_passes_through(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        def unknown_split(repo_id: str, **_: object) -> None:
-            raise ValueError('Unknown split "test".')
-
-        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", unknown_split)
-
-        with pytest.raises(ValueError, match="Unknown split") as exc_info:
-            download_hf_dataset_as_jsonl(
-                DownloadJsonlDatasetHuggingFaceConfig(
-                    repo_id="org/public", split="test", output_fpath=str(tmp_path / "test.jsonl")
-                )
-            )
+            download_hf_dataset_as_jsonl(_config("split_to_file", tmp_path, None))
         assert not isinstance(exc_info.value, HuggingFaceDatasetAccessError)

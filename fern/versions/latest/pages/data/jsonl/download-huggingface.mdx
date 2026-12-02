@@ -161,22 +161,13 @@ Ready-to-use datasets for common training tasks:
 
 ## Troubleshooting
 
-<Accordion title="Authentication Failed (401)">
+<Accordion title="Access refused: private, gated, or missing repository">
 
 ```text
-huggingface_hub.utils.HfHubHTTPError: 401 Client Error
+Error: Could not access dataset 'my-org/private-dataset' without a Hugging Face token. Public datasets download without one; a private or gated one needs one.
 ```
 
-**Fix**: Verify your token is valid. For gated datasets, accept the license on Hugging Face first.
-</Accordion>
-
-<Accordion title="Repository Not Found (404)">
-
-```text
-huggingface_hub.utils.HfHubHTTPError: 404 Client Error
-```
-
-**Fix**: Check `repo_id` format is `organization/dataset-name`. Verify the repository exists and is public (or you have access).
+**Fix**: Check that `repo_id` is `organization/dataset-name` and that the repository exists. For a private or gated dataset, set a read token as `hf_token` in `env.yaml` or export `HF_TOKEN`, and for a gated dataset accept its terms on Hugging Face first. If the message says a token was used, check that the token has read access to the repository.
 </Accordion>
 
 <Accordion title="Validation Error: Output Path">

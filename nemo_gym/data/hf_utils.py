@@ -15,6 +15,7 @@
 import json
 import shutil
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from datasets import load_dataset
@@ -23,21 +24,43 @@ from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, constants, g
 from huggingface_hub.errors import RemoteEntryNotFoundError, RepositoryNotFoundError
 from huggingface_hub.utils import HfHubHTTPError
 
-from nemo_gym.config.config_types import DownloadJsonlDatasetHuggingFaceConfig, UploadJsonlDatasetHuggingFaceConfig
+from nemo_gym.config.config_types import (
+    ConfigError,
+    DownloadJsonlDatasetHuggingFaceConfig,
+    UploadJsonlDatasetHuggingFaceConfig,
+)
 from nemo_gym.config.global_config import HF_TOKEN_KEY_NAME
 from nemo_gym.config.server_metadata import visit_resources_server
 
 
-class HuggingFaceDatasetAccessError(PermissionError):
-    """Hugging Face refused access to a dataset repository: it is private, gated, or does not exist."""
+class HuggingFaceDatasetAccessError(ConfigError, PermissionError):
+    """Hugging Face refused access to a dataset repository: it is private, gated, or does not exist.
+
+    A `ConfigError`, so the CLI prints the message without a traceback: the fix is a token setting.
+    """
 
 
-def hf_dataset_access_error_message(repo_id: str, *, token_used: bool) -> str:
-    """Say why a dataset repository could not be read and how to set `hf_token` for it."""
-    url = f"https://huggingface.co/datasets/{repo_id}"
-    if token_used:
-        cause = f"Could not access dataset {repo_id!r} with the Hugging Face token in use."
-        fix = "Check the repository id and that the token has read access to it, or set one that does in env.yaml:"
+TokenSource = Literal["hf_token", "implicit"]
+
+
+def hf_dataset_access_error_message(
+    repo_id: str, *, token_source: TokenSource | None, implicit_tokens_enabled: bool
+) -> str:
+    """Say why a dataset repository could not be read and how to set `hf_token` for it.
+
+    `token_source` is the token the Hub client sent: the configured `hf_token`, an implicit one (`HF_TOKEN` or the
+    Hugging Face token file), or None.
+    """
+    setting = f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>"
+    if token_source == "hf_token":
+        cause = f"Could not access dataset {repo_id!r} with the `{HF_TOKEN_KEY_NAME}` that is set."
+        fix = f"Check the repository id and that this token has read access to it, or set one that does:\n{setting}"
+    elif token_source == "implicit":
+        cause = f"Could not access dataset {repo_id!r} with the Hugging Face token from HF_TOKEN or the token file."
+        fix = (
+            "Check the repository id and that this token has read access to it, or set one that does in env.yaml "
+            f"(it takes precedence):\n{setting}"
+        )
     else:
         cause = (
             f"Could not access dataset {repo_id!r} without a Hugging Face token. "
@@ -45,23 +68,26 @@ def hf_dataset_access_error_message(repo_id: str, *, token_used: bool) -> str:
         )
         fix = (
             "Check the repository id. If it is right, set a read token (https://huggingface.co/settings/tokens) "
-            "in env.yaml:"
+            f"in env.yaml:\n{setting}"
         )
+        if implicit_tokens_enabled:
+            fix += "\nor export HF_TOKEN."
     return (
         f"{cause}\n"
-        f"The repository is private, gated, or does not exist. If it is gated, accept its terms at {url}.\n"
-        f"{fix}\n"
-        f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>\n"
-        "or export HF_TOKEN."
+        "The repository is private, gated, or does not exist. "
+        f"If it is gated, accept its terms at https://huggingface.co/datasets/{repo_id}.\n"
+        f"{fix}"
     )
 
 
-def _token_in_use(hf_token: str | None) -> bool:
-    """Whether the Hub client sent a token: the explicit one, else an implicit one unless implicit tokens are off."""
-    if hf_token:
-        return True
+def _token_source(token: str | None) -> TokenSource | None:
+    """Which token the Hub client sent: the explicit one, else an implicit one unless implicit tokens are off."""
+    if token:
+        return "hf_token"
     # With implicit tokens disabled the client sent none, so do not look one up (the lookup can itself fail).
-    return not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN and bool(get_token())
+    if not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN and get_token():
+        return "implicit"
+    return None
 
 
 def create_huggingface_client(token: str) -> HfApi:  # pragma: no cover
@@ -104,8 +130,9 @@ def download_hf_dataset_as_jsonl(
     `hf_token` is optional: public repositories download without one. When Hugging Face refuses access, this raises
     `HuggingFaceDatasetAccessError` naming `hf_token` and how to set it.
     """
-    # An empty `hf_token` (e.g. `+hf_token=$HF_TOKEN` with HF_TOKEN unset) means no token, not an empty one.
-    token = config.hf_token or None
+    # An empty or blank `hf_token` (e.g. `+hf_token=$HF_TOKEN` with HF_TOKEN unset) means no token: sent as-is it
+    # becomes an invalid Authorization header that fails every request, public ones included.
+    token = (config.hf_token or "").strip() or None
     try:
         # artifact_fpath - download raw jsonl file
         if config.artifact_fpath:
@@ -156,7 +183,11 @@ def download_hf_dataset_as_jsonl(
 
     except (DatasetNotFoundError, RepositoryNotFoundError) as e:
         raise HuggingFaceDatasetAccessError(
-            hf_dataset_access_error_message(config.repo_id, token_used=_token_in_use(token))
+            hf_dataset_access_error_message(
+                config.repo_id,
+                token_source=_token_source(token),
+                implicit_tokens_enabled=not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN,
+            )
         ) from e
     except Exception as e:
         print(f"[Nemo-Gym] - Error downloading/converting dataset: {e}")
