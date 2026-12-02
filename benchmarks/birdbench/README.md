@@ -39,8 +39,11 @@ Python dependencies are declared and locked, so there is nothing to `pip install
 What is left is outside Python:
 
 - **The SQLite dialect grades in a sandbox**, so it needs a sandbox provider that can cut the sandbox's network: a
-  local Docker daemon by default (`--sandbox-config`, see [Evaluating a model](#evaluating-a-model)), or E2B or
-  OpenSandbox. Without eval.sh, pass the provider config to `gym eval run` yourself, e.g.
+  local Docker daemon by default (`--sandbox-config`, see [Evaluating a model](#evaluating-a-model)); E2B, with a
+  template mapped to the grading image in `create.template_map`; or OpenSandbox, on a router that enforces egress,
+  with `++sandbox.opensandbox.networking.enforces_network_policy=true`. Daytona, ECS Fargate, OpenShell, Enroot,
+  Apptainer, bwrap and local are refused (see `resources_servers/bird_sql/README.md`, "Providers"). Without eval.sh,
+  pass the provider config to `gym eval run` yourself, e.g.
   `--config nemo_gym/sandbox/providers/docker/configs/docker.yaml`.
 - **`nltk` tokenizer data** (`punkt_tab`), used by `prepare`, is downloaded on first use. On a machine without internet
   access, run `python -m nltk.downloader punkt_tab` elsewhere and copy `~/nltk_data` over.

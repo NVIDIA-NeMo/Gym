@@ -42,8 +42,12 @@
 #   --sandbox-config PATH                  Default: nemo_gym/sandbox/providers/docker/configs/docker.yaml. The provider
 #                                            config whose `sandbox` block the verifier sandboxes start from (SQLite
 #                                            dialect): the Environment Server's verifier group for each grade, and the
-#                                            server's own startup probe, e.g.
-#                                            nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml.
+#                                            server's own startup probe. It must cut the sandbox's network: Docker as
+#                                            shipped; E2B with a template mapped to the grading image in
+#                                            create.template_map; OpenSandbox on a router that enforces egress, with
+#                                            ++sandbox.opensandbox.networking.enforces_network_policy=true. Daytona,
+#                                            ECS Fargate, OpenShell, Enroot, Apptainer, bwrap and local are refused (see
+#                                            resources_servers/bird_sql/README.md, "Providers").
 #   --version NAME                         Default: dev_20240627. Which release of BIRD dev's questions (dev split only):
 #                                            dev_20240627, dev_20251106, minidev_20250704 or minidev_20261028 (see
 #                                            README.md, "Versions"). All run on the same databases.

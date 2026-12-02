@@ -46,7 +46,7 @@ a query also matched a question whose gold result is empty.
   group, such as `gym eval reverify` or a direct `/verify`, gets a fresh sandbox per grade from `sandbox_provider`
   (`run_verification_sandbox`), stopped after the grade. An Environment Server with neither `verifier_sandbox` nor
   `sandbox_config` refuses the episode at seed; nothing falls back to running the query on a host.
-- **Provider.** `sandbox_provider: sandbox` names a top-level block from a provider config, for example
+- **Provider config.** `sandbox_provider: sandbox` names a top-level block from a provider config, for example
   `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. The server refuses to start
   without it, since it runs the startup probe and every grade that no group is lent for. The shipped
   `verifier_sandbox.provider` names the same block.
@@ -66,18 +66,37 @@ a query also matched a question whose gold result is empty.
   `immutable`, which a WAL-mode database such as `card_games.sqlite` needs on a read-only mount; a copy with changes
   in a `-wal` file beside it is refused, since an immutable open would not read them. The startup probe opens every
   database under `databases_dir`, so one that does not open stops startup instead of masking its rows.
-- **Limits.** The verifier applies the provider's `no_network` rule. Docker must use its default network configuration
-  or `network: none`; E2B denies outbound traffic. On OpenSandbox, use a router that enforces sandbox egress and set
-  `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused. The runner
-  needs none, and a query cannot open a connection: Python's `sqlite3` loads no extensions and runs one statement
-  per call. Each query keeps `sql_execution_timeout_s`, now on the sandbox's CPU (`resources.cpu: 1`), so a gold
-  query near the limit can time out (masked) where a larger host did not. `sandbox_config.memory_limit_mib` caps
-  the runner's address space, so a query that needs more memory fails as the model's error instead of killing the
-  sandbox. The verifier group gets the Environment Server's `verifier_sandbox.resources`, which the shipped pairing
-  sets to the same CPU and memory. `max_concurrency` bounds the grades running at once per server process, in lent
-  groups and fresh sandboxes alike. The Environment Server starts a group before `/verify` takes a slot, so the
-  shipped pairing admits at most as many episodes as there are slots (`max_concurrent_episodes: 32`); excess episodes
-  wait at admission. Raise both together.
+- **Providers.** bird_sql's own sandboxes and the Environment Server's verifier group start with the provider's
+  `no_network` rule. As shipped:
+  - **Docker** works; it must use its default network configuration or `network: none`.
+  - **E2B** works but runs templates, not images. Build a template from `sandbox_config.image` with
+    `python -m nemo_gym.sandbox.providers.e2b.build`, and map the image to it in the provider block's
+    `create.template_map`. Its upload reads the whole file into memory, so 32 concurrent uploads of the 598 MB
+    database take about 18 GB on each bird_sql worker. Use `databases_dir` on E2B.
+  - **OpenSandbox** needs a router that enforces sandbox egress and
+    `++sandbox.opensandbox.networking.enforces_network_policy=true`.
+  - **Daytona, ECS Fargate, OpenShell, Enroot, Apptainer, bwrap and local** cannot apply the rule. bird_sql refuses
+    them at startup, and the Environment Server refuses the verifier group when the episode starts. BIRD's SQLite
+    grading therefore does not run on a Slurm cluster that has only Enroot or Apptainer.
+- **Limits.** The runner needs no network, and a query cannot open a connection: Python's `sqlite3` loads no
+  extensions and runs one statement per call. Each query keeps `sql_execution_timeout_s`, now on the sandbox's CPU
+  (`resources.cpu: 1`), so a gold query near the limit can time out (masked) where a larger host did not.
+  `sandbox_config.memory_limit_mib` caps the runner's address space, so a query that needs more memory fails as the
+  model's error instead of killing the sandbox. The verifier group gets the Environment Server's
+  `verifier_sandbox.resources`, which the shipped pairing aliases to bird_sql's own.
+- **Concurrency.** `max_concurrency` (32) bounds the grades that one bird_sql worker runs at once, in lent groups and
+  fresh sandboxes alike. The Environment Server starts a group before `/verify` takes a slot, so the shipped pairing
+  admits at most that many episodes (`max_concurrent_episodes: 32`); excess episodes wait at admission. Both limits are
+  per worker process: keep Environment Server workers × `max_concurrent_episodes` ≤ bird_sql workers ×
+  `max_concurrency`, and raise them together.
+- **Upload cost.** Each grade uploads the pinned runtime (35 MB) and the row's database. The database averages
+  152 MB over BIRD dev, 233 GB per dev pass. The three largest databases are 33% of the rows and 93% of the bytes.
+  On local Docker, varying with the host's load across runs:
+  - 32 concurrent grades of european_football_2 (598 MB) took 16–62 s of wall time, against 0.71 s with the host
+    grader on main;
+  - a 160-row mix at 32 slots took 96–120 s, against 16 s.
+
+  For a remote provider or high concurrency, bake the databases into the grading image and set `databases_dir`.
 - **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a fresh
   sandbox from `sandbox_provider` before it serves, the way it grades a row nothing lends a group for. A provider or
   image that cannot grade stops startup instead of masking every row, and the log names the SQLite version that
