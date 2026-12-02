@@ -231,6 +231,33 @@ def test_task_servers_whose_tools_cannot_share_a_name_are_kept_beside_the_grants
     assert list(launched_config(sandbox)["mcp"]) == ["store", "company", "company-files"]
 
 
+@pytest.mark.parametrize("action", ["deny", "ask"])
+def test_a_bare_permission_action_still_allows_the_task_skills(setup, action):  # noqa: F811
+    """OpenCode reads a bare action as the rule for every tool, so the skill allowance needs it as a rule map."""
+    agent, sandbox = setup
+    agent.config.opencode_config = {"permission": action}
+    declare(sandbox, {"skills_dir": "/app/site/.agents/skills"})
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
+        assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 200
+    config = launched_config(sandbox)
+    assert config["skills"] == {"paths": ["/app/site/.agents/skills"]}
+    # The profile's action stays the rule for every other tool, and the allowance follows it.
+    assert list(config["permission"].items()) == [("*", action), ("skill", "allow")]
+    assert agent.config.opencode_config == {"permission": action}
+
+
+def test_a_bare_permission_action_is_left_as_written_without_task_skills(setup):  # noqa: F811
+    agent, sandbox = setup
+    agent.config.opencode_config = {"permission": "deny"}
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
+        assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 200
+    config = launched_config(sandbox)
+    assert "skills" not in config
+    assert config["permission"] == "deny"
+
+
 def test_a_task_context_read_that_recovers_still_reports_the_provider_failure(setup, monkeypatch):  # noqa: F811
     """The retry replaces the failed read, and the seed's reply keeps the provider's event for the environment."""
     agent, sandbox = setup

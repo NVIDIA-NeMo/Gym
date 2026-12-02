@@ -249,7 +249,8 @@ file at seed and declares `supports_task_tool_context`, so the environment serve
   grant's connection and becomes required. The task's servers and the grants together follow the naming rule above:
   two of them whose tools could share a name refuse the seed.
 - `skills_dir` is added to OpenCode's `skills.paths`, and that session may call the `skill` tool, which the default
-  permission profile otherwise denies: the skills are part of the task.
+  permission profile otherwise denies: the skills are part of the task. A profile written as one action
+  (`permission: deny`) keeps that action for every other tool.
 
 A declaration OpenCode cannot be given (a server without a name or endpoint, a relative `skills_dir`) refuses the
 seed with a 422, and a file that cannot be read fails the seed, rather than run the task without its tools. A read

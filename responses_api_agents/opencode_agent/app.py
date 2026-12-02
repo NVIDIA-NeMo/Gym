@@ -3347,10 +3347,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # The task brings these skills, so its session loads them and may call the skill tool, which the default
             # permission profile denies. Set after the profile's own rules: OpenCode applies the last match.
             config["skills"] = {"paths": [skills_dir]}
-            permission = config.setdefault("permission", {})
+            permission = config.get("permission") or {}
+            if isinstance(permission, str):
+                # OpenCode reads a bare action as the rule for every tool.
+                permission = {"*": permission}
             if isinstance(permission, dict):
                 permission.pop("skill", None)
                 permission["skill"] = "allow"
+                config["permission"] = permission
         # System instructions are separate from the user's task and applied to every OpenCode model turn.
         if system:
             if self.config.system_prompt_mode == "replace":
