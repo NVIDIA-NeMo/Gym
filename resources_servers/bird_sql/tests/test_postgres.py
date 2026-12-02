@@ -107,7 +107,7 @@ async def test_unreachable_server_is_not_scored_as_a_pred_error(tmp_path, monkey
     (tmp_path / "TestDB" / "TestDB.sqlite").touch()
     monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
     monkeypatch.setattr("resources_servers.bird_sql.setup_bird_postgres.check_bird_postgres", lambda *_a: None)
-    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", lambda *_a: [(1,)])
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", lambda *_a, **_k: [(1,)])
     config = BirdSqlResourcesServerConfig(
         host="127.0.0.1",
         port=20099,
