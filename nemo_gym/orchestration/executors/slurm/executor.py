@@ -96,6 +96,7 @@ from nemo_gym.orchestration.jobs import (
     LogSource,
     ObservedStatus,
     SubmissionRecord,
+    masked_record_paths,
     new_gym_job_id,
     restore_record_credentials,
     utc_now,
@@ -293,7 +294,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         """The full Gym commit the run's saved config pins its driver to; None when there is none or it is unreadable."""
         try:
             with get_connection(record.hostname) as conn:
-                install = self._saved_config(conn, Path(record.run_dir)).driver.gym_install
+                install = self._saved_config(conn, Path(record.run_dir), credentials=False).driver.gym_install
         except (OSError, RuntimeError, ValueError):
             return None
         ref = install.ref if install is not None else None
@@ -337,17 +338,30 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         return iter(parse_log_output(output, path))
 
     @staticmethod
-    def _saved_config(conn: Connection, run_dir: Path) -> SubmitConfig:
+    def _saved_config(conn: Connection, run_dir: Path, *, credentials: bool = True) -> SubmitConfig:
         """The resolved config `persist()` saved for this run, so a resubmit repeats what submit did.
 
-        Its masked credentials come back from the owner-only file beside it, read as a second YAML document.
+        With ``credentials`` the values it shows masked come back from the owner-only file beside it, read as a
+        second YAML document, and one that file does not supply stops the caller before anything is queued. Without,
+        read-only inspection reads the shared record alone, so any account that can read the run can inspect it.
         """
         resolved = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
+        if not credentials:
+            return SubmitConfig.model_validate(
+                yaml.safe_load(conn.run([f"cat {resolved}"])), context={SAVED_CONFIG: True}
+            )
         secrets = shlex.quote(str(run_dir / RESOLVED_CONFIG_SECRETS_NAME))
         text = conn.run([f"cat {resolved}; if [ -e {secrets} ]; then echo ---; cat {secrets}; fi"])
         config, *rest = yaml.safe_load_all(text)
         if rest:
             restore_record_credentials(config, rest[0])
+        missing = masked_record_paths(config)
+        if missing:
+            raise RuntimeError(
+                f"{run_dir / RESOLVED_CONFIG_SECRETS_NAME} does not supply {len(missing)} credential value(s) that "
+                f"{RESOLVED_CONFIG_NAME} masks, for example {'.'.join(map(str, missing[0]))}. Run this as the account "
+                "that submitted the run, from a run directory copied with its file modes."
+            )
         return SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
 
     def _build_record(

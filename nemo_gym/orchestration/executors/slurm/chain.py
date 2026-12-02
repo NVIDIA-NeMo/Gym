@@ -383,7 +383,8 @@ class ChainRecovery:
         """
         job_dir = Path(record.benchmark_job(benchmark).job_dir)
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            # Read-only inspection: the shared record is enough, so any account that can read the run can inspect it.
+            config = self._saved_config(conn, Path(record.run_dir), credentials=False)
             resume = config.driver.benchmarks[benchmark].resume_config
             if resume is None:
                 stop = RecoveryDecision(
@@ -433,7 +434,7 @@ class ChainRecovery:
                 collected = CollectedEvidence.model_validate_json(without_placement(output)).model_copy(
                     update={"collector_host": host, "collector_fallback_reason": reason}
                 )
-            if self._saved_config(conn, Path(record.run_dir)).model_dump() != config.model_dump():
+            if self._saved_config(conn, Path(record.run_dir), credentials=False).model_dump() != config.model_dump():
                 raise RuntimeError(
                     "saved submission config changed while collecting recovery evidence; collect it again"
                 )
@@ -444,7 +445,8 @@ class ChainRecovery:
                     reader_config = _repinned_config(config, benchmark, reader_ref) if reader_ref else config
                     collected = _remote_managed_evidence(conn, collected, job_dir, reader_config)
                     try:
-                        if self._saved_config(conn, Path(record.run_dir)).model_dump() != config.model_dump():
+                        saved = self._saved_config(conn, Path(record.run_dir), credentials=False)
+                        if saved.model_dump() != config.model_dump():
                             raise ValueError("saved submission config changed during remote selection")
                     except (RuntimeError, OSError, ValueError):
                         collected = collected.model_copy(
@@ -612,7 +614,7 @@ class ChainRecovery:
         """Check a ``--max-walltime`` raise against the partition's MaxTime, read with sinfo on the cluster, before
         any evidence is read (see ``_plan_walltime``). A failed query keeps the whole raise per segment and says so."""
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            config = self._saved_config(conn, Path(record.run_dir), credentials=False)
             limit = _partition_time_limit(conn, config.compute[record.cluster])
         return _plan_walltime(config, record.cluster, benchmark, max_walltime, limit)
 
@@ -965,6 +967,11 @@ class ChainRecovery:
                         "job_dir_restored": "__GYM_SUBMIT_REFUSED:1" in output,
                         "restored": [
                             *(["job.sh", RESOLVED_CONFIG_NAME] if repin_commands else []),
+                            *(
+                                [RESOLVED_CONFIG_SECRETS_NAME]
+                                if any(RESOLVED_CONFIG_SECRETS_NAME in command for command in repin_commands)
+                                else []
+                            ),
                             *(["infra-retry extension"] if extend_retries else []),
                             *(["attempt extension"] if extend_attempts else []),
                             *(["rerun-masked approval"] if rerun_masked is not None else []),
@@ -1265,6 +1272,18 @@ class ChainRecovery:
             for kind in kinds
         ]
         restore = f"mv -f {kept[0][0]} job.sh 2>/dev/null; mv -f {kept[0][1]} {old_config} 2>/dev/null"
+        # The private credentials file joins the same transaction: kept before it is replaced, and put back (or removed,
+        # when the run had none) unless sbatch confirms the queued job.
+        secrets_backup = []
+        if secrets:
+            kept_secrets = shlex.quote(str(run_dir / f"{RESOLVED_CONFIG_SECRETS_NAME}.pre-{kinds[0]}-{stamp}"))
+            secrets_backup = [
+                f"if [ -e {secrets_path} ]; then cp -p {secrets_path} {kept_secrets} "
+                "|| fail 'cannot keep the credentials of the resolved config before it is rendered again'; fi"
+            ]
+            restore += (
+                f"; if [ -e {kept_secrets} ]; then mv -f {kept_secrets} {secrets_path}; else rm -f {secrets_path}; fi"
+            )
         # The collector config's exporter paths must match the job.sh they run under, so it is restored with it.
         # A job dir without one (staged with OTel off) gets none back.
         collector_backup = []
@@ -1288,6 +1307,7 @@ class ChainRecovery:
                 )
             ),
             *collector_backup,
+            *secrets_backup,
             # Restored by the exit trap below unless sbatch confirms the queued job.
             f'_gym_restore_repin() {{ [[ "$_gym_submit_confirmed" == 1 ]] || {{ {restore}; }}; }}',
             f"(umask 077; printf %s {shlex.quote(script)} > job.sh.repin) && mv -f job.sh.repin job.sh "

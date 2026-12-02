@@ -115,6 +115,55 @@ def test_a_raise_writes_a_literal_credential_masked_and_keeps_it_for_the_next_re
     assert config.driver.benchmarks["gsm8k"].run["judge.api_key"] == literal_key
 
 
+def _with_literal_credential(run_dir: Path, *, masked: bool) -> None:
+    """Give the run a literal judge key, recorded as a submit now writes it or, unmasked, as one written before."""
+    from nemo_gym.orchestration.jobs import mask_record_credentials
+
+    resolved = run_dir / "resolved-config.yaml"
+    saved = yaml.safe_load(resolved.read_text())
+    saved["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] = "sk-" + "a1B2" * 6
+    if masked:
+        saved, secrets = mask_record_credentials(saved)
+        (run_dir / "resolved-config.secrets.yaml").write_text(yaml.safe_dump(secrets))
+        (run_dir / "resolved-config.secrets.yaml").chmod(0o600)
+    resolved.write_text(yaml.safe_dump(saved, sort_keys=False))
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_a_refused_raise_restores_the_private_credentials_file_too(tmp_path, slurm_bin, masked):
+    from nemo_gym.orchestration.submit import recover
+
+    job_dir = _run(tmp_path)
+    run_dir = job_dir.parent
+    _with_literal_credential(run_dir, masked=masked)
+    paths = [job_dir / "job.sh", run_dir / "resolved-config.yaml", run_dir / "resolved-config.secrets.yaml"]
+    before = {path: path.read_bytes() if path.exists() else None for path in paths}
+    (slurm_bin / "sbatch").write_text(f"#!/bin/bash\necho '{REFUSAL}' >&2; exit 1\n")
+    _sinfo(slurm_bin, "batch* 4:00:00\\nlong 2-00:00:00\\n")
+
+    out = recover(*_handle(job_dir), max_walltime="12:00:00", walltime_reason="slow but healthy policy")
+
+    assert not out.ok and out.dispatched is None
+    assert "resolved-config.secrets.yaml" in out.scheduler_refusal["restored"]
+    assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
+    config = SlurmExecutor._saved_config(LocalConnection(), run_dir)
+    assert config.driver.benchmarks["gsm8k"].resumable.max_walltime == "08:00:00"
+
+
+def test_inspection_decides_without_the_private_credentials_file(tmp_path, slurm_bin):
+    from nemo_gym.orchestration.submit import inspect_recovery
+
+    job_dir = _run(tmp_path)
+    run_dir = job_dir.parent
+    _with_literal_credential(run_dir, masked=True)
+    owner = inspect_recovery(*_handle(job_dir)).decision
+    (run_dir / "resolved-config.secrets.yaml").chmod(0)
+
+    other = inspect_recovery(*_handle(job_dir)).decision
+
+    assert other.action == owner.action and other.reason == owner.reason
+
+
 @pytest.mark.parametrize("max_time,segment", [("4:00:00", "04:00:00"), ("1-00:00:00", "12:00:00")])
 def test_a_raise_on_a_run_without_a_chain_cap_sets_the_cap_to_the_raise(tmp_path, slurm_bin, max_time, segment):
     from nemo_gym.orchestration.submit import recover

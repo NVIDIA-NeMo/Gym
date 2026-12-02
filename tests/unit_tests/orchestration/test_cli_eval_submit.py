@@ -27,7 +27,12 @@ from nemo_gym.cli.main import _eval_submit, build_parser, main
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
-from nemo_gym.orchestration.jobs import RESOLVED_CONFIG_NAME, BenchmarkJob, SubmissionRecord
+from nemo_gym.orchestration.jobs import (
+    RESOLVED_CONFIG_NAME,
+    RESOLVED_CONFIG_SECRETS_NAME,
+    BenchmarkJob,
+    SubmissionRecord,
+)
 
 
 COMPUTE = {"cluster": {"type": "slurm", "account": "my-account", "hostname": "foo"}}
@@ -651,6 +656,43 @@ class TestEvalSubmitResolveOnly:
         json_out = capsys.readouterr().out
         assert "s3cr3t-value" not in json_out
         assert json.loads(json_out)["driver"]["env"]["API_KEY"] == "host:GYM_TEST_SECRET"
+
+    def test_a_literal_credential_is_masked_in_the_record_and_in_resolve_only(self, tmp_path, monkeypatch, capsys):
+        _capture_submit(monkeypatch)
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+        literal_key = "sk-" + "a1B2" * 6
+        raw = {
+            "services": {"svc": SERVICE},
+            "compute": COMPUTE,
+            "driver": {**DRIVER, "env": {"JUDGE_API_KEY": f"lit:{literal_key}"}},
+            "job": JOB,
+        }
+        config_path = tmp_path / "submit.yaml"
+        config_path.write_text(yaml.dump(raw))
+        config = SubmitConfig.model_validate(yaml.safe_load(config_path.read_text()))
+        written = {}
+
+        class _NoRunExecutor(BaseExecutor):
+            def run(self, config, *, dry_run: bool = False):
+                raise AssertionError("persist() does not go through run()")
+
+            def resubmit(self, record, benchmark):  # pragma: no cover - unused
+                raise NotImplementedError
+
+        _NoRunExecutor().persist(
+            _record(), config, lambda path, text, **kw: written.__setitem__(path.name, (text, kw))
+        )
+        record_text, _ = written[RESOLVED_CONFIG_NAME]
+        assert yaml.safe_load(record_text)["driver"]["env"]["JUDGE_API_KEY"] == "****"
+        assert written[RESOLVED_CONFIG_SECRETS_NAME][1] == {"private": True}
+
+        capsys.readouterr()
+        _eval_submit(_args(config_path, resolve_only=True), overrides=[])
+        assert capsys.readouterr().out == record_text + "\n"
+        _eval_submit(_args(config_path, resolve_only=True, json_output=True), overrides=[])
+        json_out = capsys.readouterr().out
+        assert literal_key not in json_out
+        assert json.loads(json_out)["driver"]["env"]["JUDGE_API_KEY"] == "****"
 
     def test_overrides_are_applied_before_printing(self, tmp_path, monkeypatch, capsys):
         _capture_submit(monkeypatch)

@@ -499,6 +499,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
 
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
+    from nemo_gym.orchestration.jobs import mask_record_credentials
     from nemo_gym.orchestration.submit import is_inspectable, submit
 
     _reject_scratch_namespace_additions(overrides)
@@ -557,11 +558,12 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
         raise ConfigError(f"Submit config '{config_path}' is invalid: {'. '.join(parts)}.") from e
 
     if args.resolve_only:
-        # Same form persist() writes as the run's record, so the two diff and hash alike.
+        # Same form persist() writes as the run's record, credentials masked, so the two diff and hash alike.
+        record, _secrets = mask_record_credentials(config.model_dump(mode="json", context={HOST_ENV_REFS: True}))
         if args.json:
-            print(config.model_dump_json(indent=2, context={HOST_ENV_REFS: True}))
+            print(json.dumps(record, indent=2, ensure_ascii=False))
         else:
-            print(yaml.safe_dump(config.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False))
+            print(yaml.safe_dump(record, sort_keys=False))
         return
 
     record = submit(config, dry_run=args.dry_run)

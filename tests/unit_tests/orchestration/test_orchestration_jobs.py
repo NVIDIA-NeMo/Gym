@@ -45,7 +45,10 @@ from nemo_gym.orchestration.jobs import (
     benchmark_artifact_dirs,
     list_submissions,
     local_index_dir,
+    mask_record_credentials,
+    masked_record_paths,
     new_gym_job_id,
+    restore_record_credentials,
 )
 
 
@@ -645,3 +648,37 @@ def test_review_provenance_error_does_not_lose_a_queued_submission(tmp_path, mon
     assert json.loads(written[Path(record.run_dir) / jobs.MANIFEST_NAME])["provenance"] == {}
     assert "ValueError" in caplog.text
     assert "secret" not in caplog.text
+
+
+def test_masking_a_record_reads_each_mappings_own_keys():
+    record = {
+        "compute": {"token": {"account": "acct", "walltime": "04:00:00"}},
+        "driver": {
+            "env": {"HF_TOKEN": "lit:hf-value", "INFERENCE_API_KEY": "host:INFERENCE_API_KEY"},
+            "benchmarks": {
+                "secret_qa": {
+                    "run": {
+                        "judge.api_keys": ["sk-value", "${oc.env:JUDGE_API_KEY}"],
+                        "judge.api_key": {"name": "INFERENCE_API_KEY"},
+                    }
+                }
+            },
+        },
+    }
+
+    masked, secrets = mask_record_credentials(record)
+
+    assert masked["compute"] == record["compute"]
+    assert masked["driver"]["env"] == {"HF_TOKEN": "****", "INFERENCE_API_KEY": "host:INFERENCE_API_KEY"}
+    run = masked["driver"]["benchmarks"]["secret_qa"]["run"]
+    assert run == {
+        "judge.api_keys": ["****", "${oc.env:JUDGE_API_KEY}"],
+        "judge.api_key": {"name": "INFERENCE_API_KEY"},
+    }
+    assert record["driver"]["env"]["HF_TOKEN"] == "lit:hf-value"
+    assert masked_record_paths(masked) == [
+        ["driver", "env", "HF_TOKEN"],
+        ["driver", "benchmarks", "secret_qa", "run", "judge.api_keys", 0],
+    ]
+    assert restore_record_credentials(masked, secrets) == record
+    assert masked_record_paths(masked) == []

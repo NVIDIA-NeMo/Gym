@@ -918,9 +918,15 @@ class SubmitConfig(_StrictModel):
                 }
                 # A config that went through this block once (a saved config, or a resolved one submitted again)
                 # holds the keys it wrote; a key with the value it would write again is accepted as it is, and only
-                # a value that differs conflicts.
+                # a value that differs conflicts. A saved record shows the derived key masked, so it is derived again.
                 for bench_name, benchmark in self.driver.benchmarks.items():
-                    conflicts = [k for k, v in policy_run.items() if k in benchmark.run and benchmark.run[k] != v]
+                    conflicts = [
+                        k
+                        for k, v in policy_run.items()
+                        if k in benchmark.run
+                        and benchmark.run[k] != v
+                        and not (saved_config and benchmark.run[k] == MASKED_VALUE)
+                    ]
                     if conflicts:
                         differing = "; ".join(
                             f"{k}={_shown_policy_value(k, benchmark.run[k])} in the run, "

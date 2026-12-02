@@ -183,7 +183,7 @@ def test_remote_executor_refuses_changed_saved_budget(tmp_path, monkeypatch, cha
     monkeypatch.setattr(slurm_executor, "get_connection", lambda _: Transport())
     monkeypatch.setattr(slurm_reader, "_remote_managed_evidence", lambda *_: selected)
     monkeypatch.setattr(slurm_chain, "_remote_managed_evidence", lambda *_: selected)
-    monkeypatch.setattr(slurm.SlurmExecutor, "_saved_config", staticmethod(lambda *_: next(reads)))
+    monkeypatch.setattr(slurm.SlurmExecutor, "_saved_config", staticmethod(lambda *_, **__: next(reads)))
     record = SubmissionRecord(
         gym_job_id="synthetic",
         gym_version="test",

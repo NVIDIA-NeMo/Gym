@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
 from nemo_gym.orchestration.executors.slurm import chain as slurm_chain
@@ -288,6 +288,53 @@ def test_a_resubmit_reads_back_the_literal_credentials_the_record_masks(tmp_path
 
     assert saved.model_dump() == config.model_dump()
     assert saved.driver.benchmarks["bench_a"].run["judge.api_key"] == _LITERAL_KEY
+
+
+@pytest.mark.parametrize("sidecar", ["missing", "partial"])
+def test_a_dispatch_read_refuses_credentials_the_private_file_does_not_supply(tmp_path, monkeypatch, sidecar):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run_dir = Path(SlurmExecutor().run(_config_with_credentials(tmp_path, monkeypatch)).run_dir)
+    secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
+    if sidecar == "missing":
+        secrets.unlink()
+    else:
+        secrets.write_text(yaml.safe_dump(yaml.safe_load(secrets.read_text())[:1]))
+
+    with pytest.raises(RuntimeError, match=RESOLVED_CONFIG_SECRETS_NAME) as refused:
+        SlurmExecutor._saved_config(LocalConnection(), run_dir)
+
+    assert _LITERAL_KEY not in str(refused.value)
+    assert "****" in json.dumps(
+        SlurmExecutor._saved_config(LocalConnection(), run_dir, credentials=False).model_dump()
+    )
+
+
+def test_inspection_reads_the_shared_record_without_the_private_file(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run_dir = Path(SlurmExecutor().run(_config_with_credentials(tmp_path, monkeypatch)).run_dir)
+    (run_dir / RESOLVED_CONFIG_SECRETS_NAME).chmod(0)
+
+    config = SlurmExecutor._saved_config(LocalConnection(), run_dir, credentials=False)
+
+    assert config.driver.benchmarks["bench_a"].run["judge.api_key"] == "****"
+
+
+def test_a_record_written_before_masking_still_resubmits(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_credentials(tmp_path, monkeypatch)
+    run_dir = Path(SlurmExecutor().run(config).run_dir)
+    (run_dir / RESOLVED_CONFIG_SECRETS_NAME).unlink()
+    (run_dir / RESOLVED_CONFIG_NAME).write_text(
+        yaml.safe_dump(config.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False)
+    )
+
+    assert SlurmExecutor._saved_config(LocalConnection(), run_dir).model_dump() == config.model_dump()
 
 
 def test_a_config_without_literal_credentials_writes_no_secrets_file(tmp_path, monkeypatch):

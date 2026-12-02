@@ -41,6 +41,7 @@ then be read as if it meant the new thing. Anything of that kind needs a
 `SCHEMA_VERSION` bump and an explicit migration, not a silent reinterpretation.
 """
 
+import copy
 import getpass
 import hashlib
 import json
@@ -82,34 +83,39 @@ RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
 _REFERENCE_PREFIXES = ("host:", "runtime:")
 
 
+def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: bool = False):
+    """Each leaf whose own key, or the key of the list holding it, names a credential, with its path.
+
+    A mapping below such a key decides by its own keys, so a cluster or benchmark named like a credential stays
+    readable.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _credential_leaves(value, (*path, key), looks_like_credential_key(key))
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            yield from _credential_leaves(item, (*path, index), credential)
+    elif credential:
+        yield list(path), node
+
+
 def mask_record_credentials(record: object) -> tuple[object, list[dict[str, object]]]:
     """`record` with every literal credential value masked, and those values with their paths.
 
-    A string under a credential-named key counts, at any depth below it. `host:`/`runtime:` references and `${...}`
-    interpolations name where a value comes from, so they stay readable.
+    `host:`/`runtime:` references and `${...}` interpolations name where a value comes from, so they stay readable.
     """
-    secrets: list[dict[str, object]] = []
-
-    def walk(node: object, path: list[object], under_credential: bool) -> object:
-        if isinstance(node, dict):
-            return {
-                key: walk(value, [*path, key], under_credential or looks_like_credential_key(key))
-                for key, value in node.items()
-            }
-        if isinstance(node, list):
-            return [walk(item, [*path, index], under_credential) for index, item in enumerate(node)]
-        if (
-            under_credential
-            and isinstance(node, str)
-            and node not in ("", MASKED_VALUE)
-            and not node.startswith(_REFERENCE_PREFIXES)
-            and "${" not in node
-        ):
-            secrets.append({"path": path, "value": node})
-            return MASKED_VALUE
-        return node
-
-    return walk(record, [], False), secrets
+    secrets = [
+        {"path": path, "value": value}
+        for path, value in _credential_leaves(record)
+        if isinstance(value, str)
+        and value not in ("", MASKED_VALUE)
+        and not value.startswith(_REFERENCE_PREFIXES)
+        and "${" not in value
+    ]
+    masked = restore_record_credentials(
+        copy.deepcopy(record), [{"path": secret["path"], "value": MASKED_VALUE} for secret in secrets]
+    )
+    return masked, secrets
 
 
 def restore_record_credentials(record: object, secrets: list[dict[str, object]]) -> object:
@@ -121,6 +127,11 @@ def restore_record_credentials(record: object, secrets: list[dict[str, object]])
             node = node[step]
         node[last] = secret["value"]
     return record
+
+
+def masked_record_paths(record: object) -> list[list[object]]:
+    """The credential paths of `record` that still hold the masked value, that is, ones nothing restored."""
+    return [path for path, value in _credential_leaves(record) if value == MASKED_VALUE]
 
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
