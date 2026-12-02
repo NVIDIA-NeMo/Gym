@@ -41,6 +41,8 @@ from nemo_gym.eval.recovery.grading import reverification_cause, saved_row_evide
 from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, LibraryJudgeMathVerifyRequest
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 from resources_servers.physics_judge.app import (
     PhysicsJudgeResourcesServer,
     PhysicsJudgeResourcesServerConfig,
@@ -274,6 +276,7 @@ class TestVerifyAnswerWithJudge:
         assert len(evaluations) == 1
 
 
+@mark.usefixtures("math_verifier_session")
 class TestVerifyAnswer:
     async def test_symbolic_pass_skips_judge(self, server: PhysicsJudgeResourcesServer) -> None:
         # math-verify will accept "42" vs r"\boxed{42}" → no judge call needed.
@@ -367,6 +370,7 @@ class TestComputeMetrics:
         assert not any("/" in k and not k.startswith("pass@") and not k.startswith("majority@") for k in metrics)
 
 
+@mark.usefixtures("math_verifier_session")
 class TestDomainThroughVerify:
     """`domain` must survive the real /verify route, since compute_metrics reads it from verify rows."""
 
@@ -384,7 +388,9 @@ class TestDomainThroughVerify:
         verified = []
         for task_index, row in enumerate(rows):
             body = {**row, "response": _make_text_response(row["expected_answer"])}
-            response = client.post("/verify", json=body)
+            response = client.post(
+                "/verify", json=body | {"ng_sandbox_access": TEST_VERIFIER_ACCESS.model_dump(mode="json")}
+            )
             assert response.status_code == 200, response.text
             verified.append({**response.json(), "_ng_task_index": task_index, "_ng_rollout_index": 0})
         return verified
@@ -446,6 +452,7 @@ class TestGetKeyMetrics:
         assert "mean/output_tokens" not in key
 
 
+@mark.usefixtures("math_verifier_session")
 class TestJudgeFailureInheritance:
     async def test_judge_transport_failure_raises_through_inherited_verify(
         self, server: PhysicsJudgeResourcesServer
@@ -455,6 +462,7 @@ class TestJudgeFailureInheritance:
         # failures sidecar), not a raw 500.
         server.server_client.post = AsyncMock(side_effect=RuntimeError("judge down"))
         request = LibraryJudgeMathVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
             response=_make_text_response(r"\boxed{5}"),  # wrong → library fails → judge is invoked
             question="What is 2+2?",
@@ -465,6 +473,7 @@ class TestJudgeFailureInheritance:
         assert is_judge_failure(failure.value)
 
 
+@mark.usefixtures("math_verifier_session")
 class TestSavedVerdictForRecovery:
     # This server parses its own verdict and builds math_with_judge's JudgeEvaluation without a verdict label. Its
     # saved evaluation keeps the shape it had before the label existed: recovery reads a present null label as a judge
@@ -482,7 +491,9 @@ class TestSavedVerdictForRecovery:
             "response": _make_text_response(r"The answer is \boxed{6}.", response_id="policy_resp"),
         }
         with TestClient(server.setup_webserver()) as client:
-            reply = client.post("/verify", json=body)
+            reply = client.post(
+                "/verify", json=body | {"ng_sandbox_access": TEST_VERIFIER_ACCESS.model_dump(mode="json")}
+            )
         assert reply.status_code == 200, reply.text
         verified = reply.json()
         assert server.server_client.post.await_count == 1

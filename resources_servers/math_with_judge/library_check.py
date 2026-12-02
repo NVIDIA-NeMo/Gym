@@ -122,7 +122,7 @@ def _check_in_child(
 def check(
     expected_answer: str, generated_answer: str, *, timeout_s: float, memory_limit_mb: int | None
 ) -> dict[str, Any]:
-    """Check one answer in a forked child, as the Resources Server's own check does.
+    """Check one answer in a forked child inside the verifier sandbox.
 
     An answer whose check runs past ``timeout_s`` or makes the child fail scores 0, like a wrong answer: it is the
     answer that cannot be compared. ``outcome`` says which of ``checked``, ``timeout`` or ``crashed`` happened.

@@ -35,7 +35,7 @@ from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from pytest import MonkeyPatch, approx, fixture
+from pytest import MonkeyPatch, approx, fixture, mark
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -49,6 +49,8 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxAccess
 from resources_servers.math_with_judge.app import InconclusiveCheck, LibraryJudgeMathResourcesServer
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 from resources_servers.ugphysics_judge.app import (
     UGPhysicsJudgeResourcesServer,
     UGPhysicsJudgeResourcesServerConfig,
@@ -131,6 +133,7 @@ class TestParseJudgement:
 # ---------------------------------------------------------------------------
 
 
+@mark.usefixtures("math_verifier_session")
 class TestServer:
     @fixture
     def config(self) -> UGPhysicsJudgeResourcesServerConfig:
@@ -164,6 +167,7 @@ class TestServer:
         # \boxed{8} matches expected_answer="8".
         gen_text = "Compute: 3 + 5 = \\boxed{8}"
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("symbolic_match", _msg(gen_text))),
             question="What is 3 + 5?",
@@ -202,6 +206,7 @@ class TestServer:
         # Symbolic miss: expected="2", generation has \boxed{3}.
         gen_text = "Wrong: \\boxed{3}"
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg(gen_text))),
             question="What is 1+1?",
@@ -249,6 +254,7 @@ class TestServer:
         )
         server_mock.post = AsyncMock(return_value=post_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{42}"))),
             question="Q",
@@ -274,6 +280,7 @@ class TestServer:
         )
         server_mock.post = AsyncMock(return_value=post_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{99}"))),
             question="Q",
@@ -295,6 +302,7 @@ class TestServer:
         server_mock = MagicMock(spec=ServerClient)
         server = UGPhysicsJudgeResourcesServer(config=cfg, server_client=server_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{99}"))),
             question="Q",
@@ -448,6 +456,7 @@ class TestServer:
         )
 
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=response,
             question="3+5?",

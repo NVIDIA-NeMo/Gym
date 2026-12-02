@@ -22,7 +22,7 @@ The tool-free Simple Agent and LangGraph math pairings call the model directly. 
 uses `verifier_sandbox` to start a fresh, network-disabled group just before grading and release it afterward.
 The Resources Server runs the Math-Verify check in that group. Select a provider named `sandbox` that can apply `no_network`, such as
 `nemo_gym/sandbox/providers/docker/configs/docker.yaml` or an OpenSandbox one. Enroot cannot apply `no_network`, so it
-is unsupported.
+is unsupported. A direct `/verify` call without a lent sandbox receives HTTP 422 before grading.
 
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and

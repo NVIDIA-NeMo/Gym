@@ -14,7 +14,7 @@
 # limitations under the License.
 from unittest.mock import MagicMock
 
-from pytest import MonkeyPatch, approx, fixture
+from pytest import MonkeyPatch, approx, fixture, mark
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -27,6 +27,8 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxAccess
 from resources_servers.math_with_judge.app import InconclusiveCheck, LibraryJudgeMathResourcesServer
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 from resources_servers.polymath.app import (
     PolyMathResourcesServer,
     PolyMathResourcesServerConfig,
@@ -70,11 +72,13 @@ def _make_response(text: str) -> NeMoGymResponse:
     )
 
 
+@mark.usefixtures("math_verifier_session")
 class TestVerify:
     async def test_verify_passes_through_weight_and_language(self, server) -> None:
         params = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "q"}])
         resp = _make_response("The answer is \\boxed{4}.")
         body = PolyMathVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=params,
             response=resp,
             question="What is 2+2?",
@@ -92,6 +96,7 @@ class TestVerify:
         params = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "q"}])
         resp = _make_response("\\boxed{4}")
         body = PolyMathVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=params,
             response=resp,
             question="What is 2+2?",

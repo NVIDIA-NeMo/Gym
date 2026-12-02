@@ -14,10 +14,8 @@
 # limitations under the License.
 import asyncio
 import contextlib
-import functools
 import json
 import logging
-import multiprocessing as mp
 import re
 import shlex
 import unicodedata
@@ -57,16 +55,11 @@ from nemo_gym.server_runtime import (
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import call_judge, normalize_math_judge_verdict
-from resources_servers.math_with_judge.library_check import (
-    build_library_verifier,
-    cap_address_space,
-    run_math_verify,
-)
 
 
 LOG = logging.getLogger(__name__)
 
-# The Math-Verify check runs from this file in the Resources Server and, uploaded, in the sandbox lent to /verify.
+# The server uploads this standalone Math-Verify entrypoint into the sandbox lent to /verify.
 _LIBRARY_CHECK = Path(__file__).with_name("library_check.py")
 # The check's private Python in the lent sandbox, built on this host from this server's package versions.
 # Math-Verify's LaTeX parser pins antlr4-python3-runtime 4.9.*, which PyPI ships only as source: a direct URL is the
@@ -88,15 +81,6 @@ _LENT_SANDBOX: ContextVar[SandboxAccess | None] = ContextVar("math_with_judge_le
 VERIFIER_SANDBOX_WORKDIR = "/workspace"
 
 
-@functools.cache
-def _warn_checked_in_this_server() -> None:
-    """Say once per process that a /verify lent no sandbox runs the Math-Verify check here."""
-    LOG.warning(
-        "math_with_judge declares verifier_mode 'separate', but /verify was lent no sandbox (a caller outside an "
-        "Environment Server that lends one, such as legacy_agent); the Math-Verify check runs in this server"
-    )
-
-
 class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     judge_model_server: ModelServerRef
@@ -104,8 +88,7 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     should_use_judge: bool = True
     format_tolerant_answer_extraction: bool = False
     library_verifier_timeout_seconds: PositiveFloat = 10.0
-    # Address space each verifier child may add to what it inherits from this server (Linux only), so an answer that
-    # asks for a huge object fails in its child instead of exhausting the host. None leaves it uncapped.
+    # Additional address space the verifier child may allocate in the Linux grading sandbox.
     library_verifier_memory_limit_mb: PositiveInt | None = 4096
     library_verifier_max_concurrency: PositiveInt = 32
     # The image of the sandbox the Environment Server lends to /verify. The check's Python runtime is uploaded into
@@ -121,9 +104,10 @@ class LibraryJudgeMathRunRequest(BaseRunRequest):
 
 
 class LibraryJudgeMathVerifyRequest(LibraryJudgeMathRunRequest, BaseVerifyRequest):
-    # The attempt's sandbox (body key NG_SANDBOX_ACCESS_KEY), lent by the Environment Server that owns it. When it is
-    # set, the Math-Verify check runs in it instead of in this server. Excluded from dumps, so no response carries it.
-    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
+    # A missing loan is an invalid /verify request, including for subclasses, empty outputs and judge-only answers.
+    ng_sandbox_access: SandboxAccess = Field(
+        exclude=True, description="Sandbox lent by the Environment Server for grading."
+    )
 
 
 class JudgeEvaluation(BaseModel):
@@ -384,11 +368,6 @@ def _prepare_format_tolerant_response(response: str) -> str:
     return _repair_final_unclosed_box(_normalize_unicode_digits(response))
 
 
-# Shared with the copy of library_check.py that runs in a lent sandbox, so both grade alike.
-_run_math_verify = run_math_verify
-_cap_address_space = cap_address_space
-
-
 class _RuntimeBuildError(RuntimeError):
     """This host cannot build the check's runtime (no uv, no download, no wheel).
 
@@ -417,8 +396,8 @@ class InconclusiveCheck(Exception):
 
 
 @contextlib.contextmanager
-def checks_in_lent_sandbox(access: SandboxAccess | None) -> Iterator[None]:
-    """Run the Math-Verify checks made in this context in ``access``, the sandbox lent to /verify, when it is set.
+def checks_in_lent_sandbox(access: SandboxAccess) -> Iterator[None]:
+    """Run the Math-Verify checks made in this context in ``access``, the sandbox lent to /verify.
 
     A subclass whose ``verify`` does not call this class's ``verify`` wraps its grading in this and masks the sample on
     ``InconclusiveCheck``, so its checks run where this class's do.
@@ -430,27 +409,13 @@ def checks_in_lent_sandbox(access: SandboxAccess | None) -> Iterator[None]:
         _LENT_SANDBOX.reset(token)
 
 
-def _run_math_verify_in_subprocess(
-    expected_answer: str, generated_answer: str, result_connection: Any, memory_limit_mb: int | None = None
-) -> None:
-    # Keep math_verify construction inside the child process. A wedged SymPy call
-    # can then be killed by terminating this process without poisoning the server,
-    # and an answer that allocates past the cap fails here (MemoryError scores 0).
-    _cap_address_space(memory_limit_mb)
-    library_verifier = build_library_verifier()
-    try:
-        result_connection.send(_run_math_verify(library_verifier, expected_answer, generated_answer))
-    finally:
-        result_connection.close()
-
-
 class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     # Each answer is checked on its own: there is no session state to export,
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     # Math-Verify hands answer text to SymPy's evaluating parser, which runs it with eval(). So the Environment Server
-    # lends /verify a fresh sandbox with no network (separate), from the image sandbox_group() declares, and the check
+    # lends /verify a fresh sandbox with no network (separate), from the image verifier_group() declares, and the check
     # runs there (_verify_answer_in_lent_sandbox). /verify itself and the judge-model fallback stay in this server.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     # These judge messages are adapted from ones used in Arena Hard.
@@ -483,10 +448,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
 
-        logging.getLogger("math_verify").setLevel(logging.CRITICAL)
-
-        # The async path no longer blocks the event loop while SymPy runs, so
-        # cap child-process fanout explicitly.
+        # Bound concurrent checks and runtime uploads across the verifier sandboxes.
         self._library_verifier_semaphore = MeteredSemaphore(
             self.config.library_verifier_max_concurrency,
             component="resources_server",
@@ -502,7 +464,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
         return app
 
-    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+    def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's sandbox starts from ``verifier_sandbox_image``; the check's runtime is uploaded into it."""
         return SandboxGroupSpec(image=self.config.verifier_sandbox_image, workdir=VERIFIER_SANDBOX_WORKDIR)
 
@@ -574,34 +536,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
         self, expected_answer: str, generated_answer: str
     ) -> tuple[float, Optional[str]]:
         lent = _LENT_SANDBOX.get()
-        if lent is not None:
-            return await self._verify_answer_in_lent_sandbox(lent, expected_answer, generated_answer)
-        _warn_checked_in_this_server()
-        async with resources_operation(
-            self._library_verifier_semaphore, operation="verify", executor="subprocess"
-        ) as operation:
-            # The production rollout workers run on Linux. Pin fork so the
-            # verifier child is cheap to start and can be killed independently
-            # if SymPy wedges.
-            ctx = mp.get_context("fork")
-            result_connection, child_connection = ctx.Pipe(duplex=False)
-            process = ctx.Process(
-                target=_run_math_verify_in_subprocess,
-                args=(
-                    expected_answer,
-                    generated_answer,
-                    child_connection,
-                    self.config.library_verifier_memory_limit_mb,
-                ),
-            )
-            process.start()
-            child_connection.close()
-            return await self._wait_for_library_verifier_process(
-                process,
-                result_connection,
-                self.config.library_verifier_timeout_seconds,
-                operation=operation,
-            )
+        if lent is None:
+            raise RuntimeError("Math-Verify requires a verifier sandbox lent by the Environment Server")
+        return await self._verify_answer_in_lent_sandbox(lent, expected_answer, generated_answer)
 
     async def _verify_answer_in_lent_sandbox(
         self, access: SandboxAccess, expected_answer: str, generated_answer: str
@@ -694,49 +631,6 @@ Example output: "My final verdict is different [[A!=B]]"."""
             raise InconclusiveCheck(
                 VERIFIER_ERROR, f"the check failed ({error}): {(result.stderr or '')[-2000:]}"
             ) from error
-
-    @staticmethod
-    async def _wait_for_library_verifier_process(
-        process: Any, result_connection: Any, timeout_seconds: float, *, operation: Optional[Any] = None
-    ) -> tuple[float, Optional[str]]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_seconds
-        try:
-            while process.is_alive():
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    process.terminate()
-                    terminate_deadline = loop.time() + 1.0
-                    while process.is_alive() and loop.time() < terminate_deadline:
-                        await asyncio.sleep(0.05)
-                    if process.is_alive():
-                        process.kill()
-                    while process.is_alive():
-                        await asyncio.sleep(0.05)
-                    process.join(timeout=0)
-                    if operation is not None:
-                        operation.outcome = "timeout"
-                    return 0.0, None
-                await asyncio.sleep(min(0.05, remaining))
-
-            process.join(timeout=0)
-            if process.exitcode != 0 or not result_connection.poll():
-                if operation is not None:
-                    operation.outcome = "crashed"
-                return 0.0, None
-            try:
-                return result_connection.recv()
-            except EOFError:
-                return 0.0, None
-        finally:
-            with contextlib.suppress(OSError, AssertionError):
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=1.0)
-                    if process.is_alive():
-                        process.kill()
-                        process.join(timeout=1.0)
-            result_connection.close()
 
     async def _verify_answer_with_judge(
         self, question: str, expected_answer: str, generated_answer: str

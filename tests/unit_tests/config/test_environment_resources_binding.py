@@ -158,3 +158,52 @@ def test_math_benchmark_environments_bind_their_own_resources(benchmarks: tuple[
         "math_500_math_with_judge_environment_server": "math_500_math_with_judge_resources_server",
         "aime24_math_with_judge_environment_server": "aime24_math_with_judge_resources_server",
     }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "resources_servers/math_with_judge/configs/math_with_judge.yaml",
+        "resources_servers/math_with_judge/configs/dapo17k.yaml",
+        "resources_servers/math_with_judge/configs/dapo17k_trajectory_collection.yaml",
+        "resources_servers/math_with_judge/configs/math_stack_overflow.yaml",
+        *[
+            f"resources_servers/{name}/configs/{name}.yaml"
+            for name in (
+                "math_with_autograder",
+                "physics_judge",
+                "polymath",
+                "ugphysics_judge",
+            )
+        ],
+        *[
+            f"environments/langgraph_{flavor}_math/config.yaml"
+            for flavor in (
+                "orchestrator",
+                "parallel_thinking",
+                "reflection",
+                "rewoo",
+            )
+        ],
+    ],
+)
+def test_math_recipe_places_only_the_verifier_in_a_sandbox(path: str) -> None:
+    from tests.helpers.single_agent_turn import _environment_server, _request
+
+    config = OmegaConf.load(path)
+    model = OmegaConf.load("responses_api_models/vllm_model/configs/vllm_model.yaml")
+    # The guard reads the actual bound agent and model settings, as it will before the first model call.
+    server, client = _environment_server()
+    client.global_config_dict = OmegaConf.merge(
+        config, model, {"policy_model_name": "local", "policy_base_url": "http://localhost/v1"}
+    )
+    (environment,) = [
+        entry.environment_servers.single_agent_turn_legacy
+        for entry in config.values()
+        if OmegaConf.is_dict(entry) and "environment_servers" in entry
+    ]
+    assert environment.verifier_sandbox == {"provider": "sandbox", "ttl_s": 25200, "resources": {"memory_mib": 6144}}
+    assert environment.get("sandbox_provider") is None and environment.get("sandbox_config") is None
+    server.config.agent_server.name = environment.agent_server.name
+    server.config.resources_tool_transports = list(environment.get("resources_tool_transports", []))
+    server.check_verifier_only_agent(_request())

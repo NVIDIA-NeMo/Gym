@@ -46,20 +46,22 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxAccess, SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, SandboxGroupSpec
-from nemo_gym.telemetry import ResourcesOperation
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge import app as math_with_judge_app
+from resources_servers.math_with_judge import library_check as math_library
 from resources_servers.math_with_judge.app import (
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
     LibraryJudgeMathResourcesServerConfig,
     LibraryJudgeMathVerifyRequest,
-    _cap_address_space,
     _extract_last_boxed_answer,
     _extract_unboxed_answer_candidate,
     _prepare_format_tolerant_response,
-    _run_math_verify,
 )
+from resources_servers.math_with_judge.library_check import cap_address_space as _cap_address_space
+from resources_servers.math_with_judge.library_check import run_math_verify as _run_math_verify
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 
 
 def _geometric_series_terms(num_terms: int) -> str:
@@ -105,15 +107,6 @@ def _verify_pathological_sympy_expression(result_connection: Any) -> None:
         result_connection.close()
 
 
-def _sleeping_library_verifier_process(result_connection: Any) -> None:
-    import time
-
-    try:
-        time.sleep(60)
-    finally:
-        result_connection.close()
-
-
 def _extract_adversarial_answers(result_connection: Any) -> None:
     try:
         response = "x" + " " * 64_000 + "y"
@@ -139,6 +132,7 @@ def _verify_tolerant_answer_in_process(config: dict, generated: str, result_conn
         result_connection.close()
 
 
+@mark.usefixtures("math_verifier_session")
 class TestApp:
     @fixture
     def config(self) -> LibraryJudgeMathResourcesServerConfig:
@@ -470,6 +464,7 @@ class TestApp:
         first_part_item = self._create_response_output_message(first_part)
         first_model_response = NeMoGymResponse(**self._create_response("first_part_id", first_part_item))
         not_equal_verify_request = LibraryJudgeMathVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=first_model_response.model_copy(deep=True),
             question=question,
@@ -514,6 +509,7 @@ class TestApp:
             ),
         ]
         equal_verify_request = LibraryJudgeMathVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=second_model_response.model_copy(deep=True),
             question=question,
@@ -680,87 +676,6 @@ class TestApp:
         assert library_reward == approx(reward)
         assert judge_evaluations is None
 
-    async def test_library_verifier_process_is_cleaned_up_on_cancellation(self) -> None:
-        if "fork" not in mp.get_all_start_methods():
-            skip("This cancellation test requires fork.")
-
-        ctx = mp.get_context("fork")
-        result_connection, child_connection = ctx.Pipe(duplex=False)
-        process = ctx.Process(target=_sleeping_library_verifier_process, args=(child_connection,))
-        process.start()
-        child_connection.close()
-
-        try:
-            task = asyncio.create_task(
-                LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-                    process,
-                    result_connection,
-                    60.0,
-                )
-            )
-            await asyncio.sleep(0.05)
-            task.cancel()
-            with raises(asyncio.CancelledError):
-                await task
-
-            assert not process.is_alive()
-        finally:
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=1.0)
-
-    async def test_library_verifier_process_is_cleaned_up_on_timeout(self) -> None:
-        if "fork" not in mp.get_all_start_methods():
-            skip("This timeout test requires fork.")
-
-        ctx = mp.get_context("fork")
-        result_connection, child_connection = ctx.Pipe(duplex=False)
-        process = ctx.Process(target=_sleeping_library_verifier_process, args=(child_connection,))
-        process.start()
-        child_connection.close()
-
-        operation = ResourcesOperation()
-        try:
-            assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-                process,
-                result_connection,
-                0.01,
-                operation=operation,
-            ) == (approx(0.0), None)
-            assert not process.is_alive()
-            assert operation.outcome == "timeout"
-        finally:
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=1.0)
-
-    async def test_library_verifier_process_errors_return_zero_reward(self) -> None:
-        process = MagicMock()
-        process.is_alive.return_value = False
-        process.exitcode = 1
-        result_connection = MagicMock()
-
-        assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-            process,
-            result_connection,
-            1.0,
-        ) == (approx(0.0), None)
-        result_connection.close.assert_called_once()
-
-        process = MagicMock()
-        process.is_alive.return_value = False
-        process.exitcode = 0
-        result_connection = MagicMock()
-        result_connection.poll.return_value = True
-        result_connection.recv.side_effect = EOFError()
-
-        assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-            process,
-            result_connection,
-            1.0,
-        ) == (approx(0.0), None)
-        result_connection.close.assert_called_once()
-
     async def test_verify_answer_with_library_async(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
@@ -880,7 +795,7 @@ class TestApp:
         # A child that timed out or crashed also scores 0, so record that every Math-Verify call on this answer
         # returned.
         verified = tmp_path / "verified"
-        run_math_verify = math_with_judge_app._run_math_verify
+        run_math_verify = math_library.run_math_verify
 
         def recording_run_math_verify(*args: Any) -> tuple[float, str | None]:
             with verified.open("a") as file:
@@ -890,7 +805,7 @@ class TestApp:
                 file.write("returned\n")
             return result
 
-        monkeypatch.setattr(math_with_judge_app, "_run_math_verify", recording_run_math_verify)
+        monkeypatch.setattr(math_library, "run_math_verify", recording_run_math_verify)
         server = self._tolerant_server(config)
 
         await server._verify_answer_with_library_async("\\pi^{e}", answer)
@@ -935,7 +850,7 @@ class TestApp:
             return 1.0, None
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(math_with_judge_app, "build_library_verifier", lambda: allocate_during_check)
+            patcher.setattr(math_library, "build_library_verifier", lambda: allocate_during_check)
             reward, _ = await server._verify_answer_with_library_async("4", "\\boxed{4}")
 
         assert refused.exists(), "the child must reach the allocation and raise MemoryError"
@@ -1514,12 +1429,9 @@ class TestAggregateMetrics:
         assert "majority@2/symbolic_accuracy" in result.key_metrics
 
 
-async def test_failure_zero_uses_verifier_fields_and_counts_every_repeat():
-    from types import SimpleNamespace
+async def test_empty_response_with_a_verifier_loan_scores_zero_and_counts_every_repeat():
     from unittest.mock import AsyncMock
 
-    from nemo_gym.agents import agent_tools
-    from nemo_gym.config import ResourcesServerRef
     from nemo_gym.core import NeMoGymResponse
     from nemo_gym.metrics import compute_pass_majority_metrics
     from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, LibraryJudgeMathVerifyRequest
@@ -1547,7 +1459,8 @@ async def test_failure_zero_uses_verifier_fields_and_counts_every_repeat():
     body = LibraryJudgeMathVerifyRequest.model_validate(
         dict(
             responses_create_params={"input": "Compute 2+2"},
-            response=original,
+            response=original.model_copy(update={"output": []}),
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             question="Compute 2+2",
             expected_answer="4",
         )
@@ -1565,25 +1478,9 @@ async def test_failure_zero_uses_verifier_fields_and_counts_every_repeat():
     )
     grader._verify_answer_with_judge = AsyncMock(side_effect=AssertionError("Empty answers must not call the judge"))
 
-    async def post(**kwargs):
-        assert kwargs["json"]["response"]["output"] == []
-        result = await grader.verify(LibraryJudgeMathVerifyRequest.model_validate(kwargs["json"]))
-        return SimpleNamespace(
-            ok=True, read=AsyncMock(return_value=result.model_dump_json().encode()), raise_for_status=lambda: None
-        )
-
-    client = SimpleNamespace(post=AsyncMock(side_effect=post))
-    result = await agent_tools.verify_agent_response(
-        client,
-        ResourcesServerRef(type="resources_servers", name="math"),
-        body,
-        original,
-        {},
-        force_zero_reward=True,
-    )
+    result = (await grader.verify(body)).model_dump(mode="json")
     assert result["reward"] == result["library_reward"] == 0
-    assert result["failure_kind"] == "agent_run_error"
-    assert result["response"] == original.model_dump(mode="json")
+    assert result["response"]["output"] == []
     assert result["extracted_answer"] is None
     correct = dict(reward=1, library_reward=1, extracted_answer="4")
     metrics = compute_pass_majority_metrics(
@@ -1688,7 +1585,6 @@ class TestLentSandboxCheck:
             server_client=MagicMock(spec=ServerClient),
         )
         # A lent sandbox replaces this server's own child process; it must never run here.
-        server._wait_for_library_verifier_process = AsyncMock(side_effect=AssertionError("checked in this server"))
         return server
 
     @staticmethod
@@ -1720,6 +1616,18 @@ class TestLentSandboxCheck:
             ),
             ng_sandbox_access=access,
         )
+
+    @mark.parametrize("answer", ["", "4", "\\boxed{4}"])
+    def test_verify_without_a_sandbox_refuses_before_scoring(self, server, answer: str) -> None:
+        from fastapi.testclient import TestClient
+
+        # The response model deliberately hides the loan in dumps, as would a replayed or direct request.
+        row = self._request(answer).model_dump(mode="json")
+        assert "ng_sandbox_access" not in row
+        response = TestClient(server.setup_webserver()).post("/verify", json=row)
+        assert response.status_code == 422
+        assert any(error["loc"][-1] == "ng_sandbox_access" for error in response.json()["detail"])
+        assert "reward" not in response.json()
 
     @mark.parametrize(("answer", "reward"), [("2 + 2 = \\boxed{4}", 1.0), ("\\boxed{5}", 0.0)])
     async def test_the_check_runs_in_the_lent_sandbox(
@@ -1884,7 +1792,8 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
     )
 
     assert reply.verifier_mode == "separate"
-    assert reply.sandbox_group == SandboxGroupSpec(image="python:3.13-slim", workdir="/workspace")
+    assert reply.sandbox_group is None
+    assert reply.verifier_group == SandboxGroupSpec(image="python:3.13-slim", workdir="/workspace")
     wire = reply.model_dump()
     assert wire["verifier_mode"] == "separate"
-    assert wire["sandbox_group"]["image"] == "python:3.13-slim"
+    assert wire["verifier_group"]["image"] == "python:3.13-slim"
