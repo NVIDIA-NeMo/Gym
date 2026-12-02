@@ -347,22 +347,70 @@ class TestUsableCpus:
     _HOST = float(len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else float(os.cpu_count())
 
     @pytest.mark.parametrize(
-        ("files", "expected"),
+        ("proc", "files", "expected"),
         [
-            ({"cpu.max": "200000 100000\n"}, 2.0),
-            ({"cpu.max": "150000 100000\n"}, 1.5),
-            ({"cpu.max": "max 100000\n"}, None),
-            ({"cpu/cpu.cfs_quota_us": "300000\n", "cpu/cpu.cfs_period_us": "100000\n"}, 3.0),
-            ({"cpu/cpu.cfs_quota_us": "-1\n", "cpu/cpu.cfs_period_us": "100000\n"}, None),
-            ({}, None),
+            ("0::/\n", {"cpu.max": "200000 100000\n"}, 2.0),
+            ("0::/\n", {"cpu.max": "150000 100000\n"}, 1.5),
+            ("0::/\n", {"cpu.max": "max 100000\n"}, None),
+            # Docker --cgroupns=host: the mount shows the host's tree, and the limit is on the container's own cgroup.
+            ("0::/system.slice/docker-abc.scope\n", {"system.slice/docker-abc.scope/cpu.max": "200000 100000\n"}, 2.0),
+            # A pod-level limit on a parent cgroup; the container's own sets none.
+            (
+                "0::/kubepods/pod1/ctr\n",
+                {"kubepods/pod1/cpu.max": "200000 100000\n", "kubepods/pod1/ctr/cpu.max": "max 100000\n"},
+                2.0,
+            ),
+            # The smallest quota on the way up wins.
+            (
+                "0::/kubepods/pod1/ctr\n",
+                {"kubepods/pod1/cpu.max": "400000 100000\n", "kubepods/pod1/ctr/cpu.max": "150000 100000\n"},
+                1.5,
+            ),
+            ("4:cpu,cpuacct:/\n", {"cpu/cpu.cfs_quota_us": "300000\n", "cpu/cpu.cfs_period_us": "100000\n"}, 3.0),
+            (
+                "4:cpu,cpuacct:/docker/abc\n",
+                {"cpu/docker/abc/cpu.cfs_quota_us": "300000\n", "cpu/docker/abc/cpu.cfs_period_us": "100000\n"},
+                3.0,
+            ),
+            # cgroup v1 in Docker: the mount is the container's own cgroup, which /proc names from the host's root.
+            (
+                "4:cpu,cpuacct:/docker/abc\n",
+                {"cpu/cpu.cfs_quota_us": "300000\n", "cpu/cpu.cfs_period_us": "100000\n"},
+                3.0,
+            ),
+            ("4:cpu,cpuacct:/\n", {"cpu/cpu.cfs_quota_us": "-1\n", "cpu/cpu.cfs_period_us": "100000\n"}, None),
+            # No /proc: the mount's own quota still counts.
+            (None, {"cpu.max": "200000 100000\n"}, 2.0),
+            ("0::/\n", {}, None),
         ],
-        ids=["v2-quota", "v2-fraction", "v2-unlimited", "v1-quota", "v1-unlimited", "none"],
+        ids=[
+            "v2-quota",
+            "v2-fraction",
+            "v2-unlimited",
+            "v2-host-cgroupns",
+            "v2-parent-limit",
+            "v2-smallest",
+            "v1-quota",
+            "v1-nested",
+            "v1-mount-is-own",
+            "v1-unlimited",
+            "no-proc",
+            "none",
+        ],
     )
-    def test_a_cgroup_quota_caps_the_affinity(self, tmp_path: Path, files: dict, expected: float | None) -> None:
+    def test_the_smallest_cgroup_quota_from_its_own_cgroup_up_caps_the_affinity(
+        self, tmp_path: Path, proc: str | None, files: dict, expected: float | None
+    ) -> None:
+        mount = tmp_path / "cgroup"
+        mount.mkdir()
         for name, text in files.items():
-            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / name).write_text(text)
-        assert _load_runner().usable_cpus(tmp_path) == (self._HOST if expected is None else min(self._HOST, expected))
+            (mount / name).parent.mkdir(parents=True, exist_ok=True)
+            (mount / name).write_text(text)
+        proc_cgroup = tmp_path / "proc_self_cgroup"
+        if proc is not None:
+            proc_cgroup.write_text(proc)
+        usable = _load_runner().usable_cpus(mount, proc_cgroup)
+        assert usable == (self._HOST if expected is None else min(self._HOST, expected))
 
     @pytest.mark.parametrize("cpus", [2.0, 3.5, 4.0, 8.0])
     def test_the_runner_grades_only_with_at_least_test_batch_size_cpus(
@@ -585,7 +633,12 @@ _GPP_RUN = (
 )
 class TestDockerProvider:
     async def _grade(
-        self, tmp_path: Path, code: str, cpu: float = 2, evaluator_config: dict = _EVALUATOR_CONFIG
+        self,
+        tmp_path: Path,
+        code: str,
+        cpu: float = 2,
+        evaluator_config: dict = _EVALUATOR_CONFIG,
+        run_args: tuple[str, ...] = (),
     ) -> dict:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_toy_metadata(_GPP_COMPILE, _GPP_RUN)))
@@ -596,7 +649,7 @@ class TestDockerProvider:
         config = CCCSandboxConfig(
             image=_DOCKER_IMAGE,
             resources={"cpu": cpu, "memory_mib": 4096},
-            provider_options={"volumes": [f"{tmp_path / 'problems'}:/data/ccc:ro"]},
+            provider_options={"volumes": [f"{tmp_path / 'problems'}:/data/ccc:ro"], "run_args": list(run_args)},
             exec_timeout_s=_RUNNER_DEADLINE_S,
         )
         return await evaluate_in_sandbox(
@@ -615,11 +668,19 @@ class TestDockerProvider:
         result = await self._grade(tmp_path, "int main() { while (true) {} }")
         assert result["test_case_results"]["01-a"]["score"] == 0.0
 
-    async def test_a_container_with_fewer_cpus_than_the_test_batch_is_not_graded(self, tmp_path: Path) -> None:
-        # Docker's --cpus is a cgroup quota; nproc in the container still counts the host's CPUs.
+    @pytest.mark.parametrize("cgroupns", ["private", "host"])
+    async def test_a_container_with_fewer_cpus_than_the_test_batch_is_not_graded(
+        self, tmp_path: Path, cgroupns: str
+    ) -> None:
+        # Docker's --cpus is a cgroup quota; nproc in the container still counts the host's CPUs. With the host's
+        # cgroup namespace the quota sits on the container's cgroup deep in the host's tree, not at the mount.
         with pytest.raises(SandboxVerificationError) as info:
             await self._grade(
-                tmp_path, "int main() {}", cpu=1, evaluator_config={**_EVALUATOR_CONFIG, "test_batch_size": 2}
+                tmp_path,
+                "int main() {}",
+                cpu=1,
+                evaluator_config={**_EVALUATOR_CONFIG, "test_batch_size": 2},
+                run_args=(f"--cgroupns={cgroupns}",),
             )
         assert info.value.failure_kind == VERIFIER_ERROR
         assert "the sandbox has 1 CPUs, fewer than test_batch_size (2)" in str(info.value)

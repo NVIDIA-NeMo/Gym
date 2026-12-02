@@ -36,7 +36,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ccc_eval import CCCEvaluator
 
@@ -45,6 +45,7 @@ from ccc_eval import CCCEvaluator
 # run.sh lowers the address-space limit to the problem's memory limit.
 _MEM_LIMIT_KB = 50 * 1024 * 1024
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
 
 
 class ProcessSandbox:
@@ -110,25 +111,62 @@ class ProcessSandbox:
         pass
 
 
-def usable_cpus(cgroup_root: Path = _CGROUP_ROOT) -> float:
-    """CPUs this process may run on: its CPU affinity, capped by its cgroup's CPU quota when one is set.
+def usable_cpus(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF_CGROUP) -> float:
+    """CPUs this process may run on: its CPU affinity, capped by the smallest CPU quota on its cgroup or an ancestor.
 
-    A container's CPU limit is a quota (cgroup v2 ``cpu.max``, v1 ``cpu.cfs_quota_us``); ``nproc`` still counts the
-    host's CPUs.
+    A container's CPU limit is a cgroup quota (v2 ``cpu.max``, v1 ``cpu.cfs_quota_us``), and ``nproc`` still counts
+    the host's CPUs. The quota can sit on a parent cgroup, such as a pod's, and the cgroup mount can show the host's
+    whole tree (Docker's ``--cgroupns=host``) instead of starting at the container's cgroup, so every cgroup from this
+    process's own (``/proc/self/cgroup``) up to the mount is read.
     """
     affinity = getattr(os, "sched_getaffinity", None)
     cpus = float(len(affinity(0)) if affinity else os.cpu_count() or 1)
+    return min([cpus, *_cgroup_cpu_quotas(cgroup_root, proc_cgroup)])
+
+
+def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
+    """The CPU quotas, in CPUs, set on this process's cgroup and its ancestors up to the cgroup mount."""
+    unified_path, cpu_path = "/", "/"
     try:
-        quota, period = (cgroup_root / "cpu.max").read_text().split()[:2]
-        return cpus if quota == "max" else min(cpus, int(quota) / int(period))
-    except (OSError, ValueError):
-        pass
-    try:
-        quota = int((cgroup_root / "cpu" / "cpu.cfs_quota_us").read_text())
-        period = int((cgroup_root / "cpu" / "cpu.cfs_period_us").read_text())
-    except (OSError, ValueError):
-        return cpus
-    return min(cpus, quota / period) if quota > 0 else cpus
+        lines = proc_cgroup.read_text().splitlines()
+    except OSError:
+        lines = []  # Without /proc, the mount's own quota is all there is to read.
+    for line in lines:
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        hierarchy, controllers, path = fields
+        if hierarchy == "0" and not controllers:
+            unified_path = path
+        elif "cpu" in controllers.split(","):
+            cpu_path = path
+    quotas = []
+    for directory in _up_to_mount(cgroup_root, unified_path):
+        try:
+            quota, period = (directory / "cpu.max").read_text().split()[:2]
+            if quota != "max":
+                quotas.append(int(quota) / int(period))
+        except (OSError, ValueError):
+            continue
+    for directory in _up_to_mount(cgroup_root / "cpu", cpu_path):
+        try:
+            quota = int((directory / "cpu.cfs_quota_us").read_text())
+            if quota > 0:
+                quotas.append(quota / int((directory / "cpu.cfs_period_us").read_text()))
+        except (OSError, ValueError):
+            continue
+    return quotas
+
+
+def _up_to_mount(mount: Path, cgroup_path: str) -> list[Path]:
+    """The directory of ``cgroup_path`` under ``mount`` and each of its parents, down to ``mount`` itself.
+
+    In a cgroup namespace the process's own cgroup is ``/``, the mount. On cgroup v1 the mount can be the process's
+    own cgroup while ``/proc/self/cgroup`` names it from the host's root, so a directory that is not there is skipped
+    and the mount is read anyway.
+    """
+    parts = [part for part in PurePosixPath(cgroup_path).parts if part not in ("/", ".", "..")]
+    return [mount.joinpath(*parts[:depth]) for depth in range(len(parts), -1, -1)]
 
 
 def _disable_core_dumps() -> None:
