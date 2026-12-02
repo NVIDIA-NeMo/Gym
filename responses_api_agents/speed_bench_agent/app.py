@@ -272,15 +272,9 @@ class SpeedBenchAgent(SimpleResponsesAPIAgent):
             break
         trailing_user_indices.reverse()
 
-        if not trailing_user_indices:
-            # Nothing for the model to respond to. Defer to a single model call
-            # to preserve simple_agent's "let the server decide" behaviour.
-            trailing_user_indices = [len(msgs) - 1] if msgs else []
-
-        # If only one user turn (trailing), this collapses to a single call.
-        # Multiple trailing user turns get replayed one at a time.
-        first_user_idx = trailing_user_indices[0]
-        running_input = list(msgs[: first_user_idx + 1])  # preamble + first turn
+        # With no trailing user turn, pass the entire input to the model once. An empty list can accompany instructions.
+        first_turn_end = trailing_user_indices[0] + 1 if trailing_user_indices else len(msgs)
+        running_input = msgs[:first_turn_end]
         remaining_user_indices = trailing_user_indices[1:]
 
         accumulated_outputs = []

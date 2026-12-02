@@ -107,7 +107,7 @@ class _Transport(ServerClient):
         if server_name == "policy_model":
             self.model_calls.append((url_path, body))
             self.model_headers.append(headers)
-            turn = body["input"][-1]["content"]
+            turn = body["input"][-1]["content"] if body["input"] else body["instructions"]
             if turn == self.failing_turn:
                 return _Reply(b'{"detail": "model unavailable"}', status=500)
             return _Reply(orjson.dumps(model_reply(f"reply to {turn}")), cookies={"model": "m"})
@@ -162,6 +162,22 @@ def seed_request(**overrides) -> AgentSeedSessionRequest:
         "task_id": TaskId(taskset="speed_bench", task_id="task"),
     }
     return AgentSeedSessionRequest(**(fields | overrides))
+
+
+def test_instructions_only_session_forwards_one_model_call() -> None:
+    transport = make_transport()
+    client = TestClient(make_agent(transport).setup_webserver())
+    assert client.post("/v1/agent_sessions", json=seed_request().model_dump(mode="json")).status_code == 200
+    request_body = {"input": [], "instructions": "Reply with a greeting."}
+
+    reply = client.post(ACTIVATION_PATH, json=request_body)
+
+    assert reply.status_code == 200, reply.text
+    [(path, forwarded)] = transport.model_calls
+    assert path == ACTIVATION_PATH
+    assert forwarded["input"] == []
+    assert forwarded["instructions"] == request_body["instructions"]
+    assert reply.json()["output"][0]["content"][0]["text"] == "reply to Reply with a greeting."
 
 
 def test_a_session_activation_replays_each_turn_once() -> None:
