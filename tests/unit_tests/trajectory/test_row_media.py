@@ -21,6 +21,7 @@ from nemo_gym.trajectory.row_media import (
     NG_ROW_MEDIA_KEY,
     RowMediaUnavailable,
     capture_media_location,
+    link_row_media,
     reference_row_media,
     restore_row_media,
     rollouts_media_location,
@@ -398,6 +399,34 @@ def test_a_row_naming_blobs_that_are_already_there_still_syncs_their_directory(
 
     assert (stats.written_blobs, stats.references) == (0, 5)
     assert synced == [location.directory, location.directory]
+
+
+def test_a_copied_row_whose_blobs_are_already_linked_still_syncs_their_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule for a copy of a row in another directory: an earlier copy's directory fsync may have failed."""
+    import nemo_gym.trajectory.row_media as row_media
+
+    source_dir, destination_dir = tmp_path / "shard", tmp_path / "merged"
+    row = _row()
+    location = rollouts_media_location(source_dir / "rollouts.jsonl", "3-0")
+    reference_row_media(row, location)
+    synced: list[Path] = []
+
+    def failing_once(directory: Path) -> None:
+        synced.append(directory)
+        if len(synced) == 3:  # the destination's own directory, after its two parents
+            raise OSError("fsync failed")
+
+    monkeypatch.setattr(row_media, "fsync_directory", failing_once)
+    with pytest.raises(OSError, match="fsync failed"):
+        link_row_media(row, source_dir, destination_dir)
+    target = destination_dir / location.directory.relative_to(source_dir)
+    assert len(_blobs(target)) == 2
+
+    synced.clear()
+    assert link_row_media(row, source_dir, destination_dir) == 0
+    assert synced == [target]
 
 
 def test_a_changed_blob_is_refused(tmp_path: Path) -> None:

@@ -441,7 +441,8 @@ def link_row_media(record: Any, source_dir: Path, destination_dir: Path) -> int:
             # Another file system, or one without hard links: write a copy, atomically.
             write_blob(target, digest, (source / digest).read_bytes().decode("utf-8"))
         added += 1
-    if added:
+    if target.is_dir():
+        # Also when every blob was already there: an earlier copy's directory fsync may have failed after the link.
         fsync_directory(target)
     return added
 
