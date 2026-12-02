@@ -39,7 +39,6 @@ from nemo_gym.config.config_types import (
     AggregateMetrics,
     AggregateMetricsRequest,
     BaseRunServerInstanceConfig,
-    ConfigError,
 )
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId
@@ -74,7 +73,7 @@ from nemo_gym.server_runtime.episode_tokens import (
     episode_token_secret,
 )
 from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsError, ToolCallRecord, ToolSpec
-from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
+from nemo_gym.server_runtime.owned_sandboxes import check_network_rule, is_sandbox_config_error
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
@@ -1054,7 +1053,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             raise dependency_failure(
                 error,
                 stage=stage,
-                terminal=isinstance(error, (ConfigError, ValueError, ImportError)),
+                terminal=is_sandbox_config_error(error),
                 failure_kind=error.failure_kind if isinstance(error, NgFailureEvent) else PROVIDER_SETUP_FAILED,
                 name_error_type=True,
                 **evidence,

@@ -1816,6 +1816,63 @@ class TestLentSandboxCheck:
         )
         assert providers[0].closed == ["own-1"]
 
+    @mark.parametrize(
+        ("create_error", "close_error", "answered"),
+        [
+            (ValueError("the image option is invalid"), None, 422),
+            (ConnectionError("the provider is unreachable"), None, "masked"),
+            (None, RuntimeError("the stop failed"), "graded"),
+        ],
+        ids=["configuration", "outage", "failed_stop"],
+    )
+    def test_the_own_sandbox_start_fails_as_the_environment_servers_does(
+        self,
+        server: LibraryJudgeMathResourcesServer,
+        tmp_path: Path,
+        monkeypatch: MonkeyPatch,
+        create_error: Exception | None,
+        close_error: Exception | None,
+        answered: int | str,
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        # A configuration that cannot start a sandbox is refused for good, an outage masks the row, and a stop that
+        # fails after the check leaves the grade to stand.
+        class _Provider(_ShellOnlyProvider):
+            def __init__(self) -> None:
+                super().__init__(tmp_path)
+
+            async def create(self, spec: SandboxSpec) -> SandboxHandle:
+                if create_error is not None:
+                    raise create_error
+                return await super().create(spec)
+
+            async def close(self, handle: SandboxHandle) -> None:
+                if close_error is not None:
+                    raise close_error
+
+        monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "shell_only", _Provider)
+        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        server.server_client.global_config_dict = {"grader_sandbox": {"shell_only": {}}}
+        server.config = server.config.model_copy(
+            update={
+                "name": "math_with_judge",
+                "own_verifier_sandbox": VerifierSandboxConfig(provider="grader_sandbox", ttl_s=60),
+            }
+        )
+
+        response = TestClient(server.setup_webserver(), raise_server_exceptions=False).post(
+            "/verify", json=self._request("\\boxed{4}").model_dump(mode="json")
+        )
+
+        if answered == 422:
+            assert response.status_code == 422 and "Cannot start a verifier sandbox" in response.json()["detail"]
+        else:
+            assert response.status_code == 200
+            assert (response.json()["mask_sample"], response.json()["reward"]) == (
+                (True, 0.0) if answered == "masked" else (False, 1.0)
+            )
+
     def test_startup_refuses_an_own_sandbox_its_provider_cannot_cut_off_the_network(
         self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch
     ) -> None:

@@ -30,7 +30,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
 from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
-from nemo_gym.config import ModelServerRef, get_global_config_dict
+from nemo_gym.config import ConfigError, ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
     PROVIDER_REQUEST_FAILED,
     PROVIDER_UNAVAILABLE,
@@ -55,6 +55,7 @@ from nemo_gym.server_runtime import (
     borrow,
 )
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
+from nemo_gym.server_runtime.owned_sandboxes import is_sandbox_config_error
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import call_judge, normalize_math_judge_verdict
@@ -418,14 +419,14 @@ class InconclusiveCheck(Exception):
         }
 
 
-def _is_provider_config_error(reference: str, error: Exception) -> bool:
-    """Whether a sandbox that could not be borrowed or started failed on this server's configuration.
+def _is_borrow_config_error(reference: str, error: Exception) -> bool:
+    """Whether a lent sandbox could not be borrowed because of this server's configuration.
 
     That is a missing provider SDK, or a provider block ``reference`` that does not resolve to a provider class here.
-    Every request would fail alike, so it is refused rather than masked. Any other failure, such as a sandbox that has
-    gone away, is not.
+    Every request would fail alike, so it is refused rather than masked. Unlike a start (is_sandbox_config_error), a
+    borrow's ValueError can also mean the sandbox has gone away, which is not.
     """
-    if isinstance(error, ImportError):
+    if isinstance(error, (ImportError, ConfigError)):
         return True
     if not isinstance(error, (TypeError, ValueError)):
         return False
@@ -691,7 +692,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
         try:
             sandbox = await borrow(access)
         except Exception as error:
-            if _is_provider_config_error(access.connection.provider_config_ref, error):
+            if _is_borrow_config_error(access.connection.provider_config_ref, error):
                 raise HTTPException(422, f"Cannot borrow the sandbox lent to /verify: {error!r}") from error
             raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"borrowing the lent sandbox failed: {error!r}") from error
         try:
@@ -708,15 +709,16 @@ Example output: "My final verdict is different [[A!=B]]"."""
     ) -> tuple[float, str | None, str]:
         config = self.config.own_verifier_sandbox
         assert config is not None
-        owner = self._sandboxes_on(_OWN_VERIFIER_SANDBOX_PROVIDER)
         key = f"verify/{uuid4().hex}"
         try:
+            owner = self._sandboxes_on(_OWN_VERIFIER_SANDBOX_PROVIDER)
             image = config.image or self.config.verifier_sandbox_image
             sandbox = await owner.create(
                 key, owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
             )
         except Exception as error:
-            if _is_provider_config_error(config.provider, error):
+            # The Environment Server's rule for a sandbox that cannot start: its configuration fails for good.
+            if is_sandbox_config_error(error):
                 raise HTTPException(422, f"Cannot start a verifier sandbox: {error!r}") from error
             raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}") from error
         try:
