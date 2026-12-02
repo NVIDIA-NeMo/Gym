@@ -31,8 +31,13 @@ from nemo_gym.rollouts.rollout_records import (
     materialized_path_for,
     read_records,
 )
-from nemo_gym.rollouts.rollout_recovery import RunManifest, atomic_write_json, manifest_path_for
-from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.rollouts.rollout_recovery import (
+    RunManifest,
+    atomic_write_json,
+    config_identity_path_for,
+    manifest_path_for,
+)
+from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
 
 
@@ -52,6 +57,16 @@ def prepared_run(tmp_path):
 
 def snapshot(output):
     return {path.name: path.read_bytes() for path in output.parent.iterdir() if path.is_file()}
+
+
+def test_reservations_do_not_rewrite_the_configuration_identity(prepared_run):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        identity = config_identity_path_for(manifest_path_for(output))
+        saved = identity.stat().st_ino
+        store.record_dispatches(store.pending(3))
+        assert identity.stat().st_ino == saved
+    assert RunManifest.model_validate_json(manifest_path_for(output).read_bytes()).next_attempt == {"0-0": 1, "1-0": 1}
 
 
 def test_invalid_outcomes_are_rejected_before_appending_bytes(prepared_run):
@@ -1528,6 +1543,51 @@ def test_rejudgment_settles_the_saved_judge_failure_without_a_model_attempt(
     assert failures_path_for(output).read_bytes() == failures_before
 
 
+@pytest.mark.parametrize("settled", [True, False], ids=["scored", "judge-failed-again"])
+def test_projected_recovery_of_a_large_idless_judge_failure(prepared_run, settled: bool) -> None:
+    from nemo_gym.eval.recovery.evidence import STORE_SKIP_KEYS
+    from nemo_gym.rollouts.rollout_records import PROJECTED_ROW_BYTES
+
+    output, prepare = prepared_run
+    answer = {"object": "response", "id": "saved", "status": "completed", "output": []}
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row = store.pending()[0]
+        store.record_dispatch(row)
+        failure = row | {
+            "_ng_failure_class": "verifier_unavailable",
+            "_ng_failure_legacy_class": "judge_failed",
+            "response": answer,
+            "ng_agent_observations": "x" * PROJECTED_ROW_BYTES,
+        }
+        store.record_outcome(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        outcome = row | {
+            "response": answer,
+            "_ng_rejudged_failure_id": pending.predecessor_failure_id,
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+        }
+        outcome.update({"reward": 0.5} if settled else {"_ng_failure_class": "judge_failed"})
+        assert store.record_rejudgment(failure, outcome)
+        store.close_rejudgment("0-0", pending.operation_id)
+
+    projected = RolloutStore.read(output, skip_keys=STORE_SKIP_KEYS)
+    [selected] = projected.selected("success" if settled else "failure")
+    assert selected["_ng_rejudge_operation_id"] == pending.operation_id
+    assert selected["response"] == answer and "ng_agent_observations" not in selected
+    assert projected._state.failure_count("0-0") == (1 if settled else 2)
+
+    # A change confined to a skipped field invalidates the settlement, even though its projected row is identical.
+    with failures_path_for(output).open("r+b") as sidecar:
+        sidecar.seek(PROJECTED_ROW_BYTES // 2)
+        assert sidecar.read(1) == b"x"
+        sidecar.seek(-1, 1)
+        sidecar.write(b"y")
+    with pytest.raises(ConfigError, match="Conflicting outcomes"):
+        RolloutStore.read(output, skip_keys=STORE_SKIP_KEYS)
+
+
 @pytest.mark.parametrize("failure_id", ["", False, 7, {}])
 def test_rejudge_admission_does_not_replace_malformed_failure_ids(prepared_run, failure_id: object) -> None:
     output, prepare = prepared_run
@@ -1895,3 +1955,48 @@ def test_coverage_reports_masked_failure_records_apart_from_masked_results(prepa
         assert (coverage["failed"], coverage["failed_final"], coverage["failed_masked"]) == (1, 1, 1)
         assert (coverage["masked"], coverage["final_zeros"], coverage["open"]) == (0, 0, 0)
         assert coverage["complete"] is False
+
+
+class TestIncompleteRunExportError:
+    """No exporter receives a strict run that ``check_completion`` rejects."""
+
+    @staticmethod
+    def _run(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, coverage: dict | None, *, require_complete: bool
+    ) -> Path:
+        store = None if coverage is None else type("Store", (), {"coverage": lambda self: coverage})()
+        monkeypatch.setattr(
+            "nemo_gym.rollouts.rollout_store.RolloutStore.read", lambda output, import_legacy=True: store
+        )
+        (tmp_path / "rollouts_resolved_config.yaml").write_text(f"require_complete: {str(require_complete).lower()}\n")
+        return tmp_path / "rollouts.jsonl"
+
+    @pytest.mark.parametrize(
+        ("settled", "omitted", "exportable"),
+        [(3, 0, True), (2, 1, True), (2, 0, False), (0, 3, False)],
+        ids=["complete", "intentional-gaps", "incomplete", "nothing-settled"],
+    )
+    def test_a_strict_run_is_exported_only_when_complete(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, settled: int, omitted: int, exportable: bool
+    ) -> None:
+        output = self._run(
+            monkeypatch,
+            tmp_path,
+            {"settled": settled, "expected": 3, "intentionally_omitted": omitted},
+            require_complete=True,
+        )
+        error = incomplete_run_export_error(output)
+        assert (error is None) == exportable
+        if not exportable:
+            assert f"{settled}/3 rollouts settled" in error and "rollouts_coverage.json" in error
+
+    def test_a_run_without_require_complete_is_exported_as_before(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        output = self._run(
+            monkeypatch, tmp_path, {"settled": 2, "expected": 3, "intentionally_omitted": 0}, require_complete=False
+        )
+        assert incomplete_run_export_error(output) is None
+
+    def test_a_run_without_a_store_is_not_judged(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        assert incomplete_run_export_error(self._run(monkeypatch, tmp_path, None, require_complete=True)) is None

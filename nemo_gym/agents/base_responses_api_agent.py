@@ -22,10 +22,12 @@ from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import wraps
 from time import monotonic
-from typing import Any, Awaitable, Callable, ClassVar, Optional
+from types import UnionType
+from typing import Any, Awaitable, Callable, ClassVar, Optional, Union, get_args, get_origin
 from urllib.parse import urlsplit
 from warnings import warn
 
@@ -38,6 +40,7 @@ from pydantic import (
     JsonValue,
     PrivateAttr,
     SerializerFunctionWrapHandler,
+    ValidationError,
     field_validator,
     model_serializer,
 )
@@ -46,7 +49,13 @@ from nemo_gym.agents.agent_activation_types import (
     AgentContinuationCapabilities,
     AgentContinuationRequirements,
 )
-from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome, policy_timeout_failure
+from nemo_gym.agents.agent_outcome import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentOutcome,
+    policy_timeout_failure,
+    reject_configuration_refusal,
+    report_rejected_request,
+)
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
 from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
@@ -57,15 +66,22 @@ from nemo_gym.config.config_types import (
     ResourcesServerRef,
 )
 from nemo_gym.config.global_config import (
+    FORWARD_CONFIGURATION_REFUSALS_KEY_NAME,
     OBSERVABILITY_ENABLED_KEY_NAME,
     ROLLOUT_CORRELATION_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     get_first_server_config_dict,
 )
-from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body, rollout_context
+from nemo_gym.core.episode_context import (
+    current_rollout_skips_token_capture,
+    maybe_rollout_id_from_run_body,
+    rollout_context,
+    skip_token_capture_context,
+    skips_token_capture,
+)
 from nemo_gym.core.episode_types import EpisodeId, TaskId
-from nemo_gym.core.failure_kinds import FailureStage
-from nemo_gym.core.failure_records import FailureBoundary
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED, FailureStage
+from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     current_model_sampling_segment,
@@ -92,7 +108,11 @@ from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.errors import StaleAttemptError
 from nemo_gym.server_runtime._checkpoint.participant_workers import install_server_participant
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
-from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_RESTART_HEADER
+from nemo_gym.server_runtime._checkpoint.steps import (
+    CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER,
+    CHECKPOINT_RESTART_HEADER,
+)
+from nemo_gym.server_runtime.agent_context import AgentContext, AgentContextArtifact
 from nemo_gym.server_runtime.base_resources_server import (
     AggregateMetrics,
     AggregateMetricsRequest,
@@ -105,7 +125,7 @@ from nemo_gym.server_runtime.request_handling.session_routing import SessionKind
 from nemo_gym.server_runtime.tool_access import ToolAccess
 from nemo_gym.telemetry.endpoints import traced_endpoint, traced_rollout_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
-from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, TrajectoryRecord
+from nemo_gym.trajectory.trajectory_record import AgentInvocation, AgentObservationBundle, TrajectoryRecord
 
 
 LOG = logging.getLogger(__name__)
@@ -135,10 +155,17 @@ AGENT_SESSIONS = SessionKind(
 # Multi-turn continuation sessions use this same header without checkpointing.
 # Other adapters may treat requests without the header as new activations.
 AGENT_ACTIVATION_HEADER = "x-ng-agent-activation"
+# Request header an environment server sends with each activation when it drives an agent session one step per
+# activation: the episode's step limit, which the environment server owns (single_agent_turn's max_episode_steps).
+# An agent whose own step limit ends an activation records that step as completed, not as an incomplete run, unless
+# the activation's index reaches the episode's limit; and it keeps one record of the episode's invocation, which each
+# step extends, as when it runs its own loop.
+AGENT_EPISODE_STEP_LIMIT_HEADER = "x-ng-agent-episode-step-limit"
 # Bounds the sandbox command that asks a running harness's supervisor to end it.
 ROLLOUT_STOP_TIMEOUT_SECONDS = 60.0
 # Response metadata that marks a run POST /rollouts/{rollout_id}/stop ended: a JSON object with the caller's
-# reason. It is not a failure: the run keeps a timeout's ``incomplete`` status and is verified like one.
+# reason. It is not a failure: the run keeps a timeout's ``incomplete`` status and is verified like one. A stop with
+# ``completed`` (a run whose task has ended) answers as completed instead, and the object says ``"completed": true``.
 ROLLOUT_STOP_METADATA_KEY = "ng_rollout_stop"
 LOG = logging.getLogger(__name__)
 
@@ -170,6 +197,13 @@ class AgentSeedSessionRequest(BaseModel):
     # The task's own time budget for the harness's work, in seconds (Harbor's ``[agent].timeout_sec``).
     # The environment server enforces it; a harness that reads it can stop cleanly and return a partial turn.
     agent_timeout_sec: float | None = Field(default=None, gt=0)
+    agent_context: AgentContext | None = Field(
+        default=None,
+        description=(
+            "Task data the environment prepares for this agent session beyond its initial model input. "
+            "The agent refuses a seed whose context it does not declare. Omitted when the session has none."
+        ),
+    )
 
     @field_validator("tool_accesses")
     @classmethod
@@ -179,12 +213,19 @@ class AgentSeedSessionRequest(BaseModel):
             raise ValueError("tool access names must be unique within an agent session")
         return tool_accesses
 
+    @field_validator("agent_context")
+    @classmethod
+    def omit_empty_agent_context(cls, agent_context: AgentContext | None) -> AgentContext | None:
+        """An empty context is no context, so the seed goes out as one without the key, as older agents accept."""
+        return agent_context if agent_context is not None and agent_context.fields() else None
+
     # Keep the model schema; a serializer return annotation would replace it.
     @model_serializer(mode="wrap")
     def _serialize_optional_metadata(self, handler: SerializerFunctionWrapHandler):
         result = handler(self)
-        if self.continuation is None:
-            result.pop("continuation", None)
+        for key in ("continuation", "agent_context"):
+            if getattr(self, key) is None:
+                result.pop(key, None)
         return result
 
 
@@ -287,6 +328,13 @@ class RolloutStopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str | None = Field(default=None, max_length=200)
+    completed: bool = Field(
+        default=False,
+        description=(
+            "The run's task has ended, so the run stops as completed rather than as a timeout: an environment server "
+            "that ends an episode once its task has ended (single_agent_turn's end_on_task_state) stops it so"
+        ),
+    )
 
 
 class RolloutStopResponse(BaseModel):
@@ -358,6 +406,8 @@ class BaseResponsesAPIAgent(BaseServer):
 
     config: BaseResponsesAPIAgentConfig
     calls_model_from_sandbox: ClassVar[bool] = False
+    # The agent_context keys this agent accepts, as a model of them; None accepts none.
+    agent_context_model: ClassVar[type[BaseModel] | None] = None
 
 
 @dataclass
@@ -384,8 +434,8 @@ class AgentSessionConflictError(HTTPException, ValueError):
     """Refuse an agent session request that conflicts with what this agent recorded for the session.
 
     Examples: an ``agent_session_id`` already bound to another seed request, a close that names another episode,
-    or a seed for a closed session. FastAPI answers it with HTTP 409, which an environment server treats as
-    terminal. It is also a ``ValueError`` for direct callers.
+    a seed for a closed session, or an activation on another rollout route than the seed's. FastAPI answers it with
+    HTTP 409, which an environment server treats as terminal. It is also a ``ValueError`` for direct callers.
     """
 
     def __init__(self, detail: str) -> None:
@@ -438,6 +488,22 @@ def _agent_boundary(
     return bounded
 
 
+def _without_token_capture(endpoint: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """``endpoint`` with token capture off for the model calls it makes.
+
+    It serves a rollout path without the training tag. The caller that built the path decided not to capture
+    this rollout's calls (an Environment Server, or a ``/run`` whose rollout skips capture), so the agent's
+    own ``token_id_capture`` setting does not turn it back on.
+    """
+
+    @wraps(endpoint)
+    async def without_capture(*args: Any, **kwargs: Any) -> Any:
+        with skip_token_capture_context(True):
+            return await endpoint(*args, **kwargs)
+
+    return without_capture
+
+
 class AgentSessionSetupError(Exception):
     """Retain incomplete setup for close while propagating the original setup error."""
 
@@ -457,9 +523,13 @@ class _AgentSessionRecord:
     expires_at: float = float("inf")
     activations: OrderedOperationLedger[NeMoGymResponse] = field(default_factory=OrderedOperationLedger)
     close_task: asyncio.Task[AgentCloseSessionResponse] | None = None
-    # A rollout stop that arrived while the session was still seeding, and the caller's reason.
+    # A rollout stop that arrived while the session was still seeding, the caller's reason, and whether it said the
+    # run's task had ended.
     stop_requested: bool = False
     stop_reason: str | None = None
+    stop_completed: bool = False
+    # Installed by a checkpoint restore and not yet seeded again by its replacement attempt.
+    restored: bool = False
 
 
 # Sandbox providers whose processes share the host network namespace, so a loopback model URL still resolves
@@ -527,6 +597,20 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     _failed_seed_releases: set[asyncio.Task] = PrivateAttr(default_factory=set)
     # With several workers, which worker owns each agent_session_id (see nemo_gym.server_runtime.request_handling.session_routing).
     _agent_session_owners: Optional[SessionOwners] = PrivateAttr(default=None)
+
+    @classmethod
+    def supports_agent_sessions(cls) -> bool:
+        """Whether the agent implements session seed and close, directly or by inheritance."""
+        # Every agent exposes the session routes, including ones whose handlers raise NotImplementedError.
+        # Check implementations, not route presence.
+        return all(
+            getattr(cls, handler) is not getattr(SimpleResponsesAPIAgent, handler)
+            or getattr(cls, hook) is not getattr(SimpleResponsesAPIAgent, hook)
+            for handler, hook in (
+                ("seed_agent_session", "_seed_agent_session_state"),
+                ("close_agent_session", "_close_agent_session_state"),
+            )
+        )
 
     def owned_session_routing(self) -> dict[str, Any]:
         return {"kind": AGENT_SESSIONS, "agent_sessions": self}
@@ -697,8 +781,21 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     # Agents that implement the AgentSessionHooks methods declare "exported".
     # The default fails closed: unfinished rollouts are restarts, which start over from their input after a crash.
     checkpoint_mode: ClassVar[CheckpointMode] = "restart_only"
+    # Whether a restored session takes the tool grants its replacement attempt's seed carries,
+    # such as a new MCP session token, in ``_rebind_restored_agent_session_state``.
+    # The seed reply says so, and an environment server then continues an episode with tool grants after a restore
+    # instead of starting it over.
+    rebinds_tool_accesses: ClassVar[bool] = False
     _checkpoint_participant: Optional[AgentSessionParticipant] = PrivateAttr(default=None)
     _restart_only: Optional[RestartOnlyAgentParticipant] = PrivateAttr(default=None)
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
+
+        Status, discovery and seed replies report it. An agent whose capture depends on its configuration,
+        such as on a sandbox provider that can snapshot, overrides it.
+        """
+        return self.checkpoint_mode
 
     @property
     def checkpoint_participant(self) -> Optional[AgentSessionParticipant]:
@@ -723,14 +820,26 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         settings = checkpoint_settings(getattr(self.server_client, "global_config_dict", None))
         if settings is None:
             return
-        if self.checkpoint_mode == "restart_only":
+        mode = self.checkpoint_mode_in_effect()
+        if mode not in _AGENT_CHECKPOINT_MODES:
+            raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
+        if mode == "restart_only":
             # Fail closed: in-flight work is reported as restarts,
             # which never hold up a checkpoint and start over after a crash.
             self._restart_only = RestartOnlyAgentParticipant(self.retire_agent_session)
             participant = self._restart_only
             app.add_middleware(RestartOnlyTrackingMiddleware, participant=self._restart_only)
         else:
+            if self.rebinds_tool_accesses and not self._rebinds_restored_sessions():
+                # Its seed replies would let MCP episodes continue after a restore, and the re-seed would refuse them.
+                raise ValueError(
+                    f"{type(self).__name__} declares rebinds_tool_accesses but does not override "
+                    "_rebind_restored_agent_session_state, so a restored session could not take new tool grants"
+                )
             self._checkpoint_participant = AgentSessionParticipant(self)
+            self._checkpoint_participant.keeps_external_state = (
+                type(self).delete_external_state is not SimpleResponsesAPIAgent.delete_external_state
+            )
             participant = self._checkpoint_participant
         install_server_participant(
             app,
@@ -741,8 +850,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             instance_name=self.config.name,
         )
 
-    async def export_agent_sessions(self, session_keys: list[str]) -> dict[str, dict[str, JsonValue]]:
-        """Return the state of every session in ``session_keys`` for a checkpoint."""
+    async def export_agent_sessions(
+        self, session_keys: list[str], *, checkpoint_id: str
+    ) -> dict[str, dict[str, JsonValue]]:
+        """Return the state of every session in ``session_keys`` for checkpoint ``checkpoint_id``."""
         raise NotImplementedError
 
     async def restore_agent_sessions(self, sessions: list[RestoredAgentSession]) -> None:
@@ -766,6 +877,59 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                     await self._close_agent_session_state(record.state)
             record.state = None
 
+    async def delete_external_state(self, kept: frozenset[str]) -> None:
+        """Delete what exports of checkpoints outside ``kept`` kept outside Gym, such as snapshots of sandboxes the
+        agent owns. The default keeps nothing outside Gym.
+
+        Called after the controller published a checkpoint and pruned old ones, only in the ``exported`` mode;
+        an empty ``kept`` means nothing will be restored again.
+
+        - It holds the control lock: no prepare, commit, or restore runs meanwhile, and no checkpoint is open.
+        - It is cancelled at the release request's deadline, and the controller releases again later,
+          so it must tolerate state an earlier call already deleted and resume a deletion one left half done.
+        - Admission stays open: activations keep running, so it must not touch what live sessions use.
+        - With several workers every worker runs it, so deleting what another worker already deleted must not fail.
+        - Keep by reference, not by age: keep whatever a checkpoint in ``kept`` refers to, and delete the rest.
+        """
+
+    def _seed_restarts(self, body: AgentSeedSessionRequest) -> bool:
+        """Whether this agent cannot capture the session ``body`` seeds, so its episode starts over after a crash.
+
+        An exported agent whose session state lives where no checkpoint reaches it, such as a sandbox it owns
+        without a snapshot, says so here. The seed reply then carries the restart header,
+        and the session is never exported nor waited for.
+        It only adds restarts: whatever it returns, ``_seed_must_restart`` restarts a session the agent could
+        not continue after a restore. The default adds none.
+        """
+        return False
+
+    def _seed_must_restart(self, body: AgentSeedSessionRequest) -> bool:
+        """Whether the session ``body`` seeds could not continue after a restore, whatever ``_seed_restarts`` says.
+
+        - A session granted MCP tools, unless the agent declares ``rebinds_tool_accesses``: its MCP session token
+          names the seeding attempt, and the Resources Server refuses it once a restore replaces that attempt.
+        - A session lent a sandbox, unless the agent re-binds restored sessions: the replacement attempt seeds it
+          with another sandbox, and the default ``_rebind_restored_agent_session_state`` refuses that seed.
+
+        Deciding it at the seed, before the session exists, keeps every checkpoint from exporting it.
+        """
+        if body.sandbox_access is not None and not self._rebinds_restored_sessions():
+            return True
+        return not self.rebinds_tool_accesses and any(access.kind == "mcp" for access in body.tool_accesses)
+
+    async def _rebind_restored_agent_session_state(
+        self, state: AgentSessionState, body: AgentSeedSessionRequest
+    ) -> AgentSessionState:
+        """Re-bind a restored session to the seed of the attempt that continues it, and return its state.
+
+        After a restore the environment server seeds the session again under the replacement attempt, with that
+        attempt's sandbox access and tool grants, which differ from the restored request.
+        An agent whose session borrows a sandbox overrides this to connect the new sandbox, and to take the new
+        grants if it declares ``rebinds_tool_accesses``. The base sets ``state.request`` to ``body`` afterwards.
+        The default refuses, as for any other seed that conflicts with the bound one.
+        """
+        raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
+
     def effective_tool_accesses(self, request: AgentSeedSessionRequest) -> list[ToolAccess]:
         """Overlay episode-scoped tool access onto configured declarations by name."""
         accesses = {access.name: access for access in self.config.tool_accesses}
@@ -788,7 +952,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         # A self-call made with ``url_path_for_run`` lands on a prefixed twin.
         # ``responses`` recovers the rollout id from the path.
         # The same handler serves prefixed and unprefixed calls.
-        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/v1/responses")(traced_responses)
+        # Only the training-tagged twin captures: the caller that built the path decided.
+        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/v1/responses")(_without_token_capture(traced_responses))
         app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/{TOKEN_CAPTURE_PATH_SEGMENT}/v1/responses")(traced_responses)
 
         # Traced *inside* rollout_context, not outside it. The span reads
@@ -803,7 +968,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             body = kwargs.get("body")
             if body is None:
                 body = next((arg for arg in args if isinstance(arg, BaseRunRequest)), None)
+            # The run's own rollout setting applies first, so its rollout id and model URLs follow it.
             with (
+                skip_token_capture_context(skips_token_capture(body)),
                 rollout_context(self.rollout_id_from_run(body)),
                 model_sampling_context(self.model_sampling_segment_for_run(body)),
             ):
@@ -875,7 +1042,15 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             error = AgentSeedRejectedError("This agent does not implement episode sessions")
             _log_seed_refusal(body.agent_session_id, error)
             raise error
-        if self._restart_only is not None and response is not None:
+        try:
+            self.parse_agent_context(body)
+        except AgentSeedRejectedError as error:
+            _log_seed_refusal(body.agent_session_id, error)
+            raise
+        restarts = self._restart_only is not None or (
+            self._checkpoint_participant is not None and (self._seed_restarts(body) or self._seed_must_restart(body))
+        )
+        if restarts and response is not None:
             # This agent cannot capture the session, so the episode that seeds it starts over after a crash.
             response.headers[CHECKPOINT_RESTART_HEADER] = "1"
         capabilities = self._agent_continuation_capabilities() if body.continuation is not None else None
@@ -920,7 +1095,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                     raise
                 try:
                     if participant is not None:
-                        participant.open_session(body.agent_session_id, body.episode_id, seed=True)
+                        participant.open_session(body.agent_session_id, body.episode_id, seed=True, restart=restarts)
                     elif self._restart_only is not None:
                         self._restart_only.open_session(body.agent_session_id, body.episode_id)
                 except Exception:
@@ -929,9 +1104,23 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                     await self._undo_seed(body.agent_session_id, record)
                     raise
                 if record.stop_requested and (session := self._rollout_sandbox_session(record.state)) is not None:
-                    await session.expire(timeout=ROLLOUT_STOP_TIMEOUT_SECONDS, reason=record.stop_reason)
-            elif record.state.request != body:
-                raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
+                    await session.expire(
+                        timeout=ROLLOUT_STOP_TIMEOUT_SECONDS,
+                        reason=record.stop_reason,
+                        completed=record.stop_completed,
+                    )
+            elif record.state.request != body or (record.restored and self._rebinds_restored_sessions()):
+                # An agent that re-binds restored sessions does so even for an unchanged seed:
+                # its restore installed the session without a connection to the sandbox the seed names.
+                if not self._rebinds(record, body):
+                    raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
+                record.state = await self._rebind_restored_agent_session_state(
+                    record.state, body.model_copy(deep=True)
+                )
+                record.state.request = body.model_copy(deep=True)
+                record.restored = False
+            if participant is not None and self.rebinds_tool_accesses and response is not None:
+                response.headers[CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER] = "1"
             request.session[AGENT_SESSION_COOKIE_KEY] = body.agent_session_id
             return AgentSeedSessionResponse(
                 agent_session_id=body.agent_session_id,
@@ -1010,11 +1199,15 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if participant is not None and not await participant.close_session(agent_session_id):
             raise StaleAttemptError(f"agent session {agent_session_id!r} was retired while it closed")
         self._require_current_session(agent_session_id, record)
+        sandbox_session = self._rollout_sandbox_session(record.state)
         if record.state.request.continuation is None:
             result = await self._close_agent_session_state(record.state)
         else:
             result = await self._close_continuation_session(record)
         self._require_current_session(agent_session_id, record)
+        # A run a stop ended as completed closes as completed (report_completed_rollout_stop), as it answered.
+        if getattr(sandbox_session, "expired", False) and getattr(sandbox_session, "expire_completed", False):
+            result = report_completed_rollout_stop(result)
         if self._restart_only is not None and record.episode_id is not None:
             self._restart_only.close_session(agent_session_id, record.episode_id)
         return result
@@ -1026,6 +1219,25 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             record.close_task = asyncio.create_task(self._close_agent_session_record(record))
             record.close_task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return await asyncio.shield(record.close_task)
+
+    def _rebinds_restored_sessions(self) -> bool:
+        """Whether this agent re-binds restored sessions, by overriding ``_rebind_restored_agent_session_state``."""
+        return (
+            type(self)._rebind_restored_agent_session_state
+            is not SimpleResponsesAPIAgent._rebind_restored_agent_session_state
+        )
+
+    def _rebinds(self, record: _AgentSessionRecord, body: AgentSeedSessionRequest) -> bool:
+        """Whether ``body`` is the replacement attempt's seed of a restored session that nothing has used yet."""
+        participant = self._checkpoint_participant
+        state = record.state
+        return (
+            participant is not None
+            and record.restored
+            and participant.restored_episode(body.agent_session_id) == body.episode_id
+            and state.request.task_id == body.task_id
+            and state.request.continuation == body.continuation
+        )
 
     def _require_current_session(self, agent_session_id: str, record: _AgentSessionRecord) -> None:
         if self._session_records.get(agent_session_id) is not record:
@@ -1056,7 +1268,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
 
     def _install_restored_session(self, agent_session_id: str, state: AgentSessionState) -> None:
         """Install a session restored from a checkpoint, as its replacement attempt's seed would have."""
-        self._session_records[agent_session_id] = _AgentSessionRecord(state=state, episode_id=state.request.episode_id)
+        self._session_records[agent_session_id] = _AgentSessionRecord(
+            state=state, episode_id=state.request.episode_id, restored=True
+        )
         self._acquire_rollout_ownership(state.request.episode_id)
 
     def _release_retired_session(self, agent_session_id: str) -> None:
@@ -1127,6 +1341,46 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         # termination receipt. Preserve that receipt; release errors still raise.
         return await self._close_agent_session_state(record.state)
 
+    def parse_agent_context(self, request: AgentSeedSessionRequest) -> BaseModel | None:
+        """The seed's agent context as ``agent_context_model``, or None for an agent that declares no model.
+
+        Raise AgentSeedRejectedError when the seed carries a key the model does not declare, misses a required one,
+        or carries a value of the wrong type, and when an agent without a model is sent any context. The seed then
+        answers a terminal 422, so an episode never runs without task data it was given.
+        """
+        fields = request.agent_context.fields() if request.agent_context is not None else {}
+        model = type(self).agent_context_model
+        if model is None:
+            if fields:
+                raise AgentSeedRejectedError(f"This agent does not accept agent_context; it was sent {sorted(fields)}")
+            return None
+        if unknown := sorted(fields.keys() - model.model_fields.keys()):
+            raise AgentSeedRejectedError(f"This agent does not accept agent_context keys {unknown}")
+        context = request.agent_context
+        for name in fields:
+            annotation = model.model_fields[name].annotation
+            variants = get_args(annotation) if get_origin(annotation) in (Union, UnionType) else (annotation,)
+            variants = tuple(variant for variant in variants if variant is not type(None))
+            artifact_variants = tuple(
+                isinstance(variant, type) and issubclass(variant, AgentContextArtifact) for variant in variants
+            )
+            is_artifact = any(artifact_variants)
+            if is_artifact and not all(artifact_variants):
+                raise AgentSeedRejectedError(
+                    f"agent_context field {name!r} cannot mix artifact and value types; declare separate fields"
+                )
+            if is_artifact != (name in context.artifacts):
+                channel = "artifacts" if is_artifact else "values"
+                raise AgentSeedRejectedError(f"agent_context field {name!r} must be supplied through {channel}")
+        try:
+            # Any fields and custom validators can retain or mutate input objects. Keep the saved seed unchanged.
+            return model.model_validate(deepcopy(fields))
+        except ValidationError as error:
+            problems = "; ".join(
+                f"{'.'.join(map(str, problem['loc']))}: {problem['msg']}" for problem in error.errors()
+            )
+            raise AgentSeedRejectedError(f"agent_context does not satisfy {model.__name__}: {problems}") from None
+
     def supports_task_tool_context(self) -> bool:
         """Whether this harness uses the task's own tool declarations.
 
@@ -1158,7 +1412,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
         """End a rollout's harness as at its time limit, so the episode is verified and graded as a timeout.
 
-        For a caller that enforces its own budget (agent time, tokens, cost) or an operator's cancel.
+        For a caller that enforces its own budget (agent time, tokens, cost) or an operator's cancel. With
+        ``completed`` the run's task has ended, and the run answers as completed (``report_rollout_stop``).
         ``rollout_id`` is the id in ``/ng-rollout/<id>``. A stop that arrives while the session is still
         seeding takes effect when the harness would launch. With several workers, the request reaches the
         worker running the rollout without the session cookie (see nemo_gym.server_runtime.request_handling.session_routing).
@@ -1169,21 +1424,22 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         if record is None:
             raise HTTPException(404, f"No open agent session runs rollout {rollout_id}")
         reason = body.reason if body else None
+        completed = bool(body and body.completed)
         if record.state is None:
             stopped = not record.stop_requested
             if stopped:
-                record.stop_requested, record.stop_reason = True, reason
+                record.stop_requested, record.stop_reason, record.stop_completed = True, reason, completed
         else:
             session = self._rollout_sandbox_session(record.state)
             try:
                 stopped = session is not None and await session.expire(
-                    timeout=ROLLOUT_STOP_TIMEOUT_SECONDS, reason=reason
+                    timeout=ROLLOUT_STOP_TIMEOUT_SECONDS, reason=reason, completed=completed
                 )
             except ExpiryUnsupportedError as error:
                 raise HTTPException(501, f"Cannot stop rollout {rollout_id}: {error}") from error
             except RuntimeError as error:
                 raise HTTPException(502, f"Could not stop rollout {rollout_id}: {error}") from error
-        LOG.info("Rollout %s stop (stopped=%s, reason=%s)", rollout_id, stopped, reason)
+        LOG.info("Rollout %s stop (stopped=%s, reason=%s, completed=%s)", rollout_id, stopped, reason, completed)
         return RolloutStopResponse(rollout_id=rollout_id, stopped=stopped)
 
     def _capture_correlation_enabled(self) -> bool:
@@ -1194,13 +1450,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         ``rollout_correlation`` adds the prefix without any capture, e.g. so a model server can route by rollout.
         Training capture requires ``token_id_capture.enabled``.
         It also requires the static agent flag or run-level ``all_agents``.
+        A rollout that skips capture keeps its correlation and drops only the training tag.
         Partial-rollout checkpointing also needs it for this agent.
         Missing global configuration disables correlation.
         """
         return (
             self._model_call_capture_enabled()
             or self._rollout_correlation_enabled()
-            or self._token_id_capture_enabled()
+            or self._token_id_capture_configured()
             # Checkpointing keys a legacy /run by its rollout, so its self-dispatch must carry the rollout.
             or self._checkpoint_participant is not None
             or self._restart_only is not None
@@ -1221,7 +1478,15 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         return bool(global_config.get(ROLLOUT_CORRELATION_KEY_NAME, False))
 
     def _token_id_capture_enabled(self) -> bool:
-        """Whether this agent explicitly opted into training-token capture."""
+        """Whether this agent captures training tokens for the request it is handling.
+
+        The agent must opt in (or the run sets ``all_agents``), and the request's rollout must not skip capture:
+        a ``/run`` with ``_ng_skip_token_capture: true``, or an activation on a rollout path without the training tag.
+        """
+        return not current_rollout_skips_token_capture() and self._token_id_capture_configured()
+
+    def _token_id_capture_configured(self) -> bool:
+        """Whether the run's configuration has this agent capture training tokens, whatever the request."""
         global_config = getattr(self.server_client, "global_config_dict", None)
         if not isinstance(global_config, Mapping):
             return False
@@ -1257,13 +1522,14 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         """Apply this run's capture path and sampling segment to a downstream URL path.
 
         Evaluation uses ``/ng-rollout/<id>/...``.
-        Training capture uses ``/ng-rollout/<id>/training-token-capture/...``.
+        Training capture uses ``/ng-rollout/<id>/training-token-capture/...``, unless the run's rollout skips capture
+        with ``_ng_skip_token_capture: true``.
         A run with sampling values adds ``/ng-sampling/<values>`` after the rollout prefix, or ``null`` for a role the
         framework does not train (``trained=False``).
         Calls without a rollout id or values remain unchanged.
         """
         return (
-            f"{rollout_path_prefix(self.rollout_id_from_run(body), token_capture=self._token_id_capture_enabled())}"
+            f"{rollout_path_prefix(self.rollout_id_from_run(body), token_capture=self._run_captures(body))}"
             f"{model_sampling_path_segment(self.model_sampling_segment_for_run(body, trained=trained))}"
             f"{url_path}"
         )
@@ -1279,9 +1545,17 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         return apply_rollout_prefix(
             base_url,
             self.rollout_id_from_run(body),
-            token_capture=self._token_id_capture_enabled(),
+            token_capture=self._run_captures(body),
             model_sampling=self.model_sampling_segment_for_run(body, trained=trained),
         )
+
+    def _run_captures(self, body: Any) -> bool:
+        """Whether a run's model calls carry the training tag.
+
+        The run's own ``_ng_skip_token_capture`` applies even for an agent whose ``/run`` route does not set the
+        rollout's capture context.
+        """
+        return self._token_id_capture_enabled() and not skips_token_capture(body)
 
     def url_path_for_request(self, url_path: str, request: Optional[Request]) -> str:
         """Carry an inbound capture path and sampling segment onto a downstream URL path.
@@ -1395,32 +1669,87 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         return AgentOutcome(failure_kind="unknown")
 
     def report_outcome(self, response: NeMoGymResponse, native_result: Mapping[str, Any]) -> NeMoGymResponse:
-        """Attach validated evidence through the existing string-valued response metadata."""
+        """Attach validated evidence through the existing string-valued response metadata.
+
+        On a run that sets ``forward_configuration_refusals`` (a task-folder run of a harness that reports such a
+        refusal), an HTTP 400 whose message says the run's own settings are invalid, such as an output limit above the
+        model's cap, is reported as ``model_request_rejected`` (see ``reject_configuration_refusal``). When the reply
+        carries the Model Server's ``failure_report``, the rejection is selected there too, caused by that 400.
+        """
         if response.status != "failed":
             return response
         outcome = AgentOutcome.model_validate(self.classify_outcome(native_result))
-        return response.model_copy(
-            update={
-                "metadata": {
-                    **(response.metadata or {}),
-                    AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-                }
-            }
-        )
+        update: dict[str, Any] = {}
+        if self._configuration_refusals_forwarded():
+            # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.
+            error = response.error
+            message = error.get("message") if isinstance(error, Mapping) else getattr(error, "message", None)
+            outcome = reject_configuration_refusal(outcome, error_message=message or "")
+            report = (response.model_extra or {}).get("failure_report")
+            if outcome.failure_kind == MODEL_REQUEST_REJECTED and report is not None:
+                # A malformed report stays as it is: the Environment Server fails it closed.
+                try:
+                    parsed = FailureReport.model_validate(report)
+                except ValidationError:
+                    parsed = None
+                rejected = report_rejected_request(parsed) if parsed is not None else None
+                if rejected is not None and rejected is not parsed:
+                    update["failure_report"] = rejected.model_dump(mode="json")
+        update["metadata"] = {
+            **(response.metadata or {}),
+            AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+        }
+        return response.model_copy(update=update)
+
+    def _configuration_refusals_forwarded(self) -> bool:
+        """Whether the run reports a refusal of its own settings as a rejected request (``report_outcome``)."""
+        global_config = getattr(self.server_client, "global_config_dict", None)
+        if not isinstance(global_config, Mapping):
+            return False
+        return bool(global_config.get(FORWARD_CONFIGURATION_REFUSALS_KEY_NAME, False))
 
     def report_rollout_stop(self, response: NeMoGymResponse, session: SandboxSession) -> NeMoGymResponse:
         """Mark the response of a run that ``POST /rollouts/{rollout_id}/stop`` ended.
 
         The response keeps a timeout's ``incomplete`` status, so it is verified like one, and gains the
         ``ng_rollout_stop`` marker that tells it apart from a timeout or a cancellation. A stop is not a
-        failure, so the response carries no failure kind.
+        failure, so the response carries no failure kind. A stop that said the run's task had ended
+        (``completed``) answers as completed, with no incomplete details, and its marker says so.
         """
         if not session.expired or response.status != "incomplete":
             return response
-        marker = json.dumps({"reason": session.expire_reason}, separators=(",", ":"))
+        marker = {"reason": session.expire_reason}
+        update: dict[str, Any] = {}
+        if session.expire_completed:
+            marker["completed"] = True
+            update = {"status": "completed", "incomplete_details": None}
         return response.model_copy(
-            update={"metadata": {**(response.metadata or {}), ROLLOUT_STOP_METADATA_KEY: marker}}
+            update={
+                **update,
+                "metadata": {
+                    **(response.metadata or {}),
+                    ROLLOUT_STOP_METADATA_KEY: json.dumps(marker, separators=(",", ":")),
+                },
+            }
         )
+
+
+def report_completed_rollout_stop(result: AgentCloseSessionResponse) -> AgentCloseSessionResponse:
+    """The close of a run that a stop ended as completed, its task having ended: its top-level invocations that the
+    stop left ``incomplete`` say ``completed``, as ``report_rollout_stop`` makes its response say. The sandbox's own
+    records keep the supervisor's timeout, and an invocation that a top-level one started keeps its status."""
+    observations = result.agent_observations
+    if observations is None:
+        return result
+    records = [
+        record.model_copy(update={"status": "completed", "error_type": None})
+        if isinstance(record, AgentInvocation)
+        and record.parent_invocation_id is None
+        and record.status == "incomplete"
+        else record
+        for record in observations.records
+    ]
+    return result.model_copy(update={"agent_observations": observations.model_copy(update={"records": records})})
 
 
 # Serves the names this module had before token_id_capture was renamed token_capture, with a warning.

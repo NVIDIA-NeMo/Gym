@@ -24,7 +24,7 @@ import os
 import re
 import warnings
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -202,6 +202,18 @@ class RolloutRecord:
         return row
 
 
+def read_record_rows(records: Iterable[RolloutRecord]) -> list[dict]:
+    """Read records in order through one open handle per file, for random access without an open per record."""
+    with ExitStack() as files:
+        handles = {}
+        rows = []
+        for record in records:
+            if record.path not in handles:
+                handles[record.path] = files.enter_context(record.path.open("rb"))
+            rows.append(record._read(handles[record.path]))
+        return rows
+
+
 @dataclass(frozen=True, slots=True)
 class _Outcome:
     record: RolloutRecord
@@ -369,7 +381,7 @@ def _indexed_records(
     """Scan one record at a time, retaining its original byte coordinates.
 
     With ``skip_keys`` a row larger than ``PROJECTED_ROW_BYTES`` is read in chunks and parsed without those
-    top-level values, so a read-only selection never holds a whole large row.
+    top-level values. A re-judgment that must authenticate a projected predecessor separately reads that full record.
     """
     if not path.exists():
         return
@@ -469,7 +481,7 @@ def _holds_saved_answer(row: dict) -> bool:
     return has_saved_generation(row)
 
 
-def rejudge_predecessor_id(row: dict) -> str | None:
+def rejudge_predecessor_id(row: dict, *, record: RolloutRecord | None = None) -> str | None:
     """Name the exact predecessor without changing its saved failure ID.
 
     Existing failure IDs remain authoritative. An ID-less judge failure holding a saved answer and a saved result
@@ -479,10 +491,15 @@ def rejudge_predecessor_id(row: dict) -> str | None:
         failure_id = row.get("_ng_failure_id")
         if failure_id is not None:
             return failure_id if isinstance(failure_id, str) and failure_id else None
-        if row.get("_ng_failure_class") != "judge_failed" or not _holds_saved_answer(row):
+        if not matches_failure_class(row, {"judge_failed"}) or not _holds_saved_answer(row):
             return None
-        return FAILURE_PREDECESSOR_PREFIX + hashlib.sha256(orjson.dumps(row, option=orjson.OPT_SORT_KEYS)).hexdigest()
-    return RESULT_PREDECESSOR_PREFIX + hashlib.sha256(orjson.dumps(row, option=orjson.OPT_SORT_KEYS)).hexdigest()
+        prefix = FAILURE_PREDECESSOR_PREFIX
+    else:
+        prefix = RESULT_PREDECESSOR_PREFIX
+    if record is not None and record.skip_keys and record.length > PROJECTED_ROW_BYTES:
+        # A digest reference authenticates the complete saved predecessor, including omitted observations.
+        row = replace(record, skip_keys=frozenset()).read()
+    return prefix + hashlib.sha256(orjson.dumps(row, option=orjson.OPT_SORT_KEYS)).hexdigest()
 
 
 def rejudgment_admission_closed_by(
@@ -512,36 +529,54 @@ def rejudgment_admission_closed_by(
     return False
 
 
-def is_rejudgment_of(failure: dict, result: dict) -> bool:
+def is_parsed_judge_abstention(result: dict) -> bool:
+    """Whether a masked result records a completed, explicitly unresolved judge verdict."""
+    evaluations = result.get("judge_evaluations")
+    return (
+        result.get("mask_sample") is True
+        and result.get("evaluation_completed") is True
+        and result.get("failure_kind") is None
+        and result.get("grading_status") == "judge_unresolved"
+        and result.get("verdict") == "unresolved"
+        and "correctness" in result
+        and result.get("correctness") is None
+        and result.get("reward") == 0
+        and isinstance(evaluations, list)
+        and len(evaluations) == 1
+        and isinstance(evaluations[0], dict)
+        and evaluations[0].get("verdict_label") == "Judgement: unresolved"
+    )
+
+
+def is_rejudgment_of(failure: dict, result: dict, *, failure_record: RolloutRecord | None = None) -> bool:
     """Whether ``result`` re-scores the saved answer of ``failure`` without a new model attempt.
 
     ``failure`` is a judge failure, or a saved result whose grading is re-verified from its saved answer (a result
     masked by a judge or verify-transport failure, or one with no recorded grading). Which saved results are
     re-verified is the caller's selection; this checks only that ``result`` binds the same saved answer and attempt.
     """
-    predecessor_id = rejudge_predecessor_id(failure)
     return (
-        failure.get("_ng_failure_class") in ("judge_failed", None)
+        (failure.get("_ng_failure_class") is None or matches_failure_class(failure, {"judge_failed"}))
         and _holds_saved_answer(failure)
-        and predecessor_id is not None
         and result.get("_ng_failure_class") is None
         and type(result.get("reward")) in (int, float)
         and math.isfinite(result["reward"])
         and result.get("evaluation_completed") is not False
-        and not result.get("mask_sample")
+        and (not result.get("mask_sample") or is_parsed_judge_abstention(result))
         and result.get(RUN_ID_KEY) == failure.get(RUN_ID_KEY)
         and result.get(ATTEMPT_INDEX_KEY_NAME, 0) == failure.get(ATTEMPT_INDEX_KEY_NAME, 0)
-        and result.get(REJUDGED_FAILURE_ID_KEY) == predecessor_id
+        and result.get(REJUDGED_FAILURE_ID_KEY) is not None
+        and result[REJUDGED_FAILURE_ID_KEY] == rejudge_predecessor_id(failure, record=failure_record)
         and result.get("response") == failure.get("response")
     )
 
 
-def is_rejudgment_failure_of(failure: dict, row: dict) -> bool:
+def is_rejudgment_failure_of(failure: dict, row: dict, *, failure_record: RolloutRecord | None = None) -> bool:
     """Whether ``row`` records that re-judging the saved answer of judge failure ``failure`` failed again."""
     if not (
-        failure.get("_ng_failure_class") == "judge_failed"
+        matches_failure_class(failure, {"judge_failed"})
         and _holds_saved_answer(failure)
-        and row.get("_ng_failure_class") == "judge_failed"
+        and matches_failure_class(row, {"judge_failed"})
         and row.get(RUN_ID_KEY) == failure.get(RUN_ID_KEY)
         and row.get(ATTEMPT_INDEX_KEY_NAME, 0) == failure.get(ATTEMPT_INDEX_KEY_NAME, 0)
         and row.get("response") == failure.get("response")
@@ -550,13 +585,18 @@ def is_rejudgment_failure_of(failure: dict, row: dict) -> bool:
     failure_id = failure.get("_ng_failure_id")
     if failure_id is not None:
         return row.get("_ng_failure_id") not in (None, failure_id) and row.get(REJUDGED_FAILURE_ID_KEY) == failure_id
-    predecessor = rejudge_predecessor_id(failure)
-    outcome = rejudge_predecessor_id(row)
+    predecessor = rejudge_predecessor_id(failure, record=failure_record)
+    outcome_id = row.get("_ng_failure_id")
     operation = row.get(REJUDGE_OPERATION_ID_KEY)
-    # A changed row digest alone is not a new failed pass: it must name a fresh admitted operation.
+    # A fresh operation makes an ID-less outcome distinct without hashing its (possibly projected) observations.
     return (
         predecessor is not None
-        and outcome not in (None, predecessor)
+        and row.get("_ng_failure_class") is not None
+        and (
+            _holds_saved_answer(row)
+            if outcome_id is None
+            else isinstance(outcome_id, str) and outcome_id not in ("", predecessor)
+        )
         and row.get(REJUDGED_FAILURE_ID_KEY) == predecessor
         and isinstance(operation, str)
         and bool(operation.strip())
@@ -626,7 +666,9 @@ class RolloutRecords:
         if row.get(RUN_ID_KEY) != self.manifest.run_id and not (legacy and RUN_ID_KEY not in row):
             raise ConfigError("Saved outcome belongs to a different run.")
 
-    def check_outcome(self, row: dict, *, legacy: bool = False) -> tuple[str, int]:
+    def check_outcome(
+        self, row: dict, *, legacy: bool = False, record: RolloutRecord | None = None
+    ) -> tuple[str, int]:
         """Validate without mutation, before a writer appends the payload."""
         key = self._key(row)
         self.check_run_identity(row, legacy=legacy)
@@ -653,13 +695,15 @@ class RolloutRecords:
         if previous is not None:
             saved = previous.record.read()
             if saved != row and not (
-                is_rejudgment_of(saved, row) or is_rejudgment_of(row, saved) or is_rejudgment_failure_of(saved, row)
+                is_rejudgment_of(saved, row, failure_record=previous.record)
+                or is_rejudgment_of(row, saved, failure_record=record)
+                or is_rejudgment_failure_of(saved, row, failure_record=previous.record)
             ):
                 raise ConfigError(f"Conflicting outcomes for rollout attempt {key!r}.")
         return key
 
     def _payload(self, row: dict, record: RolloutRecord, *, legacy: bool = False, count_failure: bool = True) -> None:
-        key = self.check_outcome(row, legacy=legacy)
+        key = self.check_outcome(row, legacy=legacy, record=record)
         previous = self.payloads.get(key)
         if previous is not None and previous.failure_class is None and row.get("_ng_failure_class") is not None:
             # The judge failure that a re-judgment of the same attempt already settled: its debit stays and the
@@ -668,7 +712,11 @@ class RolloutRecords:
                 self.attempt_counts[key[0]] += 1
             self.replay_blocked.add(key[0])
             return
-        if previous is not None and count_failure and is_rejudgment_failure_of(previous.record.read(), row):
+        if (
+            previous is not None
+            and count_failure
+            and is_rejudgment_failure_of(previous.record.read(), row, failure_record=previous.record)
+        ):
             # A failed re-judgment spends the same failure budget as the judge failure it re-judged; the model
             # attempt and its reservation stay as they were.
             self.attempt_counts[key[0]] += 1
@@ -858,14 +906,7 @@ class RolloutRecords:
     def selected(self, disposition: str) -> list[dict]:
         # Existing consumers explicitly request materialized results. Keep reads
         # out of reconciliation/coverage and reuse handles for random access.
-        with ExitStack() as files:
-            handles = {}
-            rows = []
-            for record in self.selected_records(disposition).values():
-                if record.path not in handles:
-                    handles[record.path] = files.enter_context(record.path.open("rb"))
-                rows.append(record._read(handles[record.path]))
-            return rows
+        return read_record_rows(self.selected_records(disposition).values())
 
     def _retryable(self, identity: str) -> bool:
         payload = self.payloads.get((identity, self.latest.get(identity)))
@@ -911,6 +952,34 @@ class RolloutRecords:
             and payload.rerun_approved
             and self.disposition(identity) == "success"
         }
+
+    def masked_retryable(self, identity: str) -> bool:
+        """Whether this rollout's selected success is masked by infrastructure and still within its attempt cap.
+
+        A resume runs such a rollout again and a later attempt supersedes it, so it is selected but not complete.
+        """
+        return (
+            self.disposition(identity) == "success"
+            and self.payloads[(identity, self.latest[identity])].masked_infrastructure
+            and self._retryable(identity)
+            and self.failure_count(identity) < self.attempt_cap
+        )
+
+    def settled(self, identity: str) -> bool:
+        """Whether this rollout's outcome is final: a measured success, or a failure or omission no resume retries.
+
+        A success masked by infrastructure is never settled: below its attempt cap a resume runs it again, and at the
+        cap it stays unmeasured until a recovery extends the cap (``masked_exhausted`` in the coverage). A settled
+        judge failure keeps its saved answer, which the saved-answer re-judge pass can still grade again.
+        """
+        disposition = self.disposition(identity)
+        if disposition == "success":
+            return not (
+                self.payloads[(identity, self.latest[identity])].masked_infrastructure and self._retryable(identity)
+            )
+        if disposition in ("failure", "omitted"):
+            return not self._retryable(identity) or self.failure_count(identity) >= self.attempt_cap
+        return False
 
     def failure_count(self, identity: str) -> int:
         return self.attempt_counts[identity] + (
@@ -1037,14 +1106,17 @@ class RolloutRecords:
         # the score rather than counted as a zero. It is a failure, so it is never in ``masked``: report it here.
         failed_masked = sum(self.payloads[key].masked for key in failures)
         # Masked by infrastructure and still within its attempt cap: a resume runs it again, so it is not complete.
-        masked_retryable = sum(
+        masked_retryable = sum(self.masked_retryable(identity) for identity in self.expected)
+        # Masked by infrastructure at its attempt cap: a final failure, never measured, so the run is not complete
+        # until a recovery (``--extend-attempts``) measures it.
+        masked_exhausted = sum(
             self.payloads[(identity, self.latest[identity])].masked_infrastructure
             and self._retryable(identity)
-            and self.failure_count(identity) < max_attempts
+            and self.failure_count(identity) >= max_attempts
             for identity in self.expected
             if self.disposition(identity) == "success"
         )
-        settled = counts["success"] - masked_retryable + final_zeros
+        settled = counts["success"] - masked_retryable - masked_exhausted + final_zeros
         # Rollouts with no final result: a resume still runs them, or nothing has run for them yet. Final failures
         # (terminal, at their attempt cap, or ``stopped_not_retried``, which resume does not run again) are not open,
         # even when they are not settled.
@@ -1058,6 +1130,7 @@ class RolloutRecords:
             "measured": counts["success"] - masked - unscored,
             "masked": masked,
             "masked_retryable": masked_retryable,
+            "masked_exhausted": masked_exhausted,
             "unscored": unscored,
             "failed": counts["failure"],
             "failed_final": failed_final,
@@ -1085,6 +1158,7 @@ class RolloutRecords:
             "max_rollout_attempts": max_attempts,
             "attempt_extension": self.attempt_extension,
             "retry_terminal_timeouts": self.retry_terminal_timeouts,
+            "settled": settled,
             "completion_fraction": settled / expected if expected else 1.0,
             "complete": settled == expected,
             "reconciled": missing == 0,
