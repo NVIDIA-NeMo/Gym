@@ -1026,7 +1026,7 @@ def test_codex_profile_passes_codex_provider_retries_through():
 def _harbor_preset(name: str, overrides: dict | None = None) -> tuple[dict, dict, dict]:
     """A Harbor-backed preset's resolved agent settings, its server settings and its manifest, merged as a run merges
     the file and its includes (the file last)."""
-    from nemo_gym.config.global_config import GlobalConfigDictParser
+    from nemo_gym.config import GlobalConfigDictParser
     from nemo_gym.data.tasks.harbor.prepare import harbor_benchmark
 
     path = BENCHMARK_DIR / f"{name}.yaml"
