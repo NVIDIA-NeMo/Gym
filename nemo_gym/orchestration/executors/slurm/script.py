@@ -1314,6 +1314,10 @@ def build_sbatch_script(
     compute: SlurmComputeConfig,
     remote_bench_dir: Path,
 ) -> str:
+    # Placement, the driver's node and the collector's labels follow this job's own policy binding.
+    config = config.model_copy(
+        update={"driver": config.driver.model_copy(update={"benchmarks": {benchmark_name: benchmark}})}
+    )
     directives = _render_directives(compute, remote_bench_dir, benchmark_name)
 
     resume = benchmark.resume_config

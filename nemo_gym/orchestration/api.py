@@ -1121,7 +1121,15 @@ class SubmitConfig(_StrictModel):
                     f"Benchmark '{bench_name}' run config: policy_model must be a mapping, got {node!r}. "
                     + _POLICY_WIRING
                 )
-            for model_type, value in (node.get("responses_api_models") or {}).items():
+            models = node.get("responses_api_models")
+            if models is None:
+                models = {}
+            if not isinstance(models, dict):
+                raise ValueError(
+                    f"Benchmark '{bench_name}' run config: policy_model.responses_api_models must be a mapping, "
+                    f"got {models!r}. " + _POLICY_WIRING
+                )
+            for model_type, value in models.items():
                 if (
                     model_type in SERVER_TYPE_FIELDS
                     and isinstance(value, str)

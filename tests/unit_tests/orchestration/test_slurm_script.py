@@ -3884,3 +3884,28 @@ def test_a_runtime_api_key_of_a_declarative_service_is_exported_to_the_driver_fr
     )
     assert "JUDGE_API_KEY=${JUDGE_API_KEY}" in script
     assert "'+judge_key=${oc.env:JUDGE_API_KEY}'" in script
+
+
+def test_each_benchmark_job_runs_its_driver_where_its_own_policy_runs(tmp_path):
+    config = SubmitConfig.model_validate(
+        {
+            "services": {
+                "a": _vllm(8000, "gpu", tensor_parallel_size=4, served_model_name="model-a"),
+                "b": _vllm(8001, "aux", tensor_parallel_size=4, served_model_name="model-b"),
+            },
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_POOLS}},
+            "driver": {
+                "container": "gym:latest",
+                "benchmarks": {"first": {"run": _policy_run("a")}, "second": {"run": _policy_run("b")}},
+            },
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    nodelists = {}
+    for name in ("first", "second"):
+        script = build_sbatch_script(
+            config, name, config.driver.benchmarks[name], config.compute["hsg"], tmp_path / name
+        )
+        driver = next(line for line in script.splitlines() if "--output=logs/driver-$SLURM_JOB_ID.log" in line)
+        nodelists[name] = [n for n in (0, 1) if f'--nodelist="${{gym_nodes[{n}]}}" --nodes=1 --ntasks=1' in driver]
+    assert nodelists == {"first": [0], "second": [1]}

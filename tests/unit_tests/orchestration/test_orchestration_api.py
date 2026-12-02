@@ -1102,3 +1102,12 @@ def test_a_declarative_service_without_a_key_gives_the_placeholder():
         )
     )
     assert _gsm8k(config).run["j"] == "dummy"  # pragma: allowlist secret
+
+
+@pytest.mark.parametrize("models", ["openai_model", ["openai_model"], 3, True])
+def test_a_policy_model_whose_servers_are_not_a_mapping_is_a_config_error(models):
+    cfg = _config(
+        driver={**DRIVER, "benchmarks": {"gsm8k": {"run": {"policy_model": {"responses_api_models": models}}}}}
+    )
+    with pytest.raises(ValidationError, match="Benchmark 'gsm8k' run config: policy_model.responses_api_models"):
+        SubmitConfig.model_validate({**cfg, "services": {"svc": SERVICE}})
