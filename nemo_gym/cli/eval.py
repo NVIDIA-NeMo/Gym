@@ -66,6 +66,7 @@ from nemo_gym.config.global_config import (
     check_legacy_relay_servers,
     get_global_config_dict,
 )
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
 from nemo_gym.data.tasks.harbor.build_options import (
     _block_from_overrides,
     _merged_cli_config,
@@ -98,6 +99,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
     _listed,
     build_run,
     harbor_benchmark,
+    harness_output_limit,
     output_root_from_overrides,
     prepare_target,
     resolve_agent,
@@ -132,7 +134,7 @@ from nemo_gym.rollouts.health.types import RunHealthConfig
 from nemo_gym.sandbox.compose_config import deployment_platform
 from nemo_gym.sandbox.config import SANDBOX_BLOCK_VOLUME_SOURCES_KEY, validate_volume_sources
 from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSupervisor
-from nemo_gym.utils.path_utils import materialized_path_for
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for, materialized_path_for
 
 
 if TYPE_CHECKING:
@@ -364,7 +366,7 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
 
 @exit_cleanly_on_config_error
 def e2e_rollout_collection():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
     from nemo_gym.rollouts.rollout_collection import (
         E2ERolloutCollectionConfig,
@@ -410,18 +412,15 @@ def e2e_rollout_collection():  # pragma: no cover
         )
 
     # Convert to RolloutCollectionConfig
-    rollout_collection_config_dict = deepcopy(global_config_dict)
-    with open_dict(rollout_collection_config_dict):
-        _validate_prepared_split_file_exists(
-            input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
-        )
-        rollout_collection_config_dict["input_jsonl_fpath"] = str(input_jsonl_fpath)
-
+    _validate_prepared_split_file_exists(
+        input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
+    )
+    requested_config = deepcopy(global_config_dict)
     rollout_collection_config = RolloutCollectionConfig.model_validate(
-        OmegaConf.to_container(rollout_collection_config_dict)
+        {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
     )
 
-    write_resolved_config(global_config_dict, output_fpath)
+    write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
     supervisor.start(None)
@@ -444,7 +443,7 @@ def e2e_rollout_collection():  # pragma: no cover
     print(
         f"""Output artifacts:
 1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
-2. Dataset file used for rollout collection: {rollout_collection_config_dict["input_jsonl_fpath"]}
+2. Dataset file used for rollout collection: {input_jsonl_fpath}
 3. Rollout collection results file: {output_fpath}
 {f"Rollout collection driver: {driver_path}" if driver_path else ""}
 """
@@ -455,6 +454,7 @@ def e2e_rollout_collection():  # pragma: no cover
     collection_completed = False
     interrupted = False
     try:
+        record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
             module_name, _, fn_name = driver_path.partition(":")
             if not module_name or not fn_name:
@@ -933,7 +933,7 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
 def _saved_run_complete(output: Path) -> bool:
     """Whether the saved Store selection now meets ``check_completion``: unreadable evidence is not complete."""
     from nemo_gym.rollouts import RolloutStore
-    from nemo_gym.rollouts.rollout_recovery import has_only_intentional_gaps
+    from nemo_gym.rollouts.rollout_store import coverage_complete
 
     try:
         store = RolloutStore.read(output, import_legacy=False)
@@ -942,10 +942,7 @@ def _saved_run_complete(output: Path) -> bool:
         coverage = store.coverage()
     except Exception:  # the original rejection stands
         return False
-    completed = coverage["settled"]
-    return completed == coverage["expected"] or has_only_intentional_gaps(
-        expected=coverage["expected"], completed=completed, intentionally_omitted=coverage["intentionally_omitted"]
-    )
+    return coverage_complete(coverage)
 
 
 def _rejudge_saved_judge_failures(
@@ -962,13 +959,19 @@ def _rejudge_saved_judge_failures(
     start of a resumed run, with ``aggregate`` off since its collection aggregates afterwards. The saved results to
     grade again (masked by a judge or verify-transport failure, or never graded) are re-verified in the same pass. A
     pass that cannot run, or fails, leaves the failures masked as before and never fails the collected run.
-    ``complete_only`` recomputes the metrics only when the settled run is complete: a strict run that was rejected as
-    incomplete publishes no score; the saved run's completeness is then read once, after the pass, and returned
+    ``complete_only`` recomputes metrics when the settled run completes, or when the run opts into an incomplete
+    aggregate and nothing remains retryable. Only a complete run exports its score. Completeness is returned
     (always False without ``complete_only``). Recomputed metrics also refresh the per-agent completion files written
     during collection; when they cannot be refreshed, the files are removed rather than left with the old scores.
     """
     from nemo_gym.eval.rollout_reverification import rejudge_saved_judge_failures
-    from nemo_gym.rollouts.rollout_collection import RolloutAggregationConfig, RolloutAggregationHelper
+    from nemo_gym.rollouts.rollout_collection import (
+        RolloutAggregationConfig,
+        RolloutAggregationHelper,
+        _credentials_rejected_stop,
+        _quota_exhausted_stop,
+    )
+    from nemo_gym.rollouts.rollout_store import RolloutStore
 
     # The CLI passes the resolved OmegaConf config; callers that build the config themselves pass a plain mapping.
     if isinstance(global_config_dict, DictConfig):
@@ -996,13 +999,27 @@ def _rejudge_saved_judge_failures(
     if collection_config.disable_aggregation or not aggregate:
         return complete
     if complete_only and not complete:
-        # A strict run that stays incomplete publishes no score, but its quality summary must describe the rows the
-        # pass settled: the aggregation that rewrites it is skipped with the metrics. No completion file can follow
-        # it either, so they are removed.
-        if scored or raised or changed:
-            _remove_completion_files(output)
+        # Rejudging may produce the first scored row. Decide from the opt-in and settled state, not whether
+        # collection had enough scored rows to write an aggregate. Completion files still require a complete run.
+        _remove_completion_files(output)
+        allow_incomplete = False
+        if collection_config.allow_incomplete_aggregate:
+            try:
+                store = RolloutStore.read(output, import_legacy=False)
+                allow_incomplete = (
+                    store is not None
+                    and store.coverage()["retryable"] == 0
+                    and not _credentials_rejected_stop(store.failures())
+                    and not _quota_exhausted_stop(store.failures())
+                )
+            except Exception:  # unreadable evidence cannot authorize a partial score
+                logger.warning(
+                    "Could not check the saved run's eligibility for an incomplete aggregate.", exc_info=True
+                )
+        if not allow_incomplete:
+            aggregate_metrics_path_for(output).unlink(missing_ok=True)
             _refresh_settled_source(run_config, output, workdir=output.parent, metrics=False)
-        return complete
+            return complete
     try:
         aggregation = RolloutAggregationConfig.model_validate(
             run_config | {"input_glob": str(output), "output_jsonl_fpath": str(output), "merge_shards": False}
@@ -1015,8 +1032,11 @@ def _rejudge_saved_judge_failures(
             flush=True,
         )
         _remove_completion_files(output)
+        if complete_only and not complete:  # an incomplete run's aggregate from before the new grades is stale
+            aggregate_metrics_path_for(output).unlink(missing_ok=True)
         return complete
-    _refresh_completion_files(output, run_config)
+    if complete or not complete_only:
+        _refresh_completion_files(output, run_config)
     return complete
 
 
@@ -1232,7 +1252,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import write_resolved_config
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1243,9 +1263,13 @@ def collect_rollouts():  # pragma: no cover
 
     global_config_dict = get_global_config_dict()
     config = RolloutCollectionConfig.model_validate(global_config_dict)
-    write_resolved_config(global_config_dict, Path(config.output_jsonl_fpath))
+    output_fpath = Path(config.output_jsonl_fpath)
+    write_resolved_config(global_config_dict, output_fpath)
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
+    rch._on_deployment_config = lambda deployed: record_deployed_harness_versions(
+        global_config_dict, deployed, output_fpath
+    )
 
     # A standalone driver starts no supervisor, so it sets up its own telemetry for the `gym.job` span and driver metrics.
     configure_telemetry_env(telemetry_config_from_global_config(global_config_dict))
@@ -1338,9 +1362,13 @@ def export_run() -> None:  # pragma: no cover
     from nemo_gym.rollouts.rollout_recovery import run_lock
 
     artifacts = RunArtifacts(RunExportConfig.model_validate(global_config_dict).rollouts_jsonl_fpath)
-    from nemo_gym.artifacts.exporters.base import BaseExporter
+    from nemo_gym.artifacts.exporters.base import BaseExporter, ExportResult
+    from nemo_gym.rollouts.rollout_store import incomplete_run_export_error
 
-    if isinstance(exporter, BaseExporter) and artifacts.export_done_fpath(name).exists():
+    incomplete = incomplete_run_export_error(artifacts.rollouts_jsonl_fpath) if exporter.publishes_aggregate else None
+    if incomplete is not None:
+        result = ExportResult.failed(incomplete)
+    elif isinstance(exporter, BaseExporter) and artifacts.export_done_fpath(name).exists():
         # An exported run's repeat only verifies its receipt and writes nothing: it must not take the run lock, whose
         # holder record it would overwrite.
         result = exporter.export(artifacts)
@@ -1686,6 +1714,7 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             agent = resolve_agent(agent_name)
         if sandbox is not None:
             resolve_sandbox_config(sandbox)
+        harness_output_limit(overrides, agent)
     except (ValueError, OSError, yaml.YAMLError, ConfigError) as exc:
         args._parser.error(str(exc))
     if agent.impl_name == ORACLE_AGENT:
@@ -1700,7 +1729,9 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
             f"{_listed(prepared.skipped)}\nUse --skip-unloadable to explicitly run only the loadable subset."
         )
     try:
-        config_path, tokens = build_run(prepared, agent, sandbox=sandbox, overrides=overrides)
+        config_path, tokens = build_run(
+            prepared, agent, sandbox=sandbox, overrides=overrides, benchmark_run=benchmark is not None
+        )
     except (HarborTaskError, OSError) as exc:
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
@@ -1798,10 +1829,45 @@ def _write_summary(
         if callable(expected):
             expected = expected()
         path = write_run_summary(rollouts, expected=expected, **kwargs)
+        hint = _output_limit_hint(json.loads(path.read_text()), kwargs["agent"])
     except Exception:
         logger.warning("Could not write the run summary beside %s", rollouts, exc_info=True)
         return
     print(f"Run summary written to {path}")
+    if hint is not None:
+        print(hint)
+
+
+# A provider's refusal of the requested output limit names the limit parameter and says it is over the model's cap,
+# as OpenAI ("max_tokens is too large: 131072. This model supports at most 32768 completion tokens") and Anthropic
+# ("max_tokens: 64001 > 64000, which is the maximum allowed number of output tokens") word it. A parameter the model
+# does not take ("Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead") is not one.
+_OUTPUT_LIMIT_REFUSAL = re.compile(
+    r"max_(?:completion_|output_|new_)?tokens\b.*?(?:too large|at most|maximum|exceed|cannot be greater than max_model_len)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _output_limit_hint(summary: Mapping[str, Any], agent: AgentSelection) -> str | None:
+    """The next step for rollouts the model endpoint refused for an output-token limit above the model's cap
+    (``model_request_rejected`` with such a provider message), or ``None``.
+
+    Only a harness with its own output-limit setting gets it: ``--max-output-tokens`` is refused for any other.
+    """
+    if not agent.has_output_limit:
+        return None
+    refused = [
+        task
+        for task in summary.get("tasks", [])
+        if task.get("failure_kind") == MODEL_REQUEST_REJECTED
+        and _OUTPUT_LIMIT_REFUSAL.search(str((task.get("failure") or {}).get("message") or ""))
+    ]
+    if not refused:
+        return None
+    return (
+        f"{len(refused)} rollout(s) were not graded: the model endpoint refused the harness's output-token limit as "
+        "above the model's cap (model_request_rejected). Run again with a lower limit: --max-output-tokens <n>."
+    )
 
 
 def _prepare_for_agent(
@@ -2229,6 +2295,7 @@ def eval_status(
     artifacts directory, or to None when it names no submission. Artifacts must be visible on the current filesystem. This
     command reads saved progress and does not contact a scheduler or a remote host.
     """
+    from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
     from nemo_gym.rollouts.batch_status import BATCH_STATUS_FNAME
 
     def status_files(directory: Path) -> list[Path]:
@@ -2254,6 +2321,21 @@ def eval_status(
                     continue
                 fact = facts.setdefault(match.group(1), {"receipt": False})
                 fact[key] = True if key == "receipt" else (file.parent / name).read_text().strip()
+        # A post-run export that failed or was interrupted leaves no receipt, and its result file says why. Without
+        # this, a failed export reads as "receipt: missing", the same as one that was never attempted.
+        results_dir = file.parent.parent / EXPORTS_DIRNAME
+        if file.parent.name == ARTIFACTS_DIRNAME and results_dir.is_dir():
+            for result_file in sorted(results_dir.glob(f"*{EXPORT_RESULT_SUFFIX}")):
+                try:
+                    payload = json.loads(result_file.read_text())
+                except (OSError, ValueError):
+                    payload = {"state": "unreadable"}
+                result = {"state": payload.get("state") if isinstance(payload, dict) else "unreadable"}
+                if isinstance(payload, dict) and payload.get("error"):
+                    result["error"] = str(payload["error"])
+                facts.setdefault(result_file.name.removesuffix(EXPORT_RESULT_SUFFIX), {"receipt": False})["result"] = (
+                    result
+                )
         return facts
 
     path = Path(target)
@@ -2308,6 +2390,11 @@ def eval_status(
                 else "missing"
             )
         )
+        for exporter, fact in facts.items():
+            if "result" in fact:
+                result = fact["result"]
+                error = f": {result['error'][:200]}" if result.get("error") else ""
+                print(f"  export {exporter}: {result['state']}{error}")
         if status.get("tracking") == "disabled":
             print(f"  reason: {status.get('reason', 'unknown')}")
             continue
