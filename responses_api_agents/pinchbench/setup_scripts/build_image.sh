@@ -8,7 +8,7 @@ TAG="${PINCHBENCH_IMAGE:-pinchbench-openclaw:latest}"
 
 # The Dockerfile clones the PinchBench skill (pinned tag) + applies nvidia-pinchbench.patch,
 # and COPYs run_task.sh + the patch from this dir, so the build context is the agent dir.
-docker build -f "$HERE/Dockerfile.benchmark" -t "$TAG" "$HERE"
+docker build --build-context "openclaw_agent=$HERE/../openclaw_agent" -f "$HERE/Dockerfile.benchmark" -t "$TAG" "$HERE"
 echo "built docker image: $TAG"
 
 if [ "${1:-}" = "--apptainer" ]; then

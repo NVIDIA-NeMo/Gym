@@ -359,7 +359,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                         "id": model_id,
                         "name": model_id,
                         "input": ["text"],
-                        "reasoning": False,
+                        "reasoning": True,
                         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                         "contextWindow": context_window,
                         "contextTokens": context_window,
@@ -368,6 +368,7 @@ class PinchBenchAgent(SimpleResponsesAPIAgent):
                         "compat": {
                             "requiresStringContent": True,
                             "supportsUsageInStreaming": True,
+                            "requiresReasoningContentOnAssistantMessages": True,
                             "maxTokensField": "max_tokens",
                         },
                     }

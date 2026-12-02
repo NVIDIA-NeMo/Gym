@@ -1094,6 +1094,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         ]
         payload = {
             "config": session_config,
+            "replay_inline_reasoning": bool(self.config.model_server),
             "settings": _SESSION_SETTINGS,
             "command": command,
             "prompt": f"{system}\n\n{prompt}" if system else prompt,
@@ -1581,7 +1582,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "reasoning": True,
                 "input": ["text"],
                 # Gym returns usage in the final SSE chunk for custom provider URLs.
-                "compat": {"supportsUsageInStreaming": True},
+                "compat": {"supportsUsageInStreaming": True, "requiresReasoningContentOnAssistantMessages": True},
             }
             if self.config.context_window is not None:
                 model_entry["contextWindow"] = self.config.context_window
@@ -1790,6 +1791,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         home = work_dir / ".openclaw-home"
         home.mkdir(parents=True, exist_ok=True)
         env = self._env(home)
+        if self.config.model_server:
+            preload = Path(__file__).with_name("replay_inline_reasoning.mjs").as_uri()
+            env["NODE_OPTIONS"] = f"{env.get('NODE_OPTIONS', '')} --import={preload}".strip()
 
         try:
             code, _, stderr = await self._run_exec(

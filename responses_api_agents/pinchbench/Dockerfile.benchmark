@@ -43,6 +43,8 @@ RUN cd /opt/pinchbench-skill && \
     grep -q 'PINCHBENCH_RUN_ROOT' scripts/benchmark.py
 
 # Bake in our per-task entrypoint.
+COPY --from=openclaw_agent replay_inline_reasoning.mjs /opt/replay_inline_reasoning.mjs
+ENV NODE_OPTIONS="--import=file:///opt/replay_inline_reasoning.mjs"
 COPY run_task.sh /opt/run_task.sh
 
 RUN mkdir -p /root/.openclaw

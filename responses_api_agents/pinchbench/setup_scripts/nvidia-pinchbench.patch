@@ -111,7 +111,7 @@ index 6207029..fc3053d 100644
  
      # Configure models.json for the bench agent
      bench_agent_dir = _get_agent_store_dir(agent_id) / "agent"
-@@ -312,33 +322,112 @@ def ensure_agent_exists(
+@@ -312,33 +322,114 @@ def ensure_agent_exists(
      if base_url:
          # Custom OpenAI-compatible endpoint — build a provider entry
          data: dict[str, Any] = {}
@@ -160,6 +160,7 @@ index 6207029..fc3053d 100644
                      "id": model_id,
                      "name": model_id,
 -                    "reasoning": False,
++                    "reasoning": True,
                      "input": ["text"],
 -                    "contextWindow": 200000,
 -                    "maxTokens": 8192,
@@ -169,6 +170,7 @@ index 6207029..fc3053d 100644
 +                    "compat": {
 +                        "requiresStringContent": True,
 +                        "supportsUsageInStreaming": True,
++                        "requiresReasoningContentOnAssistantMessages": True,
 +                    },
                  }
              ],
@@ -233,7 +235,7 @@ index 6207029..fc3053d 100644
          logger.info(
              "Configured custom provider (%s) with model %s for agent %s",
              base_url,
-@@ -377,7 +466,7 @@ def ensure_agent_exists(
+@@ -377,7 +468,7 @@ def ensure_agent_exists(
          except OSError as exc:
              logger.warning("Failed to delete sessions.json: %s", exc)
  
@@ -242,7 +244,7 @@ index 6207029..fc3053d 100644
  
  
  def cleanup_agent_sessions(agent_id: str) -> None:
-@@ -579,9 +668,9 @@ def _find_recent_session_path(agent_dir: Path, started_at: float) -> Path | None
+@@ -579,9 +670,9 @@ def _find_recent_session_path(agent_dir: Path, started_at: float) -> Path | None
      if not sessions_dir.exists():
          return None
      candidates = [
@@ -255,7 +257,7 @@ index 6207029..fc3053d 100644
      ]
  
      if not candidates:
-@@ -615,6 +704,7 @@ def _load_transcript(
+@@ -615,6 +706,7 @@ def _load_transcript(
              for candidate in (
                  session_dir / f"{resolved_session_id}.jsonl",
                  session_dir / f"{resolved_session_id}.ndjson",
@@ -263,7 +265,7 @@ index 6207029..fc3053d 100644
                  session_dir / resolved_session_id / "transcript.jsonl",
                  session_dir / resolved_session_id / "events.jsonl",
              ):
-@@ -1184,6 +1274,7 @@ def call_judge_api(
+@@ -1184,6 +1276,7 @@ def call_judge_api(
      """Call a judge model directly via API, bypassing OpenClaw.
  
      Dispatches based on model prefix:
@@ -271,7 +273,7 @@ index 6207029..fc3053d 100644
        - openrouter/* -> OpenRouter chat completions API
        - anthropic/*  -> Anthropic Messages API
        - openai/*     -> OpenAI chat completions API
-@@ -1191,6 +1282,17 @@ def call_judge_api(
+@@ -1191,6 +1284,17 @@ def call_judge_api(
  
      Returns {"status": str, "text": str, "error"?: str}.
      """

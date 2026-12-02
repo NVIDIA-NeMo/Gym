@@ -41,11 +41,12 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
                 "type": "function",
                 "function": {"name": "read", "arguments": json.dumps({"path": str(workdir / "input.txt")})},
             }
-            delta = {"role": "assistant", "tool_calls": [tool]}
+            delta = {"role": "assistant", "content": "<think>Read the file first.</think>", "tool_calls": [tool]}
             chunk = {"id": "chatcmpl-first", "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls"}]}
             return web.Response(
                 text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n", content_type="text/event-stream"
             )
+        assert any(m.get("reasoning_content") == "Read the file first." for m in body["messages"])
         requested.set()
         await release.wait()
         return web.json_response({"error": "test finished"}, status=503)
@@ -82,7 +83,10 @@ async def test_pinned_non_tty_cli_stays_in_supervised_group_and_stops(setup, tmp
             "const stat=fs.readFileSync('/proc/self/stat','utf8').split(') ').pop().split(' ');"
             f"fs.appendFileSync({json.dumps(str(identities))},JSON.stringify({{pid:process.pid,pgid:Number(stat[2])}})+'\\n');"
         )
-        payload["env"]["NODE_OPTIONS"] = f"--require={preload}"
+        (directory / "replay_inline_reasoning.mjs").write_bytes(
+            Path(__file__).resolve().parents[1].joinpath("replay_inline_reasoning.mjs").read_bytes()
+        )
+        payload["env"]["NODE_OPTIONS"] += f" --require={preload}"
         payload["env"]["NODE_COMPILE_CACHE"] = str(directory / "compile-cache")
         payload["env"]["HOME"] = str(tmp_path / "task-home")
         (directory / "home/.openclaw/openclaw.json").write_text(

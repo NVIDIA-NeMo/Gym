@@ -192,10 +192,16 @@ class OpenClawSandboxSession(AgentSessionState):
         await upload_text(self.session.sandbox, path=f"{directory}/prompt.txt", text=prompt)
         # Releases that keep history in SQLite need the exporter at collection time.
         await self.session.sandbox.upload(_EXPORT_SCRIPT, f"{directory}/{_EXPORT_SCRIPT.name}")
+        env = dict(payload["env"])
+        if payload.get("replay_inline_reasoning"):
+            preload = _EXPORT_SCRIPT.with_name("replay_inline_reasoning.mjs")
+            remote = PurePosixPath(directory, preload.name)
+            await self.session.sandbox.upload(preload, str(remote))
+            env["NODE_OPTIONS"] = f"{env.get('NODE_OPTIONS', '')} --import={remote.as_uri()}".strip()
         params = {
             "cwd": payload["cwd"],
             "command": payload["command"],
-            "env": payload["env"],
+            "env": env,
             "stdin": "/dev/null",
             "stdout": f"{directory}/stdout.log",
             "stderr": f"{directory}/stderr.log",
