@@ -83,6 +83,29 @@ def test_module_exports_app_for_multi_worker_import(monkeypatch: pytest.MonkeyPa
     assert namespace["app"] is worker_app
 
 
+@pytest.mark.parametrize("limit", [None, 1])
+async def test_activation_attempt_limit_applies_only_to_the_agent_request(limit) -> None:
+    server, client = _environment_server()
+    server.config.agent_activation_max_num_tries = limit
+
+    result = await server.run_request(_request())
+
+    assert result.failure is None
+    attempts = [
+        {
+            key: kwargs[key]
+            for key in ("_max_num_tries", "_resend_after_disconnect", "allow_redirects")
+            if key in kwargs
+        }
+        for _, _, kwargs in client.calls
+    ]
+    assert client.calls[2][1].endswith("/v1/responses")
+    assert attempts[2] == (
+        {"_max_num_tries": 1, "_resend_after_disconnect": False, "allow_redirects": False} if limit else {}
+    )
+    assert all(not values for i, values in enumerate(attempts) if i != 2)
+
+
 @pytest.mark.parametrize("token_capture", [False, True])
 def test_the_trained_agents_activation_carries_the_episodes_sampling_values(token_capture: bool) -> None:
     environment_server, _ = _environment_server(token_capture=token_capture)
