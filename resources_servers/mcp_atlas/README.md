@@ -40,8 +40,9 @@ at revision `8c563b55`) with the servers of the upstream agent-environment image
   `ERROR:`, scores 0 without a judge call.
 - **Reward mode.** `reward_mode: pass` (the default) gives the reward above. `reward_mode: coverage` makes
   `reward` the coverage itself, a graded signal for training; `mean/reward` is then mean coverage, not the pass
-  rate. Every verify response records `reward_mode` and `passed`, so a report can tell the two apart and read
-  the pass rate from `mean/passed` in either mode.
+  rate. Every scored verify response records `reward_mode` and `passed`, so a report can tell the two apart and
+  read the pass rate from `mean/passed` in either mode. A row masked because the judge gave no readable verdict
+  has neither field: it was not measured, so a report must skip it rather than read it as a failed task.
 
 ## Backends
 
