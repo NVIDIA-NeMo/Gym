@@ -89,7 +89,7 @@ async def test_body_failure_survives_actual_simple_agent_environment_store(tmp_p
         server.setup_exception_middleware(application)
         servers.append(await _serve(application))
         port = servers[-1][2]
-        config[name] = {kind: {impl: {"host": "127.0.0.1", "port": port}}}
+        config[name] = {kind: {impl: {"host": "127.0.0.1", "port": port, "entrypoint": server.config.entrypoint}}}
         return port
 
     class BodyTimeoutResponse(ClientResponse):
@@ -135,7 +135,7 @@ async def test_body_failure_survives_actual_simple_agent_environment_store(tmp_p
                 config=SimpleAgentConfig(
                     host="127.0.0.1",
                     port=0,
-                    entrypoint="",
+                    entrypoint="app.py",
                     name="agent",
                     model_server={"name": "model", "type": "responses_api_models"},
                     resources_server={"name": "resources", "type": "resources_servers"},

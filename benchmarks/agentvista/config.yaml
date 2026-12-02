@@ -1,3 +1,5 @@
+# Unsupported for sandboxed episodes: only the Python code tool is isolated.
+# The Environment Server refuses this pairing until the full harness can run in a sandbox.
 agentvista_dataset_path: ${oc.env:AGENTVISTA_GYM_DATASET,benchmarks/agentvista/data/agentvista_benchmark.jsonl}
 agentvista_output_root: ${oc.env:AGENTVISTA_OUTPUT_ROOT,outputs/agentvista}
 

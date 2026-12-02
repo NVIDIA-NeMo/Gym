@@ -67,7 +67,7 @@ def _with_tools(request: Any) -> Any:
 
 def _bind_agent(client: Any, agent_type: str = "simple_agent", **settings: Any) -> None:
     agents = client.global_config_dict.agent.responses_api_agents
-    config = agents.pop("test")
+    config = agents.pop("simple_agent")
     config.update(settings)
     agents[agent_type] = config
 
@@ -235,10 +235,14 @@ async def test_a_row_with_executable_tools_requires_a_sandbox(tool: dict, execut
         ("langchain_deepagents_agent", {"entrypoint": "reasoning_search_agent.py"}),
         ("agentic_mme_agent", {"entrypoint": "app.py"}),
         ("agentvista_agent", {"entrypoint": "app.py"}),
+        ("custom_agent", {"entrypoint": "app.py"}),
+        ("simple_agent", {"entrypoint": "custom.py", "execute_tools": False}),
     ],
-    ids=["Tavily search", "Tavily compatibility entrypoint", "Agentic-MME image tools", "AgentVista search tools"],
+    ids=["Tavily", "Tavily compatibility", "Agentic-MME", "AgentVista", "unknown agent", "unknown entrypoint"],
 )
-async def test_an_agents_builtin_host_tools_require_a_sandbox(agent_type: str, settings: dict[str, str]) -> None:
+async def test_unreviewed_agents_require_a_sandbox_even_without_row_tools(
+    agent_type: str, settings: dict[str, Any]
+) -> None:
     server, client = _environment_server()
     _bind_agent(client, agent_type, **settings)
 
@@ -276,6 +280,68 @@ async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
     assert result.failure is None, result.failure
     assert _agent_seed(client).sandbox_access == SandboxAccess.model_validate(access)
     assert AGENT_PATH in _paths(client)
+
+
+async def test_model_only_simple_agent_warns_once_and_omits_only_that_turns_http_grant(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {"responses_api_models": {"vllm_model": {}}}
+    replies = list(client.responses)
+    for attempt in (1, 2):
+        client.responses = list(replies)
+        client.calls.clear()
+        request = _request()
+        request.episode_id = request.episode_id.model_copy(update={"attempt": attempt})
+        result = await server.run_request(request)
+        assert result.failure is None, result.failure
+        assert result.result.reward == 1.0
+        assert _agent_seed(client).sandbox_access is None
+        assert _agent_seed(client).tool_accesses == []
+    assert sum("omitting the direct_http grant" in message for message in caplog.messages) == 1
+
+    # A subsequent tool-using row in the same deployment still needs a sandbox.
+    client.calls.clear()
+    client.responses = list(replies)
+    result = await server.run_request(_with_tools(_request()))
+    _assert_refused_before_agent(result, client)
+
+    client.calls.clear()
+    client.responses = [_seed_reply(sandbox_access=_sandbox_access("borrowed")), *replies[1:]]
+    result = await server.run_request(_with_tools(_request()))
+    assert result.failure is None, result.failure
+    assert [grant.name for grant in _agent_seed(client).tool_accesses] == ["resources.direct_http"]
+
+
+@pytest.mark.parametrize("transports", [[], ["direct_http"]], ids=["no grant", "legacy HTTP grant"])
+async def test_unsandboxed_model_only_turn_refuses_hosted_tools_from_the_model_config(
+    transports: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    server, client = _environment_server(resources_tool_transports=transports)
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {
+        "responses_api_models": {"openai_model": {"request_overrides": {"tools": [CODE_INTERPRETER]}}}
+    }
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert "policy_model.request_overrides" in result.failure.failure_reason
+    assert "omitting the direct_http grant" not in caplog.text
+
+
+async def test_predicting_a_function_call_refuses_hosted_tools_in_model_request_metadata() -> None:
+    server, client = _environment_server()
+    _bind_agent(client, execute_tools=False)
+    request = _with_tools(_request())
+    request.task.task_input.responses_create_params.metadata = {
+        "extra_body": '{"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}'
+    }
+
+    result = await server.run_request(request)
+
+    _assert_refused_before_agent(result, client)
+    assert "metadata.extra_body" in result.failure.failure_reason
 
 
 @pytest.mark.parametrize("transport", ["direct_http", "mcp"])

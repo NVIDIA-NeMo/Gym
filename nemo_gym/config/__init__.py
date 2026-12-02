@@ -74,6 +74,7 @@ if TYPE_CHECKING:
         get_hf_token,
         maybe_get_global_config_dict,
         model_call_sampling_config,
+        resolve_server_dir,
         taskset_environment_server_name,
     )
     from nemo_gym.config.server_metadata import ServerMetadata, visit_agent_server, visit_resources_server
@@ -133,6 +134,7 @@ _PUBLIC_API = {
     "maybe_get_global_config_dict": "global_config",
     "maybe_get_server_instance_config": "config_types",
     "model_call_sampling_config": "global_config",
+    "resolve_server_dir": "global_config",
     "taskset_environment_server_name": "global_config",
     "visit_agent_server": "server_metadata",
     "visit_resources_server": "server_metadata",

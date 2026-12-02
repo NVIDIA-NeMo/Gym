@@ -1,5 +1,9 @@
 # WildClawBench with OpenClaw
 
+The shipped Gym environment refuses this native pairing at session seed. WildClawBench starts its worker on the
+host and creates its task container during activation. Running the benchmark through Gym requires migrating
+the worker and verifier to supported sandbox placement. The native setup and protocol below describe the adapter.
+
 Evaluate the original 60-task suite through **Eval Factory → NeMo Gym →
 OpenClaw → the original task grader**. Gym owns preparation, episode dispatch,
 policy-call correlation, trace conversion and aggregation. Factory supplies

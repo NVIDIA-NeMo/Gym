@@ -957,9 +957,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             return None
         if attempt.verifier_mode == "shared":
             return await self.attempt_sandbox_access(attempt, stage="verification", **evidence)
-        await self.release_attempt_sandbox(attempt.key)
         if attempt.verifier_mode == "none":
+            await self.release_attempt_sandbox(attempt.key)
             return None
+        try:
+            await self.sandboxes.stop(attempt.key)
+        except Exception as error:
+            raise dependency_failure(
+                error, stage="verification", terminal=False, name_error_type=True, **evidence
+            ) from error
         return await self.start_attempt_sandbox(request, attempt, stage="verification", for_verifier=True, **evidence)
 
     async def start_attempt_sandbox(
@@ -1063,9 +1069,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         """Stop the attempt's groups, the agent's and a separate verifier's; a no-op for one never started, so cleanup
         may repeat it.
 
-        It never builds the provider, so an episode whose Resources Server lent the sandbox builds none here. Each
-        group's stop is tried even when the other's fails: a separate verifier's group starts after a failed stop of
-        the agent's, and must not outlive it.
+        It never builds the provider, so an episode whose Resources Server lent the sandbox builds none here.
         """
         owned = self._owned_sandboxes.get(self._primary_sandbox_provider_field)
         if owned is not None:

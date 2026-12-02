@@ -22,7 +22,7 @@ from responses_api_agents.wildclawbench_agent.enroot_docker import (
     stop_owned_groups,
 )
 from responses_api_agents.wildclawbench_agent.metrics import benchmark_metrics
-from responses_api_agents.wildclawbench_agent.tests.helpers import make_agent, make_pipeline
+from responses_api_agents.wildclawbench_agent.tests.helpers import NativeWorkerTestDriver, make_agent, make_pipeline
 from responses_api_agents.wildclawbench_agent.worker import grader_failures, read_events
 from responses_api_models.vllm_model.wildclawbench import restore_reasoning
 
@@ -237,7 +237,28 @@ def test_real_cleanup_accepts_already_removed_container_but_not_daemon_failure(t
 
 
 @pytest.mark.asyncio
-async def test_shipped_environment_uses_fresh_sessions_and_preserves_native_artifacts(tmp_path, monkeypatch):
+async def test_shipped_environment_refuses_the_native_worker_before_activation(tmp_path, monkeypatch):
+    environment, _, resources, calls = make_pipeline(tmp_path, sys.executable, monkeypatch)
+    result = await environment.run_legacy(
+        {
+            "_ng_task_index": 0,
+            "_ng_rollout_index": 0,
+            "responses_create_params": {"input": [{"role": "user", "content": "task"}]},
+            "verifier_metadata": {"task_id": "task", "timeout_seconds": 300},
+        }
+    )
+
+    assert result["_ng_failure_stage"] == "seed"
+    assert result["_ng_failure_terminal"] is True
+    assert "sandbox" in result["_ng_failure_message"]
+    assert "reward" not in result
+    assert calls == ["/seed_session", "/close_session"]
+    assert not resources._owned
+    assert not list((tmp_path / "episodes").glob("*/worker.json"))
+
+
+@pytest.mark.asyncio
+async def test_native_worker_uses_fresh_sessions_and_preserves_artifacts(tmp_path, monkeypatch):
     script = tmp_path / "worker-python"
     script.write_text(
         f"#!{sys.executable}\n"
@@ -262,7 +283,9 @@ else:
 """
     )
     script.chmod(0o700)
-    environment, agent, resources, calls = make_pipeline(tmp_path, str(script), monkeypatch)
+    environment, agent, resources, calls = make_pipeline(
+        tmp_path, str(script), monkeypatch, driver=NativeWorkerTestDriver
+    )
     monkeypatch.setattr(
         WildClawAgent, "resolve_model_base_url", lambda self, name, rollout: f"http://localhost/rollouts/{rollout}/v1"
     )
@@ -384,7 +407,9 @@ else:
 """
     )
     script.chmod(0o700)
-    environment, agent, resources, calls = make_pipeline(tmp_path, str(script), monkeypatch)
+    environment, agent, resources, calls = make_pipeline(
+        tmp_path, str(script), monkeypatch, driver=NativeWorkerTestDriver
+    )
     monkeypatch.setattr(WildClawAgent, "resolve_model_base_url", lambda *args: "http://localhost/v1")
     body = dict(
         _ng_task_index=0,
