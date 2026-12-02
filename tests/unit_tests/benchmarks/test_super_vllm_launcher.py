@@ -402,6 +402,21 @@ srun() {
                 True,
                 180000,
             ),
+        ) + tuple(
+            (
+                {"ENABLE_MOONCAKE": "1", "ENABLE_MOONCAKE_DISK_OFFLOAD": str(int(disk)), "MOONCAKE_SSD_PATH": "/ssd"}
+                | network,
+                True,
+                disk,
+                30000 if disk else 180000,
+            )
+            for disk in (False, True)
+            for network in (
+                {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8", "WITH_NVIDIA_PEERMEM": "1"},
+                {"MOONCAKE_DEVICE_NAMES": ""},
+                {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8", "MC_TE_FILTERS": "mlx5_8"},
+                {"MOONCAKE_DEVICE_NAMES": "mlx5_7", "MC_TE_FILTERS": ""},
+            )
         )
         stubs = r"""
 set -euo pipefail
@@ -414,6 +429,7 @@ findmnt() { touch "$TEST_STATE_DIR/disk-checked"; printf 'ext4\n'; }
 mktemp() { command mktemp -d "$TEST_STATE_DIR/ssd.XXXXXX"; }
 mooncake_master() {
     printenv MOONCAKE_CACHE_TRACE > "$TEST_STATE_DIR/master-trace"
+    printf '%s\n' "$MC_TE_FILTERS" "$WITH_NVIDIA_PEERMEM" > "$TEST_STATE_DIR/network-env"
     printf '%s\n' "$@" > "$TEST_STATE_DIR/master-args"
     exec "$TEST_SLEEP" 30
 }
@@ -457,7 +473,8 @@ python3() {
                 config = Path(directory) / "config.json"
                 status, _, stderr = self.run_shell(
                     stubs + exports + setup + inspect,
-                    env={
+                    env=env
+                    | {
                         "MOONCAKE_CONFIG_PATH": str(config),
                         "TEST_STATE_DIR": directory,
                     },
@@ -474,6 +491,12 @@ python3() {
                     self.assertFalse((Path(directory) / "master-args").exists())
                     continue
                 settings = json.loads(config.read_text())
+                devices = env.get("MOONCAKE_DEVICE_NAMES", "mlx5_0,mlx5_1,mlx5_3,mlx5_4")
+                self.assertEqual(settings["device_name"], devices)
+                self.assertEqual(
+                    (Path(directory) / "network-env").read_text().splitlines(),
+                    [env.get("MC_TE_FILTERS", devices), env.get("WITH_NVIDIA_PEERMEM", "0")],
+                )
                 self.assertEqual(settings["mode"], "standalone-store" if disk else "embedded")
                 self.assertEqual(settings["global_segment_size"], 0 if disk else "150GB")
                 self.assertEqual(settings["enable_offload"], disk)
@@ -489,6 +512,7 @@ python3() {
                 self.assertIn(f"-minloglevel={log_level}", master)
                 if disk:
                     owner = (Path(directory) / "owner-args").read_text().splitlines()
+                    self.assertIn(f"--device_names={devices}", owner)
                     cpu_bytes = int(env.get("MOONCAKE_CPU_CACHE_GIB", "600")) * 1024**3
                     self.assertIn(f"--global_segment_size={cpu_bytes}", owner)
                     self.assertIn("--host=127.0.0.1:50053", owner)
@@ -1324,6 +1348,29 @@ printf '%s\n' "${VLLM_CACHE_ROOT-unset}" "${VLLM_ENABLE_STARTUP_PLAN-unset}" "${
         status, stdout, stderr = self.run_shell(setup + inspect, *expected)
         self.assertEqual(status, 0, stderr)
         self.assertEqual(dict(zip(expected, stdout.removesuffix("\0").split("\0"), strict=True)), expected)
+
+    def test_cluster_network_overrides_reach_worker_processes(self) -> None:
+        """Run the generated startup and verify exported overrides, including disabled switches."""
+        overrides = {
+            "UCX_TLS": "rc,cuda_copy,cuda_ipc",
+            "UCX_RNDV_SCHEME": "auto",
+            "UCX_RNDV_THRESH": "8192",
+            "UCX_NET_DEVICES": "mlx5_7:1,mlx5_8:1",
+            "NCCL_CUMEM_ENABLE": "0",
+            "NCCL_MNNVL_ENABLE": "0",
+            "NCCL_NVLS_ENABLE": "0",
+            "NCCL_SOCKET_IFNAME": "eth1",
+            "GLOO_SOCKET_IFNAME": "eth1",
+        }
+        for devices in ("mlx5_7:1,mlx5_8:1", "all"):
+            with self.subTest(devices=devices):
+                overrides["UCX_NET_DEVICES"] = devices
+                _, command = self.generate_commands(env=overrides)
+                setup = command.split("this_node_hostname=", 1)[0]
+                inspect = '\nfor name in "$@"; do printenv "$name"; done\n'
+                status, stdout, stderr = self.run_shell(setup + inspect, *overrides, env=overrides)
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(dict(zip(overrides, stdout.splitlines(), strict=True)), overrides)
 
     def test_prefill_profile_wraps_only_prefill_workers(self) -> None:
         recipe = str(SCRIPT.parent / "vllm_configs/nemotron_3.5_super.sh")

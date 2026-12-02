@@ -463,6 +463,63 @@ def test_swe_20261118_agents_inherit_shared_opencode_settings(monkeypatch) -> No
             assert env[key] == value, (benchmark, key)
 
 
+def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("PWD", "/scratch/gym")
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(
+                {
+                    "config_paths": [str(BENCHMARK / "build_container_configs/current_sota_aga.yaml")],
+                    "slurm": {"account": "aga-account", "partition": "aga-batch", "qos": "aga-qos"},
+                    "shared_run_warmup_env_vars": {"MOONCAKE_DEVICE_NAMES": "mlx5_7,mlx5_8"},
+                }
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    assert dict(config.slurm_run) == {"account": "aga-account", "partition": "aga-batch", "qos": "aga-qos"}
+    for stage in (config.warmup, config.run):
+        assert stage.env.MOONCAKE_DEVICE_NAMES == "mlx5_7,mlx5_8"
+        assert stage.env.MC_TE_FILTERS == "mlx5_7,mlx5_8"
+        assert stage.env.UCX_NET_DEVICES == "REPLACE_WITH_AGA_UCX_DEVICES"
+        assert stage.env.LOCAL_RIPGREP_BINARY_PATH == "/scratch/gym/results/rg"
+        assert stage.env.SLURM_COMMENT == ""
+        assert stage.env.MOUNTS == "/scratch:/scratch,/scratch/gym:/scratch/gym,/scratch/gym:/opt/Gym"
+    assert config.warmup.env.MODEL == config.run.env.MODEL
+    assert config.warmup.env.NUM_PREFILL_NODES == config.warmup.env.NUM_DECODE_NODES == 1
+    assert config.run.env.NUM_PREFILL_NODES == config.run.env.NUM_DECODE_NODES == 2
+
+
+def test_sandbox_utils_accepts_cluster_ripgrep_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("LOCAL_RIPGREP_BINARY_PATH", "/scratch/gym/results/rg")
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(
+                {
+                    "config_paths": [
+                        "responses_api_models/vllm_model/configs/vllm_model.yaml",
+                        "benchmarks/swebench/verified/opencode.yaml",
+                        str(BENCHMARK / "sandbox_utils.yaml"),
+                    ],
+                    "policy_model_name": "test-model",
+                    "policy_base_url": "http://policy.test/v1",
+                    "policy_api_key": "fixture-key",
+                    "sandbox": {"opensandbox": {"connection": {"domain": "sandbox.test", "api_key": "fixture-key"}}},
+                }
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    agent = config.swebench_verified_opencode_agent.responses_api_agents.opencode_agent
+    assert agent.local_ripgrep_binary_path == "/scratch/gym/results/rg"
+
+
 @pytest.mark.parametrize("batch, expected_members", [("core", 11), ("swe", 2)])
 def test_recipes_resolve_without_local_pilot_files_or_credentials(
     monkeypatch, batch: str, expected_members: int

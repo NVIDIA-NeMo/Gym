@@ -25,6 +25,12 @@ set -euo pipefail
 # MOONCAKE_EVICTION_HIGH_WATERMARK overrides the RAM eviction threshold (0 to 1):
 # 0.9 without disk offload, 0.7 with it.
 # MOONCAKE_CACHE_TRACE=1 enables hash-removal summaries and master INFO logs.
+# Network defaults below match OCI-HSG. On other clusters, set MOONCAKE_DEVICE_NAMES
+# to comma-separated RDMA device names; both the connector and SSD owner use it.
+# MC_TE_FILTERS defaults to that same list. An explicitly empty list permits
+# Mooncake device discovery. UCX_NET_DEVICES is separate (UCX also accepts device:port
+# entries and "all"). UCX_TLS, UCX_RNDV_SCHEME, UCX_RNDV_THRESH, NCCL_CUMEM_ENABLE,
+# NCCL_MNNVL_ENABLE, NCCL_NVLS_ENABLE, and WITH_NVIDIA_PEERMEM accept overrides too.
 
 # Input arguments and validation
 # PD (default): NUM_PREFILL_NODES=<P> NUM_DECODE_NODES=<D>
@@ -396,19 +402,17 @@ export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=180
 # TODO @bxyu-nvidia: Unfortunately there's an accuracy issue with the rust frontend in vLLM 0.29.0, around 1-2% delta on SWE Verified.
 # export VLLM_USE_RUST_FRONTEND=1
 
-# NIXL uses UCX for cross-node KV transfer. Explicitly enable UCX's CUDA
-# transports and the GB200 InfiniBand interface; otherwise UCX treats VRAM as
-# host memory and NIXL KV-cache registration fails with NIXL_ERR_BACKEND.
-export UCX_TLS=rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc
-export UCX_RNDV_SCHEME=get_zcopy
-export UCX_RNDV_THRESH=0
-# On OCI-HSG, only these NICs are available
-export UCX_NET_DEVICES=mlx5_0,mlx5_1,mlx5_3,mlx5_4
+# NIXL needs CUDA transports for cross-node GPU KV transfer. Preserve explicit
+# cluster overrides instead of forcing the HSG transport/device selection.
+export UCX_TLS="\${UCX_TLS-rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc}"
+export UCX_RNDV_SCHEME="\${UCX_RNDV_SCHEME-get_zcopy}"
+export UCX_RNDV_THRESH="\${UCX_RNDV_THRESH-0}"
+export UCX_NET_DEVICES="\${UCX_NET_DEVICES-mlx5_0,mlx5_1,mlx5_3,mlx5_4}"
 
 # Helpful NCCL env vars to set on modern clusters.
-export NCCL_CUMEM_ENABLE=1
-export NCCL_MNNVL_ENABLE=1
-export NCCL_NVLS_ENABLE=1
+export NCCL_CUMEM_ENABLE="\${NCCL_CUMEM_ENABLE-1}"
+export NCCL_MNNVL_ENABLE="\${NCCL_MNNVL_ENABLE-1}"
+export NCCL_NVLS_ENABLE="\${NCCL_NVLS_ENABLE-1}"
 
 export ENABLE_MOONCAKE=$ENABLE_MOONCAKE
 export MOONCAKE_CACHE_TRACE=$MOONCAKE_CACHE_TRACE
@@ -726,6 +730,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if (( ENABLE_MOONCAKE )); then
+    export MOONCAKE_DEVICE_NAMES="\${MOONCAKE_DEVICE_NAMES-mlx5_0,mlx5_1,mlx5_3,mlx5_4}"
+    # An explicit empty value means discovery, not the HSG fallback. By default,
+    # keep the transfer-engine filter in sync with the connector and owner.
+    export MC_TE_FILTERS="\${MC_TE_FILTERS-\$MOONCAKE_DEVICE_NAMES}"
+    if [[ ! "\$MOONCAKE_DEVICE_NAMES" =~ ^[a-zA-Z0-9_.,-]*$ ]]; then
+        echo "ERROR: MOONCAKE_DEVICE_NAMES must be comma-separated RDMA device names, or empty for discovery." >&2
+        exit 1
+    fi
     export MOONCAKE_CONFIG_PATH="\${MOONCAKE_CONFIG_PATH:-/tmp/mooncake-\$SLURM_JOB_ID/config.json}"
     mkdir -p "\$(dirname "\$MOONCAKE_CONFIG_PATH")"
     cat > "\$MOONCAKE_CONFIG_PATH" <<MOONCAKE_CONFIG
@@ -736,14 +748,10 @@ if (( ENABLE_MOONCAKE )); then
   "global_segment_size": $mooncake_global_segment_size,
   "local_buffer_size": "4GB",
   "protocol": "rdma",
-  "device_name": "mlx5_0,mlx5_1,mlx5_3,mlx5_4",
+  "device_name": "\$MOONCAKE_DEVICE_NAMES",
   "enable_offload": $mooncake_enable_offload
 }
 MOONCAKE_CONFIG
-
-    # @bxyu-nvidia: Specific to OCI-HSG, as with the device_names above. Otherwise we get errors like:
-    # W0924 18:25:48.906106 1830563 worker_pool.cpp:477] Worker: Cannot make connection for endpoint: 10.109.24.46:15741@mlx5_2, pausing peer rail and retrying through an alternate peer RNIC
-    export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_3,mlx5_4
 
     # Use Mooncake and its native dependencies already installed in the image.
     mooncake_manifest=/opt/mooncake-build.env
@@ -754,7 +762,7 @@ MOONCAKE_CONFIG
     python3 -c 'from mooncake.engine import TransferEngine; from mooncake.store import MooncakeDistributedStore'
 
     # @bxyu-nvidia: Need these for mooncake connector on GB200 https://github.com/vllm-project/vllm/blob/main/docs/features/mooncake_connector_usage.md#environment-variables
-    export WITH_NVIDIA_PEERMEM=0
+    export WITH_NVIDIA_PEERMEM="\${WITH_NVIDIA_PEERMEM-0}"
 
     if (( SLURM_PROCID == 0 )); then
         # Removal summaries use LOG(INFO), including without disk offload.
@@ -832,7 +840,7 @@ DISK_CHECK
             --master_server_address="\${nodes[0]}:50051" \\
             --metadata_server=P2PHANDSHAKE \\
             --protocol=rdma \\
-            --device_names=mlx5_0,mlx5_1,mlx5_3,mlx5_4 \\
+            --device_names="\$MOONCAKE_DEVICE_NAMES" \\
             --global_segment_size=$((MOONCAKE_CPU_CACHE_GIB * 1024 * 1024 * 1024)) \\
             --enable_offload=true \\
             --enable_http_server=true \\

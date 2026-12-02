@@ -18,7 +18,8 @@ opencode_agent:
       session_project_config: true
       sandbox_executable_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret (public runtime digest)
-      local_ripgrep_binary_path: /lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg
+      # This is read by the Gym process, so the source must be visible inside its container.
+      local_ripgrep_binary_path: ${oc.env:LOCAL_RIPGREP_BINARY_PATH,/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg}
       ripgrep_upload_concurrency: 1024
       sandbox_ripgrep_sha256: f401154e2393f9002ac77e419f9ee5521c18f4f8cd3e32293972f493ba06fce7  # pragma: allowlist secret (public runtime digest)
       opencode_config:
