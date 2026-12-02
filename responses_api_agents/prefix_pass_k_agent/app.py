@@ -709,7 +709,10 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 "sandbox arms run through its /run"
             )
         if body.sandbox_access is not None:
-            raise AgentSeedRejectedError("prefix_pass_k_agent does not borrow sandboxes in agent sessions")
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent does not support sandbox access: its agent sessions run tools through the "
+                "resources server's grant"
+            )
         accesses = self.effective_tool_accesses(body)
         direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
         if len(direct) != 1 or any(access.required for access in accesses if access not in direct):

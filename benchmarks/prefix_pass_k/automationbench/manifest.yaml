@@ -34,7 +34,7 @@ reward:
   - 0.0
   - 1.0
   higher_is_better: true
-determinism: seeded
+determinism: stochastic
 config_path: ../automationbench.yaml
 dataset_owner: prefix_pass_k_agent_automationbench
 resources_server: automationbench
