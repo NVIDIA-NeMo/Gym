@@ -120,15 +120,39 @@ def _is_compaction_request(request: Any) -> bool:
     return any(marker in text for text in texts if isinstance(text, str) for marker in _COMPACTION_PROMPT_MARKERS)
 
 
-def _is_answered_compaction_request(call: ModelCallRecord) -> bool:
-    """Whether the capture holds the call as an answered request for the summary of a compaction."""
+def _began_compaction_answer(call: ModelCallRecord) -> bool:
+    """Whether the model server began a successful answer to a request for the summary of a compaction.
+
+    The capture holds such a call as a request to the Messages API with a status from 200 to 299.
+    """
     return (
         call.dialect == "messages"
         and call.status_code is not None
         and 200 <= call.status_code < 300
+        and _is_compaction_request(call.request)
+    )
+
+
+def _is_answered_compaction_request(call: ModelCallRecord) -> bool:
+    """Whether the capture holds the call as an answered request for the summary of a compaction."""
+    return (
+        _began_compaction_answer(call)
         and call.error_category is None
         and (call.model_call_id is not None or (call.model_ref is not None and call.response_id is not None))
-        and _is_compaction_request(call.request)
+    )
+
+
+def _compaction_request_used_tokens(call: ModelCallRecord) -> bool:
+    """Whether a request for the summary of a compaction used tokens, as far as the capture can tell.
+
+    An answered request used tokens. A request that was not answered is taken to have used tokens too where the
+    model server began a successful answer, unless the record counts zero input tokens and zero output tokens. Such
+    a record holds the counts that the stream of the answer stated before it ended, or no count where the capture
+    read none, as for a stream that raised or was cancelled. A model server writes zeros for a request that its
+    backend refused before the model ran.
+    """
+    return _is_answered_compaction_request(call) or (
+        _began_compaction_answer(call) and (call.tokens_in, call.tokens_out) != (0, 0)
     )
 
 
@@ -814,7 +838,10 @@ def associate_claude_code_compaction_calls(
     }
 
     def is_unowned_summary_call(index: int, model_refs: list[ModelServerRef]) -> bool:
-        """Whether no reference of the transcript owns the call and its request asks for a summary."""
+        """Whether no reference of the transcript owns the call and the call is an answered request for a summary.
+
+        Where ``model_refs`` names model servers, the call is also a call to one of them.
+        """
         call = calls[index]
         return (
             index not in owned
@@ -942,16 +969,19 @@ def captured_claude_code_usage(
 
     - a completed compaction names no summary call (an attempt that did not complete needs none);
     - a reference of an invocation does not match exactly one captured call;
-    - the capture holds an answered request for a summary that no invocation names and that can be a request of
-      this bundle: it states the session of one of the invocations, or no session;
+    - the capture holds a request for a summary that used tokens, that no invocation names and that can be a
+      request of this bundle: it states the session of one of the invocations, or no session;
     - the invocations name no call;
     - a named call lacks a token count.
 
-    ``associate_claude_code_compaction_calls`` names an unowned request for a summary only where the run has one
-    invocation, that invocation has a compaction and the request states its session. So the third case arises in a
-    run with several invocations, in a run without a compaction, and with a request that states no session. The
-    capture of a rollout holds the calls of every activation, and a request that states the session of another
-    activation is not counted.
+    A request for a summary used tokens where it was answered. A request that was not answered is taken to have
+    used tokens too where the model server began a successful answer, unless its record counts zero tokens
+    (``_compaction_request_used_tokens``). ``associate_claude_code_compaction_calls`` names an unowned request for
+    a summary only where the request was answered, the run has one invocation, that invocation has a compaction and
+    the request states its session. So the third case arises with a request that was not answered, in a run with
+    several invocations, in a run without a compaction, and with a request that states no session. The capture of a
+    rollout holds the calls of every activation, and a request that states the session of another activation is
+    not counted.
     """
     if any(
         isinstance(record, ContextCompactionObservation) and record.outcome == "completed" and not record.model_calls
@@ -981,7 +1011,7 @@ def captured_claude_code_usage(
     invocation_ids = {record.invocation_id for record in bundle.records if isinstance(record, AgentInvocation)}
     if any(
         index not in resolved
-        and _is_answered_compaction_request(call)
+        and _compaction_request_used_tokens(call)
         and ((session := _request_session(call)) is None or session in invocation_ids)
         for index, call in enumerate(calls)
     ):
