@@ -193,6 +193,13 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
     run_after_build: bool = False
     run_only: bool = False
     overwrite_existing: bool = False
+    skip_container_copy: bool = Field(
+        default=False,
+        description=(
+            "Use the existing output image without copying input. Requires overwrite_existing; "
+            "configured build and warmup stages still run."
+        ),
+    )
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -793,7 +800,11 @@ class VLLMBuilder(BaseBuilder):
             raise RuntimeError("Run vLLM preflight checks before generating the build environment")
         return {
             **self._python_env_vars(container_config),
-            "BASE_IMAGE": str(container_config.input_container_fpath),
+            "BASE_IMAGE": str(
+                container_config.output_container_fpath
+                if container_config.skip_container_copy
+                else container_config.input_container_fpath
+            ),
             "VLLM_REPO": self.config.repo,
             "VLLM_BRANCH": self.config.branch,
             "VLLM_HEAD_SHA": self._head_sha,
@@ -1037,7 +1048,11 @@ class MooncakeBuilder(BaseBuilder):
             raise RuntimeError("Run Mooncake preflight checks before generating the build environment")
         return {
             **self._python_env_vars(container_config),
-            "BASE_IMAGE": str(container_config.input_container_fpath),
+            "BASE_IMAGE": str(
+                container_config.output_container_fpath
+                if container_config.skip_container_copy
+                else container_config.input_container_fpath
+            ),
             "MOONCAKE_REPO": self.config.repo,
             "MOONCAKE_BRANCH": self.config.branch,
             "MOONCAKE_HEAD_SHA": self._head_sha,
@@ -1118,7 +1133,7 @@ class BuildContainerHelper(BaseModel):
         if self.config.mooncake is not None:
             builders.append(MooncakeBuilder(config=self.config.mooncake, log_file=self.config.log_file))
 
-        stages = {"Copy container": "Not started"}
+        stages = {"Copy container": "Skipped" if self.config.skip_container_copy else "Not started"}
         stages.update({type(builder).__name__.removesuffix("Builder"): "Not started" for builder in builders})
         if self.config.warmup is not None:
             stages["Warmup"] = "Not started"
@@ -1126,7 +1141,16 @@ class BuildContainerHelper(BaseModel):
         output = self.config.output_container_fpath
         # Reserve the path before entering failure cleanup. Exclusive creation
         # also prevents two default builds from claiming the same output image.
-        if not self.config.overwrite_existing:
+        if self.config.skip_container_copy:
+            if output.is_dir():
+                raise IsADirectoryError(f"Output container path is a directory: {output}")
+            if not output.is_file():
+                raise FileNotFoundError(f"--skip-container-copy requires an existing output container: {output}")
+            if not self.config.overwrite_existing:
+                raise FileExistsError(
+                    f"Output container already exists: {output}. Pass --overwrite-existing to modify it."
+                )
+        elif not self.config.overwrite_existing:
             output.parent.mkdir(parents=True, exist_ok=True)
             try:
                 output.touch(exist_ok=False)
@@ -1145,7 +1169,10 @@ class BuildContainerHelper(BaseModel):
         try:
             await self._run(builders, stages)
         except:
-            await self._clean_on_failure()
+            # Without a copy, the image belongs to the caller. It may contain
+            # completed stages, so leave it available for inspection or retry.
+            if not self.config.skip_container_copy:
+                await self._clean_on_failure()
             raise
 
         # Installation has succeeded. Warmup writes to a temporary image and
@@ -1165,9 +1192,12 @@ class BuildContainerHelper(BaseModel):
         self.config.log_file.unlink(missing_ok=True)
         self.config.output_container_fpath.parent.mkdir(parents=True, exist_ok=True)
 
-        with _timed_stage("Copy container", stages):
-            shutil.copy(self.config.input_container_fpath, self.config.output_container_fpath)
-        print("Copied input container fpath to output (not finished, just starting)")
+        if self.config.skip_container_copy:
+            print(f"Skipping container copy; using existing output container: {self.config.output_container_fpath}")
+        else:
+            with _timed_stage("Copy container", stages):
+                shutil.copy(self.config.input_container_fpath, self.config.output_container_fpath)
+            print("Copied input container fpath to output (not finished, just starting)")
 
         for builder in builders:
             with _timed_stage(type(builder).__name__.removesuffix("Builder"), stages):

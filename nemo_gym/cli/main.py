@@ -1259,6 +1259,11 @@ COMMANDS = {
             _bool_flag(
                 "overwrite-existing", "overwrite_existing", "Allow the build to replace an existing output image."
             ),
+            _bool_flag(
+                "skip-container-copy",
+                "skip_container_copy",
+                "Use the existing output image without copying input; requires --overwrite-existing.",
+            ),
         ),
     ),
     "list benchmarks": Command(
