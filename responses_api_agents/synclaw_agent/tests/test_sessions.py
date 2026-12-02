@@ -12,6 +12,7 @@ from synclaw.rollout.prompts import PROMPT_FINGERPRINT
 from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
+from resources_servers.synclaw.task_data import dataset_row
 from responses_api_agents.synclaw_agent.tests.test_app import (
     _MESSAGE_ITEM,
     _make_agent,
@@ -130,3 +131,17 @@ def test_session_turn_with_its_own_input_is_refused(monkeypatch: MonkeyPatch) ->
     assert response.status_code == 422
     assert "builds the task's prompt" in response.json()["detail"]
     rollout.assert_not_called()
+
+
+def test_a_converted_task_seeds_a_session() -> None:
+    task = {"dataset": "chembl", "canonical_target_smiles": "CCO", "available_tools": ["submit_pathway"]}
+    task |= {name: value for name, value in _CONTEXT.items()}
+    row = dataset_row(task, agent_name="synclaw_agent")
+    assert row["responses_create_params"] == {"input": []}
+    assert row["agent_ref"] == {"type": "responses_api_agents", "name": "synclaw_agent"}
+    # The Resources Server's copy keeps every task field; the agent gets only the ones it reads.
+    assert row["target_smiles"] == "CCO" and row["dataset"] == "chembl"
+    agent, _ = _make_agent()
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/agent_sessions", json=_seed(context=row["agent_context"]["agent"]["values"]))
+    assert response.status_code == 200, response.text

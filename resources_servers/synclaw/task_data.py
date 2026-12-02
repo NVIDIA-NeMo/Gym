@@ -101,8 +101,17 @@ class SynClawAgentContext(BaseModel):
     budget_feedback: bool | None = Field(None, strict=True)
 
 
-def with_agent_context(row: dict[str, Any]) -> dict[str, Any]:
-    """``row`` with the ``agent_context`` its agent session needs, copied from the row's own task fields."""
-    values = {name: row[name] for name in SynClawAgentContext.model_fields if row.get(name) is not None}
+def dataset_row(task: dict[str, Any], *, agent_name: str) -> dict[str, Any]:
+    """The Gym dataset row for one task from ``synclaw make-taskset``, routed to the agent ``agent_name``.
+
+    The row keeps the task's fields for the Resources Server and copies the ones the agent reads into its
+    ``agent_context``. The agent builds the prompt, so the row's model input stays empty.
+    """
+    values = {name: task[name] for name in SynClawAgentContext.model_fields if task.get(name) is not None}
     SynClawAgentContext.model_validate(values)
-    return {**row, "agent_context": {"agent": {"values": values}}}
+    return {
+        **task,
+        "responses_create_params": {"input": []},
+        "agent_ref": {"type": "responses_api_agents", "name": agent_name},
+        "agent_context": {"agent": {"values": values}},
+    }

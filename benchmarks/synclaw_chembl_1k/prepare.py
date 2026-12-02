@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from resources_servers.synclaw.prepare_db import clone_pinned_synclaw, synclaw, uv_run
-from resources_servers.synclaw.task_data import with_agent_context
+from resources_servers.synclaw.task_data import dataset_row
 
 
 BENCHMARK_DIR = Path(__file__).parent
@@ -61,9 +61,7 @@ def prepare() -> Path:
         row["source_file"] = SOURCE_NAME
         if row["target_smiles"] in originals:
             row["original_target_smiles"] = originals[row["target_smiles"]]
-        row["responses_create_params"] = {"input": []}
-        row["agent_ref"] = {"type": "responses_api_agents", "name": AGENT_NAME}
-    rows = [with_agent_context(row) for row in rows]
+    rows = [dataset_row(row, agent_name=AGENT_NAME) for row in rows]
 
     OUTPUT_FPATH.parent.mkdir(parents=True, exist_ok=True)
     with OUTPUT_FPATH.open("w") as handle:

@@ -166,11 +166,11 @@ Each input row provides the task the agent seeds its session with:
 - `agent_context`: the task fields the agent reads (`SynClawAgentContext` in
   `resources_servers/synclaw/task_data.py`), copied from the row's own fields
 
-See the *Task sets* section of the main `README.md` in the
-[BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository for generating input data.
-Rows from `synclaw make-taskset` carry no `agent_context`; add it with
-`resources_servers.synclaw.task_data.with_agent_context(row)`, as
-`benchmarks/synclaw_chembl_1k/prepare.py` does.
+To use your own targets, generate a task set with `synclaw make-taskset` (see the *Task sets* section of the
+main `README.md` in the [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository), then convert
+each task with `resources_servers.synclaw.task_data.dataset_row(task, agent_name="synclaw_agent")`, as
+`benchmarks/synclaw_chembl_1k/prepare.py` does. It adds the Gym fields: an empty `responses_create_params`,
+`agent_ref` and `agent_context`.
 
 ## Sessions
 
