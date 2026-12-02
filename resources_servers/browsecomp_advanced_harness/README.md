@@ -142,7 +142,9 @@ shard file pairs under `<root>/pack/`, on the same filesystem as the cache. Read
 pack only when the flat file does not exist. Writes still go to flat files.
 
 The server turns the pack on at startup when `<root>/pack/MANIFEST.json` exists, so restart running servers after
-`finalize`. If the manifest names a missing or wrong-size shard file, the server does not start. The startup line
+`finalize`. If the manifest names a missing or wrong-size shard file, the server does not start. The server keeps two
+files open for each shard it reads, so a full pack needs 2 x 512 + 256 open files. At startup it raises the soft
+`ulimit -n` to fit, up to the hard limit, and does not start when the hard limit is too low. The startup line
 shows `pack=<generation>`, and the `[cache]` line adds pack hits and pack errors. Run the tool from the Gym root with
 this server's venv:
 

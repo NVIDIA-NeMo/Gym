@@ -65,11 +65,15 @@ into a rollout.
 """
 
 import json
+import logging
 import os
+import resource
 import struct
 import threading
 import zlib
 
+
+LOG = logging.getLogger(__name__)
 
 PACK_DIR = "pack"
 MANIFEST = "MANIFEST.json"
@@ -347,13 +351,55 @@ def load_manifest(root):
     return manifest
 
 
+# Open files a serving process needs beyond the pack's own: its sockets, logs and the flat-cache files it reads.
+FD_HEADROOM = 256
+
+
+def ensure_fd_headroom(n_shards, pack_root):
+    """Fit RLIMIT_NOFILE to the pack, or raise PackManifestError.
+
+    A reader keeps both files of every shard it has read open until close(), so a full pack needs 2 per listed shard,
+    plus FD_HEADROOM. Past the limit a shard cannot open and its entries become misses, each one a possible paid
+    provider call. So raise the soft limit up to the hard limit when it is lower, and refuse when even the hard limit
+    is too low.
+    """
+    need = 2 * n_shards + FD_HEADROOM
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= need:
+        return
+    target = need if hard == resource.RLIM_INFINITY else min(hard, max(need, soft))
+    error = None
+    if target >= need:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError) as e:
+            error = e
+        else:
+            LOG.warning(
+                "search cache pack %s: raised the open-file soft limit from %d to %d (%d shards x 2 + %d)",
+                pack_root,
+                soft,
+                target,
+                n_shards,
+                FD_HEADROOM,
+            )
+            return
+    raise PackManifestError(
+        f"search cache pack {pack_root} needs {need} open files ({n_shards} shards x 2 + {FD_HEADROOM}), but the "
+        f"open-file limit is soft {soft}, hard {hard}"
+        + (f" and raising the soft limit failed: {error!r}" if error is not None else "")
+        + f". Start the server with a higher limit, for example `ulimit -n {need}`."
+    )
+
+
 def open_pack(root):
     """PackReader for <root>/pack, or None when the pack is not turned on.
 
     The pack is on iff <root>/pack/MANIFEST.json exists. When it does, every
     shard it lists must have its .idx and .dat at the recorded sizes, else
     PackManifestError: a missing shard would otherwise be silent misses, each
-    one a paid provider call.
+    one a paid provider call. For the same reason the process's open-file
+    limit must fit two files per listed shard (ensure_fd_headroom).
     """
     manifest = load_manifest(root)
     if manifest is None:
@@ -378,4 +424,5 @@ def open_pack(root):
             f"MANIFEST.json: {len(problems)} problem(s): {shown}. Restore the shard files, or run "
             f"build_cache_pack.py unpack and then move MANIFEST.json aside to serve from the flat files alone."
         )
+    ensure_fd_headroom(len(shards), pack_root)
     return PackReader(pack_root, shards=shards.keys(), generation=manifest.get("generation"))

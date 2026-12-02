@@ -82,6 +82,26 @@ COMPRESSIBLE = [
 LARGE = [{"title": "huge", "url": "https://x.com/huge", "raw_content": "z" * (scp.STORE_RAW_MIN + (1 << 20))}]
 
 
+@pytest.fixture(autouse=True)
+def fd_limits(monkeypatch):
+    """A fake RLIMIT_NOFILE for every test here, so no test changes the process's real limit. Other kinds pass through."""
+    limits = {"soft": 1 << 20, "hard": 1 << 20, "set": []}
+    real_get, real_set = scp.resource.getrlimit, scp.resource.setrlimit
+
+    def getrlimit(kind):
+        return (limits["soft"], limits["hard"]) if kind == scp.resource.RLIMIT_NOFILE else real_get(kind)
+
+    def setrlimit(kind, value):
+        if kind != scp.resource.RLIMIT_NOFILE:
+            return real_set(kind, value)
+        limits["set"].append(tuple(value))
+        limits["soft"] = value[0]
+
+    monkeypatch.setattr(scp.resource, "getrlimit", getrlimit)
+    monkeypatch.setattr(scp.resource, "setrlimit", setrlimit)
+    return limits
+
+
 @pytest.fixture
 def stage(tmp_path):
     return str(tmp_path / "stage")
@@ -260,6 +280,53 @@ class TestPackClose:
             cache.close()  # idempotent
             assert cache.get_search("small query") is None  # a closed cache no longer reads the pack
         assert len(os.listdir("/proc/self/fd")) == baseline
+
+
+class TestOpenFileLimit:
+    """A full pack lists 512 shards and keeps 2 files open per shard read, plus FD_HEADROOM for everything else."""
+
+    NEED = 2 * 512 + scp.FD_HEADROOM
+
+    def test_a_low_soft_limit_is_raised_to_fit_the_pack(self, packed_root, fd_limits, caplog) -> None:
+        fd_limits.update(soft=64, hard=100_000)
+        with caplog.at_level("WARNING", logger=scp.__name__):
+            reader = scp.open_pack(packed_root)
+        assert reader is not None
+        reader.close()
+        assert fd_limits["set"] == [(self.NEED, 100_000)]
+        assert f"raised the open-file soft limit from 64 to {self.NEED}" in caplog.text
+
+    def test_a_hard_limit_below_the_need_refuses_the_pack(self, packed_root, fd_limits) -> None:
+        fd_limits.update(soft=64, hard=1000)
+        with pytest.raises(
+            scp.PackManifestError, match=rf"needs {self.NEED} open files .*soft 64, hard 1000.*ulimit -n"
+        ):
+            scp.open_pack(packed_root)
+        with pytest.raises(scp.PackManifestError):
+            SearchCache(packed_root)  # so a server refuses to start
+        assert fd_limits["set"] == []
+
+    def test_a_pack_listing_fewer_shards_needs_fewer_files(self, packed_root, fd_limits) -> None:
+        fd_limits.update(soft=300, hard=300)
+        with pytest.raises(scp.PackManifestError):
+            scp.open_pack(packed_root)
+        path = os.path.join(scp.pack_root_of(packed_root), scp.MANIFEST)
+        manifest = json.load(open(path))
+        manifest["shards"] = dict(sorted(manifest["shards"].items())[:2])
+        with open(path, "w") as f:
+            json.dump(manifest, f)
+        reader = scp.open_pack(packed_root)  # 2 x 2 + FD_HEADROOM fits in 300
+        assert reader is not None
+        reader.close()
+        assert fd_limits["set"] == []
+
+    def test_an_unlimited_limit_is_enough(self, packed_root, fd_limits) -> None:
+        fd_limits.update(soft=scp.resource.RLIM_INFINITY, hard=scp.resource.RLIM_INFINITY)
+        scp.open_pack(packed_root).close()
+        assert fd_limits["set"] == []
+        fd_limits.update(soft=64)
+        scp.open_pack(packed_root).close()
+        assert fd_limits["set"] == [(self.NEED, scp.resource.RLIM_INFINITY)]
 
 
 class TestPackWithCacheFeatures:
