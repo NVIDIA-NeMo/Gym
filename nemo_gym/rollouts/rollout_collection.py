@@ -270,7 +270,7 @@ from nemo_gym.models.token_capture.delivery import (
 from nemo_gym.models.token_capture.protocols import installed_token_source
 from nemo_gym.models.token_capture.store import TokenCaptureStore
 from nemo_gym.rollouts.health.timeouts import ELAPSED_S_KEY, classify_timeout, export_run_health_timeouts
-from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, row_media_from_config
+from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, link_row_media, row_media_from_config
 
 
 logger = logging.getLogger(__name__)
@@ -7199,6 +7199,8 @@ class RolloutAggregationHelper(BaseModel):
         run_ids: set[str] = set()
         # Each shard's size and SHA-256 as read, for the merged file's shard list to name.
         shard_digests: Dict[str, Tuple[int, str]] = {}
+        # Rows that reference row media, with the directory of the file they were read from.
+        media_rows: list[tuple[dict[str, Any], Path]] = []
         for shard_path in input_paths:
             shard = Path(shard_path)
             history = RolloutStore.read(
@@ -7216,6 +7218,7 @@ class RolloutAggregationHelper(BaseModel):
                     row | {RUN_ID_KEY: history.manifest.run_id} for row in history.selected("success")
                 ]
                 results.extend(selected)
+                media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
                 with open(shard_path, "rb") as f:
                     sha256 = hashlib.file_digest(f, "sha256").hexdigest()
                     shard_digests[shard_path] = (f.tell(), sha256)
@@ -7233,6 +7236,8 @@ class RolloutAggregationHelper(BaseModel):
                     keys.add((result.get(TASK_INDEX_KEY_NAME), result.get(ROLLOUT_INDEX_KEY_NAME)))
                     results.append(result)
                     legacy_results.append(result)
+                    if NG_ROW_MEDIA_KEY in result:
+                        media_rows.append((result, shard.parent))
                 shard_digests[shard_path] = (f.tell(), digest.hexdigest())
         print(f"Loaded {len(results)} rollout record(s) from {len(input_paths)} shard(s)")
 
@@ -7276,6 +7281,10 @@ class RolloutAggregationHelper(BaseModel):
             # the shards. Their list names what was read from them and the merged contents, and is written before
             # those take their place. A symlinked output keeps its link, and the merged rows replace its target.
             merged_fpath = output_fpath.resolve()
+            # A row that keeps its media beside its shard (row_media: reference without a capture dir) names it
+            # relative to the shard's directory, so its blobs are linked beside the merged file before it names them.
+            for row, shard_dir in media_rows:
+                link_row_media(row, shard_dir, merged_fpath.parent)
             # Replacing a merged file keeps its mode, as writing through it did.
             prior_mode = merged_fpath.stat().st_mode & 0o7777 if merged_fpath.exists() else None
             # Created anew under a name no one can guess, and owner-only while it takes an existing output's rows,

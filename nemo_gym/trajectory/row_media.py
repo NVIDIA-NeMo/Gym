@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -370,6 +371,79 @@ def require_inline_media(record: Any, *, reader: str, prefixes: Iterable[str] = 
             f"{reader} needs images inline, but this row stores {len(paths)} by reference (row_media: reference), "
             f"for example at {paths[0]!r}. Restore them first with nemo_gym.trajectory.restore_row_media."
         )
+
+
+def row_media_stand_ins(record: dict[str, Any], prefixes: Iterable[str] = ROW_MEDIA_KEYS) -> dict[str, Any]:
+    """The row with ``sha256:<digest>`` in each referenced place under ``prefixes`` instead of null, reading no blob.
+
+    For readers that compare media but never read it, such as the rollout health checks: two different images stay
+    different and two copies of one image stay equal, as they are with the media inline. Only the containers on a
+    replaced path are copied, so the caller's row is unchanged. A row without a valid ``ng_row_media`` is returned as
+    it is, and an entry that names no placeholder is skipped.
+    """
+    try:
+        references = row_media_references(record)
+    except RowMediaUnavailable:
+        return record
+    keys = set(prefixes)
+    entries = [(path, digest) for path, digest in references.blobs if path[0] in keys] if references else []
+    view = dict(record) if entries else record
+    copied = {id(view)}
+    for path, digest in entries:
+        if not _is_placeholder(view, path):
+            continue
+        target: Any = view
+        for step in path[:-1]:
+            child = target[step]
+            if id(child) not in copied:
+                child = child.copy()
+                target[step] = child
+                copied.add(id(child))
+            target = child
+        target[path[-1]] = f"sha256:{digest}"
+    return view
+
+
+def link_row_media(record: Any, source_dir: Path, destination_dir: Path) -> int:
+    """Make the blobs a row keeps beside its rollouts file available beside a copy of the row in ``destination_dir``.
+
+    A row with ``root: rollouts_dir`` names its blob directory relative to the directory of the rollouts file it is
+    in. A step that writes such a row unchanged into a rollouts file in another directory (merging shards, seeding a
+    recovery's output) calls this first: each blob is hard-linked, or copied where a link cannot be made, to the same
+    relative place under ``destination_dir``, durably, so the copy restores without its images being read into the
+    row. Returns how many blobs were added. A row with inline media or media in the capture dir, or one copied within
+    its own directory, needs nothing. A blob missing at the source is skipped with a warning: the copy is then as
+    restorable as the row it copies.
+    """
+    references = row_media_references(record)
+    if references is None or references.root != ROLLOUTS_ROOT:
+        return 0
+    source, target = Path(source_dir) / references.dir, Path(destination_dir) / references.dir
+    if source.resolve() == target.resolve():
+        return 0
+    added = 0
+    for digest in dict.fromkeys(digest for _, digest in references.blobs):
+        if (target / digest).exists():
+            continue
+        if not target.is_dir():
+            # The row's first blob here: create its directory durably, as ``write_blob`` does.
+            target.mkdir(parents=True, exist_ok=True)
+            fsync_directory(target.parent.parent)
+            fsync_directory(target.parent)
+        try:
+            os.link(source / digest, target / digest)
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            logger.warning("Row media blob %s is missing; its copy in %s cannot restore it", source / digest, target)
+            continue
+        except OSError:
+            # Another file system, or one without hard links: write a copy, atomically.
+            write_blob(target, digest, (source / digest).read_bytes().decode("utf-8"))
+        added += 1
+    if added:
+        fsync_directory(target)
+    return added
 
 
 def row_media_dirs(rollouts_fpath: Path) -> tuple[list[Path], Path]:

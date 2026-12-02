@@ -11213,6 +11213,95 @@ class TestRolloutAggregationHelper:
         assert metrics_fpath == tmp_path / "rollouts_aggregate_metrics.json"
         assert metrics_fpath.exists()
 
+    async def test_merged_rows_keep_the_media_they_reference_beside_their_shards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A row that keeps its media beside its shard (``row_media: reference`` without a capture dir) names it
+        relative to the shard's directory. Merged into a file in another directory, it still restores and exports to
+        ATIF; the shards are unchanged."""
+        from nemo_gym.trajectory.atif_export import ExportAtifConfig, export_rollouts_to_atif
+        from nemo_gym.trajectory.row_media import (
+            reference_row_media,
+            restore_row_media,
+            rollouts_media_location,
+            row_media_dirs,
+        )
+        from tests.unit_tests.trajectory.test_atif_export import _canonical_rollout
+
+        def inline_row(task: int) -> dict:
+            row = _canonical_rollout(task_index=task, rollout_index=0)
+            row["_ng_rollout_id"] = f"{task}-0"
+            screenshot = {"type": "input_image", "image_url": "data:image/png;base64," + "QUJDRA"[task] * 4000}
+            row["ng_agent_observations"] = {"source": "test", "records": [{"conversation": [screenshot]}]}
+            return row
+
+        # Shards in two other directories, one of them with two stems, and one beside the merged file.
+        out = tmp_path / "out"
+        shards = [
+            tmp_path / "a" / "rollouts-chunk0.jsonl",
+            tmp_path / "b" / "run-1.jsonl",
+            tmp_path / "b" / "run-2.jsonl",
+        ]
+        shards.append(out / "shard-3.jsonl")
+        inline = [inline_row(task) for task in range(len(shards))]
+        for task, shard in enumerate(shards):
+            shard.parent.mkdir(exist_ok=True)
+            row = deepcopy(inline[task])
+            assert reference_row_media(row, rollouts_media_location(shard, f"{task}-0")).references == 1
+            shard.write_bytes(orjson.dumps(row) + b"\n")
+        # And a managed run's shard, read through its store.
+        from nemo_gym.rollouts.rollout_recovery import RunManifest
+        from nemo_gym.rollouts.rollout_store import RolloutStore
+
+        managed, task = tmp_path / "c" / "rollouts.jsonl", len(shards)
+        managed.parent.mkdir()
+        rows = [{TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: inline[0]["agent_ref"]}]
+        (managed.parent / "source.jsonl").write_bytes(orjson.dumps(rows[0]) + b"\n")
+        agents = {"simple_agent": {"responses_api_agents": {}}}
+        with RolloutStore.start_or_resume(
+            managed,
+            lambda: (rows, RunManifest.create(managed.parent / "source.jsonl", rows, {}, agents)),
+            resume=False,
+        ) as store:
+            (pending,) = store.pending()
+            store.record_dispatch(pending)
+            row = pending | inline_row(task)
+            inline.append(deepcopy(row))
+            assert reference_row_media(row, rollouts_media_location(managed, f"{task}-0")).references == 1
+            store.record_outcome(row)
+        shards.append(managed)
+        saved = {shard: shard.read_bytes() for shard in shards}
+
+        async def no_metrics(self, results, rows, output_fpath, **kwargs):
+            metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
+            metrics_fpath.write_text("[]")
+            return metrics_fpath
+
+        monkeypatch.setattr(RolloutCollectionHelper, "_call_aggregate_metrics", no_metrics)
+        merged = out / "merged.jsonl"
+        await RolloutAggregationHelper().run_from_config(
+            RolloutAggregationConfig(
+                input_glob=",".join(str(shard) for shard in shards), output_jsonl_fpath=str(merged), merge_shards=True
+            )
+        )
+
+        assert {shard: shard.read_bytes() for shard in shards} == saved
+        capture_dirs, rollouts_dir = row_media_dirs(merged)
+        rows = [orjson.loads(line) for line in merged.read_bytes().splitlines()]
+        assert [restore_row_media(row, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir) for row in rows] == inline
+        reference = tmp_path / "inline" / "rollouts.jsonl"
+        reference.parent.mkdir()
+        reference.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in inline))
+        for source, atif in ((merged, tmp_path / "merged-atif"), (reference, tmp_path / "inline-atif")):
+            export_rollouts_to_atif(
+                ExportAtifConfig(rollouts_jsonl_fpath=source, output_dirpath=atif, session_id="s", agent_version="1")
+            )
+        # One trajectory per rollout, beside a manifest that names each file's source.
+        exported = sorted(path.name for path in (tmp_path / "inline-atif").glob("*-0.json"))
+        assert len(exported) == len(shards)
+        for name in exported:
+            assert (tmp_path / "merged-atif" / name).read_bytes() == (tmp_path / "inline-atif" / name).read_bytes()
+
     async def test_run_from_config_no_matches_raises(self, tmp_path: Path) -> None:
         cfg = RolloutAggregationConfig(
             input_glob=str(tmp_path / "nothing-matches-*.jsonl"),
