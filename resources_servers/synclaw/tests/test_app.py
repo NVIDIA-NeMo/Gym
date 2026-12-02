@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from synclaw.core import db
-from synclaw.rollout.policy import RolloutPolicyConfig
 
 from nemo_gym.client import ServerClient
 from nemo_gym.verification import exercise_verifier_fixture
@@ -20,7 +19,6 @@ from resources_servers.synclaw.app import _run_tool_in_worker as run_tool_in_wor
 from resources_servers.synclaw.schema import (
     SYNCLAW_SUBMISSION_KEY,
     SynClawResourcesServerConfig,
-    SynClawSeedSessionRequest,
     SynClawVerifyRequest,
 )
 
@@ -210,30 +208,6 @@ class TestVerify:
         result = await server.verify(request)
         assert result.exact_reconstruction is expected_exact
         assert result.reward == pytest.approx(1.0 if expected_exact else 0.5 * result.similarity * accepted)
-
-
-class TestSeedSession:
-    @pytest.mark.parametrize("enabled,context_limit", [(True, 8192), (True, None), (False, 8192)])
-    async def test_announces_only_known_limits(self, tmp_path, enabled, context_limit):
-        server = _make_server(tmp_path)
-        result = await server.seed_session(
-            MagicMock(),
-            SynClawSeedSessionRequest(
-                system_prompt="You are a chemist.",
-                question="Synthesize ethanol.",
-                config=RolloutPolicyConfig(
-                    max_tool_calls=150,
-                    max_turns=8,
-                    max_tokens=2048,
-                    max_model_len=context_limit,
-                    budget_feedback=enabled,
-                ),
-            ),
-        )
-        system = result.input[0].content
-        assert "150 total tool calls or 8 assistant turns" in system
-        assert "Each response is capped at 2048 output tokens" in system
-        assert ("context-window budget is 8192 tokens" in system) is (context_limit is not None)
 
 
 class TestCallTool:

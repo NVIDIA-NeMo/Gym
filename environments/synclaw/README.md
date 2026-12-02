@@ -115,9 +115,10 @@ For a single replica or an already balanced endpoint, point `policy_base_url`
 directly at that endpoint instead.
 
 Keep the model's sampling, tool parser, and context limit configured for your deployment.
-The agent announces pinned BioNeMo-SynClaw's context limit to the model for budget feedback, and
-rollouts fail if the endpoint's `/v1/models` reports a different one. To serve another limit,
-set the agent's `max_model_len` to match it, or to `null` to turn context feedback off.
+Each task sets its own budgets (turns, tool calls, output tokens and context limit), and its prompt states
+them; the agent has no budget settings of its own. A task's session is refused if the endpoint's
+`/v1/models` reports a smaller context than the task states, so serve at least the largest context limit
+in your task set. To use a smaller limit, build the task set with it (see [Collecting rollouts](#collecting-rollouts)).
 Match `++num_samples_in_parallel` (or `gym eval run --concurrency`)
 to how many rollout histories your replicas can keep cached.
 
@@ -158,31 +159,33 @@ gym eval run --no-serve \
 `data/example.jsonl` contains five ChEMBL-1000 example tasks. The corresponding model
 responses, tool calls and verification scores are in `data/example_rollouts.jsonl`.
 
-Each input row provides the task the agent seeds its session with:
-- `question`: task instructions describing the target molecule and available tools
-- `system_prompt`: system prompt for the agent
+Each input row provides:
+- `responses_create_params.input`: the prompt, a system message that states the task's budgets and a user
+  message naming the target
+- `question` and `system_prompt`: the task text the prompt is built from
+- `max_turns`, `max_tool_calls`, `max_model_len` and `max_tokens`: the task's budgets; `inf` lifts a limit and
+  leaves it out of the prompt (an unstated context is enforced at the endpoint's limit)
 - `available_tools`: tools exposed to the model for this task
 - `target_smiles`: the target molecule the submitted pathway is scored against
 - `agent_context`: the task fields the agent reads (`SynClawAgentContext` in
   `resources_servers/synclaw/task_data.py`), copied from the row's own fields
 
 To use your own targets, generate a task set with `synclaw make-taskset` (see the *Task sets* section of the
-main `README.md` in the [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository), then convert
-each task with `resources_servers.synclaw.task_data.dataset_row(task, agent_name="synclaw_agent")`, as
-`benchmarks/synclaw_chembl_1k/prepare.py` does. It adds the Gym fields: an empty `responses_create_params`,
-`agent_ref` and `agent_context`.
+main `README.md` in the [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository); its
+`--budget-set` option sets the tasks' budgets. Then convert each task with
+`resources_servers.synclaw.dataset.dataset_row(task, agent_name="synclaw_agent")` in the Resources Server's
+environment, as `benchmarks/synclaw_chembl_1k/prepare.py` does. It gives a budget the task leaves unset
+BioNeMo-SynClaw's default, renders the prompt, and adds `agent_ref` and `agent_context`.
 
 ## Sessions
 
 The `single_agent_turn_legacy` Environment Server runs each episode. It opens an episode session on the Resources
 Server, seeds an agent session with the row's `agent_context` and a direct HTTP grant to the Resources Server's
 tools, and invokes the agent once. Then it closes the agent session, verifies, and closes the episode session.
-The agent builds the prompt from `agent_context` with its rollout policy, so the row's
-`responses_create_params.input` stays empty. The Resources Server holds no state per episode session: each tool
-call carries the target, and `/verify` reads the submission from the response.
-
-The agent's own `/run` and the Resources Server's prompt-building `/seed_session` still work, for callers that run
-the agent without an Environment Server.
+The agent sends the row's prompt to the model and enforces the budgets in `agent_context`; it refuses a row whose
+prompt does not state those budgets, so the recorded prompt is always the one the model saw. The Resources Server
+holds no state per episode session: each tool call carries the target, and `/verify` reads the submission from the
+response.
 
 # Verification Logic
 

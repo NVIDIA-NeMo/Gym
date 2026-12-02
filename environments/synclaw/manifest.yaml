@@ -34,5 +34,5 @@ datasets:
   jsonl_fpath: environments/synclaw/data/example.jsonl
   num_repeats: 1
 model_server: policy_model
-prompt_source: agent
+prompt_source: prepared
 lifecycle: active

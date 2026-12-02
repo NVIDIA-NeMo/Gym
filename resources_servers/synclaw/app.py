@@ -11,31 +11,22 @@ from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import FastAPI, Request
-from pydantic import BeforeValidator, PrivateAttr
+from fastapi import FastAPI
+from pydantic import PrivateAttr
 from synclaw.core.db import preload_building_block_search, session, stage_prepared_search_database
 from synclaw.rollout.loop import call_local_tool
 from synclaw.rollout.policy import submission_identical_to_target, submission_similarity_to_target
-from synclaw.rollout.prompts import build_initial_messages
 from synclaw.tools.synthesis import SynthesisTools
 
-from nemo_gym.core import NeMoGymEasyInputMessage
 from nemo_gym.server_runtime import (
-    ResourcesCloseSessionRequest,
-    ResourcesCloseSessionResponse,
-    ResourcesSeedSessionRequest,
-    ResourcesSeedSessionResponse,
     SimpleResourcesServer,
-    reject_partial_typed_seed,
 )
 from nemo_gym.verification import VerifierFixture
 from resources_servers.synclaw.schema import (
     SYNCLAW_SUBMISSION_KEY,
     SynClawResourcesServerConfig,
-    SynClawSeedSessionRequest,
-    SynClawSeedSessionResponse,
     SynClawVerifyRequest,
     SynClawVerifyResponse,
 )
@@ -155,30 +146,6 @@ class SynClawResourcesServer(SynClawVerifier, SimpleResourcesServer):
         app = super().setup_webserver()
         app.post("/{path}")(self.call_tool)
         return app
-
-    async def seed_session(
-        self,
-        request: Request,
-        body: ResourcesSeedSessionRequest
-        | Annotated[SynClawSeedSessionRequest, BeforeValidator(reject_partial_typed_seed)],
-    ) -> ResourcesSeedSessionResponse | SynClawSeedSessionResponse:
-        """Open an episode session, or build the prompt for the agent's own ``/run``.
-
-        An episode session holds no state: each tool call and ``/verify`` carries the task fields it reads, and the
-        agent session builds the prompt from its ``agent_context``.
-        """
-        if isinstance(body, ResourcesSeedSessionRequest):
-            return await super().seed_session(body, request=request)
-        messages = build_initial_messages(
-            task={"system_prompt": body.system_prompt, "question": body.question},
-            config=body.config,
-        )
-        response_input = [NeMoGymEasyInputMessage.model_validate(message) for message in messages]
-        return SynClawSeedSessionResponse(input=response_input)
-
-    async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
-        """Close an episode session. It holds nothing, so there is nothing to release beyond the base's close."""
-        return await super().close_resources_session(body)
 
     async def call_tool(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         extra = body.pop("extra_tool_call_arguments", None) or {}

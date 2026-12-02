@@ -11,25 +11,21 @@ from synclaw.rollout.prompts import PROMPT_FINGERPRINT
 
 from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
-from resources_servers.synclaw.task_data import dataset_row
+from resources_servers.synclaw.dataset import dataset_row
 from responses_api_agents.synclaw_agent.tests.test_app import (
     _MESSAGE_ITEM,
     _make_agent,
     _make_rollout_result,
     _mock_response,
     _prepared_call,
+    _prompt,
+    _task,
 )
 
 
-_CONTEXT = {
-    "task_id": "task-1",
-    "target_smiles": "CCO",
-    "system_prompt": "You are a chemist.",
-    "question": "Synthesize ethanol.",
-    "prompt_fingerprint": PROMPT_FINGERPRINT,
-    "max_turns": 8,
-}
+_CONTEXT = _task(prompt_fingerprint=PROMPT_FINGERPRINT, max_turns=8)
 _EPISODE = EpisodeId(rollout_id="0-0")
 _GRANT = DirectHTTPToolAccess(
     name="synclaw_resources_server.direct_http",
@@ -74,16 +70,19 @@ def test_session_turn_builds_the_prompt_and_reaches_tools_through_the_grant(monk
 
     with TestClient(agent.setup_webserver()) as client:
         assert client.post("/v1/agent_sessions", json=_seed()).status_code == 200
-        turn = client.post("/ng-rollout/0-0/v1/responses", json={"input": [], "reasoning": {"effort": "low"}})
+        turn = client.post(
+            "/ng-rollout/0-0/v1/responses", json={"input": _prompt(_CONTEXT), "reasoning": {"effort": "low"}}
+        )
         closed = client.post("/v1/agent_sessions/close", json=_close())
 
     assert turn.status_code == 200, turn.text
     # The trajectory goes out with the close, not inside the response the Resources Server verifies.
     assert "_ng_trajectory" not in turn.json()
     assert turn.json()["synclaw_submission"] == {"similarity_to_target": 0.4}
-    # The agent built the prompt the Resources Server's seed used to build, with the task's own budget.
-    assert [item["role"] for item in seen["prompt"]] == ["system", "user"]
-    assert seen["prompt"][1]["content"] == "Synthesize ethanol."
+    # The model gets the row's prompt, which states the task's own budgets, and the rollout enforces them.
+    assert [(item["role"], item["content"]) for item in seen["prompt"]] == [
+        (item["role"], item["content"]) for item in _prompt(_CONTEXT)
+    ]
     assert "8 assistant turns" in seen["prompt"][0]["content"]
     assert seen["config"].max_turns == 8
     assert (seen["task"].task_id, seen["task"].target_smiles) == ("task-1", "CCO")
@@ -121,7 +120,21 @@ def test_seed_refuses_a_task_it_cannot_run(seed: dict[str, Any], detail: str) ->
     server_client.post.assert_not_called()
 
 
-def test_session_turn_with_its_own_input_is_refused(monkeypatch: MonkeyPatch) -> None:
+@pytest.mark.parametrize("context", [_CONTEXT, None])
+def test_seed_refuses_a_lent_sandbox_before_reading_the_context(context: dict[str, Any] | None) -> None:
+    agent, _ = _make_agent()
+    seed = _seed(context=context)
+    seed["sandbox_access"] = SandboxAccess(
+        connection=DirectSandboxConnection(provider_config_ref="lender", descriptor={"sandbox_id": "sb"}),
+        workdir="/app",
+    ).model_dump(mode="json")
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/agent_sessions", json=seed)
+    assert response.status_code == 422
+    assert "does not support sandbox access" in response.json()["detail"]
+
+
+def test_session_turn_with_another_prompt_is_refused(monkeypatch: MonkeyPatch) -> None:
     agent, _ = _make_agent()
     rollout = AsyncMock()
     monkeypatch.setattr("responses_api_agents.synclaw_agent.app.run_rollout", rollout)
@@ -129,19 +142,38 @@ def test_session_turn_with_its_own_input_is_refused(monkeypatch: MonkeyPatch) ->
         assert client.post("/v1/agent_sessions", json=_seed()).status_code == 200
         response = client.post("/v1/responses", json={"input": [{"role": "user", "content": "Do something else."}]})
     assert response.status_code == 422
-    assert "builds the task's prompt" in response.json()["detail"]
+    assert "is not the prompt its agent_context budgets state" in response.json()["detail"]
     rollout.assert_not_called()
 
 
-def test_a_converted_task_seeds_a_session() -> None:
+def test_a_converted_task_runs_with_the_prompt_its_row_states(monkeypatch: MonkeyPatch) -> None:
+    # A task as `synclaw make-taskset` writes it: one budget of its own, the others left to BioNeMo-SynClaw.
     task = {"dataset": "chembl", "canonical_target_smiles": "CCO", "available_tools": ["submit_pathway"]}
-    task |= {name: value for name, value in _CONTEXT.items()}
+    task |= {"task_id": "task-1", "target_smiles": "CCO", "system_prompt": "You are a chemist."}
+    task |= {"question": "Synthesize ethanol.", "prompt_fingerprint": PROMPT_FINGERPRINT, "max_turns": 8}
     row = dataset_row(task, agent_name="synclaw_agent")
-    assert row["responses_create_params"] == {"input": []}
     assert row["agent_ref"] == {"type": "responses_api_agents", "name": "synclaw_agent"}
     # The Resources Server's copy keeps every task field; the agent gets only the ones it reads.
     assert row["target_smiles"] == "CCO" and row["dataset"] == "chembl"
+    # The row records every budget, and its prompt states them.
+    assert (row["max_turns"], row["max_tool_calls"], row["max_model_len"], row["max_tokens"]) == (
+        8,
+        150,
+        262144,
+        32768,
+    )
+    system, user = row["responses_create_params"]["input"]
+    assert system["content"].startswith(
+        "You are a chemist.\n\nUse no more than 150 total tool calls or 8 assistant turns."
+    )
+    assert "context-window budget is 262144 tokens" in system["content"]
+    assert (user["role"], user["content"]) == ("user", "Synthesize ethanol.")
     agent, _ = _make_agent()
+    rollout = AsyncMock(return_value=_make_rollout_result())
+    monkeypatch.setattr("responses_api_agents.synclaw_agent.app.run_rollout", rollout)
     with TestClient(agent.setup_webserver()) as client:
-        response = client.post("/v1/agent_sessions", json=_seed(context=row["agent_context"]["agent"]["values"]))
-    assert response.status_code == 200, response.text
+        seeded = client.post("/v1/agent_sessions", json=_seed(context=row["agent_context"]["agent"]["values"]))
+        turn = client.post("/v1/responses", json=row["responses_create_params"])
+    assert seeded.status_code == 200, seeded.text
+    assert turn.status_code == 200, turn.text
+    assert rollout.call_args.kwargs["config"].max_turns == 8

@@ -22,12 +22,11 @@ import uuid
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, Literal
 
 from aiohttp import ClientError, ClientResponseError
-from fastapi import HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, BeforeValidator, Field, PositiveInt, ValidationError, model_validator
+from fastapi import HTTPException, Request
+from pydantic import BeforeValidator, Field, PositiveInt, ValidationError, model_validator
 from synclaw.rollout.budget import (
     ContextBudgetSnapshot,
     ContextTokenEstimator,
@@ -47,10 +46,7 @@ from synclaw.rollout.policy import (
     DEFAULT_CONTEXT_SAFETY_MARGIN_FRACTION,
     DEFAULT_CONTEXT_WARNING_REMAINING_FRACTION,
     DEFAULT_MAX_LOW_SIMILARITY_SUBMISSIONS,
-    DEFAULT_MAX_MODEL_LEN,
     DEFAULT_MAX_TOKENS,
-    DEFAULT_MAX_TOOL_CALLS,
-    DEFAULT_MAX_TURNS,
     DEFAULT_SAME_PATHWAY_FINISH_AFTER,
     DEFAULT_STOP_CONDITION,
     DEFAULT_TURN_WARNING_REMAINING,
@@ -77,6 +73,7 @@ from nemo_gym.agents import (
     AgentCloseSessionResponse,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    AgentSessionConflictError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
@@ -85,14 +82,11 @@ from nemo_gym.agents import (
 from nemo_gym.client import NeMoGymAsyncOpenAI, ServerClient, get_response_json, raise_for_status
 from nemo_gym.client import request as http_request
 from nemo_gym.config import (
-    AggregateMetrics,
-    AggregateMetricsRequest,
     ModelServerRef,
     ResourcesServerRef,
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
-    NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseUsage,
@@ -110,17 +104,11 @@ from nemo_gym.trajectory import (
 from resources_servers.synclaw.schema import (
     SYNCLAW_SUBMISSION_KEY,
     SynClawRunRequest,
-    SynClawSeedSessionRequest,
-    SynClawSeedSessionResponse,
-    SynClawVerifyRequest,
-    SynClawVerifyResponse,
 )
-from resources_servers.synclaw.task_data import SynClawAgentContext
+from resources_servers.synclaw.task_data import TASK_BUDGET_FIELDS, SynClawAgentContext
 
 
 logger = logging.getLogger(__name__)
-_INTERNAL_TRAJECTORY_KEY = "_ng_trajectory"
-_BodyModel = TypeVar("_BodyModel", bound=BaseModel)
 
 
 def _cookie_values(cookies: Any) -> dict[str, str]:
@@ -128,21 +116,12 @@ def _cookie_values(cookies: Any) -> dict[str, str]:
     return {str(name): str(getattr(value, "value", value)) for name, value in (cookies or {}).items()}
 
 
-def _request_body(model: type[_BodyModel], body: Any) -> _BodyModel:
-    """``body`` as ``model``, refused with the 422 FastAPI gives a body that fails its declared model."""
-    try:
-        return model.model_validate(body)
-    except ValidationError as error:
-        raise RequestValidationError(
-            [{**problem, "loc": ("body", *problem["loc"])} for problem in error.errors(include_url=False)]
-        ) from None
-
-
 @dataclass
 class SynClawSessionState(AgentSessionState):
     """One episode's task, its grant to the Resources Server's tools, and what its turn recorded."""
 
     task: SynClawRunRequest
+    config: RolloutPolicyConfig
     tool_access: DirectHTTPToolAccess
     resources_cookies: dict[str, str]
     trajectory: TrajectoryRecord | None = None
@@ -167,16 +146,8 @@ class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
             "while the patched vllm-router accepts low, medium, high and max."
         ),
     )
-    max_turns: PositiveInt | None = DEFAULT_MAX_TURNS
-    max_tool_calls: int = Field(DEFAULT_MAX_TOOL_CALLS, ge=0, description="Tool-call cap; 0 means unlimited.")
-    max_tokens: PositiveInt | None = DEFAULT_MAX_TOKENS
-    max_model_len: PositiveInt | None = Field(
-        DEFAULT_MAX_MODEL_LEN,
-        description=(
-            "Context ceiling that tasks may lower. Must not exceed the endpoint's reported limit. "
-            "null disables context clipping unless the task supplies a limit."
-        ),
-    )
+    # Each task sets its own turn, tool-call, output and context budgets, and its prompt states them, so the agent
+    # has no budget settings of its own that could contradict the prompt.
     context_safety_margin_fraction: float = Field(DEFAULT_CONTEXT_SAFETY_MARGIN_FRACTION, ge=0, lt=1)
     budget_feedback: bool = True
     context_warning_remaining_fraction: float = Field(DEFAULT_CONTEXT_WARNING_REMAINING_FRACTION, ge=0, le=1)
@@ -191,10 +162,6 @@ class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
 
     def rollout_policy(self) -> RolloutPolicyConfig:
         return RolloutPolicyConfig(
-            max_turns=self.max_turns,
-            max_tool_calls=self.max_tool_calls,
-            max_tokens=self.max_tokens,
-            max_model_len=self.max_model_len,
             context_safety_margin_fraction=self.context_safety_margin_fraction,
             budget_feedback=self.budget_feedback,
             context_warning_remaining_fraction=self.context_warning_remaining_fraction,
@@ -205,6 +172,16 @@ class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
             max_low_similarity_submissions=self.max_low_similarity_submissions,
             excluded_tools=self.excluded_tools,
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_agent_budgets(cls, data: Any) -> Any:
+        if isinstance(data, dict) and (budgets := sorted(set(data) & set(TASK_BUDGET_FIELDS))):
+            raise ValueError(
+                f"The SynClaw agent takes no {', '.join(budgets)}: each task sets its budgets and its prompt states "
+                "them. Build the task set with the budgets you want (resources_servers.synclaw.dataset.dataset_row)."
+            )
+        return data
 
     @model_validator(mode="after")
     def validate_rollout_policy(self):
@@ -223,7 +200,7 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         self._policy = self.config.rollout_policy()
         self._served_limit_lock = asyncio.Lock()
         self._served_limit_checked = False
-        self._served_max_model_len: int | None = None
+        self._served_max_model_len_value: int | None = None
 
     def _excluded_tools(self, body: SynClawRunRequest) -> set[str]:
         try:
@@ -236,29 +213,43 @@ class SynClawAgent(SimpleResponsesAPIAgent):
         reasoning = body.responses_create_params.reasoning or {}
         return reasoning.get("effort") or self.config.reasoning_effort
 
-    def _task_policy(self, body: SynClawRunRequest) -> RolloutPolicyConfig:
+    def _task_policy(self, body: SynClawRunRequest, served_max_model_len: int | None) -> RolloutPolicyConfig:
+        """The task's rollout policy: its own budgets, and an unstated (``inf``) context at the endpoint's limit.
+
+        Raises:
+            HTTPException: The task's budgets are invalid, or its context is larger than the endpoint serves (422).
+        """
+        fields = body.model_extra or {}
+        context = fields.get("max_model_len")
+        if isinstance(context, int) and served_max_model_len is not None and context > served_max_model_len:
+            raise HTTPException(
+                status_code=422,
+                detail=f"The model endpoint serves max_model_len={served_max_model_len}, but this task requires "
+                f"{context}. Serve a context of at least {context} tokens, or build the task set with a smaller "
+                "max_model_len.",
+            )
+        excluded_tools = frozenset(self._excluded_tools(body))
         try:
             return task_budget_config(
-                body.model_extra or {}, replace(self._policy, excluded_tools=frozenset(self._excluded_tools(body)))
+                fields, replace(self._policy, max_model_len=served_max_model_len, excluded_tools=excluded_tools)
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-    async def _require_served_max_model_len(self, max_model_len: int | None) -> None:
-        """Check the resolved task limit against cached endpoint metadata."""
-        if max_model_len is None:
-            return
+    async def _served_max_model_len(self) -> int | None:
+        """The endpoint's context limit, read once from its /v1/models; None when it reports none."""
         async with self._served_limit_lock:
             if not self._served_limit_checked:
-                self._served_max_model_len = await self._fetch_served_max_model_len()
+                self._served_max_model_len_value = await self._fetch_served_max_model_len()
                 self._served_limit_checked = True
-        served = self._served_max_model_len
-        if served is not None and served < max_model_len:
-            raise HTTPException(
-                status_code=422,
-                detail=f"The model endpoint serves max_model_len={served}, but this task requires {max_model_len}. "
-                f"Lower the task or agent max_model_len to at most {served}, or serve a larger context.",
-            )
+        return self._served_max_model_len_value
+
+    @staticmethod
+    def _task_prompt(task: SynClawRunRequest, config: RolloutPolicyConfig) -> list[dict[str, str]]:
+        """The prompt the task's row must carry: its system prompt with the budgets ``config`` states, and its question."""
+        return build_initial_messages(
+            task={"system_prompt": task.system_prompt, "question": task.question}, config=config
+        )
 
     async def _fetch_served_max_model_len(self) -> int | None:
         """The context limit the model endpoint reports in /v1/models, or None if it reports none.
@@ -295,9 +286,13 @@ class SynClawAgent(SimpleResponsesAPIAgent):
 
     agent_context_model = SynClawAgentContext
 
-    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SynClawSessionState:
-        if body.sandbox_access is not None:
+    def parse_agent_context(self, request: AgentSeedSessionRequest) -> SynClawAgentContext:
+        # The seed route parses the context first; a lent sandbox is refused before it, whatever the context holds.
+        if request.sandbox_access is not None:
             raise AgentSeedRejectedError("The SynClaw agent does not support sandbox access")
+        return super().parse_agent_context(request)
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SynClawSessionState:
         accesses = self.effective_tool_accesses(body)
         unsupported = [
             access.name for access in accesses if access.required and not isinstance(access, DirectHTTPToolAccess)
@@ -318,12 +313,15 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             task = SynClawRunRequest.model_validate(context.model_dump(exclude_none=True))
         except ValidationError as error:
             raise AgentSeedRejectedError(f"agent_context is not a valid BioNeMo-SynClaw task: {error}") from None
+        served = await self._served_max_model_len()
         try:
-            self._task_policy(task)
+            config = self._task_policy(task, served)
         except HTTPException as error:
             raise AgentSeedRejectedError(str(error.detail)) from None
         access = direct_accesses[0]
-        return SynClawSessionState(request=body, task=task, tool_access=access, resources_cookies=dict(access.cookies))
+        return SynClawSessionState(
+            request=body, task=task, config=config, tool_access=access, resources_cookies=dict(access.cookies)
+        )
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         if not isinstance(state, SynClawSessionState):
@@ -337,54 +335,45 @@ class SynClawAgent(SimpleResponsesAPIAgent):
     async def responses(
         self,
         request: Request,
-        response: Response,
-        body: dict[str, Any] = Body(),
+        body: NeMoGymResponseCreateParamsNonStreaming = Body(),
     ) -> NeMoGymResponse:
-        """Run one task's rollout.
+        """Run one task's rollout in its agent session.
 
-        In an agent session the task comes from the session's ``agent_context``, and the body is the turn's
-        Responses request, whose prompt this agent builds. Otherwise the body is the task row with the prompt from
-        the Resources Server's ``/seed_session``, as this agent's own ``/run`` sends it.
+        The task and its budgets come from the session's ``agent_context``. The body is the row's Responses request,
+        whose input must be the prompt those budgets render, as ``dataset_row()`` builds it.
         """
         session_id = self._agent_session_id_from_request(request)
         if session_id is None:
-            return await self._run_task(request, response, _request_body(SynClawRunRequest, body))
+            raise AgentSessionConflictError("Seed a SynClaw agent session before activation")
         session = self._require_agent_session(session_id)
         if not isinstance(session, SynClawSessionState):
             raise TypeError("Expected SynClaw agent session state")
-        params = _request_body(NeMoGymResponseCreateParamsNonStreaming, body)
-        if params.input:
+        sent = body.model_dump(mode="json")["input"]
+        sent = (
+            [{"role": item.get("role"), "content": item.get("content")} for item in sent]
+            if isinstance(sent, list)
+            else sent
+        )
+        if sent != self._task_prompt(session.task, session.config):
             raise HTTPException(
                 status_code=422,
-                detail="The SynClaw agent builds the task's prompt from its agent_context; send the turn with no input",
+                detail="The row's responses_create_params.input is not the prompt its agent_context budgets state; "
+                "rebuild the row with resources_servers.synclaw.dataset.dataset_row()",
             )
-        task = session.task
-        messages = build_initial_messages(
-            task={"system_prompt": task.system_prompt, "question": task.question}, config=self._task_policy(task)
-        )
-        prompt = [NeMoGymEasyInputMessage.model_validate(message) for message in messages]
-        task = task.model_copy(update={"responses_create_params": params.model_copy(update={"input": prompt})})
-        return await self._run_task(request, response, task, session=session)
+        task = session.task.model_copy(update={"responses_create_params": body})
+        return await self._run_task(request, task, session)
 
     async def _run_task(
-        self,
-        request: Request,
-        response: Response,
-        body: SynClawRunRequest,
-        *,
-        session: SynClawSessionState | None = None,
+        self, request: Request, body: SynClawRunRequest, session: SynClawSessionState
     ) -> NeMoGymResponse:
-        config = self._task_policy(body)
+        config = session.config
         assert isinstance(body.responses_create_params.input, list)
         # BioNeMo-SynClaw's rollout loop keeps chat-shaped `state.messages` for its policy and trace
         # events; the transport keeps the authoritative Responses history separately.
         initial_messages = tuple(
             {"role": message.role, "content": message.content} for message in body.responses_create_params.input
         )
-        # exclude_none, not exclude_unset: the seed arrives over the wire from /seed_session
-        # with `phase: null` already materialized.
         seed_input = body.responses_create_params.model_dump(mode="json", exclude_none=True)["input"]
-        await self._require_served_max_model_len(config.max_model_len)
 
         rollout_id = request.path_params.get("rollout_id")
         trajectory = None
@@ -392,12 +381,11 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             trajectory = TrajectoryRecord(
                 task_id=body.task_id,
                 rollout_id=rollout_id,
-                invocations=[AgentInvocation(invocation_id="root", in_session=session is not None)],
+                invocations=[AgentInvocation(invocation_id="root", in_session=True)],
             )
-            # The shared HTTP boundary retains this evidence if execution raises, and a session's close returns it.
+            # The shared HTTP boundary retains this evidence if execution raises, and the session's close returns it.
             request.state.nemo_gym_agent_trajectory = trajectory
-            if session is not None:
-                session.trajectory = trajectory
+            session.trajectory = trajectory
         started = time.perf_counter()
         transport = _GymTransport(
             trajectory=trajectory,
@@ -409,17 +397,13 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             max_model_len=config.max_model_len,
             temperature=self.config.temperature,
             reasoning_effort=self._reasoning_effort(body),
-            # An agent session's request carries this agent's own session cookie, which is not the model server's.
-            cookies=request.cookies if session is None else {},
+            # The turn's request carries this agent's own session cookie, which is not the model server's.
+            cookies={},
             model_semaphore=self._model_semaphore,
         )
         tool_schemas = filter_responses_tool_schemas(excluded_tools=config.excluded_tools)
         tool_executor = _GymToolExecutor(
-            trajectory=trajectory,
-            server_client=self.server_client,
-            resources_server_name=self.config.resources_server.name,
-            cookies=request.cookies if session is None else session.resources_cookies,
-            tool_access=session.tool_access if session is not None else None,
+            tool_access=session.tool_access, cookies=session.resources_cookies, trajectory=trajectory
         )
         try:
             rollout_result = await run_rollout(
@@ -481,105 +465,10 @@ class SynClawAgent(SimpleResponsesAPIAgent):
             }
         )
 
-        if session is not None:
-            # The Environment Server verifies with the cookies the session's close returns, and the trajectory goes
-            # out with that close; setting cookies on this reply would replace the agent session's own cookie.
-            session.resources_cookies = tool_executor.cookies
-            return model_response
-        if trajectory is not None:
-            model_response = model_response.model_copy(
-                update={_INTERNAL_TRAJECTORY_KEY: trajectory.model_dump(mode="json")}
-            )
-        for key, val in (*transport.cookies.items(), *tool_executor.cookies.items()):
-            response.set_cookie(key, getattr(val, "value", val))
-
+        # The Environment Server verifies with the cookies the session's close returns, and the trajectory goes out
+        # with that close; setting cookies on this reply would replace the agent session's own cookie.
+        session.resources_cookies = tool_executor.cookies
         return model_response
-
-    async def run(
-        self,
-        request: Request,
-        body: SynClawRunRequest,
-    ) -> SynClawVerifyResponse:
-        config = self._task_policy(body)
-        await self._require_served_max_model_len(config.max_model_len)
-        cookies = request.cookies
-
-        seed_session_body = SynClawSeedSessionRequest(
-            system_prompt=body.system_prompt,
-            question=body.question,
-            config=config,
-        )
-        seed_session_response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=seed_session_body.model_dump(mode="json"),
-            cookies=cookies,
-        )
-        await raise_for_status(seed_session_response)
-        seed_session_json = await get_response_json(seed_session_response)
-        cookies = _cookie_values(seed_session_response.cookies)
-
-        # The seed carries only the input; keep the row's own reasoning effort across the replacement.
-        row_reasoning = body.responses_create_params.reasoning
-        body.responses_create_params = SynClawSeedSessionResponse.model_validate(seed_session_json)
-        body.responses_create_params.reasoning = row_reasoning
-
-        response = await self.server_client.post(
-            server_name=self.config.name,
-            url_path=self.url_path_for_run("/v1/responses", body),
-            json=body,
-            cookies=cookies,
-        )
-        await raise_for_status(response)
-        model_response_json = await get_response_json(response)
-        cookies = _cookie_values(response.cookies)
-        raw_trajectory = model_response_json.pop(_INTERNAL_TRAJECTORY_KEY, None)
-        trajectory = None
-        if raw_trajectory is not None and self.rollout_id_from_run(body) is not None:
-            trajectory = TrajectoryRecord.model_validate(raw_trajectory)
-            request.state.nemo_gym_agent_trajectory = trajectory
-            for invocation in trajectory.invocations:
-                invocation.verification_skipped = self.config.skip_verification
-
-        if self.config.skip_verification:
-            result = body.model_dump() | {
-                "response": model_response_json,
-                "reward": float(self.config.skip_verification_reward),
-                "verification_skipped": True,
-                "evaluation_completed": False,
-            }
-        else:
-            verify_request = SynClawVerifyRequest.model_validate(body.model_dump() | {"response": model_response_json})
-            verify_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/verify",
-                json=verify_request.model_dump(),
-                cookies=cookies,
-            )
-            await raise_for_status(verify_response)
-            result = await get_response_json(verify_response)
-
-        if trajectory is not None:
-            if trajectory.turns and not self.config.skip_verification:
-                trajectory.turns[-1].resolved = result["exact_reconstruction"]
-            result["ng_trajectory"] = trajectory.model_dump(mode="json")
-        return SynClawVerifyResponse.model_validate(result)
-
-    async def aggregate_metrics(
-        self,
-        body: AggregateMetricsRequest = Body(),
-    ) -> AggregateMetrics:
-        """Proxy aggregate_metrics to the resources server."""
-        if self.config.skip_verification:
-            return await super().aggregate_metrics(body)
-
-        response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/aggregate_metrics",
-            json=body,
-        )
-        await raise_for_status(response)
-        return AggregateMetrics.model_validate(await get_response_json(response))
 
 
 class _GymTransport:
@@ -794,21 +683,18 @@ class _GymTransport:
 
 
 class _GymToolExecutor:
+    """Runs the model's tool calls on the Resources Server through the agent session's direct HTTP grant."""
+
     def __init__(
         self,
-        server_client: ServerClient,
-        resources_server_name: str,
         *,
-        cookies: dict[str, str] | None = None,
+        tool_access: DirectHTTPToolAccess,
+        cookies: dict[str, str],
         trajectory: TrajectoryRecord | None = None,
-        tool_access: DirectHTTPToolAccess | None = None,
     ):
-        self.cookies = cookies or {}
-        self.trajectory = trajectory
-        self.server_client = server_client
-        self.resources_server_name = resources_server_name
-        # An agent session reaches the Resources Server only through its grant; the agent's own /run by server name.
         self.tool_access = tool_access
+        self.cookies = cookies
+        self.trajectory = trajectory
 
     async def execute(
         self,
@@ -874,22 +760,14 @@ class _GymToolExecutor:
                 "target_smiles": target_smiles,
             },
         }
-        if self.tool_access is None:
-            api_response = await self.server_client.post(
-                server_name=self.resources_server_name,
-                url_path=f"/{name}",
-                json=parsed_arguments,
-                cookies=self.cookies,
-            )
-        else:
-            api_response = await http_request(
-                method="POST",
-                url=f"{str(self.tool_access.base_url).rstrip('/')}/{name}",
-                json=parsed_arguments,
-                cookies=self.cookies,
-                headers=dict(self.tool_access.headers),
-                _internal=True,
-            )
+        api_response = await http_request(
+            method="POST",
+            url=f"{str(self.tool_access.base_url).rstrip('/')}/{name}",
+            json=parsed_arguments,
+            cookies=self.cookies,
+            headers=dict(self.tool_access.headers),
+            _internal=True,
+        )
         await raise_for_status(api_response)
         tool_output = await get_response_json(api_response)
         self.cookies = {**self.cookies, **_cookie_values(api_response.cookies)}

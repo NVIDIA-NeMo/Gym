@@ -5,14 +5,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from pydantic import ConfigDict, Field, PositiveInt, field_validator
-from synclaw.rollout.policy import RolloutPolicyConfig
 from synclaw.rollout.prompts import PROMPT_FINGERPRINT
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
-    BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     ReverifyMode,
@@ -76,16 +74,6 @@ class SynClawRunRequest(BaseRunRequest):
                 f"({PROMPT_FINGERPRINT}). Regenerate the taskset with `synclaw make-taskset`."
             )
         return fingerprint
-
-
-class SynClawSeedSessionRequest(BaseSeedSessionRequest):
-    system_prompt: str
-    question: str
-    config: RolloutPolicyConfig
-
-
-class SynClawSeedSessionResponse(NeMoGymResponseCreateParamsNonStreaming):
-    pass
 
 
 class SynClawVerifyRequest(BaseVerifyRequest):

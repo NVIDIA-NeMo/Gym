@@ -51,12 +51,12 @@ all targets. Changed rows keep the source SMILES in `original_target_smiles`.
    rollout cleanly with its best route.
 
    Serve the model with pinned BioNeMo-SynClaw's context limit,
-   `--max-model-len "$(bash environments/synclaw/max_model_len.sh)"`: the agent warns the model as
-   it approaches that limit, and rollouts fail if the endpoint's `/v1/models` reports a
-   different one. Endpoints that report none (most hosted APIs) are not checked. For a deployment
-   with another limit, pass
-   `++synclaw_chembl_1k_agent.responses_api_agents.synclaw_agent.max_model_len=<tokens>`; the score is
-   then not comparable with default runs. The example explicitly keeps
+   `--max-model-len "$(bash environments/synclaw/max_model_len.sh)"`: each task's prompt states that
+   limit, the agent warns the model as it approaches it, and a task is refused if the endpoint's
+   `/v1/models` reports a smaller one. Endpoints that report none (most hosted APIs) are not checked.
+   For a deployment with a smaller limit, build the tasks with it (`synclaw make-taskset
+   --budget-set max_model_len=<tokens>`, then `dataset_row()`); the score is then not comparable with
+   default runs. The example explicitly keeps
    up to 64 rollouts live; lower `--concurrency` for a small deployment. Add
    `--limit 10` for a quick smoke test.
 

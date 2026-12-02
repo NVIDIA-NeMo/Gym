@@ -2,37 +2,50 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
+import uuid
+from collections.abc import Iterator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlsplit
 
-import orjson
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
-from fastapi import HTTPException, Response
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from multidict import CIMultiDict
 from pydantic import ValidationError
 from pytest import MonkeyPatch
 from synclaw.rollout.loop import ControlledTermination, RolloutResult, RolloutState, run_rollout
-from synclaw.rollout.policy import DEFAULT_MAX_MODEL_LEN, RolloutPolicyState, prepare_tool_call
+from synclaw.rollout.policy import (
+    DEFAULT_MAX_MODEL_LEN,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MAX_TURNS,
+    RolloutPolicyState,
+    prepare_tool_call,
+)
 from synclaw.rollout.prompts import PROMPT_FINGERPRINT
 from synclaw.token_usage import usage_from_payload
 from synclaw.tools.contracts import TOOL_NAMES, filter_responses_tool_schemas
 from yarl import URL
 
+from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
-from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
+    EpisodeId,
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseReasoningItem,
+    TaskId,
 )
-from resources_servers.synclaw.app import SynClawResourcesServer
-from resources_servers.synclaw.schema import SYNCLAW_SUBMISSION_KEY, SynClawRunRequest, SynClawSeedSessionRequest
+from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
+from resources_servers.synclaw.dataset import DEFAULT_BUDGETS, dataset_row
+from resources_servers.synclaw.schema import SYNCLAW_SUBMISSION_KEY, SynClawRunRequest
 from resources_servers.synclaw.task_data import TaskData
 from responses_api_agents.synclaw_agent.app import SynClawAgent, SynClawAgentConfig, _GymTransport
 
@@ -184,6 +197,73 @@ def _base_run_request() -> SynClawRunRequest:
     )
 
 
+_GRANT = DirectHTTPToolAccess(
+    name="synclaw_resources_server.direct_http",
+    required=True,
+    base_url="http://resources:9000",
+    cookies={"session": "resources-seed"},
+)
+
+
+def _task(**fields: Any) -> dict[str, Any]:
+    """The task's ``agent_context`` values: the base task and default budgets, with ``fields`` added or replaced."""
+    return _base_run_request().model_dump(exclude_unset=True) | DEFAULT_BUDGETS | fields
+
+
+def _prompt(task: dict[str, Any]) -> list[dict[str, Any]]:
+    """The prompt ``dataset_row()`` puts in the task's row."""
+    return dataset_row(task, agent_name="synclaw_agent")["responses_create_params"]["input"]
+
+
+def _seed_body(task: dict[str, Any], *, agent_session_id: str = "agent-session") -> dict[str, Any]:
+    return AgentSeedSessionRequest(
+        agent_session_id=agent_session_id,
+        episode_id=EpisodeId(rollout_id=agent_session_id),
+        task_id=TaskId(taskset="synclaw:test", task_id=task.get("task_id", "task-1")),
+        tool_accesses=[_GRANT],
+        agent_context=AgentContext(values=task),
+    ).model_dump(mode="json")
+
+
+@contextlib.contextmanager
+def _tools_on(server_client: MagicMock) -> Iterator[None]:
+    """Send the session's direct HTTP tool calls to ``server_client.post``, where these tests fake the tools."""
+
+    async def request(*, method: str, url: str, json: dict, cookies: dict, headers: dict, _internal: bool):
+        assert method == "POST" and url.startswith("http://resources:9000/")
+        return await server_client.post(
+            server_name="resources", url_path=urlsplit(url).path, json=json, cookies=cookies
+        )
+
+    with patch("responses_api_agents.synclaw_agent.app.http_request", request):
+        yield
+
+
+async def _session_turn(
+    agent: SynClawAgent, task: dict[str, Any] | None = None, *, params: dict | None = None
+) -> NeMoGymResponse:
+    """Seed an agent session with ``task`` and run its row's one turn, as ``single_agent_turn_legacy`` does.
+
+    The turn carries the prompt ``dataset_row()`` builds for the task, with ``params`` added to it.
+    """
+    task = task or _task()
+    agent_session_id = f"session-{uuid.uuid4().hex}"
+    seed = AgentSeedSessionRequest.model_validate(_seed_body(task, agent_session_id=agent_session_id))
+    await agent.seed_agent_session(MagicMock(), seed)
+    request = MagicMock(
+        cookies={}, path_params={}, url=MagicMock(path=""), session={AGENT_SESSION_COOKIE_KEY: agent_session_id}
+    )
+    body = {"input": _prompt(task)} | (params or {})
+    return await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming.model_validate(body))
+
+
+async def _respond(
+    agent: SynClawAgent, task: dict[str, Any] | None = None, *, params: dict | None = None
+) -> NeMoGymResponse:
+    with _tools_on(agent.server_client):
+        return await _session_turn(agent, task, params=params)
+
+
 class TestPromptFingerprint:
     @pytest.mark.parametrize("fields", [{}, {"prompt_fingerprint": None}, {"prompt_fingerprint": PROMPT_FINGERPRINT}])
     def test_current_and_custom_tasks_are_supported(self, fields: dict[str, str | None]) -> None:
@@ -192,53 +272,51 @@ class TestPromptFingerprint:
         assert request.prompt_fingerprint == fields.get("prompt_fingerprint")
         assert request.system_prompt == payload["system_prompt"]
 
-    @pytest.mark.parametrize("path", ["/run", "/v1/responses"])
     @pytest.mark.parametrize("fingerprint", ["e1c6e40d5f82", ""])
-    def test_stale_prompts_are_rejected_before_downstream_calls(self, path: str, fingerprint: str) -> None:
+    def test_stale_prompts_are_refused_at_seed(self, fingerprint: str) -> None:
         agent, server_client = _make_agent()
-        payload = _base_run_request().model_dump() | {"prompt_fingerprint": fingerprint}
         with TestClient(agent.setup_webserver()) as client:
-            response = client.post(path, json=payload)
+            response = client.post("/v1/agent_sessions", json=_seed_body(_task(prompt_fingerprint=fingerprint)))
         assert response.status_code == 422
-        error = response.json()["detail"][0]
-        assert error["loc"] == ["body", "prompt_fingerprint"]
-        assert "Regenerate the taskset with `synclaw make-taskset`" in error["msg"]
+        assert "Regenerate the taskset with `synclaw make-taskset`" in response.json()["detail"]
         server_client.post.assert_not_called()
 
 
 class TestTaskBudgets:
-    def test_agent_tool_cap_is_nonnegative_with_zero_unlimited(self) -> None:
-        with pytest.raises(ValidationError):
-            _make_agent(max_tool_calls=-1)
-        agent, _ = _make_agent(max_tool_calls=0)
-        assert agent._task_policy(_base_run_request()).max_tool_calls == 0
+    @pytest.mark.parametrize("budget", ["max_turns", "max_tool_calls", "max_model_len", "max_tokens"])
+    def test_agent_config_takes_no_budgets(self, budget: str) -> None:
+        with pytest.raises(ValidationError, match="each task sets its budgets"):
+            _make_agent(**{budget: 100})
 
-    @pytest.mark.parametrize("agent_limit", [None, 262144])
-    @pytest.mark.parametrize("path", ["/run", "/v1/responses"])
-    def test_endpoint_rejects_oversized_task_before_downstream_calls(self, agent_limit, path) -> None:
-        agent, client = _make_agent(max_model_len=agent_limit)
+    def test_endpoint_too_small_for_the_task_is_refused_at_seed(self) -> None:
+        agent, client = _make_agent()
         agent._fetch_served_max_model_len = AsyncMock(return_value=32768)
         with TestClient(agent.setup_webserver()) as web:
-            response = web.post(path, json=_base_run_request().model_dump() | {"max_model_len": 65536})
+            response = web.post("/v1/agent_sessions", json=_seed_body(_task(max_model_len=65536)))
         assert response.status_code == 422
-        assert "this task requires 65536" in response.json()["detail"]
+        assert "serves max_model_len=32768, but this task requires 65536" in response.json()["detail"]
         client.post.assert_not_called()
 
-    @pytest.mark.parametrize("agent_limit", [None, 262144])
-    async def test_lower_task_context_fits_endpoint_and_metadata_is_cached(self, agent_limit) -> None:
-        agent, _ = _make_agent(max_model_len=agent_limit)
+    async def test_task_context_fits_endpoint_and_metadata_is_cached(self) -> None:
+        agent, _ = _make_agent()
         agent._fetch_served_max_model_len = AsyncMock(return_value=32768)
         for limit in (16384, 32768):
-            body = SynClawRunRequest.model_validate(_base_run_request().model_dump() | {"max_model_len": limit})
-            config = agent._task_policy(body)
-            await agent._require_served_max_model_len(config.max_model_len)
+            body = SynClawRunRequest.model_validate(_task(max_model_len=limit))
+            config = agent._task_policy(body, await agent._served_max_model_len())
+            assert (config.max_model_len, config.stated_max_model_len) == (limit, limit)
         agent._fetch_served_max_model_len.assert_awaited_once()
+
+    @pytest.mark.parametrize("served", [32768, None])
+    async def test_unstated_context_is_enforced_at_the_endpoint_limit(self, served: int | None) -> None:
+        agent, _ = _make_agent()
+        config = agent._task_policy(SynClawRunRequest.model_validate(_task(max_model_len="inf")), served)
+        assert (config.max_model_len, config.stated_max_model_len) == (served, None)
 
     @pytest.mark.parametrize("field", ["max_turns", "max_tokens"])
     def test_unlimited_budgets_require_known_context(self, field: str) -> None:
-        agent, client = _make_agent(max_model_len=None)
+        agent, client = _make_agent()
         with TestClient(agent.setup_webserver()) as web:
-            response = web.post("/run", json=_base_run_request().model_dump() | {field: "inf"})
+            response = web.post("/v1/agent_sessions", json=_seed_body(_task(**{field: "inf"}, max_model_len="inf")))
         assert response.status_code == 422
         client.post.assert_not_called()
 
@@ -254,7 +332,6 @@ class TestTaskBudgets:
         row = TaskData.model_validate(_base_run_request().model_dump() | fields)
         assert all(row.model_dump()[name] == value for name, value in fields.items())
 
-    @pytest.mark.parametrize("path", ["/run", "/v1/responses"])
     @pytest.mark.parametrize(
         "fields",
         [
@@ -262,27 +339,46 @@ class TestTaskBudgets:
             for field in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")
             for value in (True, "40", 40.0, 0, -1)
         ]
-        + [
-            {"max_model_len": DEFAULT_MAX_MODEL_LEN + 1},
-            {"max_model_len": 512},
-        ]
+        + [{"max_model_len": 512}]
         + [{field: value} for field in ("budget_feedback",) for value in ("false", 0)],
     )
-    def test_invalid_budgets_fail_before_downstream_calls(self, path: str, fields: dict) -> None:
+    def test_invalid_budgets_are_refused_at_seed(self, fields: dict) -> None:
         agent, client = _make_agent()
         with TestClient(agent.setup_webserver()) as web:
-            response = web.post(path, json=_base_run_request().model_dump() | fields)
+            response = web.post("/v1/agent_sessions", json=_seed_body(_task(**fields)))
         assert response.status_code == 422
         client.post.assert_not_called()
 
-    def test_null_and_missing_budgets_inherit_defaults(self) -> None:
+    @pytest.mark.parametrize("budget", ["max_turns", "max_tool_calls", "max_model_len", "max_tokens"])
+    def test_a_task_without_a_budget_is_refused_at_seed(self, budget: str) -> None:
         agent, _ = _make_agent()
-        for fields in (
-            {},
-            {name: None for name in agent._policy.budget_fields if name != "context_safety_margin_tokens"},
-        ):
-            body = SynClawRunRequest.model_validate(_base_run_request().model_dump() | fields)
-            assert agent._task_policy(body) == agent._policy
+        task = _task()
+        del task[budget]
+        with TestClient(agent.setup_webserver()) as web:
+            response = web.post("/v1/agent_sessions", json=_seed_body(task))
+        assert response.status_code == 422
+        assert f"{budget}: Field required" in response.json()["detail"]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"input": "Synthesize ethanol."},
+            {"input": []},
+            {"budgets": {"max_turns": 7}},
+            {"system": "You are a different chemist."},
+        ],
+    )
+    def test_a_turn_without_the_task_prompt_is_refused(self, change: dict) -> None:
+        agent, client = _make_agent()
+        prompt = _prompt(_task(**change.get("budgets", {})))
+        if "system" in change:
+            prompt[0]["content"] = change["system"]
+        with TestClient(agent.setup_webserver()) as web:
+            assert web.post("/v1/agent_sessions", json=_seed_body(_task())).status_code == 200
+            response = web.post("/v1/responses", json={"input": change.get("input", prompt)})
+        assert response.status_code == 422
+        assert "is not the prompt its agent_context budgets state" in response.json()["detail"]
+        client.post.assert_not_called()
 
 
 @pytest.fixture
@@ -317,8 +413,7 @@ class TestSanity:
         app = agent.setup_webserver()
         routes = {r.path for r in app.routes}
         assert "/v1/responses" in routes
-        assert "/run" in routes
-        assert "/aggregate_metrics" in routes
+        assert "/v1/agent_sessions" in routes
 
 
 class TestConfig:
@@ -385,9 +480,9 @@ class TestGymTransport:
 
         client.post = post
         monkeypatch.setattr("responses_api_agents.synclaw_agent.app.run_rollout", rollout)
-        first_task = asyncio.create_task(agent.responses(MagicMock(cookies={}), Response(), _base_run_request()))
+        first_task = asyncio.create_task(_session_turn(agent))
         await asyncio.wait_for(reading.wait(), 2)
-        second_task = asyncio.create_task(agent.responses(MagicMock(cookies={}), Response(), _base_run_request()))
+        second_task = asyncio.create_task(_session_turn(agent))
         await asyncio.sleep(0)
         assert len(entered) == 1  # The slot covers response-body consumption as well as headers.
         if first_outcome == "cancel":
@@ -419,10 +514,7 @@ class TestGymTransport:
 
         client.post = post
         monkeypatch.setattr("responses_api_agents.synclaw_agent.app.run_rollout", rollout)
-        tasks = [
-            asyncio.create_task(agent.responses(MagicMock(cookies={}), Response(), _base_run_request()))
-            for _ in range(3)
-        ]
+        tasks = [asyncio.create_task(_session_turn(agent)) for _ in range(3)]
         for _ in range(20):
             if len(entered) == 3:
                 break
@@ -728,7 +820,7 @@ class TestGymTransport:
 class TestResponses:
     async def test_tool_call_conversion(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         fn_calls = [out for out in result.output if isinstance(out, NeMoGymResponseFunctionToolCall)]
         assert len(fn_calls) == 1
         assert fn_calls[0].name == "submit_pathway"
@@ -736,14 +828,14 @@ class TestResponses:
 
     async def test_tool_output_conversion(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         outputs = [out for out in result.output if isinstance(out, NeMoGymFunctionCallOutput)]
         assert len(outputs) == 1
         assert outputs[0].call_id == "call-1"
 
     async def test_assistant_text_conversion(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         messages = [out for out in result.output if isinstance(out, NeMoGymResponseOutputMessage)]
         assert len(messages) == 1
         assert messages[0].content[0].text == "I found it."
@@ -751,36 +843,27 @@ class TestResponses:
     async def test_reasoning_is_preserved_in_output(self, mock_run_rollout: AsyncMock) -> None:
         """The chat path dropped reasoning entirely; the Responses path must keep it."""
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         reasoning = [out for out in result.output if isinstance(out, NeMoGymResponseReasoningItem)]
         assert len(reasoning) == 1
         assert reasoning[0].summary[0].text == "plan it"
 
     async def test_output_excludes_the_seeded_prompt(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        body = _base_run_request()
-        body.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(
-            input=[
-                {"type": "message", "role": "system", "content": "You are a chemist."},
-                {"type": "message", "role": "user", "content": "Synthesize ethanol."},
-            ]
-        )
-        result = await agent.responses(MagicMock(cookies={}), Response(), body)
+        result = await _respond(agent)
         texts = [getattr(out, "content", None) for out in result.output]
         assert "You are a chemist." not in texts
         assert "Synthesize ethanol." not in texts
 
     async def test_transport_targets_the_responses_endpoint(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        await agent.responses(
-            MagicMock(cookies={}, path_params={}, url=MagicMock(path="")), Response(), _base_run_request()
-        )
+        await _respond(agent)
         transport = mock_run_rollout.call_args.kwargs["transport"]
         assert transport.model_url_path == "/v1/responses"
 
     async def test_run_rollout_receives_responses_tool_schemas(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        await _respond(agent)
         schema = mock_run_rollout.call_args.kwargs["tool_schemas"][0]
         assert set(schema) == {"type", "name", "description", "parameters"}
         assert "function" not in schema
@@ -788,9 +871,7 @@ class TestResponses:
     async def test_response_records_the_task_tool_subset(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
         excluded = next(name for name in TOOL_NAMES if name != "submit_pathway")
-        body = _base_run_request().model_copy(update={"excluded_tools": [excluded]})
-
-        result = await agent.responses(MagicMock(cookies={}), Response(), body)
+        result = await _respond(agent, _task(excluded_tools=[excluded]))
 
         sent = mock_run_rollout.call_args.kwargs["tool_schemas"]
         recorded = [tool.model_dump(exclude_none=True) for tool in result.tools]
@@ -799,7 +880,7 @@ class TestResponses:
 
     async def test_submission_embedded_in_response(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         similarity = result.model_extra[SYNCLAW_SUBMISSION_KEY]["similarity_to_target"]
         assert similarity == pytest.approx(0.9)
 
@@ -809,7 +890,7 @@ class TestResponses:
             AsyncMock(return_value=_make_rollout_result(submission=None)),
         )
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         assert result.model_extra[SYNCLAW_SUBMISSION_KEY] is None
 
     async def test_truncated_rollout_reports_max_output_tokens(self, monkeypatch: MonkeyPatch) -> None:
@@ -818,20 +899,19 @@ class TestResponses:
             AsyncMock(return_value=_make_rollout_result(partial=True, termination_kind="max_tokens")),
         )
         agent, _ = _make_agent()
-        result = await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        result = await _respond(agent)
         assert result.status == "incomplete"
         assert result.incomplete_details.reason == "max_output_tokens"
 
     async def test_run_rollout_called_with_task_fields(self, mock_run_rollout: AsyncMock) -> None:
         agent, _ = _make_agent()
-        await agent.responses(MagicMock(cookies={}), Response(), _base_run_request())
+        await _respond(agent)
         task_arg = mock_run_rollout.call_args.kwargs["task"]
         assert task_arg.task_id == "task-1"
         assert task_arg.target_smiles == "CCO"
 
 
-class TestRun:
-    @pytest.mark.parametrize("endpoint", ["run", "responses"])
+class TestSessionTurn:
     @pytest.mark.parametrize(
         "excluded,detail",
         [
@@ -839,91 +919,67 @@ class TestRun:
             ("submit_pathway", "Cannot exclude required tool"),
         ],
     )
-    async def test_invalid_task_exclusions_fail_before_dispatch(
-        self, endpoint: str, excluded: str, detail: str
-    ) -> None:
+    async def test_invalid_task_exclusions_are_refused_at_seed(self, excluded: str, detail: str) -> None:
         agent, client = _make_agent()
-        body = _base_run_request().model_copy(update={"excluded_tools": [excluded]})
         with pytest.raises(HTTPException) as error:
-            if endpoint == "run":
-                await agent.run(MagicMock(cookies={}), body)
-            else:
-                await agent.responses(MagicMock(cookies={}), Response(), body)
+            await _respond(agent, _task(excluded_tools=[excluded]))
         assert error.value.status_code == 422
         assert detail in error.value.detail
         client.post.assert_not_called()
 
     @pytest.mark.parametrize(
-        "config_overrides,expected_context",
-        [({}, DEFAULT_MAX_MODEL_LEN), ({"max_model_len": 524288}, 524288), ({"max_model_len": None}, None)],
+        "task_context,served,expected_context,stated",
+        [
+            (DEFAULT_MAX_MODEL_LEN, None, DEFAULT_MAX_MODEL_LEN, True),
+            (524288, 524288, 524288, True),
+            ("inf", 131072, 131072, False),
+            ("inf", None, None, False),
+        ],
     )
-    async def test_lifecycle(
+    async def test_prompt_and_rollout_share_the_context_limit(
         self,
         mock_run_rollout: AsyncMock,
-        config_overrides: dict[str, int | None],
+        task_context: int | str,
+        served: int | None,
         expected_context: int | None,
+        stated: bool,
     ) -> None:
-        agent, server_client = _make_agent(**config_overrides)
-        seed_requests = []
-
-        seed_response = {"input": [{"role": "user", "content": "Synthesize ethanol.", "type": "message"}]}
-
-        async def mock_post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                seed_requests.append(SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json)))
-                return _mock_response(seed_response)
-            if server_name == "synclaw_agent":
-                ng_response = await agent.responses(MagicMock(cookies=cookies or {}), Response(), json)
-                return _mock_response(ng_response.model_dump(mode="json"))
-            if url_path == "/verify":
-                return _mock_response(
-                    {
-                        **json,
-                        "reward": 0.9,
-                        "evaluation_completed": True,
-                        "submitted": True,
-                        "accepted": True,
-                        "similarity": 0.9,
-                        "exact_reconstruction": False,
-                    }
-                )
-            raise AssertionError(f"Unexpected call: {server_name=} {url_path=}")
-
-        server_client.post = mock_post
-
-        result = await agent.run(MagicMock(cookies={}), _base_run_request())
-
-        assert result.reward == pytest.approx(0.9)
-        assert result.model_dump(mode="json")["evaluation_completed"] is True
-        assert mock_run_rollout.called
+        agent, _ = _make_agent()
+        agent._fetch_served_max_model_len = AsyncMock(return_value=served)
+        result = await _respond(agent, _task(max_model_len=task_context))
         # Guard against the response going vacuously empty: verification must see the trajectory.
-        assert result.response.output
-        # The seed prompt and subsequent budget feedback must use the same BioNeMo-SynClaw default or explicit override.
-        assert len(seed_requests) == 1
-        assert seed_requests[0].config.max_model_len == expected_context
+        assert result.output
+        # The row's prompt and the later budget feedback state the same limit, and the rollout enforces it.
         rollout = mock_run_rollout.call_args.kwargs
+        prompt = rollout["task"].initial_messages[0]["content"]
+        assert prompt == _prompt(_task(max_model_len=task_context))[0]["content"]
+        assert (f"context-window budget is {expected_context} tokens" in prompt) is stated
         assert rollout["transport"].max_model_len == expected_context
-        assert rollout["state"].budget_feedback.announced_context_limit == expected_context
+        assert rollout["state"].budget_feedback.announced_context_limit == (expected_context if stated else None)
 
     @pytest.mark.parametrize(
-        "config_overrides,models,error",
+        "task_context,models,error",
         [
             (
-                {},
+                DEFAULT_MAX_MODEL_LEN,
                 [{"id": "other", "max_model_len": 4096}, {"id": "policy", "max_model_len": DEFAULT_MAX_MODEL_LEN}],
                 None,
             ),
-            ({}, [{"id": "policy", "max_model_len": 131072}], "serves max_model_len=131072"),
-            ({"max_model_len": 131072}, [{"id": "policy", "max_model_len": 131072}], None),
-            ({"max_model_len": 131072}, [{"id": "policy", "max_model_len": 262144}], None),
-            ({}, [{"id": "policy"}], None),
-            ({}, _mock_error_response("unauthorized", status=401), "Could not read http://vllm:8000/v1/models"),
+            (DEFAULT_MAX_MODEL_LEN, [{"id": "policy", "max_model_len": 131072}], "serves max_model_len=131072"),
+            (131072, [{"id": "policy", "max_model_len": 131072}], None),
+            (131072, [{"id": "policy", "max_model_len": 262144}], None),
+            (DEFAULT_MAX_MODEL_LEN, [{"id": "policy"}], None),
+            (
+                DEFAULT_MAX_MODEL_LEN,
+                _mock_error_response("unauthorized", status=401),
+                "Could not read http://vllm:8000/v1/models",
+            ),
         ],
     )
-    async def test_served_context_must_fit_resolved_task_limit(
-        self, monkeypatch: MonkeyPatch, config_overrides, models, error: str | None
+    async def test_served_context_must_fit_the_task_limit(
+        self, monkeypatch: MonkeyPatch, task_context: int, models, error: str | None
     ) -> None:
-        agent, server_client = _make_agent(**config_overrides)
+        agent, server_client = _make_agent()
         server_client.global_config_dict = {
             "model": {
                 "responses_api_models": {
@@ -939,59 +995,15 @@ class TestRun:
 
         monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
 
+        task = SynClawRunRequest.model_validate(_task(max_model_len=task_context))
         for _ in range(2):
             if error is None:
-                await agent._require_served_max_model_len(agent.config.max_model_len)
+                agent._task_policy(task, await agent._served_max_model_len())
             else:
                 with pytest.raises(HTTPException, match=error):
-                    await agent._require_served_max_model_len(agent.config.max_model_len)
+                    agent._task_policy(task, await agent._served_max_model_len())
         # A lookup that failed is not cached, so every call asks again; a successful one is asked once.
         assert requested_urls == ["http://vllm:8000/v1/models"] * (2 if error and "Could not read" in error else 1)
-
-    async def test_unknown_task_context_skips_served_limit_check(self, monkeypatch: MonkeyPatch) -> None:
-        agent, _ = _make_agent(max_model_len=None)
-        monkeypatch.setattr(
-            "nemo_gym.client.openai_client.request", AsyncMock(side_effect=AssertionError("no request"))
-        )
-        await agent._require_served_max_model_len(agent.config.max_model_len)
-
-    @pytest.mark.parametrize("incoming", [None, False, True])
-    async def test_skip_verification(self, mock_run_rollout: AsyncMock, incoming: bool | None) -> None:
-        config = SynClawAgentConfig(
-            host="0.0.0.0",
-            port=8080,
-            entrypoint="",
-            name="synclaw_agent",
-            model_server=ModelServerRef(type="responses_api_models", name="model"),
-            resources_server=ResourcesServerRef(type="resources_servers", name="resources"),
-            skip_verification=True,
-            skip_verification_reward=1.0,
-        )
-        server_client = MagicMock(spec=ServerClient)
-        server_client.global_config_dict = {"observability_enabled": False}
-        agent = SynClawAgent(config=config, server_client=server_client)
-
-        seed_response = {"input": [{"role": "user", "content": "Synthesize ethanol.", "type": "message"}]}
-
-        async def mock_post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                return _mock_response(seed_response)
-            if server_name == "synclaw_agent":
-                ng_response = await agent.responses(MagicMock(cookies=cookies or {}), Response(), json)
-                return _mock_response(ng_response.model_dump(mode="json"))
-            raise AssertionError(f"Unexpected call: {server_name=} {url_path=}")
-
-        server_client.post = mock_post
-
-        body = _base_run_request()
-        if incoming is not None:
-            body = SynClawRunRequest.model_validate(body.model_dump() | {"evaluation_completed": incoming})
-        result = await agent.run(MagicMock(cookies={}), body)
-
-        assert result.reward == pytest.approx(1.0)
-        assert result.verification_skipped is True
-
-        assert result.model_dump(mode="json")["evaluation_completed"] is False
 
 
 class TestRolloutIntegration:
@@ -1003,25 +1015,16 @@ class TestRolloutIntegration:
     """
 
     async def test_concurrent_task_budgets_control_prompt_transport_and_policy(self) -> None:
-        agent, client = _make_agent(max_tokens=1024, max_model_len=65536, skip_verification=True)
+        agent, client = _make_agent()
         shared_policy = agent._policy
         settings = [
             dict(max_turns=1, max_tool_calls=10, max_model_len=32768, max_tokens=512, budget_feedback=True),
             dict(max_turns=3, max_tool_calls=2, max_model_len=65536, max_tokens=2048, budget_feedback=False),
         ]
-        seeds, requests = {}, {"task-0": [], "task-1": []}
+        requests = {"task-0": [], "task-1": []}
         both_entered = asyncio.Event()
 
         async def post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                wire_body = SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json))
-                seed = await SynClawResourcesServer.seed_session(MagicMock(), MagicMock(), wire_body)
-                seeds[wire_body.question] = seed
-                return _mock_response(seed.model_dump(mode="json"))
-            if server_name == "synclaw_agent":
-                wire_body = SynClawRunRequest.model_validate_json(orjson.dumps(json.model_dump(exclude_unset=True)))
-                result = await agent.responses(MagicMock(cookies={}), Response(), wire_body)
-                return _mock_response(result.model_dump(mode="json"))
             if server_name == "model":
                 task_id = json["input"][1]["content"].splitlines()[0]
                 requests[task_id].append(json)
@@ -1034,16 +1037,12 @@ class TestRolloutIntegration:
             return _mock_response({"accepted": True, "final_smiles": "CC"})
 
         client.post = post
-        bodies = [
-            SynClawRunRequest.model_validate(
-                _base_run_request().model_dump() | fields | {"task_id": f"task-{i}", "question": f"task-{i}"}
-            )
-            for i, fields in enumerate(settings)
-        ]
-        results = await asyncio.gather(*(agent.run(MagicMock(cookies={}), body) for body in bodies))
-        assert [len(requests[body.task_id]) for body in bodies] == [1, 2]  # Turn limit, then tool-call limit.
-        for body, fields, result in zip(bodies, settings, results, strict=True):
-            prompt = seeds[body.task_id].input[0].content
+        tasks = [_task(**fields, task_id=f"task-{i}", question=f"task-{i}") for i, fields in enumerate(settings)]
+        with _tools_on(client):
+            results = await asyncio.gather(*(_session_turn(agent, task) for task in tasks))
+        assert [len(requests[task["task_id"]]) for task in tasks] == [1, 2]  # Turn limit, then tool-call limit.
+        for task, fields, result in zip(tasks, settings, results, strict=True):
+            prompt = requests[task["task_id"]][0]["input"][0]["content"]
             turn_label = "turn" if fields["max_turns"] == 1 else "turns"
             assert (
                 f"{fields['max_tool_calls']} total tool calls or {fields['max_turns']} assistant {turn_label}."
@@ -1051,32 +1050,24 @@ class TestRolloutIntegration:
             )
             assert f"context-window budget is {fields['max_model_len']} tokens" in prompt
             assert f"Each response is capped at {fields['max_tokens']} output tokens" in prompt
-            assert all(request["max_output_tokens"] == fields["max_tokens"] for request in requests[body.task_id])
-            history = str(requests[body.task_id])
+            assert all(request["max_output_tokens"] == fields["max_tokens"] for request in requests[task["task_id"]])
+            history = str(requests[task["task_id"]])
             assert ("Remaining:" in history) is fields["budget_feedback"]
-            assert result.response.model_extra[SYNCLAW_SUBMISSION_KEY]["accepted"]
+            assert result.model_extra[SYNCLAW_SUBMISSION_KEY]["accepted"]
         assert agent._policy is shared_policy
-        assert shared_policy.max_tokens == 1024 and shared_policy.max_turns == 80
+        assert shared_policy.max_tokens == DEFAULT_MAX_TOKENS and shared_policy.max_turns == DEFAULT_MAX_TURNS
 
     @pytest.mark.parametrize(
         ("row_reasoning", "expected"), [({"effort": "max"}, {"effort": "max"}), (None, {"effort": "low"})]
     )
-    async def test_run_sends_row_reasoning_effort_else_config_default(
+    async def test_turn_sends_row_reasoning_effort_else_config_default(
         self, row_reasoning: dict | None, expected: dict
     ) -> None:
-        """The seed replaces the row's `responses_create_params`; the row's effort must survive it."""
-        agent, client = _make_agent(max_turns=1, skip_verification=True, reasoning_effort="low")
+        """The turn carries the row's `responses_create_params`; the agent replaces only its input."""
+        agent, client = _make_agent(reasoning_effort="low")
         model_requests: list[dict] = []
 
         async def post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                wire_body = SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json))
-                seed = await SynClawResourcesServer.seed_session(MagicMock(), MagicMock(), wire_body)
-                return _mock_response(seed.model_dump(mode="json"))
-            if server_name == "synclaw_agent":
-                wire_body = SynClawRunRequest.model_validate_json(orjson.dumps(json.model_dump(exclude_unset=True)))
-                result = await agent.responses(MagicMock(cookies={}), Response(), wire_body)
-                return _mock_response(result.model_dump(mode="json"))
             if server_name == "model":
                 model_requests.append(json)
                 return _mock_response(_responses_payload([_CALL_ITEM]))
@@ -1084,36 +1075,23 @@ class TestRolloutIntegration:
             return _mock_response({"accepted": True, "final_smiles": "CC"})
 
         client.post = post
-        row = _base_run_request().model_dump()
-        if row_reasoning is not None:
-            row["responses_create_params"] = {"input": [], "reasoning": row_reasoning}
-        await agent.run(MagicMock(cookies={}), SynClawRunRequest.model_validate(row))
+        await _respond(agent, _task(max_turns=1), params={"reasoning": row_reasoning} if row_reasoning else None)
         assert [request["reasoning"] for request in model_requests] == [expected]
 
     @pytest.mark.parametrize("identical", [False, True])
     async def test_model_stop_keeps_best_route_and_clips_unstated_budgets(self, identical: bool) -> None:
-        agent, client = _make_agent(max_model_len=65536, skip_verification=True, stop_condition="model")
+        agent, client = _make_agent(stop_condition="model")
+        agent._fetch_served_max_model_len = AsyncMock(return_value=65536)
         shared_policy = agent._policy
-        fields = {name: "inf" for name in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")}
-        body = SynClawRunRequest.model_validate(
-            _base_run_request().model_dump() | fields | {"stop_condition": "exact"}
-        )
+        task = _task(**{name: "inf" for name in ("max_turns", "max_tool_calls", "max_model_len", "max_tokens")})
+        config = agent._task_policy(SynClawRunRequest.model_validate(task), 65536)
+        assert config.max_turns is None and config.max_tool_calls == 0
+        assert config.max_tokens is None and config.stated_max_model_len is None
+        assert config.max_model_len == 65536
+        assert config.stop_condition == "model"
         requests = []
 
         async def post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                wire_body = SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json))
-                assert wire_body.config.max_turns is None and wire_body.config.max_tool_calls == 0
-                assert wire_body.config.max_tokens is None and wire_body.config.stated_max_model_len is None
-                assert wire_body.config.max_model_len == 65536
-                assert wire_body.config.stop_condition == "model"
-                seed = await SynClawResourcesServer.seed_session(MagicMock(), MagicMock(), wire_body)
-                assert seed.input[0].content == body.system_prompt
-                return _mock_response(seed.model_dump(mode="json"))
-            if server_name == "synclaw_agent":
-                wire_body = SynClawRunRequest.model_validate_json(orjson.dumps(json.model_dump(exclude_unset=True)))
-                result = await agent.responses(MagicMock(cookies={}), Response(), wire_body)
-                return _mock_response(result.model_dump(mode="json"))
             if server_name == "model":
                 requests.append(json)
                 return _mock_response(
@@ -1126,15 +1104,17 @@ class TestRolloutIntegration:
             return _mock_response({"accepted": True, "final_smiles": "CC", "identical_to_target": identical})
 
         client.post = post
-        result = await agent.run(MagicMock(cookies={}), body)
+        result = await _respond(agent, task)
         assert len(requests) == 2
+        # With no budget stated, the prompt is the task's own system prompt.
+        assert requests[0]["input"][0]["content"] == task["system_prompt"]
         assert 32768 < requests[0]["max_output_tokens"] < 65536 - 2048
         assert 0 < requests[1]["max_output_tokens"] < 32768
         history = str(requests[-1]["input"])
         for text in ("Remaining:", "context-window budget", "assistant turns", "guaranteed", "<FINISH>"):
             assert text not in history
-        assert result.response.status == "completed"
-        assert result.response.model_extra[SYNCLAW_SUBMISSION_KEY]["final_smiles"] == "CC"
+        assert result.status == "completed"
+        assert result.model_extra[SYNCLAW_SUBMISSION_KEY]["final_smiles"] == "CC"
         assert agent._policy is shared_policy
         assert shared_policy.stop_condition == "model"
 
@@ -1146,30 +1126,21 @@ class TestRolloutIntegration:
         ],
     )
     async def test_concurrent_task_exclusions_are_isolated(self, config_excluded, row_exclusions, monkeypatch) -> None:
-        agent, client = _make_agent(excluded_tools=config_excluded, skip_verification=True)
+        agent, client = _make_agent(excluded_tools=config_excluded)
         shared_policy = agent._policy
         both_entered = asyncio.Event()
-        seed_exclusions, model_tools = {}, {}
+        rollout_exclusions, model_tools = {}, {}
 
         async def rollout(**kwargs):
-            task_id = kwargs["task"].task_id
             assert kwargs["config"] is not shared_policy
-            assert kwargs["config"].excluded_tools == seed_exclusions[task_id]
+            rollout_exclusions[kwargs["task"].task_id] = set(kwargs["config"].excluded_tools)
             return await run_rollout(**kwargs)
 
         monkeypatch.setattr("responses_api_agents.synclaw_agent.app.run_rollout", rollout)
 
         async def post(*, server_name, url_path, json, cookies=None):
-            if url_path == "/seed_session":
-                seed = SynClawSeedSessionRequest.model_validate_json(orjson.dumps(json))
-                seed_exclusions[seed.question] = set(seed.config.excluded_tools)
-                return _mock_response({"input": [{"role": "user", "content": seed.question}]})
-            if server_name == "synclaw_agent":
-                wire_body = SynClawRunRequest.model_validate_json(orjson.dumps(json.model_dump(exclude_unset=True)))
-                result = await agent.responses(MagicMock(cookies={}), Response(), wire_body)
-                return _mock_response(result.model_dump(mode="json"))
             if server_name == "model":
-                task_id = json["input"][0]["content"].splitlines()[0]
+                task_id = json["input"][1]["content"].splitlines()[0]
                 model_tools[task_id] = {tool["name"] for tool in json["tools"]}
                 if len(model_tools) == 2:
                     both_entered.set()
@@ -1179,34 +1150,27 @@ class TestRolloutIntegration:
             return _mock_response({"accepted": True, "similarity_to_target": 1.0, "final_smiles": "CCO"})
 
         client.post = post
-        bodies = [
-            _base_run_request().model_copy(
-                update={"task_id": f"task-{i}", "question": f"task-{i}", "excluded_tools": excluded}
-            )
+        tasks = [
+            _task(task_id=f"task-{i}", question=f"task-{i}", excluded_tools=excluded)
             for i, excluded in enumerate(row_exclusions)
         ]
-        results = await asyncio.gather(*(agent.run(MagicMock(cookies={}), body) for body in bodies))
-        for body, result in zip(bodies, results, strict=True):
-            excluded = set(config_excluded) | set(body.model_extra["excluded_tools"])
-            assert seed_exclusions[body.task_id] == excluded
-            assert model_tools[body.task_id] == set(TOOL_NAMES) - excluded
-            assert result.response.model_extra[SYNCLAW_SUBMISSION_KEY]["accepted"]
+        with _tools_on(client):
+            results = await asyncio.gather(*(_session_turn(agent, task) for task in tasks))
+        for task, result in zip(tasks, results, strict=True):
+            excluded = set(config_excluded) | set(task["excluded_tools"])
+            assert rollout_exclusions[task["task_id"]] == excluded
+            assert model_tools[task["task_id"]] == set(TOOL_NAMES) - excluded
+            assert result.model_extra[SYNCLAW_SUBMISSION_KEY]["accepted"]
         assert agent._policy is shared_policy
         assert shared_policy.excluded_tools == frozenset(config_excluded)
-
-    @staticmethod
-    def _seeded_request() -> SynClawRunRequest:
-        body = _base_run_request()
-        body.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(
-            input=[{"type": "message", "role": "user", "content": "Synthesize ethanol."}]
-        )
-        return body
 
     @staticmethod
     def _turn(items: list[dict]) -> dict:
         return _responses_payload(items)
 
-    async def _run(self, agent, server_client, turns: list[dict]) -> tuple[Any, list[list[dict]]]:
+    async def _run(
+        self, agent, server_client, turns: list[dict], task: dict[str, Any] | None = None
+    ) -> tuple[Any, list[list[dict]]]:
         payloads = iter(turns)
         model_inputs: list[list[dict]] = []
 
@@ -1226,7 +1190,7 @@ class TestRolloutIntegration:
             return _mock_response({"results": ["ethene"]})
 
         server_client.post = post
-        result = await agent.responses(MagicMock(cookies={}), Response(), self._seeded_request())
+        result = await _respond(agent, task)
         return result, model_inputs
 
     @staticmethod
@@ -1264,15 +1228,16 @@ class TestRolloutIntegration:
         )
 
         assert len(model_inputs) == 2
-        # The seeded prompt is still first, and turn one's reasoning survives verbatim.
-        assert model_inputs[1][0]["content"].startswith("Synthesize ethanol.")
-        assert "Remaining: 80 turns, 150 tool calls" in model_inputs[1][0]["content"]
+        # The prompt is still first, and turn one's reasoning survives verbatim.
+        assert model_inputs[1][1]["content"].startswith("Synthesize ethanol.")
+        assert "Remaining: 80 turns, 150 tool calls" in model_inputs[1][1]["content"]
         served_reasoning = next(
             item for item in self._turn(self._search_turn())["output"] if item["type"] == "reasoning"
         )
         assert served_reasoning in model_inputs[1]
         assert served_reasoning["summary"][0]["text"] == "plan it"
         assert [item.get("type") for item in model_inputs[1]] == [
+            "message",
             "message",
             "reasoning",
             "function_call",
@@ -1306,7 +1271,7 @@ class TestRolloutIntegration:
             return _mock_response({"accepted": True, "final_smiles": "CCO", "similarity_to_target": 1.0})
 
         server_client.post = post
-        result = await agent.responses(MagicMock(cookies={}), Response(), self._seeded_request())
+        result = await _respond(agent)
 
         assert resource_paths == ["/submit_pathway"]
         assert len(model_inputs) == 2
@@ -1372,9 +1337,10 @@ class TestRolloutIntegration:
     async def test_dynamic_output_limit_in_real_loop(
         self, exhausted: bool, context_limit: int, input_tokens: int
     ) -> None:
-        agent, server_client = _make_agent(max_model_len=context_limit)
+        agent, server_client = _make_agent()
+        task = _task(max_model_len=context_limit)
         search = self._turn(self._submit_turn() if exhausted else self._search_turn())
-        margin = agent._policy.context_safety_margin_tokens
+        margin = agent._task_policy(SynClawRunRequest.model_validate(task), None).context_safety_margin_tokens
         assert margin == context_limit // 32
         if exhausted:
             input_tokens = context_limit - margin // 2
@@ -1396,7 +1362,7 @@ class TestRolloutIntegration:
             return _mock_response({"results": ["ethanol"]})
 
         server_client.post = post
-        result = await agent.responses(MagicMock(cookies={}), Response(), self._seeded_request())
+        result = await _respond(agent, task)
 
         assert result.model_extra["last_request_output_tokens"] == requests[-1]["max_output_tokens"]
         if exhausted:
@@ -1423,9 +1389,12 @@ class TestRolloutIntegration:
 
     @pytest.mark.parametrize("enabled", [True, False])
     async def test_budget_feedback_preserves_tool_turns(self, enabled) -> None:
-        agent, server_client = _make_agent(budget_feedback=enabled, max_model_len=16384)
+        agent, server_client = _make_agent(budget_feedback=enabled)
         result, model_inputs = await self._run(
-            agent, server_client, [self._turn(self._search_turn()), self._turn(self._submit_turn())]
+            agent,
+            server_client,
+            [self._turn(self._search_turn()), self._turn(self._submit_turn())],
+            _task(max_model_len=16384),
         )
         last = model_inputs[1][-1]
         assert last["type"] == "function_call_output"
@@ -1438,7 +1407,7 @@ class TestRolloutIntegration:
         else:
             assert "budget" not in output
             assert result.model_extra["context_budget_source"] == "provider_usage_plus_replay_delta"
-            assert model_inputs[0][0]["content"] == "Synthesize ethanol."
+            assert model_inputs[0][1]["content"] == "Synthesize ethanol."
 
     async def test_output_limit_recovers_once_without_executing_truncated_calls(self) -> None:
         agent, server_client = _make_agent()
@@ -1474,52 +1443,6 @@ class TestRolloutIntegration:
         assert result.incomplete_details.reason == "max_output_tokens"
         assert result.model_extra[SYNCLAW_SUBMISSION_KEY] is None
         assert not any(item.type == "function_call_output" for item in result.output)
-
-    async def test_cookies_from_the_model_server_are_propagated(self) -> None:
-        """Stateful resources servers depend on the session cookie surviving the rollout."""
-        agent, server_client = _make_agent()
-        payloads = iter([self._turn(self._search_turn()), self._turn(self._submit_turn())])
-
-        async def post(**kwargs):
-            if kwargs.get("server_name") == "model":
-                response = _mock_response(next(payloads))
-                response.cookies = {"model_session": "abc"}
-                return response
-            response = _mock_response(
-                {
-                    "accepted": True,
-                    "similarity_to_target": 1.0,
-                    "constitutional_similarity_to_target": 1.0,
-                    "final_smiles": "CCO",
-                }
-            )
-            response.cookies = {"tool_session": "xyz"}
-            return response
-
-        server_client.post = post
-        fastapi_response = Response()
-        await agent.responses(MagicMock(cookies={}), fastapi_response, self._seeded_request())
-
-        set_cookie = fastapi_response.raw_headers
-        rendered = b" ".join(value for key, value in set_cookie if key == b"set-cookie")
-        assert b"model_session=abc" in rendered
-        assert b"tool_session=xyz" in rendered
-
-
-class TestAggregateMetrics:
-    async def test_proxies_to_the_resources_server(self) -> None:
-        agent, server_client = _make_agent()
-        seen: list[str] = []
-
-        async def post(*, server_name, url_path, json, **kwargs):
-            seen.append(url_path)
-            return _mock_response({"key_metrics": {"reward": 0.5}})
-
-        server_client.post = post
-        result = await agent.aggregate_metrics(AggregateMetricsRequest(verify_responses=[]))
-
-        assert seen == ["/aggregate_metrics"]
-        assert result.key_metrics == {"reward": 0.5}
 
 
 class TestReasoningEffort:

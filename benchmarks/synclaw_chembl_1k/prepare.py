@@ -11,8 +11,8 @@ import json
 import tempfile
 from pathlib import Path
 
+from resources_servers.synclaw.dataset import dataset_row
 from resources_servers.synclaw.prepare_db import clone_pinned_synclaw, synclaw, uv_run
-from resources_servers.synclaw.task_data import dataset_row
 
 
 BENCHMARK_DIR = Path(__file__).parent

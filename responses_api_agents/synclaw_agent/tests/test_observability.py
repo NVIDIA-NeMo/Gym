@@ -4,33 +4,41 @@
 import asyncio
 import time
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Request, Response
+from fastapi import Request
 
+from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentSeedSessionRequest
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.rollouts import enrich_run_result
 from nemo_gym.rollouts.harness_capabilities import inspect_record
 from nemo_gym.trajectory import AgentInvocation, TrajectoryRecord, build_model_call_record
-from resources_servers.synclaw.schema import SynClawRunRequest
-from responses_api_agents.synclaw_agent.app import _GymToolExecutor
+from responses_api_agents.synclaw_agent.app import SynClawAgent, _GymToolExecutor
 from responses_api_agents.synclaw_agent.tests.test_app import (
+    _GRANT,
     _MESSAGE_ITEM,
-    _base_run_request,
     _make_agent,
     _mock_response,
     _prepared_call,
+    _prompt,
     _responses_payload,
+    _seed_body,
+    _task,
+    _tools_on,
 )
 
 
-def request(rollout_id: str = "0-0") -> Request:
+async def seeded_turn_request(agent: SynClawAgent, task: dict, rollout_id: str = "0-0") -> Request:
+    """The request of an agent session's turn, after seeding that session the way the Environment Server does."""
+    await agent.seed_agent_session(MagicMock(), AgentSeedSessionRequest.model_validate(_seed_body(task)))
     return Request(
         {
             "type": "http",
             "path": f"/ng-rollout/{rollout_id}/v1/responses",
             "headers": [],
             "path_params": {"rollout_id": rollout_id},
+            "session": {AGENT_SESSION_COOKIE_KEY: "agent-session"},
         }
     )
 
@@ -38,7 +46,8 @@ def request(rollout_id: str = "0-0") -> Request:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_error", [False, True])
 async def test_real_loop_observations_join_captures_and_pass_evidence(tool_error: bool) -> None:
-    agent, client = _make_agent(max_model_len=None, max_turns=2, budget_feedback=False, stop_condition="model")
+    agent, client = _make_agent(budget_feedback=False, stop_condition="model")
+    task = _task(max_turns=2, max_model_len="inf")
     client.global_config_dict = {"observability_enabled": True}
     captures = []
     calls = []
@@ -62,25 +71,6 @@ async def test_real_loop_observations_join_captures_and_pass_evidence(tool_error
 
     async def post(**kwargs):
         path = kwargs["url_path"]
-        if path == "/seed_session":
-            return _mock_response({"input": [{"role": "user", "content": "Synthesize ethanol."}]})
-        if kwargs["server_name"] == "synclaw_agent":
-            result = await agent.responses(request(), Response(), kwargs["json"])
-            return _mock_response(result.model_dump(mode="json"))
-        if path == "/verify":
-            assert "_ng_trajectory" not in kwargs["json"]["response"]
-            return _mock_response(
-                kwargs["json"]
-                | {
-                    "reward": 0.0,
-                    "accepted": False,
-                    "submitted": False,
-                    "exact_reconstruction": False,
-                    "similarity": 0.0,
-                    "mask_sample": False,
-                    "evaluation_completed": True,
-                }
-            )
         if path == "/search_building_blocks":
             return _mock_response(tool_result)
         assert kwargs["server_name"] == "model"
@@ -106,14 +96,25 @@ async def test_real_loop_observations_join_captures_and_pass_evidence(tool_error
         return _mock_response(payload)
 
     client.post = post
-    body = SynClawRunRequest.model_validate(_base_run_request().model_dump() | {"_ng_rollout_id": "0-0"})
-    result = (await agent.run(request(), body)).model_dump(mode="json")
+    turn_request = await seeded_turn_request(agent, task)
+    with _tools_on(client):
+        response = await agent.responses(turn_request, NeMoGymResponseCreateParamsNonStreaming(input=_prompt(task)))
+    closed = await agent._close_agent_session_state(agent._require_agent_session("agent-session"))
+    # The Environment Server verifies the turn's response and records the trajectory the session's close returned.
+    result = {
+        "response": response.model_dump(mode="json"),
+        "ng_trajectory": closed.trajectory.model_dump(mode="json"),
+        "reward": 0.0,
+        "mask_sample": False,
+        "evaluation_completed": True,
+    }
+    assert "_ng_trajectory" not in result["response"]
+    assert closed.resources_cookies == _GRANT.cookies
     raw = result["ng_trajectory"]
     assert len(raw["turns"]) == 2
     assert raw["turns"][0]["question"] == calls[0]["input"]
     assert raw["turns"][1]["question"] == calls[1]["input"]
-    assert raw["turns"][-1]["resolved"] is False
-    assert raw["invocations"][0]["verification_skipped"] is False
+    assert raw["invocations"][0]["in_session"] is True
     tool = raw["tool_calls"][0]
     assert tool["status"] == ("failed" if tool_error else "completed")
     assert tool["duration_ms"] >= 0
@@ -123,7 +124,7 @@ async def test_real_loop_observations_join_captures_and_pass_evidence(tool_error
     result["ng_model_call_capture"] = {"calls": captures}
     original_response = deepcopy(result["response"])
     await enrich_run_result(
-        {"task_id": body.task_id, "_ng_rollout_id": "0-0"}, result, capture_dirs=[], observability_enabled=True
+        {"task_id": _task()["task_id"], "_ng_rollout_id": "0-0"}, result, capture_dirs=[], observability_enabled=True
     )
     assert result["response"] == original_response
     assert len(result["ng_trajectory"]["model_calls"]) == 2
@@ -138,7 +139,7 @@ async def test_tool_failure_and_cancellation_retain_measured_execution(error: Ba
     trajectory = TrajectoryRecord(
         task_id="task", rollout_id="0-0", invocations=[AgentInvocation(invocation_id="root")]
     )
-    executor = _GymToolExecutor(AsyncMock(), "resources", trajectory=trajectory)
+    executor = _GymToolExecutor(tool_access=_GRANT, cookies={}, trajectory=trajectory)
     executor._dispatch_tool_call = AsyncMock(side_effect=error)
     with pytest.raises(type(error)):
         await executor.execute([_prepared_call("tool-1")], target_smiles="CCO", assistant_turn=1)
@@ -151,12 +152,13 @@ async def test_tool_failure_and_cancellation_retain_measured_execution(error: Ba
 
 @pytest.mark.asyncio
 async def test_failed_model_call_preserves_invocation_for_boundary() -> None:
-    agent, client = _make_agent(max_model_len=None)
+    agent, client = _make_agent()
+    task = _task(max_model_len="inf")
     client.global_config_dict = {"observability_enabled": True}
     client.post = AsyncMock(side_effect=RuntimeError("provider unavailable"))
-    incoming = request()
+    incoming = await seeded_turn_request(agent, task)
     with pytest.raises(RuntimeError, match="provider unavailable"):
-        await agent.responses(incoming, Response(), _base_run_request())
+        await agent.responses(incoming, NeMoGymResponseCreateParamsNonStreaming(input=_prompt(task)))
     trajectory = incoming.state.nemo_gym_agent_trajectory
     assert trajectory.invocations[0].status == "failed"
     assert trajectory.invocations[0].error_type == "RuntimeError"
