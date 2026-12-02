@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.birdbench.auto_ontology.build_catalog import column_descriptions, missing_databases
+from benchmarks.birdbench.auto_ontology.build_catalog import column_descriptions, database_files, missing_databases
 
 
 AUTO_ONTOLOGY_DIR = Path(__file__).resolve().parents[3] / "benchmarks" / "birdbench" / "auto_ontology"
@@ -33,6 +33,12 @@ def test_missing_databases_names_each_split_database_with_no_sqlite_file(tmp_pat
     (databases / "superhero" / "superhero.sqlite").write_bytes(b"")
     (databases / "toxicology" / "toxicology.sqlite").write_bytes(b"")
     assert missing_databases(databases, split_file) == []
+    # The catalog ingests the same files the check counts: never the hidden sidecar.
+    assert [path.name for path in database_files(databases)] == [
+        "financial.sqlite",
+        "superhero.sqlite",
+        "toxicology.sqlite",
+    ]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="build_image.sh is a bash script")
@@ -66,6 +72,16 @@ def test_the_catalog_build_is_keyed_by_the_model_settings_but_not_the_keys(tmp_p
     )
     # A key's type picks Auto Ontology's default models.
     assert digest("DEFAULT_MODELS_API_KEY=nvapi-first\nEMBED_MODEL=embed-a\n") != built
+
+    # The build keeps a setting's last value, which a sorted digest cannot tell apart: a setting given twice stops the
+    # build before Docker, in either order.
+    for models_env in ("EMBED_MODEL=embed-a\nEMBED_MODEL=embed-b\n", "EMBED_MODEL=embed-b\n EMBED_MODEL = embed-a\n"):
+        calls.unlink(missing_ok=True)
+        (tmp_path / "models.env").write_text(models_env)
+        build = ["bash", str(AUTO_ONTOLOGY_DIR / "build_image.sh"), str(tmp_path / "models.env")]
+        process = subprocess.run(build, env=env, capture_output=True, text=True)
+        assert process.returncode != 0 and not calls.exists()
+        assert "sets EMBED_MODEL more than once" in process.stderr
 
 
 def test_auto_ontology_is_pinned_to_a_full_commit():

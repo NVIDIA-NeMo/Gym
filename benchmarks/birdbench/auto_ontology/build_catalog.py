@@ -48,13 +48,19 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def database_files(databases_dir: Path) -> list[Path]:
+    """The SQLite databases under ``databases_dir``, one directory each, leaving out hidden files such as macOS's
+    ``._<db_id>.sqlite`` sidecars, which are not databases."""
+    return sorted(databases_dir.glob("*/[!.]*.sqlite"))
+
+
 def missing_databases(databases_dir: Path, split_file: Path) -> list[str]:
     """The databases that the split file's rows name and ``databases_dir`` has no SQLite file for.
 
     ``build_image.sh`` runs this on the host before the build.
     """
     expected = {row["db_id"] for row in json.loads(split_file.read_text())}
-    found = {path.parent.name for path in databases_dir.glob("*/[!.]*.sqlite")}
+    found = {path.parent.name for path in database_files(databases_dir)}
     return sorted(expected - found)
 
 
@@ -176,7 +182,7 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    databases = sorted(DATABASES_DIR.glob("*/*.sqlite"))
+    databases = database_files(DATABASES_DIR)
     if not databases:
         raise SystemExit(f"No BIRD databases under {DATABASES_DIR}")
     connections = ",".join(f"sqlite:///{database}" for database in databases)
