@@ -412,6 +412,11 @@ def _configured_servers(global_config_dict: DictConfig) -> Iterator[_ConfiguredS
         if "entrypoint" not in server_config_dict:
             continue
 
+        # Started outside this run (e.g. in a trusted container that mounts data the other servers
+        # must not see); clients reach it at its configured host and port.
+        if server_config_dict.get("external", False):
+            continue
+
         # TODO: This currently only handles relative entrypoints. Later on we can resolve the absolute path.
         entrypoint_fpath = Path(server_config_dict.entrypoint)
         assert not entrypoint_fpath.is_absolute()
