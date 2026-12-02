@@ -359,7 +359,7 @@ class TestBuildAgentToResourcesServerMapping:
         mapping = _build_agent_to_resources_server_mapping(config)
         assert _rs_for_row({AGENT_REF_KEY_NAME: {"name": "renamed_agent"}}, mapping, config) == "graded_rs"
 
-    def test_agent_paired_with_two_resources_servers_is_left_out(self) -> None:
+    def test_agent_paired_with_two_resources_servers_routes_each_row_by_its_stamp(self) -> None:
         config = self._environment_server_config()
         config["second_episode_server"] = {
             "environment_servers": {
@@ -369,8 +369,15 @@ class TestBuildAgentToResourcesServerMapping:
                 }
             }
         }
-        with pytest.raises(ConfigError, match="multiple resources servers"):
-            _build_agent_to_resources_server_mapping(config)
+        mapping = _build_agent_to_resources_server_mapping(config)
+        assert mapping == {}
+        stamped = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode_server",
+            AGENT_REF_KEY_NAME: {"name": "opencode_agent"},
+        }
+        assert _rs_for_row(stamped, mapping, config) == "rs_unused_two"
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({AGENT_REF_KEY_NAME: {"name": "opencode_agent"}}, mapping, config)
 
 
 class TestAtifPreflight:
@@ -2636,6 +2643,37 @@ class TestGuardReverifyMode:
         await _guard_reverify_mode(self._make_config(tmp_path))
 
         assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
+
+    async def test_config_without_agent_routes_checks_every_resources_server(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Rows route by their stamps to any resources server, not only the ones an environment server pairs."""
+        captured: list[dict] = []
+        mock_client = MagicMock()
+        mock_client.global_config_dict = {
+            "rs_paired": {"resources_servers": {"impl_paired": {}}},
+            "rs_stamped_only": {"resources_servers": {"impl_stamped": {}}},
+            "agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "episode_server": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "resources_server": {"name": "rs_paired"},
+                        "agent_server": {"name": "agent"},
+                    }
+                }
+            },
+        }
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+
+        async def capture_check(_client: object, agent_to_rs: dict) -> list:
+            captured.append(dict(agent_to_rs))
+            return []
+
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._check_reverify_mode", capture_check)
+
+        await _guard_reverify_mode(self._make_config(tmp_path))
+
+        assert set(captured[0].values()) == {"rs_paired", "rs_stamped_only"}
 
 
 class TestRolloutReverificationRunFromConfig:

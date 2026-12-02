@@ -359,17 +359,21 @@ def _agent_to_rs_mapping_from_environment_server_blocks(
     return mapping
 
 
+def _resources_server_names(global_config_dict: dict[str, Any] | DictConfig) -> list[str]:
+    return [
+        str(name)
+        for name, block in global_config_dict.items()
+        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
+    ]
+
+
 def _agent_to_rs_mapping_from_resources_only_config(
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> Dict[str, str]:
     # The rollout rows still carry agent names that were never started, so fall back to the
     # single resources server for EVERY requested key — loudly, since this also absorbs typos
     # and stale agent names that would otherwise be routing errors.
-    resources_server_names = [
-        str(name)
-        for name, block in global_config_dict.items()
-        if isinstance(block, (dict, DictConfig)) and "resources_servers" in block
-    ]
+    resources_server_names = _resources_server_names(global_config_dict)
     if len(resources_server_names) == 1:
         only = resources_server_names[0]
         warnings.warn(
@@ -416,7 +420,7 @@ def _rs_for_row(
     except KeyError:
         raise ConfigError(
             f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
-            f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
+            f"task_source={ts!r}, environment server={server!r}). Known agents: {sorted(agent_to_rs)}."
         ) from None
 
 
@@ -429,11 +433,9 @@ def _build_agent_to_resources_server_mapping(
     try:
         return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
     except ConfigError:
-        # Several resources servers: the environment servers' pairs still route their agents.
-        mapping = _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict)
-        if mapping:
-            return mapping
-        raise
+        # Several resources servers: the environment servers' pairs route their agents, and every row can still
+        # route by its task_source or environment server stamp, so an empty mapping is not an error.
+        return _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict)
 
 
 def _selected_atif_resources_server_routes(
@@ -1110,6 +1112,12 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
+    if not _agent_to_rs_mapping_from_agent_blocks(server_client.global_config_dict):
+        # Without agent routes a row may route by its stamps to any resources server in the config.
+        agent_to_rs = {
+            **agent_to_rs,
+            **{name: name for name in _resources_server_names(server_client.global_config_dict)},
+        }
     non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
     if not non_stateless_rs:
         return None
