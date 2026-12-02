@@ -129,6 +129,7 @@ from responses_api_agents.opencode_agent.artifacts import (
     parse_opencode_session,
 )
 from responses_api_agents.opencode_agent.continuation import (
+    CONTEXT_OVERFLOW_ERROR,
     OpenCodeRunOutcome,
     classify_opencode_run,
     opencode_error_event_error,
@@ -198,7 +199,6 @@ _RESTORED_CHECK_ATTEMPTS = 3
 _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
-_CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
@@ -990,14 +990,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         accepts exit 0 too. A launch that ``reprompted`` a saved conversation ran ``reprompt_opencode.sh``, which
         exits 0 once the server answered.
         """
-        finishes = {_API_ERROR: None, _CONTEXT_OVERFLOW_ERROR: "error"}
+        finishes = {_API_ERROR: None, CONTEXT_OVERFLOW_ERROR: "error"}
         name = (native_result.get("error") or {}).get("name")
         return (
             cleanup is not None
             and (
                 cleanup["return_code"] == 0
                 if reprompted
-                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == _CONTEXT_OVERFLOW_ERROR)
+                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == CONTEXT_OVERFLOW_ERROR)
             )
             and not cleanup["timed_out"]
             and not cleanup["error"]
@@ -1014,7 +1014,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         the Environment Server still decides whether to retry the episode.
         """
         error = native_result.get("error") or {}
-        if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
+        if error.get("name") == CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if error.get("name") != _API_ERROR:
             return AgentOutcome(failure_kind="unknown")
@@ -1329,7 +1329,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         native_result = last_assistant_message(db_path)
         cleanup = {"return_code": return_code, "timed_out": False, "error": None}
         if self._reported_model_error(native_result, cleanup):
-            if native_result["error"]["name"] == _CONTEXT_OVERFLOW_ERROR:
+            if native_result["error"]["name"] == CONTEXT_OVERFLOW_ERROR:
                 return _LocalRunFailure("incomplete", "context_limit", None, native_result)
             return _LocalRunFailure(
                 "failed", "provider_error", _provider_error_message(native_result["error"]), native_result
@@ -3541,7 +3541,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and failure is None
             and self._reported_model_error(native_result, result, reprompted=state.reprompted_conversation)
         )
-        context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
+        context_limit = reported_error and (native_result.get("error") or {}).get("name") == CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
         if runtime is None:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
