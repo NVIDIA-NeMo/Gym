@@ -859,6 +859,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         settings = self._attempt_sandbox_settings()
         if settings is None:
             raise TypeError(f"{type(self).__name__} has no AttemptSandboxEnvironmentServerConfig")
+        mode = settings.verifier.mode or verifier_mode
+        supported = set(supported_verifier_modes or (verifier_mode,))
+        if mode not in supported:
+            modes = [name for name in VERIFIER_MODES if name in supported]
+            raise self._attempt_sandbox_refusal(
+                f"{self.config.name} sets verifier.mode {mode!r}, but {resources_server} says its /verify runs only "
+                f"in {modes}"
+            )
         if lent is not None:
             if settings.sandbox_provider is not None:
                 # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
@@ -868,14 +876,6 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     "the sandbox the Environment Server lends"
                 )
             return None
-        mode = settings.verifier.mode or verifier_mode
-        supported = set(supported_verifier_modes or (verifier_mode,))
-        if mode not in supported:
-            modes = [name for name in VERIFIER_MODES if name in supported]
-            raise self._attempt_sandbox_refusal(
-                f"{self.config.name} sets verifier.mode {mode!r}, but {resources_server} says its /verify runs only "
-                f"in {modes}"
-            )
         if settings.sandbox_provider is None:
             needs = [
                 *(["a sandbox group"] if group is not None else []),

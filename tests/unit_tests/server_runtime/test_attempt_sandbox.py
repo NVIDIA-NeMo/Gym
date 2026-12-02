@@ -965,6 +965,11 @@ def test_the_configured_verifier_mode_decides_where_verify_runs(
             "environment sets verifier.mode 'none', but 'resources' says its /verify runs only in ['separate']",
         ),
         (
+            {"configured": False, "verifier": {"mode": "none"}},
+            {"verifier_mode": "separate", "lent": SandboxAccess.model_validate(ACCESS)},
+            "environment sets verifier.mode 'none', but 'resources' says its /verify runs only in ['separate']",
+        ),
+        (
             {"verifier": {"mode": "separate"}},
             {"supported_verifier_modes": ["none", "shared"]},
             "environment sets verifier.mode 'separate', but 'resources' says its /verify runs only in "
