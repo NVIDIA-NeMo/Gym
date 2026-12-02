@@ -19,8 +19,21 @@ from fastapi.testclient import TestClient
 from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import NeMoGymFunctionCallOutput, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.models import CaptureStore, ModelCallCaptureConfig, install_model_call_capture, start_model_execution
+from nemo_gym.core import (
+    NeMoGymChatCompletion,
+    NeMoGymChatCompletionCreateParamsNonStreaming,
+    NeMoGymFunctionCallOutput,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+)
+from nemo_gym.models import (
+    BaseResponsesAPIModelConfig,
+    CaptureStore,
+    ModelCallCaptureConfig,
+    SimpleResponsesAPIModel,
+    install_model_call_capture,
+    start_model_execution,
+)
 from nemo_gym.rollouts import merge_model_call_capture_into_record, read_model_call_records
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory import (
@@ -1175,19 +1188,37 @@ def _refused_with_an_http_error(body: dict = Body()) -> JSONResponse:
     return JSONResponse({"type": "error", "error": {"type": "invalid_request_error"}}, status_code=400)
 
 
-def _refused_with_counts_of_zero(request: Request, body: dict = Body()) -> dict:
-    """Answer as ``vllm_model`` answers a request that its backend refused for its length, where it does not pass
-    the refusal on. The answer has HTTP 200 and counts of zero, and the execution facts of the call state the
-    refusal as its error category."""
+def _record_local_refusal(request: Request) -> None:
+    """Record the execution facts of a call as ``vllm_model`` records them for a request that its backend refused
+    for its length, where it does not pass the refusal on. They state the refusal as the error category of the
+    call and ``local`` as the source of the response."""
     execution = start_model_execution(request, upstream_attempted=True)
     execution["error_category"] = "context_length_exceeded"
     execution.update(response_source="local", local_response_reason="context_length_exceeded")
+
+
+def _refused_with_a_local_response(request: Request, body: dict = Body()) -> dict:
+    """Answer a refused request as ``vllm_model`` does, with HTTP 200 and counts of zero."""
+    _record_local_refusal(request)
     return {"content": [{"type": "text", "text": ""}], "usage": ZERO_USAGE}
+
+
+def _refused_with_a_local_stream_that_raises(request: Request, body: dict = Body()) -> StreamingResponse:
+    """Answer a refused request with a stream that states counts of zero in its first event and then raises."""
+    _record_local_refusal(request)
+    message_start = {"type": "message_start", "message": {"usage": ZERO_USAGE}}
+    return _truncated_answer("raises", f"event: message_start\ndata: {json.dumps(message_start)}\n\n")(body)
 
 
 def _answered_with_counts_of_zero(body: dict = Body()) -> dict:
     """Answer with a summary and counts of zero, which a model server writes where its answer states no usage."""
     return {"content": [{"type": "text", "text": "<summary>Other.</summary>"}], "usage": ZERO_USAGE}
+
+
+def _summary_request(session: str | None) -> dict:
+    """Return the body of a request for a summary that states ``session``, or no session for None."""
+    call = _captured_call("unnamed", "msg-unnamed", compact=True)
+    return (call if session is None else _stating_session(call, session))["request"]
 
 
 def _capture_summary_request(
@@ -1206,17 +1237,92 @@ def _capture_summary_request(
         ModelCallCaptureConfig(observability_enabled=True, model_call_capture_dir=capture_dir),
         model_server_name=MODEL_REF.name,
     )
-    call = _captured_call("unnamed", "msg-unnamed", compact=True)
-    request = (call if session is None else _stating_session(call, session))["request"]
+    request = _summary_request(session)
     TestClient(app, raise_server_exceptions=False).post(f"/ng-rollout/0-0{path}", json=request)
     record = read_model_call_records(CaptureStore(capture_dir), "0-0")[-1]
     assert record.request == request
     return record
 
 
+SUMMARY_TEXT = "<summary>Keep this.</summary>"
+
+
+class _ModelWithoutUsage(SimpleResponsesAPIModel):
+    """A model server whose backend answers a request with ``SUMMARY_TEXT`` and states no usage.
+
+    It records the answer as ``vllm_model`` records an answer of its backend, with the ``response_source``
+    ``upstream``.
+    """
+
+    async def responses(
+        self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
+    ) -> NeMoGymResponse:
+        execution = start_model_execution(request, upstream_attempted=True)
+        execution["response_source"] = "upstream"
+        text = {"type": "output_text", "text": SUMMARY_TEXT, "annotations": []}
+        message = {"type": "message", "id": "item", "role": "assistant", "status": "completed", "content": [text]}
+        return NeMoGymResponse(
+            id="msg-unnamed",
+            created_at=0,
+            model="model",
+            object="response",
+            output=[message],
+            tool_choice="auto",
+            parallel_tool_calls=True,
+            tools=[],
+        )
+
+    async def chat_completions(
+        self, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()
+    ) -> NeMoGymChatCompletion:
+        raise NotImplementedError
+
+
+async def _disconnect_after_summary_text(capture_dir: Path, session: str | None) -> ModelCallRecord:
+    """Send a streamed request for a summary to ``_ModelWithoutUsage`` and disconnect after the summary's text.
+
+    The request passes the capture middleware and the Messages handler of the model server, which converts the
+    answer of the backend and streams it. The client disconnects on the event that holds the text, before the
+    events that end the message. The capture writes the call to rollout ``0-0`` of ``capture_dir``, and its record
+    is returned. The request states ``session``, or no session for None.
+    """
+    server = _ModelWithoutUsage(
+        config=BaseResponsesAPIModelConfig(name=MODEL_REF.name, host="127.0.0.1", port=8081, entrypoint="app.py"),
+        server_client=MagicMock(
+            spec=ServerClient,
+            global_config_dict={"observability_enabled": True, "model_call_capture_dir": str(capture_dir)},
+        ),
+    )
+    request = _summary_request(session) | {"stream": True}
+    received: asyncio.Queue[dict] = asyncio.Queue()
+    await received.put({"type": "http.request", "body": json.dumps(request).encode()})
+
+    async def send(message: dict) -> None:
+        # The client disconnects on the event that holds the text and reads no later event.
+        if b"text_delta" in message.get("body", b""):
+            await received.put({"type": "http.disconnect"})
+            await asyncio.Event().wait()
+
+    # uvicorn states version 2.3 of the ASGI HTTP specification. Under that version a streaming response learns of
+    # a disconnect from a received message.
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "method": "POST",
+        "path": "/ng-rollout/0-0/v1/messages",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    # Bounded, because a stream that the disconnect did not stop would wait in ``send`` without end.
+    await asyncio.wait_for(server.setup_webserver()(scope, received.get, send), 5)
+    record = read_model_call_records(CaptureStore(capture_dir), "0-0")[-1]
+    assert record.request == request
+    return record
+
+
 def _facts(call: ModelCallRecord) -> tuple:
-    """Return the fields of a record that say whether its call used tokens."""
-    return call.dialect, call.status_code, call.error_category, call.tokens_in, call.tokens_out
+    """Return the record's dialect, status, error category, input and output token counts, and response source."""
+    return call.dialect, call.status_code, call.error_category, call.tokens_in, call.tokens_out, call.response_source
 
 
 async def _episode_with_compaction_attempt(tmp_path: Path, monkeypatch, outcome: str) -> AgentEpisode:
@@ -1248,9 +1354,9 @@ async def _episode_with_compaction_attempt(tmp_path: Path, monkeypatch, outcome:
 @pytest.mark.parametrize(
     ("ending", "facts"),
     [
-        ("ends", ("messages", 200, "stream_truncated", 10, 2)),
-        ("ends with an error event", ("messages", 200, "upstream_error", 10, 2)),
-        ("raises", ("messages", 200, "exception", None, None)),
+        ("ends", ("messages", 200, "stream_truncated", 10, 2, None)),
+        ("ends with an error event", ("messages", 200, "upstream_error", 10, 2, None)),
+        ("raises", ("messages", 200, "exception", None, None, None)),
     ],
     ids=["ends", "ends with an error event", "raises"],
 )
@@ -1277,6 +1383,31 @@ async def test_truncated_summary_call_leaves_usage_unreconciled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failed", "unknown"])
+@pytest.mark.parametrize("stated", ["session", None], ids=["states its session", "states no session"])
+async def test_truncated_summary_call_with_counts_of_zero_leaves_usage_unreconciled(
+    tmp_path: Path, monkeypatch, outcome: str, stated: str | None
+) -> None:
+    """The backend of the model server generated the text of a summary and stated no usage, and the client left
+    before the stream of the answer ended. The model server writes counts of zero where its backend states no
+    usage, so the record of the call counts zero tokens for a request that used tokens. No invocation names the
+    request, so the sum over the named calls lacks its tokens and the response keeps Claude Code's count."""
+    store = CaptureStore(tmp_path)
+    store.record("0-0", _captured_call("call-1", "msg-1"))
+    record = await _disconnect_after_summary_text(tmp_path, stated)
+    assert _facts(record) == ("messages", 200, "stream_truncated", 0, 0, "upstream")
+    assert record.response["content"] == [{"type": "text", "text": SUMMARY_TEXT}]
+    store.record("0-0", _captured_call("call-2", "msg-2"))
+
+    episode = await _episode_with_compaction_attempt(tmp_path, monkeypatch, outcome)
+
+    [invocation] = _records(episode.observations, AgentInvocation)
+    assert [reference.response_id for reference in invocation.model_calls] == ["msg-1", "msg-2"]
+    assert (episode.response.usage.input_tokens, episode.response.usage.output_tokens) == (100, 7)
+    assert "model_usage_reconciliation_unavailable" in {gap.code for gap in episode.observations.gaps}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session", "path", "first_event", "dialect"),
     [("other", "/v1/messages", MESSAGE_START, "messages"), ("session", "/v1/chat/completions", CHAT_CHUNK, "chat")],
@@ -1285,13 +1416,13 @@ async def test_truncated_summary_call_leaves_usage_unreconciled(
 async def test_truncated_call_of_another_activation_or_api_keeps_usage_reconciled(
     tmp_path: Path, monkeypatch, session: str, path: str, first_event: str, dialect: str
 ) -> None:
-    """A truncated call whose record counts tokens leaves the sum over the named calls complete in two cases. In
-    the first the request for a summary states the session of another activation. In the second the request holds
-    the summary instruction and is a request to the Chat Completions API, which Claude Code does not call."""
+    """A truncated call leaves the sum over the named calls complete in two cases. In the first the request for a
+    summary states the session of another activation. In the second the request holds the summary instruction and
+    is a request to the Chat Completions API, which Claude Code does not call."""
     store = CaptureStore(tmp_path)
     store.record("0-0", _captured_call("call-1", "msg-1"))
     record = _capture_summary_request(tmp_path, session, _truncated_answer(first_event=first_event), path)
-    assert _facts(record) == (dialect, 200, "stream_truncated", 10, 2)
+    assert _facts(record) == (dialect, 200, "stream_truncated", 10, 2, None)
     store.record("0-0", _captured_call("call-2", "msg-2"))
 
     episode = await _episode_with_compaction_attempt(tmp_path, monkeypatch, "failed")
@@ -1304,17 +1435,19 @@ async def test_truncated_call_of_another_activation_or_api_keeps_usage_reconcile
 @pytest.mark.parametrize(
     ("answer", "facts"),
     [
-        (_refused_with_an_http_error, ("messages", 400, "client_error", None, None)),
-        (_refused_with_counts_of_zero, ("messages", 200, "context_length_exceeded", 0, 0)),
+        (_refused_with_an_http_error, ("messages", 400, "client_error", None, None, None)),
+        (_refused_with_a_local_response, ("messages", 200, "context_length_exceeded", 0, 0, "local")),
+        (_refused_with_a_local_stream_that_raises, ("messages", 200, "context_length_exceeded", None, None, "local")),
     ],
-    ids=["an HTTP error", "HTTP 200 and counts of zero"],
+    ids=["an HTTP error", "HTTP 200 and a local response", "a local response whose stream raises"],
 )
 async def test_refused_summary_request_keeps_usage_reconciled(
     tmp_path: Path, monkeypatch, answer: Callable[..., object], facts: tuple
 ) -> None:
     """A refused request for a summary used no token, so the usage is the sum of the two calls that the invocation
     names. The model server began no successful answer where it refused with an HTTP error. Where it answered the
-    refusal itself, the capture holds counts of zero and the refusal as the error category of the call."""
+    refusal itself, the record states ``local`` as the source of the response. It states that also where the
+    stream of the answer raised, so that the capture read no count."""
     store = CaptureStore(tmp_path)
     store.record("0-0", _captured_call("call-1", "msg-1"))
     assert _facts(_capture_summary_request(tmp_path, "session", answer)) == facts
@@ -1335,7 +1468,7 @@ async def test_answered_summary_request_with_counts_of_zero_leaves_usage_unrecon
     store = CaptureStore(tmp_path)
     store.record("0-0", _captured_call("call-1", "msg-1"))
     record = _capture_summary_request(tmp_path, None, _answered_with_counts_of_zero)
-    assert _facts(record) == ("messages", 200, None, 0, 0)
+    assert _facts(record) == ("messages", 200, None, 0, 0, None)
     store.record("0-0", _captured_call("call-2", "msg-2"))
 
     episode = await _episode_with_compaction_attempt(tmp_path, monkeypatch, "failed")
