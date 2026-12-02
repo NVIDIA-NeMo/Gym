@@ -62,6 +62,34 @@ class SandboxVerificationConfig(BaseModel):
     metadata: dict[str, str] = Field(default_factory=dict)
     provider_options: dict[str, Any] = Field(default_factory=dict)
 
+    def no_network_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
+        """Restrict this verifier's provider instance to offline execution, preserving the job's shared settings."""
+        if len(provider) != 1:
+            raise ValueError("A separate verifier requires exactly one resolved sandbox provider")
+        name, settings = next(iter(provider.items()))
+        if settings is None:
+            settings = {}
+        if not isinstance(settings, Mapping):
+            raise ValueError(f"Expected a configuration mapping for verifier provider {name!r}")
+        create = settings.get("create") or {}
+        deny_all = {"defaultAction": "deny", "egress": []}
+        if name == "opensandbox":
+            if (settings.get("networking") or {}).get("enforces_network_policy") is not True:
+                raise ValueError("A separate OpenSandbox verifier requires networking.enforces_network_policy=true")
+            if self.provider_options.get("network_policy") != deny_all:
+                raise ValueError("A separate OpenSandbox verifier requires a deny-all network_policy with empty egress")
+            return provider
+        if name == "e2b":
+            if self.provider_options.get("network_policy", deny_all) != deny_all:
+                raise ValueError("A separate E2B verifier requires a deny-all network_policy")
+            return {name: {**settings, "create": {**create, "allow_internet_access": False, "network": None}}}
+        if name == "docker":
+            run_args = [*(create.get("extra_run_args") or ()), *(self.provider_options.get("run_args") or ())]
+            if any(arg.split("=", 1)[0] in {"--net", "--network"} for arg in run_args):
+                raise ValueError("A separate Docker verifier cannot override its network with additional run arguments")
+            return {name: {**settings, "create": {**create, "network": "none"}}}
+        raise ValueError(f"Provider {name!r} cannot enforce no_network for a separate verifier sandbox")
+
     @field_validator("resources", mode="before")
     @classmethod
     def _parse_resources(cls, value: object) -> object:

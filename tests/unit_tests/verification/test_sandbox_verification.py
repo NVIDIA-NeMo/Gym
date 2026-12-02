@@ -194,3 +194,21 @@ async def test_runs_the_runner_through_the_local_provider(tmp_path: Path) -> Non
         work_dir=str(tmp_path / "work"),
     )
     assert result == 42
+
+
+def test_verifier_network_is_disabled_without_changing_the_shared_provider():
+    config = SandboxVerificationConfig(provider_options={"network_policy": {"defaultAction": "deny", "egress": []}})
+    docker = {"docker": {"create": {"network": "bridge"}}}
+    assert config.no_network_provider(docker)["docker"]["create"]["network"] == "none"
+    assert docker["docker"]["create"]["network"] == "bridge"
+    assert config.no_network_provider({"e2b": {}})["e2b"]["create"]["allow_internet_access"] is False
+    enforcing = {"opensandbox": {"networking": {"enforces_network_policy": True}}}
+    assert config.no_network_provider(enforcing) == enforcing
+    with pytest.raises(ValueError, match="enforces_network_policy"):
+        config.no_network_provider({"opensandbox": {}})
+    with pytest.raises(ValueError, match="deny-all network_policy"):
+        SandboxVerificationConfig().no_network_provider(enforcing)
+    with pytest.raises(ValueError, match="cannot enforce no_network"):
+        config.no_network_provider({"enroot": {}})
+    with pytest.raises(ValueError, match="cannot override"):
+        config.no_network_provider({"docker": {"create": {"extra_run_args": ["--network=bridge"]}}})

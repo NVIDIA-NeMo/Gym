@@ -1129,6 +1129,8 @@ class OpenSandboxNetworkingConfig:
     loopback_forwarding: bool = False
     python_executable: str = "python3"
     setup_command: str | None = None
+    # Whether this deployment enforces the per-sandbox egress policy at the network layer.
+    enforces_network_policy: bool = False
 
 
 @dataclass
