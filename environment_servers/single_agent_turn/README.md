@@ -87,3 +87,39 @@ With partial-rollout checkpointing on, the agent of an episode that grants `mcp`
 A restore rebuilds a borrowed sandbox under a new ID. When the replacement attempt continues an episode whose agent had not closed yet, it first seeds the Resources and agent sessions again: the Resources Server returns the restored sandbox, and the agent re-binds its restored session to that sandbox and to the replacement attempt's tool grants, such as a new MCP session token. Seeding again is idempotent, so a checkpoint does not wait for it, and a crash during it seeds again after the next restore. An episode without a borrowed sandbox seeds nothing again.
 
 The server supports `num_workers > 1`. Episode state and cleanup remain local to the worker handling that request. `max_concurrent_episodes` and queue admission are also enforced independently by each worker, so the deployment-wide concurrency limit is approximately `num_workers * max_concurrent_episodes`.
+
+## A sandbox for each attempt
+
+This server can start a sandbox for each attempt, lend it to the agent and verifier, and stop it. Set `sandbox_provider` to a named provider block and `sandbox_config` to the sandbox's settings. Set both fields together. The agent must accept the borrowed sandbox at seed. If its harness runs inside the sandbox, include the harness and its dependencies in the image or make its package sources reachable under the configured egress rule.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    sandbox_provider: attempt_sandboxes  # a top-level sandbox provider block
+    sandbox_config:
+      image: python:3.13-slim
+      workdir: /workspace
+      ttl_s: 25200  # allow for the episode, cleanup and checkpoint pauses
+      network: model_only
+      model_server: policy_model  # the agent's model server
+```
+
+For OpenSandbox, the example requires packet-level egress enforcement on the deployment.
+Set `networking.enforces_network_policy: true` in the OpenSandbox provider block once it enforces that policy.
+
+The server manages one sandbox per attempt:
+
+| Step | What happens |
+|------|--------------|
+| Seed | After the Resources and tool server seeds, the server starts the sandbox through its `OwnedSandboxes` with the typed network rule, then seeds the agent with operate-scope `sandbox_access` to it. A Resources seed that lends a sandbox of its own fails the attempt (not retried): one attempt has one sandbox owner. |
+| Agent turn | The harness chooses which operations to run through the borrowed handle. `model_only` limits connections from the sandbox to the model server's host. Operations the harness runs on the agent host use that host's network policy. |
+| Verify | After the agent closes, `/verify` also receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to the same sandbox. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
+| Cleanup | At episode end the server closes the agent session and then stops the sandbox. At server shutdown, outstanding cleanups run concurrently so a stalled agent close cannot prevent a sandbox stop. On providers that enforce `ttl_s`, expiration also reclaims a sandbox after a server crash. Enroot, Apptainer, bwrap and OpenShell ignore `ttl_s` and warn at creation. An orphan on these providers needs manual cleanup. |
+
+`sandbox_config` must name a network rule (`network`) and a positive, finite lifetime in seconds (`ttl_s`). When an episode timeout is configured, `ttl_s` must exceed `default_episode_timeout_seconds` plus `cleanup_timeout_seconds`. A checkpoint pauses the episode deadline while the provider's lifetime keeps counting, so allow additional time for checkpoint pauses. With no episode timeout, size `ttl_s` for the full expected elapsed time, including cleanup.
+
+A rule allows each named server's whole host, so `model_only` also reaches other servers on the model server's node. An episode that grants tools (`resources_tool_transports` or `tool_servers`) needs `network: model_and_tools` with those servers in `sandbox_config.tool_servers`, since a harness in the sandbox calls them from there.
+
+At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. If the sandbox cannot start, its working directory cannot be created, or the sandbox cannot be lent to the verifier, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
+
+Grading runs with the network rule the sandbox started with, and anything the agent left running keeps running until the sandbox stops: providers cannot change a running sandbox's egress yet.

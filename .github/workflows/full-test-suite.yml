@@ -25,6 +25,8 @@ on:
         default: true
         type: boolean
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -41,11 +43,14 @@ jobs:
   full-test-suite:
     name: Full Test Suite
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -86,6 +91,8 @@ jobs:
   server-suite:
     name: Server suite (shard ${{ matrix.shard }})
     runs-on: nemo-ci-aws-cpu-4-16
+    permissions:
+      contents: read
     env:
       NEMO_GYM_TEST_DATA_ROOT: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1
       NLTK_DATA: /mnt/s3-data-ro/nemo-fw/TestData/nemo_gym/v1/nltk_data
@@ -98,6 +105,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -304,6 +312,8 @@ jobs:
   test-wheel-install:
     name: Test Wheel Use
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       NEMO_GYM_ALLOW_PRERELEASE: "true"
       # Extra indexes take priority over the default index: resolve Gym from our wheel first.
@@ -312,6 +322,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -477,7 +489,7 @@ jobs:
           fi
       - name: Notify Gym alerts channel
         if: steps.ref_check.outputs.allowed == 'true'
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
