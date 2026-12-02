@@ -51,6 +51,7 @@ from nemo_gym.core import (
     NeMoGymChoice,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    current_endpoint_key,
     current_model_sampling_segment,
     current_rollout_id,
     current_session_key,
@@ -1382,6 +1383,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             for base_url in self.config.base_url
         ]
 
+        # Keyed by what picks a call's endpoint: its endpoint key if it carries one, else its session.
         self._session_id_to_client: Dict[str, NeMoGymAsyncOpenAI] = dict()
         # Keyed by base_url so the record outlives a client rebind to the same address.
         self._endpoint_health: Dict[str, _EndpointHealth] = dict()
@@ -3017,9 +3019,11 @@ class VLLMModel(SimpleResponsesAPIModel):
         # collect them. Keying on the session keeps its turns on one endpoint. This is the same key
         # the outbound session header carries, so an upstream router and this server agree.
         session_id = current_session_key() or request.session[SESSION_ID_KEY]
-        client = self._session_id_to_client.get(session_id)
+        # Calls that carry the same endpoint key share an endpoint, whatever their sessions.
+        endpoint_key = current_endpoint_key() or session_id
+        client = self._session_id_to_client.get(endpoint_key)
         if self.config.route_around_failing_endpoints:
-            hashed = self._hashed_client(session_id)
+            hashed = self._hashed_client(endpoint_key)
             if client is not hashed and self._endpoint_serves(hashed):
                 # The session's own endpoint serves again, or is due for its trial
                 # call: this call goes back to it. Sessions moved off a failed
@@ -3030,32 +3034,32 @@ class VLLMModel(SimpleResponsesAPIModel):
             elif client is not None and not self._endpoint_serves(client):
                 client = None
         if client is None:
-            client = self._assign_client(session_id)
-        self._session_id_to_client[session_id] = client
+            client = self._assign_client(endpoint_key)
+        self._session_id_to_client[endpoint_key] = client
         note_generation_backend(getattr(client, "base_url", None))
 
         return client
 
-    def _hashed_client(self, session_id: str) -> NeMoGymAsyncOpenAI:
+    def _hashed_client(self, endpoint_key: str) -> NeMoGymAsyncOpenAI:
         # Uvicorn workers do not share the session cache. A stable assignment keeps
         # every turn in a session on the same vLLM endpoint across workers.
-        return self._clients[self._hashed_index(session_id, len(self._clients))]
+        return self._clients[self._hashed_index(endpoint_key, len(self._clients))]
 
     @staticmethod
-    def _hashed_index(session_id: str, n: int) -> int:
-        digest = hashlib.sha256(session_id.encode("utf-8")).digest()
+    def _hashed_index(endpoint_key: str, n: int) -> int:
+        digest = hashlib.sha256(endpoint_key.encode("utf-8")).digest()
         return int.from_bytes(digest[:8], byteorder="big") % n
 
-    def _assign_client(self, session_id: str) -> NeMoGymAsyncOpenAI:
-        client = self._hashed_client(session_id)
+    def _assign_client(self, endpoint_key: str) -> NeMoGymAsyncOpenAI:
+        client = self._hashed_client(endpoint_key)
         if not self.config.route_around_failing_endpoints or self._endpoint_serves(client):
             return client
         # The same digest picks among the serving endpoints, so the assignment stays a
-        # function of the session id and of which endpoints have failed.
+        # function of the key and of which endpoints have failed.
         serving = [candidate for candidate in self._clients if not self._endpoint_failed(candidate)]
         if not serving:
             return client
-        return serving[self._hashed_index(session_id, len(serving))]
+        return serving[self._hashed_index(endpoint_key, len(serving))]
 
     def _endpoint_failed(self, client: NeMoGymAsyncOpenAI) -> bool:
         health = self._endpoint_health.get(client.base_url)

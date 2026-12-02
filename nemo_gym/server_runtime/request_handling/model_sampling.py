@@ -31,6 +31,7 @@ from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
     ModelCallSampling,
     decode_model_sampling,
+    endpoint_key_context,
     model_sampling_context,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
@@ -98,7 +99,8 @@ class ModelSamplingMiddleware:
     Values replace the request's ``temperature`` and ``top_p``. Their ``max_output_tokens`` caps the request's own
     output-token limit, so a smaller limit the caller set is kept. ``null`` leaves the request as its caller sent it.
     Either way the segment is stripped from the path and stays the current segment while the server handles the
-    call. With ``required``, a generation call without a segment fails.
+    call. With ``required``, a generation call without a segment fails. The values' ``endpoint_key`` is the current
+    endpoint key for the same span and is never written into the request.
 
     Only the body of a POST to a generation route is rewritten; other routes keep their body. Responses, streamed or
     not, pass through unchanged.
@@ -133,7 +135,8 @@ class ModelSamplingMiddleware:
 
         scope = scope_with_routed_path(scope, parsed.routed_path)
         limit_fields = _TOKEN_LIMIT_FIELDS.get(parsed.api_path) if scope["method"] == "POST" else None
-        with model_sampling_context(parsed.segment):
+        endpoint_key = parsed.sampling.endpoint_key if parsed.sampling is not None else None
+        with model_sampling_context(parsed.segment), endpoint_key_context(endpoint_key):
             if parsed.sampling is None or limit_fields is None:
                 await self.app(scope, receive, send)
                 return
@@ -164,7 +167,8 @@ class ModelSamplingMiddleware:
             await _reject(scope, receive, send, "A model request with sampling values must be a JSON object")
             return
 
-        values = sampling.model_dump(exclude_none=True)
+        # The endpoint key picks the engine endpoint; the engine never sees it.
+        values = sampling.model_dump(exclude_none=True, exclude={"endpoint_key"})
         cap = values.pop("max_output_tokens", None)
         body.update(values)
         if cap is not None:

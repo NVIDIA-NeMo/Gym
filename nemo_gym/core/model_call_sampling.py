@@ -23,6 +23,10 @@ Gym never interprets them.
 In such a run, a call from a caller the framework does not train, such as a verifier's LLM judge, carries
 ``/ng-sampling/null``: it keeps the sampling its caller chose, and its own Model Server's ``sampling_overrides``.
 A run whose rows carry no values, such as Gym-only evaluation, adds no segment.
+
+The values may also carry an ``endpoint_key``, which is not a sampling value and never enters the request. A Model
+Server with several engine endpoints sends the calls that share a key to one endpoint, so a framework can keep
+rollouts that share a prompt on one endpoint. A call without one is keyed by its session.
 """
 
 import base64
@@ -48,6 +52,9 @@ class ModelCallSampling(BaseModel):
     The Model Server sends the smaller of ``max_output_tokens`` and the call's own limit, so a harness that reserves
     fewer tokens, near the end of its context or for a summary, keeps its limit. An unset field leaves the call's own
     value.
+
+    ``endpoint_key`` is not a sampling value and is never sent to the engine. A Model Server with several engine
+    endpoints sends the calls that share a key to the same endpoint; unset, the call's session picks its endpoint.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -57,6 +64,8 @@ class ModelCallSampling(BaseModel):
     top_p: Optional[float] = Field(default=None, gt=0, le=1, allow_inf_nan=False)
     # The largest integer that JSON readers using doubles represent exactly.
     max_output_tokens: Optional[int] = Field(default=None, gt=0, le=2**53 - 1)
+    # Only hashed, so any text serves; the length keeps the encoded segment well under its limit.
+    endpoint_key: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
 
 # The segment value of a call whose caller keeps its own sampling.
@@ -136,6 +145,24 @@ def model_sampling_context(segment: Optional[str]) -> Iterator[None]:
         yield
     finally:
         _MODEL_SAMPLING_SEGMENT.reset(token)
+
+
+_ENDPOINT_KEY: ContextVar[Optional[str]] = ContextVar("nemo_gym_model_call_endpoint_key", default=None)
+
+
+def current_endpoint_key() -> Optional[str]:
+    """Return the endpoint key of the model call this Model Server is handling, or ``None`` when it carries none."""
+    return _ENDPOINT_KEY.get()
+
+
+@contextmanager
+def endpoint_key_context(endpoint_key: Optional[str]) -> Iterator[None]:
+    """Give the model call handled inside the block the endpoint key ``endpoint_key``."""
+    token = _ENDPOINT_KEY.set(endpoint_key)
+    try:
+        yield
+    finally:
+        _ENDPOINT_KEY.reset(token)
 
 
 def model_sampling_path_segment(segment: Optional[str]) -> str:

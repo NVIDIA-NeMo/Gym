@@ -71,6 +71,20 @@ def test_values_a_generation_server_would_reject_fail_validation(values: dict) -
         ModelCallSampling(**values)
 
 
+def test_an_endpoint_key_survives_the_url_and_an_unset_one_adds_nothing() -> None:
+    sampling = ModelCallSampling(temperature=0.7, endpoint_key="3f2a9c0d.group-1")
+
+    assert decode_model_sampling(encode_model_sampling(sampling)) == sampling
+    # A run that sets no key sends the segment it sent before the field existed.
+    assert encode_model_sampling(ModelCallSampling(temperature=0.7)) == _encoded(b'{"temperature":0.7}')
+
+
+@pytest.mark.parametrize("endpoint_key", ["", "x" * 129, 7])
+def test_an_endpoint_key_is_short_text(endpoint_key) -> None:
+    with pytest.raises(ValidationError):
+        ModelCallSampling(endpoint_key=endpoint_key)
+
+
 def test_the_cap_accepts_the_largest_integer_json_doubles_represent() -> None:
     assert ModelCallSampling(max_output_tokens=2**53 - 1).max_output_tokens == 2**53 - 1
 

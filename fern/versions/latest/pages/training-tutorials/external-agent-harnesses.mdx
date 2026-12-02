@@ -464,6 +464,12 @@ row["_ng_model_sampling"] = {"temperature": 1.0, "top_p": 1.0, "max_output_token
 
 `temperature` and `top_p` replace the values of every model call the rollout's agent makes. `max_output_tokens` caps each call's output limit. Gym leaves a field you omit to the call. The task itself is unchanged.
 
+The values can also carry `endpoint_key`, which is not a sampling value and is never sent to the engine. A vLLM model server with [several endpoints](/model-server/vllm#use-vllmmodel-with-multiple-replicas-of-a-model-endpoint) sends the model calls that carry the same key to the same endpoint, so a framework can keep rollouts that share a prompt on one endpoint:
+
+```python
+row["_ng_model_sampling"] = {"temperature": 1.0, "top_p": 1.0, "max_output_tokens": 8192, "endpoint_key": prompt_id}
+```
+
 Also add this block to the Gym config, naming the model servers of the agents you train:
 
 ```yaml
