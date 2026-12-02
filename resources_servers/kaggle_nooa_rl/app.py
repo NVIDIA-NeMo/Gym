@@ -53,7 +53,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     SimpleResourcesServer,
 )
-from resources_servers.kaggle_nooa_rl.grade import file_value, grade
+from resources_servers.kaggle_nooa_rl.grade import file_value, grade, submission_limit
 from resources_servers.kaggle_nooa_rl.task_data import TASK_ID_PATTERN
 
 
@@ -129,14 +129,42 @@ def _open_submission(workspace: Path) -> BinaryIO | None:
     return os.fdopen(fd, "rb")
 
 
-def _copy_submission(workspace: Path, target: Path | None) -> str | None:
-    """sha256 of the submission; with ``target``, also copy it there. None if there is no file."""
+class SubmissionTooLarge(Exception):
+    """The submission is (or grew while read to be) larger than the task's byte limit."""
+
+    def __init__(self, digest: str) -> None:
+        super().__init__("submission too large")
+        self.digest = digest
+
+
+def _read_chunk(stream: BinaryIO, size: int) -> bytes:
+    return stream.read(size)
+
+
+def _oversize_digest(st: os.stat_result) -> str:
+    # Change detection without reading the file: size and mtime identify an oversized file.
+    return hashlib.sha256(f"oversized:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
+def _copy_submission(workspace: Path, target: Path | None, limit: int | None = None) -> str | None:
+    """sha256 of the submission; with ``target``, also copy it there. None if there is no file.
+
+    With ``limit``, a file larger than ``limit`` bytes (at open, or as it grows while read) raises
+    ``SubmissionTooLarge`` after reading at most ``limit`` + one chunk.
+    """
     stream = _open_submission(workspace)
     if stream is None:
         return None
     digest = hashlib.sha256()
+    read = 0
     with stream, target.open("wb") if target is not None else open(os.devnull, "wb") as out:
-        while chunk := stream.read(1 << 20):
+        st = os.fstat(stream.fileno())
+        if limit is not None and st.st_size > limit:
+            raise SubmissionTooLarge(_oversize_digest(st))
+        while chunk := _read_chunk(stream, 1 << 20):
+            read += len(chunk)
+            if limit is not None and read > limit:
+                raise SubmissionTooLarge(_oversize_digest(os.fstat(stream.fileno())))
             digest.update(chunk)
             out.write(chunk)
     return digest.hexdigest()
@@ -144,7 +172,7 @@ def _copy_submission(workspace: Path, target: Path | None) -> str | None:
 
 def _link_or_copy(source: str, target: str) -> None:
     try:
-        os.link(source, target)  # no new inode: the cluster file-count quota is tight
+        os.link(source, target)  # no new inode (file-count quotas)
     except OSError:
         shutil.copy2(source, target)
 
@@ -179,6 +207,7 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
     session_id_to_task: dict[str, str] = Field(default_factory=dict)
     model_config = ConfigDict(arbitrary_types_allowed=True)
     stage_locks: dict[str, asyncio.Lock] = Field(default_factory=dict)
+    submission_limits: dict[str, int] = Field(default_factory=dict)
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -224,8 +253,29 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
             hide_paths=[self.config.private_root],
         )
 
+    def _limit(self, task_id: str | None) -> int | None:
+        """The task's submission byte limit, read once per task from its trusted answers file."""
+        if task_id is None:
+            return None
+        if task_id not in self.submission_limits:
+            self.submission_limits[task_id] = submission_limit(Path(self.config.private_root) / task_id)
+        return self.submission_limits[task_id]
+
+    def _bounded_copy(self, request: Request, task_id: str | None, target: Path | None) -> tuple[str | None, bool]:
+        """(digest, too large). Reads at most the task's limit; an oversized file is not copied."""
+        try:
+            limit = self._limit(task_id)
+        except Exception:  # a broken task: grading reports it as infra_error
+            limit = None
+        try:
+            return _copy_submission(self._workspace(request), target, limit), False
+        except SubmissionTooLarge as error:
+            return error.digest, True
+
     async def submission_hash(self, request: Request) -> SubmissionHashResponse:
-        return SubmissionHashResponse(hash=await asyncio.to_thread(_copy_submission, self._workspace(request), None))
+        task_id = self.session_id_to_task.get(request.session[SESSION_ID_KEY])
+        digest, _ = await asyncio.to_thread(self._bounded_copy, request, task_id, None)
+        return SubmissionHashResponse(hash=digest)
 
     async def grade_submission(self, request: Request) -> GradeSubmissionResponse:
         task_id = self.session_id_to_task.get(request.session[SESSION_ID_KEY])
@@ -234,7 +284,9 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
         with tempfile.TemporaryDirectory() as tmp:
             # Grade a copy, so later writes by the agent cannot change what was scored.
             copy = Path(tmp) / "submission.csv"
-            digest = await asyncio.to_thread(_copy_submission, self._workspace(request), copy)
+            digest, too_large = await asyncio.to_thread(self._bounded_copy, request, task_id, copy)
+            if too_large:
+                return GradeSubmissionResponse(hash=digest, status="no_credit", reason="submission too large")
             private = Path(self.config.private_root) / task_id
             result = await asyncio.to_thread(grade, copy, private, self.config.anchors_file)
             return GradeSubmissionResponse(hash=digest, **asdict(result))

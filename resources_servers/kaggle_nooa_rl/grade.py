@@ -52,15 +52,31 @@ def read_submission(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
 
 
+def normalized_cells(column: pd.Series) -> list[str]:
+    """A target column as the grader sees it: stripped text, or floats when every cell is a number.
+
+    Identity (``content_key``) and the constant-prediction check both use it, so two spellings of
+    the same predictions (0.5, 0.50, 5e-1) always get the same grade.
+    """
+    text = column.str.strip()
+    numbers = pd.to_numeric(text, errors="coerce")
+    return [repr(float(x)) for x in numbers] if numbers.notna().all() else list(text)
+
+
 def content_key(pred: pd.DataFrame, targets: list[str]) -> str:
     """sha256 of the target columns, rows in answer-id order; numeric columns as floats."""
     digest = hashlib.sha256()
     for target in targets:
-        text = pred[target].str.strip()
-        numbers = pd.to_numeric(text, errors="coerce")
-        cells = [repr(float(x)) for x in numbers] if numbers.notna().all() else list(text)
-        digest.update(json.dumps([target, cells]).encode())
+        digest.update(json.dumps([target, normalized_cells(pred[target])]).encode())
     return digest.hexdigest()
+
+
+def submission_limit(private: Path, answers: pd.DataFrame | None = None) -> int:
+    """The largest submission this task grades, in bytes (from the trusted answers file)."""
+    if answers is None:
+        answers = read_submission(private / "answers.csv")
+    size = (private / "answers.csv").stat().st_size
+    return max(MAX_BYTES_FACTOR * size, MAX_CELL_BYTES * answers.size) + (10 << 20)
 
 
 def raw_score(submission: Path, private: Path) -> tuple[float | None, str, str | None]:
@@ -68,8 +84,7 @@ def raw_score(submission: Path, private: Path) -> tuple[float | None, str, str |
     meta = json.loads((private / "meta.json").read_text())
     answers = read_submission(private / "answers.csv")
     id_col, targets = meta["id_column"], list(meta["targets"])
-    size = (private / "answers.csv").stat().st_size
-    limit = max(MAX_BYTES_FACTOR * size, MAX_CELL_BYTES * answers.size) + (10 << 20)
+    limit = submission_limit(private, answers)
     if not submission.is_file():
         return None, "no submission file", None
     if submission.stat().st_size > limit:
@@ -85,7 +100,7 @@ def raw_score(submission: Path, private: Path) -> tuple[float | None, str, str |
         return None, "ids differ from the test set", None
     pred = pred.set_index(id_col).loc[answers[id_col]].reset_index()
     content = content_key(pred, targets)
-    if all(pred[t].nunique() <= 1 for t in targets):
+    if all(len(set(normalized_cells(pred[t]))) <= 1 for t in targets):
         return None, "constant prediction", content
     try:
         value = score(meta["metric"], answers, pred, targets)

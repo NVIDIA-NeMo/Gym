@@ -147,8 +147,11 @@ def _apk(actual: list[str], predicted: list[str], k: int) -> float:
 
 
 def _ndcg(actual: list[str], predicted: list[str], k: int) -> float:
-    gains = [1.0 / math.log2(i + 2) for i, item in enumerate(predicted[:k]) if item in actual]
-    ideal = sum(1.0 / math.log2(i + 2) for i in range(min(len(actual), k)))
+    # A repeated item earns gain only at its first rank (as in _apk), so repeats cannot exceed 1.
+    gains = [
+        1.0 / math.log2(i + 2) for i, item in enumerate(predicted[:k]) if item in actual and item not in predicted[:i]
+    ]
+    ideal = sum(1.0 / math.log2(i + 2) for i in range(min(len(set(actual)), k)))
     return sum(gains) / ideal if ideal else 0.0
 
 
@@ -234,28 +237,64 @@ def _rmspe(t: np.ndarray, p: np.ndarray) -> float:
     return math.sqrt(np.mean(((t[mask] - p[mask]) / t[mask]) ** 2)) if mask.any() else 0.0
 
 
-def _pixels(rle: str) -> np.ndarray:
-    runs = np.array(str(rle).split(), dtype=float).astype(np.int64).reshape(-1, 2)  # "12.0 3" too
-    return np.concatenate([np.arange(s, s + n) for s, n in runs]) if len(runs) else runs[:, 0]
+def _run_numbers(rle: str) -> list[tuple[int, int]]:
+    """Pairs of non-negative integers ("12.0 3" too); anything else is an invalid mask (ValueError)."""
+    values = [float(x) for x in str(rle).split()]
+    if len(values) % 2 or any(not math.isfinite(v) or v < 0 or v != int(v) for v in values):
+        raise ValueError("run-length mask needs pairs of non-negative integers")
+    numbers = [int(v) for v in values]
+    return list(zip(numbers[::2], numbers[1::2]))
 
 
-def _value_runs(rle: str) -> np.ndarray:
+def _merge(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Union of half-open [start, end) intervals, sorted and disjoint."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(iv for iv in intervals if iv[1] > iv[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _pixels(rle: str) -> list[tuple[int, int]]:
+    """The mask of a "start length ..." run-length code, as disjoint pixel intervals (never expanded)."""
+    return _merge([(start, start + length) for start, length in _run_numbers(rle)])
+
+
+def _value_runs(rle: str) -> list[tuple[int, int]]:
     """Pixels set to 1 in a full-image run-length code of "value count" pairs ("0 5 1 3 0 2")."""
-    runs = np.array(str(rle).split(), dtype=float).reshape(-1, 2)
-    ends = np.cumsum(runs[:, 1]).astype(np.int64)
-    starts = ends - runs[:, 1].astype(np.int64)
-    on = [np.arange(s, e) for v, s, e in zip(runs[:, 0], starts, ends) if v > 0.5]
-    return np.concatenate(on) if on else np.array([], dtype=np.int64)
+    on, position = [], 0
+    for value, count in _run_numbers(rle):
+        if value > 0:
+            on.append((position, position + count))
+        position += count
+    return _merge(on)
+
+
+def _size(mask: list[tuple[int, int]]) -> int:
+    return sum(end - start for start, end in mask)
+
+
+def _overlap(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    i = j = total = 0
+    while i < len(a) and j < len(b):
+        total += max(0, min(a[i][1], b[j][1]) - max(a[i][0], b[j][0]))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def _mask_dice(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> float:
+    both = _size(a) + _size(b)
+    return 2 * _overlap(a, b) / both if both else 1.0
 
 
 def _dice_value_runs(t: pd.Series, p: pd.Series) -> float:
     """Mean per-row dice of "value count" run-length masks, empty vs empty = 1."""
-    scores = []
-    for x, y in zip(t, p):
-        a, b = _value_runs(x), _value_runs(y)
-        both = len(a) + len(b)
-        scores.append(2 * len(np.intersect1d(a, b)) / both if both else 1.0)
-    return float(np.mean(scores))
+    return float(np.mean([_mask_dice(_value_runs(x), _value_runs(y)) for x, y in zip(t, p)]))
 
 
 def _dice(t: pd.Series, p: pd.Series) -> float:
@@ -264,12 +303,7 @@ def _dice(t: pd.Series, p: pd.Series) -> float:
     if t.str.strip().isin(["0", "1"]).all():
         a, b = as_float(t) > 0.5, as_float(p) > 0.5
         return 2 * (a & b).sum() / (a.sum() + b.sum()) if a.any() or b.any() else 1.0
-    scores = []
-    for x, y in zip(t, p):
-        a, b = _pixels(x), _pixels(y)
-        both = len(a) + len(b)
-        scores.append(2 * len(np.intersect1d(a, b)) / both if both else 1.0)
-    return float(np.mean(scores))
+    return float(np.mean([_mask_dice(_pixels(x), _pixels(y)) for x, y in zip(t, p)]))
 
 
 _TOKEN = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]|\w+|[^\w\s]")
