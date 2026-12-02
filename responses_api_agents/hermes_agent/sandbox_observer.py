@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from time import monotonic, time
 from typing import Any
+from uuid import uuid4
 
 
 # Revalidate these private hooks and session counters when updating the upstream pin.
@@ -22,6 +23,8 @@ _COMPRESSED_TOKENS_ATTR = "last_prompt_tokens"
 _COMPACTION_MESSAGES_ARG = "messages"
 _COMPACTION_INPUT_TOKENS_ARG = "approx_tokens"
 _SUMMARY_CALL_FUNCTION = "call_llm"
+# Hermes counts the model calls it dropped in a row at its stale timeout here, and resets it when a call answers.
+_STALE_STREAK_ATTR = "_consecutive_stale_streams"
 COMPRESSION_TASK = "compression"
 
 # Exported result field -> Hermes session counter; shared with sandbox_runner.py.
@@ -103,6 +106,9 @@ class SandboxHermesObserver:
         self._summary_usage_unknown = False
         self._summary_details_unknown = False
         self._gaps: list[dict[str, Any]] = []
+        # Model calls Hermes dropped at its stale timeout, and per invocation how many it dropped in a row.
+        self._model_call_timeouts: list[dict[str, Any]] = []
+        self._model_calls: dict[str, tuple[int, int]] = {}
 
     def instrument(self, agent: Any, *, capture_summaries: bool = False) -> "SandboxHermesObserver":
         if capture_summaries:
@@ -136,6 +142,7 @@ class SandboxHermesObserver:
                 "invocations": list(self._invocations.values()),
                 "tools": list(self._tools.values()),
                 "compactions": list(self._compactions),
+                "model_call_timeouts": list(self._model_call_timeouts),
                 "gaps": list(self._gaps),
             }
 
@@ -211,7 +218,18 @@ class SandboxHermesObserver:
                     kwargs = {**kwargs, "api_kwargs": api_kwargs}
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_headers:{type(error).__name__}")
-            response = original(*args, **kwargs)
+            started = monotonic()
+            dropped_before = self._stale_streak(agent)
+            try:
+                response = original(*args, **kwargs)
+            except BaseException as error:
+                # A dropped call surfaces as the transport error of the connection Hermes closed, or as a
+                # TimeoutError of its own, so the streak is what tells it from another failure. Hermes' own retry
+                # loop decides what follows.
+                if not isinstance(error, InterruptedError) and self._stale_streak(agent) > dropped_before:
+                    self._model_call_timed_out(invocation_id, error, monotonic() - started)
+                raise
+            self._model_call_returned(invocation_id)
             try:
                 response_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
                 if isinstance(response_id, str) and response_id:
@@ -226,6 +244,38 @@ class SandboxHermesObserver:
             return response
 
         agent._interruptible_api_call = call
+
+    @staticmethod
+    def _stale_streak(agent: Any) -> int:
+        streak = getattr(agent, _STALE_STREAK_ATTR, 0)
+        return streak if type(streak) is int else 0
+
+    def _model_call_timed_out(self, invocation_id: str, error: BaseException, elapsed_s: float) -> None:
+        """Record one model call Hermes gave up waiting for, numbered within the call Hermes then retries."""
+        try:
+            with self._lock:
+                call, dropped = self._model_calls.get(invocation_id, (1, 0))
+                self._model_calls[invocation_id] = (call, dropped + 1)
+                self._model_call_timeouts.append(
+                    {
+                        # Fixed here so the adapter reports the same failure however often it reads this output.
+                        "event_id": uuid4().hex,
+                        "invocation_id": invocation_id,
+                        "model_call": call,
+                        "attempt": dropped + 1,
+                        "observed_at": time(),
+                        "elapsed_ms": elapsed_s * 1000,
+                        # The error's own text can quote the request, so only its type leaves the sandbox.
+                        "error_type": type(error).__name__,
+                    }
+                )
+        except Exception as failure:
+            self._gap("hermes_observer_error", invocation_id, f"model_call_timeout:{type(failure).__name__}")
+
+    def _model_call_returned(self, invocation_id: str) -> None:
+        with self._lock:
+            call, _ = self._model_calls.get(invocation_id, (1, 0))
+            self._model_calls[invocation_id] = (call + 1, 0)
 
     def _wrap_compaction(self, agent: Any, invocation_id: str) -> None:
         original = getattr(agent, _COMPACTION_METHOD, None)
