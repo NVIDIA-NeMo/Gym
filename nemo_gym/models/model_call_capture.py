@@ -227,7 +227,7 @@ def _pending_marker_rollout_id(name: str) -> Optional[str]:
 
 
 def _is_live(handle: Any, path: Path) -> bool:
-    """Whether a locked claims file is still the one at ``path``, not one a reader has deleted."""
+    """Whether a locked file (a claims file, a capture) is still the one at ``path``, not one since deleted."""
     opened = os.fstat(handle.fileno())
     if opened.st_nlink == 0:
         return False
@@ -580,19 +580,35 @@ class CaptureStore:
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def _raw_lines(self, rollout_id: str) -> Iterator[bytes]:
-        """The lines of a rollout's capture as stored, line endings included, read under a shared lock."""
+    def _raw_lines(self, rollout_id: str, *, missing_ok: bool = True) -> Iterator[bytes]:
+        """The lines of a rollout's capture as stored, line endings included, read under a shared lock.
+
+        The file read is the one the path names once the lock is held: cleanup after a merge can delete the capture
+        and its blobs between this open and this lock, and that capture then reads as missing; a capture replaced
+        meanwhile is opened again. A missing capture yields no line, or raises ``FileNotFoundError`` without
+        ``missing_ok``.
+        """
         path = self.path_for(rollout_id)
-        if not path.exists():
-            return
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
             try:
-                # Not ``yield from handle``: closing this generator would close the file before the unlock below.
-                for line in handle:
-                    yield line
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle = path.open("rb")
+            except FileNotFoundError:
+                break
+            with handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    if not _is_live(handle, path):
+                        if path.exists():
+                            continue  # replaced: read the capture now there
+                        break
+                    # Not ``yield from handle``: closing this generator would close the file before the unlock.
+                    for line in handle:
+                        yield line
+                    return
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if not missing_ok:
+            raise FileNotFoundError(f"The model-call capture of rollout {rollout_id} is unavailable: {path}")
 
     def _lines(self, rollout_id: str) -> Iterator[bytes]:
         """The non-empty lines of a rollout's capture, stripped.
@@ -664,24 +680,30 @@ class CaptureStore:
     def copy_full(self, rollout_id: str, destination: Path) -> None:
         """Copy a rollout's capture to ``destination`` as full-format lines that need no blobs or other lines.
 
-        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt.
+        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. Raises
+        ``FileNotFoundError`` when the capture is missing or was deleted before its lock was taken; a copy that
+        fails leaves no ``destination``.
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         marker = orjson.dumps(CAPTURE_FORMAT_KEY)
-        with destination.open("wb") as output, closing(self._raw_lines(rollout_id)) as lines:
-            for line in lines:
-                exchange = None
-                if marker in line:
-                    try:
-                        parsed = orjson.loads(line)
-                        if isinstance(parsed, dict) and CAPTURE_FORMAT_KEY in parsed:
-                            exchange = reader.decode(parsed)
-                    except (orjson.JSONDecodeError, CaptureDecodeError):
-                        exchange = None
-                if exchange is None:
-                    output.write(line)
-                else:
-                    output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
+        try:
+            with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, destination.open("wb") as output:
+                for line in lines:
+                    exchange = None
+                    if marker in line:
+                        try:
+                            parsed = orjson.loads(line)
+                            if isinstance(parsed, dict) and CAPTURE_FORMAT_KEY in parsed:
+                                exchange = reader.decode(parsed)
+                        except (orjson.JSONDecodeError, CaptureDecodeError):
+                            exchange = None
+                    if exchange is None:
+                        output.write(line)
+                    else:
+                        output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
 
 
 # Request-state key under which the capture middleware leaves the agent instance the stripped prefix named.
