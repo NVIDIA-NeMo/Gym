@@ -478,3 +478,86 @@ async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents
     assert "has no workdir" in result.failure.failure_reason
     assert _paths(client) == ["/seed_session", "/close_session"]
     assert provider.boxes == {}
+
+
+def _verifier_only_server(provider: _Provider) -> tuple[Any, Any]:
+    server, client = _lending_server(
+        provider,
+        sandbox_provider=None,
+        sandbox_config=None,
+        verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "resources": {"memory_mib": 6144}},
+    )
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate", sandbox_group={"image": "grader:1", "workdir": "/grade"}
+    )
+    return server, client
+
+
+async def test_verifier_only_starts_one_offline_group_at_verification() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    seen = _recording(client, provider)
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert _agent_seed(client).sandbox_access is None
+    assert dict(seen)[AGENT_PATH] == []
+    assert dict(seen)["/verify"] == ["sb-1"]
+    access = SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY])
+    assert (access.connection.descriptor["sandbox_id"], access.workdir) == ("sb-1", "/grade")
+    assert provider.boxes["sb-1"]["spec"].image == "grader:1"
+    assert provider.rules == [("no_network", [])]
+    assert provider.running() == []
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        {"verifier_mode": "none"},
+        {"verifier_mode": "shared"},
+        {"verifier_mode": "separate", "sandbox_group": {"prepare": True}},
+        {"sandbox_access": _sandbox_access("resources-sandbox")},
+    ],
+)
+async def test_verifier_only_refuses_incompatible_resources_before_agent_seed(seed: dict) -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    client.responses[0] = _seed_reply(**seed)
+    result = await server.run_request(_request())
+    _assert_refused_before_agent(result, client)
+    assert provider.boxes == {}
+
+
+async def test_verifier_only_provider_failure_never_dispatches_host_verification() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    provider.fail_create = SandboxCreateError("grader unavailable")
+
+    result = await server.run_request(_request())
+
+    assert _agent_seed(client).sandbox_access is None
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal) == ("verification", False)
+    assert "grader unavailable" in result.failure.failure_reason
+    assert "/verify" not in _paths(client)
+    assert provider.running() == []
+
+
+def test_verifier_only_provider_must_support_restricted_egress_at_startup() -> None:
+    server, client = _verifier_only_server(_Provider())
+    client.global_config_dict.attempt_sandboxes = {"local": {}}
+    with pytest.raises(ValueError, match="no_network"):
+        server.check_sandbox_provider()
+
+
+def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
+    with pytest.raises(ValueError, match="choose either"):
+        _lending_server(None, verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200})
+    with pytest.raises(ValueError, match="no_network"):
+        _lending_server(
+            None,
+            sandbox_provider=None,
+            sandbox_config=None,
+            verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "network": "inherit"},
+        )
