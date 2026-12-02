@@ -115,10 +115,15 @@ def pinned_cli_with_plugin_dependencies(tmp_path_factory: pytest.TempPathFactory
     if configured_binary is None and (version.returncode != 0 or version.stdout.strip() != OPENCODE_VERSION):
         pytest.skip(f"PATH OpenCode is not {OPENCODE_VERSION}; set GYM_TEST_OPENCODE_BINARY to the pinned executable")
     assert version.returncode == 0 and version.stdout.strip() == OPENCODE_VERSION
+    npm = shutil.which("npm")
+    if npm is None:
+        pytest.skip("npm is required to install the OpenCode plugin dependencies")
     # OpenCode installs this package on startup when its private config has no matching lockfile.
     dependencies = tmp_path_factory.mktemp("opencode-plugin-deps")
     (dependencies / "package.json").write_text(json.dumps({"dependencies": {"@opencode-ai/plugin": OPENCODE_VERSION}}))
-    subprocess.run(["npm", "install", "--no-audit", "--no-fund"], cwd=dependencies, check=True, timeout=180)
+    subprocess.run(
+        [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=dependencies, check=True, timeout=180
+    )
     return binary, dependencies
 
 
