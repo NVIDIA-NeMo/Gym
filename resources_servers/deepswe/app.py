@@ -48,7 +48,6 @@ from nemo_gym.core import (
     VERIFIER_ERROR,
     VERIFIER_TIMEOUT,
     FailureBoundary,
-    FailureClass,
     FailureReport,
     FailureReportRow,
     NgFailureEvent,
@@ -56,7 +55,6 @@ from nemo_gym.core import (
     RequestFailureLog,
     SandboxFailureDetails,
     StageOutcomePolicyConfig,
-    StagePolicyConfig,
     VerifierTimeoutDetails,
     choose_stage_outcome,
     current_verifier_invocation_id,
@@ -125,49 +123,6 @@ _MAX_FAILURE_REASON_CHARS = 2000
 _NO_VERDICT_FILE = "Verifier did not produce /logs/verifier/reward.json"
 
 
-def _default_outcome_policy() -> StageOutcomePolicyConfig:
-    """The shared defaults, plus a confirmed test deadline classified as the model's."""
-    return StageOutcomePolicyConfig(
-        classification={"by_stage": {"verification": {"by_failure_kind": {VERIFIER_TIMEOUT: FailureClass.MODEL}}}}
-    )
-
-
-def _with_deadline_default(override: object) -> object:
-    """Add this server's boundary default for a confirmed test deadline: it counts as a zero.
-
-    The default is only a default. A rule the deployment wrote for the deadline itself wins, and so does an explicit
-    ``fail`` as the verification stage's default action or for the model's class, which leaves the deadline ungraded.
-    A standalone call settles a confirmed deadline locally. In an environment-managed call the caller owns it.
-    """
-    if isinstance(override, StageOutcomePolicyConfig):
-        override = override.model_dump(exclude_unset=True)
-    if not isinstance(override, dict):
-        return override
-    stages = override.get("by_stage", {})
-    rules = stages.get("verification", {}) if isinstance(stages, dict) else {}
-    if isinstance(rules, StagePolicyConfig):
-        rules = rules.model_dump(exclude_unset=True)
-    if not isinstance(rules, dict):
-        return override
-    kinds = rules.get("by_failure_kind", {})
-    classes = rules.get("by_failure_class", {})
-    if (
-        VERIFIER_TIMEOUT in kinds
-        or rules.get("default_action") == OutcomeAction.FAIL
-        or classes.get(FailureClass.MODEL) == OutcomeAction.FAIL
-    ):
-        return override
-    default_rule = {
-        "verification": {**rules, "by_failure_kind": {**kinds, VERIFIER_TIMEOUT: OutcomeAction.COUNT_AS_ZERO}}
-    }
-    return {**override, "by_stage": {**stages, **default_rule}}
-
-
-def _overlay_on_defaults(override: object) -> object:
-    """An override on this server's own defaults: the shared ones, the deadline's classification and its zero."""
-    return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), _with_deadline_default(override))
-
-
 class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE = ReverifyMode.UNSUPPORTED
 
@@ -176,9 +131,7 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     is_verifying_golden_patch: bool = False
     task_cpu_multiplier: float = Field(default=2.0, gt=0)
     task_memory_multiplier: float = Field(default=2.0, gt=0)
-    outcome_policy: StageOutcomePolicyConfig = Field(
-        default_factory=lambda: StageOutcomePolicyConfig.model_validate(_overlay_on_defaults({}))
-    )
+    outcome_policy: StageOutcomePolicyConfig = Field(default_factory=StageOutcomePolicyConfig)
 
     sandbox_provider: str
     sandbox_config: dict[str, Any]
@@ -197,12 +150,6 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     # after the last attempt.
     inconclusive_verification_retries: int = Field(default=2, ge=0)
 
-    @field_validator("outcome_policy", mode="before")
-    @classmethod
-    def keep_untouched_default_rules(cls, value: object) -> object:
-        """A partial override changes only the rules it names; the others keep this server's defaults."""
-        return _overlay_on_defaults(value)
-
     @field_validator("outcome_policy")
     @classmethod
     def require_supported_stage_actions(cls, policy: StageOutcomePolicyConfig) -> StageOutcomePolicyConfig:
@@ -214,18 +161,9 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
         }
         for stage, allowed in supported.items():
             rules = policy.by_stage.get(stage, policy.default_policy)
-            kind_rules = dict(rules.by_failure_kind)
-            if stage == "verification":
-                # The deadline's rule: it can also count as a zero. The other rules also decide
-                # inconclusive attempts, so they cannot count a zero.
-                deadline = kind_rules.pop(VERIFIER_TIMEOUT, None)
-                if deadline not in (None, OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
-                    raise ValueError(
-                        f"DeepSWE verification by_failure_kind.{VERIFIER_TIMEOUT} supports only count_as_zero, fail"
-                    )
             actions = {
                 rules.default_action,
-                *kind_rules.values(),
+                *rules.by_failure_kind.values(),
                 *rules.by_status_code.values(),
                 *rules.by_failure_class.values(),
             }
@@ -362,7 +300,7 @@ def _inconclusive_reason(result: VerifierResult, error: Exception | None) -> str
     """Why a verifier attempt produced no verdict that a fresh sandbox could still produce, or None.
 
     A sandbox that could not be created or run, and a verifier that left no reward.json, are run again. A malformed
-    verdict produces no retry reason here. Confirmed test deadlines have their own policy rule. An unclassified
+    verdict produces no retry reason here. Confirmed test timeouts use the caller's retry budget. An unclassified
     TimeoutError is an unknown infrastructure outcome and can be retried.
     """
     if isinstance(error, NgFailureEvent) and error.failure_kind == failure_kinds.PROVIDER_COMMAND_TIMEOUT:
@@ -668,10 +606,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                     verifier_error=f"Tests did not finish within {limit_s:g}s on the golden patch",
                     test_output=combined_output,
                 )
-            # The tests did not finish on the model's patch within the task's limit, so the task is not resolved: a
-            # patch that hangs the tests scores 0 like one that fails them.
             return VerifierResult(
-                evaluation_completed=True,
+                evaluation_completed=False,
                 reward=0.0,
                 verifier_exit_code=command_result.return_code,
                 verifier_timeout_s=limit_s,
@@ -866,7 +802,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         self,
         request: Request,
         body: DeepSWEVerifyRequest,
-        timeout_retries: Annotated[int | None, Header(alias=VERIFIER_TIMEOUT_RETRIES_HEADER, ge=0)] = None,
+        timeout_retries: Annotated[int, Header(alias=VERIFIER_TIMEOUT_RETRIES_HEADER, ge=0)] = 0,
     ) -> DeepSWEVerifyResponse:
         """Grade the committed patch of the session's agent sandbox, or the task's golden patch.
 
@@ -903,7 +839,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         )
 
     async def _verify(
-        self, request: Request, body: DeepSWEVerifyRequest, timeout_retries: int | None
+        self, request: Request, body: DeepSWEVerifyRequest, timeout_retries: int
     ) -> DeepSWEVerifyResponse:
         task = _resolve_task(body, self._task_store)
         current_task_id = task_id(task)
@@ -1118,23 +1054,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                         timeout_retries -= 1
                         inconclusive_attempts.append(reason)
                         continue
-                    if timeout_retries is None:
-                        # Standalone callers rely on the resources server to settle the grade.
-                        decision = choose_stage_outcome(
-                            failure_kind=VERIFIER_TIMEOUT,
-                            http_status=None,
-                            stage="verification",
-                            config=self.config.outcome_policy,
-                        )
-                        verification_failure_action = decision.action
-                        failure_outcome_attribution = decision.attribution
                     failure_kind = VERIFIER_TIMEOUT
-                    result = result.model_copy(
-                        update={
-                            "evaluation_completed": verification_failure_action == OutcomeAction.COUNT_AS_ZERO,
-                            "verifier_error": reason,
-                        }
-                    )
+                    result.verifier_error = reason
                     if agent_oom_observation is None:
                         report = failure_report_for(failure)
                         if body.failure_report is not None:
@@ -1197,7 +1118,6 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             rmtree(str(log_dir), ignore_errors=True)
             log_dir = ""
 
-        reports_failure = result.verifier_timeout_s is not None or not result.evaluation_completed
         if not result.evaluation_completed and result.verifier_timeout_s is None and agent_oom_observation is None:
             # A lost session or failed patch collection happens before verification. Keep that
             # boundary and its cause distinct from an inconclusive verifier result.
@@ -1253,8 +1173,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 "failure_outcome_attribution": failure_outcome_attribution,
                 "failure_kind": PROVIDER_OOM_KILLED
                 if agent_oom_observation is not None
-                else (failure_kind if reports_failure else None),
-                "failure_reason": result.verifier_error if reports_failure else None,
+                else (failure_kind if not result.evaluation_completed else None),
+                "failure_reason": result.verifier_error if not result.evaluation_completed else None,
             }
             | agent_failure_fields
             | verifier_failure_fields

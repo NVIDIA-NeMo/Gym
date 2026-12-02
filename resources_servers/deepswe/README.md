@@ -44,8 +44,8 @@ The environment's `verifier_retries` limits the additional timeout attempts and 
 reached, DeepSWE returns the selected failure ungraded and collection can retry the rollout. With
 `count_as_zero` or `fail`, the environment settles the first timeout. Each occurrence remains observable.
 
-Standalone resources-server calls use DeepSWE's own grading policy, which defaults to a counted zero for
-a confirmed test timeout on a model patch. Provider-only timeouts and golden-patch deadlines remain inconclusive.
+A direct `/verify` call returns the verifier’s grade, including a valid zero. A confirmed timeout before a verdict
+leaves the sample masked and ungraded (`evaluation_completed=false`). Provider-only timeouts and golden-patch deadlines remain inconclusive.
 
 ## Oracle checkpoint
 
