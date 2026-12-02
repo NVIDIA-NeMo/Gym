@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientError, ClientTimeout, ContentTypeError
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint_if_cancelled
 from fastapi import FastAPI, Request
@@ -636,18 +636,24 @@ class NSToolsResourcesServer(SimpleResourcesServer):
             owner_for=self._sandboxes_on,
         ) as payload:
             response = await self.server_client.post(server_name=verifier_ref.name, url_path="/verify", json=payload)
+            if response.status == 422:
+                try:
+                    error = await response.json()
+                except (ContentTypeError, ValueError):
+                    error = {}
+                detail = error.get("detail") if isinstance(error, dict) else None
+                if isinstance(detail, list) and any(
+                    isinstance(item, dict) and item.get("loc") == ["body", "ng_sandbox_access"] for item in detail
+                ):
+                    raise ValueError(
+                        f"Verifier {verifier_ref.name!r} requires a sandbox loan. Add its instance name to "
+                        "delegated_verifier_sandbox.targets and configure a lending provider."
+                    )
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"Verifier {verifier_ref.name!r} returned HTTP {response.status}")
             result = await response.json()
 
-        # Hard fail if no reward in response
         if "reward" not in result:
-            detail = result.get("detail")
-            if isinstance(detail, list) and any(
-                isinstance(item, dict) and item.get("loc") == ["body", "ng_sandbox_access"] for item in detail
-            ):
-                raise ValueError(
-                    f"Verifier {verifier_ref.name!r} requires a sandbox loan. Add its instance name to "
-                    "delegated_verifier_sandbox.targets and configure a lending provider."
-                )
             raise ValueError(f"Verifier did not return 'reward' field. Response: {result}")
 
         return NSToolsVerifyResponse(
