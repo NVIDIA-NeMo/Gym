@@ -1,6 +1,8 @@
 # NeMo Fabric DeepAgents Math
 
-Runs five math examples with DeepAgents through NeMo Fabric and grades them with `math-verify`.
+This historical recipe runs five examples through NeMo Fabric's whole-episode `/run`. The relay cannot provide a verifier sandbox. Math-Verify rejects its grading request with HTTP 422. A native DeepAgents session with isolated agent execution and a separate verifier is required to reproduce this harness under the sandbox contract.
+
+The commands below identify the historical invocation.
 
 ```bash
 gym env start --environment nemo_fabric_deepagents_math --model-type openai_model

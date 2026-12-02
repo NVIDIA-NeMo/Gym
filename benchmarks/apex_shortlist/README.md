@@ -55,6 +55,7 @@ gym eval run --no-serve \
 Use `--benchmark apex_shortlist/opencode` or `apex_shortlist/pi` for Python tools
 without search. These presets preserve the standard boxed-answer prompt and
 symbolic grading, with 16 dataset repeats per question.
+The historical `opencode_legacy_agent` and `pi_legacy_agent` presets cannot provide the verifier sandbox, so Math-Verify rejects their requests with HTTP 422. Use the native presets above for new runs. The differences below matter when comparing to historical scores.
 Keep collection repeats at one. Each native session must return its agent-owned sandbox ID before activation.
 The Environment Server grades in a separate network-disabled Math-Verify sandbox. Configure the shared
 `sandbox` provider for a packet-level enforcing deployment by setting
