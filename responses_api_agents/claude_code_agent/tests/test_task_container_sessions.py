@@ -21,6 +21,7 @@ from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    AgentOutcomePolicyConfig,
     OutcomeAction,
     agent_outcome_policy,
 )
@@ -198,6 +199,36 @@ PROMPT_ABOVE_MODEL_LENGTH = (
     "The decoder prompt (length 32818) is longer than the maximum model length of 32768. Make sure that "
     "max_model_len is no smaller than the number of text tokens."
 )
+# vLLM states the output budget, which is the number of output tokens that the refused request asked for, beside the
+# size of the window in three wordings. PROMPT_AND_OUTPUT_ABOVE_WINDOW has one of them, and the tests of the vLLM
+# model server quote the other two. In the first two sentences here the output budget fits the window, and the
+# request exceeds the window only together with the prompt. In the third the output budget is exactly the window.
+OUTPUT_BUDGET_WITHIN_WINDOW = [
+    "This model's maximum context length is 8192 tokens. However, you requested 12000 tokens (4000 in the messages, "
+    "8000 in the completion). Please reduce the length of the messages or completion.",
+    "'max_tokens' or 'max_completion_tokens' is too large: 4000. This model's maximum context length is 4096 tokens "
+    "and your request has 1000 input tokens (4000 > 4096 - 1000). Please reduce the length of the input prompt or "
+    "the number of requested output tokens.",
+    "This model's maximum context length is 32768 tokens. However, you requested 32778 tokens (10 in the messages, "
+    "32768 in the completion). Please reduce the length of the messages or completion.",
+]
+# The first wording with thousands separators, which vLLM does not write. The agent reads no window from it, so the
+# sentence proves nothing about the output budget.
+WINDOW_WITH_SEPARATORS = (
+    "This model's maximum context length is 32,768 tokens. However, you requested 34,096 tokens (30,000 in the "
+    "messages, 4,096 in the completion). Please reduce the length of the messages or completion."
+)
+# One sentence in each of the three wordings, for an output budget of 40000 tokens and a window of 32768 tokens.
+OUTPUT_BUDGET_ABOVE_WINDOW = [
+    "This model's maximum context length is 32768 tokens. However, you requested 40010 tokens (10 in the messages, "
+    "40000 in the completion). Please reduce the length of the messages or completion.",
+    "This model's maximum context length is 32768 tokens. However, you requested 40000 output tokens and your prompt "
+    "contains 10 input tokens, for a total of 40010 tokens. Please reduce the length of the input prompt or the "
+    "number of requested output tokens.",
+    "'max_tokens' or 'max_completion_tokens' is too large: 40000. This model's maximum context length is 32768 "
+    "tokens and your request has 10 input tokens (40000 > 32768 - 10). Please reduce the length of the input prompt "
+    "or the number of requested output tokens.",
+]
 
 
 def refused_request(text, status=400):
@@ -223,11 +254,19 @@ PROMPT_TOO_LONG_RESULT = failed_result(
 )
 
 
+# The event of a reply that the model gave earlier in the turn.
+REPLY = json.dumps(
+    {"type": "assistant", "message": {"id": "served", "content": [{"type": "text", "text": "partial"}]}}
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result",
     [
         refused_request(PROMPT_AND_OUTPUT_ABOVE_WINDOW),
+        *map(refused_request, OUTPUT_BUDGET_WITHIN_WINDOW),
+        refused_request(WINDOW_WITH_SEPARATORS),
         refused_request(PROMPT_ABOVE_WINDOW),
         refused_request(PROMPT_ABOVE_MODEL_LENGTH),
         refused_request(json.dumps({"detail": json.dumps({"error": {"message": PROMPT_ABOVE_WINDOW, "code": 400}})})),
@@ -235,6 +274,10 @@ PROMPT_TOO_LONG_RESULT = failed_result(
     ],
     ids=[
         "the prompt and the output",
+        "the messages and the completion",
+        "the input tokens and max_tokens",
+        "an output budget of the whole window",
+        "a window with separators",
         "the prompt",
         "the decoder prompt",
         "a body without a message",
@@ -245,8 +288,11 @@ async def test_request_above_the_context_window_is_incomplete_with_its_cause(mon
     instance = agent(anthropic_base_url="https://model.example")
     state = sandbox_session()
     transcripts = transcript_archive(PROMPT_RECORD)
-    _, response = await launch(monkeypatch, instance, result=result, state=state, transcripts=transcripts)
+    events = f"{REPLY}\n{result}"
+    _, response = await launch(monkeypatch, instance, result=events, state=state, transcripts=transcripts)
     assert response.status == "incomplete" and response.error is None
+    # The reply that the model gave before the refused request stays in the output.
+    assert response.output[0].content[0].text == "partial"
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     # The invocation that the observation extraction builds from the transcript states the same ending.
@@ -275,6 +321,21 @@ async def test_request_refused_for_another_reason_stays_a_failed_model_request(m
     outcome = {"failure_kind": "model_request_error", "status_code": status}
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
     assert agent_outcome_policy(response) == action
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", OUTPUT_BUDGET_ABOVE_WINDOW, ids=["the completion", "the output tokens", "max_tokens"])
+async def test_output_budget_above_the_context_window_stays_a_failed_model_request(monkeypatch, text):
+    """No prompt fits a request for more output tokens than the whole window, so vLLM refused a parameter."""
+    instance = agent(anthropic_base_url="https://model.example")
+    _, response = await launch(monkeypatch, instance, result=refused_request(text))
+    assert response.status == "failed" and response.error.message == f"API Error: 400 {text}"
+    outcome = {"failure_kind": "model_request_error", "status_code": 400}
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    # A policy that fails an episode for the status 400 fails this one, as for every other refused parameter.
+    policy = AgentOutcomePolicyConfig(by_status_code={400: OutcomeAction.FAIL})
+    assert agent_outcome_policy(response, config=policy) == OutcomeAction.FAIL
 
 
 @pytest.mark.asyncio

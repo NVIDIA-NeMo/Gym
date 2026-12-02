@@ -143,11 +143,30 @@ fi
 # moves to the background (`run_in_background`) can therefore hold the run open long after the final answer, up to
 # the agent timeout. Keep commands in the foreground, where the Bash tool's own timeout bounds them.
 _HEADLESS_RUN_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
-# The phrases with which vLLM names the model's context window in the HTTP 400 for a request that does not fit it:
-# "This model's maximum context length is ...", "Input length (N) exceeds model's maximum context length (M)." and
-# "The decoder prompt ... is longer than the maximum model length of M". A request does not fit when its prompt and
-# its requested output together exceed the window.
+# The phrases with which vLLM names the model's context window in the HTTP 400 for a request that does not fit it.
+# They occur in "This model's maximum context length is ...", "Input length (N) exceeds model's maximum context
+# length (M)." and "The decoder prompt ... is longer than the maximum model length of M". A request does not fit when
+# its prompt and its output budget, the number of output tokens that it asks for, together exceed the window.
 _CONTEXT_WINDOW_MARKERS = ("maximum context length", "maximum model length")
+# How vLLM states the size of the window and the output budget in one message. The size is W in "maximum context
+# length is W tokens". The output budget is C in "(P in the messages, C in the completion)", in "you requested C
+# output tokens" and in "'max_tokens' or 'max_completion_tokens' is too large: C".
+_CONTEXT_WINDOW_SIZE = re.compile(r"maximum context length is (\d+) tokens")
+_OUTPUT_BUDGET = re.compile(r"(\d+) in the completion|requested (\d+) output tokens|is too large: (\d+)")
+
+
+def _output_budget_exceeds_window(message: str) -> bool:
+    """Whether the refusal of vLLM in ``message`` states an output budget above the whole context window.
+
+    No prompt fits such a request, so vLLM refused its output-token parameter. A message that does not state both
+    numbers proves nothing about the output budget. Neither does a window that is not written as one whole number,
+    such as one with thousands separators.
+    """
+    window = _CONTEXT_WINDOW_SIZE.search(message)
+    budget = _OUTPUT_BUDGET.search(message)
+    if window is None or budget is None:
+        return False
+    return int(budget[budget.lastindex]) > int(window[1])
 
 
 class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -264,7 +283,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         # vLLM's refusal for the context window differs from a refused parameter only in the text of the result,
         # which is ``API Error: 400`` and then the engine's message.
         message = native_result.get("error_message", "")
-        if status == 400 and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS):
+        if (
+            status == 400
+            and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
+            # An output budget above the whole window is a refused parameter, although the message names the window.
+            and not _output_budget_exceeds_window(message)
+        ):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
