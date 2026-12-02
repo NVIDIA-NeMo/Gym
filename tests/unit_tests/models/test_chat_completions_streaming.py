@@ -42,6 +42,7 @@ from nemo_gym.core.responses_api_types import (
 )
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig, SimpleResponsesAPIModel
 from nemo_gym.models.chat_streaming import (
+    chat_stream_error_status,
     sanitize_streaming_chat_body,
     synthesize_chat_completion_sse,
 )
@@ -441,12 +442,31 @@ class TestChatDispatchRoute:
         release.set()
         events = [event async for event in response.body_iterator]
         assert len(events) == 1
-        assert _events(events[0])[-1]["error"] == {
+        reported = _events(events[0])[-1]["error"]
+        assert reported == {
             "message": f"HTTP {status}: {message}",
             "type": "server_error" if status >= 500 else "invalid_request_error",
             "code": status,
         }
+        # A client that keeps the message alone still has the status.
+        assert chat_stream_error_status(reported["message"]) == status
         assert "[DONE]" not in events[0]
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "This model's maximum context length is 8 tokens.",
+            "Upstream HTTP 502: unavailable",
+            '"HTTP 500: quoted"',
+            # A status outside 400 to 599 is not the status of a failed request.
+            "HTTP 200: OK",
+            "HTTP 399: below",
+            "HTTP 600: above",
+            "",
+        ],
+    )
+    def test_message_that_starts_with_no_status_states_none(self, message) -> None:
+        assert chat_stream_error_status(message) is None
 
     @pytest.mark.parametrize("delayed", [False, True])
     async def test_capture_finalization_failure_is_not_hidden_in_sse(self, monkeypatch, delayed) -> None:
