@@ -70,7 +70,8 @@ competitive_coding_challenges_environment_server:
       # num_parallel_requests slots, so admit no more episodes than that; excess episodes wait at admission.
       # Raise both together. Admission covers model generation too, so long generations run 16 at a time.
       max_concurrent_episodes: 16
-      # Long enough for a whole benchmark sent at once (IOI: 1,700 episodes) to wait instead of failing at admission.
+      # Episodes sent beyond the cap wait here instead of failing. A whole IOI run sent at once (1,700 episodes, 16 at a
+      # time) fits if episodes average up to about 1.5 hours; send at the cap's rate (gym eval run --concurrency) instead.
       queue_timeout_seconds: 604800
       # Simple Agent only calls the model, in its own process. Just before grading, the Environment Server starts one
       # group with no network, from the image and working directory competitive_coding_challenges declares, and

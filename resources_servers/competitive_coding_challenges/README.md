@@ -136,9 +136,10 @@ Where each part runs:
    competitive_coding_challenges_resources_server:
      resources_servers:
        competitive_coding_challenges:
-         # Every grade on this host shares its CPUs: keep num_parallel_requests x test_batch_size (4) within them,
-         # here 8 x 4 = 32. Lower max_concurrent_episodes below with it.
-         num_parallel_requests: 8
+         # Every grade on this host shares its CPUs, and one grade can keep all of its sandbox's busy: keep
+         # num_parallel_requests x resources.cpu (8) within the host's CPUs, here 4 x 8 = 32. Lower
+         # max_concurrent_episodes below with it.
+         num_parallel_requests: 4
          sandbox_config:
            provider_options:
              volumes:
@@ -147,7 +148,7 @@ Where each part runs:
    competitive_coding_challenges_environment_server:
      environment_servers:
        single_agent_turn_legacy:
-         max_concurrent_episodes: 8
+         max_concurrent_episodes: 4
          verifier_sandbox:
            provider_options:
              volumes:
@@ -229,8 +230,9 @@ Where each part runs:
    times the Environment Server's workers within `num_parallel_requests` times this server's
    workers, and make sure the provider can run that many sandboxes of `sandbox_config.resources`.
    Docker's CPU limit is a cap, not a reservation, so every grade on one Docker host shares its
-   CPUs: keep `num_parallel_requests` times `test_batch_size` within the host's CPUs, as in the
-   Docker example above.
+   CPUs. A grade can keep all of its sandbox's CPUs busy (Communication tasks run several processes
+   per test), so keep `num_parallel_requests` times `sandbox_config.resources.cpu` within the host's
+   CPUs, as in the Docker example above.
 
    **Network.** Both the server's own sandboxes and the lent verifier sandbox start with no network.
    Docker (with its default network settings or `network: none`), E2B, and OpenSandbox with a router
