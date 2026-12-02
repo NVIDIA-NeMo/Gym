@@ -7,9 +7,9 @@
 # (sandbox_access); openhands_agent runs the OpenHands SDK inside it. After the agent session closes, /verify collects
 # /workspace and grades it in a fresh sandbox from the task's pinned image.
 #
-# Status: the config resolves; no run is recorded yet (see "Combinations and status" in README.md), so treat it as untested
-# end to end. It runs the SDK version pinned by openhands_agent, not the SDK 1.50 harness of the internal runs, so its
-# scores are not comparable with those. Like opencode.yaml it supports only agent_network_mode=official.
+# Status: a one-task smoke on official is recorded (see "Combinations and status" in README.md); no full run yet. It runs
+# the SDK version pinned by openhands_agent, not the SDK 1.50 harness of the internal runs, so its scores are not
+# comparable with those. Like opencode.yaml it supports only agent_network_mode=official.
 config_paths:
   - responses_api_agents/openhands_agent/configs/openhands_agent.yaml
   - resources_servers/nl2repobench/configs/nl2repobench.yaml

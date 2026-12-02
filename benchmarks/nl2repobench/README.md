@@ -63,7 +63,7 @@ Use `preinstalled_opencode=true` instead of the two paths for an image that alre
 - **Verified-50** x {opencode, OpenHands} x {`block_target_v2`, `no_internet_preinstalled`}: full runs (Lightning final, 4 SFT checkpoints, Qwen3.8-27B); `block_target_v2` results were regraded with the final verifier.
 - **75-task legacy** testset: opencode and OpenHands under `block_target` / `block_target_v2` / `no_internet_preinstalled` (graded with the old verifier; superseded).
 - **Upstream** x opencode: `official`, `block_target` and `no_internet_preinstalled` runs predate this change; `block_target_v2` has only a partial Qwen run (5 of 104 tasks, timed out).
-- **Upstream** x OpenHands (`openhands.yaml`): the config resolves; there is **no completed run yet**: treat it as untested end to end until a smoke run is recorded.
+- **Upstream** x OpenHands (`openhands.yaml`): a one-task smoke on `official` (2026-12-01, Nemotron 3.5 Lightning, `autorccar`): the agent read `start.md`, wrote the package under `/workspace`, and the fresh-sandbox verifier scored `reward` = `clean_reward` = 0.462 (6 of 13 tests). No full run yet.
 
 ## Grading notes
 Grading of task sets with a reference clone (the internal sets): reference clone + install, (optional) test-only dependency step, **purge of the reference implementation**, overlay of the agent's workspace, held-out tests; every mode grades in
