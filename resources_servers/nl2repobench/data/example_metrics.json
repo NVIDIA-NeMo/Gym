@@ -1,4 +1,12 @@
 {
+    "name": "example",
+    "type": "example",
+    "jsonl_fpath": "resources_servers/nl2repobench/data/example.jsonl",
+    "num_repeats": 1,
+    "source": null,
+    "gitlab_identifier": null,
+    "huggingface_identifier": null,
+    "license": null,
     "Number of examples": 5,
     "Number of tools": {
         "Total # non-null values": 0,
@@ -9,9 +17,9 @@
     },
     "Json-dumped number of words (proxy for token count)": {
         "Total # non-null values": 5,
-        "Average": 22.0,
-        "Min": 22.0,
-        "Max": 22.0,
+        "Average": 57.0,
+        "Min": 57.0,
+        "Max": 57.0,
         "Standard deviation": 0.0
     },
     "Number of turns": {
