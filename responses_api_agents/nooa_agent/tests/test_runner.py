@@ -25,7 +25,7 @@ from aiohttp import ClientResponseError
 from nooa import Agent, strategy
 from nooa.errors import GenerationError, LoopDetectedError
 
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
 from responses_api_agents.nooa_agent import resource_tools
@@ -486,6 +486,58 @@ async def test_real_code_and_resource_outputs_join_to_their_own_invocations(stat
             getattr(item, "call_id", None) == tool.tool_call_id and item.type == "function_call_output"
             for item in owner.conversation
         )
+
+
+@pytest.mark.asyncio
+async def test_real_codeact_sends_an_image_a_cell_showed_as_a_responses_part() -> None:
+    """NOOA attaches a shown image to the cell's output as a Chat Completions part; the model request is Responses."""
+    runner, _ = policy_runner(ResourceUsingAgent)
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    code = (
+        "import base64\nfrom nooa.media import Image\n"
+        f"show(Image.from_bytes(base64.b64decode('{png}'), media_type='image/png'))"
+    )
+    model_requests = []
+
+    async def post(*, json: Any, **_: Any) -> FakeHTTPResponse:
+        model_requests.append(json)
+        first = len(model_requests) == 1
+        output = NeMoGymResponseFunctionToolCall(
+            id=f"fc-{len(model_requests)}",
+            call_id=f"call-{len(model_requests)}",
+            name="execute_python" if first else "return_result",
+            arguments=arguments if first else '{"result":"done"}',
+        )
+        return FakeHTTPResponse(model_response(output, response_id=f"response-{len(model_requests)}"))
+
+    arguments = json.dumps({"code": code})
+    runner._server_client.post = AsyncMock(side_effect=post)
+    result = await runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="question"),
+            model_url_path="/v1/responses",
+        )
+    )
+    assert result.return_value == "done"
+    assert len(model_requests) == 2
+    shown = [
+        part
+        for item in model_requests[1].model_dump(mode="json", exclude_none=True)["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+    ]
+    assert [part["type"] for part in shown] == ["input_text", "input_image"]
+    assert shown[1] == {"type": "input_image", "image_url": f"data:image/png;base64,{png}", "detail": "auto"}
+    # The saved rollout pairs the cell's call with what the cell showed the model: the same text and image.
+    saved = result.episode.response.model_dump(mode="json", exclude_none=True)["output"]
+    feedback = next(item for item in saved if item["type"] == "function_call_output" and item["call_id"] == "call-1")
+    assert feedback["output"] == shown
+    executed = next(tool for tool in result.trajectory.tool_calls if tool.tool_call_id == "call-1")
+    assert executed.output == shown
+    assert "python_output_projection_unavailable" not in {gap.code for gap in result.episode.observations.gaps}
+    # The parts survive the JSON the sandbox worker publishes its result as.
+    published = NeMoGymResponse.model_validate_json(result.episode.response.model_dump_json())
+    assert published.model_dump(mode="json", exclude_none=True)["output"] == saved
 
 
 @pytest.mark.asyncio
