@@ -280,13 +280,12 @@ class TestAgentToRsMappingFromResourcesOnlyConfig:
         assert result["whatever_agent_ran_the_rollout"] == "mcqa_resources_server"
         assert result["another_agent"] == "mcqa_resources_server"
 
-    def test_multiple_resources_servers_raises(self) -> None:
+    def test_multiple_resources_servers_leave_routing_to_each_row(self) -> None:
         config = {
             "rs_one": {"resources_servers": {"impl_one": {}}},
             "rs_two": {"resources_servers": {"impl_two": {}}},
         }
-        with pytest.raises(ConfigError, match="multiple resources servers"):
-            _agent_to_rs_mapping_from_resources_only_config(config)
+        assert _agent_to_rs_mapping_from_resources_only_config(config) == {}
 
     def test_no_resources_servers_raises(self) -> None:
         config = {"some_unrelated_block": {"something": "else"}}
@@ -962,6 +961,29 @@ class TestBuildVerifyPayload:
         }
 
         assert _rs_for_row({"_ng_environment_server": "environment"}, {}, config) == "swe"
+
+    def test_config_without_agent_blocks_routes_each_row_by_its_environment_server(self) -> None:
+        def environment_server(resources_server: str) -> dict:
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {"resources_server": {"type": "resources_servers", "name": resources_server}}
+                }
+            }
+
+        config = {
+            "swe_resources": {"resources_servers": {"swe": {}}},
+            "terminal_resources": {"resources_servers": {"terminal": {}}},
+            "judge_resources": {"resources_servers": {"judge": {}}},
+            "swe_environment": environment_server("swe_resources"),
+            "judge_environment": environment_server("judge_resources"),
+        }
+        agent_to_rs = _build_agent_to_resources_server_mapping(config)
+
+        assert _rs_for_row({"_ng_environment_server": "judge_environment"}, agent_to_rs, config) == "judge_resources"
+        assert _rs_for_row({"_ng_environment_server": "swe_environment"}, agent_to_rs, config) == "swe_resources"
+        assert _rs_for_row({"task_source": "terminal_resources"}, agent_to_rs, config) == "terminal_resources"
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({"agent_ref": {"name": "stale_agent"}}, agent_to_rs, config)
 
     def test_rollout_without_a_response_names_its_result_type(self) -> None:
         pair = InputRolloutPair(
@@ -2623,6 +2645,27 @@ class TestGuardReverifyMode:
         await _guard_reverify_mode(self._make_config(tmp_path))
 
         assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
+
+    async def test_config_without_agent_blocks_checks_every_resources_server(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        captured: list[dict] = []
+        mock_client = MagicMock()
+        mock_client.global_config_dict = {
+            "rs_a": {"resources_servers": {"impl_a": {}}},
+            "rs_b": {"resources_servers": {"impl_b": {}}},
+        }
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+
+        async def capture_check(_client: object, agent_to_rs: dict) -> list:
+            captured.append(dict(agent_to_rs))
+            return []
+
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._check_reverify_mode", capture_check)
+
+        await _guard_reverify_mode(self._make_config(tmp_path))
+
+        assert captured == [{"rs_a": "rs_a", "rs_b": "rs_b"}]
 
 
 class TestRolloutReverificationRunFromConfig:
