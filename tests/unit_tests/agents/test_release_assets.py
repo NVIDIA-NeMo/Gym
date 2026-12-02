@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientResponseError
 
-from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.agents.base_responses_api_agent import AgentSeedRejectedError
 from nemo_gym.agents.utils import release_assets
 
 
