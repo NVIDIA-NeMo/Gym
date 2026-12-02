@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -77,6 +78,20 @@ class _VerificationProvider(FakeSandboxProvider):
     async def download_file(self, handle: SandboxHandle, source_path: str, target_path: Path) -> None:
         self.download_calls.append((handle, source_path, target_path))
         target_path.write_text(self._result_json)
+
+
+class _HangingRunnerProvider(_VerificationProvider):
+    """A runner that never returns, like one stuck behind a slow query."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.runner_started = asyncio.Event()
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+        if "sandbox_runner.py" in command:
+            self.runner_started.set()
+            await asyncio.Event().wait()
+        return await super().exec(handle, command, **kwargs)
 
 
 def _parse(raw: str) -> int:
@@ -336,6 +351,28 @@ class TestHeldSandbox:
             await _run_in(sandbox, setup=setup)
         assert info.value.failure_kind == PROVIDER_UNAVAILABLE and "disk full" in str(info.value)
         assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
+        assert provider.closed == []
+
+    @pytest.mark.parametrize("during", ["setup", "runner"])
+    async def test_a_cancelled_grade_raises_cancelled_and_leaves_the_sandbox_to_its_owner(self, during) -> None:
+        """Cancelling a grade, for example a /verify whose client went away, is neither a failed grade nor a stop."""
+        provider = _HangingRunnerProvider() if during == "runner" else _VerificationProvider()
+        sandbox = await _held(provider)
+        entered = asyncio.Event()
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            if during == "setup":
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(_run_in(sandbox, setup=setup))
+        async with asyncio.timeout(10):
+            await (entered.wait() if during == "setup" else provider.runner_started.wait())
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(10):
+                await task
         assert provider.closed == []
 
     async def test_runner_failure_is_verifier_error_with_log_tail(self) -> None:
