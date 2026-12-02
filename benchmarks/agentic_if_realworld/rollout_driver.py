@@ -446,21 +446,39 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
 
 
 def model_responded(receipt: dict, rollout: dict) -> bool:
-    """Return whether the model itself produced an attempt's answer, complete or not.
+    """Return whether the model itself ended an attempt's generation, with a complete answer or not.
 
-    False for a provider or transport error, for a request refused before generation (it has no output tokens,
-    such as one beyond the context window) and for a provider content filter: none is the model's failure.
+    True only for an ending the model owns: it stopped by itself, at its output cap or for repetition. False for
+    a provider or transport error, a request refused before generation (it has no output tokens, such as one beyond
+    the context window), a generation the provider cancelled or filtered, a raw receipt that carries a tool call
+    and any other ending: none is the model's failure.
     """
     response = rollout.get("response") or {}
-    choice = ((receipt.get("response") or {}).get("choices") or [{}])[0]
+    if (
+        receipt["status"] != "generated"
+        or receipt.get("terminal", False)
+        or response.get("error")
+        or ((response.get("usage") or {}).get("output_tokens") or 0) <= 0
+    ):
+        return False
+    if receipt.get("response_format") == "gym_responses_v1":
+        status = response.get("status")
+        reason = (response.get("incomplete_details") or {}).get("reason")
+        if status == "incomplete" and reason is None:
+            # The agent marks a turn the model ended with reasoning only, or with nothing, this way.
+            ended = (response.get("metadata") or {}).get("ng_termination_reason")
+            return ended in {"incomplete_reasoning", "empty_output"}
+        return (status, reason) in {("completed", None), ("incomplete", "max_output_tokens")}
+    # A raw receipt keeps the provider's own finish reason; "abort" is a generation the provider cancelled.
+    # The tuple compares by equality, so a finish reason that is not a string is simply not the model's.
+    choices = (receipt.get("response") or {}).get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return False
+    message = choices[0].get("message")
     return (
-        receipt["status"] == "generated"
-        and not receipt.get("terminal", False)
-        and not response.get("error")
-        and ((response.get("usage") or {}).get("output_tokens") or 0) > 0
-        # A Gym response reports a content filter in incomplete_details, a raw receipt in its finish reason.
-        and (response.get("incomplete_details") or {}).get("reason") != "content_filter"
-        and choice.get("finish_reason") != "content_filter"
+        choices[0].get("finish_reason") in ("stop", "length", "repetition")
+        and isinstance(message, dict)
+        and not (message.get("tool_calls") or message.get("function_call"))
     )
 
 

@@ -86,9 +86,11 @@ In the adaptive profile, a task whose every scheduled attempt the model answered
 without completing one (a length stop, repetition, or an empty or reasoning-only
 answer) also yields reward 0: it is a scored failure of all its checks with
 reason `no_complete_model_delivery`, it is never judged, and the summary counts
-such tasks as `undelivered`. A task with an attempt the model did not answer (a
-provider or transport error, a provider content filter, or a request refused
-before generation, such as one beyond the context window) and an unresolved
+such tasks as `undelivered`. A task with an attempt the model did not end itself
+(a provider or transport error, a generation the provider cancelled or filtered,
+a request refused before generation, such as one beyond the context window, or,
+with `raw_receipt.yaml`, a reply that carries a tool call or ends in a finish
+reason other than `stop`, `length` or `repetition`) and an unresolved
 delivered review are unscored with `mask_sample: true`, a failure kind and a
 reason. The native profile makes one attempt and leaves an incomplete answer
 unscored. The numeric placeholder is
