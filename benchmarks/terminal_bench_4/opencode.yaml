@@ -17,7 +17,9 @@ opencode_agent:
       sandbox_ripgrep_download: true
       # As Harbor does, and as terminal_bench_4/miniswe grades a mini-SWE run that was killed mid-step: grade an
       # OpenCode run that died (its own command killed it, or the kernel's OOM kill picked it) while its sandbox
-      # still runs, instead of retrying it. A setup failure or a model endpoint failure is still retried.
+      # still runs, instead of retrying it. A setup failure or a model endpoint failure is still retried. A run
+      # that ended on a request the model endpoint rejected names that cause, so the server's agent_outcome_policy
+      # decides it: a 400, 413 or 422 is verified by default.
       verify_after_agent_error: true
 
 harbor_environment_server:
