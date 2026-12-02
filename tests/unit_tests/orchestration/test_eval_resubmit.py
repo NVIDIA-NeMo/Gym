@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -376,13 +377,45 @@ def test_an_existing_index_entry_is_kept_and_not_journaled(tmp_path: Path, capsy
 
     assert restore_index_entry(job_dir.parent.name, job_dir.parent).gym_job_id == job_dir.parent.name
     assert capsys.readouterr().err == ""
-    # A stale entry that names another run directory is kept too, and the unused directory is named.
-    elsewhere = tmp_path / "copy" / job_dir.parent.name
-    elsewhere.mkdir(parents=True)
-    restore_index_entry(job_dir.parent.name, elsewhere)
-    assert f"{elsewhere} was not used" in capsys.readouterr().err
 
     assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
+
+
+def test_a_copy_of_an_indexed_run_is_refused_and_acted_on_only_with_its_own_index(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_dir = _staged_run(tmp_path)
+    gym_job_id = job_dir.parent.name
+    index = local_index_dir() / f"{gym_job_id}.json"
+    before = index.read_text()
+    # A copy keeps the submission id; its record is pointed at the copy, as an operator copying a run does.
+    copy = tmp_path / "copy" / gym_job_id
+    shutil.copytree(job_dir.parent, copy)
+    payload = json.loads((copy / MANIFEST_NAME).read_text())
+    payload["run_dir"] = str(copy)
+    for job in payload["benchmarks"]:
+        job["job_dir"] = str(copy / job["benchmark"])
+    (copy / MANIFEST_NAME).write_text(json.dumps(payload))
+
+    with pytest.raises(
+        ValueError, match=re.escape(f"has submission {gym_job_id!r} in {job_dir.parent}, not in {copy}")
+    ):
+        restore_index_entry(gym_job_id, copy)
+    with pytest.raises(SystemExit) as refused:
+        _eval_resubmit(argparse.Namespace(gym_job_id=gym_job_id, benchmark="gsm8k", run_dir=copy), [])
+
+    assert refused.value.code == 1 and "nothing was done" in capsys.readouterr().err
+    # Neither the indexed run nor the copy was queued, and the index is as it was.
+    assert not (slurm_bin / "cwd").exists()
+    assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
+
+    # With an empty job index the copy's record is restored, and the copy is the run that is queued.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "copy-cache"))
+    _eval_resubmit(argparse.Namespace(gym_job_id=gym_job_id, benchmark="gsm8k", run_dir=copy), [])
+
+    assert (slurm_bin / "cwd").read_text().strip() == str(copy / "gsm8k")
+    assert load_submission_record(gym_job_id).run_dir == str(copy)
+    assert index.read_text() == before
 
 
 @pytest.mark.parametrize(
