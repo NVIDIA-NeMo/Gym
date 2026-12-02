@@ -36,8 +36,12 @@ at revision `8c563b55`) with the servers of the upstream agent-environment image
   `mcp_atlas_judge_api_key`, and `mcp_atlas_judge_base_url` / `mcp_atlas_judge_model_name` to use another endpoint.
 - **Score.** A claim scores 1 / 0.5 / 0 (fulfilled / partially / not). `coverage` is the mean, rounded to three
   places. `reward` is 1 when coverage is at least 0.75, so `mean/reward` is the upstream pass rate.
-  `passed_at_0_50` and `coverage` are also reported. An empty answer, or one that starts with `ERROR:`, scores 0
-  without a judge call.
+  `passed`, `passed_at_0_50` and `coverage` are also reported. An empty answer, or one that starts with
+  `ERROR:`, scores 0 without a judge call.
+- **Reward mode.** `reward_mode: pass` (the default) gives the reward above. `reward_mode: coverage` makes
+  `reward` the coverage itself, a graded signal for training; `mean/reward` is then mean coverage, not the pass
+  rate. Every verify response records `reward_mode` and `passed`, so a report can tell the two apart and read
+  the pass rate from `mean/passed` in either mode.
 
 ## Backends
 

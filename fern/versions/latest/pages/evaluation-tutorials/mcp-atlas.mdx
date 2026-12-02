@@ -161,6 +161,10 @@ The verifier judges each ground-truth claim against the final assistant answer. 
 `reward` is 1 when coverage reaches 0.75. Thus `mean/reward` is pass rate, while `mean/coverage` measures
 claim coverage; neither is a percentage unless multiplied by 100 for display.
 
+For training, set `reward_mode: coverage` on the resources server: `reward` is then the coverage itself, a graded
+signal, and `mean/reward` is mean coverage instead of the pass rate. Every verify response records `reward_mode`
+and `passed` (coverage reached the threshold), so compare `mean/reward` only between runs of the same mode.
+
 Read the saved trajectories, `verdicts`, `coverage`, `reward`, `tool_calls`, `service_errors` and `provenance`
 (the backend, its sandbox settings and, for `scale_live`, the count of known-unavailable service replies) alongside
 the [rollout-health artifacts](/main/evaluation/rollout-health). Environment or judge failures are masked
