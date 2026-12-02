@@ -120,6 +120,26 @@ _SANDBOX_OBSERVER = f"{_SANDBOX_RUNTIME_DIR}/sandbox_observer.py"
 _SANDBOX_MODEL_KWARGS = f"{_SANDBOX_RUNTIME_DIR}/model_kwargs.py"
 
 
+def _presence_command(path: str) -> str:
+    """Shell that prints ``present`` or ``absent`` for ``path``, or exits 3 when it cannot tell.
+
+    ``[ -e ]`` is also false for a file inside a folder the user cannot search, so the file counts as absent only
+    when the nearest existing folder above it can be searched.
+    """
+    return (
+        f"path={quote(path)}; "
+        'if [ -e "$path" ] || [ -L "$path" ]; then echo present; exit; fi; '
+        'dir=$(dirname "$path"); '
+        "while :; do "
+        'if [ -d "$dir" ]; then '
+        'if [ -x "$dir" ]; then echo absent; exit; fi; echo "cannot search $dir" >&2; exit 3; '
+        "fi; "
+        'if [ "$dir" = / ]; then exit 3; fi; '
+        'dir=$(dirname "$dir"); '
+        "done"
+    )
+
+
 class HarnessProcessInfo(BaseModel):
     """Optional identity of the Hermes harness process, separate from cleanup evidence."""
 
@@ -231,11 +251,10 @@ class HermesSandboxSession(AgentSessionState):
         )
 
     async def _output_exists(self) -> bool | None:
-        """Whether Hermes left an output file, or ``None`` when the sandbox did not say."""
-        path = quote(f"{self.session.session_dir}/output.json")
+        """Whether Hermes left an output file, or ``None`` when the sandbox did not say or could not tell."""
         try:
             probe = await self.session.sandbox.exec(
-                f"if [ -e {path} ] || [ -L {path} ]; then echo present; else echo absent; fi", cwd="/", timeout_s=30
+                _presence_command(f"{self.session.session_dir}/output.json"), cwd="/", timeout_s=30
             )
         except Exception:
             LOG.warning("Could not check for the Hermes output file", exc_info=True)
@@ -248,8 +267,9 @@ class HermesSandboxSession(AgentSessionState):
         """Copy Hermes output before close removes files, including interrupted output.
 
         Raises ``NothingCapturedError`` only when the sandbox confirms that Hermes wrote no output. An output that
-        is there and could not be read is read once more; if that fails too, or the sandbox does not say whether
-        the file is there, the read's own error is raised, so a failed transfer never passes for a missing output.
+        is there and could not be read is read once more; if that fails too, or the sandbox does not say or cannot
+        tell whether the file is there (a folder above it that the user cannot search), the read's own error is
+        raised, so a failed transfer or an unreachable file never passes for a missing output.
         """
         try:
             output = await self.read_json("output.json")

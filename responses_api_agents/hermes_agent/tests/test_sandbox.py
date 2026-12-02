@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AgentOutcomePolicyConfig,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
+    NothingCapturedError,
     OutcomeAction,
     SandboxPythonRuntime,
     SandboxSession,
@@ -633,6 +634,36 @@ async def test_close_preserves_interrupted_observations_before_release(
     finally:
         await state.close(2)
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_an_output_counts_as_missing_only_when_the_sandbox_can_see_that_it_is(state, local_runner):
+    """The collector's own question to the sandbox, on real files: no session folder, a folder without the file."""
+    directory = Path(state.session.session_dir)
+    state.session.read_output_log = AsyncMock(return_value="runner stderr")
+    shutil.rmtree(directory)
+    with pytest.raises(NothingCapturedError, match="exited without output"):
+        await state.collect_artifacts()
+    directory.mkdir()
+    with pytest.raises(NothingCapturedError, match="exited without output"):
+        await state.collect_artifacts()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads and searches everything, so no path is hidden from it")
+async def test_an_output_in_a_folder_the_user_cannot_search_is_not_a_missing_output(state, local_runner):
+    """The file is there, the transfer cannot reach it, and ``[ -e ]`` alone would call it absent: the collector
+    keeps the read's own error, so no run without output is made up from it."""
+    directory = Path(state.session.session_dir)
+    (directory / "output.json").write_text(json.dumps({"result": {"messages": []}}))
+    directory.chmod(0)
+    try:
+        with pytest.raises(RuntimeError, match="Hermes output could not be read: PermissionError") as raised:
+            await state.collect_artifacts()
+    finally:
+        directory.chmod(0o700)
+
+    assert not isinstance(raised.value, NothingCapturedError)
+    assert isinstance(raised.value.__cause__, PermissionError)
+    assert (directory / "output.json").exists()
 
 
 async def test_close_can_recover_a_stop_claim_with_no_receipt(agent, state, local_runner):

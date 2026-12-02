@@ -163,8 +163,9 @@ or repeating it, and a deployment maps `agent_run_error` to `verify` or `retry` 
 `agent_outcome_policy.by_failure_kind`. A process can also exit with such a code itself; the supervisor's receipt
 does not tell the two apart. Either way the response's failure report carries the run as a harness failure
 (operation `hermes.run`, stage `agent`), also when the policy goes on to grade it. Any other exit without output,
-such as 1 or 255, may be a harness that never started, and stays an error. So does an output that is there and
-could not be downloaded: it is read once more, and a second failure is the transfer's own error.
+such as 1 or 255, may be a harness that never started, and stays an error. So does an output that could not be
+read: one that is there is read once more, and a second failure is the transfer's own error; one in a folder the
+sandbox user cannot search is not taken for absent.
 
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
