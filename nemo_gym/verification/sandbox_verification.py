@@ -43,11 +43,11 @@ from nemo_gym.sandbox.providers import (
     SandboxResources,
     SandboxSpec,
     SupportsSandboxNetworkRules,
+    check_network_rule,
     create_provider,
     get_provider_class,
 )
 from nemo_gym.sandbox.utils import cpu_cap_env, read_text, upload_text
-from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
 
 
 LOG = logging.getLogger(__name__)
