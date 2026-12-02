@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import pytest
@@ -733,3 +733,35 @@ async def test_release_all_stops_the_lent_sandboxes_while_a_lend_is_still_starti
     with pytest.raises(HTTPException):
         await seed
     assert len(stopped) == 2
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_delegated_verification_stops_only_its_own_group_and_strips_caller_access(cancel: bool) -> None:
+    config = sandbox_lending.DelegatedVerifierSandboxConfig(
+        provider="private", targets={"math"}, image="math-verifier", ttl_s=60
+    )
+    owner = MagicMock(spec=sandbox_lending.OwnedSandboxes)
+    owner.access.return_value = sandbox_lending.SandboxAccess(
+        connection=sandbox_lending.DirectSandboxConnection(provider_config_ref="private", descriptor={"id": "fresh"}),
+        workdir="/tmp",
+    )
+    owner_for = MagicMock(return_value=owner)
+    incoming = {"question": "two plus two", "ng_sandbox_access": {"id": "caller-owned"}}
+    async with sandbox_lending.delegated_verify_body("mcqa", incoming, config=config, owner_for=owner_for) as plain:
+        assert plain == {"question": "two plus two"}
+    owner_for.assert_not_called()
+
+    async def grade() -> None:
+        async with sandbox_lending.delegated_verify_body("math", incoming, config=config, owner_for=owner_for) as body:
+            assert body["ng_sandbox_access"]["connection"]["descriptor"] == {"id": "fresh"}
+            if cancel:
+                raise asyncio.CancelledError
+            raise ConnectionError("lost verify reply")
+
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError if cancel else ConnectionError):
+            await grade()
+    keys = [call.args[0] for call in owner.create.await_args_list]
+    assert len(set(keys)) == 2
+    assert keys == [call.args[0] for call in owner.stop.await_args_list]
+    assert config.network == "no_network" and incoming["ng_sandbox_access"] == {"id": "caller-owned"}

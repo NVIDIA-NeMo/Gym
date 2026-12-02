@@ -47,6 +47,7 @@ from pydantic import ConfigDict, Field
 from nemo_gym.client import SESSION_ID_KEY, raise_for_status
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ResourcesServerRef
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -56,6 +57,11 @@ from nemo_gym.server_runtime import (
     ResourcesSessionLostError,
     SimpleResourcesServer,
     lost_session_verification,
+)
+from nemo_gym.server_runtime.sandbox_lending import (
+    DELEGATED_VERIFIER_SANDBOX_BLOCKS,
+    DelegatedVerifierSandboxConfig,
+    delegated_verify_body,
 )
 
 
@@ -204,6 +210,8 @@ class NSToolsToolManager(ToolManager):
 class NSToolsConfig(BaseResourcesServerConfig):
     """Config for the NeMo Skills tools resources server."""
 
+    delegated_verifier_sandbox: DelegatedVerifierSandboxConfig | None = None
+
     # Default verifier (typically math_with_judge)
     default_verifier: str = "math_with_judge"
 
@@ -247,7 +255,7 @@ class NSToolsRunRequest(BaseRunRequest):
 
 
 class NSToolsVerifyRequest(NSToolsRunRequest, BaseVerifyRequest):
-    pass
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 class NSToolsVerifyResponse(BaseVerifyResponse):
@@ -269,6 +277,7 @@ class NSToolsVerifyResponse(BaseVerifyResponse):
 
 
 class NSToolsResourcesServer(SimpleResourcesServer):
+    owned_sandbox_blocks = DELEGATED_VERIFIER_SANDBOX_BLOCKS
     config: NSToolsConfig
     tool_manager: Optional[Any] = None
     _tool_name_map: Dict[str, str] = {}  # Maps tool names to qualified names
@@ -620,16 +629,25 @@ class NSToolsResourcesServer(SimpleResourcesServer):
         verifier_ref = self.config.verifiers[verifier_type]
 
         # Delegate to the verifier
-        response = await self.server_client.post(
-            server_name=verifier_ref.name,
-            url_path="/verify",
-            json=body.model_dump(),
-        )
-
-        result = await response.json()
+        async with delegated_verify_body(
+            verifier_ref.name,
+            body.model_dump(),
+            config=self.config.delegated_verifier_sandbox,
+            owner_for=self._sandboxes_on,
+        ) as payload:
+            response = await self.server_client.post(server_name=verifier_ref.name, url_path="/verify", json=payload)
+            result = await response.json()
 
         # Hard fail if no reward in response
         if "reward" not in result:
+            detail = result.get("detail")
+            if isinstance(detail, list) and any(
+                isinstance(item, dict) and item.get("loc") == ["body", "ng_sandbox_access"] for item in detail
+            ):
+                raise ValueError(
+                    f"Verifier {verifier_ref.name!r} requires a sandbox loan. Add its instance name to "
+                    "delegated_verifier_sandbox.targets and configure a lending provider."
+                )
             raise ValueError(f"Verifier did not return 'reward' field. Response: {result}")
 
         return NSToolsVerifyResponse(

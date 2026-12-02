@@ -65,6 +65,7 @@ gym_env_start:
   port_range_high: 30000
 
   config_paths:
+    - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     - responses_api_models/vllm_model/configs/vllm_model.yaml
 
   math_judge_model: &gateway_judge

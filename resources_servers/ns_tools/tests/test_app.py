@@ -41,6 +41,7 @@ from nemo_gym.client import (
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ResourcesServerRef
 from nemo_gym.core import JUDGE_FAILED, JUDGE_UNPARSEABLE, VERIFIER_ERROR, EpisodeId, NeMoGymResponse, TaskId
+from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
 from nemo_gym.server_runtime import (
     BaseSeedSessionRequest,
     ResourcesCloseSessionRequest,
@@ -49,6 +50,8 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
     check_resources_session_contract,
 )
+from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
+from nemo_gym.server_runtime.sandbox_lending import DelegatedVerifierSandboxConfig
 
 
 class TestApp:
@@ -108,7 +111,7 @@ class TestApp:
     async def test_verify_delegates_to_math_with_judge(self) -> None:
         """Test that verification is delegated to math_with_judge verifier."""
         verifiers = {
-            "math_with_judge": ResourcesServerRef(type="resources_servers", name="math_with_judge"),
+            "math_with_judge": ResourcesServerRef(type="resources_servers", name="custom_math_grader"),
         }
         config = NSToolsConfig(
             host="0.0.0.0",
@@ -116,6 +119,9 @@ class TestApp:
             entrypoint="",
             name="ns_tools",
             verifiers=verifiers,
+            delegated_verifier_sandbox=DelegatedVerifierSandboxConfig(
+                targets={"custom_math_grader"}, image="python:3.13-slim", provider="test-provider", ttl_s=60
+            ),
             default_verifier="math_with_judge",
         )
         server = NSToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
@@ -166,7 +172,15 @@ class TestApp:
             expected_answer="4",
         )
 
-        result = await server.verify(request, verify_request)
+        owner = MagicMock(spec=OwnedSandboxes)
+        owner.access.return_value = SandboxAccess(
+            connection=DirectSandboxConnection(provider_config_ref="test-provider", descriptor={"id": "grader"}),
+            workdir="/tmp",
+        )
+        with patch.object(type(server), "_sandboxes_on", return_value=owner):
+            result = await server.verify(request, verify_request)
+        owner.stop.assert_awaited_once_with(owner.create.await_args.args[0])
+        assert "ng_sandbox_access" not in result.model_dump()
 
         assert result.reward == 1.0
         assert result.mask_sample is False
@@ -177,7 +191,8 @@ class TestApp:
         # Verify the server_client.post was called with correct args
         server.server_client.post.assert_called_once()
         call_args = server.server_client.post.call_args
-        assert call_args.kwargs["server_name"] == "math_with_judge"
+        assert call_args.kwargs["server_name"] == "custom_math_grader"
+        assert call_args.kwargs["json"]["ng_sandbox_access"]["connection"]["descriptor"] == {"id": "grader"}
         assert call_args.kwargs["url_path"] == "/verify"
         server.tool_manager.cleanup_request.assert_awaited_once_with("rollout-123")
 
