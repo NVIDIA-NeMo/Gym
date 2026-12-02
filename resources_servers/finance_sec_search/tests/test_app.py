@@ -25,7 +25,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
-from fastapi import HTTPException
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -882,11 +881,9 @@ class TestAsOfDateCap:
             await self._seed(server, reseed)
             assert await self._filing_dates(server) == ["2024-01-10", "2023-06-01"]
 
-    @pytest.mark.asyncio
-    async def test_verify_ends_the_cap(self, server) -> None:
-        server.config.cap_tool_dates_at_as_of_date = True
-        await self._seed(server, "2024-03-01")
-        await server.verify(
+    @staticmethod
+    async def _verify(server):
+        return await server.verify(
             _mock_request(),
             FinanceAgentVerifyRequest(
                 question="q",
@@ -904,17 +901,51 @@ class TestAsOfDateCap:
                 ),
             ),
         )
-        assert server._as_of_dates == {}
+
+    @staticmethod
+    async def _search_errors(server) -> list:
+        """The error each dated search answers with, or None where it ran."""
+        responses = [
+            await server.sec_filing_search(_mock_request(), FinanceAgentSearchRequest(ticker="AAPL")),
+            await server.edgar_search(_mock_request(), EdgarSearchRequest(search_query="revenue")),
+            await server.web_search(_mock_request(), WebSearchRequest(search_query="revenue")),
+        ]
+        payloads = [json.loads(response.results) for response in responses]
+        return [payload.get("error") if isinstance(payload, dict) else None for payload in payloads]
+
+    @pytest.mark.asyncio
+    async def test_on_a_session_never_seeded_gets_no_dated_searches(self, server) -> None:
+        server.config.cap_tool_dates_at_as_of_date = True
+        errors = await self._search_errors(server)
+        assert [bool(error) and error.startswith("This session was never seeded") for error in errors] == [True] * 3
+
+        # A row without an as_of_date is seeded uncapped.
+        await self._seed(server, None)
+        assert await self._search_errors(server) == [None] * 3
         assert await self._filing_dates(server) == self.ALL_FILINGS
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("as_of_date", ["06/23/2025", "20250623", "2025-02-30", "", 20250623])
-    async def test_on_a_malformed_date_fails_the_seed(self, server, as_of_date) -> None:
+    async def test_verify_ends_the_session_and_its_dated_searches(self, server) -> None:
         server.config.cap_tool_dates_at_as_of_date = True
-        with pytest.raises(HTTPException) as failure:
-            await self._seed(server, as_of_date)
-        assert failure.value.status_code == 422
+        await self._seed(server, "2024-03-01")
+        await self._verify(server)
+
         assert server._as_of_dates == {}
+        errors = await self._search_errors(server)
+        assert [bool(error) and error.startswith("This session was never seeded") for error in errors] == [True] * 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_of_date", ["06/23/2025", "20250623", "2025-02-30", "", 20250623])
+    async def test_on_a_malformed_date_gets_no_dated_searches_and_a_masked_answer(self, server, as_of_date) -> None:
+        server.config.cap_tool_dates_at_as_of_date = True
+        await self._seed(server, as_of_date)
+        errors = await self._search_errors(server)
+        assert [bool(error) and "must be a YYYY-MM-DD date" in error for error in errors] == [True] * 3
+
+        result = await self._verify(server)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
+        assert result.failure_reason == f"as_of_date must be a YYYY-MM-DD date, got {as_of_date!r}"
+        assert (server._as_of_dates, server._invalid_as_of_dates) == ({}, {})
 
 
 # ============================================================================
@@ -2134,6 +2165,16 @@ class TestRubricReward:
         budgets = [call.kwargs["json"].max_output_tokens for call in server.server_client.post.await_args_list]
         assert budgets == [1000, 2000, 2000, 2000]
         assert result.reward == 1.0
+
+    @pytest.mark.asyncio
+    async def test_an_answer_over_50000_characters_is_cut_before_it_is_judged(self, tmp_path) -> None:
+        server = self._server(tmp_path, lambda _: self._score(1))
+        answer = "$391.0 billion, up 2%, per the 10-K. " + "x" * 60_000
+        await server.verify(self._http_request(), self._request(answer))
+
+        prompts = [call.kwargs["json"].input[-1].content for call in server.server_client.post.await_args_list]
+        assert prompts
+        assert all(answer[:50_000] + "\n[answer truncated]" in prompt and answer not in prompt for prompt in prompts)
 
     @pytest.mark.asyncio
     async def test_a_criterion_the_judge_never_settles_is_scored_unmet_as_in_v2(self, tmp_path) -> None:

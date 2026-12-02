@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Typ
 
 import aiohttp
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from pydantic import BaseModel, Field, field_validator
 from starlette.requests import Request
 
@@ -701,8 +701,11 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         # session_id -> {key -> parsed text content}; scoped by HTTP session cookie
         self._data_storage: Dict[str, Dict[str, str]] = {}
         self._session_start_times: Dict[str, float] = {}
-        # session_id -> the as_of_date its tool dates are capped at (cap_tool_dates_at_as_of_date).
-        self._as_of_dates: Dict[str, str] = {}
+        # cap_tool_dates_at_as_of_date: session_id -> the as_of_date its tool dates are capped at, or None
+        # for a row without one. A session missing here was never seeded.
+        self._as_of_dates: Dict[str, Optional[str]] = {}
+        # cap_tool_dates_at_as_of_date: session_id -> why its row's as_of_date can't cap its searches.
+        self._invalid_as_of_dates: Dict[str, str] = {}
 
         # Inline template takes priority over file
         if self.config.judge_prompt_template:
@@ -839,22 +842,44 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 return value
             except ValueError:
                 pass
-        raise HTTPException(status_code=422, detail=f"as_of_date must be a YYYY-MM-DD date, got {value!r}")
+        raise ValueError(f"as_of_date must be a YYYY-MM-DD date, got {value!r}")
+
+    def _dated_search_refusal(self, request: Request) -> Optional[str]:
+        """With cap_tool_dates_at_as_of_date, why this session's dated searches can't run, if they can't.
+
+        A session that was never seeded, as one from before a restart, and one whose row's as_of_date is
+        malformed have no date to cap at, so their searches are refused rather than run uncapped.
+        """
+        if not self.config.cap_tool_dates_at_as_of_date:
+            return None
+        session_id = request.session.get(SESSION_ID_KEY, "")
+        if session_id in self._invalid_as_of_dates:
+            reason = f"{self._invalid_as_of_dates[session_id]}, so dated searches don't run in this session."
+        elif session_id not in self._as_of_dates:
+            reason = "This session was never seeded with its question's as_of_date, so dated searches don't run."
+        else:
+            return None
+        return json.dumps({"error": reason})
 
     async def seed_session(self, request: Request, body: FinanceAgentSeedSessionRequest) -> BaseSeedSessionResponse:
         """Reset per-question data storage for this session.
 
         With cap_tool_dates_at_as_of_date, the session's first seed also sets the date its tool calls are
-        capped at, and a later seed never moves it: the agent forwards any tool name the model emits, so the
-        model can reach this endpoint mid-rollout.
+        capped at, and a later seed never moves it. A malformed as_of_date doesn't fail the seed: the
+        session gets no dated searches, and verify masks its answer, since bad task data isn't the model's fault.
         """
         session_id = request.session[SESSION_ID_KEY]
         if (
             self.config.cap_tool_dates_at_as_of_date
-            and body.as_of_date is not None
             and session_id not in self._as_of_dates
+            and session_id not in self._invalid_as_of_dates
         ):
-            self._as_of_dates[session_id] = self._checked_as_of_date(body.as_of_date)
+            try:
+                self._as_of_dates[session_id] = (
+                    None if body.as_of_date is None else self._checked_as_of_date(body.as_of_date)
+                )
+            except ValueError as error:
+                self._invalid_as_of_dates[session_id] = str(error)
         self._data_storage[session_id] = {}
         self._session_start_times[session_id] = time.monotonic()
         logger.debug("seed_session: reset data storage for session %s", session_id)
@@ -1291,6 +1316,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         """
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
             return FinanceAgentSearchResponse(results=timeout_msg)
+        if refusal := self._dated_search_refusal(request):
+            return FinanceAgentSearchResponse(results=refusal)
         body = self._capped_at_as_of_date(request, body)
 
         company = await self._resolve_ticker(body.ticker)
@@ -1368,6 +1395,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             return EdgarSearchResponse(
                 results=json.dumps({"error": "edgar_search is not available. edgar_search_mode is not set."})
             )
+        if refusal := self._dated_search_refusal(request):
+            return EdgarSearchResponse(results=refusal)
 
         body = self._capped_at_as_of_date(request, body)
         return EdgarSearchResponse(results=await self._edgar_search_service.run(body.model_dump()))
@@ -1657,6 +1686,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         search_query = body.search_query
         if not search_query or not search_query.strip():
             return WebSearchResponse(results=json.dumps({"error": "search_query is required and cannot be empty."}))
+        if refusal := self._dated_search_refusal(request):
+            return WebSearchResponse(results=refusal)
 
         body = self._capped_at_as_of_date(request, body)
         try:
@@ -2038,6 +2069,9 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 rubric_total=len(criteria),
             )
 
+        if len(generated_answer) > 50_000:
+            generated_answer = generated_answer[:50_000] + "\n[answer truncated]"
+
         # Missing task data or judge configuration is not the model's fault: mask.
         if not criteria:
             reason = "no usable rubric criteria — unlabeled dry run, not scorable"
@@ -2110,10 +2144,24 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             [[0]] = incorrect      → binary: 0.0 | scaled: 0.0
         """
         session_id = request.session.get(SESSION_ID_KEY)
+        invalid_as_of_date = None
         if session_id:
             self._data_storage.pop(session_id, None)
             self._session_start_times.pop(session_id, None)
             self._as_of_dates.pop(session_id, None)
+            invalid_as_of_date = self._invalid_as_of_dates.pop(session_id, None)
+        if invalid_as_of_date is not None:
+            # Bad task data is not the model's fault: mask.
+            response_type = (
+                FinanceAgentRubricVerifyResponse if self.config.reward_mode == "rubric" else FinanceAgentVerifyResponse
+            )
+            return response_type(
+                **body.model_dump(),
+                reward=0.0,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=invalid_as_of_date,
+            )
 
         question = ""
         for msg in body.responses_create_params.input or []:

@@ -117,7 +117,10 @@ When each question is asked as of its own date, write it as the row's
 `start_date` and `end_date` capped at that date, in any date form the tools read,
 and `max_end_date` still applies. `finance_agent` runs only the tools a row
 declares, so a model cannot call `/verify` or `/seed_session` to end or move the
-cap, and a session keeps the date of its first seed. A malformed date fails the seed.
+cap, and a session keeps the date of its first seed. A session the server never
+seeded, such as one from before a restart, gets no dated searches. Neither does one
+whose row's `as_of_date` isn't a `YYYY-MM-DD` date, and its answer is masked as
+`failure_kind: verifier_error`.
 
 One agent-side setting lives in the `responses_api_agents` block rather than
 here:
@@ -147,9 +150,8 @@ With a local corpus or index available, also set `sec_dump_path` and
 | `local` | Local SQLite index | `local_edgar_index_path` |
 | `live` | sec-api.io | `sec_api_key` |
 
-Only datasets that expose `edgar_search` need a mode. The benchmark's default
-configs expose `sec_filing_search` and leave it unset; its upstream variant uses
-`live`. A mode whose index or key is missing
+Only datasets that expose `edgar_search` need a mode; the benchmark exposes
+`sec_filing_search` and leaves it unset. A mode whose index or key is missing
 fails at startup. The mode in use, and in local mode the date range the index
 covers, is logged at startup; `NEMO_GYM_LOG_LEVEL=WARNING` silences that.
 
@@ -402,5 +404,5 @@ gym env test --resources-server finance_sec_search
 
 Uses LLM-as-judge with a financial grading rubric (0/1/2 scale). `reward_mode: binary` gives reward 1.0 only to fully correct answers (`[[2]]`); `reward_mode: scaled` also gives partially correct answers (`[[1]]`) 0.5. The judge additionally requires grounding: an answer that restates general financial knowledge without filing-specific figures, dates, or disclosures scores `[[0]]` even when it is conceptually correct. The judge prompt and rubric are defined in /prompt_templates.
 
-`reward_mode: rubric` instead grades the row's own `rubric` exactly as `finance_agent_v2` does, with the same code and judge prompt (`prompt_templates/finance_sec_search_rubric_judge.yaml`); a test keeps both in step. The rubric is a JSON string of criteria, each with `criteria` and optional `modifiers`: `severity` weights it and `category: must_pass` makes it a dealbreaker. Each criterion is judged on its own until `judge_required_successes` (3) verdicts are in, at most `judge_max_attempts` (10) calls, with a larger output budget after a reply that ran out of tokens, and decided by majority. The reward is Partial Credit: the severity-weighted share of criteria met, or 0.0 when a dealbreaker failed. A criterion the judge never settles makes the answer a judge failure, as a binary-mode judge failure is: the sample is masked (`failure_kind: judge_failed`) and filed for `gym eval reverify --judge-failed-only` to judge again. A submitted answer that cannot be graded, because its row has no usable rubric or no judge is configured, is masked as `failure_kind: verifier_error`, as in `finance_agent_v2`. The response carries `finance_agent_v2`'s rubric fields and metrics. The other reward modes ignore `rubric`.
+`reward_mode: rubric` instead grades the row's own `rubric` exactly as `finance_agent_v2` does, with the same code and judge prompt (`prompt_templates/finance_sec_search_rubric_judge.yaml`); a test keeps both in step. The rubric is a JSON string of criteria, each with `criteria` and optional `modifiers`: `severity` weights it and `category: must_pass` makes it a dealbreaker. Each criterion is judged on its own until `judge_required_successes` (3) verdicts are in, at most `judge_max_attempts` (10) calls, with a larger output budget after a reply that ran out of tokens, and decided by majority. The reward is Partial Credit: the severity-weighted share of criteria met, or 0.0 when a dealbreaker failed. A criterion the judge never settles makes the answer a judge failure, as a binary-mode judge failure is: the sample is masked (`failure_kind: judge_failed`) and filed for `gym eval reverify --judge-failed-only` to judge again. A submitted answer that cannot be graded, because its row has no usable rubric or no judge is configured, is masked as `failure_kind: verifier_error`, as in `finance_agent_v2`. An answer longer than 50,000 characters is cut there before it is judged, as in `finance_agent_v2`. The response carries `finance_agent_v2`'s rubric fields and metrics. The other reward modes ignore `rubric`.
 
