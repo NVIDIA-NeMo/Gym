@@ -72,9 +72,12 @@ def _make_server(**config_overrides) -> CompetitiveCodingChallengesResourcesServ
         config=config,
         server_client=MagicMock(spec=ServerClient),
     )
-    # Skip global-config resolution: the `docker` provider exists, so setup_webserver's startup check passes.
-    server._sandbox_target = ({"docker": {}}, {"nemo_gym_server": "competitive_coding_challenges"})
     return server
+
+
+@pytest.fixture(autouse=True)
+def configured_test_provider(monkeypatch):
+    monkeypatch.setattr(ccc_app, "get_global_config_dict", lambda: {"sandbox": {"e2b": {}}})
 
 
 def _grade_with(evaluator: MagicMock, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -682,28 +685,24 @@ class TestSandboxPath:
         # verify() would otherwise mask every sample as a verifier error.
         monkeypatch.setattr(ccc_app, "get_global_config_dict", lambda: {})
         server = _make_server(sandbox_provider={"opensandboxx": {}})
-        server._sandbox_target = None
         with pytest.raises(ValueError, match="Unknown sandbox provider"):
             server.setup_webserver()
 
     def test_setup_refuses_enroot_for_a_separate_verifier(self) -> None:
-        server = _make_server()
-        server._sandbox_target = ({"enroot": {}}, {})
-        with pytest.raises(ValueError, match="cannot enforce no_network"):
+        server = _make_server(sandbox_provider={"enroot": {}})
+        with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
             server.setup_webserver()
 
     def test_setup_refuses_the_local_provider(self) -> None:
         # The local provider runs commands on the server's host, which is exactly what this server must not do.
-        server = _make_server()
-        server._sandbox_target = ({"local": {}}, {})
-        with pytest.raises(ValueError, match="cannot enforce no_network"):
+        server = _make_server(sandbox_provider={"local": {}})
+        with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
             server.setup_webserver()
 
     def test_setup_fails_without_a_provider_config(self, monkeypatch) -> None:
         # The shipped config names `sandbox`; without a provider config that binds it, the server must not start.
         monkeypatch.setattr(ccc_app, "get_global_config_dict", lambda: {})
         server = _make_server()
-        server._sandbox_target = None
         with pytest.raises(ValueError, match="'sandbox' is not defined in the merged config"):
             server.setup_webserver()
 
@@ -725,7 +724,7 @@ class TestSandboxPath:
         assert response.num_tests_run == 3
         entry, kwargs = calls[0]
         assert (entry["competition_id"], entry["problem_id"], entry["subtask"]) == ("comp-1", "prob-1", "samples")
-        assert kwargs["provider"]["docker"]["create"]["network"] == "none"
+        assert kwargs["config"].provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
         assert kwargs["evaluator_config"] == self._EVALUATOR_CONFIG
         assert kwargs["metadata"] == {"nemo_gym_server": "competitive_coding_challenges"}
 

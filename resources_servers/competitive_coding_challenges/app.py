@@ -27,7 +27,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.sandbox import get_provider_class, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -150,7 +150,7 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
 
     _evaluator: Optional[CCCEvaluator] = PrivateAttr(default=None)
     _log_lock: Optional[Any] = PrivateAttr(default=None)
-    _sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = PrivateAttr(default=None)
+    _sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str], CCCSandboxConfig]] = PrivateAttr(default=None)
     _sandbox_semaphore: Optional[asyncio.Semaphore] = PrivateAttr(default=None)
 
     def _subtask_max_score(self, body: CompetitiveCodingChallengesVerifyRequest) -> Optional[float]:
@@ -461,8 +461,8 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             mean_test_execution_time_s=details.get("mean_test_execution_time_s", 0.0),
         )
 
-    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """Provider config and sandbox metadata, resolved once from the global config."""
+    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str], CCCSandboxConfig]:
+        """Resolve the provider, metadata and offline verifier settings once at startup."""
         if self._sandbox_target is None:
             global_config_dict = get_global_config_dict()
             provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
@@ -470,10 +470,8 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
                 **resolve_provider_metadata(self.config.sandbox_provider, global_config_dict),
                 "nemo_gym_server": self.config.name,
             }
-            self._sandbox_target = (provider, metadata)
-        provider, metadata = self._sandbox_target
-        get_provider_class(next(iter(provider)))
-        return self.config.sandbox_config.no_network_provider(provider), metadata
+            self._sandbox_target = (provider, metadata, self.config.sandbox_config.with_no_network(provider))
+        return self._sandbox_target
 
     async def _evaluate_in_sandbox(self, entry: dict[str, Any]) -> dict[str, Any]:
         await self._evaluator.load_metadata()
@@ -484,7 +482,7 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             # problem_data_dir sits under the competition it belongs to.
             (competition_id,) = self._evaluator.problem_index[entry["problem_id"]]
             entry = {**entry, "competition_id": competition_id or None}
-        provider, metadata = self._resolve_sandbox_target()
+        provider, metadata, sandbox_config = self._resolve_sandbox_target()
         if self._sandbox_semaphore is None:
             self._sandbox_semaphore = asyncio.Semaphore(self.config.num_parallel_requests)
         evaluator_config = {
@@ -496,7 +494,7 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
                 entry,
                 evaluator_config=evaluator_config,
                 provider=provider,
-                config=self.config.sandbox_config,
+                config=sandbox_config,
                 metadata=metadata,
             )
 

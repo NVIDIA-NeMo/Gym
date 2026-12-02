@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         confirmed_policy_response_timeout,
         failure_outcome_policy,
         queued_policy_response_timeout,
+        report_rejected_request,
     )
     from nemo_gym.agents.agent_tools import (
         restricted_network_policy,
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     )
     from nemo_gym.agents.base_responses_api_agent import (
         AGENT_ACTIVATION_HEADER,
+        AGENT_EPISODE_STEP_LIMIT_HEADER,
         AGENT_SESSION_COOKIE_KEY,
         ROLLOUT_STOP_METADATA_KEY,
         AgentCloseSessionRequest,
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         BaseResponsesAPIAgentConfig,
         Body,
         RolloutStopRequest,
+        RolloutStopResponse,
         SimpleResponsesAPIAgent,
         assert_model_url_reachable_from_sandbox,
     )
@@ -80,6 +83,7 @@ if TYPE_CHECKING:
         HARNESS_RUNNER_FAILED,
         HARNESS_RUNNER_FILE,
         HARNESS_RUNNER_SCRIPT,
+        REQUEST_GZIP_SCRIPT,
         HarnessPauseResult,
         NothingCapturedError,
         SandboxCommand,
@@ -97,10 +101,15 @@ if TYPE_CHECKING:
         SUPERVISOR_FILE,
         SUPERVISOR_SCRIPT,
         CleanupReceipt,
+        NotResumable,
+        RestoredLaunch,
+        abandon_launch,
+        check_restored,
         exec_timeout,
         harness_termination_failure,
         is_harness_termination_failure,
         parse_cleanup_receipt,
+        stop_and_confirm_cleanup,
     )
     from nemo_gym.agents.utils.task_timeout import AGENT_TIMEOUT_METADATA_KEY, resolve_agent_timeout
 
@@ -110,6 +119,7 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",
+    "AGENT_EPISODE_STEP_LIMIT_HEADER": "base_responses_api_agent",
     "AGENT_OUTCOME_METADATA_KEY": "agent_outcome",
     "AGENT_SESSION_COOKIE_KEY": "base_responses_api_agent",
     "AGENT_TIMEOUT_METADATA_KEY": "utils.task_timeout",
@@ -141,13 +151,17 @@ _PUBLIC_API = {
     "LaunchFinished": "utils.run_with_checkpoint_pauses",
     "LaunchStopped": "utils.run_with_checkpoint_pauses",
     "NothingCapturedError": "utils.sandbox_session",
+    "NotResumable": "utils.supervisor_client",
     "OUTPUT_LOG_FILE": "utils.supervisor_client",
     "OrderedOperationLedger": "utils.ordered_operations",
     "OutcomeAction": "agent_outcome",
     "OutcomePolicyConfig": "agent_outcome",
     "ParkingActivation": "utils.run_with_checkpoint_pauses",
+    "REQUEST_GZIP_SCRIPT": "utils.sandbox_session",
     "ROLLOUT_STOP_METADATA_KEY": "base_responses_api_agent",
+    "RestoredLaunch": "utils.supervisor_client",
     "RolloutStopRequest": "base_responses_api_agent",
+    "RolloutStopResponse": "base_responses_api_agent",
     "STOP_REQUEST_FILE": "utils.supervisor_client",
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
@@ -158,12 +172,15 @@ _PUBLIC_API = {
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
+    "abandon_launch": "utils.supervisor_client",
     "agent_outcome_policy": "agent_outcome",
     "assert_model_url_reachable_from_sandbox": "base_responses_api_agent",
     "check_agent_seed_rejected": "testing.agent_session_conformance",
     "check_harness_checkpointing": "testing.checkpoint_conformance",
+    "check_restored": "utils.supervisor_client",
     "confirmed_policy_response_timeout": "agent_outcome",
     "queued_policy_response_timeout": "agent_outcome",
+    "report_rejected_request": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",
@@ -183,6 +200,7 @@ _PUBLIC_API = {
     "seed_mcp_servers": "agent_tools",
     "shell_assignments": "utils.sandbox_session",
     "stage_skills": "skills",
+    "stop_and_confirm_cleanup": "utils.supervisor_client",
     "verification_failure_fields": "agent_tools",
     "verify_agent_response": "agent_tools",
 }

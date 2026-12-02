@@ -30,14 +30,22 @@ import logging
 import shlex
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
 from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox.api import AsyncSandbox
-from nemo_gym.sandbox.providers import SandboxProvider, SandboxResources, SandboxSpec
+from nemo_gym.sandbox.providers import (
+    SandboxProvider,
+    SandboxResources,
+    SandboxSpec,
+    SupportsSandboxNetworkRules,
+    create_provider,
+    get_provider_class,
+)
 from nemo_gym.sandbox.utils import cpu_cap_env, read_text
+from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
 
 
 LOG = logging.getLogger(__name__)
@@ -62,33 +70,15 @@ class SandboxVerificationConfig(BaseModel):
     metadata: dict[str, str] = Field(default_factory=dict)
     provider_options: dict[str, Any] = Field(default_factory=dict)
 
-    def no_network_provider(self, provider: dict[str, Any]) -> dict[str, Any]:
-        """Restrict this verifier's provider instance to offline execution, preserving the job's shared settings."""
-        if len(provider) != 1:
-            raise ValueError("A separate verifier requires exactly one resolved sandbox provider")
+    def with_no_network(self, provider: Mapping[str, Any]) -> Self:
+        """Use the configured provider's offline settings for every sandbox this verifier starts."""
         name, settings = next(iter(provider.items()))
-        if settings is None:
-            settings = {}
-        if not isinstance(settings, Mapping):
-            raise ValueError(f"Expected a configuration mapping for verifier provider {name!r}")
-        create = settings.get("create") or {}
-        deny_all = {"defaultAction": "deny", "egress": []}
-        if name == "opensandbox":
-            if (settings.get("networking") or {}).get("enforces_network_policy") is not True:
-                raise ValueError("A separate OpenSandbox verifier requires networking.enforces_network_policy=true")
-            if self.provider_options.get("network_policy") != deny_all:
-                raise ValueError("A separate OpenSandbox verifier requires a deny-all network_policy with empty egress")
-            return provider
-        if name == "e2b":
-            if self.provider_options.get("network_policy", deny_all) != deny_all:
-                raise ValueError("A separate E2B verifier requires a deny-all network_policy")
-            return {name: {**settings, "create": {**create, "allow_internet_access": False, "network": None}}}
-        if name == "docker":
-            run_args = [*(create.get("extra_run_args") or ()), *(self.provider_options.get("run_args") or ())]
-            if any(arg.split("=", 1)[0] in {"--net", "--network"} for arg in run_args):
-                raise ValueError("A separate Docker verifier cannot override its network with additional run arguments")
-            return {name: {**settings, "create": {**create, "network": "none"}}}
-        raise ValueError(f"Provider {name!r} cannot enforce no_network for a separate verifier sandbox")
+        # Check the configuration before constructing a backend (unsupported providers may need a local runtime).
+        check_network_rule(get_provider_class(name), "no_network", provider_config=settings)
+        backend = create_provider(provider)
+        assert isinstance(backend, SupportsSandboxNetworkRules)
+        options = backend.network_options("no_network", (), self.provider_options)
+        return self.model_copy(update={"provider_options": options})
 
     @field_validator("resources", mode="before")
     @classmethod

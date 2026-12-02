@@ -168,9 +168,9 @@ Where each part runs:
    `sandbox_config.resources.cpu` (8 by default); Communication tasks run a manager and the
    submission per test, so about half the CPUs keeps them from competing. The default
    `sandbox_config.provider_options.network_policy` denies all egress on OpenSandbox and E2B.
-   The verifier forces Docker's network to `none` and disables Internet on E2B. With OpenSandbox,
-   use an enforcing router and set `sandbox.opensandbox.networking.enforces_network_policy=true`.
-   Other providers are refused at startup.
+   The verifier applies the provider's `no_network` rule. Docker accepts its default network configuration or
+   `network: none`; E2B denies outbound traffic. On OpenSandbox, use an enforcing router and set
+   `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused.
 
    The sandbox must let `run.sh` raise the stack limit (`ulimit -s unlimited`): its hard
    `RLIMIT_STACK` must be unlimited, or the process needs `CAP_SYS_RESOURCE`. Otherwise
