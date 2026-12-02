@@ -32,6 +32,7 @@ from nemo_gym.core.failure_kinds import (
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     TRUNCATED_ANSWER,
+    VERIFIER_TIMEOUT,
     FailureClass,
     FailureClassificationConfig,
     FailureStage,
@@ -773,12 +774,14 @@ def _observed_trial_operations(
             verifiers, calls = observed["verifier_invocations"], observed.get("model_calls")
             judge_calls = None
             failed_attempts = []
-            single = verifiers[0] if isinstance(verifiers, list) and len(verifiers) == 1 else None
-            graded = single.get("grading_operations") if isinstance(single, dict) else None
+            verifier = _grading_verifier(row)
+            if verifier is None and verifiers != []:
+                return False
+            graded = verifier.get("grading_operations") if verifier is not None else None
             # Without a grading operation, a saved grading artifact or the model's own failed answer records the
             # grading; the verifier's captured calls (a judge's) are then its own, never the policy's.
             artifact = None
-            recorded = single is not None and _verifier_recorded(single, row, owner)
+            recorded = verifier is not None and _verifier_recorded(verifier, row, owner)
             if not graded and not recorded:
                 artifact = grading_artifact(row) or ("model_failure" if _model_failure(row) else None)
             # An agent without a resources server is observed through its own grading record, or, when no verifier
@@ -786,8 +789,8 @@ def _observed_trial_operations(
             # score); its own failed answer alone does not observe it.
             if resource is None and not recorded and not (artifact not in (None, "model_failure") and verifiers == []):
                 return False
-            if artifact is not None and single is not None and isinstance(calls, list):
-                owned = single.get("model_calls")
+            if artifact is not None and verifier is not None and isinstance(calls, list):
+                owned = verifier.get("model_calls")
                 if not isinstance(owned, list):
                     return False
                 judge_calls = []
@@ -800,7 +803,7 @@ def _observed_trial_operations(
             if isinstance(graded, list) and len(graded) == 1 and (graded[0] or {}).get("kind") == "llm_judge":
                 # Every dependency is exactly one captured call owned by this verifier invocation, every owned call is
                 # a dependency, and only the remaining calls are the policy's.
-                dependencies, owned = graded[0].get("dependencies"), single.get("model_calls")
+                dependencies, owned = graded[0].get("dependencies"), verifier.get("model_calls")
                 if not dependencies or not isinstance(dependencies, list) or not isinstance(owned, list):
                     return False
                 if not isinstance(calls, list):
@@ -823,18 +826,15 @@ def _observed_trial_operations(
                     return False
                 claimed = [*judge_calls, *(failed[0] for failed in failed_attempts)]
                 calls = [call for call in calls if not any(call is seen for seen in claimed)]
-            # Grading coverage: the trial's one verifier (none only beside an environment reward) and how it graded.
-            if not isinstance(verifiers, list) or len(verifiers) != (
-                0 if not verifiers and (artifact == "environment_reward" or resource is None) else 1
-            ):
+            if verifier is None and artifact != "environment_reward" and resource is not None:
                 return False
-            verifier = verifiers[0] if verifiers else None
+            for earlier in verifiers[:-1]:
+                if earlier["invocation_id"] in populations[3]:
+                    return False
+                populations[3].add(earlier["invocation_id"])
             if verifier is not None and (
-                verifier["status"] != "completed"
-                or verifier["failure_kind"] is not None
-                or _grading_sandbox_failed(verifier.get("sandbox_observations"))
+                _grading_sandbox_failed(verifier.get("sandbox_observations"))
                 or (judge_calls is None and verifier["model_calls"] != [])
-                or not nonempty(verifier["invocation_id"])
                 or verifier["invocation_id"] in populations[3]
             ):
                 return False
@@ -1223,39 +1223,63 @@ def _ended_on_failed_request(
     return None
 
 
-def _graded(row: Mapping[str, Any]) -> bool:
-    """Whether the row's one verifier recorded grading operations for it that all completed with a valid verdict.
-
-    An operation without a valid verdict does not resolve the trial; the gate's join decides whether it is a fault.
-    """
+def _grading_verifier(row: Mapping[str, Any]) -> dict | None:
+    """The verifier that supplied the grade, after any confirmed, ungraded verifier timeouts."""
     observed = row.get("ng_trial_observations")
-    verifiers = observed.get("verifier_invocations") if isinstance(observed, dict) else None
-    operations = (
-        verifiers[0].get("grading_operations") if isinstance(verifiers, list) and len(verifiers) == 1 else None
-    )
-    return (
-        isinstance(operations, list)
-        and bool(operations)
-        and all(isinstance(item, dict) and item.get("outcome") == "completed" for item in operations)
-    )
+    attempts = observed.get("verifier_invocations") if isinstance(observed, dict) else None
+    if not isinstance(attempts, list) or not attempts or not isinstance(attempts[-1], dict):
+        return None
+    final = attempts[-1]
+    if final.get("status") != "completed" or final.get("failure_kind") is not None:
+        return None
+    seen = set()
+    for attempt in attempts[:-1]:
+        if not isinstance(attempt, dict):
+            return None
+        identity = attempt.get("invocation_id")
+        if (
+            not isinstance(identity, str)
+            or not identity.strip()
+            or identity in seen
+            or attempt.get("status") not in ("failed", "incomplete")
+            or attempt.get("failure_kind") != VERIFIER_TIMEOUT
+            or attempt.get("grading_record") is not None
+            or attempt.get("grading_operations") not in (None, [])
+            or attempt.get("model_calls") != []
+        ):
+            return None
+        seen.add(identity)
+    final_id = final.get("invocation_id")
+    return final if isinstance(final_id, str) and final_id.strip() and final_id not in seen else None
+
+
+def _completed_grading_operations(row: Mapping[str, Any]) -> list[dict]:
+    verifier = _grading_verifier(row)
+    operations = verifier.get("grading_operations") if verifier is not None else None
+    if isinstance(operations, list) and all(
+        isinstance(item, dict) and item.get("outcome") == "completed" for item in operations
+    ):
+        return operations
+    return []
+
+
+def _graded(row: Mapping[str, Any]) -> bool:
+    """Whether the grading verifier recorded operations that all completed."""
+    return bool(_completed_grading_operations(row))
 
 
 def _bound_grading(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
-    """Whether the row is ``_graded`` and every grading operation binds its saved answer and score, as the gate
-    requires (``_ng_collected_grading_binding``)."""
-    observed = row.get("ng_trial_observations")
+    """Whether the final grading operations bind the saved answer and score to the verification owner."""
+    operations = _completed_grading_operations(row)
     binding = row.get("_ng_collected_grading_binding")
     provenance = (collected.quality or {}).get("provenance")
     servers = provenance.get("servers") if isinstance(provenance, dict) else None
     return (
-        _graded(row)
+        bool(operations)
         and _bound_answer(row)
         and isinstance(servers, dict)
         and _verification_owner(row, servers) is not None
-        and all(
-            item.get("result_binding_sha256") == binding
-            for item in observed["verifier_invocations"][0]["grading_operations"]
-        )
+        and all(item.get("result_binding_sha256") == binding for item in operations)
     )
 
 
@@ -1337,18 +1361,11 @@ def _verifier_recorded(verifier: Any, row: Mapping[str, Any], resources_server: 
 
 
 def _recorded_by_verifier(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
-    """Whether the row's one verifier invocation saved its own grading record for it (``_verifier_recorded``)."""
+    """Whether the row's final verifier invocation saved its own grading record for it (``_verifier_recorded``)."""
     provenance = (collected.quality or {}).get("provenance")
     servers = provenance.get("servers") if isinstance(provenance, dict) else None
     owner = _verification_owner(row, servers) if isinstance(servers, dict) else None
-    observed = row.get("ng_trial_observations")
-    verifiers = observed.get("verifier_invocations") if isinstance(observed, dict) else None
-    return (
-        owner is not None
-        and isinstance(verifiers, list)
-        and len(verifiers) == 1
-        and _verifier_recorded(verifiers[0], row, owner)
-    )
+    return owner is not None and _verifier_recorded(_grading_verifier(row), row, owner)
 
 
 def _verifying_servers(collected: CollectedEvidence) -> str:
@@ -1700,7 +1717,6 @@ def _observed_incomplete_answer(row: Mapping[str, Any]) -> bool:
         or not isinstance(invocations[0], dict)
         or not isinstance(calls, list)
         or not isinstance(verifiers, list)
-        or len(verifiers) > 1
     ):
         return False
     invocation = invocations[0]
@@ -1715,11 +1731,7 @@ def _observed_incomplete_answer(row: Mapping[str, Any]) -> bool:
         or not isinstance(refs[-1], dict)
     ):
         return False
-    if verifiers and (
-        not isinstance(verifiers[0], dict)
-        or verifiers[0].get("status") != "completed"
-        or verifiers[0].get("failure_kind") is not None
-    ):
+    if verifiers and _grading_verifier(row) is None:
         return False
     ref = refs[-1]
     last = [

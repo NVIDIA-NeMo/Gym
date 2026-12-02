@@ -442,16 +442,20 @@ def _build_trajectory_record(
             model_calls[position] = projected
 
     # Join returned verifier outcomes with model-call references reconstructed from capture.
-    for raw_invocation in [
-        *(capture.get("verifier_invocations") or []),
-        *(result.get(NG_VERIFIER_INVOCATIONS_KEY) or []),
-    ]:
+    captured_invocations = capture.get("verifier_invocations") or []
+    returned_invocations = result.get(NG_VERIFIER_INVOCATIONS_KEY) or []
+    for index, raw_invocation in enumerate([*captured_invocations, *returned_invocations]):
         try:
             invocation = VerifierInvocation.model_validate(raw_invocation)
             existing = next((i for i in verifier_invocations if i.invocation_id == invocation.invocation_id), None)
             if existing is None:
                 verifier_invocations.append(invocation)
             else:
+                # A judge call may have introduced the final invocation before a model-free timeout.
+                # Preserve the retry order supplied by the verifier result when joining capture evidence.
+                if len(returned_invocations) > 1 and index >= len(captured_invocations):
+                    verifier_invocations.remove(existing)
+                    verifier_invocations.append(existing)
                 existing.model_calls.extend(ref for ref in invocation.model_calls if ref not in existing.model_calls)
                 for field in ("grading_operations", "sandbox_observations"):
                     returned = getattr(invocation, field)
