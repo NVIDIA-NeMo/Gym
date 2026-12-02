@@ -65,7 +65,7 @@ def _agent(**kwargs: Any) -> AutoOntologyAgent:
         name="auto_ontology_agent",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
         sandbox_provider="auto_ontology_sandbox",
-        sandbox_config={"image": "nemo-gym/bird-catalog:dev"},
+        sandbox_config={"image": "nemo-gym/bird-catalog:dev", "metadata": {"run": "explicit"}},
         environment={"DEFAULT_MODELS_API_KEY": "embed-key"},
         **kwargs,
     )
@@ -90,9 +90,9 @@ def sandbox(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr(
         agent_app,
         "get_global_config_dict",
-        lambda: {"auto_ontology_sandbox": {"docker": {}}},
+        lambda: {"auto_ontology_sandbox": {"docker": {}, "default_metadata": {"team": "gym", "run": "default"}}},
     )
-    monkeypatch.setattr(agent_app, "resolve_provider_config", lambda ref, config: config[ref])
+    monkeypatch.setattr(agent_app, "resolve_provider_config", lambda ref, config: {"docker": config[ref]["docker"]})
     monkeypatch.setattr(agent_app, "create_provider", lambda config: AsyncMock())
     monkeypatch.setattr(agent_app, "AsyncSandbox", MagicMock(return_value=sandbox))
     return sandbox
@@ -132,6 +132,8 @@ async def test_seed_starts_the_image_and_its_catalog_and_close_stops_it(
     [spec] = sandbox.start.await_args.args
     assert isinstance(spec, SandboxSpec)
     assert spec.image == "nemo-gym/bird-catalog:dev"
+    # The provider's default labels, under the agent's own.
+    assert spec.metadata == {"team": "gym", "run": "explicit"}
     assert "def run_episode" not in spec.files[SANDBOX_RUNNER] and "run_episode(" in spec.files[SANDBOX_RUNNER]
     # Long enough for setup, the episode and its close.
     assert spec.ttl_s == 300 + 1800 + 2 * 60

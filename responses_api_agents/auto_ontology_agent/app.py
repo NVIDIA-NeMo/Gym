@@ -68,6 +68,7 @@ from nemo_gym.sandbox import (
     create_provider,
     read_text,
     resolve_provider_config,
+    resolve_provider_metadata,
     upload_text,
 )
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
@@ -175,7 +176,8 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
         # The base class refuses a context that does not satisfy AutoOntologyTask, a missing one included.
         task = cast(AutoOntologyTask, self.parse_agent_context(body))
 
-        provider_config = resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())
+        global_config = get_global_config_dict()
+        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
         model_base_url = self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key)
         try:
             assert_model_url_reachable_from_sandbox(model_base_url, provider_name=next(iter(provider_config), None))
@@ -193,6 +195,11 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
         )
         try:
             sandbox_config = dict(self.config.sandbox_config)
+            # The provider's default labels, then the agent's own.
+            sandbox_config["metadata"] = {
+                **resolve_provider_metadata(self.config.sandbox_provider, global_config),
+                **(sandbox_config.get("metadata") or {}),
+            }
             sandbox_config.setdefault(
                 "ttl_s",
                 self.config.setup_timeout_seconds
