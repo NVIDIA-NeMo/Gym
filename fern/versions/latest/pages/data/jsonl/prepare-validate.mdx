@@ -222,7 +222,11 @@ gym dataset collate \
     --output-dir data
 ```
 
-For flat rows, this writes the declaring instance into `task_source`. The run configuration selects the agent. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
+Collation checks each row against the owning server's `task_data.py` schema when it provides one.
+For flat rows, it writes the declaring instance into `task_source` and strips any deprecated
+`agent_ref`. The run configuration selects the agent. When the dataset declares a `taskset` that
+`environment_server_routes` does not list, each flat row also gets `_ng_taskset`, which rollout
+collection copies onto its result. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
 ---
 
@@ -317,7 +321,7 @@ with open("your_data.jsonl") as f:
 2. **Check files** — Verify dataset files exist
 3. **Validate samples** — Parse each line, validate against schema
 4. **Compute metrics** — Aggregate statistics
-5. **Collate** — Combine prepared samples with their task sources
+5. **Collate** — Combine prepared samples with their task sources in the output files
 
 ### Output Locations
 

@@ -15,6 +15,7 @@
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,8 @@ from nemo_gym.sandbox import (
     SandboxExecResult,
     SandboxSpec,
 )
+from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
+from responses_api_agents.harness_agent import app
 from responses_api_agents.harness_agent.app import (
     _RUN_CONTEXT,
     HarnessAgent,
@@ -107,6 +110,21 @@ def _make_agent(**cfg_kwargs) -> HarnessAgent:
         patch.object(HarnessAgent, "_build_gym_tar", return_value=None),
     ):
         return HarnessAgent(config=_config(**cfg_kwargs), server_client=server_client)
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_only_the_main_process_logs_the_deprecation_once(caplog, monkeypatch, worker):
+    """Workers of a multi-worker server rebuild it after the main process has logged the warning."""
+    app._warn_deprecated_once.cache_clear()
+    monkeypatch.setenv(IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME, "1" if worker else "")
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        for _ in range(2):
+            _make_agent()
+
+    warnings = [record.getMessage() for record in caplog.records if record.name == app.__name__]
+    assert warnings == ([] if worker else [app.DEPRECATION_WARNING])
+    for phrase in ("harness_agent", "legacy /run", "claude_code_agent", "swe_atlas_qa", "harness_agent/README.md"):
+        assert phrase in app.DEPRECATION_WARNING
 
 
 def test_config_defaults():
@@ -342,6 +360,56 @@ async def test_pre_provision_failure_closes_resource_sandbox(exception_type):
         await agent.run(MagicMock(cookies={}), body)
     agent._provider.connect.assert_awaited_once_with({"sandbox_id": "box-1"})
     agent._provider.close.assert_awaited_once_with(handle)
+
+
+@pytest.mark.parametrize("named", [True, False])
+async def test_failed_run_closes_the_session_the_seed_names(named):
+    agent = _make_agent()
+    agent.server_client.post = AsyncMock(return_value=MagicMock(cookies={"session": "s"}))
+    agent._provider.connect = AsyncMock(return_value=MagicMock(provider_name="opensandbox"))
+    agent._provider.close = AsyncMock()
+    seed = {"sandbox_handle": "box-1"} | ({"resources_session_id": "sess-1"} if named else {})
+    body = HarnessAgentRunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"),
+    )
+    with (
+        patch.object(HarnessAgent, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
+        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch("responses_api_agents.harness_agent.app.get_response_json", new=AsyncMock(return_value=seed)),
+        pytest.raises(RuntimeError, match="agent failed"),
+    ):
+        await agent.run(MagicMock(cookies={}), body)
+    closes = [c for c in agent.server_client.post.await_args_list if c.kwargs["url_path"] == "/close_session"]
+    if named:
+        (close,) = closes
+        assert close.kwargs["json"]["resources_session_id"] == "sess-1"
+        assert close.kwargs["cookies"] == {"session": "s"}
+    else:
+        assert closes == []
+
+
+async def test_a_close_that_never_answers_does_not_hide_the_run_error():
+    agent = _make_agent()
+    seed_resp = MagicMock(cookies={"session": "s"})
+
+    async def post(**kwargs):
+        if kwargs["url_path"] == "/close_session":
+            await asyncio.Event().wait()
+        return seed_resp
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    agent._provider.connect = AsyncMock(return_value=MagicMock(provider_name="opensandbox"))
+    agent._provider.close = AsyncMock()
+    seed = {"sandbox_handle": "box-1", "resources_session_id": "sess-1"}
+    body = HarnessAgentRunRequest(responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"))
+    with (
+        patch("responses_api_agents.harness_agent.app.CLOSE_SESSION_TIMEOUT_S", 0.05),
+        patch.object(HarnessAgent, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
+        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch("responses_api_agents.harness_agent.app.get_response_json", new=AsyncMock(return_value=seed)),
+        pytest.raises(RuntimeError, match="agent failed"),
+    ):
+        await asyncio.wait_for(agent.run(MagicMock(cookies={}), body), timeout=5)
 
 
 async def test_response_serialization_failure_closes_resource_sandbox():
@@ -653,6 +721,13 @@ def test_runner_marker_survives_redirected_stdout(tmp_path, capture):
     result = subprocess.run([sys.executable, str(runner)], capture_output=True, text=True, check=True)
     assert "RUNNER_DONE" in result.stdout
     assert json.loads((tmp_path / "response.json").read_text()) == {}
+
+
+def test_runner_config_carries_the_resolved_hermes_fork():
+    sha = "b" * 40
+    agent = _make_agent(agent="hermes", agent_kwargs={"hermes_version": sha, "hermes_repo": "https://github.com/f/r"})
+    _, runner_config, _ = agent._runner()
+    assert runner_config["hermes_source"] == f"git+https://github.com/f/r.git@{sha}"
 
 
 @pytest.mark.parametrize("capture", [False, True])

@@ -8413,7 +8413,9 @@ class TestPrefixSupply:
     """
 
     @staticmethod
-    def _server(monkeypatch: MonkeyPatch, *, enabled: bool) -> VLLMModel:
+    def _server(
+        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+    ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
@@ -8423,8 +8425,10 @@ class TestPrefixSupply:
             entrypoint="",
             name="",
             return_token_id_information=enabled,
-            uses_reasoning_parser=False,
+            uses_reasoning_parser=match_chat_tool_reasoning,
+            match_chat_tool_reasoning=match_chat_tool_reasoning,
             supply_prefix_token_ids=enabled,
+            **config_overrides,
         )
         get_global_config_dict_mock = MagicMock(return_value={})
         monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", get_global_config_dict_mock)
@@ -8452,6 +8456,45 @@ class TestPrefixSupply:
                 return_token_id_information=False,
                 uses_reasoning_parser=False,
                 supply_prefix_token_ids=True,
+            )
+
+    @mark.parametrize(
+        ("enabled", "dialect", "extra_body", "expected"),
+        [
+            (False, "chat", None, False),
+            (True, "chat", None, True),
+            (True, "chat", "{}", True),
+            (True, "chat", '{"seed": 1}', True),
+            (True, "chat", '{"messages": []}', True),
+            (True, "responses", None, False),
+        ],
+    )
+    def test_reasoning_equivalence_capture_is_opt_in_for_chat(
+        self, monkeypatch, tmp_path, enabled, dialect, extra_body, expected
+    ) -> None:
+        server = self._server(monkeypatch, enabled=False, match_chat_tool_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        if dialect == "chat":
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[{"role": "user", "content": "Use a tool"}],
+                metadata={"extra_body": extra_body} if extra_body is not None else None,
+            )
+        else:
+            body = NeMoGymResponseCreateParamsNonStreaming(input="Use a tool")
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_chat_tool_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
+    def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
+        with raises(ValueError, match="no messages override"):
+            self._server(
+                monkeypatch,
+                enabled=False,
+                match_chat_tool_reasoning=True,
+                sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
@@ -9815,6 +9858,82 @@ def test_get_converter_forwards_the_custom_tool_strategy() -> None:
     assert model.get_converter().custom_tool_strategy == "function_bridge"
 
 
+def test_get_converter_forwards_the_tool_parameter_types() -> None:
+    types = {"write_stdin": {"session_id": "integer"}}
+    model = VLLMModel(
+        config=_custom_tool_config(tool_parameter_types=types),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    assert model.get_converter().tool_parameter_types == types
+    default = VLLMModel(config=_custom_tool_config(), server_client=MagicMock(spec=ServerClient))
+    assert default.get_converter().tool_parameter_types == {}
+
+
+def test_responses_returns_the_listed_parameters_of_an_undeclared_tool_typed(monkeypatch: MonkeyPatch) -> None:
+    # The request declares only `exec`, so the engine's tool parser has no schema for `write_stdin`
+    # and returns its parameters as strings. `/v1/responses` returns the listed ones as integers.
+    monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value={}))
+    upstream_arguments = json.dumps({"session_id": "86902", "chars": "12\n", "yield_time_ms": "1000"})
+    chat_completion = NeMoGymChatCompletion(
+        id="chtcmpl-123",
+        object="chat.completion",
+        created=FIXED_TIME,
+        model="dummy_model",
+        choices=[
+            NeMoGymChoice(
+                index=0,
+                finish_reason="tool_calls",
+                message=NeMoGymChatCompletionMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        NeMoGymChatCompletionMessageToolCall(
+                            id="call_1",
+                            function=NeMoGymFunction(name="write_stdin", arguments=upstream_arguments),
+                            type="function",
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    monkeypatch.setattr(VLLMModel, "chat_completions", AsyncMock(return_value=chat_completion))
+    body = {
+        "input": "continue",
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+                "strict": False,
+            }
+        ],
+    }
+
+    def served_arguments(**overrides: Any) -> str:
+        model = VLLMModel(
+            config=_custom_tool_config(**overrides),
+            server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+        )
+        response = TestClient(model.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        calls = [item for item in response.json()["output"] if item["type"] == "function_call"]
+        assert [call["name"] for call in calls] == ["write_stdin"]
+        return calls[0]["arguments"]
+
+    typed = served_arguments(
+        tool_parameter_types={"write_stdin": {"session_id": "integer", "yield_time_ms": "integer"}}
+    )
+    assert json.loads(typed) == {"session_id": 86902, "chars": "12\n", "yield_time_ms": 1000}
+    # Without the setting the call is returned as the engine sent it.
+    assert served_arguments() == upstream_arguments
+
+
+def test_tool_parameter_types_are_refused_on_the_native_responses_route() -> None:
+    with raises(ValueError, match="tool_parameter_types is not supported with is_responses_native=true"):
+        _custom_tool_config(tool_parameter_types={"write_stdin": {"session_id": "integer"}}, is_responses_native=True)
+
+
 def test_function_bridge_is_rejected_with_the_native_responses_route() -> None:
     with raises(ValueError, match="custom_tool_strategy=function_bridge is not supported with is_responses_native"):
         _custom_tool_config(custom_tool_strategy="function_bridge", is_responses_native=True)
@@ -10618,6 +10737,19 @@ async def test_a_context_refusal_after_the_reply_started_propagates() -> None:
     assert [message["status"] for message in sent] == [200]
 
 
+def test_transport_log_uses_capture_identity_over_trace_headers():
+    from starlette.requests import Request
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-nemo-gym-log-rollout-id", b"untrusted")],
+            "state": {"nemo_gym_model_call_identity": {"rollout_id": "0-0", "model_call_id": "unique-call"}},
+        }
+    )
+    assert _transport_log_context(request) == {"rollout_id": "0-0", "model_call_id": "unique-call"}
+
+
 def _capture_vllm_messages(tmp_path: Path, *, stream: bool, completions: bool, finish: str, stop: str | int | None):
     server = VLLMModel(
         config=VLLMModelConfig(
@@ -10744,6 +10876,10 @@ def test_messages_preserve_native_provider_causes_and_saved_response_population(
     if stream:
         events = [json.loads(line[6:]) for line in received.text.splitlines() if line.startswith("data: ")]
         served = next(event["message"] for event in events if event["type"] == "message_start")
+        assert served["stop_reason"] is None
+        assert served["usage"] == {"input_tokens": 3, "output_tokens": 0}
+        [final] = [event for event in events if event["type"] == "message_delta"]
+        served = {**served, **final["delta"], "usage": {**served["usage"], **final["usage"]}}
         assert events[-1]["type"] == "message_stop"
         assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
             "Retained answer."
