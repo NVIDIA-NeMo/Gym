@@ -50,6 +50,7 @@ import resources_servers.competitive_coding_challenges.app as ccc_app
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import (
     PROVIDER_UNAVAILABLE,
     VERIFIER_ERROR,
@@ -1138,6 +1139,37 @@ class TestLentVerifierGroup:
             f"competitive_coding_challenges sandbox verification {label} failed on problem prob-1 (verifier_error): "
             "runner failed"
         ]
+
+    async def test_aggregate_metrics_count_masked_rows_by_failure_kind(self) -> None:
+        """Masked rows never reach compute_metrics, so a sandbox outage shows only in these counts."""
+
+        def row(task: int, rollout: int, reward: float, failure_kind: str | None = None) -> dict:
+            return {
+                "_ng_task_index": task,
+                "_ng_rollout_index": rollout,
+                "reward": reward,
+                "problem_id": "prob-1",
+                "details": {"test_case_results": {"samples": {"score": 5.0 * reward, "outputs": []}}},
+                "extracted_code": "int main() {}",
+                **({"mask_sample": True, "failure_kind": failure_kind} if failure_kind else {}),
+            }
+
+        rows = [
+            row(0, 0, 1.0),
+            row(0, 1, 0.0),
+            row(1, 0, 0.0, PROVIDER_UNAVAILABLE),
+            row(1, 1, 0.0, PROVIDER_UNAVAILABLE),
+            row(2, 0, 0.0, VERIFIER_ERROR),
+        ]
+
+        metrics = await _make_bare_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+
+        agent = metrics.agent_metrics
+        assert {key: value for key, value in agent.items() if key.startswith("masked/")} == {
+            "masked/provider_unavailable_count": 2,
+            "masked/verifier_error_count": 1,
+        }
+        assert agent["coverage/masked_rollouts"] == 3
 
 
 def test_log_appends_wait_for_another_workers_lock(tmp_path) -> None:

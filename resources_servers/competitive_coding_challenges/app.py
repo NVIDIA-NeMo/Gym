@@ -17,6 +17,7 @@ import fcntl
 import json
 import logging
 import os
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 from weakref import WeakValueDictionary
@@ -25,7 +26,7 @@ from fastapi import FastAPI
 from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 
 from nemo_gym import PARENT_DIR
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, get_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import SandboxAccess, resolve_provider_config, resolve_provider_metadata
@@ -372,6 +373,20 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             for key, total in subtask_sums.items():
                 best_row_mean[key] = max(best_row_mean.get(key, 0.0), total / len(rollouts))
         return sum(best_row_mean.values())
+
+    async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
+        """As the base, plus ``masked/<failure_kind>_count`` for each row the verifier masked.
+
+        The base leaves masked rows out of every metric, ``compute_metrics`` included, so a sandbox that never graded
+        (``provider_unavailable``) or a runner that failed (``verifier_error``) shows only in these counts and in
+        ``coverage/masked_rollouts``. ``failure_reason`` holds free text, so it is not a key here.
+        """
+        metrics = await super().aggregate_metrics(body)
+        masked = Counter(
+            kind for row in body.verify_responses if row.get("mask_sample") and (kind := row.get("failure_kind"))
+        )
+        metrics.agent_metrics.update({f"masked/{kind}_count": count for kind, count in sorted(masked.items())})
+        return metrics
 
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
         key: Dict[str, Any] = {}
