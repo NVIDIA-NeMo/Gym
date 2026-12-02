@@ -177,6 +177,18 @@ def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one
     assert "verifier_mode" not in undeclared
 
 
+def test_resources_can_declare_a_grader_image_without_replacing_the_agent_group() -> None:
+    class MathVerifier(_CodeVerifier):
+        def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+            return SandboxGroupSpec(image="math:1", workdir="/grade")
+
+    reply = _resources(MathVerifier).post("/seed_session", json=SEED)
+    assert reply.status_code == 200
+    seed = ResourcesSeedSessionResponse.model_validate(reply.json())
+    assert seed.sandbox_group.image == "python:3.13-slim"
+    assert (seed.verifier_group.image, seed.verifier_group.workdir) == ("math:1", "/grade")
+
+
 def test_a_server_that_prepares_the_group_declares_it_and_serves_the_prepare_route() -> None:
     _Preparer.prepared.clear()
     client = _resources(_Preparer)
