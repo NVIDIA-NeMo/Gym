@@ -2766,6 +2766,221 @@ def test_supervisor_timeout_is_not_a_model_transport_error(setup):
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
+def _repeated_tool_failure(tool: str, reason: str) -> str:
+    """The sentence OpenClaw 2026.11.5 writes when it ends a turn on a repeated tool failure."""
+    return (
+        f"OpenClaw stopped this turn: the same {tool} call failed 3 times ({reason}). "
+        "Check the tool inputs or service, then use a changed request."
+    )
+
+
+@pytest.mark.parametrize(
+    "native_result,expected",
+    [
+        # The stop OpenClaw decides before the tool runs: the model's call was unusable.
+        (
+            {
+                "stopReason": "error",
+                "errorCode": "openclaw_repeated_tool_error",
+                "errorMessage": _repeated_tool_failure("write", "invalid arguments"),
+            },
+            "agent_invalid_output",
+        ),
+        (
+            {"stopReason": "error", "errorMessage": _repeated_tool_failure("mcp.search-docs_v2", "unknown tool")},
+            "agent_invalid_output",
+        ),
+        # A call that failed inside the tool may be the tool's failure.
+        (
+            {
+                "stopReason": "error",
+                "errorCode": "openclaw_repeated_tool_error",
+                "errorMessage": _repeated_tool_failure("exec", "tool error"),
+            },
+            "unknown",
+        ),
+        # The sentence under another error code, inside other text, or on a message that is not an error.
+        (
+            {
+                "stopReason": "error",
+                "errorCode": "openclaw_repetitive_output",
+                "errorMessage": _repeated_tool_failure("write", "invalid arguments"),
+            },
+            "unknown",
+        ),
+        (
+            {"stopReason": "error", "errorMessage": "tool said: " + _repeated_tool_failure("write", "unknown tool")},
+            "unknown",
+        ),
+        (
+            {"stopReason": "error", "errorMessage": _repeated_tool_failure("write", "invalid arguments") + " More."},
+            "unknown",
+        ),
+        ({"stopReason": "stop", "errorMessage": _repeated_tool_failure("write", "invalid arguments")}, "unknown"),
+        # A model stream that opened and delivered nothing, as OpenClaw words it for its Chat Completions and
+        # Responses transports, with and without the names and the hint that follow.
+        (
+            {
+                "stopReason": "aborted",
+                "errorMessage": (
+                    "completions HTTP stream opened but did not deliver a first SSE event within 1800000ms after "
+                    "streaming headers (first-event timeout). provider=gym api=openai-completions model=policy "
+                    "The provider may be stalled while parsing the tool payload; retry with a smaller tool surface "
+                    "or enable OPENCLAW_DEBUG_MODEL_PAYLOAD=tools to inspect exposed tools."
+                ),
+            },
+            "model_transport_error",
+        ),
+        (
+            {
+                "stopReason": "error",
+                "errorMessage": (
+                    "responses HTTP stream opened but did not deliver a first SSE event within 300000ms after "
+                    "streaming headers (first-event timeout)."
+                ),
+            },
+            "model_transport_error",
+        ),
+        (
+            {
+                "stopReason": "aborted",
+                "errorMessage": (
+                    "The tool printed: HTTP stream opened but did not deliver a first SSE event within 5ms after "
+                    "streaming headers (first-event timeout)."
+                ),
+            },
+            "unknown",
+        ),
+        (
+            {
+                "stopReason": "stop",
+                "errorMessage": (
+                    "completions HTTP stream opened but did not deliver a first SSE event within 5ms after "
+                    "streaming headers (first-event timeout)."
+                ),
+            },
+            "unknown",
+        ),
+    ],
+)
+def test_run_endings_openclaw_reports_in_its_last_message_name_their_cause(setup, native_result, expected):
+    agent, _ = setup
+    assert agent.classify_outcome(native_result).failure_kind == expected
+
+
+@pytest.mark.parametrize("error_code", ["openclaw_repeated_tool_error", None])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_turn_stopped_on_a_repeated_unusable_tool_call_is_returned_for_grading(setup, error_code, exit_code):
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    message = _repeated_tool_failure("write", "invalid arguments")
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    # OpenClaw appends the message that ends the turn after the failed calls: no model call, so no usage.
+    final = transcript[2]["message"]
+    final.update(errorMessage=message, content=[{"type": "text", "text": message}], usage={"input": 0, "output": 0})
+    final.pop("responseId")
+    if error_code:
+        final["errorCode"] = error_code
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    sandbox.result["return_code"] = exit_code
+    if exit_code:
+        sandbox.stdout = json.dumps(
+            {
+                "payloads": [{"text": message, "isError": True}],
+                "meta": {"error": {"kind": "incomplete_turn", "message": message}},
+            }
+        )
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == message
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_invalid_output"}
+        # The work before the stop is kept, and the default policy grades it instead of running the task again.
+        assert any(item["type"] == "function_call_output" for item in body["output"])
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "verify"
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+def test_turn_stopped_on_a_tool_that_kept_failing_is_still_retried(setup):
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    message = _repeated_tool_failure("exec", "tool error")
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"].update(errorMessage=message, errorCode="openclaw_repeated_tool_error")
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "unknown"}
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "retry"
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+def test_model_stream_that_delivers_no_first_event_reaches_environment_as_a_transport_error(setup):
+    from nemo_gym.agents import agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    message = (
+        "completions HTTP stream opened but did not deliver a first SSE event within 1800000ms after streaming "
+        "headers (first-event timeout). provider=gym api=openai-completions model=policy The provider may be "
+        "stalled while parsing the tool payload; retry with a smaller tool surface or enable "
+        "OPENCLAW_DEBUG_MODEL_PAYLOAD=tools to inspect exposed tools."
+    )
+    transcript = [json.loads(line) for line in events(stop_reason="aborted").splitlines()]
+    transcript[2]["message"].update(errorMessage=message, content=[], usage={"input": 0, "output": 0})
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    sandbox.result["return_code"] = 1
+    sandbox.stdout = json.dumps(
+        {"payloads": [{"text": "failed", "isError": True}], "meta": {"error": {"kind": "incomplete_turn"}}}
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == message
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_transport_error"}
+        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "retry"
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+# The lines OpenClaw 2026.11.5 leaves on stderr when its reply watchdog stops a run and the CLI exits 1.
+_STALLED_TASK = (
+    "[diagnostic] reply watchdog: sessionKey=agent:main:explicit:s1 action=warn reason=no_semantic_progress\n"
+    '[diagnostic] lane task error: lane=main durationMs=1822471 error="Reply operation stalled" '
+    "errorName=AbortError taskKind=turn sessionKey=agent:main:explicit:s1 runId=r1 modelFallbackCandidate=true\n"
+    "[model-fallback/decision] model fallback chain stopped: reason=caller_signal_aborted candidate=gym/policy "
+    "errorName=AbortError\n"
+    "[openclaw] The CLI command failed.\n[openclaw] For help, run `openclaw doctor`.\n"
+)
+
+
+def test_run_the_reply_watchdog_stopped_stays_a_runtime_failure(setup):
+    """The watchdog's stop does not say whether the model or a tool made no progress, so it reports no cause."""
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    sandbox.stderr = _STALLED_TASK
+    # Every tool call in the transcript has its result: even then the stop is not reported as the model's.
+    sandbox.events = "\n".join(events().splitlines()[:2])
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 502, response.text
+        assert "Reply operation stalled" in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
+
+
 @pytest.mark.parametrize("transcript_available", [False, True])
 async def test_capture_header_owns_rejected_attempts_in_each_session(setup, transcript_available):
     from nemo_gym.trajectory import ModelCallRecord, join_agent_model_calls

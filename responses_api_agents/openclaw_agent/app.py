@@ -62,6 +62,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
     MODEL_CONTEXT_LIMIT,
@@ -671,6 +672,24 @@ def _envelope_reports_error(envelope: dict[str, Any]) -> bool:
     )
 
 
+# OpenClaw ends a turn when the model keeps making one tool call that fails the same way three times in a row. The
+# assistant message that ends the turn has this error code, and its error message is one fixed sentence that names
+# the tool and why the call failed. Two of the reasons are decided before the tool runs: the arguments do not pass
+# the tool's validation, or no such tool exists. A call that failed inside the tool is left out: that failure can
+# be the tool's own.
+_REPEATED_TOOL_ERROR_CODE = "openclaw_repeated_tool_error"
+_REPEATED_UNUSABLE_TOOL_CALL = re.compile(
+    r"OpenClaw stopped this turn: the same [A-Za-z0-9_.-]{1,64} call failed 3 times "
+    r"\((?:invalid arguments|unknown tool)\)\. Check the tool inputs or service, then use a changed request\."
+)
+# The error of a model request whose response stream opened and delivered no event before OpenClaw's first-event
+# timeout. The provider, API and model names and a hint follow the sentence.
+_FIRST_EVENT_TIMEOUT = re.compile(
+    r"(?:[a-z]+ )?HTTP stream opened but did not deliver a first SSE event within \d+ms after streaming headers "
+    r"\(first-event timeout\)\."
+)
+
+
 def _runtime_matches(report: str, version: str) -> bool:
     try:
         package, node, engines = report.splitlines()
@@ -813,18 +832,26 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read pinned assistant errors or the CLI's typed context-overflow envelope."""
+        """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
         if context_overflow:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") in {"error", "aborted"}:
-            if message in {"Connection error.", "terminated"} or re.fullmatch(
-                r"LLM idle timeout \(\d+(?:\.\d+)?s\): no response from model", message
+            if (
+                message in {"Connection error.", "terminated"}
+                or re.fullmatch(r"LLM idle timeout \(\d+(?:\.\d+)?s\): no response from model", message)
+                or _FIRST_EVENT_TIMEOUT.match(message)
             ):
                 return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         if native_result.get("stopReason") == "error":
+            # A transcript that keeps the message's error code must name this stop; the sentence is checked either
+            # way, because only the sentence says why the call failed.
+            if native_result.get("errorCode") in {None, _REPEATED_TOOL_ERROR_CODE} and (
+                _REPEATED_UNUSABLE_TOOL_CALL.fullmatch(message)
+            ):
+                return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
             if match:
                 return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=int(match[1]))
         return AgentOutcome(failure_kind="unknown")
