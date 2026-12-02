@@ -220,7 +220,7 @@ def read_rollout_timing(row: Mapping[str, Any], *, tool_boundary: str = "lifecyc
     policy_server = policy_server if isinstance(policy_server, str) and policy_server else POLICY_MODEL_SERVER
     policy_calls = [call for call in model_calls if _is_policy_call(call, policy_server)]
     other_calls = [call for call in model_calls if not _is_policy_call(call, policy_server)]
-    events, final, invalid_events = _deadline_evidence(row)
+    events, final, invalid_events = _timeout_evidence(row)
     speeds = (_tokens_per_s(call) for call in policy_calls)
     tool_spans = _tool_spans(trajectory, boundary=tool_boundary)
     elapsed_s = _number(row.get(ELAPSED_S_KEY))
@@ -282,7 +282,7 @@ def _timeout_events(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], int]:
     return list(events.values()), invalid
 
 
-def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list[TimeoutEvent], int]:
+def _timeout_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list[TimeoutEvent], int]:
     """Collect distinct firings and separately select the deadline that determined this outcome."""
     legacy, invalid = _timeout_events(row)
     events = {event.event_id: event for event in legacy}
@@ -311,7 +311,7 @@ def _deadline_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list
 def classify_timeout(row: Mapping[str, Any]) -> Optional[TimedOut]:
     """Why a rollout's record counts as timed out, or None: the one classifier for this section and the run timing
     table. A typed event wins over a legacy signal; of several events, the first one names the limit."""
-    _, final, _ = _deadline_evidence(row)
+    _, final, _ = _timeout_evidence(row)
     return _classify_timeout(row, final)
 
 
