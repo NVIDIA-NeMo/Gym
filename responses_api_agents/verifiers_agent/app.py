@@ -599,6 +599,13 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
         return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), value)
 
     vf_env_id: str = Field(default="", description="Verifiers environment ID")
+    vf_env_id_map: dict[str, str] = Field(
+        default_factory=dict,
+        description="Environment to load in place of a vf_env_id, e.g. {'old_env': 'new_env'}, so that rows which "
+        "name an old environment run on a new one without editing the data. It applies to the chosen ID (the row's "
+        "vf_env_id, else vf_env_id above), and the new environment gets vf_env_args. An ID not in the map loads as "
+        "named. Empty (the default) loads every ID as named.",
+    )
     vf_env_args: dict = Field(default_factory=dict, description="Verifiers environment arguments")
     export_state_columns: list[str] = Field(
         default_factory=list,
@@ -666,6 +673,11 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
             _time_tool_calls(env)
             self.envs_cache[vf_env_id] = env
         return self.envs_cache[vf_env_id]
+
+    def _env_id_for(self, body: VerifiersAgentRunRequest) -> str:
+        """The environment to load for a request: the row's vf_env_id, else the config's, then vf_env_id_map."""
+        vf_env_id = body.vf_env_id or self.config.vf_env_id
+        return self.config.vf_env_id_map.get(vf_env_id, vf_env_id)
 
     def _rollout_id_for(self, body: Any = None, request: Optional[Request] = None) -> Optional[str]:
         """The capture id for this call, from the run body or the request path.
@@ -952,7 +964,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         body: VerifiersAgentRunRequest = Body(),
     ) -> VerifiersNeMoGymResponse:
         try:
-            vf_env_id = body.vf_env_id or self.config.vf_env_id
+            vf_env_id = self._env_id_for(body)
             if not vf_env_id:
                 raise ValueError("vf_env_id must be set on the request or in the agent config")
             vf_env = self._get_env(vf_env_id)
@@ -1123,7 +1135,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         # This agent is its own verifier: the rubric graded inside the rollout above. Its result is its grading
         # record when every reward function is synchronous (no model asked), observed like a resources server's.
         # Any other rubric is not observed at all, as before: an invocation without a record would read as ungraded.
-        vf_env_id = body.vf_env_id or self.config.vf_env_id
+        vf_env_id = self._env_id_for(body)
         return await observe_verifier(
             scored,
             enabled=self._model_call_capture_enabled() and self.programmatic_rubrics.get(vf_env_id, False),

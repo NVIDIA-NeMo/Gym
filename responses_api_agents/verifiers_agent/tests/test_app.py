@@ -960,6 +960,94 @@ class TestOwnGradingRecord:
         assert body["reward"] == 1.0
 
 
+class TestVfEnvIdMap:
+    """vf_env_id_map loads another environment for the chosen vf_env_id, so old rows run on a new environment."""
+
+    @staticmethod
+    def _run_rows(row_env_ids: list, *, config_env_id: str = "", env_id_map: dict | None = None):
+        """Run one /run per row and return the environment IDs loaded and the /run replies."""
+        import types
+
+        import verifiers as vf
+
+        def aa_headline(state, **kwargs) -> float:
+            return 1.0
+
+        async def fake_run_group(*, group_inputs, client, model, sampling_args, state_columns):
+            return [{"reward": 1.0, "metrics": {}, "completion": [], "trajectory": []}]
+
+        loaded = []
+
+        def load_environment(env_id, **env_args):
+            loaded.append((env_id, env_args))
+            return types.SimpleNamespace(rubric=vf.Rubric(funcs=[aa_headline]), run_group=fake_run_group)
+
+        config = VerifiersAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="automationbench",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            vf_env_id=config_env_id,
+            vf_env_args={"tasks_path": "rows.jsonl"},
+            **({} if env_id_map is None else {"vf_env_id_map": env_id_map}),
+        )
+        server_client = MagicMock(spec=ServerClient)
+        server_client.global_config_dict = {OBSERVABILITY_ENABLED_KEY_NAME: True}
+        agent = VerifiersAgent(config=config, server_client=server_client)
+        replies = []
+        with (
+            patch.object(VerifiersAgent, "resolve_model_base_url", return_value=POLICY_URL),
+            patch("responses_api_agents.verifiers_agent.app.vf.load_environment", side_effect=load_environment),
+        ):
+            client = TestClient(agent.setup_webserver())
+            for i, row_env_id in enumerate(row_env_ids):
+                body = {
+                    "task_idx": i,
+                    "_ng_task_index": i,
+                    "_ng_rollout_index": 0,
+                    "responses_create_params": {"input": [{"role": "user", "content": "hi"}]},
+                }
+                if row_env_id is not None:
+                    body["vf_env_id"] = row_env_id
+                response = client.post("/run", json=body)
+                assert response.status_code == 200, response.text
+                replies.append(response.json())
+        return loaded, replies
+
+    def test_the_default_map_is_empty(self) -> None:
+        config = VerifiersAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="a",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        )
+        assert config.vf_env_id_map == {}
+
+    def test_without_a_map_each_row_loads_the_environment_it_names(self) -> None:
+        loaded, replies = self._run_rows(["old_env", None], config_env_id="config_env")
+        assert loaded == [("old_env", {"tasks_path": "rows.jsonl"}), ("config_env", {"tasks_path": "rows.jsonl"})]
+        assert [r["response"]["env_id"] for r in replies] == ["old_env", "config_env"]
+
+    def test_mapped_row_ids_load_the_new_environment_once_with_the_agents_args(self) -> None:
+        loaded, replies = self._run_rows(
+            ["old_env", "old_mt_env", "other_env"],
+            env_id_map={"old_env": "new_env", "old_mt_env": "new_env"},
+        )
+        # Both mapped IDs share one loaded environment; an ID not in the map loads as named.
+        assert loaded == [("new_env", {"tasks_path": "rows.jsonl"}), ("other_env", {"tasks_path": "rows.jsonl"})]
+        assert [r["response"]["env_id"] for r in replies] == ["new_env", "new_env", "other_env"]
+        assert all(r["reward"] == 1.0 for r in replies)
+        # The grading record is looked up under the environment that ran, so a mapped row keeps its record.
+        assert all(len(r["ng_verifier_invocations"]) == 1 for r in replies)
+
+    def test_the_map_applies_to_the_config_id_when_the_row_names_none(self) -> None:
+        loaded, replies = self._run_rows([None], config_env_id="old_env", env_id_map={"old_env": "new_env"})
+        assert [env_id for env_id, _ in loaded] == ["new_env"]
+        assert replies[0]["response"]["env_id"] == "new_env"
+
+
 class TestProgrammaticRubricOfRealEnvironments:
     """verifiers' own environments wrap the rubric in a RubricGroup with their weight-0 monitor rubrics."""
 

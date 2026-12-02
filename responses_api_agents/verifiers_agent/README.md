@@ -93,6 +93,10 @@ verifiers_agent:
 
 ```
 
+A row's own `vf_env_id` is used before the config's. If rows name an environment that you want to replace, set
+`vf_env_id_map`, for example `vf_env_id_map: {old_env: new_env}`. The agent then loads `new_env` with this config's
+`vf_env_args` for those rows, and you do not edit the data.
+
 ```
 # return to Gym/ root and activate Gym/ virtual environment
 cd ../../
