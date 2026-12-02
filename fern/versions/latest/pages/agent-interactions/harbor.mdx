@@ -72,12 +72,11 @@ task that does not load, build or prepare stops the command unless you pass `--s
 ### Harnesses
 
 The harness must accept a sandbox when its agent session is seeded and leave the sandbox to the server when the
-session closes. A harness that refuses a sandbox, such as `simple_agent`, fails every episode when its agent session
-is seeded (`_ng_failure_stage: agent`).
+session closes. Harbor selects a sandbox-reachable Model Server address for harnesses that call the model from the task sandbox.
 
 | Harness | How it works |
 | --- | --- |
-| `hermes_agent`, `pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `miniswe_sandboxed_agent` | Runs inside the sandbox and calls the model from there, so the sandbox needs network access to the Model Server. |
+| `simple_agent`, `hermes_agent`, `pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `miniswe_sandboxed_agent` | Runs inside the sandbox and calls the model from there, so the sandbox needs network access to the Model Server. |
 | `terminus_2_sandboxed_agent` | Runs on the host and sends its commands into the sandbox. |
 | `harbor_oracle_agent` | Runs the task's reference solution instead of a model. `gym dataset validate` uses it. |
 

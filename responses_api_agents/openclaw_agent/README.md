@@ -92,9 +92,10 @@ Session install/close timeouts default to 600/60 seconds.
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json`
-- `openclaw_version`: exact version to pin on install (npm ranges such as `^2026.9.0`
-  are rejected); overridden by the `OPENCLAW_VERSION` env var, and falls back to
-  `setup_openclaw.DEFAULT_OPENCLAW_VERSION`. An already-installed `openclaw` is only
+- `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+  Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
+  The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
+  An already-installed `openclaw` is only
   reused when `openclaw --version` reports exactly the resolved version; anything else
   is reinstalled on first local use after a restart. The `node` it would run must also satisfy the
   release's `engines.node` range, since 2026.11.5 prints its version on an unsupported Node but refuses to run.
