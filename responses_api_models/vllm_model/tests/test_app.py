@@ -8589,7 +8589,9 @@ class TestPrefixSupply:
         ("mode", "expected"),
         [("fingerprint", True), ("source_history", False)],
     )
-    def test_hermes_parallel_tool_ids_are_opt_in_for_legacy_chat(self, monkeypatch, tmp_path, mode, expected):
+    def test_hermes_parallel_tool_ids_require_fingerprint_parent_resolution(
+        self, monkeypatch, tmp_path, mode, expected
+    ):
         server = self._server(
             monkeypatch, enabled=False, match_chat_tool_reasoning=True, match_hermes_parallel_tool_ids=True
         )

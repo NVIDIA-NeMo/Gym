@@ -143,10 +143,10 @@ Enable this at the beginning of a fresh capture lineage after checking that
 the model's Chat renderer treats these forms equivalently. Existing capture
 rows retain the fingerprints recorded when they were written.
 
-### Matching Hermes parallel tool IDs in legacy capture
+### Matching Hermes parallel tool IDs with `fingerprint` parent resolution
 
 Set `match_hermes_parallel_tool_ids: true` alongside `match_chat_tool_reasoning: true` on a
-fresh legacy Chat capture lineage whose renderer omits tool-call IDs. This matches
+fresh Chat capture lineage with `parent_resolution: fingerprint` and a renderer that omits tool-call IDs. This matches
 Hermes's exact deterministic aliases for a reasoning-bearing assistant turn
 with a complete parallel batch of `chatcmpl-tool-…` IDs. The echoed batch must bind every result to its own call
 in order. Tool names, argument order and values, and visible text still have to

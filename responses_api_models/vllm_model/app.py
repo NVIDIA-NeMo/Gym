@@ -737,8 +737,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     match_hermes_parallel_tool_ids: bool = Field(
         default=False,
         description=(
-            "Match Hermes's deterministic vLLM tool ID aliases in legacy Chat capture. Enable only on an "
-            "ID-insensitive renderer after qualifying the tool-result bindings."
+            "Match Hermes's deterministic vLLM tool ID aliases with `fingerprint` parent resolution. "
+            "Enable only on an ID-insensitive renderer after qualifying the tool-result bindings."
         ),
     )
     # Keep reconstructed assistant history byte-for-byte in ``content`` for
