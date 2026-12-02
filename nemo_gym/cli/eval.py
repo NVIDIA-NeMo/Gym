@@ -432,7 +432,6 @@ def e2e_rollout_collection():  # pragma: no cover
     write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
-    supervisor.start(None)
 
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
@@ -459,9 +458,15 @@ def e2e_rollout_collection():  # pragma: no cover
     )
     if driver_path:
         _remove_health_reports(output_fpath)
-    _interrupt_on_sigterm()
     collection_completed = False
     interrupted = False
+    # Before the servers and the collector start, which take minutes; interrupted, start() stops what it started.
+    _interrupt_on_sigterm()
+    try:
+        supervisor.start(None)
+    except KeyboardInterrupt:
+        _exit_if_terminated()
+        raise
     try:
         record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
@@ -1404,14 +1409,21 @@ def reverify_rollouts():  # pragma: no cover
     from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig
 
     supervisor = ServerSupervisor()
-    supervisor.start(None)
+    # The servers and the collector run in their own sessions: without unwinding, a SIGTERM would leave them running.
+    _interrupt_on_sigterm()
     try:
-        global_config_dict = get_global_config_dict()
-        config = RolloutReverificationConfig.model_validate(global_config_dict)
-        # The judge-only recovery job's pass settles, refreshes the run and ends with a receipt; any other runs as before.
-        _reverify_with_receipt(global_config_dict, config)
-    finally:
-        supervisor.shutdown()  # stop the servers this command started
+        supervisor.start(None)
+        try:
+            global_config_dict = get_global_config_dict()
+            config = RolloutReverificationConfig.model_validate(global_config_dict)
+            # The judge-only recovery job's pass settles, refreshes the run and ends with a receipt; any other runs as
+            # before.
+            _reverify_with_receipt(global_config_dict, config)
+        finally:
+            supervisor.shutdown()  # stop the servers this command started
+    except KeyboardInterrupt:
+        _exit_if_terminated()
+        raise
 
 
 @exit_cleanly_on_config_error

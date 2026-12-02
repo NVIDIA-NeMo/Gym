@@ -15,7 +15,9 @@
 """Ray support for Gym servers: detecting Ray, starting or joining a cluster, and shutting down a cluster Gym started."""
 
 import ast
+import signal
 import sys
+import threading
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -74,7 +76,20 @@ def initialize_ray() -> None:
     else:
         print("NeMo Gym is starting a new Ray cluster...")
 
-    ray.init(**ray_init_kwargs)
+    # Ray's init replaces a SIGTERM handler with one that exits with status 15. A command's own handler, which
+    # unwinds so the servers are stopped and the command exits 143, is put back; without one, Ray's stays.
+    sigterm_handler = signal.getsignal(signal.SIGTERM)
+    keep_handler = callable(sigterm_handler) and threading.current_thread() is threading.main_thread()
+    try:
+        ray.init(**ray_init_kwargs)
+    except SystemExit as error:
+        # Ray's handler, for a SIGTERM during the init itself: the command's handles it instead.
+        if keep_handler and error.code == signal.SIGTERM:
+            sigterm_handler(signal.SIGTERM, None)
+        raise
+    finally:
+        if keep_handler:
+            signal.signal(signal.SIGTERM, sigterm_handler)
 
     if not ray_head_node_address:
         global _NEMO_GYM_STARTED_RAY_CLUSTER
