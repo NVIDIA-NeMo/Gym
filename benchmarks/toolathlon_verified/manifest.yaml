@@ -7,7 +7,8 @@ domain: agent
 description: Toolathlon-Verified (hkust-nlp/Toolathlon@0a14f4ef, 108 tasks), long-horizon tool use over real MCP
   servers and external accounts in a per-rollout task container; reward 1 when the task's own evaluation script
   passes. Tasks come from a clone of the upstream repository; Gym ships none.
-modality: text
+modality:
+- text
 licensing: MIT
 authors:
 - jonathanlli

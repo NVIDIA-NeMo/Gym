@@ -239,6 +239,14 @@ class BaseRunRequest(BaseModel):
     )
 
 
+# The /verify body field that lends the verifier operate-scope access (SandboxAccess) to the sandbox the episode ran
+# in, when the Environment Server started it (single_agent_turn with sandbox_provider). A verifier that grades in it
+# declares it on its own verify request model, excluded from dumps, and borrows it with borrow(); its owner stops it
+# after the episode. It is not a field of BaseVerifyRequest, so no verify response or episode result type carries a
+# sandbox descriptor.
+NG_SANDBOX_ACCESS_KEY = "ng_sandbox_access"
+
+
 class BaseVerifyRequest(BaseRunRequest):
     response: NeMoGymResponse
 
@@ -1000,7 +1008,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         app.post("/verify")(
             traced_verify_endpoint(
                 observe_verifier(
-                    judge_failsafe(self.verify),
+                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
                     enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
                     verifier_name=self.config.name,
                     uninstrumented_models=self.grading_may_use_uninstrumented_model,
@@ -1008,6 +1016,10 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
                 static_attributes={"nemo.gym.server.name": self.config.name},
             )
         )
+
+    def judge_failure_placeholder_reward(self) -> float:
+        """The placeholder reward on a row judge_failsafe masks after a judge failure; 0.0 unless overridden."""
+        return 0.0
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
