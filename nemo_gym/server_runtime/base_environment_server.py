@@ -793,6 +793,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         key: str,
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
+        verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
     ) -> AttemptSandbox | None:
@@ -815,6 +816,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         if settings is None:
             raise TypeError(f"{type(self).__name__} has no AttemptSandboxEnvironmentServerConfig")
         config = settings.sandbox_config or settings.verifier_sandbox
+        if verifier_group is not None and (
+            verifier_mode != "separate"
+            or not verifier_group.image
+            or not verifier_group.workdir
+            or verifier_group.sidecars
+            or verifier_group.prepare
+        ):
+            raise self._attempt_sandbox_refusal(
+                "verifier_group requires verifier_mode 'separate', an image and workdir, and no sidecars or prepare"
+            )
         if settings.verifier_sandbox is not None and (
             verifier_mode != "separate" or lent is not None or (group and (group.sidecars or group.prepare))
         ):
@@ -840,7 +851,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     "sandbox_provider and sandbox_config to start a group; nothing falls back to a host"
                 )
             return None
-        declared = group or SandboxGroupSpec()
+        declared = (verifier_group if settings.verifier_sandbox is not None else None) or group or SandboxGroupSpec()
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
         if image is None or workdir is None:
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
@@ -879,6 +890,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             key=key,
             verifier_mode=verifier_mode,
             group=group,
+            verifier_group=verifier_group,
             image=image,
             workdir=workdir,
         )
@@ -890,6 +902,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         key: str,
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
+        verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
         prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
@@ -911,6 +924,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             key=key,
             lent=lent,
             group=group,
+            verifier_group=verifier_group,
             verifier_mode=verifier_mode,
             resources_server=resources_server,
         )
@@ -979,6 +993,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
         assert config is not None  # The plan has a configuration for the group being started.
         group = attempt.group or SandboxGroupSpec()
+        image, workdir = attempt.image, attempt.workdir
+        if for_verifier and attempt.verifier_group is not None:
+            group = attempt.verifier_group
+            assert group.image and group.workdir  # Checked at seed.
+            image, workdir = group.image, group.workdir
+            if settings.sandbox_config is not None:
+                # A separately declared grader receives only its own environment and files. Agent provider options
+                # can include mounts or runtime settings specific to the harness.
+                config = config.model_copy(update={"env": {}, "provider_options": {}})
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -994,8 +1017,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             )
             spec = self.sandboxes.spec(
                 config,
-                image=attempt.image,
-                workdir=attempt.workdir,
+                image=image,
+                workdir=workdir,
                 metadata={
                     "task_id": request.task.task_id.task_id[:_LABEL_LIMIT],
                     "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
@@ -1006,14 +1029,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             sandbox = await self.sandboxes.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.
-            made = await sandbox.exec(f"mkdir -p {shlex.quote(attempt.workdir)}", cwd="/")
+            made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
             if made.error_type is not None or made.return_code != 0:
                 output = (made.stderr or made.stdout or "").strip()[:500]
                 raise RuntimeError(
-                    f"the working directory {attempt.workdir!r} could not be created "
+                    f"the working directory {workdir!r} could not be created "
                     f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
                 )
-            access = await self.sandboxes.access(key, workdir=attempt.workdir)
+            access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
             raise dependency_failure(error, stage=stage, terminal=False, name_error_type=True, **evidence) from error
         if prepare is not None and group.prepare and not for_verifier:
