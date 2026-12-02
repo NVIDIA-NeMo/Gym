@@ -421,6 +421,11 @@ class _ConfiguredServer(NamedTuple):
     entrypoint_fpath: Path
     dir_path: Path
 
+    def setup_config(self, global_config: DictConfig) -> DictConfig:
+        if self.server_type == "responses_api_agents":
+            return python_harness_setup(self.name, self.config, global_config)
+        return global_config
+
 
 def _configured_servers(global_config_dict: DictConfig) -> Iterator[_ConfiguredServer]:
     """Yield each server instance in the config that has an entrypoint to launch."""
@@ -833,21 +838,11 @@ class ServerSupervisor:  # pragma: no cover
 
         start_time = time()
 
-        for (
-            top_level_path,
-            first_key,
-            second_key,
-            server_config_dict,
-            entrypoint_fpath,
-            dir_path,
-        ) in configured_servers:
+        for server in configured_servers:
+            top_level_path, first_key, second_key, server_config_dict, entrypoint_fpath, dir_path = server
             self._server_configs[top_level_path] = server_config_dict
             # Name the venv in the logs: the server runs that venv's interpreter (see _server_launch_command).
-            setup_config = (
-                python_harness_setup(second_key, server_config_dict, global_config_dict)
-                if first_key == "responses_api_agents"
-                else global_config_dict
-            )
+            setup_config = server.setup_config(global_config_dict)
             print(f"Starting `{top_level_path}` from venv {get_venv_path(dir_path, setup_config)}")
             command = _server_launch_command(dir_path, setup_config, top_level_path, entrypoint_fpath)
 
@@ -942,7 +937,7 @@ class ServerSupervisor:  # pragma: no cover
         variable_only = [
             server.top_level_path
             for server in configured_servers
-            if not _reads_config_dict_file(server, global_config_dict)
+            if not _reads_config_dict_file(server, server.setup_config(global_config_dict))
         ]
         if variable_only:
             if _process_starts_with(in_variable):
