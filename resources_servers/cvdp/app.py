@@ -289,6 +289,17 @@ def _seeded_files(meta: CVDPVerifierMetadata) -> Dict[str, str]:
     }
 
 
+def _member_rel(name: str) -> str:
+    """A workspace archive member's workspace-relative path.
+
+    Archiving the workspace root (``.``, for a glob such as ``**/*``) prefixes every member name with ``./``, while
+    the seeded context files and the declared targets are keyed without it.
+    """
+    while name.startswith("./"):
+        name = name[2:]
+    return name
+
+
 def _harvest_globs(globs: List[str], context_files: Iterable[str]) -> List[str]:
     """The configured globs plus the top-level root of every visible context file, as cvdp_agent's agentic flavor
     tracks the project: a helper file the agent adds beside a context file is graded with it."""
@@ -392,15 +403,17 @@ def _collect_harvest(
     """
     # Uncompressed only: the command writes a plain tar, and nothing in the workspace may swap in a compressed one.
     with tarfile.open(archive, "r:") as tar:
-        regular = {m.name for m in tar.getmembers() if m.isreg() and _safe_rel(m.name)}
+        regular = {_member_rel(m.name) for m in tar.getmembers() if m.isreg() and _safe_rel(_member_rel(m.name))}
         # tar stores a second path to an archived file as a hard link to the first; keep it when that one is kept.
         members = [
             m
             for m in tar.getmembers()
-            if m.name in regular or (m.islnk() and _safe_rel(m.name) and m.linkname in regular)
+            if (m.isreg() and _member_rel(m.name) in regular)
+            or (m.islnk() and _safe_rel(_member_rel(m.name)) and _member_rel(m.linkname) in regular)
         ]
         tar.extractall(dest, members=members, filter="data")
-    present = {member.name for member in members}
+    # Compared with the context files and targets by workspace-relative path, whatever root the archive was made from.
+    present = {_member_rel(member.name) for member in members}
 
     def read(path: Path) -> Optional[str]:
         try:

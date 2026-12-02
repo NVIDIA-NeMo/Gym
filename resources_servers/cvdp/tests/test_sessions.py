@@ -33,6 +33,8 @@ SPEC = "# The codec\n"
 ENCODER = "module encoder; endmodule\n"
 TESTBENCH = "module tb; endmodule\n"
 TOP = "module top; encoder u(); endmodule\n"
+HEADER = "`define WIDTH 8\n"
+TOP_WITH_HEADER = '`include "support/header.svh"\n' + TOP
 
 
 def _metadata() -> dict:
@@ -597,8 +599,31 @@ def test_a_context_root_outside_the_default_globs_is_harvested(root, graded):
     assert graded.context_files[0]["include/defs.vh"] == "`define WIDTH 4\n"
 
 
-def test_a_target_tar_stores_as_a_hard_link_is_graded(root, graded):
-    server = _server(root)
+def test_a_workspace_root_glob_keeps_the_unchanged_context_files_a_target_includes(root, graded):
+    # A glob such as **/* archives the workspace root, so tar names every member ./<path>, while the context files
+    # are keyed without the prefix. The unchanged header must still count as present: dropped, the grader would
+    # stage the target without the header it includes.
+    server = _server(root, harvest_globs=["**/*"])
+    metadata = _metadata()
+    metadata["context_files"] = metadata["context_files"] | {"support/header.svh": HEADER}
+    client = TestClient(server.setup_webserver())
+    _post_seed(client, _seed(task_data={"verifier_metadata": metadata}))
+    _solve(root)
+    (root / "rtl" / "top.sv").write_text(TOP_WITH_HEADER)
+
+    verified = _verify(client, _verify_body() | {"verifier_metadata": metadata})
+
+    assert (verified["reward"], verified["mask_sample"]) == (1.0, False)
+    assert graded[0]["rtl/top.sv"] == TOP_WITH_HEADER
+    assert "support/header.svh" not in graded[0], "an unchanged context file is not graded as the agent's work"
+    assert graded.context_files[0]["support/header.svh"] == HEADER
+    assert graded.context_files[0]["rtl/encoder.sv"] == ENCODER
+    assert not any(rel.startswith("./") for rel in [*graded[0], *graded.context_files[0]])
+
+
+@pytest.mark.parametrize("harvest_globs", [None, ["**/*"]], ids=["default globs", "workspace root glob"])
+def test_a_target_tar_stores_as_a_hard_link_is_graded(root, graded, harvest_globs):
+    server = _server(root, **({"harvest_globs": harvest_globs} if harvest_globs else {}))
     client = TestClient(server.setup_webserver())
     metadata = _metadata() | {"target_files": ["top.sv"]}
     _post_seed(client, _seed(task_data={"verifier_metadata": metadata}))
@@ -609,6 +634,30 @@ def test_a_target_tar_stores_as_a_hard_link_is_graded(root, graded):
     _verify(client, _verify_body() | {"verifier_metadata": metadata})
 
     assert graded[0]["top.sv"] == graded[0]["rtl/top.sv"] == TOP
+
+
+def test_the_harvest_names_members_of_a_workspace_root_archive_by_workspace_path(tmp_path):
+    # tar -cf ... . names the members ./<path>, hard links included.
+    archive = tmp_path / "workspace.tar"
+    with tarfile.open(archive, "w") as tar:
+        workspace = tarfile.TarInfo(".")
+        workspace.type = tarfile.DIRTYPE
+        tar.addfile(workspace)
+        for name, content in (("./rtl/top.sv", TOP_WITH_HEADER), ("./support/header.svh", HEADER)):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content.encode()))
+        link = tarfile.TarInfo("./top.sv")
+        link.type, link.linkname = tarfile.LNKTYPE, "./rtl/top.sv"
+        tar.addfile(link)
+
+    files, present = app_module._collect_harvest(
+        archive, tmp_path / "workspace", ["**/*"], {"support/header.svh": HEADER}, ["rtl/top.sv", "top.sv"]
+    )
+
+    assert present == {"rtl/top.sv", "support/header.svh", "top.sv"}
+    assert files == {"rtl/top.sv": TOP_WITH_HEADER, "top.sv": TOP_WITH_HEADER}
+    assert app_module._kept_context({"support/header.svh": HEADER}, present) == {"support/header.svh": HEADER}
 
 
 def test_the_harvest_keeps_hard_links_only_to_files_it_extracts(tmp_path):
