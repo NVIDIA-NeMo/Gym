@@ -114,13 +114,13 @@ from nemo_gym.sandbox.config import (
 from nemo_gym.sandbox.providers.base import (
     NETWORK_RULES,
     ConnectableProvider,
-    NetworkRule,
     SandboxProvider,
     SandboxSnapshotInUseError,
     SandboxSnapshotNotFoundError,
     SandboxSpec,
     SupportsSandboxNetworkRules,
     SupportsSandboxSnapshot,
+    check_network_rule,
     provider_capabilities,
 )
 from nemo_gym.sandbox.providers.registry import create_provider
@@ -470,23 +470,6 @@ def provider_reference(config: BaseRunServerInstanceConfig, field: str) -> str |
             raise ValueError(f"{config.name} has no config field {field!r} naming a sandbox provider")
         value = getattr(value, name)
     return value
-
-
-def check_network_rule(
-    provider: object, rule: NetworkRule, *, provider_config: Mapping[str, Any] | None = None
-) -> None:
-    """Refuse ``rule`` unless ``provider``, a provider or its class, can apply it when it creates a sandbox.
-
-    Raises:
-        ValueError: If it cannot, so no sandbox starts with open egress in place of the rule.
-    """
-    capabilities = provider_capabilities(provider, config=provider_config)
-    expressible = rule in capabilities.network_rules and (rule == "inherit" or hasattr(provider, "network_options"))
-    if not expressible:
-        raise ValueError(
-            f"sandbox provider {_name_of(provider)!r} cannot apply network {rule!r}; "
-            f"it applies {sorted(capabilities.network_rules)}"
-        )
 
 
 def check_lending(provider: object) -> None:
