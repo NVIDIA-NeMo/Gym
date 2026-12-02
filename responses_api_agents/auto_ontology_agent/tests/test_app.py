@@ -305,7 +305,9 @@ class _FakeSession:
         self.session_dir = "/tmp/auto-ontology-sessions/s1"
         self.sandbox = AsyncMock()
         # `test -f` on the result file.
-        self.sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0 if result is not None else 1)
+        self.sandbox.exec.return_value = SandboxExecResult(
+            stdout="", stderr="", return_code=0 if result is not None else 1
+        )
         self.cleanup = cleanup
         self.result = result
         self.uploads: dict[str, str] = {}
@@ -857,6 +859,11 @@ def test_a_tool_reply_is_a_json_strings_text_or_the_json(
         ),
         (urllib.error.URLError("connection refused"), False),
         (TimeoutError("timed out"), False),
+        # Refusals the model cannot correct: the episode's token, its grant, the tool, the episode.
+        *[
+            (urllib.error.HTTPError("http://env/ask_user", code, "Refused", {}, io.BytesIO(b"no")), False)
+            for code in (401, 403, 404, 410)
+        ],
     ],
 )
 def test_a_tool_call_the_server_does_not_answer_raises(
@@ -869,8 +876,36 @@ def test_a_tool_call_the_server_does_not_answer_raises(
 
     with pytest.raises(episode_runner.ToolCallError) as failed:
         episode_runner.call_tool({"url": "http://env/submit_sql"}, {"sql": "SELECT 1"})
-    # A 4xx refused the arguments; anything else is a call the server never answered.
+    # A 422 refused the arguments; anything else is a call the model cannot make work.
     assert failed.value.refused is refused
+
+
+class _BrokenBody(io.BytesIO):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def read(self, *args: object) -> bytes:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [http.client.IncompleteRead(b"Service Unav", 20), ConnectionResetError("reset by peer"), TimeoutError()]
+)
+def test_a_failed_call_whose_body_does_not_arrive_is_still_unanswered(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A 503 whose body is cut short must not escape as a raw error the loop would read as tool feedback."""
+    ask, calls = _ask_user(
+        monkeypatch, urllib.error.HTTPError("http://env/ask_user", 503, "Unavailable", {}, _BrokenBody(error))
+    )
+
+    with pytest.raises(episode_runner.ToolCallError) as failed:
+        ask("What is active?")
+    assert failed.value.refused is False
+    assert calls[0]["refused"] is False and calls[0]["error"].startswith(
+        "The tool call failed with HTTP 503: (no body"
+    )
 
 
 ASK_TOOL = {"definition": {"type": "function", "function": {"name": "ask_user"}}, "url": "http://env/ask_user"}
