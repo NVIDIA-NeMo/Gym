@@ -331,6 +331,31 @@ class TestServeHarborBenchmark:
                 pass
         assert _FakeServerSupervisor.started_with is None
 
+    def test_verifier_logs_go_to_a_folder_of_serving_that_is_removed_when_the_servers_stop(
+        self, harbor: Path, tmp_path: Path
+    ) -> None:
+        planned = _plan(tmp_path / "work", ["alpha"])
+
+        with serve_benchmark("fixture_harbor", planned=planned):
+            initial = _FakeServerSupervisor.started_with.initial_global_config_dict
+            served = Path(initial["harbor_fixture_5fds_environment"]["environment_servers"]["harbor"]["artifacts_dir"])
+            assert served.is_dir()
+
+        plan_folder = Path(planned.harbor.config_paths[0]).parent
+        assert not served.is_relative_to(plan_folder.resolve())
+        assert not served.exists()
+
+    def test_a_given_artifacts_dir_receives_the_verifier_logs_and_is_kept(self, harbor: Path, tmp_path: Path) -> None:
+        planned = _plan(tmp_path / "work", ["alpha"])
+
+        with serve_benchmark("fixture_harbor", planned=planned, artifacts_dir=tmp_path / "kept"):
+            pass
+
+        initial = _FakeServerSupervisor.started_with.initial_global_config_dict
+        server = initial["harbor_fixture_5fds_environment"]["environment_servers"]["harbor"]
+        assert server["artifacts_dir"] == str((tmp_path / "kept").resolve())
+        assert (tmp_path / "kept").is_dir()
+
     @pytest.mark.parametrize("key", ["config_paths", "harbor_target"])
     def test_serving_overrides_cannot_change_what_the_benchmark_is(
         self, harbor: Path, tmp_path: Path, key: str

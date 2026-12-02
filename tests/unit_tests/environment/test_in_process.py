@@ -814,6 +814,13 @@ class TestServeBenchmark:
         assert _FakeServerSupervisor.shut_down == 1
         assert sys.argv == ["gym", "unrelated=1"]
 
+    def test_an_artifacts_dir_is_refused_for_a_benchmark_without_a_harbor_target(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="artifacts_dir applies to a Harbor-backed benchmark"):
+            with serve_benchmark("bench", artifacts_dir=tmp_path):
+                pass
+
+        assert _FakeServerSupervisor.started_with is None
+
     def test_the_registry_port_is_set_in_the_config(self) -> None:
         with serve_benchmark("bench", registry_port=5555):
             pass

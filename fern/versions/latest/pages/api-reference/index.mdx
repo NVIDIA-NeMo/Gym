@@ -186,6 +186,9 @@ with serve_benchmark("terminal_bench_2_1/opencode", model_type="vllm_model", ove
   digests change with a task folder's content, and every row carries the digest of its whole dataset, so a change to any
   task of the dataset changes every task's digest. Compare `harbor.dataset_digest` and `harbor.images` to detect a moved
   dataset or image reference.
+- The Harbor environment server copies each verification's logs out of the sandbox into a `session-*` folder of
+  `serve_benchmark`'s `artifacts_dir` and names it in the verify response (`verifier_logs_dir`). Without `artifacts_dir`,
+  the logs go to a temporary folder that is removed when the servers stop; pass a folder to keep them.
 - `serve_benchmark` requires the `planned` benchmark and refuses one planned for another benchmark, even one with the
   same target, or whose configuration files are not on this machine: plan again in the process that serves.
 

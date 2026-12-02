@@ -106,6 +106,7 @@ EXPECTED_IN_PROCESS_TASK_SIGNATURES = {
         ("overrides", _KEYWORD, None),
         ("registry_port", _KEYWORD, None),
         ("planned", _KEYWORD, None),
+        ("artifacts_dir", _KEYWORD, None),
     ],
     "PlannedBenchmark.task_ids": [("self", _POSITIONAL, _REQUIRED)],
     "PlannedBenchmark.task_digests": [("self", _POSITIONAL, _REQUIRED)],
