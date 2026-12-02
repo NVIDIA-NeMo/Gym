@@ -573,6 +573,121 @@ class TestLoadDatasets:
                 ],
             )
 
+    def test_load_datasets_public_huggingface_without_token(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setattr(nemo_gym.data.dataset_preparation, "get_global_config_dict", lambda: DictConfig({}))
+        downloaded_configs = []
+        monkeypatch.setattr(
+            nemo_gym.data.dataset_preparation,
+            "download_hf_dataset_as_jsonl",
+            lambda cfg: downloaded_configs.append(cfg),
+        )
+
+        config = TrainDataProcessorConfig(
+            output_dirpath="",
+            mode="train_preparation",
+            should_download=True,
+        )
+        processor = TrainDataProcessor()
+        server_type_config_dict = {
+            "responses_api_agents": {
+                "simple_agent": {
+                    "host": "127.0.0.1",
+                    "port": 12345,
+                    "entrypoint": "app.py",
+                    "datasets": [
+                        {
+                            "name": "validation",
+                            "type": "validation",
+                            "jsonl_fpath": "some/nonexistent/path.jsonl",
+                            "num_repeats": 1,
+                            "huggingface_identifier": {
+                                "repo_id": "nvidia/Nemotron-RL-knowledge-mcqa",
+                            },
+                            "license": "Apache 2.0",
+                        }
+                    ],
+                    "resources_server": {
+                        "type": "resources_servers",
+                        "name": "mcqa_resources_server",
+                    },
+                    "model_server": {
+                        "type": "responses_api_models",
+                        "name": "policy_model",
+                    },
+                }
+            }
+        }
+        processor.load_datasets(
+            config=config,
+            server_instance_configs=[
+                ResponsesAPIAgentServerInstanceConfig(
+                    name="mcqa_simple_agent",
+                    server_type_config_dict=DictConfig(server_type_config_dict),
+                    responses_api_agents=server_type_config_dict["responses_api_agents"],
+                ),
+            ],
+        )
+        assert len(downloaded_configs) == 1
+        assert downloaded_configs[0].repo_id == "nvidia/Nemotron-RL-knowledge-mcqa"
+        assert downloaded_configs[0].hf_token is None
+
+    def test_load_datasets_private_huggingface_without_token_raises_credentials_error(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(nemo_gym.data.dataset_preparation, "get_global_config_dict", lambda: DictConfig({}))
+
+        def fail_download(_cfg):
+            raise RuntimeError("401 Unauthorized")
+
+        monkeypatch.setattr(nemo_gym.data.dataset_preparation, "download_hf_dataset_as_jsonl", fail_download)
+
+        config = TrainDataProcessorConfig(
+            output_dirpath="",
+            mode="train_preparation",
+            should_download=True,
+        )
+        processor = TrainDataProcessor()
+        server_type_config_dict = {
+            "responses_api_agents": {
+                "simple_agent": {
+                    "host": "127.0.0.1",
+                    "port": 12345,
+                    "entrypoint": "app.py",
+                    "datasets": [
+                        {
+                            "name": "validation",
+                            "type": "validation",
+                            "jsonl_fpath": "some/nonexistent/path.jsonl",
+                            "num_repeats": 1,
+                            "huggingface_identifier": {
+                                "repo_id": "private/repo",
+                            },
+                            "license": "Apache 2.0",
+                        }
+                    ],
+                    "resources_server": {
+                        "type": "resources_servers",
+                        "name": "mcqa_resources_server",
+                    },
+                    "model_server": {
+                        "type": "responses_api_models",
+                        "name": "policy_model",
+                    },
+                }
+            }
+        }
+        with raises(AssertionError, match="HuggingFace backend selected but missing credentials"):
+            processor.load_datasets(
+                config=config,
+                server_instance_configs=[
+                    ResponsesAPIAgentServerInstanceConfig(
+                        name="mcqa_simple_agent",
+                        server_type_config_dict=DictConfig(server_type_config_dict),
+                        responses_api_agents=server_type_config_dict["responses_api_agents"],
+                    ),
+                ],
+            )
+
     def test_missing_prepared_dataset_reports_configured_prepare_command(
         self, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:

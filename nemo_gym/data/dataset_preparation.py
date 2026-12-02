@@ -817,7 +817,6 @@ class TrainDataProcessor(BaseModel):
                 if d.gitlab_identifier and d.huggingface_identifier:
                     backend = config.data_source
                 elif not d.gitlab_identifier:
-                    assert hf_backend_ok, hf_error_msg
                     backend = "huggingface"
                 elif not d.huggingface_identifier:
                     assert gitlab_backend_ok, gitlab_error_msg
@@ -845,7 +844,12 @@ class TrainDataProcessor(BaseModel):
                         }
                     )
                     print(f"Downloading '{d.type}' split from {hf_identifier.repo_id} to {d.jsonl_fpath}...")
-                    download_hf_dataset_as_jsonl(download_config)
+                    try:
+                        download_hf_dataset_as_jsonl(download_config)
+                    except Exception as exc:
+                        if not hf_backend_ok:
+                            raise AssertionError(hf_error_msg) from exc
+                        raise
 
     ########################################
     # Validate samples and aggregate metrics
