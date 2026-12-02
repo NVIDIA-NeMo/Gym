@@ -77,19 +77,15 @@ class TestOpenSandboxNetworkOptions:
         assert provider.capabilities.network_rules == NETWORK_RULES
         return provider.network_options(rule, hosts, options or {})
 
-    @pytest.mark.parametrize("networking", [{"enforces_network_policy": False}, {"enforces_network_policy": "true"}])
+    @pytest.mark.parametrize(
+        "networking", [{}, {"enforces_network_policy": False}, {"enforces_network_policy": "true"}]
+    )
     @pytest.mark.parametrize("rule", sorted(NETWORK_RULES - {"inherit"}))
-    def test_restricted_rules_are_refused_where_the_operator_says_they_are_not_enforced(
-        self, networking: dict, rule: NetworkRule
-    ) -> None:
+    def test_restricted_rules_require_an_operator_declaration(self, networking: dict, rule: NetworkRule) -> None:
         provider = OpenSandboxProvider(networking=networking)
         assert provider.capabilities.network_rules == {"inherit"}
         with pytest.raises(ValueError, match="networking.enforces_network_policy"):
             provider.network_options(rule, [], {})
-
-    def test_restricted_rules_are_declared_by_default(self) -> None:
-        assert OpenSandboxProvider().capabilities.network_rules == NETWORK_RULES
-        assert OpenSandboxProvider.capabilities_for_config({}).network_rules == NETWORK_RULES
 
     def test_a_restricted_rule_denies_by_default_and_allows_only_its_hosts(self) -> None:
         options = self._options("model_only", ["model.internal.", "model.internal", "proxy"], {"volumes": ["v"]})
@@ -211,7 +207,7 @@ def test_allowed_hosts_refuse_what_no_egress_rule_would_match(host: str) -> None
 
 
 TABLE = [
-    ("opensandbox", {"inherit", "no_network", "model_only", "model_and_tools", "hosts_only"}, "always"),
+    ("opensandbox", {"inherit"}, "always"),
     ("docker", {"inherit", "no_network"}, "same_host"),
     ("e2b", {"inherit", "no_network", "model_only", "model_and_tools", "hosts_only"}, "always"),
     ("openshell", {"inherit"}, "always"),
