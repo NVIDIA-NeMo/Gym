@@ -132,7 +132,7 @@ from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
 
 ### Comparing reasoning in captured Chat tool turns
 
-`match_chat_tool_reasoning: true` lets the capture matcher compare a
+`match_chat_tool_reasoning: true` lets the capture matcher compare an
 assistant tool reply that starts with one `<think>...</think>` block with
 an echo of the same text in `reasoning_content`. The comparison requires
 the same thinking, visible text, and tool calls, including argument key order.
