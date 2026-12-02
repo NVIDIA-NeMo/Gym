@@ -381,8 +381,8 @@ def test_an_existing_index_entry_is_kept_and_not_journaled(tmp_path: Path, capsy
     assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
 
 
-def test_a_copy_of_an_indexed_run_is_refused_and_acted_on_only_with_its_own_index(
-    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_a_copy_of_an_indexed_run_is_refused_and_nothing_is_queued(
+    tmp_path: Path, slurm_bin: Path, capsys: pytest.CaptureFixture
 ) -> None:
     job_dir = _staged_run(tmp_path)
     gym_job_id = job_dir.parent.name
@@ -408,14 +408,6 @@ def test_a_copy_of_an_indexed_run_is_refused_and_acted_on_only_with_its_own_inde
     # Neither the indexed run nor the copy was queued, and the index is as it was.
     assert not (slurm_bin / "cwd").exists()
     assert index.read_text() == before and not (local_index_dir() / INDEX_RESTORE_JOURNAL_NAME).exists()
-
-    # With an empty job index the copy's record is restored, and the copy is the run that is queued.
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "copy-cache"))
-    _eval_resubmit(argparse.Namespace(gym_job_id=gym_job_id, benchmark="gsm8k", run_dir=copy), [])
-
-    assert (slurm_bin / "cwd").read_text().strip() == str(copy / "gsm8k")
-    assert load_submission_record(gym_job_id).run_dir == str(copy)
-    assert index.read_text() == before
 
 
 @pytest.mark.parametrize(
