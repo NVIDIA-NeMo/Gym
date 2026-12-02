@@ -1272,7 +1272,7 @@ def _graded(row: Mapping[str, Any]) -> bool:
 
 def _bound_grading(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
     """Whether the row is ``_graded`` and every grading operation binds its saved answer and score, as the gate
-    requires (``_ng_collected_grading_binding``)."""
+    requires (``_ng_collected_grading_binding``), and names its rejected judge replies well (``_rejected_judge_replies``)."""
     observed = row.get("ng_trial_observations")
     binding = row.get("_ng_collected_grading_binding")
     provenance = (collected.quality or {}).get("provenance")
@@ -1284,6 +1284,7 @@ def _bound_grading(row: Mapping[str, Any], collected: CollectedEvidence) -> bool
         and _verification_owner(row, servers) is not None
         and all(
             item.get("result_binding_sha256") == binding
+            and _rejected_judge_replies(item, len(item.get("dependencies") or [])) is not None
             for item in observed["verifier_invocations"][0]["grading_operations"]
         )
     )

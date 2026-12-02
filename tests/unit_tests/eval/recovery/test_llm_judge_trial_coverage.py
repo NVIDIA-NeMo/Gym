@@ -529,24 +529,43 @@ def _gate(collected):
     return observed, faults, _observed_trial_operations(decision, collected)
 
 
+def _published(collected):
+    """The trial health, the trial counts and their unobserved identities, and the counts the gate summary publishes."""
+    from nemo_gym.eval.recovery.gate import gate_summary_from_collected, trial_health
+    from nemo_gym.eval.recovery.trials import trial_counts
+
+    decision = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    unobserved = set()
+    counts = trial_counts(decision, collected, unobserved_identities=unobserved)
+    summary = gate_summary_from_collected(decision, collected, max_unhealthy_fraction=None)["trial_counts"]
+    return trial_health(decision, collected)[0], counts, unobserved, summary
+
+
+_HEALTHY = {"observed_healthy": 1, "unhealthy": 0, "unobserved": 0, "verifier_recorded": 0}
+
+
+_NO_VALID_VERDICT = {"observed_healthy": 0, "unhealthy": 1, "unobserved": 0, "verifier_recorded": 0}
+
+
 @pytest.mark.parametrize("cut", _CUT_REPLIES)
 def test_a_cut_reply_the_verifier_rejected_and_asked_again_leaves_a_valid_grade(cut):
-    from nemo_gym.eval.recovery.gate import trial_health
-
     collected = _asked_again(first=_CUT_REPLIES[cut], rejected=[0])
     assert _gate(collected) == (True, [], True)
-    decision = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
-    assert trial_health(decision, collected)[0] is True
+    assert _published(collected) == (True, _HEALTHY, set(), _HEALTHY)
 
 
 @pytest.mark.parametrize("cut", _CUT_REPLIES)
 def test_a_row_saved_without_rejected_dependencies_still_counts_its_cut_reply(cut):
-    assert _gate(_asked_again(first=_CUT_REPLIES[cut], rejected=None)) == (True, [(0, 0)], False)
+    collected = _asked_again(first=_CUT_REPLIES[cut], rejected=None)
+    assert _gate(collected) == (True, [(0, 0)], False)
+    assert _published(collected) == (False, _NO_VALID_VERDICT, set(), _NO_VALID_VERDICT)
 
 
 @pytest.mark.parametrize("cut", _CUT_REPLIES)
 def test_a_cut_reply_the_grade_rests_on_is_still_no_valid_verdict_beside_a_rejected_reply(cut):
-    assert _gate(_asked_again(second=_CUT_REPLIES[cut], rejected=[0])) == (True, [(0, 0)], False)
+    collected = _asked_again(second=_CUT_REPLIES[cut], rejected=[0])
+    assert _gate(collected) == (True, [(0, 0)], False)
+    assert _published(collected) == (False, _NO_VALID_VERDICT, set(), _NO_VALID_VERDICT)
 
 
 @pytest.mark.parametrize(
@@ -555,8 +574,13 @@ def test_a_cut_reply_the_grade_rests_on_is_still_no_valid_verdict_beside_a_rejec
     ids=["out_of_range", "negative", "duplicate", "string", "bool", "not_a_list", "every_reply_of_a_completed_grade"],
 )
 def test_malformed_rejected_dependencies_leave_the_trial_unobserved(rejected):
-    observed, faults, _ = _gate(_asked_again(first=_CUT_REPLIES["chat-length"], rejected=rejected))
+    collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=rejected)
+    observed, faults, _ = _gate(collected)
     assert (observed, faults) == (False, [])
+    # The published counts agree with the unverified health: the trial is unobserved, never healthy.
+    health, counts, unobserved, summary = _published(collected)
+    assert (health, counts["observed_healthy"], counts["unobserved"], unobserved) == (None, 0, 1, {(0, 0)})
+    assert summary == counts
 
 
 def test_an_unresolved_grade_may_have_rejected_every_reply():
