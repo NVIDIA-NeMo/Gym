@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import os
 import tracemalloc
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from nemo_gym.rollouts.model_calls import (
     read_available_model_call_records,
     resolve_model_call_payloads,
 )
-from nemo_gym.rollouts.rollout_collection import enrich_run_result
+from nemo_gym.rollouts.rollout_collection import _enrich_run_result, enrich_run_result
 from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
 
 
@@ -43,18 +44,20 @@ def _exchange(call_id: str, history: list, text: str) -> dict:
     }
 
 
-def _capture_session(store: CaptureStore, rollout_id: str, calls: int, *, item_chars: int = 200) -> list[dict]:
+def _capture_session(
+    store: CaptureStore, rollout_id: str, calls: int, *, item_chars: int = 200, prefix: str = "c"
+) -> list[dict]:
     history: list = [{"role": "user", "content": "Solve the task."}]
     written = []
     for index in range(calls):
         history = history + [{"type": "function_call_output", "call_id": f"t{index}", "output": "o" * item_chars}]
-        exchange = _exchange(f"c{index}", history, f"step {index}")
+        exchange = _exchange(f"{prefix}{index}", history, f"step {index}")
         written.append(orjson.loads(orjson.dumps(exchange)))
         store.record(rollout_id, exchange)
     return written
 
 
-def _record(calls: int) -> dict:
+def _record(calls: int, *, prefix: str = "c") -> dict:
     """A finished rollout whose agent claims every captured call, so turns are built from the capture."""
     return {
         TASK_INDEX_KEY_NAME: 0,
@@ -67,7 +70,7 @@ def _record(calls: int) -> dict:
                 {
                     "kind": "agent_invocation",
                     "invocation_id": "root",
-                    "model_calls": [{"model_call_id": f"c{index}"} for index in range(calls)],
+                    "model_calls": [{"model_call_id": f"{prefix}{index}"} for index in range(calls)],
                 }
             ],
         },
@@ -283,9 +286,11 @@ async def test_a_v2_row_without_payloads_reads_no_request_histories(tmp_path: Pa
     assert payload_reads == [False]
 
 
-async def _referenced_trajectory(tmp_path: Path, calls: int = 3) -> dict:
-    _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", calls)
-    record = _record(calls)
+async def _referenced_trajectory(
+    tmp_path: Path, calls: int = 3, *, prefix: str = "c", capture_format: str = "delta"
+) -> dict:
+    _capture_session(CaptureStore(tmp_path, capture_format=capture_format), "0-0", calls, prefix=prefix)
+    record = _record(calls, prefix=prefix)
     await enrich_run_result(
         _row(), record, capture_dirs=[tmp_path], observability_enabled=True, model_call_payloads="reference"
     )
@@ -335,3 +340,103 @@ def test_records_read_without_payloads_carry_no_request(tmp_path: Path) -> None:
 
     assert unreadable == 0 and [record.model_call_id for record in records] == ["c0", "c1", "c2"]
     assert all(record.request is None and record.request_raw is None for record in records)
+
+
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+async def test_each_row_resolves_from_the_capture_dir_holding_its_calls(tmp_path: Path, capture_format: str) -> None:
+    """Two runs given together (a resubmitted run) each hold ``0-0.capture.jsonl`` for their own calls: a reference
+    resolves from the dir whose line holds its call, whatever order the dirs are given in."""
+    first = await _referenced_trajectory(tmp_path / "first", prefix="first-", capture_format=capture_format)
+    second = await _referenced_trajectory(tmp_path / "second", prefix="second-", capture_format=capture_format)
+
+    for capture_dirs in ([tmp_path / "first", tmp_path / "second"], [tmp_path / "second", tmp_path / "first"]):
+        for trajectory in (first, second):
+            resolved = resolve_model_call_payloads(trajectory, capture_dirs)
+            assert all(call["request"] is not None for call in resolved["model_calls"])
+            assert all(turn["question"] is not None for turn in resolved["turns"])
+
+
+def _two_captures(directory: Path) -> tuple[CaptureStore, dict]:
+    """Rollouts ``0-0`` and ``1-0`` captured side by side, and a trajectory referencing two calls of each."""
+    store = CaptureStore(directory, capture_format="delta")
+    _capture_session(store, "0-0", 2, prefix="a")
+    _capture_session(store, "1-0", 2, prefix="b")
+    refs = [
+        {"capture_file": f"{rollout_id}.capture.jsonl", "call_index": index, "model_call_id": f"{prefix}{index}"}
+        for rollout_id, prefix in (("0-0", "a"), ("1-0", "b"))
+        for index in range(2)
+    ]
+    trajectory = {
+        "model_calls": [{"model_call_id": ref["model_call_id"], "request": None, "payload_ref": ref} for ref in refs],
+        "turns": [{"turn_no": position, "question": None, "payload_ref": ref} for position, ref in enumerate(refs)],
+    }
+    return store, trajectory
+
+
+def test_an_unreadable_capture_leaves_only_its_own_references(tmp_path: Path) -> None:
+    store, trajectory = _two_captures(tmp_path)
+    store.path_for("1-0").chmod(0)
+    if os.access(store.path_for("1-0"), os.R_OK):
+        pytest.skip("this user reads files without read permission")
+    before = copy.deepcopy(trajectory)
+
+    resolved = resolve_model_call_payloads(trajectory, [tmp_path])
+
+    assert [call["request"] is not None for call in resolved["model_calls"]] == [True, True, False, False]
+    assert [turn["question"] is not None for turn in resolved["turns"]] == [True, True, False, False]
+    assert trajectory == before
+
+
+def test_a_capture_removed_after_it_was_found_leaves_only_its_own_references(tmp_path: Path, monkeypatch) -> None:
+    store, trajectory = _two_captures(tmp_path)
+    removed = store.path_for("1-0")
+    removed.unlink()
+    # As if it went between the lookup and the read: every existence check still finds it, opening it fails.
+    exists, is_file = Path.exists, Path.is_file
+    monkeypatch.setattr(Path, "exists", lambda self, **kwargs: self == removed or exists(self, **kwargs))
+    monkeypatch.setattr(Path, "is_file", lambda self, **kwargs: self == removed or is_file(self, **kwargs))
+
+    resolved = resolve_model_call_payloads(trajectory, [tmp_path])
+
+    assert [call["request"] is not None for call in resolved["model_calls"]] == [True, True, False, False]
+
+
+@pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+async def test_a_referenced_row_enriched_again_inline_keeps_nothing_in_the_capture_it_deletes(
+    tmp_path: Path, capture_format: str, schema_version: str
+) -> None:
+    """Enriching a row collected with ``model_call_payloads: reference`` again, inline and deleting the capture,
+    leaves no reference to the deleted capture: the turns get their questions back from the copied requests."""
+    _capture_session(CaptureStore(tmp_path, capture_format=capture_format), "0-0", 3)
+    options = dict(capture_dirs=[tmp_path], observability_enabled=True, trajectory_schema_version=schema_version)
+    referenced, inline = _record(3), _record(3)
+    await enrich_run_result(_row(), referenced, model_call_payloads="reference", **options)
+    await enrich_run_result(_row(), inline, **options)
+    assert all(turn.get("payload_ref") for turn in referenced["ng_trajectory"]["turns"])
+
+    snapshot = await _enrich_run_result(_row(), referenced, delete_capture=True, **options)
+
+    trajectory = referenced["ng_trajectory"]
+    assert not any("payload_ref" in entry for entry in [*trajectory["model_calls"], *trajectory["turns"]])
+    assert [turn["question"] for turn in trajectory["turns"]] == [
+        turn["question"] for turn in inline["ng_trajectory"]["turns"]
+    ]
+    assert snapshot is not None
+
+
+async def test_a_reference_left_on_a_row_enriched_again_inline_keeps_its_capture(tmp_path: Path) -> None:
+    _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", 3)
+    options = dict(capture_dirs=[tmp_path], observability_enabled=True)
+    record = _record(3)
+    await enrich_run_result(_row(), record, model_call_payloads="reference", **options)
+    # A turn whose call this capture no longer holds.
+    gone = {"capture_file": "0-0.capture.jsonl", "call_index": 7, "model_call_id": "gone"}
+    record["ng_trajectory"]["turns"].append(
+        {**record["ng_trajectory"]["turns"][-1], "turn_no": 9, "payload_ref": gone}
+    )
+
+    snapshot = await _enrich_run_result(_row(), record, delete_capture=True, **options)
+
+    assert snapshot is None
+    assert record["ng_trajectory"]["turns"][-1]["payload_ref"] == gone

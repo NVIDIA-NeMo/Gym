@@ -189,7 +189,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
-from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap
+from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap, _turn_content
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled, managed_span
 from nemo_gym.telemetry.concurrency import MeteredSemaphore
@@ -270,7 +270,7 @@ from nemo_gym.models.token_capture.delivery import (
 from nemo_gym.models.token_capture.protocols import installed_token_source
 from nemo_gym.models.token_capture.store import TokenCaptureStore
 from nemo_gym.rollouts.health.timeouts import ELAPSED_S_KEY, classify_timeout, export_run_health_timeouts
-from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, row_media_from_config
+from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, link_row_media, row_media_from_config
 
 
 logger = logging.getLogger(__name__)
@@ -1040,8 +1040,9 @@ async def enrich_run_result(
     ``model_call_payloads`` says where the record keeps each call's request: ``inline`` copies it, ``reference``
     names its capture line (``payload_ref``), ``none`` keeps call metadata only, as ``include_payloads=False`` does.
     ``delete_capture`` removes the rollout's capture file once it has been merged, so it requires inline payloads.
-    The deletion starts in a worker thread as this returns and is not awaited, so a cancel cannot drop a result whose
-    capture is already gone.
+    A record an earlier ``reference`` enrichment left referencing its requests gets them copied in; while one stays
+    only referenced, its capture is kept. The deletion starts in a worker thread as this returns and is not awaited,
+    so a cancel cannot drop a result whose capture is already gone.
     """
     snapshot = await _enrich_run_result(
         row,
@@ -1153,6 +1154,11 @@ async def _enrich_run_result(
                         if tool.get("model_call_id") is not None and gap not in gaps:
                             gaps.append(gap)
 
+    trajectory = result.get(NG_TRAJECTORY_KEY)
+    if kept == "inline" and isinstance(trajectory, dict) and _inline_referenced_payloads(trajectory):
+        # A request an earlier enrichment only referenced is not on the record yet: its capture stays.
+        safe_to_delete = False
+
     # Omission applies even when malformed capture prevents trajectory projection.
     if kept == "none":
         capture = result.get("ng_model_call_capture")
@@ -1166,6 +1172,41 @@ async def _enrich_run_result(
     _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)
 
     return snapshot if delete_capture and safe_to_delete else None
+
+
+def _inline_referenced_payloads(trajectory: dict[str, Any]) -> bool:
+    """Copy in what an earlier ``model_call_payloads: reference`` enrichment left only referenced; True if any remains.
+
+    Re-enriching such a record inline copies each captured call's request, but keeps the record's turns and the
+    calls' ``payload_ref``. A reference whose call now carries its request is dropped, and a turn naming the same
+    capture line takes its question from that request.
+    """
+
+    def line(ref: dict[str, Any]) -> tuple[Any, ...]:
+        return ref.get("capture_file"), ref.get("call_index"), ref.get("model_call_id")
+
+    copied: dict[tuple[Any, ...], Any] = {}
+    remaining = False
+    for call in trajectory.get("model_calls") or []:
+        ref = call.get("payload_ref") if isinstance(call, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if call.get("request") is None:
+            remaining = True
+            continue
+        copied[line(ref)] = call["request"]
+        del call["payload_ref"]
+    for turn in trajectory.get("turns") or []:
+        ref = turn.get("payload_ref") if isinstance(turn, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if line(ref) not in copied:
+            remaining = True
+            continue
+        if turn.get("question") is None:
+            turn["question"] = _turn_content(copied[line(ref)], None)[0]
+        del turn["payload_ref"]
+    return remaining
 
 
 _ENRICHMENT_KEYS = ("ng_model_call_capture", NG_TRAJECTORY_KEY, NG_PERF_KEY)
@@ -7239,6 +7280,8 @@ class RolloutAggregationHelper(BaseModel):
         run_ids: set[str] = set()
         # Each shard's size and SHA-256 as read, for the merged file's shard list to name.
         shard_digests: Dict[str, Tuple[int, str]] = {}
+        # Rows that reference row media, with the directory of the file they were read from.
+        media_rows: list[tuple[dict[str, Any], Path]] = []
         for shard_path in input_paths:
             shard = Path(shard_path)
             history = RolloutStore.read(
@@ -7256,6 +7299,7 @@ class RolloutAggregationHelper(BaseModel):
                     row | {RUN_ID_KEY: history.manifest.run_id} for row in history.selected("success")
                 ]
                 results.extend(selected)
+                media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
                 with open(shard_path, "rb") as f:
                     sha256 = hashlib.file_digest(f, "sha256").hexdigest()
                     shard_digests[shard_path] = (f.tell(), sha256)
@@ -7273,6 +7317,8 @@ class RolloutAggregationHelper(BaseModel):
                     keys.add((result.get(TASK_INDEX_KEY_NAME), result.get(ROLLOUT_INDEX_KEY_NAME)))
                     results.append(result)
                     legacy_results.append(result)
+                    if NG_ROW_MEDIA_KEY in result:
+                        media_rows.append((result, shard.parent))
                 shard_digests[shard_path] = (f.tell(), digest.hexdigest())
         print(f"Loaded {len(results)} rollout record(s) from {len(input_paths)} shard(s)")
 
@@ -7316,6 +7362,10 @@ class RolloutAggregationHelper(BaseModel):
             # the shards. Their list names what was read from them and the merged contents, and is written before
             # those take their place. A symlinked output keeps its link, and the merged rows replace its target.
             merged_fpath = output_fpath.resolve()
+            # A row that keeps its media beside its shard (row_media: reference without a capture dir) names it
+            # relative to the shard's directory, so its blobs are linked beside the merged file before it names them.
+            for row, shard_dir in media_rows:
+                link_row_media(row, shard_dir, merged_fpath.parent)
             # Replacing a merged file keeps its mode, as writing through it did.
             prior_mode = merged_fpath.stat().st_mode & 0o7777 if merged_fpath.exists() else None
             # Created anew under a name no one can guess, and owner-only while it takes an existing output's rows,

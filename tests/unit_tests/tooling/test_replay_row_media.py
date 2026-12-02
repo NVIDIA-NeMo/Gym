@@ -75,3 +75,44 @@ def test_main_exits_zero_on_a_verified_row(tmp_path: Path, capsys) -> None:
 
     assert replay_row_media.main(["convert", str(source), "--line", "0", "--out-dir", str(tmp_path / "out")]) == 0
     assert orjson.loads(capsys.readouterr().out)["image_references"] == 0
+
+
+@pytest.mark.parametrize("alias", ["same directory", "symlinked directory", "symlink", "hard link"])
+def test_convert_refuses_an_output_that_is_the_source(tmp_path: Path, alias: str, capsys) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    source = run / "rollouts.jsonl"
+    _rows(source)
+    original = source.read_bytes()
+    out_dir = tmp_path / "out"
+    if alias == "same directory":
+        out_dir = run
+    elif alias == "symlinked directory":
+        out_dir.symlink_to(run, target_is_directory=True)
+    else:
+        out_dir.mkdir()
+        if alias == "symlink":
+            (out_dir / "rollouts.jsonl").symlink_to(source)
+        else:
+            (out_dir / "rollouts.jsonl").hardlink_to(source)
+
+    with pytest.raises(ValueError, match="is the source file"):
+        replay_row_media.convert(source, out_dir, line=1)
+    assert replay_row_media.main(["convert", str(source), "--line", "1", "--out-dir", str(out_dir)]) == 2
+
+    assert "is the source file" in capsys.readouterr().err
+    assert source.read_bytes() == original
+    assert not (run / "rollouts_blobs").exists() and not (tmp_path / "out" / "rollouts_blobs").exists()
+
+
+def test_convert_appends_to_a_distinct_output_beside_the_source(tmp_path: Path) -> None:
+    source = tmp_path / "source.jsonl"
+    _rows(source)
+    original = source.read_bytes()
+
+    first = replay_row_media.convert(source, tmp_path, line=1)
+    second = replay_row_media.convert(source, tmp_path, line=1)
+
+    assert first["restored_identical"] and second["restored_identical"]
+    assert len((tmp_path / "rollouts.jsonl").read_bytes().splitlines()) == 2
+    assert source.read_bytes() == original

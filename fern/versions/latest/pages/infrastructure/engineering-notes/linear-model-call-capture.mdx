@@ -62,12 +62,16 @@ remembers no calls. In both cases, and after a context compaction (no common pre
 history. A writer never names a line written by another process.
 
 **Crash safety.** Appends keep the existing lock, fsync and claims file. Blobs are written to a temporary file,
-fsynced and renamed, together with their directories, before the line that names them. A crash between the two
-leaves an unreferenced blob, which is harmless. A writer killed in the middle of an append leaves a partial last
-line; the next append, in either format, ends that line first, so only it is lost and no later line extends it.
+fsynced and renamed, and their directory is fsynced before the line that names them, even when every blob it names
+was already there: a blob left by a write whose directory fsync failed is durable only after one that succeeds. If
+that fsync fails, the line is not appended. A crash between blob and line leaves an unreferenced blob, which is
+harmless. A writer killed in the middle of an append leaves a partial last line; the next append, in either
+format, ends that line first, so only it is lost and no later line extends it. A reader checks each blob against
+its SHA-256 name, so a damaged blob makes its line unreadable instead of returning other content. Deleting a
+merged capture waits for readers still reading it, since a delta line read later needs its blobs.
 
 **Files on shared storage.** Each new image of a rollout costs one blob file: a create, an fsync and a rename, plus
-one directory fsync per line that adds images. An image already written costs one stat. On the `61-0` capture below
+one directory fsync per line that names images. An image already written costs one stat. On the `61-0` capture below
 that is 128 blob files for 211 calls, in place of 25.9 GB of repeated requests. Deleting a rollout's capture removes
 its blob directory file by file.
 
@@ -114,8 +118,9 @@ Responses stay inline: each holds only its own call's output, so they grow linea
 tool-request evidence read them.
 
 The one health check input that is a request, the opening of a conversation (to tell an overflow after an answer in
-the same conversation from one in another), is read from the capture. It is read only for chains that end on an
-overflow. Without a readable capture, that check is unobserved rather than flagged.
+the same conversation from one in another), is read from the capture, without rebuilding any history. It is read
+only for chains that end on an overflow. Without a readable capture, the model or turn that comparison decides is not
+judged and its check is unobserved rather than flagged; what the check finds for other models and turns stands.
 
 `delete_model_call_capture` needs `inline`. ATIF export asks for referenced rows to be resolved first, and says how.
 
@@ -128,9 +133,10 @@ run above, a row two hours in was 344 MB, of which model calls took 4 MB; rows l
 
 `row_media: reference` (opt-in; `inline` is the default) stores each image of a finished row once. In the evidence
 keys (`ng_agent_observations`, `ng_trajectory`, `ng_model_call_capture`, `ng_verifier_invocations`), every base64
-`data:` URL of at least 1 KiB in an image or file field (`image_url`, `url`, `file_data`, `uri`) is replaced by
-`null`, and the row lists each replaced place under one key after its other keys. A URL held as text, such as a tool
-output that is the URL itself, stays inline, because its field must stay a string:
+`data:` URL of at least 1 KiB in an image field (`image_url`, or a Chat Completions image part's `image_url.url`) is
+replaced by `null`, and the row lists each replaced place under one key after its other keys. Other data URLs stay
+inline, because their fields must stay strings: a file's `file_data`, a video's URL, and a URL held as text, such as
+a tool output that is the URL itself:
 
 ```json
 "ng_row_media": {"version": 1, "root": "model_call_capture_dir", "dir": "blobs/7-0",
@@ -157,7 +163,7 @@ or refuse:
 | ATIF export (`gym eval export atif`) | Restores each row from the run's blob directories: `+model_call_capture_dir`, or the saved config next to the rollouts file (the run's, for its failures sidecar). `gym_rollout_to_atif` on a referenced row raises and says how to restore it. |
 | Harness conformance bundle check | Restores each row (`--capture-dir`, or the saved config). `inspect_record` on a referenced row raises. |
 | Exporters (W&B, MLflow) | Their projection drops conversations; the listing keeps only the entries the projection still holds. |
-| Rollout health checks | Unaffected: they read tool output text, never image data. On the rows below, every health digest is equal before and after. |
+| Rollout health checks | Read no image data: they compare a referenced image by its SHA-256, as an inline one by its URL, so two conversations that open with different images stay apart. On the rows below, every health digest is equal before and after. |
 
 `delete_model_call_capture` needs `inline`, because the capture's blob directory holds the row's images.
 

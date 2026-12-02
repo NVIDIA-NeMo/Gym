@@ -381,7 +381,7 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
 | `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
 | `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` keeps call metadata only. |
-| `row_media` | `str` | `inline` | Where rollout rows keep large `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
+| `row_media` | `str` | `inline` | Where rollout rows keep large image `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
 
 You can put the same settings in a YAML config instead:
 
@@ -473,7 +473,7 @@ With `reference`, `ng_trajectory.model_calls[].request` and the `turns[].questio
 captured calls are replaced by `payload_ref` (capture file, call index and model call id). A turn an agent
 publishes in its own trajectory keeps the question it sent. Restore them with
 `nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dir)`; a reference whose line is unreadable, or
-now holds another call, stays a reference. The rows depend on the capture:
+now holds another call, in every directory given stays a reference. The rows depend on the capture:
 
 - Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
   Rows written before a change name lines in the earlier directory; pass every directory to restore them.

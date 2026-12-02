@@ -102,6 +102,8 @@ def inspect_bundle(
         with (temporary / "evidence_results.jsonl").open("w") as handle:
             for line, record in json_rows(bundle):
                 # A row written with `row_media: reference` gets its images back from the run's blob directories.
+                # Each blob is checked against the SHA-256 the row names, so the rollouts file's hash in `sources`
+                # binds the media too: other or changed media fails here instead of reusing this report id.
                 record = restore_row_media(
                     record, capture_dirs=media_capture_dirs, rollouts_dir=bundle.parent, in_place=True
                 )

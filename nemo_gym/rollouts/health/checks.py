@@ -22,7 +22,8 @@ from nemo_gym.rollouts.health.types import (
     _AgentStep,
     _CallBindings,
 )
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+from nemo_gym.trajectory.row_media import row_media_stand_ins
+from nemo_gym.trajectory.trajectory_record import NG_TRAJECTORY_KEY, TrajectoryRecord
 
 
 CHECK_REGISTRY: tuple[CheckSpec, ...] = (
@@ -254,7 +255,9 @@ def _item_has_tool_call(item: Any) -> bool:
 
 
 def _canonical_trajectory(record: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    raw = record.get("ng_trajectory")
+    # Media a row references (row_media: reference) is compared by its digest, as inline media is by its URL: two
+    # different images are never the same conversation opening because both are null.
+    raw = row_media_stand_ins(record, (NG_TRAJECTORY_KEY,)).get(NG_TRAJECTORY_KEY)
     if raw is None:
         return None, None
     try:
@@ -296,7 +299,15 @@ def _agent_steps(trajectory: dict[str, Any]) -> list[_AgentStep]:
 
 
 class PayloadUnavailable(Exception):
-    """A check needs a request that the row only references (``payload_ref``), and no capture provides it."""
+    """A check needs a request that the row only references (``payload_ref``), and no capture provides it.
+
+    ``findings`` are what the check concluded without that request: a check that judges each model or turn on its
+    own keeps the findings of those it could judge, and only its coverage is incomplete.
+    """
+
+    def __init__(self, message: str, *, findings: Sequence[Finding] = ()) -> None:
+        super().__init__(message)
+        self.findings = list(findings)
 
 
 # For the record being evaluated: the opening (`_conversation_head`) of the request a ``payload_ref`` names, read
@@ -648,18 +659,30 @@ def _agent_turn_hollow(
     # captured calls, every empty turn is still flagged.
     incomplete = _trajectory_has_any_gap(trajectory, _INCOMPLETE_MODEL_CALL_GAPS)
     chains = _model_chains(_normalized_trajectory_calls(trajectory))
-    return [
-        Finding(
-            check="agent_turn_hollow",
-            subject=subject,
-            locator=step.locator,
-            detail={"reason": "agent turn has no message or tool calls"},
+    findings = []
+    unavailable: PayloadUnavailable | None = None
+    for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True):
+        if step.has_message or step.has_tool_calls:
+            continue
+        if not incomplete:
+            try:
+                if _turn_ended_on_context_overflow(turn, bindings, chains):
+                    continue
+            except PayloadUnavailable as error:
+                # This turn cannot be judged; the others still are.
+                unavailable = error
+                continue
+        findings.append(
+            Finding(
+                check="agent_turn_hollow",
+                subject=subject,
+                locator=step.locator,
+                detail={"reason": "agent turn has no message or tool calls"},
+            )
         )
-        for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True)
-        if not step.has_message
-        and not step.has_tool_calls
-        and (incomplete or not _turn_ended_on_context_overflow(turn, bindings, chains))
-    ]
+    if unavailable is not None:
+        raise PayloadUnavailable(str(unavailable), findings=findings) from unavailable
+    return findings
 
 
 def _turn_ended_on_context_overflow(
@@ -889,11 +912,17 @@ def _rollout_ended_on_failed_model_call(trajectory: dict[str, Any], subject: dic
     what makes its reward indistinguishable from a genuine zero. A last call
     the upstream rejected as a context-length overflow is not flagged once the
     model has answered earlier in the same conversation: that zero is the
-    model's own result.
+    model's own result. A model whose conversations cannot be compared is not
+    judged; the other models still are.
     """
     findings = []
+    unavailable: PayloadUnavailable | None = None
     for key, chain in _model_chains(_normalized_trajectory_calls(trajectory)).items():
-        if not _chain_ended_on_failure(chain):
+        try:
+            if not _chain_ended_on_failure(chain):
+                continue
+        except PayloadUnavailable as error:
+            unavailable = error
             continue
         ordered = sorted(chain, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))
         last = ordered[-1]
@@ -911,6 +940,8 @@ def _rollout_ended_on_failed_model_call(trajectory: dict[str, Any], subject: dic
                 },
             )
         )
+    if unavailable is not None:
+        raise PayloadUnavailable(str(unavailable), findings=findings) from unavailable
     return findings
 
 

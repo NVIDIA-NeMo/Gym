@@ -21,6 +21,7 @@ from nemo_gym.trajectory.row_media import (
     NG_ROW_MEDIA_KEY,
     RowMediaUnavailable,
     capture_media_location,
+    link_row_media,
     reference_row_media,
     restore_row_media,
     rollouts_media_location,
@@ -144,23 +145,99 @@ def test_a_data_url_held_as_text_stays_inline(tmp_path: Path, field: str) -> Non
     assert stats.references == 0 and row["ng_trajectory"]["tool_calls"][0][field] == SCREENSHOT
 
 
-@pytest.mark.parametrize("field", ["image_url", "url", "file_data", "uri"])
-def test_a_data_url_in_an_image_or_file_field_is_referenced(tmp_path: Path, field: str) -> None:
-    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": [{field: SCREENSHOT}]}]}}
+@pytest.mark.parametrize(
+    ("part", "place"),
+    [
+        pytest.param({"type": "input_image", "image_url": SCREENSHOT}, ["image_url"], id="responses-image"),
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": SCREENSHOT}}, ["image_url", "url"], id="chat-completions-image"
+        ),
+    ],
+)
+def test_a_data_url_in_an_image_field_is_referenced(tmp_path: Path, part: dict[str, Any], place: list[str]) -> None:
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": [part]}]}}
+    original = copy.deepcopy(row)
 
     stats = reference_row_media(row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"))
 
-    assert stats.references == 1 and row["ng_trajectory"]["tool_calls"][0]["output"][0][field] is None
+    assert stats.references == 1
+    assert row[NG_ROW_MEDIA_KEY]["blobs"][0][0] == ["ng_trajectory", "tool_calls", 0, "output", 0, *place]
+    assert restore_row_media(row, rollouts_dir=tmp_path) == original
+
+
+VIDEO = "data:video/mp4;base64," + base64.b64encode(b"\x00\x00\x00\x18ftypmp42" * 400).decode()
+FILE = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.7" * 4000).decode()
+# Data URLs whose fields must stay strings, so a row never references them.
+_STRING_ONLY_PARTS = [
+    pytest.param({"type": "input_file", "file_data": FILE, "filename": "report.pdf"}, id="responses-file"),
+    pytest.param({"type": "file", "file": {"file_data": FILE}}, id="chat-completions-file"),
+    pytest.param({"type": "input_video", "video_url": VIDEO}, id="video-url"),
+    pytest.param({"type": "input_video", "video_url": {"url": VIDEO}}, id="nested-video-url"),
+    pytest.param({"type": "input_video", "video": {"url": VIDEO}}, id="nested-video"),
+    pytest.param({"type": "video_url", "video_url": {"url": VIDEO}}, id="chat-completions-video"),
+    pytest.param({"uri": FILE}, id="uri"),
+]
+
+
+@pytest.mark.parametrize("part", _STRING_ONLY_PARTS)
+def test_file_and_video_data_urls_stay_inline(tmp_path: Path, part: dict[str, Any]) -> None:
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": [part]}]}}
+    original = copy.deepcopy(row)
+
+    stats = reference_row_media(row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"))
+
+    assert stats.references == 0 and row == original
+
+
+def _record_with_media(part: dict[str, Any]) -> dict[str, Any]:
+    """A valid evidence record whose invocation conversation holds ``part`` and, as a control, an image."""
+    record = evidence_record()
+    record["_ng_rollout_id"] = "0-0"
+    conversation = record["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation.append({"role": "user", "content": [part, *_image_output(SCREENSHOT)]})
+    return record
+
+
+# The parts a Responses conversation accepts: a file and each source form of a video.
+_CONVERSATION_PARTS = ("responses-file", "video-url", "nested-video-url", "nested-video")
+
+
+@pytest.mark.parametrize("part", [param for param in _STRING_ONLY_PARTS if param.id in _CONVERSATION_PARTS])
+async def test_the_exporter_projection_reads_rows_whose_files_and_videos_stay_inline(
+    tmp_path: Path, part: dict[str, Any]
+) -> None:
+    """The collector's upload spool and the post-run export project each referenced row through the trajectory's
+    typed schema, whose file and video fields must be strings."""
+    from nemo_gym.artifacts.exporters.base import BaseExporter
+    from nemo_gym.artifacts.run_artifacts import RunArtifacts
+    from nemo_gym.rollouts.rollout_collection import _reference_rollout_row_media
+
+    rollouts = tmp_path / "rollouts.jsonl"
+    record = _record_with_media(copy.deepcopy(part))
+    inline_view = _rollout_for_export(copy.deepcopy(record))
+
+    # The collector's own step, then the projection its upload spool writes.
+    await _reference_rollout_row_media(record, [], rollouts)
+    spooled = _rollout_for_export(record)
+    rollouts.write_bytes(orjson.dumps(record) + b"\n")
+    [exported] = BaseExporter._read_rollouts(RunArtifacts(rollouts))
+
+    content = record["ng_trajectory"]["invocations"][0]["conversation"][-1]["content"]
+    assert content[0] == part and content[1]["image_url"] is None
+    assert [path[-1] for path, _ in record[NG_ROW_MEDIA_KEY]["blobs"]] == ["image_url"]
+    assert spooled == exported == inline_view
 
 
 def test_the_threshold_can_be_raised(tmp_path: Path) -> None:
-    row = {"ng_trajectory": {"tool_calls": [{"output": SCREENSHOT}]}}
+    def row() -> dict[str, Any]:
+        return {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": _image_output(SCREENSHOT)}]}}
 
-    stats = reference_row_media(
-        row, rollouts_media_location(tmp_path / "r.jsonl", "1-0"), min_chars=len(SCREENSHOT) + 1
-    )
+    at, over = row(), row()
+    location = rollouts_media_location(tmp_path / "r.jsonl", "1-0")
 
-    assert stats.references == 0 and row["ng_trajectory"]["tool_calls"][0]["output"] == SCREENSHOT
+    assert reference_row_media(at, location, min_chars=len(SCREENSHOT)).references == 1
+    assert reference_row_media(over, location, min_chars=len(SCREENSHOT) + 1).references == 0
+    assert over == row()
 
 
 def test_a_row_without_large_data_urls_is_left_byte_identical(tmp_path: Path) -> None:
@@ -294,6 +371,73 @@ def test_a_failed_blob_write_leaves_the_row_inline(tmp_path: Path, monkeypatch: 
         reference_row_media(row, rollouts_media_location(tmp_path / "rollouts.jsonl", "3-0"))
 
     assert row == _row()
+
+
+def test_a_row_naming_blobs_that_are_already_there_still_syncs_their_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory fsync that failed after the rename leaves blobs whose names may not be durable; the next row that
+    names them must sync the directory first, and stays inline if it cannot."""
+    import nemo_gym.trajectory.row_media as row_media
+
+    location = rollouts_media_location(tmp_path / "rollouts.jsonl", "3-0")
+    synced: list[Path] = []
+
+    def failing_once(directory: Path) -> None:
+        synced.append(directory)
+        if len(synced) == 1:
+            raise OSError("fsync failed")
+
+    monkeypatch.setattr(row_media, "fsync_directory", failing_once)
+    first = _row()
+    with pytest.raises(OSError, match="fsync failed"):
+        reference_row_media(first, location)
+    assert first == _row() and len(_blobs(location.directory)) == 2
+
+    second = _row()
+    stats = reference_row_media(second, location)
+
+    assert (stats.written_blobs, stats.references) == (0, 5)
+    assert synced == [location.directory, location.directory]
+
+
+def test_a_copied_row_whose_blobs_are_already_linked_still_syncs_their_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule for a copy of a row in another directory: an earlier copy's directory fsync may have failed."""
+    import nemo_gym.trajectory.row_media as row_media
+
+    source_dir, destination_dir = tmp_path / "shard", tmp_path / "merged"
+    row = _row()
+    location = rollouts_media_location(source_dir / "rollouts.jsonl", "3-0")
+    reference_row_media(row, location)
+    synced: list[Path] = []
+
+    def failing_once(directory: Path) -> None:
+        synced.append(directory)
+        if len(synced) == 3:  # the destination's own directory, after its two parents
+            raise OSError("fsync failed")
+
+    monkeypatch.setattr(row_media, "fsync_directory", failing_once)
+    with pytest.raises(OSError, match="fsync failed"):
+        link_row_media(row, source_dir, destination_dir)
+    target = destination_dir / location.directory.relative_to(source_dir)
+    assert len(_blobs(target)) == 2
+
+    synced.clear()
+    assert link_row_media(row, source_dir, destination_dir) == 0
+    assert synced == [target]
+
+
+def test_a_changed_blob_is_refused(tmp_path: Path) -> None:
+    row = {"_ng_rollout_id": "1-0", "ng_trajectory": {"tool_calls": [{"output": _image_output(SCREENSHOT)}]}}
+    location = rollouts_media_location(tmp_path / "rollouts.jsonl", "1-0")
+    reference_row_media(row, location)
+    [blob] = _blobs(location.directory)
+    blob.write_text(OTHER)
+
+    with pytest.raises(RowMediaUnavailable, match="does not match its SHA-256"):
+        restore_row_media(row, rollouts_dir=tmp_path)
 
 
 def test_the_setting_is_read_from_the_global_config() -> None:
@@ -565,6 +709,35 @@ def test_a_conformance_bundle_restores_rows_that_keep_their_media_with_the_captu
     )
 
     assert summary["verdict"] == "fulfilled"
+
+
+@pytest.mark.parametrize("root", ["beside the rows", "capture dir from the saved config"])
+def test_a_conformance_report_never_shares_its_id_with_other_media(tmp_path: Path, root: str) -> None:
+    """The report id hashes the rollouts file, whose listing names each blob's SHA-256. Restoring checks every blob
+    against it, so unchanged inputs give the same report and changed media fails instead of reusing the id."""
+    run = tmp_path / "run"
+    run.mkdir()
+    capture_dir = tmp_path / "model-calls"
+    record = _conformance_record()
+    if root == "beside the rows":
+        location = rollouts_media_location(run / "rollouts.jsonl", "0-0")
+    else:
+        location = capture_media_location(capture_dir, "0-0")
+        (run / "rollouts_resolved_config.yaml").write_text(f"model_call_capture_dir: {capture_dir}\n")
+    reference_row_media(record, location)
+    bundle = run / "rollouts.jsonl"
+    bundle.write_bytes(orjson.dumps(record) + b"\n")
+
+    first, _ = conformance_cli.inspect_bundle(bundle, output=tmp_path / "out")
+    again, _ = conformance_cli.inspect_bundle(bundle, output=tmp_path / "out")
+    assert again == first
+
+    [blob] = _blobs(location.directory)
+    blob.write_text(OTHER)
+    with pytest.raises(RowMediaUnavailable, match="does not match its SHA-256"):
+        conformance_cli.inspect_bundle(bundle, output=tmp_path / "other")
+    assert conformance_cli.run_inspection(bundle=bundle, output=tmp_path / "other") == 2
+    assert list((tmp_path / "other").iterdir()) == []
 
 
 def test_the_exporter_view_drops_the_listing_when_it_keeps_no_reference(tmp_path: Path) -> None:

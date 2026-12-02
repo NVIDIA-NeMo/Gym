@@ -16,9 +16,10 @@
 
 A finished row can hold the same screenshot several times: in the agent's observation records, in the
 trajectory's invocation conversation and in its tool call outputs, and, with inline model-call payloads, in every
-later request. With ``row_media: reference`` the evidence keys of a row (``ROW_MEDIA_KEYS``) keep ``null`` where a
-data URL of at least ``BLOB_MIN_CHARS`` characters was, the URL is written once per rollout as a blob named by its
-SHA-256, and the row lists every replaced place under ``ng_row_media``, outside the payload:
+later request. With ``row_media: reference`` the evidence keys of a row (``ROW_MEDIA_KEYS``) keep ``null`` where an
+image field (``ROW_MEDIA_FIELDS``) held a data URL of at least ``BLOB_MIN_CHARS`` characters, the URL is written once
+per rollout as a blob named by its SHA-256, and the row lists every replaced place under ``ng_row_media``, outside
+the payload:
 
 .. code-block:: json
 
@@ -34,7 +35,9 @@ changed. :func:`restore_row_media` gives back the row exactly as it was before.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -71,9 +74,11 @@ ROLLOUTS_ROOT: RowMediaRoot = "rollouts_dir"
 # The evidence keys Gym attaches to a row. The harness output and the task input stay as the harness returned them:
 # verification recovery and training read them.
 ROW_MEDIA_KEYS = (NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY, "ng_model_call_capture", NG_VERIFIER_INVOCATIONS_KEY)
-# The fields whose data URLs are referenced: image and file fields, which readers accept as null. A data URL held as
-# text (a tool output or message that is a bare string) stays inline, since its field must stay a string.
-ROW_MEDIA_FIELDS = frozenset({"image_url", "url", "file_data", "uri"})
+# The image fields whose data URLs are referenced, as the keys that end their path: a Responses image or screenshot
+# keeps its URL in ``image_url``, a Chat Completions image part in ``image_url.url``. Their schemas accept null. Other
+# data URLs stay inline, since their fields must stay strings: a file's ``file_data``, a video's URL, and a URL held as
+# text (a tool output or message that is the URL itself).
+ROW_MEDIA_FIELDS = frozenset({("image_url",), ("image_url", "url")})
 # One name of a relative path: any file name a rollouts file can have (spaces, "@" and "+" included), but no
 # separator, and no leading dot, so "." and ".." can never step out of the root.
 _DIR_PART = re.compile(r"[^/\\\x00.][^/\\\x00]*")
@@ -185,7 +190,7 @@ def reference_row_media(
     blobs already present (another copy in this row, or the delta capture of the same rollout) are not written
     again. The row keeps ``null`` in each replaced place and lists it under ``ng_row_media``, after its other keys.
     A row that already references some media keeps those references and adds the new ones. Raises ``OSError``
-    when a blob cannot be written; the row is then unchanged.
+    when a blob cannot be written or its directory cannot be synced; the row is then unchanged.
     """
     existing = row_media_references(record)
     if existing is not None and (existing.root, existing.dir) != (location.root, location.dir):
@@ -196,7 +201,7 @@ def reference_row_media(
     for key in ROW_MEDIA_KEYS:
         if key in record:
             value = extract_data_urls(
-                record[key], [key], found, min_chars=min_chars, digests=digests, keys=ROW_MEDIA_FIELDS
+                record[key], [key], found, min_chars=min_chars, digests=digests, fields=ROW_MEDIA_FIELDS
             )
             if value is not record[key]:
                 replaced[key] = value
@@ -211,9 +216,9 @@ def reference_row_media(
         if write_blob(directory, digest, text):
             written += 1
             written_bytes += len(text)
-    if written:
-        # One directory fsync makes every new blob durable before the row names them.
-        fsync_directory(directory)
+    # One directory fsync makes every blob's name durable before the row names them, including blobs that were
+    # already there: their writer's fsync may have failed after the rename.
+    fsync_directory(directory)
     record.update(replaced)
     entries = [list(entry) for entry in existing.blobs] if existing is not None else []
     entries.extend([path, digest] for path, digest, _ in found)
@@ -245,9 +250,10 @@ def restore_row_media(
 
     ``capture_dirs`` are the run's ``model_call_capture_dir`` candidates and ``rollouts_dir`` the directory of the
     rollouts file (:func:`row_media_dirs` finds both from a rollouts file). Without ``in_place`` only the
-    containers on a restored path are copied, so the caller's row is unchanged. Each blob is read once and its text
-    shared by every place that names it. A row without ``ng_row_media`` is returned as it is. Raises
-    ``RowMediaUnavailable`` naming the blob and the directories searched when one cannot be read.
+    containers on a restored path are copied, so the caller's row is unchanged. Each blob is read once, checked
+    against its SHA-256, and its text shared by every place that names it, so the restored row is fixed by the row's
+    own bytes. A row without ``ng_row_media`` is returned as it is. Raises ``RowMediaUnavailable`` naming the blob
+    and the directories searched when one cannot be read or does not match its digest.
     """
     references = row_media_references(record)
     if references is None:
@@ -264,13 +270,18 @@ def restore_row_media(
         text = texts.get(digest)
         if text is None:
             for directory in candidates:
+                blob = directory / digest
                 try:
-                    text = (directory / digest).read_bytes().decode("utf-8")
-                    break
+                    data = blob.read_bytes()
                 except FileNotFoundError:
                     continue
-                except (OSError, UnicodeDecodeError) as error:
-                    raise RowMediaUnavailable(f"row media blob {directory / digest} is unreadable: {error}") from error
+                except OSError as error:
+                    raise RowMediaUnavailable(f"row media blob {blob} is unreadable: {error}") from error
+                # Bytes that match the digest are the UTF-8 text that was hashed.
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise RowMediaUnavailable(f"row media blob {blob} is unreadable: it does not match its SHA-256")
+                text = data.decode("utf-8")
+                break
             if text is None:
                 searched = ", ".join(str(directory) for directory in candidates) or "no directory"
                 raise RowMediaUnavailable(
@@ -360,6 +371,80 @@ def require_inline_media(record: Any, *, reader: str, prefixes: Iterable[str] = 
             f"{reader} needs images inline, but this row stores {len(paths)} by reference (row_media: reference), "
             f"for example at {paths[0]!r}. Restore them first with nemo_gym.trajectory.restore_row_media."
         )
+
+
+def row_media_stand_ins(record: dict[str, Any], prefixes: Iterable[str] = ROW_MEDIA_KEYS) -> dict[str, Any]:
+    """The row with ``sha256:<digest>`` in each referenced place under ``prefixes`` instead of null, reading no blob.
+
+    For readers that compare media but never read it, such as the rollout health checks: two different images stay
+    different and two copies of one image stay equal, as they are with the media inline. Only the containers on a
+    replaced path are copied, so the caller's row is unchanged. A row without a valid ``ng_row_media`` is returned as
+    it is, and an entry that names no placeholder is skipped.
+    """
+    try:
+        references = row_media_references(record)
+    except RowMediaUnavailable:
+        return record
+    keys = set(prefixes)
+    entries = [(path, digest) for path, digest in references.blobs if path[0] in keys] if references else []
+    view = dict(record) if entries else record
+    copied = {id(view)}
+    for path, digest in entries:
+        if not _is_placeholder(view, path):
+            continue
+        target: Any = view
+        for step in path[:-1]:
+            child = target[step]
+            if id(child) not in copied:
+                child = child.copy()
+                target[step] = child
+                copied.add(id(child))
+            target = child
+        target[path[-1]] = f"sha256:{digest}"
+    return view
+
+
+def link_row_media(record: Any, source_dir: Path, destination_dir: Path) -> int:
+    """Make the blobs a row keeps beside its rollouts file available beside a copy of the row in ``destination_dir``.
+
+    A row with ``root: rollouts_dir`` names its blob directory relative to the directory of the rollouts file it is
+    in. A step that writes such a row unchanged into a rollouts file in another directory (merging shards, seeding a
+    recovery's output) calls this first: each blob is hard-linked, or copied where a link cannot be made, to the same
+    relative place under ``destination_dir``, durably, so the copy restores without its images being read into the
+    row. Returns how many blobs were added. A row with inline media or media in the capture dir, or one copied within
+    its own directory, needs nothing. A blob missing at the source is skipped with a warning: the copy is then as
+    restorable as the row it copies.
+    """
+    references = row_media_references(record)
+    if references is None or references.root != ROLLOUTS_ROOT:
+        return 0
+    source, target = Path(source_dir) / references.dir, Path(destination_dir) / references.dir
+    if source.resolve() == target.resolve():
+        return 0
+    added = 0
+    for digest in dict.fromkeys(digest for _, digest in references.blobs):
+        if (target / digest).exists():
+            continue
+        if not target.is_dir():
+            # The row's first blob here: create its directory durably, as ``write_blob`` does.
+            target.mkdir(parents=True, exist_ok=True)
+            fsync_directory(target.parent.parent)
+            fsync_directory(target.parent)
+        try:
+            os.link(source / digest, target / digest)
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            logger.warning("Row media blob %s is missing; its copy in %s cannot restore it", source / digest, target)
+            continue
+        except OSError:
+            # Another file system, or one without hard links: write a copy, atomically.
+            write_blob(target, digest, (source / digest).read_bytes().decode("utf-8"))
+        added += 1
+    if target.is_dir():
+        # Also when every blob was already there: an earlier copy's directory fsync may have failed after the link.
+        fsync_directory(target)
+    return added
 
 
 def row_media_dirs(rollouts_fpath: Path) -> tuple[list[Path], Path]:
