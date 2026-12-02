@@ -218,7 +218,9 @@ class SSHConnection(Connection):
         # and the two stores stop being byte-identical.
         payload = content.removesuffix("\n")
         umask = "umask 077\n" if private else ""
-        script = f"{umask}cat > {shlex.quote(str(remote))} <<'GYM_EOF'\n{payload}\nGYM_EOF\n"
+        # With a chmod after it, the write's own status must stop the script: a short write would otherwise succeed.
+        stop = " || exit $?" if readable else ""
+        script = f"{umask}cat > {shlex.quote(str(remote))} <<'GYM_EOF'{stop}\n{payload}\nGYM_EOF\n"
         if readable:
             # The remote shell's umask may be 077; other readers of the run need this file.
             script += f"chmod 644 {shlex.quote(str(remote))}\n"

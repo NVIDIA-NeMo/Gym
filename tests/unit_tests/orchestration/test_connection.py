@@ -169,6 +169,21 @@ def test_ssh_connection_writes_a_readable_file_under_a_private_umask(monkeypatch
     assert target.read_text() == '{"a": 1}\n'
 
 
+def test_ssh_connection_reports_a_short_readable_write_even_when_chmod_succeeds(monkeypatch: MonkeyPatch, tmp_path):
+    # A file-size limit makes `cat` fail partway; the chmod after it still succeeds, so only the write's own
+    # status can report the failure.
+    target = tmp_path / "gym-job.json"
+    real_checked = connection_module._checked
+
+    def limited(cmd, *, input=None, context="", timeout_s=None):
+        return real_checked(["bash", "-c", "ulimit -f 1; exec bash -s"], input=input, context=context)
+
+    monkeypatch.setattr(connection_module, "_checked", limited)
+
+    with pytest.raises(RuntimeError, match="writing"):
+        SSHConnection("login-01").write_text(target, '{"pad": "' + "x" * 4096 + '"}\n', readable=True)
+
+
 _SSH_BOUND_ENV = (
     SSH_CONNECT_TIMEOUT_ENV,
     SSH_SERVER_ALIVE_INTERVAL_ENV,
