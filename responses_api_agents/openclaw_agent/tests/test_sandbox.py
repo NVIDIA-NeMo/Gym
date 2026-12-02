@@ -33,10 +33,13 @@ from nemo_gym.agents import (
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     EpisodeId,
+    FailureHeader,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NgFailureEvent,
+    RequestFailureLog,
     TaskId,
+    rebuild_failure,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import SandboxExecResult
@@ -47,6 +50,7 @@ from responses_api_agents.openclaw_agent.app import (
     _runtime_matches,
     _unique_usage_messages,
 )
+from responses_api_agents.openclaw_agent.sandbox_runtime import ExecToolUnavailableError
 
 
 def seed(*, session_id: str | None = None) -> AgentSeedSessionRequest:
@@ -958,10 +962,22 @@ async def test_image_that_cannot_load_the_exec_helper_is_refused_at_seed(setup):
         SimpleNamespace(return_code=0, error_type=None),
     ]
     request = Request({"type": "http", "session": {}})
-    with pytest.raises(HTTPException) as raised:
-        await agent.seed_agent_session(request, seed())
+    with RequestFailureLog.capture() as log:
+        with pytest.raises(HTTPException) as raised:
+            await agent.seed_agent_session(request, seed())
     assert raised.value.status_code == 422
     assert "glibc 2.33" in raised.value.detail
+    # The refusal names its kind: the harness failure it is raised from travels in the reply's failure report.
+    (failure,) = log.report.events.values()
+    assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
+        "harness",
+        "agent_runtime_unsupported",
+        "seed",
+        "openclaw.setup",
+    )
+    assert raised.value.__cause__.event_id == failure.event_id
+    # The reply's own header selects it, whether or not a middleware adds the request's observations.
+    assert FailureHeader.decode(raised.value.headers).failure_id == failure.event_id
     assert all(record.state is None for record in agent._session_records.values())
     sandbox.disconnect.assert_awaited_once()
 
@@ -1521,7 +1537,8 @@ async def test_caller_id_seed_retries_share_one_session_without_cookies(setup):
     first, second = await asyncio.gather(*(agent.seed_agent_session(request, body) for request in requests))
     assert first.agent_session_id == second.agent_session_id == body.agent_session_id
     assert len(agent._session_records) == 1
-    assert sandbox.exec.await_count == 2  # One path check and one installation.
+    # One path check, one installation and one read of the task's context file.
+    assert sandbox.exec.await_count == 3
     assert requests[0].session == requests[1].session
     await agent.close_agent_session(
         Request({"type": "http", "session": {}}),
@@ -1916,14 +1933,20 @@ def owned_seed_with_search_grant() -> dict:
     return body
 
 
-def seed_owned(agent, sandbox, body: dict):
-    """Seed an agent-owned session; return the spec it started the sandbox with and the seed response."""
+def seed_owned(agent, sandbox, body: dict, *, failure_reports: bool = False):
+    """Seed an agent-owned session; return the spec it started the sandbox with and the seed response.
+
+    ``failure_reports`` adds the server's failure middleware, so the reply carries its failure report header.
+    """
     sandbox.start = AsyncMock()
     module = "responses_api_agents.openclaw_agent.app"
+    webserver = agent.setup_webserver()
+    if failure_reports:
+        agent.setup_exception_middleware(webserver)
     with (
         patch(f"{module}.AsyncSandbox", return_value=sandbox),
         patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-        TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client,
+        TestClient(webserver, raise_server_exceptions=False) as client,
     ):
         created = client.post("/v1/agent_sessions", json=body)
     return (sandbox.start.await_args.args[0] if sandbox.start.await_args else None), created
@@ -2211,8 +2234,18 @@ _HELPER_UNAVAILABLE = (
         # and an image whose glibc cannot load the exec tool's process helper, refuse the seed.
         (None, (0, "2026.6.11\n24.22.3\n>=26.1.0", ""), 422),
         (None, (4, "2026.6.11\n24.22.3\n>=22.19.0", _HELPER_UNAVAILABLE), 422),
+        # The installer in the sandbox found that the helper does not load with the newer glibc either: the same
+        # refusal, not a failed installation that another attempt might pass.
+        (ExecToolUnavailableError(_HELPER_UNAVAILABLE), None, 422),
     ],
-    ids=["published", "failed", "unsupported_platform", "unsupported_engine", "exec_helper_unavailable"],
+    ids=[
+        "published",
+        "failed",
+        "unsupported_platform",
+        "unsupported_engine",
+        "exec_helper_unavailable",
+        "exec_helper_unavailable_at_install",
+    ],
 )
 def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_sandbox(setup, failure, probe, status):
     agent, sandbox = setup
@@ -2232,7 +2265,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
     with patch(
         "responses_api_agents.openclaw_agent.app.upload_openclaw_runtime", AsyncMock(side_effect=failure)
     ) as upload:
-        _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+        _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant(), failure_reports=True)
 
     upload.assert_awaited_once_with(
         sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600
@@ -2255,8 +2288,21 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         assert not any("/openclaw.mjs --version >/dev/null" in command for command in commands)
     if status != 200:
         sandbox.stop.assert_awaited_once()
-    if probe is not None and probe[0] == 4:
+    reported = FailureHeader.decode(created.headers)
+    kinds = [event.failure_kind for event in reported.events.values()] if reported is not None else []
+    if isinstance(failure, ExecToolUnavailableError) or (probe is not None and probe[0] == 4):
         assert "cannot run its exec tool in this image" in created.json()["detail"]
+        assert kinds == ["agent_runtime_unsupported"]
+        (event,) = reported.events.values()
+        assert (event.boundary, event.stage, event.operation) == ("harness", "seed", "openclaw.setup")
+        # The report selects that event as the cause of the 422, so the caller's client rebuilds it and an
+        # environment server links its own failure to it.
+        assert reported.failure_id == event.event_id
+        rebuilt = rebuild_failure(reported)
+        assert (rebuilt.event_id, rebuilt.failure_kind) == (event.event_id, "agent_runtime_unsupported")
+    else:
+        # Another refusal, such as a Node.js outside the release's range, names no harness kind.
+        assert "agent_runtime_unsupported" not in kinds
 
 
 def test_runtime_is_installed_inside_the_sandbox_unless_upload_is_configured(setup):
