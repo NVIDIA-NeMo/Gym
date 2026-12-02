@@ -146,9 +146,8 @@ fetch on every endpoint before calling it, so long ones need more steps:
 
 `--agent-type` adds the named agent's config to the run. A template that leaves its resources server unset is
 composed in place of `officeenv_simple_agent`, and `allowed_agents` refuses any other such template before anything
-starts. The simple agent stays on the step loop. The compaction agent (`simple_agent_with_compaction`) keeps no agent
-session, so composition relays it through a `legacy_agent` server to its own `/run`, which runs its own loop and takes
-flat rows, not the taskset's episodes. A session harness such as `hermes_agent` resolves as its own environment
+starts. The simple agent stays on the step loop. `simple_agent_with_compaction` uses the legacy relay and cannot borrow this recipe's sandbox.
+Compose Simple Agent with a lending provider that enforces `model_and_tools`. A session harness such as `hermes_agent` resolves as its own environment
 server, and these rows still run on `officeenv_simple_agent`. The step loop checks its agent at startup, so an
 `agent_server` set directly to an agent that cannot take one step per activation stops the server.
 

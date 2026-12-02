@@ -26,14 +26,8 @@ officeenv_resources_server:
       # The environment server below ends an episode at the step that ends its task, so the calls that step makes
       # after the one that ended it are refused rather than run.
       close_tools_on_task_end: true
-      # `--agent-type` adds the named agent's config. A template that leaves its resources server unset is composed in
-      # place of officeenv_simple_agent, and this list refuses any other such template before anything starts. The
-      # simple agent stays on the step loop. The compaction agent keeps no agent session, so composition relays it
-      # through a legacy_agent server to its own /run, which runs its own loop and takes flat rows. A session harness
-      # such as hermes_agent resolves as its own environment server, and these rows still run on
-      # officeenv_simple_agent. An agent_server set directly to another agent is refused by the step loop's check at
-      # startup.
-      allowed_agents: [simple_agent, simple_agent_with_compaction]
+      # The session agent borrows the attempt sandbox and advances one step per activation.
+      allowed_agents: [simple_agent]
 officeenv_simple_agent:
   responses_api_agents:
     simple_agent:

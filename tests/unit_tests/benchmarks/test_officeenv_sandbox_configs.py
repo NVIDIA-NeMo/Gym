@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The OfficeEnv sandbox server's harness configs and its sandboxless arm, resolved with a model config: each names its
+"""The OfficeEnv sandbox server's harness configs and its Simple Agent arm, resolved with a model config: each names its
 instances after itself, so several compose in one run without overriding each other. Resolving them needs no
 OfficeEnv, which the server's own tests do."""
 
@@ -38,7 +38,7 @@ HARNESSES = {
 }
 # The generic instances the harness configs inherit from, which no resolved config keeps under their own names
 GENERIC = {"single_agent_turn_legacy", *(agent_type for _, agent_type, _, _ in HARNESSES.values())}
-# The OfficeEnv server's instances (resources_servers/officeenv/configs/officeenv.yaml), and the sandboxless copies
+# The OfficeEnv server's instances (resources_servers/officeenv/configs/officeenv.yaml), and their copies in the Simple Agent preset
 OFFICEENV = ("officeenv_resources_server", "officeenv_simple_agent", "officeenv_environment_server")
 SANDBOXLESS = (
     "officeenv_sandboxless_resources_server",
@@ -222,7 +222,7 @@ def test_under_an_explicit_default_host_only_the_servers_a_sandbox_calls_take_th
 
     for resources, agent, environment in (OFFICEENV, SANDBOXLESS):
         assert {resources, agent, environment} <= set(started)
-        assert resolved[resources]["resources_servers"]["officeenv"]["host"] == "127.0.0.1"
+        assert resolved[resources]["resources_servers"]["officeenv"]["host"] == node
         assert resolved[agent]["responses_api_agents"]["simple_agent"]["host"] == "127.0.0.1"
         assert resolved[environment]["environment_servers"]["single_agent_turn_legacy"]["host"] == "127.0.0.1"
 
@@ -250,7 +250,7 @@ def without(settings: dict, *keys: str) -> dict:
 
 
 @pytest.mark.parametrize("harnesses", [(), ("pi", "codex")], ids=["alone", "beside Pi and Codex"])
-def test_the_sandboxless_arm_copies_the_officeenv_servers_instances(harnesses: tuple[str, ...]) -> None:
+def test_the_simple_agent_copy_targets_its_own_servers(harnesses: tuple[str, ...]) -> None:
     paths = [f"{CONFIGS}/officeenv_sandboxless.yaml", *(harness_config(harness) for harness in harnesses)]
     started, config, resolved = resolve(*paths, *([DOCKER] if harnesses else []))
     resources, agent, environment = OFFICEENV
@@ -277,7 +277,10 @@ def test_the_sandboxless_arm_copies_the_officeenv_servers_instances(harnesses: t
     copied = resolved[copied_environment]["environment_servers"]
     assert list(copied) == list(main_environment)  # the server type the OfficeEnv server's environment server runs
     (server_type,) = main_environment
-    references = ("resources_server", "agent_server")
+    main_sandbox = main_environment[server_type]["sandbox_config"]
+    assert main_sandbox["tool_servers"] == [resources]
+    assert copied[server_type]["sandbox_config"] == {**main_sandbox, "tool_servers": [copied_resources]}
+    references = ("resources_server", "agent_server", "sandbox_config")
     assert without(copied[server_type], *references) == without(main_environment[server_type], *references)
     assert copied[server_type]["resources_server"] == {"type": "resources_servers", "name": copied_resources}
     assert copied[server_type]["agent_server"] == {"type": "responses_api_agents", "name": copied_agent}

@@ -27,6 +27,9 @@ from nemo_gym.sandbox import (
 )
 
 
+DOCKER_PROBE_IMAGE = "node:22-bookworm"
+
+
 def docker_bridge_host() -> str:
     """The Linux bridge address reachable by the probe container and its model server."""
     return subprocess.check_output(
@@ -36,7 +39,7 @@ def docker_bridge_host() -> str:
     ).strip()
 
 
-def docker_sandbox_spec(directory: Path, *, image: str = "node:22-bookworm") -> dict:
+def docker_sandbox_spec(directory: Path, *, image: str = DOCKER_PROBE_IMAGE) -> dict:
     """Only expose the disposable marker directory. The runner owns the evidence and model logs."""
     markers = directory / "markers"
     return {
