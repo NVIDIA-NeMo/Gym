@@ -3646,7 +3646,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 # none on the exported message: the endpoint check reads both.
                 model_errors=(native_result.get("error"), opencode_error_event_error(state.activation_log)),
                 # Required tools or a stable date never confirmed are a setup failure whatever else ended the run.
-                setup_failed=mcp_failed or bool(mcp_unconfirmed) or date_unconfirmed,
+                mcp_failed=mcp_failed or bool(mcp_unconfirmed),
+                date_unconfirmed=date_unconfirmed,
                 answered=model_called,
             )
             if graded_error is not None:
@@ -3782,15 +3783,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         *,
         result: Optional[dict[str, Any]],
         model_errors: tuple[object, ...],
-        setup_failed: bool,
+        mcp_failed: bool,
+        date_unconfirmed: bool,
         answered: bool,
     ) -> Optional[str]:
         """Describe a failed OpenCode run that Resources can still grade, or return None.
 
         The supervisor's confirmed cleanup means OpenCode ended. A setup failure (the runner did not start
-        OpenCode, ``setup_failed``: required Gym MCP tools did not connect or were never confirmed, or the stable
-        system prompt date was never confirmed, or OpenCode ended before any model step ran, ``answered``, short
-        of its time limit), a transient model-endpoint failure in any of ``model_errors`` (the last assistant
+        OpenCode, required Gym MCP tools did not connect or were never confirmed, the stable system prompt date
+        was never confirmed (``date_unconfirmed``), or OpenCode ended before any model step ran, ``answered``,
+        short of its time limit), a transient model-endpoint failure in any of ``model_errors`` (the last assistant
         message's error and the first error event on stdout), or a sandbox that no longer runs or answers keeps
         the run an execution error, so the episode is retried rather than graded.
         """
@@ -3799,7 +3801,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return_code = result["return_code"]
         detail = f"exit {return_code}: {error}"
         if (
-            setup_failed
+            mcp_failed
+            or date_unconfirmed
             or (not answered and not result["timed_out"])
             or return_code == HARNESS_RUNNER_FAILED
             or return_code in HARNESS_COMMAND_NOT_STARTED
