@@ -14,11 +14,13 @@ The following are example commands for running this resources server, along with
 gym env start \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     +math_with_judge.resources_servers.math_with_judge.judge_model_server.name=policy_model
 ```
 
-The Math-Verify check runs in a fresh sandbox with no network that the Environment Server starts for each
-`/verify`, so a run also needs a sandbox provider config named `sandbox` that applies `no_network`, such as
+The tool-free Simple Agent and LangGraph math pairings call the model directly. Their Environment Server
+uses `verifier_sandbox` to start a fresh, network-disabled group just before grading and release it afterward.
+The Resources Server runs the Math-Verify check in that group. Select a provider named `sandbox` that can apply `no_network`, such as
 `nemo_gym/sandbox/providers/docker/configs/docker.yaml` or an OpenSandbox one. Enroot cannot apply `no_network`, so it
 is unsupported.
 

@@ -1719,6 +1719,9 @@ class TestAgentSelector:
         assert list(environment) == ["single_agent_turn_legacy"]
         assert environment.single_agent_turn_legacy.agent_server.name == new_name
         assert environment.single_agent_turn_legacy.resources_tool_transports == []
+        assert environment.single_agent_turn_legacy.verifier_sandbox.provider == "sandbox"
+        assert environment.single_agent_turn_legacy.get("sandbox_config") is None
+        assert environment.single_agent_turn_legacy.get("sandbox_provider") is None
         assert resolved.agent_map[old_name] == new_name
         assert "_selected_agent_config" not in resolved
         assert (

@@ -24,9 +24,9 @@ apex_shortlist_math_with_judge_simple_agent: null
 
 # Keep the benchmark's routing name and its single_agent_turn_legacy server, with this harness as the agent.
 math_with_judge_environment_server: null
-# math_with_judge's verifier_mode is separate, which needs sandbox_provider and sandbox_config here. They are not
-# set yet: the group this server would lend the agent starts from math_with_judge's verifier image and the
-# pairing's network rule, not this harness's offline science sandbox, so every attempt is refused at seed.
+# This harness owns an offline science sandbox and cannot use the model-only verifier_sandbox pairing.
+# Without an independent grader placement this pairing fails at seed. The math Resources seed's image
+# would also replace the science image if the Environment Server lent its ordinary attempt group here.
 apex_shortlist_math_with_judge_environment_server:
   _delete_key: _inherit_from
   environment_servers:
