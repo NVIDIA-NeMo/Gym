@@ -5775,7 +5775,7 @@ class TestVerifierNetwork:
         (spec,) = specs
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
-        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        assert server._sandbox_spec(task, "/app").provider_options == {"network_policy": PUBLIC_NETWORK}
         assert verifier.stopped and agent.stopped
 
     async def test_allowlist_hosts_become_allow_rules_in_order_without_repeats(self, tmp_path, monkeypatch):
