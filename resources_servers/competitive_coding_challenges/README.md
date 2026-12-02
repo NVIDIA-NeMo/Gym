@@ -1,9 +1,11 @@
 # Description
 
 Competitive coding resources server. It grades C++ submissions (and text answers for SIMULATION problems) against
-each problem's tests. Every submission compiles and runs in a fresh sandbox from a Gym
-[sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox); nothing the model wrote runs on
-the server's host, and there is no fallback that would.
+each problem's tests. Every submission compiles and runs in a sandbox with no network, from a Gym
+[sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox): in the shipped pairing, the
+verifier sandbox that the Environment Server starts for the episode and lends to `/verify`; when nothing is lent,
+such as during `gym eval reverify`, a fresh sandbox of the server's own. Nothing the model wrote runs on the server's
+host, and there is no fallback that would.
 
 ## Training config
 
@@ -41,7 +43,8 @@ and optionally can set to following:
 - `export CCC_LOG_JSONL_PATH=` set path to view generations and runtime/compilation information (ex: stderr, stdout)
 - `test_batch_size` tests of one submission that run in parallel in its sandbox; it may not exceed
   `sandbox_config.resources.cpu`
-- `num_parallel_requests` number of submissions graded in parallel, which is also the number of concurrent sandboxes
+- `num_parallel_requests` number of submissions graded in parallel, in lent verifier sandboxes and in the server's
+  own (see [Sandbox](#sandbox) for how it pairs with the Environment Server's `max_concurrent_episodes`)
 - `time_scale` timeout limit factor, multiply's each problem's inherent time limit
 - `num_workers` uvicorn worker processes; each one loads the full metadata (about 27 GB for the full test set) at startup, so size memory for all of them
 - `grade_all_subtasks` (default `false`) grade every subtask of the row's problem, not only the row's own,
@@ -58,13 +61,23 @@ One can also override via the config, ex: `++env.nemo_gym.competitive_coding_cha
 
 ## Sandbox
 
-Each verification runs in a fresh sandbox from any
-[sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox), which is stopped
-when the verification ends. The server uploads `ccc_eval.py` and `sandbox/sandbox_runner.py`; inside
-the sandbox the evaluator runs each shell command the way the NeMo Skills sandbox does (`/bin/bash`
-in a new session, 50 GiB `RLIMIT_AS`/`RLIMIT_DATA`, output cut at 1000 characters), so scores stay
-comparable with baselines scored there. The per-test time and memory limits still come from each
-problem's `run.sh`. The server does not start without a known provider and an image.
+Each verification runs in a sandbox with no network, started from the image built from `sandbox/Dockerfile`:
+
+- **In the shipped pairing**, `competitive_coding_challenges_environment_server` (and the IOI benchmarks' pairings,
+  which inherit it), the Environment Server starts one verifier sandbox per episode just before grading, from the
+  image and working directory this server declares, and lends it to `/verify`. Its CPUs and memory are the pairing's
+  `verifier_sandbox.resources`, the same as `sandbox_config.resources`. The server uploads the files into a new
+  directory in it and leaves it running; the Environment Server stops it. Runners in one verifier sandbox take a lock
+  file first, so a `/verify` that is sent again never runs its tests beside the first one's.
+- **When nothing is lent**, for example during `gym eval reverify` or a direct `/verify`, the server starts a fresh
+  sandbox of its own per verification from `sandbox_provider` and `sandbox_config`, and stops it when the
+  verification ends.
+
+Either way the server uploads `ccc_eval.py` and `sandbox/sandbox_runner.py`; inside the sandbox the evaluator runs
+each shell command the way the NeMo Skills sandbox does (`/bin/bash` in a new session, 50 GiB
+`RLIMIT_AS`/`RLIMIT_DATA`, output cut at 1000 characters), so scores stay comparable with baselines scored there.
+The per-test time and memory limits still come from each problem's `run.sh`. The server does not start without a
+known provider and an image.
 
 Where each part runs:
 
@@ -95,8 +108,12 @@ Where each part runs:
    not its total size (full RL problem sets exceed 100 GB).
 
    Make `<problem_dir>` available read-only at `sandbox_config.problem_data_dir` (default
-   `/data/ccc`): a volume mount (`sandbox_config.provider_options.volumes`; for Docker,
-   `["<problem_dir>:/data/ccc:ro"]`) or a layer of the image. For large sets, put `<problem_dir>` in
+   `/data/ccc`): a volume mount or a layer of the image. A mount goes in two places, as in the
+   examples below: `sandbox_config.provider_options.volumes` for the server's own sandboxes, and
+   the pairing's `verifier_sandbox.provider_options.volumes` for the verifier sandbox it lends
+   (for Docker, `["<problem_dir>:/data/ccc:ro"]` in both). A verifier sandbox without the data
+   masks every row as `verifier_error`, with `Metadata file ... does not exist` in
+   `failure_reason`. For large sets, put `<problem_dir>` in
    object storage the provider can mount, as in the example below. If the provider mounts shared
    storage into every sandbox by default, turn that off, so submissions cannot browse other data
    for answers. The server still loads `test_file` itself to compute rewards and metrics, so re-run
@@ -112,12 +129,6 @@ Where each part runs:
    config_paths:
      - nemo_gym/sandbox/providers/docker/configs/docker.yaml
 
-   sandbox:
-     docker:
-       create:
-         # Submissions need no network. Docker ignores the server's OpenSandbox network_policy.
-         network: none
-
    competitive_coding_challenges_resources_server:
      resources_servers:
        competitive_coding_challenges:
@@ -125,7 +136,17 @@ Where each part runs:
            provider_options:
              volumes:
                - <problem_dir>:/data/ccc:ro
+
+   competitive_coding_challenges_environment_server:
+     environment_servers:
+       single_agent_turn_legacy:
+         verifier_sandbox:
+           provider_options:
+             volumes:
+               - <problem_dir>:/data/ccc:ro
    ```
+
+   Both sandboxes run with `--network none`; the default Docker provider config allows that.
 
    This example is for NVIDIA's OpenSandbox cells on AWS, with the problem data in their shared S3
    bucket:
@@ -158,19 +179,49 @@ Where each part runs:
                    path: /mnt/s3/data/<prefix holding problem_dir>
                  mountPath: /data/ccc
                  readOnly: true
+
+   competitive_coding_challenges_environment_server:
+     environment_servers:
+       single_agent_turn_legacy:
+         verifier_sandbox:
+           metadata:
+             nemo.nvidia.com/sys-resource: "true"
+             nemo.nvidia.com/s3-hostpath: "false"
+           provider_options:
+             volumes:
+               - name: ccc-data
+                 host:
+                   path: /mnt/s3/data/<prefix holding problem_dir>
+                 mountPath: /data/ccc
+                 readOnly: true
    ```
 
    Keys left out keep the server's defaults, such as `resources` (8 CPUs, 16 GiB),
-   `test_batch_size` (4) and the deny-all `network_policy`.
+   `test_batch_size` (4) and the deny-all `network_policy`. The verifier sandbox takes its image
+   from `sandbox_config.image`, and its `resources` from the pairing, which match the server's.
 
-   `num_parallel_requests` caps concurrent sandboxes, so size it to what the provider can run at
-   once. Time limits are wall-clock, so `test_batch_size` may not exceed
-   `sandbox_config.resources.cpu` (8 by default); Communication tasks run a manager and the
-   submission per test, so about half the CPUs keeps them from competing. The default
-   `sandbox_config.provider_options.network_policy` denies all egress on OpenSandbox and E2B.
-   The verifier applies the provider's `no_network` rule. Docker accepts its default network configuration or
-   `network: none`; E2B denies outbound traffic. On OpenSandbox, use an enforcing router and set
-   `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused.
+   Time limits are wall-clock, so `test_batch_size` may not exceed `sandbox_config.resources.cpu`
+   (8 by default); Communication tasks run a manager and the submission per test, so about half the
+   CPUs keeps them from competing. The runner checks the CPUs of the sandbox it runs in, which for a
+   lent verifier sandbox come from the pairing's `verifier_sandbox.resources`: with fewer than
+   `test_batch_size`, it does not grade, and the row is masked as `verifier_error`.
+
+   **Concurrency.** `num_parallel_requests` (16) caps the grades each server worker runs at once,
+   in lent verifier sandboxes and in its own. The shipped pairing admits at most 16 episodes at
+   once per Environment Server worker (`max_concurrent_episodes`), and the rest wait at admission
+   for up to 6 hours: each admitted episode holds a verifier sandbox until its grade gets a slot, so
+   this keeps the verifier sandboxes at 16, each with 8 CPUs and 16 GiB. The cap covers the whole
+   episode, model generation included, so long generations, such as IOI's, run 16 at a time per
+   worker. To run more at once, raise `max_concurrent_episodes` and `num_parallel_requests`
+   together, and make sure the provider can run that many sandboxes of `sandbox_config.resources`.
+   Docker's CPU limit is a cap, not a reservation, so on one Docker host keep `num_parallel_requests`
+   times `test_batch_size` within the host's CPUs.
+
+   **Network.** Both the server's own sandboxes and the lent verifier sandbox start with no network.
+   Docker (with its default network settings or `network: none`), E2B, and OpenSandbox with a router
+   that enforces egress (`sandbox.opensandbox.networking.enforces_network_policy: true`) can do this.
+   Enroot, Apptainer, bwrap and `local` cannot: the server refuses them at startup, and the
+   Environment Server refuses the verifier sandbox when an episode starts.
 
    The sandbox must let `run.sh` raise the stack limit (`ulimit -s unlimited`): its hard
    `RLIMIT_STACK` must be unlimited, or the process needs `CAP_SYS_RESOURCE`. Otherwise
@@ -178,14 +229,16 @@ Where each part runs:
    OpenSandbox cells, the `nemo.nvidia.com/sys-resource` metadata above grants the capability.
 
 A failure of the sandbox itself, not of the submission, returns `mask_sample: true` with
-`failure_kind` set to `provider_unavailable` (the sandbox could not start) or `verifier_error` (the
-runner failed or produced no valid result), and `failure_reason` holding the details. Gym's
-aggregate metrics leave masked samples out; whether training skips them is up to the trainer.
+`failure_kind` set to `provider_unavailable` (the sandbox could not start or be borrowed) or
+`verifier_error` (the runner failed or produced no valid result), and `failure_reason` holding the
+details. Gym's aggregate metrics leave masked samples out of every score, and count them as
+`masked/<failure_kind>_count` next to `coverage/masked_rollouts`; whether training skips them is up to
+the trainer.
 
-What the sandbox protects: the host, the network (where the provider enforces the policy) and other
-rollouts. It does not protect the grade from the submission. The runner and the submission run as the
-same user, and each test's expected output sits in the directory the submission runs in. A submission
-that kills the runner fails the verification, which is masked as `verifier_error`, so watch that rate.
+What the sandbox protects: the host, the network and other rollouts. It does not protect the grade
+from the submission. The runner and the submission run as the same user, and each test's expected
+output sits in the directory the submission runs in. A submission that kills the runner fails the
+verification, which is masked as `verifier_error`, so watch that rate.
 
 ## Migrating from the NeMo Skills sandbox
 
@@ -196,6 +249,10 @@ networking and the shared work directory mounted, or a plain host process under 
 executor. It cannot keep one submission away from another's files or from the network.
 
 - A config that does not name a provider and an image fails at startup instead of grading elsewhere.
+- A provider that cannot start a sandbox with no network (Enroot, Apptainer, bwrap, `local`) is refused, so
+  clusters that ran CCC through Enroot need Docker, E2B or an enforcing OpenSandbox router.
+- An Environment Server that pairs this server must be able to start the verifier sandbox: `verifier_sandbox`, as in
+  the shipped pairing, or `sandbox_config`. Otherwise every episode is refused when it starts.
 - `shared_dir`, `local_compile_dir`, `CCC_SHARED_TEMP_DIR`, `CCC_LOCAL_COMPILE_DIR`, `SHARED_TEMP_DIR`,
   `LOCAL_COMPILE_DIR`, `NEMO_SKILLS_SANDBOX_HOST` and `NEMO_SKILLS_SANDBOX_PORT` are no longer read.
 - The default `test_batch_size` is 4 (it was 32), so it fits the default 8 sandbox CPUs.

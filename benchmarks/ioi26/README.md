@@ -38,9 +38,10 @@ Emitted by `competitive_coding_challenges`:
 
 ## Sandbox
 
-The CCC server compiles and runs every submission in a fresh sandbox from a Gym sandbox provider;
-nothing runs on the server's host. Build the image, split this benchmark's metadata into one file per
-problem, and write a provider config that mounts it, as
+The CCC server compiles and runs every submission in a sandbox with no network; nothing runs on the
+server's host. During `gym eval run`, it grades in the verifier sandbox that `ioi26_environment_server` starts
+for each episode; `gym eval reverify` grades in a fresh sandbox of the server's own. Build the image, split this
+benchmark's metadata into one file per problem, and write a provider config that mounts it in both, as
 [the CCC README](../../resources_servers/competitive_coding_challenges/README.md#sandbox) describes.
 After `gym eval prepare --benchmark ioi26`:
 
@@ -51,7 +52,12 @@ python -m resources_servers.competitive_coding_challenges.split_problem_metadata
 ```
 
 Then mount `benchmarks/ioi26/data/problems` read-only at `/data/ccc`, for example with the CCC README's
-`ccc_docker.yaml` (`<problem_dir>` set to the absolute path of `benchmarks/ioi26/data/problems`).
+`ccc_docker.yaml` (`<problem_dir>` set to the absolute path of `benchmarks/ioi26/data/problems`), which mounts it
+in both.
+
+The pairing admits 16 episodes at once per Environment Server worker, model generation included. For long
+generations, raise `max_concurrent_episodes` and `num_parallel_requests` together, as the CCC README's
+[Sandbox](../../resources_servers/competitive_coding_challenges/README.md#sandbox) section describes.
 
 ## Running
 
