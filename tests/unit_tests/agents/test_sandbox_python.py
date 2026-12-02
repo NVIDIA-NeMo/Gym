@@ -304,6 +304,19 @@ async def test_the_host_build_requires_uv(host, monkeypatch) -> None:
         await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 35))
 
 
+async def test_a_standard_library_runtime_ships_an_empty_site_packages_without_uv(host, monkeypatch) -> None:
+    monkeypatch.setattr(sandbox_python.shutil, "which", lambda name: None)
+    runtime = SandboxPythonRuntime(harness="grader", requirements=(), import_check="import sqlite3")
+
+    archive = await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 36))
+
+    assert host.installs == []
+    with tarfile.open(archive) as tar:
+        members = {member.name: member for member in tar.getmembers()}
+    assert members[_SITE_PACKAGES].isdir()
+    assert [name for name in members if name.startswith(f"{_SITE_PACKAGES}/")] == []
+
+
 async def test_concurrent_seeds_share_a_failed_build_and_a_cancelled_seed_leaves_the_build_running(host) -> None:
     runtime = SandboxPythonRuntime(harness="stirrup", requirements=("stirrup==0.1.12",), import_check="import x")
     platform = SandboxPlatform("x86_64", "gnu", 35)

@@ -384,13 +384,22 @@ class SandboxPythonRuntime:
         return await _cached(path, lambda: self._build_site_packages(platform, path))
 
     async def _build_site_packages(self, platform: SandboxPlatform, destination: Path) -> None:
-        uv = shutil.which("uv")
-        if uv is None:
+        # A runtime without requirements runs only the standard library: its archive holds an empty site-packages,
+        # and the host needs no uv.
+        uv = shutil.which("uv") if self.requirements else None
+        if self.requirements and uv is None:
             raise RuntimeError("Building a sandbox Python runtime requires uv on the Agent Server host")
         LOG.info("Building the %s sandbox runtime for %s into %s", self.harness, platform.wheel_platform, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=".build-", dir=destination.parent))
         try:
+            site_packages = scratch / "python/lib" / f"python{self.python_version.rsplit('.', 1)[0]}" / "site-packages"
+            if not self.requirements:
+                site_packages.mkdir(parents=True)
+                archive = scratch / "site-packages.tar.gz"
+                await asyncio.to_thread(_write_archive, scratch / "python", archive)
+                os.replace(archive, destination)
+                return
             constraints = scratch / "constraints.txt"
             constraints.write_text("".join(f"{pin}\n" for pin in self.pins))
             argv = [
@@ -407,7 +416,7 @@ class SandboxPythonRuntime:
                 "--python-platform",
                 platform.wheel_platform,
                 "--target",
-                str(scratch / "python/lib" / f"python{self.python_version.rsplit('.', 1)[0]}" / "site-packages"),
+                str(site_packages),
                 "--constraints",
                 str(constraints),
                 "--only-binary",
