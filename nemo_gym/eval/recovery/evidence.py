@@ -1350,6 +1350,8 @@ class ManagedRecoveryFact(BaseModel):
     # The selected result is a masked one the operator approved to run again (`--rerun-masked-without-artifact`):
     # the Store counts it as a failed attempt and runs it again within its cap.
     rerun_approved: bool = False
+    # The writer can close this diagnostic after a confirmed allocation end.
+    allocation_end_failure: bool = False
 
 
 class OperatorEpoch(BaseModel):
@@ -1593,7 +1595,8 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
             raise ValueError("managed inventory is ambiguous or its identity is not verified")
         with redirect_stdout(StringIO()):
             pending = {logical_rollout_id(row) for row in store.pending()}
-        replayable = store.replayable_identities()
+        allocation_end = store.allocation_end_diagnostics()
+        replayable = store.replayable_identities() | allocation_end
         approved = store.rerun_approved_identities()
         facts = []
         for row in collected.materialized:
@@ -1604,7 +1607,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
             facts.append(
                 ManagedRecoveryFact(
                     identity=identity,
-                    attempts=store.attempt_count(row),
+                    attempts=store.failure_count(row),
                     # The recorded extension reaches only a rollout the Store would run again; any other keeps the
                     # saved cap that its own readers (the judge re-judgment budget) apply.
                     max_attempts=coverage["max_rollout_attempts"]
@@ -1613,6 +1616,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                     reserved=logical in store.manifest.next_attempt,
                     replayable=logical in replayable,
                     rerun_approved=logical in approved,
+                    allocation_end_failure=logical in allocation_end,
                 )
             )
         selected = {"rollouts.jsonl": set(), "rollouts_failures.jsonl": set()}

@@ -290,6 +290,13 @@ def decide_from_collected(collected: CollectedEvidence, **options: Any) -> Recov
         # Beside the stop they belong to, before any hint line that ends the reason.
         first, *rest = decision.reason.split("\n", 1)
         decision = decision.model_copy(update={"reason": "\n".join(["; ".join([first, *unrecorded]), *rest])})
+    if (
+        decision.action == RecoveryAction.RESUBMIT
+        and options.get("allocation_cut")
+        and options.get("live_job") is False
+        and any(fact.allocation_end_failure for fact in collected.managed_selection or [])
+    ):
+        decision.ended_allocation_manifest = (collected.source_digests or {}).get("rollouts_manifest.json")
     notes = [resume_drift_note(collected.resume_drift_keys)]
     blocked = failed_judge_jobs_blocking(collected.judge_jobs, collected.judge_job_acknowledgements)
     if blocked is not None and decision.action == RecoveryAction.REVERIFY:

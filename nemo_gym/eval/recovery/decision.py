@@ -336,6 +336,8 @@ class RecoveryDecision(BaseModel):
     # The results of that kind this recovery asks to run again (``rerun_masked_without_artifact``) and plans as
     # retries: what the resubmit journals as the approval.
     rerun_masked: list[RerunMaskedApproval] = Field(default_factory=list)
+    # Exact manifest authorized for closing unanswered diagnostics after allocation end.
+    ended_allocation_manifest: str | None = None
 
     @property
     def complete(self) -> bool:
