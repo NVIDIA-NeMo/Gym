@@ -212,6 +212,21 @@ def _extract_text_from_response(response: NeMoGymResponse, exclude_thinking: boo
 
 
 _FALLBACK_VERDICT_WORD = re.compile(r"\b(PASS|FAIL)\b")
+# A line that states the verdict: the word alone, or after a label ("Result:", "Verdict:", "Final verdict:", "Final:",
+# or a JSON "result" key once its quotes are removed), with an optional reason after a separator.
+_FALLBACK_VERDICT_LABEL = r"(?i:(?:(?:final|overall)\s+)?(?:result|verdict|answer|grade|decision|judge?ment|evaluation|score|rating)s?|final)"
+_FALLBACK_STATED_VERDICT = re.compile(
+    rf"(?:{_FALLBACK_VERDICT_LABEL}\s*(?:(?i:is)\s*)?[:=\-–—]?\s*)?(PASS|FAIL)"
+    r"(?:\s*(?:[-:–—.,;!(\[]|$).*)?"
+)
+
+
+def _stated_verdict(line: str) -> str | None:
+    """The verdict a line states on its own, after list markers, headings, markdown and quotes are removed."""
+    line = re.sub(r"^(?:[-*+>]\s+|\d+[.)]\s+|#+\s*)", "", line.strip())
+    line = line.replace("**", "").replace("__", "").replace("`", "").replace('"', "").rstrip(",")
+    match = _FALLBACK_STATED_VERDICT.fullmatch(line.strip(" *_'[]()").strip())
+    return match.group(1) if match else None
 
 
 def _extract_verdict(judge_text: str) -> tuple[str | None, str]:
@@ -258,12 +273,14 @@ def _extract_verdict(judge_text: str) -> tuple[str | None, str]:
     # case-sensitive: a lowercase "pass" or "fail" is prose ("5 of 6 criteria pass") and can describe other criteria
     # than the one asked, so "Result: Pass" in mixed case also gives no verdict. A line that names both words ("FAIL,
     # but it would PASS with a date") is ambiguous: neither word wins, so the reply has no verdict and the caller
-    # masks the row, as it does for any reply without a verdict.
+    # masks the row, as it does for any reply without a verdict. The latest line with the word must also state the
+    # verdict (see _FALLBACK_STATED_VERDICT): a verdict word inside a sentence ("I cannot assign a PASS without further
+    # evidence.", "(C4 FAIL)" about another criterion) gives no verdict.
     lines = judge_text.strip().split("\n")
     for line in reversed(lines[-5:]):
         words = set(_FALLBACK_VERDICT_WORD.findall(line))
         if len(words) == 1:
-            return words.pop(), ""
+            return _stated_verdict(line), ""
         if words:
             return None, ""
 

@@ -183,7 +183,7 @@ inverse_if:
 
 A reply without a JSON verdict is read from its last lines. Only the whole word PASS or FAIL in capitals counts
 there. A word such as "passenger" or "passed", a lowercase or mixed-case word ("criteria pass", "Result: Pass"),
-and a line that names both words are not a verdict.
+and a line that names both words are not a verdict. The line must also state the verdict: the word alone or after a label such as "Result:" or "Verdict:", with an optional reason after it. A verdict word inside a sentence ("I cannot assign a PASS without further evidence.") is not a verdict.
 
 An empty final answer (no text after reasoning is removed) scores 0 without a judge call. The row stays in training.
 If the judge server refuses the prompt for its length (`max_output_tokens` with zero output tokens), the criterion receives

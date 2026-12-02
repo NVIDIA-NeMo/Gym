@@ -87,6 +87,9 @@ class TestExtractVerdict:
             "C6 fails because no date is given.\nSince 5 of 6 criteria pass, the response is mostly fine.",
             "The response does not follow the rule, so it would fail.",
             "Result: Pass",
+            "I cannot assign a PASS without further evidence.",
+            "A bare yes would PASS, however the",
+            "The response ignored the critique (C1), but the shift is wrong (C4 FAIL).",
         ],
         ids=[
             "passenger",
@@ -97,6 +100,9 @@ class TestExtractVerdict:
             "lowercase-pass",
             "lowercase-fail",
             "mixed-case",
+            "withheld-verdict",
+            "conditional-verdict",
+            "verdict-about-another-criterion",
         ],
     )
     def test_keyword_fallback_reads_only_a_whole_verdict_word(self, text):
@@ -111,6 +117,12 @@ class TestExtractVerdict:
             ("The response gives the date in the required format.\nPASS", "PASS"),
             ("The passenger count is missing.\nVerdict: FAIL", "FAIL"),
             ("The criteria pass and fail in turn.\nFinal: PASS", "PASS"),
+            ("Checked the format.\n**Final Verdict:** FAIL", "FAIL"),
+            ("## Result: PASS (C1 satisfied)", "PASS"),
+            ("Verdict: FAIL - the date is missing", "FAIL"),
+            ("- PASS.", "PASS"),
+            # A JSON block that does not parse still states its result on its own line.
+            ('{\n  "result": "PASS",\n  "explanation": "It says "yes" twice."\n}', "PASS"),
         ],
     )
     def test_keyword_fallback_reads_a_whole_verdict_word(self, text, expected):
