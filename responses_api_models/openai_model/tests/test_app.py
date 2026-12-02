@@ -1049,6 +1049,39 @@ class TestApp:
         transport.assert_awaited_once()
         assert backoff_sleeps == []
 
+    def test_spent_keys_reach_the_caller_as_exhausted_quota_with_the_provider_reason(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        budget = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+        sent = []
+
+        async def transport(**kwargs):
+            sent.append(kwargs["headers"]["Authorization"])
+            return SimpleNamespace(status=422, content=SimpleNamespace(read=AsyncMock(return_value=budget)))
+
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", transport)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        config = SimpleModelServerConfig(
+            host="0.0.0.0",
+            port=8081,
+            openai_base_url="https://api.openai.com/v1",
+            openai_api_key=["k0", "k1"],  # pragma: allowlist secret
+            openai_model="dummy_model",
+            entrypoint="",
+            name="test_model_server",
+        )
+        server = SimpleModelServer(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
+        app = server.setup_webserver()
+        server.setup_exception_middleware(app)
+        with TestClient(app) as client:
+            replies = [client.post("/v1/responses", json={"input": "hello"}) for _ in range(2)]
+
+        # Each key is tried once; after the last one the client answers without calling the provider. The caller
+        # gets a 429, not a 500 it would retry or a 422 an agent would grade, with the provider's reason.
+        assert sent == ["Bearer k0", "Bearer k1"]
+        assert [reply.status_code for reply in replies] == [429, 429]
+        assert [reply.json()["error"]["type"] for reply in replies] == ["budget_exceeded", "budget_exceeded"]
+
     @pytest.mark.parametrize("endpoint", ["responses", "chat_completions"])
     async def test_propagated_spent_key_stops_an_internal_receiving_client(
         self, endpoint: str, monkeypatch: MonkeyPatch
