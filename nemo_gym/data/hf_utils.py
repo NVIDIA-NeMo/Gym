@@ -37,19 +37,22 @@ def hf_dataset_access_error_message(repo_id: str, *, token_used: bool) -> str:
     url = f"https://huggingface.co/datasets/{repo_id}"
     if token_used:
         cause = f"Could not access dataset {repo_id!r} with the Hugging Face token in use."
-        fix = "Check that the token has read access to it, or set one that does in env.yaml:"
+        fix = "Check the repository id and that the token has read access to it, or set one that does in env.yaml:"
     else:
         cause = (
             f"Could not access dataset {repo_id!r} without a Hugging Face token. "
-            "Public datasets download without one; this one needs one."
+            "Public datasets download without one; a private or gated one needs one."
         )
-        fix = "Set a read token (https://huggingface.co/settings/tokens) in env.yaml:"
+        fix = (
+            "Check the repository id. If it is right, set a read token (https://huggingface.co/settings/tokens) "
+            "in env.yaml:"
+        )
     return (
         f"{cause}\n"
         f"The repository is private, gated, or does not exist. If it is gated, accept its terms at {url}.\n"
         f"{fix}\n"
         f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>\n"
-        "or export HF_TOKEN, or run `hf auth login`."
+        "or export HF_TOKEN."
     )
 
 
@@ -101,6 +104,8 @@ def download_hf_dataset_as_jsonl(
     `hf_token` is optional: public repositories download without one. When Hugging Face refuses access, this raises
     `HuggingFaceDatasetAccessError` naming `hf_token` and how to set it.
     """
+    # An empty `hf_token` (e.g. `+hf_token=$HF_TOKEN` with HF_TOKEN unset) means no token, not an empty one.
+    token = config.hf_token or None
     try:
         # artifact_fpath - download raw jsonl file
         if config.artifact_fpath:
@@ -108,7 +113,7 @@ def download_hf_dataset_as_jsonl(
                 repo_id=config.repo_id,
                 filename=config.artifact_fpath,
                 repo_type="dataset",
-                token=config.hf_token,
+                token=token,
             )
             output_file = (
                 Path(config.output_fpath or config.output_dirpath) / Path(config.artifact_fpath).name
@@ -128,7 +133,7 @@ def download_hf_dataset_as_jsonl(
             # Exact output path specified
             output_file = Path(config.output_fpath)
             output_file.parent.mkdir(parents=True, exist_ok=True)
-            ds = load_dataset(config.repo_id, split=config.split, token=config.hf_token)
+            ds = load_dataset(config.repo_id, split=config.split, token=token)
             ds.to_json(str(output_file))
             print(f"[Nemo-Gym] - Downloaded {config.split} split to: {output_file}")
         else:
@@ -137,13 +142,13 @@ def download_hf_dataset_as_jsonl(
             output_dir.mkdir(parents=True, exist_ok=True)
 
             if config.split:
-                ds = load_dataset(config.repo_id, split=config.split, token=config.hf_token)
+                ds = load_dataset(config.repo_id, split=config.split, token=token)
                 output_file = output_dir / f"{config.split}.jsonl"
                 ds.to_json(str(output_file))
                 print(f"[Nemo-Gym] - Downloaded {config.split} split to: {output_file}")
             else:
                 # Download all
-                ds = load_dataset(config.repo_id, token=config.hf_token)
+                ds = load_dataset(config.repo_id, token=token)
                 for split_name, split_data in ds.items():
                     output_file = output_dir / f"{split_name}.jsonl"
                     split_data.to_json(str(output_file))
@@ -151,7 +156,7 @@ def download_hf_dataset_as_jsonl(
 
     except (DatasetNotFoundError, RepositoryNotFoundError) as e:
         raise HuggingFaceDatasetAccessError(
-            hf_dataset_access_error_message(config.repo_id, token_used=_token_in_use(config.hf_token))
+            hf_dataset_access_error_message(config.repo_id, token_used=_token_in_use(token))
         ) from e
     except Exception as e:
         print(f"[Nemo-Gym] - Error downloading/converting dataset: {e}")

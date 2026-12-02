@@ -380,7 +380,7 @@ gym search models vllm --json
 Commands for preparing, previewing, and managing datasets. By default dataset transfer commands use HuggingFace; pass `--storage gitlab` to target the GitLab Registry.
 
 <Note>
-Downloads from public HuggingFace repositories need no token. Uploads, and downloads from private or gated repositories, need `hf_token` in `env.yaml`, an `HF_TOKEN` environment variable, or `hf auth login`. GitLab commands authenticate via `mlflow_tracking_token` in your YAML config (or the `MLFLOW_TRACKING_TOKEN` environment variable). See [Downloading from HuggingFace](/data/jsonl/download-huggingface) for HF authentication details.
+Downloads from public HuggingFace repositories need no token. Downloads from private or gated repositories need `hf_token` in `env.yaml` or an `HF_TOKEN` environment variable; uploads need `hf_token` in `env.yaml`. GitLab commands authenticate via `mlflow_tracking_token` in your YAML config (or the `MLFLOW_TRACKING_TOKEN` environment variable). See [Downloading from HuggingFace](/data/jsonl/download-huggingface) for HF authentication details.
 </Note>
 
 ### `gym dataset init`

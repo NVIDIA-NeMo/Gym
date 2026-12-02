@@ -176,6 +176,49 @@ class TestDownloadHFDatasetAsJsonl:
             )
         assert not isinstance(exc_info.value, HuggingFaceDatasetAccessError)
 
+    def test_empty_token_downloads_as_no_token(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`+hf_token=$HF_TOKEN` with HF_TOKEN unset gives an empty string; the Hub client would send `Bearer ` and the
+        request would fail, so an empty token must be passed as None."""
+        calls = []
+
+        def fake_load_dataset(repo_id: str, *, split: str, token: str | None) -> _FakeDataset:
+            calls.append(token)
+            return _FakeDataset()
+
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fake_load_dataset)
+
+        download_hf_dataset_as_jsonl(
+            DownloadJsonlDatasetHuggingFaceConfig(
+                repo_id="org/public", split="validation", output_fpath=str(tmp_path / "v.jsonl"), hf_token=""
+            )
+        )
+
+        assert calls == [None]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            # What `datasets` raises on the split path for 403, 429 and 5xx responses, and with the network down.
+            FileNotFoundError("Couldn't find any data file at org/public."),
+            ConnectionError("Couldn't reach 'org/public' on the Hub (LocalEntryNotFoundError)"),
+        ],
+    )
+    def test_other_split_errors_pass_through(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+    ) -> None:
+        def fail(repo_id: str, **_: object) -> None:
+            raise error
+
+        monkeypatch.setattr(nemo_gym.data.hf_utils, "load_dataset", fail)
+
+        with pytest.raises(type(error)) as exc_info:
+            download_hf_dataset_as_jsonl(
+                DownloadJsonlDatasetHuggingFaceConfig(
+                    repo_id="org/public", split="train", output_fpath=str(tmp_path / "train.jsonl")
+                )
+            )
+        assert not isinstance(exc_info.value, HuggingFaceDatasetAccessError)
+
     def test_unknown_split_passes_through(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         def unknown_split(repo_id: str, **_: object) -> None:
             raise ValueError('Unknown split "test".')
