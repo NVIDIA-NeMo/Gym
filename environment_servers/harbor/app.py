@@ -122,6 +122,7 @@ from nemo_gym.core import (
     TaskId,
     failure_kinds,
     model_sampling_path_segment,
+    observe_scored_despite_failure,
     sdk_error_details,
 )
 from nemo_gym.data.tasks.harbor import (
@@ -1396,6 +1397,17 @@ class HarborEnvironmentServer(
                 failure_kind=MODEL_REQUEST_REJECTED
                 if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
                 else None,
+            )
+
+        if agent_response.status == "failed" and AGENT_OUTCOME_METADATA_KEY not in (agent_response.metadata or {}):
+            # Unclassified failures retain their grading behavior, but health readers must be able to
+            # distinguish this path from an ordinary agent completion.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.AGENT,
+                failure_kind=failure_kinds.AGENT_RUN_ERROR,
+                failure_reason=(agent_response.error.message if agent_response.error else None)
+                or "The agent reported failure without a classified outcome",
+                stage="agent",
             )
 
     async def _require_turn_continuation(self) -> None:

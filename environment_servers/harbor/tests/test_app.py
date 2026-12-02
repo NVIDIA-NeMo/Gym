@@ -1523,9 +1523,11 @@ class TestAgentStage:
         server.server_client.turn_response = self.failed_turn(outcome)
         server.server_client.observations = {"source": "harness", "records": [], "gaps": []}
 
-        response = await run_episode(server, task)
+        with RequestFailureLog.capture() as log:
+            response = await run_episode(server, task)
 
         assert response.result is None
+        assert not any(event.operation == "scored_despite_failure" for event in log.report.events.values())
         assert response.failure.stage == "agent" and response.failure.terminal is terminal
         # Only a rejected request is named; any other cause stays the environment-side failure it always was.
         assert response.failure.failure_kind == kind
@@ -1541,11 +1543,41 @@ class TestAgentStage:
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn('{"failure_kind":"agent_limit"}')
 
-        response = await run_episode(server, task)
+        with RequestFailureLog.capture() as log:
+            response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
+        assert not any(event.operation == "scored_despite_failure" for event in log.report.events.values())
         assert response.result.reward == 1.0 and response.result.response.status == "failed"
         assert any("test.sh" in call["command"] for call in sandbox.execs)
+
+    @pytest.mark.parametrize("has_error", [False, True])
+    async def test_unclassified_failed_agent_is_observed_when_graded(self, tmp_path, monkeypatch, has_error):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn.update(status="failed", metadata={"graded_agent_error": "exit 137"})
+        if has_error:
+            turn["error"] = {"code": "server_error", "message": "The harness crashed"}
+        server.server_client.turn_response = turn
+
+        with RequestFailureLog.capture() as log:
+            response = await run_episode(server, task)
+
+        assert response.failure is None
+        assert response.result.reward == 1.0 and response.result.response.status == "failed"
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        assert sandbox.stopped and not server._sandboxes
+        assert log.report.failure_id is None
+        [event] = log.report.events.values()
+        assert (event.boundary, event.stage, event.failure_kind, event.operation) == (
+            "agent",
+            "agent",
+            failure_kinds.AGENT_RUN_ERROR,
+            "scored_despite_failure",
+        )
+        assert event.failure_reason == (
+            "The harness crashed" if has_error else "The agent reported failure without a classified outcome"
+        )
 
     async def test_agent_outcome_policy_is_configurable(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
