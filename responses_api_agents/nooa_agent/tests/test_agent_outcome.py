@@ -69,10 +69,10 @@ def rejection_agent(status: int) -> NOOAAgent:
     ],
 )
 async def test_model_rejection_obeys_environment_policy_and_closes(
-    monkeypatch: pytest.MonkeyPatch, status: int, action: str, expected_action: str
+    status: int, action: str, expected_action: str
 ) -> None:
     instance = rejection_agent(status)
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     if action != "default":
         environment.config.agent_outcome_policy = AgentOutcomePolicyConfig(by_status_code={status: action})
 
@@ -122,7 +122,7 @@ async def test_model_rejection_obeys_environment_policy_and_closes(
 async def test_rejection_policy_respects_collector_attempt_cap(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str, prior_attempts: int
 ) -> None:
-    environment, _ = _environment(rejection_agent(413), monkeypatch)
+    environment, _ = _environment(rejection_agent(413))
     environment.config.agent_outcome_policy = AgentOutcomePolicyConfig(by_status_code={413: action})
     episode = await environment.run_request(_request())
     assert episode.failure is not None

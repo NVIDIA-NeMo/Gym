@@ -44,7 +44,7 @@ from tests.helpers.single_agent_turn import _agent_response, _environment_server
 )
 async def test_unproven_timeout_never_counts_as_zero_or_verifies(damage):
     environment, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.simple_agent.final_on_model_timeout = True
+    client.global_config_dict.agent.responses_api_agents.test.final_on_model_timeout = True
     model_event = {
         "event_id": "model-attempt",
         "boundary": "model",
@@ -191,7 +191,7 @@ async def test_only_proven_unconnected_selected_operation_retains_retry(case, re
 )
 async def test_only_matching_environment_selector_overrides_agent_timeout_rule(policy, action):
     environment, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.simple_agent.final_on_model_timeout = True
+    client.global_config_dict.agent.responses_api_agents.test.final_on_model_timeout = True
     environment.config.agent_outcome_policy = environment.config.agent_outcome_policy.model_validate(policy)
     model = {
         "event_id": "model",
@@ -321,7 +321,7 @@ async def test_a_completed_reply_is_not_recorded_as_scored_despite_failure():
 @pytest.mark.parametrize("final_on_model_timeout", [False, True])
 async def test_queued_timeout_stays_retryable_under_the_default_policy(final_on_model_timeout):
     environment, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.simple_agent.final_on_model_timeout = final_on_model_timeout
+    client.global_config_dict.agent.responses_api_agents.test.final_on_model_timeout = final_on_model_timeout
     agent = {
         "event_id": "agent",
         "boundary": "agent",

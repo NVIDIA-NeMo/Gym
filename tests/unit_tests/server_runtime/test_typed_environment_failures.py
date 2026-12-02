@@ -31,7 +31,6 @@ from nemo_gym.core.failure_records import FailureReport
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnRequest, SingleAgentTurnTaskInput
-from tests.helpers.single_agent_turn import _sandbox_access
 from tests.unit_tests.rollouts.test_agent_environment_collection_failures import _serve
 
 
@@ -95,10 +94,7 @@ def _resources_app(verified: list) -> FastAPI:
     @app.post("/seed_session")
     async def seed(response: Response, body: dict = Body(...)) -> dict:
         response.set_cookie("session", "resources-cookie")  # The environment requires a resources session cookie.
-        return {
-            "resources_session_id": body.get("resources_session_id", "resources-session"),
-            "sandbox_access": _sandbox_access("session-model-agent"),
-        }
+        return {"resources_session_id": body.get("resources_session_id", "resources-session")}
 
     @app.post("/verify")
     async def verify(body: dict = Body(...)) -> dict:

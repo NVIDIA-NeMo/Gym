@@ -35,10 +35,15 @@ from starlette.datastructures import Headers
 from typing_extensions import Self
 
 from nemo_gym.client.http_client import format_exception_with_response_body
-from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest, BaseRunServerInstanceConfig
+from nemo_gym.config.config_types import (
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    BaseRunServerInstanceConfig,
+    ConfigError,
+)
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId
-from nemo_gym.core.failure_kinds import EPISODE_FAILED, SESSION_RELEASE_FAILED, FailureStage
+from nemo_gym.core.failure_kinds import EPISODE_FAILED, PROVIDER_SETUP_FAILED, SESSION_RELEASE_FAILED, FailureStage
 from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, FailureReport
 from nemo_gym.core.failure_transport import reply_failure_report, report_for_current_request
 from nemo_gym.core.model_call_sampling import MODEL_SAMPLING_NULL, encode_model_sampling
@@ -310,6 +315,7 @@ def dependency_failure(
     *,
     stage: FailureStage,
     terminal: bool | None = None,
+    failure_kind: str | None = None,
     name_error_type: bool = False,
     **fields: Any,
 ) -> NgFailureEvent:
@@ -333,6 +339,7 @@ def dependency_failure(
         operation="episode",
         failure_reason=failure_reason[:2000],
         terminal=not is_retryable_dependency_error(error) if terminal is None else terminal,
+        failure_kind=failure_kind,
         evidence=fields,
     )
     # The dependency's error is this failure's explicit cause, whether or not the caller writes ``from``.
@@ -990,8 +997,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         created before anyone borrows it, since not every provider creates it. Register ``stop_attempt_sandbox`` in
         the episode's cleanup first, so a cancelled start still stops what it created. ``prepare`` runs when the seed
         declared ``prepare``: it asks the Resources Server to prepare the task through the access. There is no host
-        fallback: a group that cannot start or be described fails the attempt as a retryable infrastructure failure at
-        ``stage``, with ``evidence`` kept, and records no reward; a failed prepare is retried when the Resources
+        fallback. Invalid configuration or a missing dependency fails the attempt permanently. Provisioning failures
+        preserve the turn evidence and can be retried. A failed prepare is retried when the Resources
         Server's error is.
         """
         settings = self._attempt_sandbox_settings()
@@ -1015,8 +1022,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 config.model_dump()
                 | {"network": "no_network", "model_server": None, "tool_servers": [], "allowed_hosts": []}
             )
-        provider = self.sandboxes.provider
         try:
+            provider = self.sandboxes.provider
             sidecars = tuple(
                 sidecar.spec(provider_options=provider.network_options(sidecar.network, sidecar.egress_hosts, {}))
                 for sidecar in ([] if for_verifier else group.sidecars)
@@ -1044,7 +1051,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 )
             access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
-            raise dependency_failure(error, stage=stage, terminal=False, name_error_type=True, **evidence) from error
+            raise dependency_failure(
+                error,
+                stage=stage,
+                terminal=isinstance(error, (ConfigError, ValueError, ImportError)),
+                failure_kind=error.failure_kind if isinstance(error, NgFailureEvent) else PROVIDER_SETUP_FAILED,
+                name_error_type=True,
+                **evidence,
+            ) from error
         if prepare is not None and group.prepare and not for_verifier:
             try:
                 await prepare(access)

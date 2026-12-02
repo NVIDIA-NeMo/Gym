@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId, MaterializedTask, TaskId
+from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (
@@ -650,6 +651,25 @@ async def test_the_working_directory_is_created_before_anyone_borrows_the_group(
     assert provider.commands == [("mkdir -p '/task dir'", "/")]
 
 
+@pytest.mark.parametrize("cause", [ValueError("invalid network option"), ImportError("missing provider dependency")])
+async def test_invalid_verifier_spec_is_terminal_and_retains_the_agent_turn(cause: Exception, monkeypatch) -> None:
+    provider = _Provider()
+    server = _server(provider)
+    attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
+
+    def invalid_spec(*args, **kwargs):
+        raise cause
+
+    monkeypatch.setattr(server.sandboxes, "spec", invalid_spec)
+    with pytest.raises(NgFailureEvent) as error:
+        await server.verifier_sandbox_access(_request(), attempt, partial_response="kept")
+
+    assert _refusal(error) == ("verification", True)
+    assert error.value.__cause__ is cause
+    assert error.value.episode_evidence == {"partial_response": "kept"}
+    assert not provider.running()
+
+
 async def test_a_working_directory_that_cannot_be_created_fails_the_attempt_for_a_retry() -> None:
     provider = _Provider()
     provider.exec_result = SandboxExecResult(stdout="", stderr="read-only file system", return_code=1)
@@ -692,6 +712,7 @@ async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_
 
     # An infrastructure failure: retried, never scored, and the evidence of the turn is kept.
     assert _refusal(error) == ("verification", False)
+    assert error.value.failure_kind == PROVIDER_SETUP_FAILED
     assert "SandboxCreateError: provider unreachable" in error.value.failure_reason
     assert error.value.episode_evidence == {"partial_response": "kept"}
     assert provider.running() == []

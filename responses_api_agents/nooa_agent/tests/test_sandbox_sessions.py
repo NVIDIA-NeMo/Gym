@@ -27,11 +27,12 @@ def access() -> dict:
     }
 
 
-def mock_sandbox_provider(
-    monkeypatch: pytest.MonkeyPatch, client: MagicMock
-) -> tuple[MemorySandbox, AsyncMock, AsyncMock]:
+@pytest.fixture
+def setup(monkeypatch):
+    client = MagicMock(spec=ServerClient)
     client.global_config_dict = {"policy": {"responses_api_models": {"model": {"host": "model", "port": 8000}}}}
     client._build_server_base_url.return_value = "http://model:8000"
+    instance = NOOAAgent(config=agent_config(nooa=invocation_config(execution_mode="sandboxed")), server_client=client)
     sandbox = MemorySandbox()
     connect = AsyncMock(return_value=sandbox)
     staging = AsyncMock(return_value="/opt/nooa/bin/python")
@@ -39,14 +40,6 @@ def mock_sandbox_provider(
     monkeypatch.setattr(app_module, "resolve_provider_config", MagicMock())
     monkeypatch.setattr(app_module, "create_provider", MagicMock())
     monkeypatch.setattr(app_module, "prepare_nooa_runtime", staging)
-    return sandbox, staging, connect
-
-
-@pytest.fixture
-def setup(monkeypatch):
-    client = MagicMock(spec=ServerClient)
-    instance = NOOAAgent(config=agent_config(nooa=invocation_config(execution_mode="sandboxed")), server_client=client)
-    sandbox, staging, connect = mock_sandbox_provider(monkeypatch, client)
     return instance, sandbox, staging, connect
 
 
