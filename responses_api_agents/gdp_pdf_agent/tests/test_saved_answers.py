@@ -200,8 +200,8 @@ async def test_adapter_failure_keeps_saved_answer_and_resume_never_regenerates(t
                         entrypoint="",
                         name="resources",
                         bird_sql_dir=str(tmp_path),
-                        # The verifier sandbox, on the local provider with this interpreter.
-                        sandbox_provider={"local": {"workspace_root": str(tmp_path / "sandboxes")}},
+                        # Startup refuses a provider that cannot cut the verifier's network, as the local one.
+                        sandbox_provider={"e2b": {}},
                         sandbox_config={
                             "python": sys.executable,
                             "work_dir": str(tmp_path / "verify"),
@@ -211,6 +211,9 @@ async def test_adapter_failure_keeps_saved_answer_and_resume_never_regenerates(t
                     ),
                     server_client=client(),
                 )
+                # Then grade on the local provider with this interpreter.
+                resource._sandbox_provider = {"local": {"workspace_root": str(tmp_path / "sandboxes")}}
+                resource._sqlite_sandbox_config = resource.config.sandbox_config
                 row.update(
                     db_id="fixture",
                     gt_sql="SELECT 2" if case == "bird_wrong" else "SELECT 1",
