@@ -1,3 +1,5 @@
+# Unsupported for sandboxed episodes: the Tavily graph executes search in the agent process.
+# The Environment Server refuses this pairing at seed until the search graph runs in a sandbox.
 langchain_deepagents_agent:
   responses_api_agents:
     langchain_deepagents_agent:

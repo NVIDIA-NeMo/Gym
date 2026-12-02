@@ -67,7 +67,7 @@ def _with_tools(request: Any) -> Any:
 
 def _bind_agent(client: Any, agent_type: str = "simple_agent", **settings: Any) -> None:
     agents = client.global_config_dict.agent.responses_api_agents
-    config = agents.pop("test")
+    config = agents.pop("simple_agent")
     config.update(settings)
     agents[agent_type] = config
 
@@ -235,10 +235,14 @@ async def test_a_row_with_executable_tools_requires_a_sandbox(tool: dict, execut
         ("langchain_deepagents_agent", {"entrypoint": "reasoning_search_agent.py"}),
         ("agentic_mme_agent", {"entrypoint": "app.py"}),
         ("agentvista_agent", {"entrypoint": "app.py"}),
+        ("custom_agent", {"entrypoint": "app.py"}),
+        ("simple_agent", {"entrypoint": "custom.py", "execute_tools": False}),
     ],
-    ids=["Tavily search", "Tavily compatibility entrypoint", "Agentic-MME image tools", "AgentVista search tools"],
+    ids=["Tavily", "Tavily compatibility", "Agentic-MME", "AgentVista", "unknown agent", "unknown entrypoint"],
 )
-async def test_an_agents_builtin_host_tools_require_a_sandbox(agent_type: str, settings: dict[str, str]) -> None:
+async def test_unreviewed_agents_require_a_sandbox_even_without_row_tools(
+    agent_type: str, settings: dict[str, Any]
+) -> None:
     server, client = _environment_server()
     _bind_agent(client, agent_type, **settings)
 
@@ -276,6 +280,68 @@ async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
     assert result.failure is None, result.failure
     assert _agent_seed(client).sandbox_access == SandboxAccess.model_validate(access)
     assert AGENT_PATH in _paths(client)
+
+
+async def test_model_only_simple_agent_warns_once_and_omits_only_that_turns_http_grant(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {"responses_api_models": {"vllm_model": {}}}
+    replies = list(client.responses)
+    for attempt in (1, 2):
+        client.responses = list(replies)
+        client.calls.clear()
+        request = _request()
+        request.episode_id = request.episode_id.model_copy(update={"attempt": attempt})
+        result = await server.run_request(request)
+        assert result.failure is None, result.failure
+        assert result.result.reward == 1.0
+        assert _agent_seed(client).sandbox_access is None
+        assert _agent_seed(client).tool_accesses == []
+    assert sum("omitting the direct_http grant" in message for message in caplog.messages) == 1
+
+    # A subsequent tool-using row in the same deployment still needs a sandbox.
+    client.calls.clear()
+    client.responses = list(replies)
+    result = await server.run_request(_with_tools(_request()))
+    _assert_refused_before_agent(result, client)
+
+    client.calls.clear()
+    client.responses = [_seed_reply(sandbox_access=_sandbox_access("borrowed")), *replies[1:]]
+    result = await server.run_request(_with_tools(_request()))
+    assert result.failure is None, result.failure
+    assert [grant.name for grant in _agent_seed(client).tool_accesses] == ["resources.direct_http"]
+
+
+@pytest.mark.parametrize("transports", [[], ["direct_http"]], ids=["no grant", "legacy HTTP grant"])
+async def test_unsandboxed_model_only_turn_refuses_hosted_tools_from_the_model_config(
+    transports: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    server, client = _environment_server(resources_tool_transports=transports)
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {
+        "responses_api_models": {"openai_model": {"request_overrides": {"tools": [CODE_INTERPRETER]}}}
+    }
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert "policy_model.request_overrides" in result.failure.failure_reason
+    assert "omitting the direct_http grant" not in caplog.text
+
+
+async def test_predicting_a_function_call_refuses_hosted_tools_in_model_request_metadata() -> None:
+    server, client = _environment_server()
+    _bind_agent(client, execute_tools=False)
+    request = _with_tools(_request())
+    request.task.task_input.responses_create_params.metadata = {
+        "extra_body": '{"tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}'
+    }
+
+    result = await server.run_request(request)
+
+    _assert_refused_before_agent(result, client)
+    assert "metadata.extra_body" in result.failure.failure_reason
 
 
 @pytest.mark.parametrize("transport", ["direct_http", "mcp"])
@@ -478,3 +544,140 @@ async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents
     assert "has no workdir" in result.failure.failure_reason
     assert _paths(client) == ["/seed_session", "/close_session"]
     assert provider.boxes == {}
+
+
+def _verifier_only_server(provider: _Provider) -> tuple[Any, Any]:
+    server, client = _lending_server(
+        provider,
+        sandbox_provider=None,
+        sandbox_config=None,
+        verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "resources": {"memory_mib": 6144}},
+    )
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate", sandbox_group={"image": "grader:1", "workdir": "/grade"}
+    )
+    return server, client
+
+
+async def test_verifier_only_starts_one_offline_group_at_verification() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    seen = _recording(client, provider)
+    result = await server.run_request(_request())
+
+    assert result.failure is None, result.failure
+    assert _agent_seed(client).sandbox_access is None
+    assert dict(seen)[AGENT_PATH] == []
+    assert dict(seen)["/verify"] == ["sb-1"]
+    access = SandboxAccess.model_validate(_verify_body(client)[NG_SANDBOX_ACCESS_KEY])
+    assert (access.connection.descriptor["sandbox_id"], access.workdir) == ("sb-1", "/grade")
+    assert provider.boxes["sb-1"]["spec"].image == "grader:1"
+    assert provider.rules == [("no_network", [])]
+    assert provider.running() == []
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        {"verifier_mode": "none"},
+        {"verifier_mode": "shared"},
+        {"verifier_mode": "separate", "sandbox_group": {"prepare": True}},
+        {"sandbox_access": _sandbox_access("resources-sandbox")},
+    ],
+)
+async def test_verifier_only_refuses_incompatible_resources_before_agent_seed(seed: dict) -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    client.responses[0] = _seed_reply(**seed)
+    result = await server.run_request(_request())
+    _assert_refused_before_agent(result, client)
+    assert provider.boxes == {}
+
+
+async def test_verifier_only_provider_failure_never_dispatches_host_verification() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    provider.fail_create = SandboxCreateError("grader unavailable")
+
+    result = await server.run_request(_request())
+
+    assert _agent_seed(client).sandbox_access is None
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal) == ("verification", False)
+    assert "grader unavailable" in result.failure.failure_reason
+    assert "/verify" not in _paths(client)
+    assert provider.running() == []
+
+
+def test_verifier_only_provider_must_support_restricted_egress_at_startup() -> None:
+    server, client = _verifier_only_server(_Provider())
+    client.global_config_dict.attempt_sandboxes = {"local": {}}
+    with pytest.raises(ValueError, match="no_network"):
+        server.check_sandbox_provider()
+
+
+def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
+    with pytest.raises(ValueError, match="choose either"):
+        _lending_server(None, verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200})
+    with pytest.raises(ValueError, match="no_network"):
+        _lending_server(
+            None,
+            sandbox_provider=None,
+            sandbox_config=None,
+            verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "network": "inherit"},
+        )
+
+
+@pytest.mark.parametrize("agent", ["opencode_agent", "pi_agent"])
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_agent_owned_group_requires_an_id_before_activation_then_lends_only_the_grader(
+    agent: str, acknowledged: bool
+) -> None:
+    provider = _Provider()
+    server, client = _lending_server(
+        provider,
+        sandbox_config=None,
+        sandbox_provider=None,
+        require_agent_owned_sandbox=True,
+        verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200},
+    )
+    _bind_agent(client, agent, sandbox_provider="science")
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade"}
+    )
+    if acknowledged:
+        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = "science-container"
+    else:
+        client.responses.pop(2)
+    result = await server.run_request(_with_tools(_request()))
+    assert _agent_seed(client).sandbox_access is None
+    if acknowledged:
+        assert result.failure is None, result.failure
+        assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+        assert provider.rules == [("no_network", [])]
+    else:
+        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+        assert AGENT_PATH not in _paths(client)
+        assert "/verify" not in _paths(client)
+        assert provider.boxes == {}
+
+
+async def test_a_dedicated_verifier_image_gets_its_own_inputs_and_workdir() -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider)
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate",
+        sandbox_group={"image": "agent:1", "workdir": "/agent", "env": {"AGENT_ONLY": "1"}},
+        verifier_group={"image": "grader:2", "workdir": "/grade", "env": {"GRADE_ONLY": "1"}},
+    )
+    result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    agent = provider.boxes["sb-1"]["spec"]
+    grader = provider.boxes["sb-2"]["spec"]
+    assert (agent.image, agent.workdir, agent.env) == ("agent:1", "/agent", {"AGENT_ONLY": "1"})
+    assert (grader.image, grader.workdir, grader.env) == ("grader:2", "/grade", {"GRADE_ONLY": "1"})
+    assert _agent_seed(client).sandbox_access.workdir == "/agent"
+    assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+    assert provider.rules == [("model_only", [MODEL_HOST]), ("no_network", [])]
+    assert provider.running() == []

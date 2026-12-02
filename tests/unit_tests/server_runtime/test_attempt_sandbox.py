@@ -177,6 +177,18 @@ def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one
     assert "verifier_mode" not in undeclared
 
 
+def test_resources_can_declare_a_grader_image_without_replacing_the_agent_group() -> None:
+    class MathVerifier(_CodeVerifier):
+        def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+            return SandboxGroupSpec(image="math:1", workdir="/grade")
+
+    reply = _resources(MathVerifier).post("/seed_session", json=SEED)
+    assert reply.status_code == 200
+    seed = ResourcesSeedSessionResponse.model_validate(reply.json())
+    assert seed.sandbox_group.image == "python:3.13-slim"
+    assert (seed.verifier_group.image, seed.verifier_group.workdir) == ("math:1", "/grade")
+
+
 def test_a_server_that_prepares_the_group_declares_it_and_serves_the_prepare_route() -> None:
     _Preparer.prepared.clear()
     client = _resources(_Preparer)
@@ -599,22 +611,19 @@ class _StuckProvider(_Provider):
         await super().close(handle)
 
 
-async def test_a_separate_verifiers_group_stops_even_while_the_agents_group_fails_to_stop() -> None:
+async def test_a_separate_verifier_waits_for_a_confirmed_agent_group_stop() -> None:
     provider = _StuckProvider()
     server = _server(provider)
-
     attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
-    # The agent's group fails to stop when it is released for the verifier; the verifier's group starts anyway.
-    lent = await server.verifier_sandbox_access(_request(), attempt)
-    assert lent.connection.descriptor["sandbox_id"] == "sb-2"
-    assert provider.running() == ["sb-1", "sb-2"]
 
-    # Released after /verify and stopped in cleanup: the agent's failed stop never keeps the verifier's running.
-    await server.release_attempt_sandbox(attempt.key)
-    assert provider.running() == ["sb-1"]
-    with pytest.raises(RuntimeError, match="provider close failed"):
-        await server.stop_attempt_sandbox(attempt.key)
-    assert provider.running() == ["sb-1"]
+    with pytest.raises(NgFailureEvent) as error:
+        await server.verifier_sandbox_access(_request(), attempt, partial_response="kept")
+
+    assert _refusal(error) == ("verification", False)
+    assert "provider close failed" in error.value.failure_reason
+    assert error.value.episode_evidence == {"partial_response": "kept"}
+    assert list(provider.boxes) == provider.running() == ["sb-1"]
+
     provider.stuck = ""
     await server.stop_attempt_sandbox(attempt.key)
     assert provider.running() == []

@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
@@ -14,8 +15,9 @@ from uuid import uuid4
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
+from nemo_gym import PARENT_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
@@ -46,8 +48,10 @@ from nemo_gym.config import (
     AgentServerRef,
     AggregateMetrics,
     AggregateMetricsRequest,
+    ConfigError,
     ResourcesServerRef,
     get_first_server_config_dict,
+    resolve_server_dir,
 )
 from nemo_gym.core import (
     AGENT_LIMIT,
@@ -133,6 +137,48 @@ TASK_END_STOP_METADATA_KEY = "ng_task_end_stop"
 TASK_END_STOP_UNCONFIRMED = "unconfirmed"
 
 
+# These entrypoints perform inference and deterministic control flow without executing a task operation.
+_MODEL_ONLY_ENTRYPOINTS = {
+    "simple_agent": {"app.py"},
+    "langgraph_agent": {
+        "orchestrator_agent.py",
+        "parallel_thinking_agent.py",
+        "reflection_agent.py",
+        "rewoo_agent.py",
+    },
+}
+
+
+def _reviewed_agent_entrypoint(
+    agent_type: str | None, entrypoint: str | None, reviewed: Mapping[str, set[str]]
+) -> bool:
+    if agent_type is None or entrypoint is None or entrypoint not in reviewed.get(agent_type, ()):
+        return False
+    component = Path("responses_api_agents", agent_type)
+    try:
+        path = (resolve_server_dir(component) / entrypoint).resolve(strict=True)
+        return path == (PARENT_DIR / component / entrypoint).resolve()
+    except (ConfigError, OSError, RuntimeError):
+        return False
+
+
+def _model_only_overrides(options: object) -> bool:
+    """Check provider request overrides that are merged after the typed Responses request."""
+    if not isinstance(options, Mapping):
+        return False
+    # Input, stored context or a second request envelope could introduce tools unseen by the agent.
+    if any(
+        key in options
+        for key in ("input", "messages", "extra_body", "metadata", "prompt", "conversation", "previous_response_id")
+    ):
+        return False
+    return (
+        not any(options.get(key) for key in ("tools", "functions", "tool_resources", "mcp_servers"))
+        and options.get("tool_choice") in (None, "auto", "none")
+        and options.get("function_call") in (None, "auto", "none")
+    )
+
+
 class ToolSession(BaseModel):
     """An episode's session on a tool server, a Resources server whose MCP tools the agent is granted."""
 
@@ -178,6 +224,7 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    require_agent_owned_sandbox: bool = False
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
     # Resources servers, such as a search server, whose MCP tools every episode grants the agent besides its own
@@ -215,6 +262,12 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
         ),
     )
 
+    @model_validator(mode="after")
+    def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
+        if self.require_agent_owned_sandbox and self.verifier_sandbox is None:
+            raise ValueError("require_agent_owned_sandbox needs a separate verifier_sandbox")
+        return self
+
 
 class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequest, SingleAgentTurnResponse]):
     """Run one agent turn followed by Resources verification and cleanup."""
@@ -227,6 +280,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
     # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
     lends_sandboxes: ClassVar[bool] = True
+    _warned_unused_direct_http: bool = False
     # The base class starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that
     # block's network rule against sandbox_provider.
     owned_sandbox_blocks: ClassVar[Mapping[str, str]] = ATTEMPT_SANDBOX_BLOCKS
@@ -320,6 +374,88 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         instance = self.server_client.global_config_dict.get(self.config.agent_server.name)
         agents = instance.get("responses_api_agents") if isinstance(instance, (dict, DictConfig)) else None
         return next(iter(agents), None) if isinstance(agents, (dict, DictConfig)) and len(agents) == 1 else None
+
+    def check_verifier_only_agent(self, request: SingleAgentTurnRequest) -> None:
+        """Allow host model calls only for reviewed built-in entrypoints with no task or server tool capabilities."""
+        self._check_agent_without_lent_sandbox(
+            request, resources_tool_transports=self.config.resources_tool_transports, placement="verifier_sandbox"
+        )
+
+    def _check_agent_without_lent_sandbox(
+        self, request: SingleAgentTurnRequest, *, resources_tool_transports: Sequence[str], placement: str
+    ) -> None:
+        agent_type = self._bound_agent_type()
+        instances = self.server_client.global_config_dict
+        agent = instances.get(self.config.agent_server.name)
+        config = agent["responses_api_agents"][agent_type] if agent_type else {}
+        entrypoint = config.get("entrypoint")
+        reviewed = (
+            {"opencode_agent": {"app.py"}, "pi_agent": {"app.py"}}
+            if self.config.require_agent_owned_sandbox
+            else _MODEL_ONLY_ENTRYPOINTS
+        )
+        role = "sandbox-owning" if self.config.require_agent_owned_sandbox else "model-only"
+        if not _reviewed_agent_entrypoint(agent_type, entrypoint, reviewed):
+            raise self._attempt_sandbox_refusal(f"{placement} requires a reviewed built-in {role} agent entrypoint")
+        if self.config.require_agent_owned_sandbox:
+            if not config.get("sandbox_provider"):
+                raise self._attempt_sandbox_refusal(
+                    "require_agent_owned_sandbox needs a configured agent sandbox_provider"
+                )
+            return  # _seed_agent checks the live sandbox ID before allowing an activation.
+
+        task = request.task.task_input
+        params = task.responses_create_params
+        if (
+            params.tools
+            or task.agent_seed_context is not None
+            or resources_tool_transports
+            or self.tool_server_names
+            or any(config.get(field) for field in ("tools", "tool_accesses", "tool_servers", "sandbox_provider"))
+        ):
+            raise self._attempt_sandbox_refusal(
+                f"{placement} requires a model-only agent with no tools, grants, agent context or agent sandbox"
+            )
+
+        if (
+            params.tool_choice not in ("auto", "none")
+            or params.prompt is not None
+            or params.conversation is not None
+            or params.previous_response_id is not None
+            or (isinstance(params.input, list) and any(item.type != "message" for item in params.input))
+        ):
+            raise self._attempt_sandbox_refusal(f"{placement} requires inline messages without tool or saved context")
+        self._check_host_model_overrides(
+            request, config.get("model_server"), placement=placement, require_binding=True
+        )
+
+    def _check_host_model_overrides(
+        self, request: SingleAgentTurnRequest, model_ref: object, *, placement: str, require_binding: bool
+    ) -> None:
+        """Check overrides the model adapter applies after the agent supplies its tool schemas."""
+        extra_body = (request.task.task_input.responses_create_params.metadata or {}).get("extra_body")
+        if extra_body is not None:
+            try:
+                options = json.loads(extra_body)
+            except (TypeError, ValueError) as error:
+                raise self._attempt_sandbox_refusal(f"{placement} requires valid metadata.extra_body") from error
+            if not _model_only_overrides(options):
+                raise self._attempt_sandbox_refusal(f"{placement} requires model-only metadata.extra_body")
+
+        # Native Responses and Chat adapters can supply tools even when no task declared them. Inspect only the
+        # configuration of the model actually bound to this agent, without resolving unrelated credentials or servers.
+        model_name = model_ref.get("name") if isinstance(model_ref, Mapping) else None
+        model = self.server_client.global_config_dict.get(model_name) if isinstance(model_name, str) else None
+        bindings = model.get("responses_api_models") if isinstance(model, Mapping) else None
+        model_config = next(iter(bindings.values())) if isinstance(bindings, Mapping) and len(bindings) == 1 else None
+        if not isinstance(model_config, Mapping):
+            if require_binding:
+                raise self._attempt_sandbox_refusal(f"{placement} requires a configured model server")
+            return
+        for key in ("extra_body", "request_overrides", "sampling_overrides"):
+            overrides = model_config.get(key)
+            if overrides is not None and not _model_only_overrides(overrides):
+                raise self._attempt_sandbox_refusal(f"{placement} requires model-only {model_name}.{key}")
 
     def _check_mcp_server_names(self) -> None:
         """Refuse a pairing that grants two MCP endpoints listed under one name: every harness names a tool after
@@ -512,12 +648,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             # and a replacement restored here closes nothing before resume.
             await self.checkpoint_boundary(
                 request,
-                lambda: {
-                    "next": "close_agent",
-                    "handles": handles.model_dump(),
-                    "response": agent_response.model_dump(mode="json"),
-                }
-                | with_saved_failure_report({}),
+                lambda: (
+                    {
+                        "next": "close_agent",
+                        "handles": handles.model_dump(),
+                        "response": agent_response.model_dump(mode="json"),
+                    }
+                    | with_saved_failure_report({})
+                ),
             )
             # Closing returns the agent's observations and final resources cookies exactly once,
             # so a checkpoint waits for it and records them.
@@ -600,14 +738,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "verify":
             await self.checkpoint_boundary(
                 request,
-                lambda: {
-                    "next": "verify",
-                    "handles": handles.model_dump(),
-                    "response": agent_response.model_dump(mode="json"),
-                    "observations": dumped_observations(),
-                    "trajectory": dumped_trajectory(),
-                }
-                | with_saved_failure_report({}),
+                lambda: (
+                    {
+                        "next": "verify",
+                        "handles": handles.model_dump(),
+                        "response": agent_response.model_dump(mode="json"),
+                        "observations": dumped_observations(),
+                        "trajectory": dumped_trajectory(),
+                    }
+                    | with_saved_failure_report({})
+                ),
             )
             skipped_reward = self._skipped_verification_reward()
             if skipped_reward is None:
@@ -692,7 +832,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 "Embedded NOOA executes code on the agent server. Set nooa.execution_mode to sandboxed "
                 "and configure an attempt sandbox or lend one from the Resources Server."
             )
-        require_agent_owned_sandbox = False
+        require_agent_owned_sandbox = self.config.require_agent_owned_sandbox
+        resources_tool_transports = self.config.resources_tool_transports
         if not self.starts_attempt_sandboxes and seed.sandbox_access is None:
             tools = request.task.task_input.responses_create_params.tools
             # Simple Agent can return predicted function and custom calls for grading. A namespace groups these
@@ -702,34 +843,65 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 and not TypeAdapter(bool).validate_python(agent_config.get("execute_tools", True))
                 and all(tool["type"] in {"function", "custom", "namespace"} for tool in tools)
             )
-            require_agent_owned_sandbox = not predicts_calls_only and bool(
+            omit_unused_http = (
+                agent_type == "simple_agent"
+                and not tools
+                and not predicts_calls_only
+                and set(resources_tool_transports) == {"direct_http"}
+                and self.config.verifier_sandbox is None
+                and not agent_config.get("sandbox_provider")
+            )
+            if omit_unused_http:
+                # Older QA pairings grant Resources HTTP access even on model-only turns. Check the effective
+                # request and seed this attempt without the grant, including if the model emits an unexpected call.
+                resources_tool_transports = []
+            reviewed_host_agent = _reviewed_agent_entrypoint(
+                agent_type, agent_config.get("entrypoint"), _MODEL_ONLY_ENTRYPOINTS
+            )
+            requires_tool_sandbox = not predicts_calls_only and bool(
                 tools
-                or self.config.resources_tool_transports
+                or resources_tool_transports
                 or self.tool_server_names
                 or agent_config.get("tool_accesses")
-                # A harness with its own sandbox can run built-in tools with no external grants.
                 or agent_config.get("sandbox_provider")
-                # These harnesses execute their own tools even when the request and its grants are empty.
-                or agent_type in {"agentic_mme_agent", "agentvista_agent"}
-                or (
-                    agent_type == "langchain_deepagents_agent"
-                    and (
-                        agent_config.get("tool_profile") == "tavily_search"
-                        or agent_config.get("entrypoint", "").rsplit("/", 1)[-1] == "reasoning_search_agent.py"
-                    )
-                )
+            )
+            require_agent_owned_sandbox = (
+                require_agent_owned_sandbox or not reviewed_host_agent or requires_tool_sandbox
             )
             if require_agent_owned_sandbox and not agent_config.get("sandbox_provider"):
                 raise self._attempt_sandbox_refusal(
-                    "Executing tools requires a sandbox. Configure an Environment Server sandbox, lend one from "
-                    "the Resources Server, or configure a sandbox that the agent starts for its harness."
+                    "Executing tools requires a sandbox. Unreviewed harnesses also require one for rows without tools. "
+                    "Configure an Environment Server sandbox, lend one from the Resources Server, or configure "
+                    "a sandbox that the agent starts for its harness."
                 )
-        tool_accesses = await self._seed_tool_servers(request, handles)
+            if omit_unused_http:
+                self._check_agent_without_lent_sandbox(
+                    request, resources_tool_transports=resources_tool_transports, placement="Unsandboxed Simple Agent"
+                )
+                if not self._warned_unused_direct_http:
+                    LOGGER.warning(
+                        "Environment Server %r is omitting the direct_http grant for a model-only Simple Agent "
+                        "turn without a sandbox. Remove the unused transport from QA-only recipes or configure "
+                        "a sandbox for tool-using turns.",
+                        self.config.name,
+                    )
+                    self._warned_unused_direct_http = True
+            elif not require_agent_owned_sandbox and self.config.verifier_sandbox is None:
+                self._check_host_model_overrides(
+                    request, agent_config.get("model_server"), placement="Unsandboxed agent", require_binding=False
+                )
+        # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
+        tool_accesses = (
+            []
+            if self.config.verifier_sandbox is not None and not require_agent_owned_sandbox
+            else await self._seed_tool_servers(request, handles)
+        )
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
             request,
             key=self._attempt_sandbox_key(handles),
             lent=seed.sandbox_access,
             group=seed.sandbox_group,
+            verifier_group=seed.verifier_group,
             verifier_mode=seed.verifier_mode,
             resources_server=repr(self.config.resources_server.name),
             prepare=lambda access: self._prepare_resources_sandbox(request, handles, access),
@@ -741,6 +913,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             seed,
             tool_accesses,
             sandbox_access=sandbox_access,
+            resources_tool_transports=resources_tool_transports,
             require_agent_owned_sandbox=require_agent_owned_sandbox,
         )
         return registered
@@ -886,6 +1059,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         tool_server_accesses: Sequence[ToolAccess] = (),
         *,
         sandbox_access: SandboxAccess | None = None,
+        resources_tool_transports: Sequence[str] | None = None,
         require_agent_owned_sandbox: bool = False,
     ) -> None:
         """Seed the agent session with the episode's tool grants and a sandbox to borrow.
@@ -894,8 +1068,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         """
         sandbox_access = sandbox_access or seed.sandbox_access
         resources_base_url = self.server_client._resolve_base_url(self.config.resources_server.name).rstrip("/")
+        if resources_tool_transports is None:
+            resources_tool_transports = self.config.resources_tool_transports
         tool_accesses: list[ToolAccess] = []
-        if "direct_http" in self.config.resources_tool_transports:
+        if "direct_http" in resources_tool_transports:
             # With checkpointing on, the Resources Server refuses a tool call that does not name its attempt,
             # so the grant carries this attempt's rollout prefix.
             # An agent that continues the session after a restore sends its calls under the replacement's prefix.
@@ -912,7 +1088,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     cookies=handles.resources_cookies,
                 )
             )
-        if "mcp" in self.config.resources_tool_transports:
+        if "mcp" in resources_tool_transports:
             tool_accesses.append(self._mcp_tool_access(self.config.resources_server.name, seed))
             if sandbox_access is None:
                 # The MCP session token names this attempt, and only a restore's re-seed hands the agent the token
@@ -949,7 +1125,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             # Such an agent reports the restart on its own seed reply, so no checkpoint exports its session;
             # the MCP check covers an agent whose own check misses that case.
             if seed_restarts(agent_create_http_response.headers) or (
-                "mcp" in self.config.resources_tool_transports
+                "mcp" in resources_tool_transports
                 and not seed_rebinds_tool_accesses(agent_create_http_response.headers)
             ):
                 await self.checkpoint_restart(request)
@@ -962,7 +1138,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if require_agent_owned_sandbox and not agent_create_http_response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER):
             raise self._attempt_sandbox_refusal(
                 "Executing tools requires a sandbox. The agent's seed did not identify an isolated sandbox "
-                "it started for this session's harness."
+                "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
             )
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:

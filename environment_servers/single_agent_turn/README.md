@@ -90,9 +90,9 @@ The server supports `num_workers > 1`. Episode state and cleanup remain local to
 
 ## A sandbox for each attempt
 
-Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. The agent must accept the borrowed group at seed. This also applies to a Simple Agent that only calls the model. Omit both settings to have the Environment Server start no sandbox. A sandbox that the Resources Server already lends at seed is still passed to the agent.
+Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. The agent must accept the borrowed group at seed. This also applies to a Simple Agent that only calls the model. With both settings omitted, the Environment Server can provision just the verifier using `verifier_sandbox` (below). With all three omitted, the existing path can pass through a sandbox the Resources Server lends at seed.
 
-An agent that calls tools needs a sandbox. A supported harness can also start its own and return the sandbox ID when seeded. If the agent has no sandbox for its calls, the episode fails before activation. For a model-only pairing, omit unused tool grants such as `resources_tool_transports: [direct_http]`. Simple Agent can predict function calls for grading with `execute_tools: false`. Each tool service runs where it is deployed.
+An agent that calls tools needs a sandbox. A supported harness can also start its own and return the sandbox ID when seeded. If the agent has no sandbox for its calls, the episode fails before activation. For an older Simple Agent pairing with only `resources_tool_transports: [direct_http]`, a tool-free row can run after the Environment Server checks the agent entrypoint, request, and model configuration. It omits the HTTP grant from that session and logs a migration warning once per server instance. Remove the unused transport from QA-only recipes. Rows that declare executable tools still need a sandbox. Simple Agent can predict function calls for grading with `execute_tools: false`. Each tool service runs where it is deployed.
 
 The Resources Server selects the verifier's placement through `verifier_mode`. A declaration that requires the Environment Server to start a group fails at seed when no provider is configured. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
 
@@ -126,7 +126,52 @@ A network rule allows each named server's whole host, so `model_only` also reach
 
 At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. If the sandbox cannot start, its working directory cannot be created, or a verifier that requires a sandbox cannot borrow its group, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop.
 
+With no task sandbox, the host path accepts only the reviewed built-in entries listed below. Other harnesses need a borrowed sandbox or an agent-owned sandbox identified at seed, including on rows with no tools. The agent-owned sandbox check accepts Gym’s built-in providers except `local`. Custom providers currently require a different placement, such as an Environment Server that lends the sandbox to a compatible agent.
+
 A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
+
+### A sandbox only for grading
+
+Use `verifier_sandbox` when the agent turn consists of model calls and the grader needs to execute code. This is an
+alternative to the `sandbox_provider` and `sandbox_config` pair. With that pair, the agent still receives a group
+at seed, and a `separate` grader receives a second group at verification.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    verifier_sandbox:
+      provider: sandbox
+      ttl_s: 25200
+      resources: {cpu: 1, memory_mib: 2048}
+```
+
+The Resources Server must declare `verifier_mode = "separate"`. Supply the verifier's image and working directory
+in `verifier_sandbox` or the Resources seed's group declaration. The seed can supply grader files, but must omit a
+lent sandbox, sidecars and task preparation.
+
+The agent runs on its host with inline messages, a configured Model Server and no tools, tool grants or agent seed
+context. Verifier-only placement accepts these built-in entrypoints under `responses_api_agents/`:
+
+- `simple_agent/app.py`
+- `langgraph_agent/orchestrator_agent.py`
+- `langgraph_agent/parallel_thinking_agent.py`
+- `langgraph_agent/reflection_agent.py`
+- `langgraph_agent/rewoo_agent.py`
+
+For a native OpenCode or Pi harness with its own sandbox profile, set `require_agent_owned_sandbox: true` alongside
+`verifier_sandbox`. The Environment Server requires a configured agent provider and the live sandbox ID from the
+agent seed before it dispatches the first activation. This lets an offline science harness use its own image.
+
+A Resources Server can declare `verifier_group` for a separate grader with its own image and workdir. The grader
+receives that group's declared files and environment. With an Environment Server–owned agent group, the agent
+keeps its own image, working directory and inputs. Without a `verifier_group`, the fresh grader reuses the declared
+initial files, environment and provider options. Declare a `verifier_group` when the agent configuration includes
+agent-only credentials or mounts.
+
+The Environment Server checks the pairing before the agent activates. After the agent closes, it starts one fresh
+group with `no_network`, lends it only to the verifier and releases it after grading. If provisioning or lending
+fails, the attempt records an infrastructure failure and receives no reward. Keep the agent-group configuration for
+tasks that need tools or a working environment during the turn.
 
 ### What the Resources Server declares
 
