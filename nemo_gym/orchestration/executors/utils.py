@@ -18,7 +18,7 @@ import shlex
 from typing import Any
 
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
-from nemo_gym.data.tasks.inspect.prepare import SETTINGS_KEY as INSPECT_SETTINGS_KEY
+from nemo_gym.data.tasks.inspect.prepare import OUTPUT_ROOT_KEY as INSPECT_OUTPUT_ROOT_KEY
 from nemo_gym.data.tasks.inspect.reference import is_inspect_ref
 from nemo_gym.utils.text import hydra_literal
 
@@ -44,10 +44,6 @@ def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
             rendered = hydra_literal(value) if value is None else value
             args.append(shlex.quote(f"+{full_key}={rendered}"))
     return args
-
-
-# The setting that says where an Inspect target's run keeps the rows and run config it prepares.
-INSPECT_OUTPUT_ROOT_KEY = f"{INSPECT_SETTINGS_KEY}.output_root"
 
 
 def target_output_root(target: str | None, artifacts_dir: str) -> str:
