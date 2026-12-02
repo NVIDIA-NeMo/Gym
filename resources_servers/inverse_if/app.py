@@ -430,15 +430,13 @@ class InverseIFServer(SimpleResourcesServer):
         # The answer, which the policy controls, did not fit the judge's window: the criterion fails. This check runs
         # before the cut-reply check, which masks the row.
         refused = _judge_refused_prompt(judge_response)
-        if (
-            not refused
-            and self.config.fail_on_unparseable_judge_response
-            and (judge_response.status == "incomplete" or judge_response.incomplete_details is not None)
-        ):
+        cut = not refused and (judge_response.status == "incomplete" or judge_response.incomplete_details is not None)
+        if cut and self.config.fail_on_unparseable_judge_response:
             raise JudgeError("judge reply was cut off before its verdict", failure_kind=JUDGE_UNPARSEABLE)
 
-        # Extract verdict
-        verdict, explanation = ("FAIL", "") if refused else _extract_verdict(judge_text)
+        # A cut reply has no verdict, even when its last words name one ("... would PASS, however the"): with
+        # fail_on_unparseable_judge_response off it scores FAIL, as the README says, without being read.
+        verdict, explanation = ("FAIL", "") if refused or cut else _extract_verdict(judge_text)
         if verdict is None:
             if self.config.fail_on_unparseable_judge_response:
                 raise JudgeError(f"unparseable judge response: {judge_text[:200]!r}", failure_kind=JUDGE_UNPARSEABLE)

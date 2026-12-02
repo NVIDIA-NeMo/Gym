@@ -489,6 +489,25 @@ async def test_default_verification_masks_a_judge_reply_cut_at_its_output_limit(
 
 
 @pytest.mark.asyncio
+async def test_disabled_fail_on_unparseable_scores_a_cut_judge_reply_as_fail(monkeypatch):
+    # The cut reply's last words name PASS, but a cut reply has no verdict: with the option off it scores FAIL unread.
+    cut_reply = NeMoGymResponse.model_validate(
+        _response("Checking the criterion.\nA bare yes would PASS, however the").model_dump()
+        | {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+    )
+
+    async def fake_call_judge(*args, **kwargs):
+        return cut_reply
+
+    monkeypatch.setattr("resources_servers.inverse_if.app.call_judge", fake_call_judge)
+    result = await _server(fail_on_unparseable_judge_response=False).verify(_request("Yes, and here is more."))
+
+    assert (result.reward, result.mask_sample) == (0.0, False)
+    [evaluation] = result.rubric_evaluations
+    assert (evaluation.verdict, evaluation.score) == ("FAIL", 0.0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_on_unparseable", [True, False])
 @pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
 async def test_zero_token_judge_stop_uses_its_reason(monkeypatch, fail_on_unparseable, reason):
