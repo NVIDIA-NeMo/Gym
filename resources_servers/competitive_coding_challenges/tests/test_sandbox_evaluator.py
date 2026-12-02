@@ -32,9 +32,8 @@ import yaml
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
 from nemo_gym.sandbox.providers import create_provider
-from nemo_gym.server_runtime import borrow
+from nemo_gym.server_runtime import OwnedSandboxes, borrow
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
-from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationError
 from resources_servers.competitive_coding_challenges.ccc_eval import _load_metadata_file
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
@@ -446,14 +445,7 @@ class TestProcessSandbox:
 
     @pytest.fixture(scope="class")
     def process_sandbox(self):
-        sys.path.insert(0, str(_CCC_DIR))
-        try:
-            spec = importlib.util.spec_from_file_location("ccc_sandbox_runner", _RUNNER)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-        finally:
-            sys.path.remove(str(_CCC_DIR))
-        return module.ProcessSandbox()
+        return _load_runner().ProcessSandbox()
 
     def _run(self, sandbox, command: str, **kwargs) -> dict:
         return asyncio.run(sandbox.execute_code(command, language="shell", **kwargs))[0]
@@ -675,9 +667,8 @@ class TestDockerProvider:
                     evaluator_config=_EVALUATOR_CONFIG,
                     config=config,
                 )
-                egress = await sandbox.exec(
-                    "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\"", timeout_s=30
-                )
+                # Only loopback: a host without internet would also fail a connection, but its containers have eth0.
+                interfaces = await sandbox.exec("ls /sys/class/net", timeout_s=30)
             finally:
                 await sandbox.disconnect()
             # The borrower released its client; the group is still up for its owner to stop.
@@ -687,4 +678,4 @@ class TestDockerProvider:
             await owned.aclose()
         assert right["test_case_results"]["01-a"]["score"] == 5.0
         assert wrong["test_case_results"]["01-a"]["score"] == 0.0
-        assert egress.return_code != 0
+        assert interfaces.stdout.split() == ["lo"]
