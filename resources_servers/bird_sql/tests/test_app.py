@@ -345,7 +345,7 @@ def _mock_execute_sqlite(monkeypatch, gold_result, pred_result):
     """Patch eval_utils.execute_sqlite to return canned results based on SQL string."""
     calls = []
 
-    def fake_execute(db_path, sql, timeout_s=None, *, read_only=False):
+    def fake_execute(db_path, sql, timeout_s=None, **_options):
         calls.append(sql)
         return gold_result if "GOLD_SQL" in sql else pred_result
 
@@ -365,7 +365,7 @@ async def test_execute_sqlite_async_success(monkeypatch):
 async def test_execute_sqlite_async_timeout_backstop(monkeypatch):
     """execute_sqlite is mocked, so the in-SQLite timeout is bypassed and the outer wait_for backstop trips."""
 
-    def slow_execute(db_path, sql, timeout_s=None, *, read_only=False):
+    def slow_execute(db_path, sql, timeout_s=None, **_options):
         time.sleep(10)
         return [(1,)]
 
@@ -432,7 +432,7 @@ async def test_execute_and_compare_gold_error(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_and_compare_pred_timeout(monkeypatch):
-    def slow_execute(db_path, sql, timeout_s=None, *, read_only=False):
+    def slow_execute(db_path, sql, timeout_s=None, **_options):
         if "SLOW" in sql:
             time.sleep(10)
         return [(1,)]
@@ -448,7 +448,7 @@ async def test_execute_and_compare_pred_timeout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_and_compare_gold_timeout(monkeypatch):
-    def slow_execute(db_path, sql, timeout_s=None, *, read_only=False):
+    def slow_execute(db_path, sql, timeout_s=None, **_options):
         if "SLOW" in sql:
             time.sleep(10)
         return [(1,)]
@@ -859,6 +859,29 @@ def test_other_dialects_start_without_a_sandbox_probe(tmp_path, monkeypatch):
     server = BirdSqlResourcesServer(config=config, server_client=server_client())
 
     assert server.setup_webserver().router.lifespan_context is parent_lifespan
+
+
+@pytest.mark.parametrize("databases_dir", [None, "/data/bird"])
+@pytest.mark.asyncio
+async def test_startup_probe_opens_every_mounted_database(
+    server_with_mocked_dbs, tmp_path, monkeypatch, databases_dir
+):
+    """A mounted database that does not open fails startup instead of masking every row it holds."""
+    (tmp_path / "OtherDB").mkdir()
+    (tmp_path / "OtherDB" / "OtherDB.sqlite").write_bytes(b"x" * 4096)
+    seen = {}
+
+    async def probe(**kwargs):
+        seen.update(kwargs)
+        return "3.53.1"
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.probe_sandbox", probe)
+    server_with_mocked_dbs.config.sandbox_config.databases_dir = databases_dir
+
+    await server_with_mocked_dbs._probe_sandbox()
+
+    expected = [f"/data/bird/{name}/{name}.sqlite" for name in ("OtherDB", "TestDB")] if databases_dir else []
+    assert list(seen["check_databases"]) == expected
 
 
 @pytest.mark.asyncio

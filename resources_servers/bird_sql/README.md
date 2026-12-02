@@ -62,7 +62,10 @@ a query also matched a question whose gold result is empty.
 - **Database.** The row's database
   is uploaded into each grade's directory (dev's largest is about 600 MB). To skip the upload, set
   `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that holds
-  `<db_id>/<db_id>.sqlite`; the Environment Server's `verifier_sandbox` needs the same mount.
+  `<db_id>/<db_id>.sqlite`; the Environment Server's `verifier_sandbox` needs the same mount. Such a copy is opened
+  `immutable`, which a WAL-mode database such as `card_games.sqlite` needs on a read-only mount; a copy with changes
+  in a `-wal` file beside it is refused, since an immutable open would not read them. The startup probe opens every
+  database under `databases_dir`, so one that does not open stops startup instead of masking its rows.
 - **Limits.** The verifier applies the provider's `no_network` rule. Docker must use its default network configuration
   or `network: none`; E2B denies outbound traffic. On OpenSandbox, use a router that enforces sandbox egress and set
   `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused. The runner

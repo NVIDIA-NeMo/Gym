@@ -44,6 +44,21 @@ def database(tmp_path) -> Path:
     return path
 
 
+@pytest.fixture
+def wal_database(tmp_path) -> Path:
+    """A WAL-mode database with every change in its main file, as BIRD ships card_games.sqlite."""
+    path = tmp_path / "wal" / "WalDB.sqlite"
+    path.parent.mkdir()
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t (x INTEGER)")
+    conn.executemany("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)])
+    conn.commit()
+    conn.close()  # the last connection checkpoints and removes the -wal and -shm files
+    assert path.read_bytes()[18:20] == b"\x02\x02" and sorted(p.name for p in path.parent.iterdir()) == [path.name]
+    return path
+
+
 def run_runner(tmp_path: Path, database: Path | str, *, pred_sql: str, gold_sql: str = "SELECT x FROM t", **request):
     """Run sandbox_runner.py as the sandbox does: in a directory holding it, eval_utils.py and request.json.
 
@@ -151,6 +166,40 @@ class TestRunner:
         assert "is missing in the sandbox" in process.stderr
         assert result is None
         assert not (tmp_path / "absent.sqlite").exists()
+
+    def test_a_mounted_wal_database_opens_immutable_and_writes_nothing_beside_it(self, tmp_path, wal_database):
+        """A read-only mount allows no -shm file, which a plain read-only open of a WAL database creates."""
+        process, result = run_runner(tmp_path, wal_database, pred_sql="SELECT x FROM t ORDER BY x", immutable=True)
+
+        assert process.returncode == 0, process.stderr
+        assert result == {"match": True, "error": None}
+        assert sorted(p.name for p in wal_database.parent.iterdir()) == [wal_database.name]
+
+    def test_a_mounted_database_with_changes_in_its_wal_file_is_refused(self, tmp_path, wal_database):
+        writer = sqlite3.connect(str(wal_database))
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO t VALUES (4)")
+        writer.commit()
+        try:
+            assert wal_database.with_name(f"{wal_database.name}-wal").stat().st_size > 0
+            process, result = run_runner(tmp_path, wal_database, pred_sql="SELECT x FROM t", immutable=True)
+        finally:
+            writer.close()
+
+        assert process.returncode != 0 and "WalDB.sqlite-wal" in process.stderr
+        assert result is None
+
+    def test_every_database_to_check_must_open(self, tmp_path, database, wal_database):
+        (tmp_path / "corrupt.sqlite").write_bytes(b"not a sqlite database")
+        checked = [str(wal_database), str(tmp_path / "absent.sqlite"), str(tmp_path / "corrupt.sqlite")]
+
+        process, result = run_runner(
+            tmp_path, database, pred_sql="SELECT x FROM t", immutable=True, check_databases=checked
+        )
+
+        assert process.returncode != 0 and result is None
+        assert "absent.sqlite is missing" in process.stderr and "corrupt.sqlite cannot be opened" in process.stderr
+        assert "WalDB" not in process.stderr
 
     def test_a_runner_waits_for_the_runner_that_holds_the_lock(self, tmp_path, database):
         """In a sandbox that stays up, a runner an earlier grade left running finishes before the next one's queries
@@ -322,6 +371,7 @@ class TestFreshSandbox:
             "memory_limit_mib": 3072,
             "delete_database": True,
             "database_bytes": database.stat().st_size,
+            "immutable": False,
         }
         assert database_uploads(provider) == [(database, f"{work_dir}/TestDB.sqlite")]
         assert spec.image == "grader:test"
@@ -365,6 +415,8 @@ class TestFreshSandbox:
         _, request = uploaded_request(provider)
         assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
         assert request["delete_database"] is False and request["database_bytes"] is None
+        # The image's copy may be on a read-only mount.
+        assert request["immutable"] is True
         assert database_uploads(provider) == []
 
     @pytest.mark.parametrize(
@@ -482,6 +534,7 @@ class TestLentSandbox:
             "memory_limit_mib": 3072,
             "delete_database": True,
             "database_bytes": database.stat().st_size,
+            "immutable": False,
             # Every runner in the group locks it, so grades in one group never overlap.
             "lock_path": "/tmp/bird_sql/.grade.lock",
         }
@@ -508,6 +561,8 @@ class TestLentSandbox:
         request = json.loads(provider.texts[request_path])
         assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
         assert request["delete_database"] is False and request["database_bytes"] is None
+        # The image's copy may be on a read-only mount.
+        assert request["immutable"] is True
         assert database_uploads(provider) == []
 
     @pytest.mark.asyncio

@@ -9,8 +9,11 @@ them with before, so a query is executed, timed out and compared exactly as it w
 ``request.json`` holds ``database`` (path of the SQLite file, relative to this directory or absolute), ``gold_sql``,
 ``pred_sql``, ``timeout_s`` (per query), ``memory_limit_mib`` (address-space cap, or null), ``delete_database``
 (remove the file afterwards, for a copy uploaded for this grade), ``database_bytes`` (the uploaded copy's expected
-size, or null) and, in a sandbox that stays up, ``lock_path`` (a file every runner in it locks, so one grades at a
-time). The database is opened read-only, so a query that writes fails as a query.
+size, or null), ``immutable`` (true for a copy on a read-only mount, such as an image's ``databases_dir``) and, in a
+sandbox that stays up, ``lock_path`` (a file every runner in it locks, so one grades at a time). The startup probe
+also sends ``check_databases``, every mounted database the server may grade on, each of which must open. The database
+is opened read-only, so a query that writes fails as a query; a mounted copy is opened immutable too, which a WAL-mode
+database on a read-only mount needs, after checking that no ``-wal`` file next to it holds changes it would not read.
 
 ``result.json`` gets ``{"match": bool, "error": tag or null, "sqlite_version": str}``, with the tags of
 ``execute_and_compare``. A nonzero exit means the sandbox could not grade.
@@ -31,17 +34,41 @@ if sys.version_info < (3, 11):
     # would crash the runner instead of scoring as a timeout.
     sys.exit(f"the BIRD grader needs Python 3.11+, got {sys.version}")
 
-from eval_utils import execute_and_compare  # noqa: E402
+from eval_utils import execute_and_compare, execute_sqlite  # noqa: E402
+
+
+def _wal_changes(database: Path) -> str | None:
+    """What an immutable open of ``database`` would miss: changes in a ``-wal`` file beside it, or ``None``."""
+    wal = database.with_name(f"{database.name}-wal")
+    if wal.is_file() and wal.stat().st_size > 0:
+        return f"database {database} has changes in {wal.name}, which an immutable open would not read"
+    return None
+
+
+def _unreadable(database: Path, *, immutable: bool) -> str | None:
+    """Why the grader could not read ``database``, or ``None``; the startup probe checks every mounted database."""
+    if not database.is_file():
+        return f"database {database} is missing in the sandbox"
+    if immutable and (changes := _wal_changes(database)) is not None:
+        return changes
+    opened = execute_sqlite(database, "SELECT count(*) FROM sqlite_master", 30.0, read_only=True, immutable=immutable)
+    return None if opened is not None else f"database {database} cannot be opened read-only"
 
 
 async def _grade(request: dict) -> dict:
     database = Path(request["database"]).resolve()
+    immutable = bool(request.get("immutable"))
     try:
         if not database.is_file():
             raise SystemExit(f"database {database} is missing in the sandbox")
+        if immutable and (changes := _wal_changes(database)) is not None:
+            raise SystemExit(changes)
         expected_bytes = request.get("database_bytes")
         if expected_bytes is not None and database.stat().st_size != expected_bytes:
             raise SystemExit(f"database {database} has {database.stat().st_size} bytes, expected {expected_bytes}")
+        problems = [_unreadable(Path(path), immutable=immutable) for path in request.get("check_databases") or ()]
+        if any(problems):
+            raise SystemExit("\n".join(problem for problem in problems if problem))
         try:
             match, _gold, _pred, error = await execute_and_compare(
                 db_path=database,
@@ -50,6 +77,7 @@ async def _grade(request: dict) -> dict:
                 semaphore=asyncio.Semaphore(1),
                 timeout_s=request["timeout_s"],
                 read_only=True,
+                immutable=immutable,
             )
         except MemoryError:
             # A query that runs out of memory returns None from execute_sqlite; this is the comparison of two result

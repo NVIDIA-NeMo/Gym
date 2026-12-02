@@ -15,7 +15,7 @@ inconclusive, which the caller masks instead of scoring the answer zero. Nothing
 """
 
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -114,17 +114,21 @@ async def grade_in_fresh_sandbox(
     pred_sql: str,
     sql_execution_timeout_s: float,
     metadata: Mapping[str, str],
+    check_databases: Sequence[str] = (),
 ) -> SqliteGrade:
     """Grade one answer in a new sandbox, stopped on every path.
 
     ``database`` is this server's copy of the row's database, uploaded unless ``config.databases_dir`` names the
-    image's copy. ``provider`` is a resolved provider config and ``metadata`` the sandbox metadata.
+    image's copy. ``provider`` is a resolved provider config and ``metadata`` the sandbox metadata. The runner also
+    opens every database in ``check_databases`` (paths in the sandbox) and fails if one does not open.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the sandbox could not start or receive the database,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
     request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
+    if check_databases:
+        request["check_databases"] = list(check_databases)
 
     async def setup(sandbox: AsyncSandbox, call_dir: str) -> None:
         await _ensure_runtime(sandbox, config)
@@ -223,6 +227,8 @@ def _grade_request(
         "delete_database": upload,
         # Lets the runner tell a truncated upload, an infrastructure fault, from the model's query failing.
         "database_bytes": database.stat().st_size if upload else None,
+        # The image's copy may sit on a read-only mount, where a WAL-mode database opens only immutable.
+        "immutable": not upload,
     }
 
     async def deliver_database(sandbox: AsyncSandbox, call_dir: str) -> None:
@@ -239,12 +245,14 @@ async def probe_sandbox(
     db_id: str,
     sql_execution_timeout_s: float,
     metadata: Mapping[str, str],
+    check_databases: Sequence[str] = (),
 ) -> str:
     """Grade one known answer the way every row is graded, and return the SQLite version that grades.
 
     Run once at startup with a small database, so a provider that cannot start sandboxes or deliver the database or
     the runtime, an image without the shell its provider runs commands with, or a ``databases_dir`` the image lacks
-    fails the server instead of masking every row.
+    fails the server instead of masking every row. ``check_databases`` names every mounted database rows may grade
+    on, each of which must open.
 
     Raises:
         SandboxVerificationError: The sandbox could not grade.
@@ -259,6 +267,7 @@ async def probe_sandbox(
         pred_sql=PROBE_SQL,
         sql_execution_timeout_s=sql_execution_timeout_s,
         metadata=metadata,
+        check_databases=check_databases,
     )
     if not grade.match or grade.sqlite_version is None:
         raise RuntimeError(f"the probe answer did not match in the verifier sandbox: {grade}")

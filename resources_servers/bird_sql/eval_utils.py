@@ -38,12 +38,14 @@ _PROGRESS_HANDLER_INTERVAL = 1000
 
 
 def execute_sqlite(
-    db_path: Path, sql: str, timeout_s: Optional[float] = None, *, read_only: bool = False
+    db_path: Path, sql: str, timeout_s: Optional[float] = None, *, read_only: bool = False, immutable: bool = False
 ) -> Optional[ResultSet]:
     """Execute SQL against a SQLite database file and return all rows.
 
     Returns ``None`` if execution raises (syntax error, missing table, etc.). With ``read_only`` the file is opened
-    read-only, so a query that writes (``DROP TABLE``) fails instead of changing the database.
+    read-only, so a query that writes (``DROP TABLE``) fails instead of changing the database. ``immutable`` (with
+    ``read_only``) also skips locking and the ``-wal`` and ``-shm`` files, so a WAL-mode database on a read-only mount
+    opens; it reads the main file only, so the caller checks that no ``-wal`` file holds changes.
 
     When ``timeout_s`` is given, a SQLite progress handler aborts the query from *inside* SQLite once it has
     been running that long, and ``TimeoutError`` is raised (distinct from the ``None`` returned for query errors).
@@ -56,7 +58,8 @@ def execute_sqlite(
     timed_out = False
     try:
         if read_only:
-            conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+            query = "mode=ro&immutable=1" if immutable else "mode=ro"
+            conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?{query}", uri=True)
         else:
             conn = sqlite3.connect(str(db_path))
         conn.text_factory = lambda b: b.decode(errors="ignore")
@@ -89,6 +92,7 @@ async def execute_sqlite_async(
     raise_on_timeout: bool = False,
     *,
     read_only: bool = False,
+    immutable: bool = False,
 ) -> Optional[ResultSet]:
     """Execute SQL asynchronously in a worker thread, bounded by semaphore.
 
@@ -102,7 +106,7 @@ async def execute_sqlite_async(
     async with semaphore:
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(execute_sqlite, db_path, sql, timeout_s, read_only=read_only),
+                asyncio.to_thread(execute_sqlite, db_path, sql, timeout_s, read_only=read_only, immutable=immutable),
                 timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S,
             )
         except asyncio.TimeoutError:
@@ -373,12 +377,13 @@ async def execute_and_compare(
     timeout_s: float = 30.0,
     *,
     read_only: bool = False,
+    immutable: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag)."""
 
     async def run(sql: str) -> Optional[ResultSet]:
         return await execute_sqlite_async(
-            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=read_only
+            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=read_only, immutable=immutable
         )
 
     return await _compare(run, run, gold_sql, pred_sql)

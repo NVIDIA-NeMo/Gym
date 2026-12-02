@@ -330,11 +330,15 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
     async def _probe_sandbox(self) -> None:
         """Fail startup, instead of masking every row, when the verifier sandbox cannot grade.
 
-        The probe grades a known answer on the smallest database, delivered the way every row's is.
+        The probe grades a known answer on the smallest database, delivered the way every row's is. With
+        ``databases_dir``, it also opens every database the image's copy holds, so one that does not open on the mount
+        (a WAL-mode database with changes in its ``-wal`` file) fails startup instead of masking all its rows.
         """
-        database = min(self._databases_dir.glob("*/*.sqlite"), key=lambda path: path.stat().st_size, default=None)
+        databases = sorted(self._databases_dir.glob("*/*.sqlite"))
+        database = min(databases, key=lambda path: path.stat().st_size, default=None)
         if database is None:
             raise RuntimeError(f"no BIRD database under {self._databases_dir} to probe the verifier sandbox with")
+        mounted = self.config.sandbox_config.databases_dir
         try:
             sqlite_version = await probe_sandbox(
                 provider=self._sandbox_provider,
@@ -343,6 +347,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 db_id=database.parent.name,
                 sql_execution_timeout_s=self.config.sql_execution_timeout_s,
                 metadata={**self._sandbox_metadata, "db_id": database.parent.name[:63]},
+                check_databases=[f"{mounted}/{path.parent.name}/{path.name}" for path in databases] if mounted else (),
             )
         except (SandboxVerificationError, RuntimeError) as e:
             raise RuntimeError(
