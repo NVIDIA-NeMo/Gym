@@ -45,6 +45,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
+from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
@@ -363,8 +364,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
     async def _stop_session_sandbox(self, session_id: str) -> None:
         sandbox = self._session_id_to_sandbox.get(session_id)
         if sandbox is not None:
-            async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await sandbox.stop()
+            await sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
             # Keep ownership when stop fails so close can retry.
             self._session_id_to_sandbox.pop(session_id, None)
 
@@ -420,7 +420,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         eval_sandbox_spec = SandboxSpec(
-            image=verify_request.docker_image,
+            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR
@@ -673,8 +673,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 return await self._verify_sandbox(eval_sandbox, body, golden_patch_output=golden_patch_output)
             finally:
                 try:
-                    async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                        await eval_sandbox.stop()
+                    await eval_sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
                 except Exception:
                     LOG.exception("Failed to stop Terminal-Bench golden-patch sandbox")
         return await self._verify_sandbox(self._session_id_to_sandbox[request.session[SESSION_ID_KEY]], body)

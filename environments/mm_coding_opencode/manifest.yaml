@@ -6,10 +6,32 @@ integration_profile: custom-gym-agent-loop
 domain: coding
 description: Opencode visual coding with resource-owned task sandboxes and independent
   quality grading.
-modality: image,text
+modality:
+- text
+- image
 licensing: Apache-2.0
 authors:
 - Fuxiao Liu
+maintainers:
+- yfw
+capabilities:
+- coding
+- coding/code_generation
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- multimodal_generation_and_editing
+- multimodal_generation_and_editing/image_generation_and_editing
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- planning_and_autonomy
+- planning_and_autonomy/self_verification
+domains:
+- computer_science
+- arts_design
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0

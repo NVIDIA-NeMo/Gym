@@ -215,9 +215,15 @@ set +e
 
 {reset_tests}
 {apply_test_patch}
+# Runners such as jest report on stderr, which a provider may return apart from stdout, so both
+# streams go inside the markers. Each is captured whole: an interleaved stream can split a result
+# line, as when a subprocess's stderr lands between `test x ... ok` and its newline. The child shell
+# keeps a test command's own `exit` or `exec` from skipping the replay below.
 echo "{TEST_OUTPUT_BEGIN}"
-timeout --signal=TERM --kill-after=10s {test_timeout_s}s bash -c {shlex.quote(run_tests)}
+timeout --signal=TERM --kill-after=10s {test_timeout_s}s bash -c {shlex.quote(run_tests)} \
+    >/tmp/nemo_gym_test_stdout.log 2>/tmp/nemo_gym_test_stderr.log
 __test_exit=$?
+cat /tmp/nemo_gym_test_stdout.log; echo; cat /tmp/nemo_gym_test_stderr.log
 echo "{TEST_OUTPUT_END}"
 {reset_tests}
 exit $__test_exit
@@ -297,9 +303,15 @@ async def run_verification(
 
         await asyncio.to_thread(_persist_log)
 
-    if getattr(result, "error_type", None) is not None or result.return_code is None:
-        return VerificationResult(False, False, False, None, output, "provider did not report a process exit")
-    if result.return_code == EXIT_UNSAFE_PATH:
+    error_type = getattr(result, "error_type", None)
+    if error_type is not None or result.return_code is None:
+        reason = error_type or "no exit status"
+        return VerificationResult(
+            False, False, False, None, output, f"test run did not finish ({reason}): {(result.stderr or '')[-500:]}"
+        )
+    # The setup exit codes only apply before the test command starts.
+    setup_failed = TEST_OUTPUT_BEGIN not in output
+    if setup_failed and result.return_code == EXIT_UNSAFE_PATH:
         return VerificationResult(
             True,
             False,
@@ -309,15 +321,15 @@ async def run_verification(
             "patch targets a symlink or special file",
             failure_kind=AGENT_INVALID_OUTPUT,
         )
-    if result.return_code == EXIT_NO_TIMEOUT:
+    if setup_failed and result.return_code == EXIT_NO_TIMEOUT:
         return VerificationResult(False, False, False, None, output, "verifier image is missing GNU timeout")
-    if result.return_code == EXIT_PREFLIGHT_FAILED:
+    if setup_failed and result.return_code == EXIT_PREFLIGHT_FAILED:
         return VerificationResult(False, False, False, None, output, "trusted patch preflight failed")
-    if result.return_code == EXIT_WRONG_BASE:
+    if setup_failed and result.return_code == EXIT_WRONG_BASE:
         return VerificationResult(False, False, False, None, output, "verifier image does not match task base")
-    if result.return_code == EXIT_NO_REPO:
+    if setup_failed and result.return_code == EXIT_NO_REPO:
         return VerificationResult(False, False, False, None, output, f"{REPO_DIRECTORY} is not present in the image")
-    if result.return_code == EXIT_NO_CONDA:
+    if setup_failed and result.return_code == EXIT_NO_CONDA:
         return VerificationResult(False, False, False, None, output, f"conda env {CONDA_ENV!r} missing in the image")
     if PATCH_FAILED in output:
         # A verdict, not an infrastructure fault: the patch does not apply to base_commit.
@@ -325,18 +337,26 @@ async def run_verification(
             True, False, False, None, output, "patch does not apply", failure_kind=AGENT_INVALID_OUTPUT
         )
 
-    if result.return_code not in {0, 1}:
+    if result.return_code in {124, 137} and TEST_PATCH_FAILED not in output:
         return VerificationResult(True, False, True, None, output, "test process failed or exceeded its deadline")
 
     statuses = await asyncio.to_thread(parse_log_pytest, slice_test_output(output))
     report = grade(statuses, inputs.fail_to_pass, inputs.pass_to_pass)
     test_patch_failed = TEST_PATCH_FAILED in output
+    test_process_failed = result.return_code not in {0, 1}
+    report["resolved"] = bool(report["resolved"]) and not test_process_failed and not test_patch_failed
     return VerificationResult(
         completed=not test_patch_failed,
-        resolved=bool(report["resolved"]) and not test_patch_failed,
+        resolved=report["resolved"],
         patch_applied=True,
         test_results=report,
         test_output=output,
-        error="held-out test patch did not apply" if test_patch_failed else None,
+        error=(
+            "held-out test patch did not apply"
+            if test_patch_failed
+            else "test process failed"
+            if test_process_failed
+            else None
+        ),
         test_patch_failed=test_patch_failed,
     )

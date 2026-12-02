@@ -4,6 +4,7 @@
 """The gateway selects source-compatible parents and preserves root capture."""
 
 import asyncio
+from copy import deepcopy
 
 import pytest
 
@@ -26,20 +27,37 @@ def ledger(request, tmp_path):
     return InMemoryLineageStore() if request.param == "memory" else FileLineageStore(tmp_path)
 
 
-async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, started=None, finish=None, model="model"):
+async def _serve(
+    ledger,
+    call_id,
+    items,
+    *,
+    ordinary=False,
+    splice=False,
+    started=None,
+    finish=None,
+    model="model",
+    match_chat_tool_reasoning=False,
+    mode="source_history",
+    served_message=None,
+    cum_hash=None,
+):
     context = CaptureContext(
         capture_key="rollout-1",
         model_call_id=call_id,
         token_sink=None,
         lineage_store=ledger,
         external_staging=True,
-        parent_resolution_mode="source_history",
+        parent_resolution_mode=mode,
+        match_chat_tool_reasoning=match_chat_tool_reasoning,
     )
     token = set_token_sink(context)
     handler = VLLMWorkerCaptureHandler()
     try:
         await resolve_parent(items)
         candidate = context.capture_admission
+        if candidate is None:
+            return context, candidate
         await register_call_intent()
         if ordinary:
             context.parent_resolution_mode = "fingerprint"
@@ -51,25 +69,32 @@ async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, starte
                     "mode": "token_in",
                 }
             )
-        handler.prepare_request({"model": model, "messages": items})
+        request_payload = {"model": model, "messages": items}
+        wire_messages = deepcopy(items)
+        handler.prepare_request(request_payload)
+        assert request_payload["messages"] == wire_messages == context.request_items
         if started is not None:
             started.set()
         if finish is not None:
             await finish.wait()
         coords = dict(model_call_id=call_id, staging_key=f"rollout-1/{call_id}")
+        if cum_hash is not None:
+            coords["cumulative_hash"] = cum_hash
         if splice:
             coords.update(
                 parent_call_id=candidate.parent_call_id, prev_len=candidate.prev_len, cum_len=candidate.prev_len + 3
             )
         handler.prepare_response({"ng_commit_coords": _staged_coords(**coords)})
-        await handler.finalize_response(
-            {
-                "id": f"response-{call_id}",
-                "output": [
-                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}
-                ],
-            }
-        )
+        payload = {"id": f"response-{call_id}"}
+        if served_message is not None:
+            payload["choices"] = [{"message": served_message, "finish_reason": "tool_calls"}]
+        else:
+            payload["output"] = [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]}
+            ]
+        wire_payload = deepcopy(payload)
+        await handler.finalize_response(payload)
+        assert payload == wire_payload
         return context, candidate
     finally:
         reset_token_sink(token)
@@ -104,6 +129,217 @@ async def test_source_rewrite_roots_without_candidate_and_keeps_source_evidence(
         splice=True,
     )
     assert next_admission.staging_chain == ["rollout-1/c2"]
+
+
+_CHAT_PROMPT = [{"role": "user", "content": "Use a tool"}]
+
+
+def _chat_tool_turn(content):
+    return {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "Read", "arguments": '{"path":"fixture","options":{"first":1,"second":2}}'},
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "argument_order",
+        "empty_reasoning",
+        "null_content",
+        "omitted_content",
+        "false_content",
+        "number_content",
+        "list_content",
+        "object_content",
+        "null_without_reasoning",
+        "omitted_without_reasoning",
+        "argument_value",
+        "tool_name",
+        "tool_id",
+        "thinking",
+        "aliases",
+        "visible",
+        "visible_match",
+        "visible_changed",
+        "nested_tags",
+        "pre_opt_in",
+    ],
+)
+async def test_chat_tool_reasoning_matches_only_equivalent_transitions(ledger, mode, change):
+    visible = "I will read the file. " if change in ("visible_match", "visible_changed") else ""
+    served = _chat_tool_turn(f"<think>Use the fixture. </think>{visible}")
+    original = deepcopy(served)
+    _, first = await _serve(
+        ledger,
+        "first",
+        _CHAT_PROMPT,
+        mode=mode,
+        match_chat_tool_reasoning=change != "pre_opt_in",
+        served_message=served,
+    )
+    assert first.mode == "text"
+    assert served == original
+    echo = {**_chat_tool_turn(visible), "reasoning_content": "Use the fixture. "}
+    if change == "empty_reasoning":
+        echo = {**deepcopy(served), "reasoning_content": ""}
+    matches = change in (None, "empty_reasoning", "null_content", "omitted_content", "visible_match")
+    if change in ("null_content", "null_without_reasoning"):
+        echo["content"] = None
+    if change in ("omitted_content", "omitted_without_reasoning"):
+        echo.pop("content")
+    if change in ("null_without_reasoning", "omitted_without_reasoning"):
+        echo.pop("reasoning_content")
+    if change in ("false_content", "number_content", "list_content", "object_content"):
+        echo["content"] = {"false_content": False, "number_content": 0, "list_content": [], "object_content": {}}[
+            change
+        ]
+    tool = echo["tool_calls"][0]
+    if change == "argument_order":
+        tool["function"]["arguments"] = '{"path":"fixture","options":{"second":2,"first":1}}'
+    if change == "argument_value":
+        tool["function"]["arguments"] = '{"path":"other","options":{"first":1,"second":2}}'
+    if change == "tool_name":
+        tool["function"]["name"] = "read"
+    if change == "tool_id":
+        tool["id"] = "call1"
+    if change == "thinking":
+        echo["reasoning_content"] = "Use the fixture."
+    if change == "aliases":
+        echo["reasoning"] = "An inconsistent alias"
+    if change == "visible":
+        echo["content"] = "A visible answer"
+    if change == "visible_changed":
+        echo["content"] = visible.rstrip()
+    if change == "nested_tags":
+        echo["reasoning_content"] = "<think>literal text</think>"
+    # Parsed argument values and key order agree despite reserialization.
+    if change is None:
+        tool["function"]["arguments"] = '{ "path": "fixture", "options": {"first": 1, "second": 2} }'
+    history = _CHAT_PROMPT + [echo, {"role": "tool", "tool_call_id": tool["id"], "content": "result"}]
+    wire_history = deepcopy(history)
+    if mode == "fingerprint" and change in ("false_content", "number_content", "object_content"):
+        with pytest.raises(RuntimeError, match="ledger lineage resolution failed"):
+            await _serve(ledger, "second", history, mode=mode, match_chat_tool_reasoning=True)
+        assert history == wire_history
+        return
+    context, second = await _serve(
+        ledger,
+        "second",
+        history,
+        mode=mode,
+        match_chat_tool_reasoning=True,
+        served_message=served,
+        splice=matches,
+    )
+    assert context.request_items == wire_history == history
+    if matches:
+        assert second.mode == ("candidate" if mode == "source_history" else "token_in")
+        assert second.parent_call_id == "first"
+        assert context.committed
+    elif mode == "source_history":
+        assert second.mode == "text" and second.parent_call_id is None
+    else:
+        assert second is None and context.parent_resolution.reason == "no_match"
+
+
+@pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
+@pytest.mark.parametrize("content", ["", None, "omitted"])
+async def test_equivalent_chat_tool_reasoning_leaves_conflicting_parents_ambiguous(ledger, mode, content):
+    served = _chat_tool_turn("<think>Find the fixture</think>")
+    for call, digest in [("first", "a" * 64), ("second", "b" * 64)]:
+        await _serve(
+            ledger,
+            call,
+            _CHAT_PROMPT,
+            mode=mode,
+            match_chat_tool_reasoning=True,
+            served_message=served,
+            cum_hash=digest,
+        )
+    echo = {**_chat_tool_turn(content), "reasoning_content": "Find the fixture"}
+    if content == "omitted":
+        echo.pop("content")
+    history = _CHAT_PROMPT + [echo, {"role": "tool", "tool_call_id": "call-1", "content": "result"}]
+    context, last = await _serve(ledger, "third", history, mode=mode, match_chat_tool_reasoning=True)
+    if mode == "source_history":
+        assert last.mode == "text" and last.root_reason == "ambiguous_candidate"
+    else:
+        assert last is None and context.parent_resolution.reason == "ambiguous"
+
+
+@pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
+@pytest.mark.parametrize("content", [None, "omitted"])
+@pytest.mark.parametrize("change", [None, "visible", "thinking", "tool_id", "tool_name", "arguments", "ambiguous"])
+async def test_nullable_reasoning_tool_content_in_retained_history(ledger, mode, content, change):
+    served = _chat_tool_turn("<think>Find the fixture</think>")
+    await _serve(ledger, "first", _CHAT_PROMPT, mode=mode, match_chat_tool_reasoning=True, served_message=served)
+    echo = {**_chat_tool_turn(""), "reasoning_content": "Find the fixture"}
+    history = _CHAT_PROMPT + [echo, {"role": "tool", "tool_call_id": "call-1", "content": "result"}]
+    _, second = await _serve(ledger, "second", history, mode=mode, match_chat_tool_reasoning=True, splice=True)
+    assert second.parent_call_id == "first"
+    if change == "ambiguous":
+        _, retry = await _serve(
+            ledger,
+            "retry",
+            history,
+            mode=mode,
+            match_chat_tool_reasoning=True,
+            splice=True,
+            cum_hash="b" * 64,
+        )
+        assert retry.parent_call_id == "first"
+    retained = deepcopy(history) + [
+        {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+        {"role": "user", "content": "continue"},
+    ]
+    if content is None:
+        retained[1]["content"] = None
+    else:
+        retained[1].pop("content")
+    tool = retained[1]["tool_calls"][0]
+    if change == "visible":
+        retained[1]["content"] = "Changed visible text"
+    elif change == "thinking":
+        retained[1]["reasoning_content"] = "Find another fixture"
+    elif change == "tool_id":
+        tool["id"] = retained[2]["tool_call_id"] = "changed-call"
+    elif change == "tool_name":
+        tool["function"]["name"] = "Changed"
+    elif change == "arguments":
+        tool["function"]["arguments"] = '{"path":"other","options":{"first":1,"second":2}}'
+    wire_history = deepcopy(retained)
+    context, third = await _serve(
+        ledger,
+        "third",
+        retained,
+        mode=mode,
+        match_chat_tool_reasoning=True,
+        splice=change is None,
+    )
+    assert context.request_items == retained == wire_history
+    assert history[1]["content"] == ""
+    if change is None:
+        assert third.mode == ("candidate" if mode == "source_history" else "token_in")
+        assert third.parent_call_id == "second"
+        assert third.staging_chain == ["rollout-1/first", "rollout-1/second"]
+        assert context.committed
+        assert not (await ledger.manifest("rollout-1"))["failures"]
+    elif mode == "source_history":
+        assert third.mode == "text" and third.parent_call_id is None
+        assert third.root_reason == ("ambiguous_candidate" if change == "ambiguous" else "no_prefix_match")
+    else:
+        assert third is None
+        assert context.parent_resolution.reason == ("ambiguous" if change == "ambiguous" else "no_match")
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "assistant", "user"])
