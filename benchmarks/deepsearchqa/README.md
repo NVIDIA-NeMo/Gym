@@ -44,10 +44,17 @@ gym eval run \
   --benchmark deepsearchqa/configs/deepsearchqa_codex \
   --split benchmark \
   --output results/deepsearchqa_codex.jsonl \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
   --model-type <model-type> \
   --model <model> \
   --limit 1
 ```
+
+The configs name the sandbox provider `sandbox` but do not load one, so the
+command loads OpenSandbox's config (set `OPENSANDBOX_DOMAIN` and
+`OPENSANDBOX_API_KEY`). The other provider configs under
+`nemo_gym/sandbox/providers/<provider>/configs/` bind the same name, so another
+provider is a different `--config` path.
 
 The available
 copies are Claude Code, Codex, OpenCode, Pi, Hermes, OpenClaw, Kilocode, Cline,
