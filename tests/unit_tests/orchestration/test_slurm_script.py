@@ -2939,6 +2939,15 @@ def test_the_router_lists_every_node_of_a_per_node_tier(tmp_path):
     assert "gym_nodes[10]" not in router
 
 
+def test_a_router_that_starts_after_its_components_waits_for_every_node_of_a_per_node_tier(tmp_path):
+    services = _per_node_services()
+    services["policy"]["health_check"] = {"start": "after_components"}
+    script = _pd_script(tmp_path, services=services)
+    router = script.index("# service: policy\n")
+    assert [script.index(f"Wait for policy-prefill-node{i}") < router for i in range(1, 4)] == [True] * 3
+    assert [script.index(f"Wait for policy-decode-node{i}") < router for i in range(1, 6)] == [True] * 5
+
+
 def test_a_per_node_tier_is_sized_as_one_node(tmp_path):
     # TP4 on a 4-GPU node fills it; judged against the pool total it would warn of idle GPUs.
     import warnings

@@ -1053,18 +1053,18 @@ def build_sbatch_script(
             for part_path, part in walk_components(path, service)[:-1]
             if part.health_check
         ]
-        for path, part in walk_components(name, service)[:-1]:
-            if isinstance(part, VllmNodeServiceConfig) and part.server_per_node and part.health_check:
-                start, count = offsets[part.node_pool]
+        for part_path, part in walk_components(path, service)[:-1]:
+            if getattr(part, "server_per_node", False) and part.health_check:
                 waits += [
                     render_health_check(
-                        f"{component_step_name(path)}-node{i}",
+                        f"{component_step_name(part_path)}-node{i}",
                         part.health_check.port,
                         part.health_check.path,
                         part.health_check.timeout_seconds,
-                        _probe_host(start + i),
+                        _probe_host(node),
                     )
-                    for i in range(1, count)
+                    for i, node in enumerate(plan.component(part_path).nodes)
+                    if i > 0
                 ]
         return "\n".join([*waits, step])
 
