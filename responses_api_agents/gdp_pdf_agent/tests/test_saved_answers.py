@@ -211,9 +211,8 @@ async def test_adapter_failure_keeps_saved_answer_and_resume_never_regenerates(t
                     ),
                     server_client=client(),
                 )
-                # Then grade on the local provider with this interpreter.
+                # Then grade on the local provider with this interpreter; it ignores E2B's no-network options.
                 resource._sandbox_provider = {"local": {"workspace_root": str(tmp_path / "sandboxes")}}
-                resource._sqlite_sandbox_config = resource.config.sandbox_config
                 row.update(
                     db_id="fixture",
                     gt_sql="SELECT 2" if case == "bird_wrong" else "SELECT 1",

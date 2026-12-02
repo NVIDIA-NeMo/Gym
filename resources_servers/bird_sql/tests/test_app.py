@@ -3,8 +3,10 @@
 import asyncio
 import datetime
 import decimal
+import gc
 import importlib.util
 import io
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -170,9 +172,9 @@ def server_with_mocked_dbs(tmp_path, monkeypatch):
         **local_sandbox_settings(tmp_path),
     )
     server = BirdSqlResourcesServer(config=config, server_client=server_client())
-    # Exercise the real runner on the fixture database without provisioning a container.
+    # Exercise the real runner on the fixture database without provisioning a container. The local provider ignores
+    # the no-network options the server took from the configured provider.
     server._sandbox_provider = {"local": {"workspace_root": str(tmp_path / "sandboxes")}}
-    server._sqlite_sandbox_config = config.sandbox_config
     return server
 
 
@@ -810,6 +812,8 @@ async def test_verify_sends_the_row_database_and_both_queries_to_the_sandbox(
     )
     assert seen["sql_execution_timeout_s"] == 10.0
     assert seen["metadata"] == {"benchmark": "bird_sql", "db_id": "TestDB"}
+    # The server's own sandbox starts with the configured provider's no_network rule.
+    assert seen["config"].provider_options["network_policy"] == {"defaultAction": "deny", "egress": []}
 
 
 @pytest.mark.asyncio
@@ -1144,6 +1148,92 @@ async def test_grades_in_one_lent_group_run_one_at_a_time(server_with_mocked_dbs
     assert max(overlap) == 2
     # No lock outlives the grades that held it.
     assert len(server_with_mocked_dbs._lent_sandbox_locks) == 0
+
+
+def _lent_request_in(sandbox_id: str) -> BirdSqlVerifyRequest:
+    access = {**_ACCESS, "connection": {**_ACCESS["connection"], "descriptor": {"sandbox_id": sandbox_id}}}
+    return _lent_request("```sql\nSELECT 1\n```", access=access)
+
+
+@pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
+@pytest.mark.asyncio
+async def test_max_concurrency_bounds_grades_in_lent_groups_and_own_sandboxes(
+    server_with_mocked_dbs, monkeypatch, lent
+):
+    """Each grade uploads the row's database from this server, so max_concurrency bounds them on both paths."""
+    running, peak = [0], [0]
+
+    async def _grade(*_args, **_kwargs):
+        running[0] += 1
+        peak[0] = max(peak[0], running[0])
+        await asyncio.sleep(0.02)
+        running[0] -= 1
+        return SqliteGrade(True, None)
+
+    async def _borrow(access):
+        return _LentSandbox()
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", _grade)
+    requests = [
+        _lent_request_in(f"attempt-{i}") if lent else _make_verify_request("```sql\nSELECT 1\n```") for i in range(10)
+    ]
+
+    await asyncio.wait_for(asyncio.gather(*(server_with_mocked_dbs.verify(r) for r in requests)), timeout=10)
+
+    assert peak[0] == server_with_mocked_dbs.config.max_concurrency == 4
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_lent_grade_releases_its_client_lock_and_slot(server_with_mocked_dbs, monkeypatch):
+    """A /verify whose client went away releases what it held, so a resent /verify grades at once."""
+    lent, started = [], asyncio.Event()
+
+    async def _borrow(access):
+        lent.append(_LentSandbox())
+        return lent[-1]
+
+    async def _stuck(*_args, **_kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _stuck)
+    task = asyncio.create_task(server_with_mocked_dbs.verify(_lent_request_in("attempt-1")))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    task.cancel()
+    await asyncio.wait([task], timeout=5)
+
+    assert task.cancelled()
+    del task
+    gc.collect()  # a cancelled task that is still referenced keeps its lock alive
+    assert [sandbox.disconnected for sandbox in lent] == [1]
+    assert server_with_mocked_dbs._semaphore._value == server_with_mocked_dbs.config.max_concurrency
+    assert len(server_with_mocked_dbs._lent_sandbox_locks) == 0
+
+
+@pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
+@pytest.mark.asyncio
+async def test_each_failed_attempt_names_the_sandbox_it_used(server_with_mocked_dbs, monkeypatch, caplog, lent):
+    async def _down(*_args, **_kwargs):
+        raise SandboxVerificationError(PROVIDER_UNAVAILABLE, "down")
+
+    async def _borrow(access):
+        return _LentSandbox()
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _down)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", _down)
+
+    with caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
+        request = _lent_request_in("attempt-1") if lent else _make_verify_request("```sql\nSELECT 1\n```")
+        await server_with_mocked_dbs.verify(request)
+
+    attempts = [record.getMessage() for record in caplog.records if "failed on id=" in record.getMessage()]
+    label = "(lent)" if lent else "(own)"
+    assert len(attempts) == 3 and all(f"BIRD verifier sandbox {label} failed" in message for message in attempts)
 
 
 # ---------------------------------------------------------------------------

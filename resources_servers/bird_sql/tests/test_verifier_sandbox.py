@@ -372,8 +372,10 @@ class TestFreshSandbox:
     async def test_a_cancelled_grade_still_stops_its_sandbox(self, database):
         provider = ScriptedProvider(hang=asyncio.Event())
         task = asyncio.create_task(grade(provider, database))
-        while not provider.commands:
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(10):
+            while not provider.commands and not task.done():
+                await asyncio.sleep(0.01)
+        assert provider.commands, "the grade ended before its runner started"
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
