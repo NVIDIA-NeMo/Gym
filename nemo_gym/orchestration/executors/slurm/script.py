@@ -1436,8 +1436,12 @@ def build_sbatch_script(
     extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
     driver_env = dict(config.driver.env)
     for name in config.deferred_host_services:
-        # A pinned service's host is its pool's first node, which only the running job knows.
-        first_node = offsets[config.services[name].node_pool][0]
+        # The host is the node answering the service's API, which only the running job knows.
+        service = config.services[name]
+        if service.node_pool is not None:
+            first_node = offsets[service.node_pool][0]
+        else:
+            first_node = _vllm_api_node(service, compute, driver_node, total_nodes) or 0
         driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{first_node}]"
     if instrumented:
         driver_env = {

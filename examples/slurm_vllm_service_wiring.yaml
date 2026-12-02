@@ -85,6 +85,7 @@ driver:
         extra_grader:
           responses_api_models:
             openai_model:
+              entrypoint: app.py
               openai_base_url: service:hosted_grader.url
               openai_model: service:hosted_grader.model
               openai_api_key: service:hosted_grader.api_key

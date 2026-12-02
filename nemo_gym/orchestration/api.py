@@ -191,11 +191,14 @@ class BaseModelServiceConfig(BaseServiceConfig):
     model: str
     port: int = 8000
     served_model_name: str | None = None
+    # Set by SubmitConfig when an unpinned service may answer on a node other than the driver's.
+    _defer_host: bool = PrivateAttr(default=False)
 
     def accessors(self, name: str) -> ServiceAccessors:
         """The fields `service:` references can read. Without a node pool the service shares the driver's
-        node; a pinned one is on its pool's first node, which only the running job knows."""
-        deferred = self.node_pool is not None
+        node, unless the job has several pools; a pinned one is on its pool's first node. The running job
+        knows those hosts."""
+        deferred = self.node_pool is not None or self._defer_host
         host = f"${{oc.env:{service_host_env_var(name)}}}" if deferred else "localhost"
         return ServiceAccessors(
             url=f"http://{host}:{self.port}/v1",
@@ -1008,6 +1011,10 @@ class SubmitConfig(_StrictModel):
                         )
                     benchmark.run.update(copy.deepcopy(policy_run))
 
+        if isinstance(compute, SlurmComputeConfig) and len(compute.node_pools) > 1:
+            for service in self.services.values():
+                if isinstance(service, VllmServiceConfig) and service.node_pool is None:
+                    service._defer_host = True
         for bench_name, benchmark in self.driver.benchmarks.items():
             try:
                 benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
@@ -1020,8 +1027,9 @@ class SubmitConfig(_StrictModel):
             name
             for name, service in self.services.items()
             if isinstance(service, BaseModelServiceConfig)
-            and service.node_pool is not None
+            and (service.node_pool is not None or service._defer_host)
             and f"oc.env:{service_host_env_var(name)}" in runs
+            and service_host_env_var(name) not in {service_host_env_var(n) for n in self._deferred_host_services}
         }
         check_host_var_collisions(self._deferred_host_services)
 
