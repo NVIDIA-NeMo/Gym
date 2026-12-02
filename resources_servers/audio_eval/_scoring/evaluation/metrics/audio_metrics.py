@@ -199,7 +199,8 @@ class AudioMetrics(BaseMetrics):
         # (also as 'Judgement: [Yes]'). The last of either wins.
         verdicts = list(
             re.finditer(
-                r"Rating:[\s*_\[(]*(?P<rating>[-+]?[0-9]+(?:\.[0-9]+)?)[ \t*_\])]*(?P<scale>/\s*[0-9]+(?:\.[0-9]+)?)?"
+                r"Rating:[\s*_\[(]*(?P<rating>[-+]?[0-9]+(?:\.[0-9]+)?)[ \t*_\])]*"
+                r"(?P<scale>/[ \t*_]*(?P<denominator>[-+]?[0-9]+(?:\.[0-9]+)?)?)?"
                 r"|Judgement:[\s*_\[]*(?P<judgement>Yes|No)\b",
                 judgement_text,
                 re.IGNORECASE,
@@ -212,8 +213,9 @@ class AudioMetrics(BaseMetrics):
             is_yes = last.group("judgement").lower() == "yes"
             return is_yes, 5.0 if is_yes else 0.0
         rating = float(last.group("rating"))
-        scale = last.group("scale")
-        on_scale = not scale or float(scale[1:].strip()) == 5.0
+        # A slash means the judge named a scale: it must be a readable 5.
+        denominator = last.group("denominator")
+        on_scale = not last.group("scale") or (denominator is not None and float(denominator) == 5.0)
         if not on_scale or not 0.0 <= rating <= 5.0:
             return False, 0.0
         return rating >= 3.0, rating
