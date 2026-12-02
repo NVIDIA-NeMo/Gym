@@ -43,7 +43,7 @@ shared_run_warmup_env_vars:
   # Copy the same pinned x86_64 ripgrep binary here; it runs in the sandbox.
   # Check the sandbox connection in env.yaml too. Its /mnt/s3-data runtime
   # paths are sandbox paths, independent of these Slurm container mounts.
-  LOCAL_RIPGREP_BINARY_PATH: ${oc.env:PWD}/results/rg
+  LOCAL_RIPGREP_BINARY_PATH: /scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg
 
   # Capacity examples from HSG, not verified AGA budgets. Check node RAM and
   # df -hT /tmp inside the container. This path is used directly, not bind-mounted.
