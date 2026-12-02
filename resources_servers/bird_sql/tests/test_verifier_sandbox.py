@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -202,46 +203,68 @@ class TestRunner:
         assert "absent.sqlite is missing" in process.stderr and "corrupt.sqlite cannot be opened" in process.stderr
         assert "WalDB" not in process.stderr
 
-    def test_a_runner_waits_for_the_runner_that_holds_the_lock(self, tmp_path, database):
-        """In a sandbox that stays up, a runner an earlier grade left running finishes before the next one's queries
-        start their timeouts."""
-        work = tmp_path / "work"
-        work.mkdir()
-        for name in ("sandbox_runner.py", "eval_utils.py"):
-            shutil.copy(SERVER_DIR / name, work / name)
+    def test_a_second_runner_in_the_group_reads_its_database_only_after_the_first_exits(self, tmp_path, database):
+        """Two real runners in one group: the second must not open, grade or remove its copy while the first grades."""
         lock_path = tmp_path / ".grade.lock"
-        request = {
-            "database": str(database),
-            "gold_sql": "SELECT x FROM t",
-            "pred_sql": "SELECT x FROM t",
-            "timeout_s": 10.0,
-            "memory_limit_mib": None,
-            "delete_database": False,
-            "lock_path": str(lock_path),
-        }
-        (work / "request.json").write_text(json.dumps(request))
-        holder = os.open(lock_path, os.O_RDWR | os.O_CREAT)
-        fcntl.flock(holder, fcntl.LOCK_EX)
-        process = subprocess.Popen(
-            [sys.executable, "-S", "-E", "sandbox_runner.py", "request.json", "result.json"],
-            cwd=work,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+
+        def held() -> bool:
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(descriptor)
+            return False
+
+        def start(name: str, pred_sql: str, timeout_s: float) -> tuple[Path, Path, subprocess.Popen]:
+            work = tmp_path / name
+            work.mkdir()
+            for source in ("sandbox_runner.py", "eval_utils.py"):
+                shutil.copy(SERVER_DIR / source, work / source)
+            copy = work / "copy.sqlite"
+            shutil.copy(database, copy)
+            request = {
+                "database": "copy.sqlite",
+                "gold_sql": "SELECT x FROM t",
+                "pred_sql": pred_sql,
+                "timeout_s": timeout_s,
+                "memory_limit_mib": None,
+                "delete_database": True,
+                "lock_path": str(lock_path),
+            }
+            (work / "request.json").write_text(json.dumps(request))
+            process = subprocess.Popen(
+                [sys.executable, "-S", "-E", "sandbox_runner.py", "request.json", "result.json"],
+                cwd=work,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return work, copy, process
+
+        first_work, _first_copy, first = start("first", RUNAWAY_SQL, 3.0)  # holds the lock through its 3 s query
+        second = None
         try:
-            with pytest.raises(subprocess.TimeoutExpired):
-                process.wait(timeout=2)
-            assert not (work / "result.json").exists()
-            os.close(holder)  # the earlier runner exits
-            holder = None
-            assert process.wait(timeout=60) == 0
+            deadline = time.monotonic() + 15
+            while not held():
+                assert first.poll() is None, "the first runner exited without ever holding the lock"
+                assert time.monotonic() < deadline, "the first runner never held the lock"
+                time.sleep(0.02)
+            second_work, second_copy, second = start("second", "SELECT x FROM t", 10.0)
+            time.sleep(1.0)
+            assert first.poll() is None, "the first runner should still be grading"
+            # The second runner waits at the lock: it has not read, graded or removed its copy.
+            assert second_copy.exists() and not (second_work / "result.json").exists()
+            assert first.wait(timeout=60) == 0
+            assert second.wait(timeout=60) == 0
         finally:
-            if holder is not None:
-                os.close(holder)
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-        assert json.loads((work / "result.json").read_text())["match"] is True
+            for process in (first, second):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait()
+        assert json.loads((first_work / "result.json").read_text())["error"] == "pred_sql_timeout"
+        assert json.loads((second_work / "result.json").read_text())["match"] is True
+        assert (second_work / "result.json").stat().st_mtime >= (first_work / "result.json").stat().st_mtime
 
     @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux, as in the sandbox")
     def test_memory_cap_turns_a_huge_allocation_into_a_failed_model_query(self, tmp_path, database):
@@ -407,19 +430,6 @@ class TestFreshSandbox:
         assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "HTTP 503" in str(raised.value)
         assert provider.commands == [] and provider.closed == ["fake-1"]
 
-    @pytest.mark.asyncio
-    async def test_databases_dir_grades_the_image_copy_without_uploading(self, database):
-        provider = ScriptedProvider()
-
-        await grade(provider, database, databases_dir="/data/bird")
-
-        _, request = uploaded_request(provider)
-        assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
-        assert request["delete_database"] is False and request["database_bytes"] is None
-        # The image's copy may be on a read-only mount.
-        assert request["immutable"] is True
-        assert database_uploads(provider) == []
-
     @pytest.mark.parametrize(
         "execution",
         [
@@ -532,6 +542,25 @@ class FirstUploadFails(ScriptedProvider):
         await super().upload_file(handle, source_path, target_path)
 
 
+@pytest.mark.parametrize("placement", ["fresh", "lent"])
+@pytest.mark.asyncio
+async def test_databases_dir_grades_the_image_copy_without_uploading(database, placement):
+    provider = ScriptedProvider()
+
+    if placement == "fresh":
+        await grade(provider, database, databases_dir="/data/bird")
+        _, request = uploaded_request(provider)
+    else:
+        await grade_lent(await lent_sandbox(provider), database, databases_dir="/data/bird")
+        [(_, request)] = requests_in_order(provider)
+
+    assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
+    assert request["delete_database"] is False and request["database_bytes"] is None
+    # The image's copy may be on a read-only mount.
+    assert request["immutable"] is True
+    assert database_uploads(provider) == []
+
+
 class TestLentSandbox:
     """The verifier group lent to /verify gets the same runner, request and database, in a directory of its own."""
 
@@ -576,20 +605,6 @@ class TestLentSandbox:
         assert runner[1]["env"] == cpu_cap_env(1)
         # Nothing was started for the grade, and the group is left for its owner to stop.
         assert provider.specs == [] and provider.closed == []
-
-    @pytest.mark.asyncio
-    async def test_databases_dir_grades_the_image_copy_without_uploading(self, database):
-        provider = ScriptedProvider()
-
-        await grade_lent(await lent_sandbox(provider), database, databases_dir="/data/bird")
-
-        [request_path] = [path for path in provider.texts if path.endswith("/request.json")]
-        request = json.loads(provider.texts[request_path])
-        assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
-        assert request["delete_database"] is False and request["database_bytes"] is None
-        # The image's copy may be on a read-only mount.
-        assert request["immutable"] is True
-        assert database_uploads(provider) == []
 
     @pytest.mark.asyncio
     async def test_a_retry_grades_on_the_copy_the_first_attempt_uploaded(self, database):

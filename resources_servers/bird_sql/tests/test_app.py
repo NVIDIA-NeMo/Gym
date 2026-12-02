@@ -739,22 +739,34 @@ def _refuse_host_execution(monkeypatch) -> None:
     monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", host_execute)
 
 
+def _request_for(placement: str, text: str = "```sql\nSELECT 1\n```") -> BirdSqlVerifyRequest:
+    """A /verify body that a lent group comes with (``lent``) or that grades on a fresh sandbox (``own``)."""
+    return _lent_request(text) if placement == "lent" else _make_verify_request(text)
+
+
+@pytest.mark.parametrize("placement", ["own", "lent"])
 @pytest.mark.asyncio
 async def test_verify_sandbox_that_never_grades_is_retried_then_masked_as_incomplete(
-    server_with_mocked_dbs, monkeypatch
+    server_with_mocked_dbs, monkeypatch, caplog, placement
 ):
-    """No host fallback: every attempt gets a fresh sandbox, and when none grades the row is masked, not scored 0."""
-    attempts = []
+    """No host fallback: each attempt gets a fresh sandbox, or a new directory of the lent group on the database an
+    earlier attempt of the same /verify uploaded there, and when none grades the row is masked, not scored 0."""
+    lent, attempts = _LentSandbox(), []
 
-    async def down(**kwargs):
+    async def _borrow(access):
+        return lent
+
+    async def down(*_args, **kwargs):
         attempts.append(kwargs)
         raise SandboxVerificationError(PROVIDER_UNAVAILABLE, "provider refused the sandbox")
 
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
     monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", down)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", down)
     _refuse_host_execution(monkeypatch)
 
-    with RequestFailureLog.capture() as log:
-        resp = await server_with_mocked_dbs.verify(_make_verify_request("```sql\nSELECT 1\n```"))
+    with RequestFailureLog.capture() as log, caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
+        resp = await server_with_mocked_dbs.verify(_request_for(placement))
 
     assert len(attempts) == server_with_mocked_dbs.config.inconclusive_verification_retries + 1 == 3
     assert resp.reward == 0.0
@@ -766,21 +778,38 @@ async def test_verify_sandbox_that_never_grades_is_retried_then_masked_as_incomp
     assert _observed_verifier_failures(log) == [
         ("resources_server", PROVIDER_UNAVAILABLE, "verify", "verification", "SandboxVerificationError")
     ]
+    # Each failed attempt is logged with the sandbox it graded in.
+    failed = [record.getMessage() for record in caplog.records if "failed on id=" in record.getMessage()]
+    assert len(failed) == 3 and all(f"BIRD verifier sandbox ({placement}) failed" in message for message in failed)
+    if placement == "lent":
+        # Every attempt borrowed the lent group, released its client, and shared the /verify's database copy.
+        assert all("delivered" in kwargs for kwargs in attempts) and lent.disconnected == 3
+        assert all(kwargs["delivered"] is attempts[0]["delivered"] for kwargs in attempts)
+    else:
+        assert all("provider" in kwargs for kwargs in attempts) and lent.disconnected == 0
 
 
+@pytest.mark.parametrize("placement", ["own", "lent"])
 @pytest.mark.asyncio
-async def test_verify_scores_the_grade_of_a_retry_after_a_failed_sandbox(server_with_mocked_dbs, monkeypatch):
+async def test_verify_scores_the_grade_of_a_retry_after_a_failed_sandbox(
+    server_with_mocked_dbs, monkeypatch, placement
+):
     outcomes = [SandboxVerificationError(VERIFIER_ERROR, "runner was killed"), SqliteGrade(True, None)]
 
-    async def flaky(**_kwargs):
+    async def _borrow(access):
+        return _LentSandbox()
+
+    async def flaky(*_args, **_kwargs):
         outcome = outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
     monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", flaky)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", flaky)
 
-    resp = await server_with_mocked_dbs.verify(_make_verify_request("```sql\nSELECT 1\n```"))
+    resp = await server_with_mocked_dbs.verify(_request_for(placement))
 
     _assert_scored(resp, 1.0, FailureCode.NONE)
     assert resp.evaluation_completed is True
@@ -940,10 +969,15 @@ def _no_fresh_sandbox(monkeypatch) -> None:
     monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", fresh)
 
 
-def test_the_seed_declares_a_separate_verifier_from_the_grading_image(server_with_mocked_dbs, tmp_path):
+def test_the_seed_declares_a_separate_verifier_from_the_grading_image(server_with_mocked_dbs):
+    """The Environment Server starts the verifier's group from whatever image and work_dir this server grades with."""
+    sandbox_config = server_with_mocked_dbs.config.sandbox_config
+    sandbox_config.image, sandbox_config.work_dir = "registry.example/bird-grader:1", "/srv/grade"
+
     declaration = server_with_mocked_dbs.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
+
     assert declaration == {
-        "sandbox_group": SandboxGroupSpec(image="python:3.13.14-slim-trixie", workdir=str(tmp_path / "verify")),
+        "sandbox_group": SandboxGroupSpec(image="registry.example/bird-grader:1", workdir="/srv/grade"),
         "verifier_mode": "separate",
     }
 
@@ -986,12 +1020,6 @@ def test_shipped_pairing_allocates_only_the_grader():
     assert config.max_concurrent_episodes <= grader.max_concurrency
 
 
-def test_the_access_is_read_from_the_wire_key_and_never_dumped():
-    request = _lent_request()
-    assert request.ng_sandbox_access == SandboxAccess.model_validate(_ACCESS)
-    assert NG_SANDBOX_ACCESS_KEY not in request.model_dump()
-
-
 @pytest.mark.asyncio
 async def test_verify_grades_in_the_lent_group_with_the_real_runner(server_with_mocked_dbs, tiny_db, monkeypatch):
     """The lent group gets the runner and the database and grades both queries; this server starts no sandbox."""
@@ -1026,61 +1054,6 @@ async def test_verify_grades_in_the_lent_group_with_the_real_runner(server_with_
     assert borrowed == [SandboxAccess.model_validate(_ACCESS)] * 2
     assert _Held.disconnected == 2
     assert NG_SANDBOX_ACCESS_KEY not in right.model_dump()
-
-
-@pytest.mark.asyncio
-async def test_a_failed_grade_in_the_lent_group_is_retried_there_then_masked(server_with_mocked_dbs, monkeypatch):
-    """Each attempt borrows the lent group again and grades in a new directory of it, on the database an earlier attempt
-    of the same /verify uploaded there; nothing runs on this host."""
-    lent, attempts, deliveries = _LentSandbox(), [], []
-
-    async def _borrow(access):
-        return lent
-
-    async def _grade(sandbox, **kwargs):
-        attempts.append(sandbox)
-        deliveries.append(kwargs["delivered"])
-        raise SandboxVerificationError(VERIFIER_ERROR, "runner was killed")
-
-    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
-    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
-    _no_fresh_sandbox(monkeypatch)
-    _refuse_host_execution(monkeypatch)
-
-    with RequestFailureLog.capture() as log:
-        resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
-
-    assert attempts == [lent] * (server_with_mocked_dbs.config.inconclusive_verification_retries + 1)
-    assert lent.disconnected == len(attempts)
-    assert all(delivery is deliveries[0] for delivery in deliveries)
-    assert (resp.reward, resp.mask_sample, resp.evaluation_completed) == (0.0, True, False)
-    assert (resp.failure_kind, resp.failure_reason) == (VERIFIER_ERROR, FailureCode.SANDBOX_ERROR)
-    assert _observed_verifier_failures(log) == [
-        ("resources_server", VERIFIER_ERROR, "verify", "verification", "SandboxVerificationError")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_retry_in_the_lent_group_scores_its_grade(server_with_mocked_dbs, monkeypatch):
-    outcomes = [SandboxVerificationError(PROVIDER_UNAVAILABLE, "upload reset"), SqliteGrade(True, None)]
-
-    async def _borrow(access):
-        return _LentSandbox()
-
-    async def _grade(sandbox, **kwargs):
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
-    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
-    _no_fresh_sandbox(monkeypatch)
-
-    resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
-
-    _assert_scored(resp, 1.0, FailureCode.NONE)
-    assert outcomes == []
 
 
 @pytest.mark.asyncio
@@ -1238,28 +1211,6 @@ async def test_a_cancelled_lent_grade_releases_its_client_lock_and_slot(server_w
     assert [sandbox.disconnected for sandbox in lent] == [1]
     assert server_with_mocked_dbs._semaphore._value == server_with_mocked_dbs.config.max_concurrency
     assert len(server_with_mocked_dbs._lent_sandbox_locks) == 0
-
-
-@pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
-@pytest.mark.asyncio
-async def test_each_failed_attempt_names_the_sandbox_it_used(server_with_mocked_dbs, monkeypatch, caplog, lent):
-    async def _down(*_args, **_kwargs):
-        raise SandboxVerificationError(PROVIDER_UNAVAILABLE, "down")
-
-    async def _borrow(access):
-        return _LentSandbox()
-
-    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
-    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _down)
-    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", _down)
-
-    with caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
-        request = _lent_request_in("attempt-1") if lent else _make_verify_request("```sql\nSELECT 1\n```")
-        await server_with_mocked_dbs.verify(request)
-
-    attempts = [record.getMessage() for record in caplog.records if "failed on id=" in record.getMessage()]
-    label = "(lent)" if lent else "(own)"
-    assert len(attempts) == 3 and all(f"BIRD verifier sandbox {label} failed" in message for message in attempts)
 
 
 # ---------------------------------------------------------------------------
