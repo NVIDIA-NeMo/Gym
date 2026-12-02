@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -500,7 +500,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
         try:
             async with asyncio.timeout(self.config.window_episode_timeout_secs) as episode_timeout:
-                windows.episode_timeout = episode_timeout
+                windows.attach_deadline(episode_timeout)
                 return await self.window_runner.run(
                     NOOARunRequest(
                         responses_create_params=body.responses_create_params,
@@ -675,8 +675,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
         def emit(window: ClosedWindow, extra: dict[str, Any] | None = None) -> None:
             state["windows"].append(self._window_result(record, recorder, window) | (extra or {}))
-            state["cutter"] = vars(recorder.cutter).copy()
-            state["call_ids"] = recorder.call_ids
+            state.update(recorder.state_dict())
             self.registry.save(state)
             episode.notify()
 
@@ -687,9 +686,9 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             self.registry.save(state)
 
         def save_turn() -> None:
-            # After every policy call, so a restart sees the cutter as it was.
-            state["cutter"] = vars(recorder.cutter).copy()
-            state["call_ids"] = recorder.call_ids
+            # After every policy call and every cut window, so a restart sees the cutter, the call
+            # ids and the held windows as they were.
+            state.update(recorder.state_dict())
             self.registry.save(state)
 
         recorder = WindowRecorder(
@@ -707,14 +706,10 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if resume:
             # The worker restarts from its NOOA snapshot and the relay from its saved chain;
             # the recorder continues the saved cutter, call ids and window count.
-            for key, value in (state.get("cutter") or {}).items():
-                setattr(recorder.cutter, key, value)
-            recorder.restore(
-                [
-                    _placeholder_response().model_copy(update={"id": call_id})
-                    for call_id in state.get("call_ids") or []
-                ],
+            recorder.load_state_dict(
+                state,
                 closed_windows=len(state["windows"]),
+                response=lambda call_id: _placeholder_response().model_copy(update={"id": call_id}),
             )
         episode.recorder = recorder
         run_result: NOOARunResult | None = None
@@ -756,7 +751,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             reason = "infra_error" if transient else "agent_error"
             error = f"{type(failure).__name__}: {failure}"
 
-        closed = await recorder.close()
+        # An infrastructure failure masks only the interrupted open window (see WindowRecorder.close).
+        closed = await recorder.close(interrupted=transient)
         # None: NOOA returned its result normally.
         final: dict[str, Any] = {NOOA_TERMINATION_REASON_KEY: reason or "completed", NOOA_TERMINATION_ERROR_KEY: error}
         if run_result is not None:
@@ -772,9 +768,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             return
         closed[-1].final = True
         for window in closed:
-            if transient:
-                # Not the policy's fault: the cut-short tail gets no reward.
-                window.window = replace(window.window, reward=None)
             emit(window, final if window.final else None)
 
     @staticmethod

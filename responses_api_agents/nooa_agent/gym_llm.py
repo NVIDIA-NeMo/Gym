@@ -109,6 +109,13 @@ def _estimate_tokens(value: Any) -> int:
     return -(-len(json.dumps(value, ensure_ascii=False)) // CHARS_PER_TOKEN)
 
 
+def _release(http_response: Any) -> None:
+    """Drop a timed-out reply's connection, so a stalled body does not hold it."""
+    close = getattr(http_response, "close", None)
+    if callable(close):
+        close()
+
+
 def is_context_full_error(error: BaseException) -> bool:
     """A model-server 400 saying the prompt no longer fits the context window."""
     return isinstance(error, PolicyContextFull) or (
@@ -860,9 +867,10 @@ class GymResponsesLLM(UnifiedLLM):
             throttled = 0
             timeouts = 0
             while True:
+                http_response = None
                 try:
-                    # Client-side limit per attempt (call_timeout_secs): a reply the server sent but
-                    # this client never read must not hang the episode.
+                    # Client-side limit per attempt (call_timeout_secs), over the whole reply: headers,
+                    # status and body. A reply the server never finishes must not hang the episode.
                     async with asyncio.timeout(self._call_timeout_secs) as deadline:
                         http_response = await self._server_client.post(
                             server_name=self._model_server_name,
@@ -871,10 +879,12 @@ class GymResponsesLLM(UnifiedLLM):
                             cookies=self._cookies,
                             headers=headers,
                         )
-                    await raise_for_status(http_response)
+                        await raise_for_status(http_response)
+                        raw = await get_response_json(http_response)
                 except TimeoutError:
                     if not deadline.expired():
                         raise
+                    _release(http_response)
                     timeouts += 1
                     if timeouts > self._call_retries:
                         raise ModelCallTimeout(
@@ -897,7 +907,6 @@ class GymResponsesLLM(UnifiedLLM):
                     context_full = self._context_full = PolicyContextFull(error.message)
                 break
             if context_full is None:
-                raw = await get_response_json(http_response)
                 response = NeMoGymResponse.model_validate(raw)
                 call.response = response
                 self._cookies.update({name: morsel.value for name, morsel in http_response.cookies.items()})

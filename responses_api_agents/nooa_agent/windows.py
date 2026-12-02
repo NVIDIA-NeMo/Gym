@@ -39,7 +39,7 @@ import math
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from nemo_gym.client import ServerClient, get_response_json, raise_for_status
 from nemo_gym.core import NeMoGymResponse
@@ -204,6 +204,31 @@ class ClosedWindow:
     def masked(self) -> bool:
         return self.window.reward is None
 
+    def to_state(self) -> dict:
+        """Lossless JSON form (``from_state`` reads it back), for a carried-over held window."""
+        window = asdict(self.window)
+        return {
+            "index": self.index,
+            "window": window,
+            "first_call_id": self.first_call_id,
+            "last_call_id": self.last_call_id,
+            "final": self.final,
+            "call_ids": list(self.call_ids),
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "ClosedWindow":
+        window = dict(state["window"])
+        grade = window.pop("grade")
+        return cls(
+            index=state["index"],
+            window=Window(**window, grade=None if grade is None else Grade(**grade)),
+            first_call_id=state["first_call_id"],
+            last_call_id=state["last_call_id"],
+            final=state["final"],
+            call_ids=list(state["call_ids"]),
+        )
+
     def to_json(self, segment: int = 0) -> dict:
         grade = self.window.grade
         return {
@@ -270,11 +295,33 @@ class WindowRecorder:
         self._idle = asyncio.Event()
         self._idle.set()
         self._suspended_at: float | None = None
+        self._remaining_budget: float | None = None  # the deadline's budget left, while paused
         # The episode's asyncio.timeout, pushed back by the time spent suspended.
         self.episode_timeout: asyncio.Timeout | None = None
         self._settle_hooks: list[Callable[[bool], None]] = []
         self._seeded = False
         self.ended = False  # end() stopped the episode
+
+    def state_dict(self) -> dict:
+        """What a carried-over episode needs: the cutter, the call ids and the windows already cut
+        but not yet emitted (held until the next call). JSON-able; saved after each change."""
+        return {
+            "cutter": vars(self.cutter).copy(),
+            "call_ids": self.call_ids,
+            "held": [window.to_state() for window in self._held],
+        }
+
+    def load_state_dict(
+        self, state: dict, closed_windows: int, response: Callable[[str], NeMoGymResponse] | None = None
+    ) -> None:
+        """Continue a saved episode at the boundary ``state_dict`` was taken; ``closed_windows``
+        were already emitted. ``response`` makes a stand-in reply for a saved call id."""
+        for key, value in (state.get("cutter") or {}).items():
+            setattr(self.cutter, key, value)
+        make = response or (lambda call_id: NeMoGymResponse.model_construct(id=call_id))
+        self.restore([make(call_id) for call_id in state.get("call_ids") or []], closed_windows)
+        self._held = [ClosedWindow.from_state(window) for window in state.get("held") or []]
+        self.windows += self._held
 
     def restore(self, responses: list[NeMoGymResponse], closed_windows: int) -> None:
         """Continue a carried-over episode: its earlier calls (stand-ins with their ids) and the
@@ -313,6 +360,10 @@ class WindowRecorder:
             return
         if (window := await self._check(len(self.responses) - 1)) is not None:
             self._held.append(window)
+            # Save the advanced cutter and the held window now: a carry-over after this call must
+            # not re-cut the window from the cutter as it was before.
+            if self._on_turn is not None:
+                self._on_turn()
 
     @asynccontextmanager
     async def calling(self) -> AsyncIterator[None]:
@@ -329,14 +380,36 @@ class WindowRecorder:
         return self._suspended_at is not None
 
     async def suspend(self) -> None:
-        """Hold the next policy call; return once the in-flight one (if any) finished."""
+        """Hold the next policy call; return once the in-flight one (if any) finished.
+
+        The episode deadline is disarmed for the pause and its remaining budget kept, so a
+        checkpoint longer than the budget left cannot end the episode.
+        """
         if self._suspended_at is None:
             self._suspended_at = time.monotonic()
             self._resumed.clear()
+            self._disarm_deadline()
         await self._idle.wait()
 
+    def attach_deadline(self, timeout: asyncio.Timeout) -> None:
+        """The episode's deadline; disarmed at once if the episode is already paused."""
+        self.episode_timeout = timeout
+        if self._suspended_at is not None:
+            self._disarm_deadline()
+
+    def _disarm_deadline(self) -> None:
+        self._remaining_budget = None
+        timeout = self.episode_timeout
+        if timeout is None or (when := timeout.when()) is None:
+            return
+        try:
+            self._remaining_budget = max(0.0, when - asyncio.get_running_loop().time())
+            timeout.reschedule(None)
+        except RuntimeError:  # the episode's timeout block already exited
+            self._remaining_budget = None
+
     async def resume(self) -> None:
-        """Let policy calls run again; the episode timeout is pushed back by the pause.
+        """Let policy calls run again; the episode deadline is re-armed with the budget it had left.
 
         The open window is not cut: the same process, history and file go on, so a change
         made by tools that ran during the pause is still the window's own work. A save runs
@@ -345,12 +418,13 @@ class WindowRecorder:
         """
         if self._suspended_at is None or self.ended:  # an ended episode stays held until it stops
             return
-        paused, self._suspended_at = time.monotonic() - self._suspended_at, None
-        if self.episode_timeout is not None and (when := self.episode_timeout.when()) is not None:
-            try:
-                self.episode_timeout.reschedule(when + paused)
+        self._suspended_at = None
+        if self.episode_timeout is not None and self._remaining_budget is not None:
+            try:  # re-arm with the budget that was left when the pause began
+                self.episode_timeout.reschedule(asyncio.get_running_loop().time() + self._remaining_budget)
             except RuntimeError:  # the episode's timeout block already exited (it finished during the pause)
                 pass
+        self._remaining_budget = None
         self._resumed.set()
 
     def end(self) -> bool:
@@ -368,17 +442,27 @@ class WindowRecorder:
         self.ended = True
         return True
 
-    async def close(self) -> list[ClosedWindow]:
-        """Grade the current file and close the open window(s); the caller emits them."""
+    async def close(self, interrupted: bool = False) -> list[ClosedWindow]:
+        """Grade the current file and close the open window(s); the caller emits them.
+
+        ``interrupted`` (an infrastructure failure ended the episode): the windows still open at
+        the failure get no reward, but a cheat attempt keeps its penalty. Windows already closed
+        before the failure (held until the next call succeeded) keep their rewards.
+        """
         for hook in self._settle_hooks:
             hook(True)
         last_turn = len(self.responses) - 1
-        closed, self._held = self._held, []
+        completed, self._held = self._held, []
+        open_windows: list[ClosedWindow] = []
         if last_turn >= 0 and (window := await self._check(last_turn)) is not None:
-            closed.append(window)
+            open_windows.append(window)
         if (tail := self.cutter.finish(last_turn)) is not None:
-            closed.append(self._add(tail))
-        return closed
+            open_windows.append(self._add(tail))
+        if interrupted:
+            for window in open_windows:
+                if not window.window.cheat_attempt:
+                    window.window = replace(window.window, reward=None)
+        return completed + open_windows
 
     async def _check(self, turn: int) -> ClosedWindow | None:
         file_hash, grade = await self._observe()
