@@ -210,6 +210,8 @@ def _bare_agent(**config):
         tool_executor="sandbox",
         on_unparsed_forward="resample",
         replay_assistant_text=False,
+        tool_accesses=[],
+        agent_context_root=None,
         debug=False,
         model_server=SimpleNamespace(name="policy_model"),
         outcome_policy=AGENT._default_commit_outcome_policy(),
@@ -1811,38 +1813,43 @@ class TestToolCallRequests:
 
 
 class FakeToolServer:
-    """The resources server's tool endpoints: records each call, answers with `answer(name, arguments)`."""
+    """The resources server's tool endpoints behind a grant: records each call, answers with `answer(name, arguments)`."""
 
-    def __init__(self, answer=lambda name, arguments: f"{name} ok", status=200):
-        self.answer, self.status, self.calls, self.resends = answer, status, [], []
+    def __init__(self, answer=lambda name, arguments: f"{name} ok", status=200, cookies=None):
+        self.answer, self.status, self.cookies, self.calls, self.resends = answer, status, cookies or {}, [], []
 
-    async def post(self, server_name, url_path, json, cookies, _resend_after_disconnect=True):
+    async def send(self, method, url, json, cookies, headers, _internal, _resend_after_disconnect=True):
         self.resends.append(_resend_after_disconnect)
-        self.calls.append((server_name, url_path, json, cookies))
-        body = self.answer(url_path.lstrip("/"), json).encode()
+        self.calls.append((method, url, json, dict(cookies), dict(headers)))
+        body = self.answer(url.rsplit("/", 1)[-1], json).encode()
 
         class Content:
             async def read(self):
                 return body
 
-        return SimpleNamespace(status=self.status, content=Content())
+        return SimpleNamespace(status=self.status, content=Content(), cookies=self.cookies)
 
 
-def _tools(server=None, cookies=None):
-    return AGENT.ResourcesServerTools(server or FakeToolServer(), "rs", cookies or {"session": "seeded"})
+GRANT_URL = "http://127.0.0.1:9001/ng-rollout/r-7"
+
+
+def _grant(base_url=GRANT_URL, required=True, name="rs.direct_http"):
+    return AGENT.DirectHTTPToolAccess(
+        name=name,
+        required=required,
+        base_url=base_url,
+        cookies={"session": "seeded"},
+        headers={"x-grant": "g"},
+    )
+
+
+def _tools(server=None):
+    return AGENT.ResourcesServerTools(_grant(), send=(server or FakeToolServer()).send)
 
 
 def _tool_agent(**config):
     return _bare_agent(
         **(dict(tool_executor="resources_server", max_forwards=None, on_unparsed_forward="stop") | config)
-    )
-
-
-def _tool_request(spec):
-    return SimpleNamespace(
-        session={AGENT.SESSION_ID_KEY: "s"},
-        cookies={},
-        state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": spec}),
     )
 
 
@@ -1859,8 +1866,19 @@ def _tool_body():
     )
 
 
+def _turn(agent, spec, tools, replies=()):
+    """One `_run_turn` through `tools`, the model answering `replies` in order; returns (response, stats)."""
+    replies = iter(replies)
+
+    async def fake_generate_chat(request, messages, body):
+        return next(replies)
+
+    object.__setattr__(agent, "_generate_chat", fake_generate_chat)
+    return asyncio.run(agent._run_turn(SimpleNamespace(), _tool_body(), tools, spec, agent._max_forwards(spec)))
+
+
 class TestResourcesServerReplay:
-    def test_every_call_goes_to_the_session_and_the_text_comes_back(self):
+    def test_every_call_goes_to_the_grant_and_the_text_comes_back(self):
         server = FakeToolServer(lambda name, arguments: f"{name}:{arguments['query']}")
         agent = _tool_agent(replay_assistant_text=True)
         step = {
@@ -1870,9 +1888,15 @@ class TestResourcesServerReplay:
         }
         messages, stats = [], {"prefix_observations_compared": 0, "prefix_observations_identical": 0}
         assert asyncio.run(agent._replay_step(_tools(server), messages, step, stats)) is False
-        assert [(c[1], c[2], c[3]) for c in server.calls] == [
-            ("/api_search", {"query": "x"}, {"session": "seeded"}),
-            ("/api_search", {"query": "y"}, {"session": "seeded"}),
+        grant = {"session": "seeded"}
+        assert [(c[0], c[1], c[2], c[3]) for c in server.calls] == [
+            ("POST", f"{GRANT_URL}/api_search", {"query": "x"}, grant),
+            ("POST", f"{GRANT_URL}/api_search", {"query": "y"}, grant),
+        ]
+        # The grant's headers ride on every call, with the call's id so the server can join it to the trajectory.
+        assert [c[4] for c in server.calls] == [
+            {"x-grant": "g", AGENT.TOOL_CALL_ID_HEADER: "a"},
+            {"x-grant": "g", AGENT.TOOL_CALL_ID_HEADER: "b"},
         ]
         assert messages[0] == {"role": "assistant", "content": "Look it up first.", "tool_calls": step["tool_calls"]}
         assert messages[1:] == [
@@ -1911,25 +1935,42 @@ class TestResourcesServerReplay:
         step = {"tool_calls": [_call("a", name, "{}"), _call("b", "api_search", '{"query": "x"}')]}
         asyncio.run(_tool_agent()._replay_step(_tools(server), messages, step))
         # Only the tool is sent; the refused call still gets its tool turn, so the transcript stays well formed.
-        assert [c[1] for c in server.calls] == ["/api_search"]
+        assert [c[1] for c in server.calls] == [f"{GRANT_URL}/api_search"]
         assert messages[1:] == [
             {"role": "tool", "tool_call_id": "a", "content": f"Tool {name!r} does not exist."},
             {"role": "tool", "tool_call_id": "b", "content": "api_search ok"},
         ]
 
+    @pytest.mark.parametrize(
+        "status, body",
+        [
+            (404, '{"detail": {"failure_kind": "session_lost", "message": "gone"}}'),
+            (404, '{"detail": "Not Found"}'),
+            (422, '{"detail": [{"msg": "Input should be a valid integer"}]}'),
+            (500, "Internal Server Error"),
+        ],
+    )
+    def test_every_reply_is_the_tool_turn_whatever_its_status(self, status, body):
+        """An unknown tool or bad arguments are the model's to read; a lost session is masked by /verify."""
+        server = FakeToolServer(lambda name, arguments: body, status=status)
+        messages = []
+        asyncio.run(_tool_agent()._replay_step(_tools(server), messages, {"tool_calls": [_call("a", "x_tool", "{}")]}))
+        assert messages[1] == {"role": "tool", "tool_call_id": "a", "content": body}
+
+    def test_cookies_the_server_sets_travel_on(self):
+        tools = _tools(FakeToolServer(cookies={"session": "renewed", "extra": "1"}))
+        asyncio.run(tools.call("api_search", {}, "a"))
+        assert tools.cookies == {"session": "renewed", "extra": "1"}
+
     def test_a_tool_call_is_never_resent_after_a_disconnect(self):
         server = FakeToolServer()
-        asyncio.run(_tools(server).call("api_search", {"query": "x"}))
+        asyncio.run(_tools(server).call("api_search", {"query": "x"}, "a"))
         assert server.resends == [False]
 
     @pytest.mark.parametrize("drop_first", [True, False])
-    def test_a_call_dropped_after_it_ran_runs_once_and_aborts_the_attempt(self, drop_first):
+    def test_a_call_dropped_after_it_ran_runs_once_and_fails_the_attempt(self, drop_first):
         """Through the real client: the server changes state, then drops the connection without answering."""
         from aiohttp import web
-        from omegaconf import OmegaConf
-
-        from nemo_gym.client import ServerClient
-        from nemo_gym.config import BaseServerConfig
 
         count = 0
 
@@ -1942,18 +1983,15 @@ class TestResourcesServerReplay:
 
         async def scenario():
             app = web.Application()
-            app.router.add_post("/increment", increment)
+            app.router.add_post("/ng-rollout/r-7/increment", increment)
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
-            client = ServerClient(
-                head_server_config=BaseServerConfig(host="127.0.0.1", port=1), global_config_dict=OmegaConf.create({})
-            )
-            client._server_base_urls["rs"] = f"http://127.0.0.1:{port}"
+            tools = AGENT.ResourcesServerTools(_grant(f"http://127.0.0.1:{port}/ng-rollout/r-7"))
             try:
-                return await _tools(client).call("increment", {})
+                return await tools.call("increment", {}, "a")
             finally:
                 await runner.cleanup()
 
@@ -1965,64 +2003,70 @@ class TestResourcesServerReplay:
             assert asyncio.run(scenario()) == "count=1"
         assert count == 1
 
-    @pytest.mark.parametrize("status", [404, 500])
-    def test_a_call_the_server_fails_to_answer_aborts_the_attempt(self, status):
-        step = {"tool_calls": [_call("a", "api_search", '{"query": "x"}')]}
-        with pytest.raises(AGENT.SandboxExecError, match=f"HTTP {status}"):
-            asyncio.run(_tool_agent()._replay_step(_tools(FakeToolServer(status=status)), [], step))
-
 
 class TestResourcesServerCandidate:
-    def _run(self, agent, spec, replies, server=None):
-        server = server or FakeToolServer()
-        agent._session_id_to_sandbox["s"] = _tools(server)
-        replies = iter(replies)
-
-        async def fake_generate_chat(request, messages, body):
-            return next(replies)
-
-        object.__setattr__(agent, "_generate_chat", fake_generate_chat)
-        asyncio.run(agent.responses(_tool_request(spec), _tool_body()))
-        return agent._session_id_to_stats["s"], server
-
     def test_the_rows_own_budget_bounds_the_candidate(self):
         call = {"tool_calls": [_call("c", "api_search", '{"query": "z"}')]}
-        stats, server = self._run(
-            _tool_agent(), {"target_turn": 2, "prefix": [], "max_forwards": 2}, [(call, "tool_calls")] * 5
+        server = FakeToolServer()
+        _, stats = _turn(
+            _tool_agent(),
+            {"target_turn": 2, "prefix": [], "max_forwards": 2},
+            _tools(server),
+            [(call, "tool_calls")] * 5,
         )
         assert (stats["max_forwards"], stats["forwards"]) == (2, 2)
-        assert [c[1] for c in server.calls] == ["/api_search", "/api_search"]
+        assert [c[1] for c in server.calls] == [f"{GRANT_URL}/api_search"] * 2
+        assert [c[4][AGENT.TOOL_CALL_ID_HEADER] for c in server.calls] == ["c", "c"]
 
     def test_a_configured_budget_overrides_the_row(self):
         # max_forwards: 0 is the contamination screen: the prefix alone is graded.
-        stats, server = self._run(_tool_agent(max_forwards=0), {"target_turn": 2, "prefix": [], "max_forwards": 4}, [])
+        server = FakeToolServer()
+        _, stats = _turn(
+            _tool_agent(max_forwards=0), {"target_turn": 2, "prefix": [], "max_forwards": 4}, _tools(server)
+        )
         assert (stats["max_forwards"], stats["forwards"], server.calls) == (0, 0, [])
 
     def test_a_forward_without_calls_ends_the_turn_when_asked_to(self):
-        stats, server = self._run(
-            _tool_agent(), {"target_turn": 1, "prefix": [], "max_forwards": 3}, [({"content": "no call"}, "stop")]
+        server = FakeToolServer()
+        _, stats = _turn(
+            _tool_agent(),
+            {"target_turn": 1, "prefix": [], "max_forwards": 3},
+            _tools(server),
+            [({"content": "no"}, "stop")],
         )
         assert (stats["forwards"], stats["unparsed_forwards"], server.calls) == (1, 1, [])
 
     def test_a_row_without_a_budget_is_refused_when_the_config_defers_to_it(self):
         with pytest.raises(ValueError, match="prefix_pass_k.max_forwards"):
-            self._run(_tool_agent(), {"target_turn": 1, "prefix": []}, [])
+            _tool_agent()._max_forwards({"target_turn": 1, "prefix": []})
 
     @pytest.mark.parametrize("budget", [1.9, "many", [2]])
     def test_a_row_budget_that_is_not_an_integer_is_refused_not_truncated(self, budget):
         with pytest.raises(ValueError, match="prefix_pass_k.max_forwards must be an integer"):
-            self._run(_tool_agent(), {"target_turn": 1, "max_forwards": budget, "prefix": []}, [])
+            _tool_agent()._max_forwards({"target_turn": 1, "max_forwards": budget, "prefix": []})
 
     def test_a_whole_number_row_budget_is_taken_as_the_config_field_would_take_it(self):
-        stats, _ = self._run(_tool_agent(), {"target_turn": 1, "max_forwards": 2.0, "prefix": []}, [({}, "stop")])
-        assert stats["max_forwards"] == 2
+        assert _tool_agent()._max_forwards({"max_forwards": 2.0}) == 2
+
+    def test_a_dropped_call_ends_the_turn_and_is_reported(self):
+        class Dropping(FakeToolServer):
+            async def send(self, *args, **kwargs):
+                raise ConnectionResetError("peer gone")
+
+        call = {"tool_calls": [_call("c", "api_search", "{}")]}
+        _, stats = _turn(
+            _tool_agent(),
+            {"target_turn": 1, "prefix": [], "max_forwards": 3},
+            _tools(Dropping()),
+            [(call, "tool_calls")],
+        )
+        assert (stats["forwards"], stats["exec_errors"], stats["failure_kind"]) == (1, 1, AGENT.TRANSPORT_PEER_DROP)
 
 
 class TestGoldCheckReplaysTheSuffix:
     def test_target_then_suffix_run_and_the_model_is_never_called(self):
         server = FakeToolServer()
         agent = _tool_agent(replay_through_target=True)
-        agent._session_id_to_sandbox["s"] = _tools(server)
 
         async def must_not_generate(*args, **kwargs):
             raise AssertionError("the gold check called the model")
@@ -2035,105 +2079,130 @@ class TestGoldCheckReplaysTheSuffix:
             "target": {"tool_calls": [_call("t", "api_fetch", '{"url": "2"}')]},
             "suffix": [{"tool_calls": [_call("s", "api_fetch", '{"url": "3"}')]}],
         }
-        asyncio.run(agent.responses(_tool_request(spec), _tool_body()))
+        _, stats = asyncio.run(agent._run_turn(SimpleNamespace(), _tool_body(), _tools(server), spec, 3))
         assert [(c[1], c[2]) for c in server.calls] == [
-            ("/api_search", {"query": "1"}),
-            ("/api_fetch", {"url": "2"}),
-            ("/api_fetch", {"url": "3"}),
+            (f"{GRANT_URL}/api_search", {"query": "1"}),
+            (f"{GRANT_URL}/api_fetch", {"url": "2"}),
+            (f"{GRANT_URL}/api_fetch", {"url": "3"}),
         ]
-        assert agent._session_id_to_stats["s"]["forwards"] == 0
+        assert stats["forwards"] == 0
 
 
-class TestResourcesServerRun:
-    def _run(self, monkeypatch, *, responses_error=None, seed_headers=None, close_error=None):
-        agent = _tool_agent(resources_server=SimpleNamespace(name="rs"), commit_worktree=False, offline=False)
-        posted = self.posted = []
+SPEC = {"target_turn": 2, "max_forwards": 4, "prefix": [{"tool_calls": [_call("p", "api_search", '{"query": "1"}')]}]}
 
-        class Seeded:
-            cookies = {"session": "seeded"}
-            headers = seed_headers or {}
 
-            async def json(self):
-                return {}
-
-        async def post(server_name, url_path, json, cookies):
-            posted.append((url_path, cookies, json))
-            if url_path == "/close_session" and close_error is not None:
-                raise close_error
-            return json | {"reward": 1.0} if url_path == "/verify" else Seeded()
-
-        async def must_not_run(*args, **kwargs):
-            raise AssertionError("a sandbox step ran")
-
-        async def responses(request, params):
-            assert isinstance(agent._session_id_to_sandbox["s"], AGENT.ResourcesServerTools)
-            assert agent._session_id_to_sandbox["s"].cookies == {"session": "seeded"}
-            if responses_error is not None:
-                raise responses_error
-            agent._session_id_to_stats["s"] = {"forwards": 1, "exec_errors": 0}
-            return TestSandboxIsReleasedOnEveryExit._response()
-
-        async def ok(response):
-            return None
-
-        async def as_json(response):
-            return response
-
-        for name in ("_connect_sandbox", "_head", "_worktree_patch", "_git_state", "_take_offline"):
-            object.__setattr__(agent, name, must_not_run)
-        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
-        object.__setattr__(agent, "responses", responses)
-        object.__setattr__(agent, "rollout_id_from_run", lambda body: "rollout-7")
-        monkeypatch.setattr(AGENT, "raise_for_status", ok)
-        monkeypatch.setattr(AGENT, "get_response_json", as_json)
-        body = AGENT.PrefixPassKRunRequest.model_validate(
-            {"responses_create_params": {"input": [{"role": "user", "content": "task"}]}}
-        )
-        request = SimpleNamespace(cookies={}, session={AGENT.SESSION_ID_KEY: "s"}, state=SimpleNamespace())
-        try:
-            result = asyncio.run(agent.run(request, body))
-        finally:
-            assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
-        return result, posted
-
-    # The seed reply names the session it bound to the cookie.
-    NAMED = {"x-ng-checkpoint-resources-session-id": "rs-session-1"}
-    CLOSE = (
-        "/close_session",
-        {"session": "seeded"},
-        {"resources_session_id": "rs-session-1", "episode_id": {"rollout_id": "rollout-7", "attempt": 0}},
+def _seed(path="row-7.json", tool_accesses=None, sandbox_access=None, context=True):
+    return AGENT.AgentSeedSessionRequest(
+        agent_session_id="agent-session-7",
+        episode_id={"rollout_id": "r-7"},
+        task_id={"taskset": "prefix_pass_k_automationbench", "task_id": "7"},
+        tool_accesses=[_grant()] if tool_accesses is None else tool_accesses,
+        sandbox_access=sandbox_access,
+        agent_context={"artifacts": {"prefix_pass_k": {"path": path}}} if context else None,
     )
 
-    def test_no_sandbox_or_git_step_and_verify_sees_the_seeded_session(self, monkeypatch):
-        result, posted = self._run(monkeypatch, seed_headers=self.NAMED)
-        assert (result.reward, result.forwards) == (1.0, 1)
-        # /verify released the session, so nothing is closed after it.
-        assert [(path, cookies) for path, cookies, _ in posted] == [
-            ("/seed_session", {}),
-            ("/verify", {"session": "seeded"}),
-        ]
 
-    @pytest.mark.parametrize("error", [RuntimeError("model down"), asyncio.CancelledError()])
-    def test_an_attempt_that_never_reaches_verify_closes_its_session(self, monkeypatch, error):
-        with pytest.raises(type(error)):
-            self._run(monkeypatch, responses_error=error, seed_headers=self.NAMED)
-        assert [path for path, _, _ in self.posted] == ["/seed_session", "/close_session"]
-        assert self.posted[-1] == self.CLOSE
+@pytest.fixture
+def prefix_root(tmp_path):
+    (tmp_path / "row-7.json").write_text(json.dumps(SPEC))
+    (tmp_path / "not-json.json").write_text("{")
+    (tmp_path / "no-budget.json").write_text(json.dumps({"prefix": []}))
+    (tmp_path.parent / "outside.json").write_text(json.dumps(SPEC))
+    return tmp_path
 
-    def test_a_session_the_seed_reply_did_not_name_cannot_be_closed(self, monkeypatch):
-        with pytest.raises(RuntimeError):
-            self._run(monkeypatch, responses_error=RuntimeError("model down"))
-        assert [path for path, _, _ in self.posted] == ["/seed_session"]
 
-    def test_a_failed_close_does_not_replace_the_error_that_ended_the_attempt(self, monkeypatch):
-        with pytest.raises(RuntimeError, match="model down"):
-            self._run(
-                monkeypatch,
-                responses_error=RuntimeError("model down"),
-                seed_headers=self.NAMED,
-                close_error=ConnectionError("resources server gone"),
-            )
-        assert self.posted[-1] == self.CLOSE
+def _session_agent(root, **config):
+    return _tool_agent(**({"agent_context_root": str(root)} | config))
+
+
+class TestAgentSession:
+    def test_the_seed_takes_the_grant_and_reads_the_rows_prefix(self, prefix_root):
+        state = asyncio.run(_session_agent(prefix_root)._seed_agent_session_state(_seed()))
+        assert (state.spec, state.max_forwards, state.tools.base_url) == (SPEC, 4, GRANT_URL)
+        assert (state.tools.cookies, state.tools.headers) == ({"session": "seeded"}, {"x-grant": "g"})
+
+    @pytest.mark.parametrize(
+        "seed_kwargs, config, match",
+        [
+            ({}, {"tool_executor": "sandbox"}, "only with tool_executor: resources_server"),
+            ({"tool_accesses": []}, {}, "exactly one direct_http tool grant"),
+            (
+                {"tool_accesses": [_grant(), _grant(name="other.direct_http")]},
+                {},
+                "exactly one direct_http tool grant",
+            ),
+            ({"context": False}, {}, "prefix_pass_k"),
+            ({}, {"agent_context_root": None}, "no agent_context_root"),
+            ({"path": "missing.json"}, {}, "is not a file"),
+            ({"path": "../outside.json"}, {}, "must be relative|resolves outside|\\.\\."),
+            ({"path": "not-json.json"}, {}, "is not JSON"),
+            ({"path": "no-budget.json"}, {}, "prefix_pass_k.max_forwards"),
+        ],
+    )
+    def test_a_seed_this_agent_cannot_run_is_refused(self, prefix_root, seed_kwargs, config, match):
+        agent = _session_agent(prefix_root, **config)
+        with pytest.raises((AGENT.AgentSeedRejectedError, ValueError), match=match):
+            asyncio.run(agent._seed_agent_session_state(_seed(**seed_kwargs)))
+
+    def _activate(self, agent, state, replies=()):
+        replies = iter(replies)
+
+        async def fake_generate_chat(request, messages, body):
+            return next(replies)
+
+        object.__setattr__(agent, "_generate_chat", fake_generate_chat)
+        object.__setattr__(agent, "_agent_session_id_from_request", lambda request: "agent-session-7")
+        object.__setattr__(agent, "_require_agent_session", lambda session_id: state)
+        return asyncio.run(agent.responses(SimpleNamespace(), _tool_body()))
+
+    def test_one_activation_replays_samples_and_reports_its_stats(self, prefix_root):
+        agent = _session_agent(prefix_root)
+        state = asyncio.run(agent._seed_agent_session_state(_seed()))
+        server = FakeToolServer()
+        state.tools._send = server.send
+        call = {"tool_calls": [_call("c", "api_fetch", '{"url": "u"}')]}
+        response = self._activate(agent, state, [(call, "tool_calls"), ({"content": "done"}, "stop")])
+        assert [c[1].rsplit("/", 1)[-1] for c in server.calls] == ["api_search", "api_fetch"]
+        stats = json.loads(response.metadata["prefix_pass_k"])
+        assert (stats["target_turn"], stats["max_forwards"], stats["forwards"], stats["unparsed_forwards"]) == (
+            2,
+            4,
+            2,
+            1,
+        )
+        with pytest.raises(AGENT.AgentSessionConflictError, match="one activation"):
+            self._activate(agent, state)
+
+    def test_a_dropped_call_fails_the_activation_instead_of_being_scored(self, prefix_root):
+        agent = _session_agent(prefix_root)
+        state = asyncio.run(agent._seed_agent_session_state(_seed()))
+
+        async def drop(*args, **kwargs):
+            raise ConnectionResetError("peer gone")
+
+        state.tools._send = drop
+        with pytest.raises(AGENT.SandboxExecError) as error:
+            self._activate(agent, state)
+        assert error.value.failure_kind == AGENT.TRANSPORT_PEER_DROP
+
+    def test_close_hands_the_cookies_back_and_leaves_the_session_to_the_environment_server(self, prefix_root):
+        agent = _session_agent(prefix_root)
+        state = asyncio.run(agent._seed_agent_session_state(_seed()))
+        state.tools.cookies["session"] = "renewed"
+        close = asyncio.run(agent._close_agent_session_state(state))
+        assert (close.agent_session_id, close.cleanup_confirmed, close.resources_cookies) == (
+            "agent-session-7",
+            True,
+            {"session": "renewed"},
+        )
+
+    def test_the_agents_own_run_refuses_the_resources_server_executor(self):
+        with pytest.raises(AGENT.HTTPException) as error:
+            asyncio.run(_tool_agent().run(SimpleNamespace(), SimpleNamespace()))
+        assert error.value.status_code == 422 and "single_agent_turn_legacy" in error.value.detail
+
+    def test_the_agent_declares_session_support(self):
+        assert AGENT.PrefixPassKAgent.supports_agent_sessions()
 
 
 def _executor_config(**overrides):

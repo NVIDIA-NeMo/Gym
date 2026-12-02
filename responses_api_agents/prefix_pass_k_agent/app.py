@@ -34,9 +34,12 @@ must not drift is the *wire* — see `ACTION_FENCE`, `render_observation` and
 
 With `tool_executor: resources_server` the same loop drives an environment
 whose state lives in the resources server rather than in a container
-(AutomationBench): every call, replayed or generated, goes to the server's
-`POST /<tool name>` on the seeded session, its text comes back as the tool
-turn, and `/verify` scores the state the calls left.
+(AutomationBench). That executor runs in an agent session, behind an
+Environment Server such as `single_agent_turn_legacy`: the Environment Server
+seeds the resources session, grants this agent its tools (`direct_http`) and
+the row's prefix (`agent_context`), and verifies and closes the session after
+the turn. Every call, replayed or generated, goes to the grant's
+`POST /<tool name>`, and its text comes back as the tool turn.
 """
 
 import asyncio
@@ -44,6 +47,8 @@ import json
 import math
 import re
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 from shlex import quote
 from time import monotonic, time
 from traceback import format_exc
@@ -51,22 +56,30 @@ from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from aiohttp import ClientConnectionError, ClientResponseError
-from fastapi import Request
+from fastapi import HTTPException, Request
 from omegaconf import OmegaConf
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
+from nemo_gym.agents import (
+    AgentCloseSessionResponse,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionConflictError,
+    AgentSessionState,
+    resolve_agent_context_artifact,
+)
 from nemo_gym.base_resources_server import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.base_responses_api_agent import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
 )
+from nemo_gym.client import request as http_request
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     GIT_WORKTREE_COMMIT_REJECTED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_REQUEST_FAILED,
-    EpisodeId,
     FailureBoundary,
     FailureClass,
     FailureClassificationConfig,
@@ -88,7 +101,7 @@ from nemo_gym.openai_utils import (
 )
 from nemo_gym.sandbox import AsyncSandbox, create_provider, sandbox_failure
 from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.server_runtime import ResourcesCloseSessionRequest, seed_resources_session_id
+from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER, AgentContextArtifact, DirectHTTPToolAccess
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
     get_response_json,
@@ -384,11 +397,19 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     wire: Literal["backticks", "function_calling"] = "backticks"
 
     # Where actions run. sandbox: bash in the task container the resources
-    # server creates (the SWE pools). resources_server: each tool call is sent
-    # to the resources server's `POST /<tool name>` on the seeded session, for
-    # environments that hold their state there (AutomationBench); it needs the
+    # server creates (the SWE pools), from this agent's own `/run`.
+    # resources_server: each tool call is sent to `POST /<tool name>` of the
+    # tool grant an Environment Server seeds this agent's session with, for
+    # environments that hold their state in the resources server
+    # (AutomationBench). It runs only in agent sessions, needs the
     # function_calling wire, and none of the sandbox or git options apply.
     tool_executor: Literal["sandbox", "resources_server"] = "sandbox"
+
+    # The directory the `prefix_pass_k` artifact of a session's agent_context is
+    # named under: one JSON file per row, holding the row's `prefix_pass_k`
+    # block. A relative path is taken from the Gym root. Required by agent
+    # sessions; prefixes run to hundreds of KB, past agent_context's inline limit.
+    agent_context_root: Optional[str] = None
 
     # Only the provider is needed: the container is created by the resources
     # server and this agent attaches to the handle it returns. Required with
@@ -548,59 +569,51 @@ RESERVED_TOOL_NAMES = frozenset({"seed_session", "verify", "close_session", "agg
 # The alphabet of function names. Anything else (a slash, a dot segment, percent-encoding, a query) could address
 # another path than `/<tool name>`.
 TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
-# The server client retries without a deadline, so the close of a failed attempt is bounded: a dead server must not
-# hide the error that ended the attempt.
-CLOSE_SESSION_TIMEOUT_S = 30.0
+# The Gym checkout this agent runs from; a relative `agent_context_root` is taken from here.
+GYM_ROOT = Path(__file__).resolve().parents[2]
 
 
 class ResourcesServerTools:
-    """The seeded session's tools on the resources server, standing in for the sandbox.
+    """The episode's tools on the resources server, through the session's `direct_http` grant.
 
     `tool_executor: resources_server` passes one of these wherever the sandbox
-    executor passes its container. A call that the server fails to answer (not
-    an error text it returns for the model, but a non-2xx reply or a broken
-    connection) raises SandboxExecError: like a sandbox failure, the call may
-    already have changed the state, so the attempt is aborted and masked. For
-    the same reason a request that may have reached the server is never sent
-    twice.
+    executor passes its container. Every reply the server gives, whatever its
+    status, is the tool turn the model reads, as `simple_agent` hands it over:
+    an unknown tool or bad arguments are the model's mistake to see. A lost
+    session answers 404 too, and the Environment Server's `/verify` masks its
+    sample. A call the server never answers (a broken connection) raises
+    SandboxExecError: the call may already have changed the state, so it is
+    never sent twice, and the attempt fails rather than being scored.
 
     A name that is not a tool's (one of the server's own routes, or not a
     function name at all) is not sent: the model reads an error as the tool
     turn, as it does for an unknown tool.
 
-    `/verify` releases the session. An attempt that ends before `/verify`
-    answered (a model error, a cancelled rollout) closes the session in
-    `stop()` instead, when the seed reply named it (`session_id`).
+    The Environment Server owns the session: it seeded it before this agent's
+    turn, and it verifies and closes it after, whatever ended the turn.
     """
 
-    def __init__(
-        self,
-        server_client: Any,
-        server_name: str,
-        cookies: Dict[str, Any],
-        *,
-        session_id: Optional[str] = None,
-        episode_id: Optional[EpisodeId] = None,
-    ) -> None:
-        self.server_client = server_client
-        self.server_name = server_name
-        self.cookies = cookies
-        self.session_id = session_id
-        self.episode_id = episode_id
-        # Set once /verify has answered: the resources server has released the session.
-        self.verified = False
+    def __init__(self, access: DirectHTTPToolAccess, *, send: Any = None) -> None:
+        self.base_url = str(access.base_url).rstrip("/")
+        self.headers = dict(access.headers)
+        self.cookies = dict(access.cookies)
+        # Tests replace the HTTP client.
+        self._send = send or http_request
 
-    async def call(self, name: str, arguments: Any) -> str:
+    async def call(self, name: str, arguments: Any, call_id: str = "") -> str:
         if name in RESERVED_TOOL_NAMES or not TOOL_NAME.fullmatch(name):
             return f"Tool {name!r} does not exist."
+        headers = self.headers | ({TOOL_CALL_ID_HEADER: call_id} if call_id else {})
         try:
             # A tool call can change the session's state, so a connection dropped after the request was sent is
             # not resent: the first copy may have run. A connection that was never made is still retried.
-            response = await self.server_client.post(
-                server_name=self.server_name,
-                url_path=f"/{name}",
+            response = await self._send(
+                method="POST",
+                url=f"{self.base_url}/{name}",
                 json=arguments,
                 cookies=self.cookies,
+                headers=headers,
+                _internal=True,
                 _resend_after_disconnect=False,
             )
             body = (await response.content.read()).decode()
@@ -610,37 +623,104 @@ class ResourcesServerTools:
                 TRANSPORT_PEER_DROP if isinstance(exc, (ConnectionError, ClientConnectionError)) else AGENT_RUN_ERROR
             )
             raise SandboxExecError(kind, f"tool call {name} failed: {type(exc).__name__}: {exc}"[:500]) from exc
-        if not 200 <= response.status < 300:
-            raise SandboxExecError(AGENT_RUN_ERROR, f"tool call {name} failed: HTTP {response.status}: {body}"[:500])
+        # The session's cookies travel on, as simple_agent keeps them, and go back to the Environment Server at close.
+        self.cookies.update(
+            {str(key): str(getattr(value, "value", value)) for key, value in (response.cookies or {}).items()}
+        )
         return body
 
     async def stop(self) -> None:
-        """Close the session of an attempt that never reached `/verify`; there is no container to stop.
+        """There is no container to stop, and the session is the Environment Server's to close."""
 
-        The close names the session the seed reply reported, as session routing requires. A seed reply that named
-        none leaves nothing to close with.
-        """
-        if self.verified or not self.session_id or self.episode_id is None:
-            return
-        async with asyncio.timeout(CLOSE_SESSION_TIMEOUT_S):
-            response = await self.server_client.post(
-                server_name=self.server_name,
-                url_path="/close_session",
-                json=ResourcesCloseSessionRequest(
-                    resources_session_id=self.session_id, episode_id=self.episode_id
-                ).model_dump(mode="json"),
-                cookies=self.cookies,
-            )
-            await raise_for_status(response)
+
+class PrefixPassKContext(BaseModel):
+    """The agent_context a session is seeded with: the row's prefix, as a file under `agent_context_root`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prefix_pass_k: AgentContextArtifact
+
+
+@dataclass
+class PrefixPassKSession(AgentSessionState):
+    tools: ResourcesServerTools
+    # The row's `prefix_pass_k` block, read from the seed's artifact.
+    spec: Dict[str, Any]
+    # The budget, checked at seed so a malformed row is refused before any model call.
+    max_forwards: int
+    activated: bool = False
 
 
 class PrefixPassKAgent(SimpleResponsesAPIAgent):
     config: PrefixPassKAgentConfig
 
+    agent_context_model = PrefixPassKContext
+
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._session_id_to_sandbox: Dict[str, AsyncSandbox] = {}
         self._session_id_to_stats: Dict[str, Dict[str, Any]] = {}
+
+    def multiple_workers_unsupported_reason(self) -> Optional[str]:
+        return "the agent keeps each rollout's sandbox and stats in process"
+
+    def _max_forwards(self, spec: Dict[str, Any]) -> int:
+        """The candidate's budget: the configured one, or with `max_forwards: null` the row's own."""
+        if self.config.max_forwards is not None:
+            return self.config.max_forwards
+        if spec.get("max_forwards") is None:
+            raise ValueError("max_forwards is None, so every row needs prefix_pass_k.max_forwards")
+        try:
+            # The config field's own validation: 3 and 3.0 are budgets, 1.9 is not.
+            return TypeAdapter(int).validate_python(spec["max_forwards"])
+        except ValidationError as error:
+            raise ValueError(f"prefix_pass_k.max_forwards must be an integer, got {spec['max_forwards']!r}") from error
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PrefixPassKSession:
+        """Take the episode's tool grant and the row's prefix; refuse (422) a seed this agent cannot run."""
+        if self.config.tool_executor != "resources_server":
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent serves agent sessions only with tool_executor: resources_server; "
+                "sandbox arms run through its /run"
+            )
+        if body.sandbox_access is not None:
+            raise AgentSeedRejectedError("prefix_pass_k_agent does not borrow sandboxes in agent sessions")
+        accesses = self.effective_tool_accesses(body)
+        direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
+        if len(direct) != 1 or any(access.required for access in accesses if access not in direct):
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent needs exactly one direct_http tool grant and no other required grant; "
+                "set resources_tool_transports: [direct_http] on the Environment Server"
+            )
+        context = self.parse_agent_context(body)
+        if context is None:
+            raise AgentSeedRejectedError("prefix_pass_k_agent needs the row's prefix in agent_context.prefix_pass_k")
+        if self.config.agent_context_root is None:
+            raise AgentSeedRejectedError("prefix_pass_k_agent has no agent_context_root to read prefixes under")
+        root = Path(self.config.agent_context_root)
+        path = resolve_agent_context_artifact(context.prefix_pass_k, GYM_ROOT / root, kind="file")
+        try:
+            spec = json.loads(path.read_text())
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r} is not JSON: {error}") from None
+        if not isinstance(spec, dict) or not isinstance(spec.get("prefix", []), list):
+            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r} holds no prefix_pass_k block")
+        try:
+            max_forwards = self._max_forwards(spec)
+        except ValueError as error:
+            raise AgentSeedRejectedError(str(error)) from None
+        return PrefixPassKSession(
+            request=body, tools=ResourcesServerTools(direct[0]), spec=spec, max_forwards=max_forwards
+        )
+
+    async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+        assert isinstance(state, PrefixPassKSession)
+        # Nothing runs between activations, and the resources session is the Environment Server's to close.
+        return AgentCloseSessionResponse(
+            agent_session_id=state.request.agent_session_id,
+            cleanup_confirmed=True,
+            resources_cookies=state.tools.cookies,
+        )
 
     async def _connect_sandbox(self, seed_session_result: Dict[str, Any]) -> AsyncSandbox:
         provider = create_provider(
@@ -802,7 +882,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         captured = dict(zip([call.get("id") for call in tool_calls], step.get("captured_observations") or []))
         for call_id, name, arguments in tool_call_requests(tool_calls):
-            observation = await tools.call(name, arguments)
+            observation = await tools.call(name, arguments, call_id)
             messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
             if stats is not None and call_id in captured:
                 stats["prefix_observations_compared"] += 1
@@ -1045,22 +1125,44 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
-        session_key = request.session[SESSION_ID_KEY]
-        sandbox = self._session_id_to_sandbox[session_key]
-        row: Dict[str, Any] = getattr(request.state, "_ng_prefix_pass_k_row", {}) or {}
-        spec = row.get("prefix_pass_k") or {}
-        max_forwards = self.config.max_forwards
-        if max_forwards is None:
-            if spec.get("max_forwards") is None:
-                raise ValueError("max_forwards is None, so every row needs prefix_pass_k.max_forwards")
-            try:
-                # The config field's own validation: 3 and 3.0 are budgets, 1.9 is not.
-                max_forwards = TypeAdapter(int).validate_python(spec["max_forwards"])
-            except ValidationError as error:
-                raise ValueError(
-                    f"prefix_pass_k.max_forwards must be an integer, got {spec['max_forwards']!r}"
-                ) from error
+        agent_session_id = self._agent_session_id_from_request(request)
+        if agent_session_id is None:
+            # The agent's own /run: the sandbox arms.
+            session_key = request.session[SESSION_ID_KEY]
+            row: Dict[str, Any] = getattr(request.state, "_ng_prefix_pass_k_row", {}) or {}
+            spec = row.get("prefix_pass_k") or {}
+            response, stats = await self._run_turn(
+                request, body, self._session_id_to_sandbox[session_key], spec, self._max_forwards(spec)
+            )
+            self._session_id_to_stats[session_key] = stats
+            return response
 
+        state = self._require_agent_session(agent_session_id)
+        assert isinstance(state, PrefixPassKSession)
+        if state.activated:
+            # One turn per episode: a second would replay the prefix onto a world that already holds it.
+            raise AgentSessionConflictError("prefix_pass_k_agent runs one activation per agent session")
+        state.activated = True
+        response, stats = await self._run_turn(request, body, state.tools, state.spec, state.max_forwards)
+        if stats.get("exec_errors"):
+            # A tool call the server never answered may have changed the world: the state /verify would score
+            # is not this candidate's. Fail the turn so the Environment Server dispatches the episode again.
+            raise SandboxExecError(stats["failure_kind"], stats["failure_reason"])
+        # The rollout keeps the agent's account of the turn (forwards, replay fidelity, raw candidate turns) in
+        # the response it verifies, as one JSON string: response metadata values are strings.
+        return response.model_copy(
+            update={"metadata": {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}}
+        )
+
+    async def _run_turn(
+        self,
+        request: Request,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        sandbox: Any,
+        spec: Dict[str, Any],
+        max_forwards: int,
+    ) -> tuple[NeMoGymResponse, Dict[str, Any]]:
+        """Replay the prefix through `sandbox` (a container or the resources server's tools), then hand over."""
         messages: List[Dict[str, Any]] = [dict(item) for item in (body.input or [])]
         if self.config.wire == "function_calling":
             # Spoken over chat completions, whose schema rejects the extra
@@ -1157,7 +1259,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                     messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
                     if isinstance(sandbox, ResourcesServerTools):
                         for call_id, name, arguments in commands:
-                            observation = await sandbox.call(name, arguments)
+                            observation = await sandbox.call(name, arguments, call_id)
                             messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
                         continue
                     for call_id, command in commands:
@@ -1203,13 +1305,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             stats["failure_kind"] = exc.failure_kind
             stats["failure_reason"] = str(exc)
 
-        self._session_id_to_stats[session_key] = stats
         if self.config.debug:
             print(f"prefix_pass_k: {stats}", file=sys.stderr)
 
         # The transcript is the rollout; the patch itself is read out of the
         # container by the resources server.
-        return NeMoGymResponse(
+        response = NeMoGymResponse(
             id=f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=body.model or self.config.model_server.name,
@@ -1233,6 +1334,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             tools=body.tools,
             parallel_tool_calls=body.parallel_tool_calls,
         )
+        return response, stats
 
     async def _release(self, session_key: str, sandbox: AsyncSandbox) -> None:
         """Forget the session and stop its sandbox.
@@ -1250,6 +1352,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             print("prefix_pass_k: failed to stop sandbox", format_exc(), file=sys.stderr)
 
     async def run(self, request: Request, body: PrefixPassKRunRequest) -> PrefixPassKVerifyResponse:
+        if self.config.tool_executor != "sandbox":
+            # The resources server's tools reach this agent only through an Environment Server's grant.
+            raise HTTPException(
+                422,
+                "tool_executor: resources_server runs in agent sessions: put the agent behind "
+                "single_agent_turn_legacy (benchmarks/prefix_pass_k/automationbench.yaml)",
+            )
         cookies = request.cookies
         session_key = request.session[SESSION_ID_KEY]
 
@@ -1263,17 +1372,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         cookies = cookies | seed_session_response.cookies
         seed_session_result = await seed_session_response.json()
 
-        uses_sandbox = self.config.tool_executor == "sandbox"
-        if uses_sandbox:
-            sandbox = await self._connect_sandbox(seed_session_result)
-        else:
-            sandbox = ResourcesServerTools(
-                self.server_client,
-                self.config.resources_server.name,
-                cookies,
-                session_id=seed_resources_session_id(seed_session_response.headers),
-                episode_id=EpisodeId.from_capture_key(self.rollout_id_from_run(body) or "prefix-pass-k-run"),
-            )
+        sandbox = await self._connect_sandbox(seed_session_result)
         self._session_id_to_sandbox[session_key] = sandbox
         try:
             if self.config.offline:
@@ -1281,7 +1380,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
 
             # The starting commit, not the row's `base_commit`: task images need not
             # sit at that hash, and the question is whether the rollout committed.
-            initial_head = await self._head(sandbox) if uses_sandbox else None
+            initial_head = await self._head(sandbox)
 
             request._cookies = cookies
             # The row carries the prefix; `responses` is the Responses-API surface
@@ -1296,7 +1395,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             stats = self._session_id_to_stats.setdefault(session_key, {})
             aborted = stats.get("exec_errors", 0) > 0
             commit_decision = None
-            if not aborted and uses_sandbox:
+            if not aborted:
                 commit_decision = await self._prepare_worktree(sandbox, initial_head, stats)
 
             verify_request = PrefixPassKVerifyRequest.model_validate(body.model_dump() | {"response": response})
@@ -1310,8 +1409,6 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 )
                 await raise_for_status(verify_response)
                 verify_json = await get_response_json(verify_response)
-                if isinstance(sandbox, ResourcesServerTools):
-                    sandbox.verified = True
             except Exception:
                 if not (aborted or commit_decision is not None):
                     raise
