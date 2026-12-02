@@ -19,9 +19,10 @@ The section is a report. It changes no row, reward, score or health verdict, and
 
 A rollout counts as timed out on one of two kinds of evidence:
 
-- ``typed``: a confirmed deadline in the selected failure chain or the failure that determined the grade.
+- ``typed``: a confirmed verifier timeout in the selected failure chain. If the row selects no failure,
+  its ``failure_kind`` can match a recorded verifier timeout.
   A row can also carry a :class:`TimeoutEvent` in its ``timeouts`` list, which some agents still write.
-- ``legacy``: a field that a Gym component writes today when its own deadline fires. Each one is listed in
+- ``legacy``: a field that a Gym component writes when its own time limit expires. Each one is listed in
   :data:`LEGACY_TIMEOUT_SIGNALS` together with the component that writes it.
 
 The distinct origin event IDs across final rows and earlier failed attempts give the occurrence count.
@@ -76,7 +77,7 @@ class TimeoutEvent(BaseModel):
 
 
 class LegacySignal(NamedTuple):
-    """A row field that a Gym component sets when its own deadline fires; a dotted name reaches a nested field.
+    """A row field that a Gym component sets when its own time limit expires. A dotted name reaches a nested field.
 
     ``value`` is the field's value on a timeout, or None for a flag that is set when nonzero. ``written_as``
     is the source text in ``producer`` that writes it; the tests check that it is still there.
@@ -283,7 +284,7 @@ def _timeout_events(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], int]:
 
 
 def _timeout_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list[TimeoutEvent], int]:
-    """Collect distinct firings and separately select the deadline that determined this outcome."""
+    """Collect distinct timeout events and identify which ones count toward the final outcome."""
     legacy, invalid = _timeout_events(row)
     events = {event.event_id: event for event in legacy}
     final = dict(events)
