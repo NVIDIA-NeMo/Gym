@@ -3,8 +3,10 @@
 """The standard-library scripts that run inside a task container, run here as the container runs them."""
 
 import json
+import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
@@ -105,9 +107,9 @@ def workspace(tmp_path) -> Path:
     return tmp_path
 
 
-def grading_files(workspace: Path, action: str, check: bool = True) -> subprocess.CompletedProcess:
+def grading_files(workspace: Path, action: str, *more: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(SCRIPTS / "grading_files.py"), action, "task", "grading.tar"],
+        [sys.executable, str(SCRIPTS / "grading_files.py"), action, "task", "grading.tar", *more],
         cwd=workspace,
         capture_output=True,
         text=True,
@@ -134,6 +136,49 @@ def test_stash_removes_the_grading_files_and_restore_replaces_whatever_took_thei
     assert (task / "README.md").read_text() == "the solution"
     assert (task / "docs" / "task.md").read_text() == "the task"
     assert not (workspace / "grading.tar").exists()
+
+
+def pack_task(workspace: Path) -> None:
+    """The task folder as the checkout has it, packed before the task ran, as the resources server keeps it."""
+    with tarfile.open(workspace / "task.tar", "w") as archive:
+        archive.add(workspace / "task", arcname="task")
+
+
+@pytest.mark.parametrize("damage", ["deleted", "file", "link"])
+def test_restore_rebuilds_a_task_folder_the_agent_removed_or_replaced(workspace, tmp_path_factory, damage) -> None:
+    task = workspace / "task"
+    pack_task(workspace)
+    grading_files(workspace, "stash")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    shutil.rmtree(task)
+    if damage == "file":
+        task.write_text("not a folder")
+    elif damage == "link":
+        task.symlink_to(elsewhere, target_is_directory=True)
+    grading_files(workspace, "restore", "task.tar")
+    assert task.is_dir() and not task.is_symlink()
+    assert (task / "docs" / "task.md").read_text() == "the task"
+    assert (task / "initial_workspace").is_dir()
+    assert (task / "evaluation" / "main.py").read_text() == "answer = 42\n"
+    assert (task / "README.md").read_text() == "the solution"
+    assert list(elsewhere.iterdir()) == []
+    assert not (workspace / "task.tar").exists() and not (workspace / "grading.tar").exists()
+
+
+def test_restore_keeps_the_task_files_the_container_still_has_and_writes_nothing_through_a_link(
+    workspace, tmp_path_factory
+) -> None:
+    task = workspace / "task"
+    pack_task(workspace)
+    grading_files(workspace, "stash")
+    (task / "docs" / "task.md").write_text("as the task's setup left it")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    (task / "initial_workspace").rmdir()
+    (task / "initial_workspace").symlink_to(elsewhere, target_is_directory=True)
+    grading_files(workspace, "restore", "task.tar")
+    assert (task / "docs" / "task.md").read_text() == "as the task's setup left it"
+    assert list(elsewhere.iterdir()) == []
+    assert (task / "evaluation" / "main.py").read_text() == "answer = 42\n"
 
 
 def test_stash_refuses_a_task_without_an_evaluation_folder(workspace) -> None:

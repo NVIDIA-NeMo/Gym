@@ -34,6 +34,8 @@ PROJECT_PATHS = (
     "main.py",
 )
 HARNESS_PATHS = ("configs/mcp_servers", "scripts", "utils")
+# The harness code the evaluation runs and imports. It holds no credential.
+CODE_PATHS = ("scripts", "utils", "main.py")
 # The files of the account set that every task needs. Upstream ships only examples of them.
 ACCOUNT_SET_FILES = ("token_key_session.py", "global_configs.py")
 # Rotating OAuth state that the runner bind-mounts instead of copying, and interpreter caches.
@@ -85,6 +87,12 @@ def clone_pinned_commit(cache_dir: str | Path | None = None) -> Path:
     return target
 
 
+def head_commit(root: str | Path) -> str | None:
+    """The commit a checkout is at, or nothing when the folder is not a git checkout."""
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
 def binary_for_this_machine(binaries: dict[str, str]) -> Path | None:
     """The file ``binaries`` names for this host's machine architecture (``platform.machine()``), if any."""
     path = binaries.get(platform.machine())
@@ -127,18 +135,12 @@ class ToolathlonCheckout:
             )
         if self.github_mcp_server and not self.github_mcp_server.is_file():
             raise CheckoutError(f"the GitHub MCP server binary {self.github_mcp_server} does not exist")
-        self.commit = self._head_commit()
+        self.commit = head_commit(self.root)
         if require_pinned_commit and self.commit != PINNED_COMMIT:
             raise CheckoutError(
                 f"{self.root} is at commit {self.commit or 'unknown'}, not the pinned {PINNED_COMMIT}; check that "
                 "commit out, or set require_pinned_commit: false to run another one (its scores are not comparable)"
             )
-
-    def _head_commit(self) -> str | None:
-        result = subprocess.run(
-            ["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-        )
-        return result.stdout.strip() or None if result.returncode == 0 else None
 
     def task_dir(self, task: str) -> Path:
         """The folder of one task, refusing a name that is not a single folder of the task collection."""
@@ -171,6 +173,15 @@ class ToolathlonCheckout:
                 archive.add(self.account_set, arcname="configs", filter=_keep)
             if self.github_mcp_server:
                 archive.add(self.github_mcp_server, arcname=GITHUB_MCP_SERVER, filter=executable)
+        return target
+
+    def pack_code(self, target: Path) -> Path:
+        """Write the harness code alone to one archive."""
+        target.touch(mode=0o600)
+        with tarfile.open(target, "w") as archive:
+            for relative in CODE_PATHS:
+                if (self.root / relative).exists():
+                    archive.add(self.root / relative, arcname=relative, filter=_keep)
         return target
 
     def pack_task(self, task: str, target: Path) -> Path:

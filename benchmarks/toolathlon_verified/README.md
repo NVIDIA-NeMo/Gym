@@ -67,7 +67,9 @@ not connect on your host is reported, and the tasks that need it are left out of
 task that the checkout has no configuration for is dropped from that task, as the upstream harness does.
 
 `prepare.py` writes `data/toolathlon_verified_benchmark.jsonl` and prints every task it leaves out with the
-reason. Which tasks it prepares:
+reason. It refuses a checkout that is not at the pinned commit and a catalog captured at another commit than the
+checkout. `TOOLATHLON_ALLOW_OTHER_COMMIT=1` lifts both checks; the rows then record the commit they came from,
+and the resources server refuses rows from another commit than its own checkout. Which tasks it prepares:
 
 | Rows | How | Use |
 |---|---|---|

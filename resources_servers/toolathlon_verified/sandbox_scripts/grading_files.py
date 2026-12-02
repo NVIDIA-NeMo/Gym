@@ -6,7 +6,8 @@ Run from ``/workspace`` with the container's Python 3. ``stash`` packs the task 
 (its preprocess, evaluation and ground-truth folders and the answer files the Toolathlon checkout lists) into
 one archive and deletes them; the resources server downloads the archive and deletes it too, so nothing the
 agent can reach holds them. ``restore`` deletes whatever now sits at those names and unpacks the archive the
-resources server uploaded back.
+resources server uploaded back. Given the archive of the task folder as the checkout has it, ``restore`` first
+puts back every other file of the task folder that is gone, so an agent that deleted the folder is still graded.
 
 Which names are grading files is the checkout's own list (``scripts/containerized/task_artifact_guard.py``),
 read at run time, so this file carries no copy of it.
@@ -47,7 +48,40 @@ def stash(task_path: str, archive: str) -> None:
     print("\n".join(names))
 
 
-def restore(task_path: str, archive: str) -> None:
+def make_real_folders(task_path: str) -> None:
+    """Make every folder from the working directory down to the task folder a folder, not a link or a file."""
+    current = os.getcwd()
+    for part in os.path.relpath(task_path, current).split(os.sep):
+        current = os.path.join(current, part)
+        if os.path.islink(current) or (os.path.lexists(current) and not os.path.isdir(current)):
+            remove(current)
+        os.makedirs(current, exist_ok=True)
+
+
+def restore_missing(task_path: str, task_archive: str) -> None:
+    """Unpack the files of the checkout's task folder that the container no longer has; keep those it has."""
+    root = os.getcwd()
+    prefix = os.path.relpath(task_path, root).split(os.sep)
+    with tarfile.open(task_archive) as tar:
+        for member in tar:
+            parts = member.name.split("/")
+            inside = parts[len(prefix) :]
+            if parts[: len(prefix)] != prefix or not inside or protected(inside[0]):
+                continue
+            if os.path.lexists(os.path.join(root, member.name)):
+                continue
+            try:
+                tar.extract(member, root, filter="tar")
+            except tarfile.FilterError:
+                # A folder on the way is a link that leads out of the working directory; nothing is written there.
+                continue
+    os.unlink(task_archive)
+
+
+def restore(task_path: str, archive: str, task_archive: str | None = None) -> None:
+    make_real_folders(task_path)
+    if task_archive:
+        restore_missing(task_path, task_archive)
     for name in os.listdir(task_path):
         if protected(name):
             remove(os.path.join(task_path, name))
@@ -57,8 +91,8 @@ def restore(task_path: str, archive: str) -> None:
 
 
 def main() -> None:
-    action, task_path, archive = sys.argv[1:4]
-    {"stash": stash, "restore": restore}[action](task_path, archive)
+    action, *arguments = sys.argv[1:]
+    {"stash": stash, "restore": restore}[action](*arguments)
 
 
 if __name__ == "__main__":

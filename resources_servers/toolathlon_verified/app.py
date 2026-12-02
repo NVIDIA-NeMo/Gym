@@ -56,6 +56,7 @@ from resources_servers.toolathlon_verified.sandbox import (
     new_scratch_dir,
     task_sandbox_spec,
 )
+from resources_servers.toolathlon_verified.task_data import TaskData
 from resources_servers.toolathlon_verified.trajectory import (
     CLAIM_DONE_TOOL,
     STATUS_MAX_TURNS,
@@ -159,16 +160,8 @@ class ToolathlonVerifiedResourcesServerConfig(BaseResourcesServerConfig):
         return value
 
 
-class ToolathlonTask(BaseModel):
-    """What ``benchmarks/toolathlon_verified/prepare.py`` records for a task."""
-
-    model_config = ConfigDict(extra="allow")
-
-    task_id: str = Field(description="The task's folder name in tasks/finalpool.")
-    tools: list[str] = Field(description="The tool names the row offers the model; a call to any other is refused.")
-    account_lock: str | None = Field(
-        default=None, description="Rollouts with the same value never run at once on one account set."
-    )
+# One schema for a prepared row's task fields: what collation validates is what seed and verify parse.
+ToolathlonTask = TaskData
 
 
 class ToolathlonSeedRequest(BaseSeedSessionRequest):
@@ -210,6 +203,10 @@ class _Session:
     timed_out: bool = False
     created_at: float = field(default_factory=monotonic)
     ready_at: float | None = None
+    # Tool calls the server accepted and has not answered. Verify and release wait for them, then refuse new ones.
+    tool_calls_running: int = 0
+    no_tool_call_running: asyncio.Event = field(default_factory=asyncio.Event)
+    closing: bool = False
 
 
 def _task_prompt(body: ToolathlonVerifyRequest) -> str:
@@ -232,6 +229,7 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
     _local_locks: dict[str, asyncio.Lock] = PrivateAttr(default_factory=dict)
     _checkout: ToolathlonCheckout | None = PrivateAttr(default=None)
     _project_archive: Path | None = PrivateAttr(default=None)
+    _code_archive: Path | None = PrivateAttr(default=None)
     _pack_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _archive_dir: Path | None = PrivateAttr(default=None)
 
@@ -276,15 +274,18 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             )
         return self._checkout
 
-    async def _get_project_archive(self) -> Path:
-        """Pack the harness code and the account set once per server; every rollout uploads the same archive."""
+    async def _get_archives(self) -> tuple[Path, Path]:
+        """Pack what every rollout uploads, once per server: the harness code with the account set, and the
+        harness code alone, which replaces the container's copy before grading."""
         async with self._pack_lock:
-            if self._project_archive is None:
+            if self._project_archive is None or self._code_archive is None:
                 self._archive_dir = new_scratch_dir()
+                checkout = self._get_checkout()
+                self._code_archive = await asyncio.to_thread(checkout.pack_code, self._archive_dir / "code.tar")
                 self._project_archive = await asyncio.to_thread(
-                    self._get_checkout().pack_project, self._archive_dir / "project.tar"
+                    checkout.pack_project, self._archive_dir / "project.tar"
                 )
-        return self._project_archive
+        return self._project_archive, self._code_archive
 
     def has_session_state(self, session_id: str) -> bool:
         return session_id in self._sessions
@@ -295,6 +296,13 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             self._get_checkout().task_dir(task.task_id)
         except CheckoutError as error:
             raise ResourcesSeedRejectedError(str(error)) from error
+        commit = self._get_checkout().commit
+        if task.checkout_commit and commit and task.checkout_commit != commit:
+            # The row's prompt and tools would be one revision's and the grading another's.
+            raise ResourcesSeedRejectedError(
+                f"the row of task {task.task_id!r} was prepared from Toolathlon commit {task.checkout_commit}, and "
+                f"this server's checkout is at {commit}; prepare the rows again from this checkout"
+            )
         state = _Session(task)
         self._sessions[session_id] = state  # published before the first await, so release can reach it
         try:
@@ -313,7 +321,11 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             state.failure = (state.failure[0], state.failure[1][:4000])
             LOGGER.warning("Toolathlon task %s is masked: %s: %s", task.task_id, *state.failure)
             # Free the container and the lock now; the masked verify needs neither.
-            await self._release_resources(state)
+            try:
+                await self._release_resources(state)
+            except Exception:
+                # The container, its slot and its lock stay owned; the release after verify stops it again.
+                LOGGER.exception("Toolathlon task %s: the failed task container did not stop", task.task_id)
         else:
             state.ready_at = monotonic()
 
@@ -335,7 +347,7 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
         state.owns_slot = True
 
         checkout = self._get_checkout()
-        project_archive = await self._get_project_archive()
+        project_archive, code_archive = await self._get_archives()
         state.scratch = new_scratch_dir()
         task_archive = await asyncio.to_thread(checkout.pack_task, task.task_id, state.scratch / "task.tar")
 
@@ -372,13 +384,24 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
                 await sandbox.start(spec)
                 break
             except Exception as error:
+                # A failed start can leave a container behind, for example when it was created and the upload of
+                # its files failed. Until that one is stopped, the session owns it and starts no other.
+                try:
+                    await sandbox.stop(timeout_s=config.cleanup_timeout_s)
+                except Exception as stop_error:
+                    raise TaskSandboxError(
+                        "sandbox_start_failed",
+                        f"start {attempt} failed ({type(error).__name__}: {error}) and its sandbox did not stop "
+                        f"({type(stop_error).__name__}: {stop_error})",
+                    ) from error
                 state.box = None
                 if attempt == config.sandbox_start_attempts:
                     raise
                 LOGGER.warning("Toolathlon task %s: sandbox start %d failed: %s", task.task_id, attempt, error)
                 await asyncio.sleep(config.sandbox_start_retry_delay_s * attempt)
-        await state.box.copy_checkout(project_archive, task_archive, timeout_s=config.setup_timeout_s)
-        task_archive.unlink(missing_ok=True)
+        await state.box.copy_checkout(
+            project_archive, task_archive, code_archive=code_archive, timeout_s=config.setup_timeout_s
+        )
         try:
             await state.box.preprocess(max_steps=config.max_steps, timeout_s=config.preprocess_timeout_s)
         except TaskSandboxError as error:
@@ -415,15 +438,37 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
         state = self._sessions.get(session_id)
         if state is None:
             return
+        await self._finish_tool_calls(state)
         await self._release_resources(state)
         self._sessions.pop(session_id, None)
+
+    async def _finish_tool_calls(self, state: _Session) -> None:
+        """Refuse further tool calls and wait for the accepted ones, so none runs into grading or a stopped box."""
+        state.closing = True
+        if state.tool_calls_running:
+            try:
+                async with asyncio.timeout(self.config.tool_call_timeout_s + 60):
+                    await state.no_tool_call_running.wait()
+            except TimeoutError:
+                LOGGER.warning("Toolathlon task %s: a tool call did not end before release", state.task.task_id)
 
     async def call_tool(self, tool_name: str, request: Request) -> PlainTextResponse:
         """Relay one tool call to the session's task container."""
         session_id = request.session.get(SESSION_ID_KEY, "")
         state = self._sessions.get(session_id)
-        if state is None:
+        if state is None or state.closing:
             raise ResourcesSessionLostError(f"no Toolathlon session for tool call {tool_name!r}")
+        # Counted before the first await, so a verify or release that starts now waits for this call.
+        state.tool_calls_running += 1
+        state.no_tool_call_running.clear()
+        try:
+            return await self._relay_tool_call(state, tool_name, request)
+        finally:
+            state.tool_calls_running -= 1
+            if not state.tool_calls_running:
+                state.no_tool_call_running.set()
+
+    async def _relay_tool_call(self, state: _Session, tool_name: str, request: Request) -> PlainTextResponse:
         ends_rollout = {TOOL_ERROR_HEADER: "true", END_ACTIVATION_HEADER: "true"}
         if state.failure is not None or state.box is None:
             # The rollout is masked whatever the model does, so stop it instead of spending model calls.
@@ -474,6 +519,7 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
 
     async def _score(self, state: _Session, body: ToolathlonVerifyRequest) -> dict[str, Any]:
         now = monotonic()
+        await self._finish_tool_calls(state)
         outcome: dict[str, Any] = {
             "reward": 0.0,
             "evaluation_completed": False,
@@ -499,7 +545,9 @@ class ToolathlonVerifiedResourcesServer(SimpleResourcesServer):
             return masked(kinds[0], f"tool outputs reported account failures: {', '.join(kinds)}")
         status = agent_status(body.response)
         outcome["agent_status"] = status
-        if state.timed_out:
+        # The limit covers the model's last reply too: a rollout whose final answer arrives after it has no
+        # later tool call to be refused, so the clock is read here as well.
+        if state.timed_out or outcome["elapsed_s"] > self.config.task_time_limit_s:
             return outcome | {
                 "evaluation_completed": True,
                 "failure_kind": f"{SERVER_NAME}:task_time_limit",

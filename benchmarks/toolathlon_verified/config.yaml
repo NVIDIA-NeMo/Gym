@@ -15,6 +15,6 @@ toolathlon_verified_benchmark_agent:
 toolathlon_verified_benchmark_environment_server:
   _inherit_from: toolathlon_verified_environment_server
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
       agent_server:
         name: toolathlon_verified_benchmark_agent

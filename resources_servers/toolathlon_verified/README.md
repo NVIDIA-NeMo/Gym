@@ -23,7 +23,7 @@ place of its host loop.
 | Hide grading files | task container, then host | The task's preprocess, evaluation and ground-truth files are packed, downloaded to a private host folder and deleted from the container. |
 | Tool bridge | task container | `sandbox_scripts/bridge.py` connects the task's MCP servers and serves their tools, and the task's local tools, on a Unix socket. |
 | Tool calls | agent, resources server, bridge | `POST /{tool_name}` is relayed to the bridge through `exec`. `local_claim_done` ends the rollout. |
-| Verify | task container | The grading files return, the rollout is written as the checkout's trajectory log, and the checkout's `scripts.decoupled.container_eval` runs the task's evaluation script. The sandbox then stops. |
+| Verify | task container | The host's copies of the harness code and the grading files replace the container's, the rollout is written as the checkout's trajectory log, and the checkout's `scripts.decoupled.container_eval` runs the task's evaluation script. The sandbox then stops. |
 
 The bridge builds each tool with the checkout's own wrappers. Tool names (`<server>_<tool>`, `local_<tool>`),
 schemas, output text and the 100,000-character truncation are therefore those of the upstream harness.
@@ -60,7 +60,7 @@ agent ended the task itself: its last reply called no tool, or called `local_cla
 | Evaluation passed | 1 | false | |
 | Evaluation failed | 0 | false | |
 | Ran out of steps, or the last reply was cut off (`agent_status: max_turns_reached`) | 0 | false | |
-| A tool call arrived after `task_time_limit_s` | 0 | false | `toolathlon_verified:task_time_limit` |
+| The rollout ran past `task_time_limit_s`: a tool call arrived after it, or the last reply did | 0 | false | `toolathlon_verified:task_time_limit` |
 | Sandbox did not start in `sandbox_start_attempts` tries, or no slot or account lock in time | 0 | true | `toolathlon_verified:sandbox_start_failed`, `sandbox_queue_timeout`, `account_lock_timeout` |
 | Checkout could not be copied, or grading files could not be hidden | 0 | true | `toolathlon_verified:sandbox_setup_failed` |
 | Preprocess failed | 0 | true | `toolathlon_verified:preprocess_failed`, or the account failure its log names |
@@ -92,7 +92,8 @@ request, so the shared verifier record binds the reward to the response. `REVERI
 grade depends on the container and the accounts as the rollout left them.
 
 **Time limits.** `task_time_limit_s` (default 5400) runs on the resources server's monotonic clock from the end of
-setup. `call_tool` enforces it, and expiry scores 0 unmasked. Setup, each tool call and the evaluation have their
+setup. A tool call after it is refused, verify reads the clock again for a last reply that arrived after it, and
+either way the rollout scores 0 unmasked without running the evaluation. Setup, each tool call and the evaluation have their
 own limits (`setup_timeout_s`, `preprocess_timeout_s`, `bridge_ready_timeout_s`, `tool_call_timeout_s`,
 `evaluation_timeout_s`); exceeding one of those masks the rollout.
 
@@ -106,8 +107,10 @@ other and are scored as model failures.
   a server that changes an external account, otherwise none.
 - Rollouts with the same lock never overlap inside one server.
 - With `account_lock_dir` set to a directory on a shared filesystem, they also never overlap across runs that
-  use the same directory. A lock is a folder there; a holder that died is taken over after
-  `account_lock_stale_after_s`.
+  use the same directory. A lock is a folder there, and each acquisition creates a numbered folder inside it
+  (`gen-00000001`, ...). The latest one holds the lock until it is marked released; a holder that died is taken
+  over after `account_lock_stale_after_s`. Folder creation decides between rollouts that find the lock free
+  together, so the filesystem needs no file locking.
 - `max_active_sandboxes` bounds the containers of one server. Each holds several GB of disk and memory and
   several thousand open files; a host with a low system-wide limit (`fs.file-max`) fails to start containers
   (`sandbox_start_failed`) well before it runs out of memory.
@@ -126,8 +129,21 @@ is masked as `preprocess_failed`.
 ## Isolation
 
 The agent's tools run as root in the task container, as they do upstream, and the container holds the account
-set's credentials, because the MCP servers need them. The task's grading files and the task bundle are kept on
-the host while the agent runs. This server adds no network policy: the tasks need the public internet.
+set's credentials, because the MCP servers need them. This server adds no network policy: the tasks need the
+public internet.
+
+The evaluation runs in that same container, as it does upstream. What protects the grade:
+
+- The task's grading files and the task bundle are on the host while the agent runs.
+- Before the evaluation, the host's copies replace the container's harness code (`scripts/`, `utils/`,
+  `main.py`), the grading files and any file of the task folder that is gone, and the paths of the trajectory
+  log and the result are cleared.
+- Verify waits for running tool calls and refuses later ones.
+
+What does not: the evaluation uses the container's Python environment and files outside those paths, and a
+process the agent left running keeps running. An agent that sets out to tamper with its own grading as root can
+therefore still do so. Do not use the reward as a training signal for a policy that may learn to; grading in a
+separate container would be needed for that.
 
 ## Files
 

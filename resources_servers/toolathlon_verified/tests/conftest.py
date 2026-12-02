@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A stand-in Toolathlon checkout and task container for tests that start no sandbox."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -53,20 +54,29 @@ class FakeSandbox:
 
     def __init__(self, world: "World") -> None:
         self.world = world
+        self.created = False
 
     async def start(self, spec: Any) -> None:
         self.world.specs.append(spec)
         if self.world.failing_starts:
             self.world.failing_starts -= 1
+            if self.world.failed_starts_leave_a_container:
+                self._create()
             raise RuntimeError("enroot create failed: Too many open files in system")
+        self._create()
+
+    def _create(self) -> None:
+        self.created = True
         self.world.running += 1
         self.world.peak_running = max(self.world.peak_running, self.world.running)
 
     async def stop(self, **_: Any) -> None:
         if self.world.stop_error is not None:
             raise self.world.stop_error
-        self.world.running -= 1
-        self.world.stopped += 1
+        if self.created:
+            self.created = False
+            self.world.running -= 1
+            self.world.stopped += 1
 
 
 class FakeBox:
@@ -98,6 +108,8 @@ class FakeBox:
 
     async def call_tool(self, name: str, arguments: dict[str, Any], **_: Any) -> ToolResult:
         self.world.tool_calls.append((name, arguments))
+        if self.world.tool_gate is not None:
+            await self.world.tool_gate.wait()
         self._step("call_tool")
         return self.world.tool_results.get(name, ToolResult(f"{name} ok", False))
 
@@ -125,6 +137,8 @@ class World:
         self.evaluation: dict[str, Any] = {"pass": True, "details": "All evaluation checks passed"}
         self.stop_error: Exception | None = None
         self.failing_starts = 0
+        self.failed_starts_leave_a_container = False
+        self.tool_gate: asyncio.Event | None = None
         self.running = 0
         self.peak_running = 0
         self.stopped = 0

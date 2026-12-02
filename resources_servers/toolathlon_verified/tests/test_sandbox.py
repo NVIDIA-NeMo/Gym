@@ -150,7 +150,13 @@ async def test_grading_files_leave_the_container_and_return_only_for_the_evaluat
     sandbox.on("scripts.decoupled.container_eval", evaluate)
     result = await box.evaluate({"status": "success", "messages": []}, agent_succeeded=True, timeout_s=60)
     assert result == {"pass": False, "failure": "missing file"}
-    restore = next(command for command in sandbox.commands if "grading_files.py restore" in command)
+    restore = next(command for command in sandbox.commands if " restore " in command)
+    # The restore script is the host's copy, uploaded for this evaluation, not the one the agent could reach.
+    script = shlex.split(restore.split(" && ")[0])[1]
+    assert (
+        script.startswith("/var/lib/nemo-gym-toolathlon/grading_files-")
+        and script != f"{SCRIPTS_DIR}/grading_files.py"
+    )
     clear = next(command for command in sandbox.commands if command.startswith("rm -rf"))
     evaluation = next(command for command in sandbox.commands if "container_eval" in command)
     # The agent cannot plant a trajectory or a result: both paths are cleared before the trusted copies arrive.
@@ -158,6 +164,38 @@ async def test_grading_files_leave_the_container_and_return_only_for_the_evaluat
     assert sandbox.commands.index(restore) < sandbox.commands.index(clear) < sandbox.commands.index(evaluation)
     assert json.loads(sandbox.files[TRAJECTORY_LOG]) == {"status": "success", "messages": []}
     assert "--agent_exit_code 0" in evaluation and "--require_resolved_task_config" in evaluation
+
+
+@pytest.mark.asyncio
+async def test_the_evaluation_runs_the_hosts_copy_of_the_harness_code_and_task_folder(box: TaskSandbox) -> None:
+    for name in ("project", "task", "code"):
+        (box.scratch / f"{name}.tar").write_bytes(name.encode())
+    await box.copy_checkout(
+        box.scratch / "project.tar", box.scratch / "task.tar", code_archive=box.scratch / "code.tar", timeout_s=60
+    )
+    box.bundle, box.grading_files = box.scratch / "bundle.json", box.scratch / "grading.tar"
+    box.bundle.write_text("{}")
+    box.grading_files.write_bytes(b"grading")
+    sandbox = box.sandbox
+    uploaded: dict[str, bytes] = {}
+
+    def restore(command: str) -> SandboxExecResult:
+        uploaded.update(sandbox.files)
+        return OK
+
+    sandbox.on(" restore ", restore)
+    sandbox.on("container_eval", lambda _: sandbox.files.__setitem__(EVAL_RESULT, b'{"pass": true}') or OK)
+    assert await box.evaluate({"status": "success"}, agent_succeeded=True, timeout_s=60) == {"pass": True}
+    command = next(command for command in sandbox.commands if " restore " in command)
+    unpack_code, _, restore_task, _ = command.split(" && ")
+    code = shlex.split(unpack_code)[2]
+    assert unpack_code == f"tar -xf {code} -C /workspace" and uploaded[code] == b"code"
+    script, action, task_path, grading, task = shlex.split(restore_task)[1:]
+    assert (action, task_path) == ("restore", "/workspace/tasks/finalpool/tidy-desk")
+    assert (uploaded[grading], uploaded[task]) == (b"grading", b"task")
+    assert b"def restore_missing" in uploaded[script]
+    evaluation = next(command for command in sandbox.commands if "container_eval" in command)
+    assert sandbox.commands.index(command) < sandbox.commands.index(evaluation)
 
 
 @pytest.mark.asyncio

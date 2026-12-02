@@ -104,7 +104,7 @@ async def test_a_rollout_runs_setup_relays_tools_and_is_graded_by_the_task_evalu
     assert world.steps == ["copy_checkout", "preprocess", "stash_grading_files", "start_bridge"]
     assert world.specs[0].image == "toolathlon-task-image.sqsh"
     assert world.specs[0].metadata == {"sandbox-api": "fake", "toolathlon-task": TASK}
-    # The task archive is uploaded and then deleted from the host; the project archive is kept for later rollouts.
+    # The task archive stays on the host for grading; the project archive is kept for later rollouts.
     assert world.archives[0][1] is True and world.archives[0][0].exists()
 
     reply = await world.server.call_tool("filesystem_read_file", http_request("session-1", {"path": "a.txt"}))
@@ -220,6 +220,116 @@ async def test_a_tool_call_after_the_time_limit_ends_the_rollout_which_scores_ze
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("last_step", ["final reply", "tool call"])
+async def test_a_final_reply_after_the_time_limit_scores_zero_without_running_the_evaluation(
+    world: World, last_step: str
+) -> None:
+    """No tool call follows the last reply, so only verify can see that the limit has passed."""
+    await seed(world)
+    state = world.server._sessions["session-1"]
+    output = [message("Done.")]
+    if last_step == "tool call":
+        # The tool starts inside the limit and returns after it; the model then answers without another call.
+        state.ready_at -= world.server.config.task_time_limit_s - 1
+        reply = await world.server.call_tool("filesystem_read_file", http_request("session-1"))
+        assert reply.body == b"filesystem_read_file ok"
+        output = call("filesystem_read_file") + output
+        state.ready_at -= 2
+    else:
+        state.ready_at -= world.server.config.task_time_limit_s + 60
+    result = await verify(world, output)
+    assert (result.reward, result.mask_sample, result.evaluation_completed) == (0.0, False, True)
+    assert result.failure_kind == "toolathlon_verified:task_time_limit"
+    assert "evaluate" not in world.steps
+
+
+@pytest.mark.asyncio
+async def test_a_rollout_that_ends_inside_the_time_limit_is_evaluated(world: World) -> None:
+    await seed(world)
+    world.server._sessions["session-1"].ready_at -= world.server.config.task_time_limit_s - 60
+    result = await verify(world, [message("Done.")])
+    assert result.reward == 1.0 and result.failure_kind is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused_at", ["arguments", "tool"])
+async def test_verify_waits_for_a_tool_call_the_server_accepted_and_refuses_later_ones(
+    world: World, paused_at: str
+) -> None:
+    await seed(world)
+    gate = asyncio.Event()
+    request = http_request("session-1")
+    if paused_at == "arguments":
+        read_arguments = request.json
+
+        async def paused_json() -> Any:
+            await gate.wait()
+            return await read_arguments()
+
+        request.json = paused_json
+    else:
+        world.tool_gate = gate
+    running = asyncio.create_task(world.server.call_tool("filesystem_read_file", request))
+    await asyncio.sleep(0.01)
+    verifying = asyncio.create_task(verify(world, [message("Done.")]))
+    await asyncio.sleep(0.05)
+    # Verify has not graded or stopped the container while the tool call runs.
+    assert not verifying.done() and "evaluate" not in world.steps and world.running == 1
+    with pytest.raises(ResourcesSessionLostError):
+        await world.server.call_tool("filesystem_read_file", http_request("session-1"))
+    gate.set()
+    assert (await running).body == b"filesystem_read_file ok"
+    assert (await verifying).reward == 1.0
+    assert world.steps.index("call_tool") < world.steps.index("evaluate")
+    assert world.running == 0
+
+
+@pytest.mark.asyncio
+async def test_a_release_waits_for_a_running_tool_call_before_the_container_stops(world: World) -> None:
+    await seed(world)
+    world.tool_gate = asyncio.Event()
+    running = asyncio.create_task(world.server.call_tool("filesystem_read_file", http_request("session-1")))
+    await asyncio.sleep(0.01)
+    releasing = asyncio.create_task(world.server.release_session_state("session-1"))
+    await asyncio.sleep(0.05)
+    assert not releasing.done() and world.running == 1
+    world.tool_gate.set()
+    assert (await running).body == b"filesystem_read_file ok"
+    await releasing
+    assert world.running == 0 and not world.server.has_session_state("session-1")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_that_left_a_container_stops_it_before_starting_another(world: World) -> None:
+    world.failing_starts, world.failed_starts_leave_a_container = 2, True
+    await seed(world)
+    assert len(world.specs) == 3 and (world.running, world.peak_running, world.stopped) == (1, 1, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_whose_container_does_not_stop_stays_owned_and_starts_no_other(world: World) -> None:
+    world.failing_starts, world.failed_starts_leave_a_container = 3, True
+    world.stop_error = RuntimeError("provider unavailable")
+    await seed(world)
+    # One start, not three: the container of the failed start is still there, with its slot.
+    assert len(world.specs) == 1 and world.running == 1
+    result = await verify(world, [message("Done.")])
+    assert result.mask_sample and result.failure_kind == "toolathlon_verified:sandbox_start_failed"
+    assert "did not stop" in result.failure_reason and world.server.session_release_pending("session-1")
+    world.stop_error = None
+    await world.server.release_session_state("session-1")
+    assert (world.running, world.stopped) == (0, 1) and not world.server.has_session_state("session-1")
+
+
+@pytest.mark.asyncio
+async def test_a_row_prepared_from_another_commit_than_the_servers_checkout_is_refused_at_seed(world: World) -> None:
+    world.server._get_checkout().commit = "a" * 40
+    with pytest.raises(ResourcesSeedRejectedError, match="prepare the rows again"):
+        await seed(world, checkout_commit="b" * 40)
+    await seed(world, checkout_commit="a" * 40)
+
+
+@pytest.mark.asyncio
 async def test_an_account_failure_in_a_tool_output_masks_the_rollout(world: World) -> None:
     world.served_tools = TOOLS + ["local_web_search"]
     world.tool_results["local_web_search"] = ToolResult("Error: HTTP 400 Not enough credits", False)
@@ -323,13 +433,13 @@ async def test_rollouts_that_share_an_account_lock_run_one_after_another(world: 
     waiting = asyncio.create_task(seed(world, "session-2", account_lock="shared-repo"))
     await asyncio.sleep(0.05)
     assert not waiting.done() and world.running == 1
-    lock_dir = world.server.config.account_lock_dir
-    assert lock_dir and __import__("pathlib").Path(lock_dir, "shared-repo", "owner.json").is_file()
+    lock_dir = Path(world.server.config.account_lock_dir, "shared-repo")
+    assert (lock_dir / "gen-00000001" / "owner.json").is_file()
     await verify(world, [message("Done.")], "session-1", account_lock="shared-repo")
     await asyncio.wait_for(waiting, 5)
     assert world.peak_running == 1 and world.running == 1
     await verify(world, [message("Done.")], "session-2", account_lock="shared-repo")
-    assert not Path(lock_dir, "shared-repo").exists()
+    assert (lock_dir / "gen-00000002" / "released").exists()
 
 
 @pytest.mark.asyncio

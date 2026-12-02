@@ -115,6 +115,9 @@ class TaskSandbox:
     scratch: Path
     bundle: Path | None = None
     grading_files: Path | None = None
+    # The host's copies of the task folder and the harness code, which replace the container's before grading.
+    task_archive: Path | None = None
+    code_archive: Path | None = None
     tools: list[dict[str, Any]] = field(default_factory=list)
     started_at: float = field(default_factory=monotonic)
 
@@ -135,7 +138,10 @@ class TaskSandbox:
             raise self._fail(kind, step, result)
         return result.stdout or ""
 
-    async def copy_checkout(self, project_archive: Path, task_archive: Path, *, timeout_s: float) -> None:
+    async def copy_checkout(
+        self, project_archive: Path, task_archive: Path, *, timeout_s: float, code_archive: Path | None = None
+    ) -> None:
+        self.task_archive, self.code_archive = task_archive, code_archive
         remote_project, remote_task = "/tmp/toolathlon-project.tar", "/tmp/toolathlon-task.tar"
         await self.sandbox.upload(project_archive, remote_project)
         await self.sandbox.upload(task_archive, remote_task)
@@ -282,14 +288,27 @@ class TaskSandbox:
         """Run the task's own evaluation. Returns the checkout's ``eval_res.json``."""
         assert self.grading_files is not None
         task_path = f"{WORKSPACE}/tasks/{TASK_COLLECTION}/{self.task}"
-        remote_archive = f"{STATE_DIR}/grading-{uuid.uuid4().hex}.tar"
+        # The agent's tools run as root in this container, so what the evaluation runs is replaced with the
+        # host's copies first: the harness code, this server's restore script, the task folder's missing files
+        # and the grading files. The interpreter and its installed packages are the container's own.
+        token = uuid.uuid4().hex
+        remote_archive = f"{STATE_DIR}/grading-{token}.tar"
+        remote_script = f"{STATE_DIR}/grading_files-{token}.py"
         await self.sandbox.upload(self.grading_files, remote_archive)
-        await self._checked(
-            "evaluation_failed",
-            "restore grading files",
-            shlex.join(["python3", f"{SCRIPTS_DIR}/grading_files.py", "restore", task_path, remote_archive]),
-            timeout_s=300,
-        )
+        await self.sandbox.upload(Path(__file__).parent / "sandbox_scripts" / "grading_files.py", remote_script)
+        restore = ["python3", remote_script, "restore", task_path, remote_archive]
+        commands = []
+        if self.code_archive is not None:
+            remote_code = f"{STATE_DIR}/code-{token}.tar"
+            await self.sandbox.upload(self.code_archive, remote_code)
+            commands.append(f"tar -xf {remote_code} -C {WORKSPACE} && rm -f {remote_code}")
+        if self.task_archive is not None:
+            remote_task = f"{STATE_DIR}/task-{token}.tar"
+            await self.sandbox.upload(self.task_archive, remote_task)
+            restore.append(remote_task)
+        commands.append(shlex.join(restore))
+        commands.append(f"rm -f {remote_script}")
+        await self._checked("evaluation_failed", "restore grading files", " && ".join(commands), timeout_s=300)
         local_trajectory = self.scratch / "traj_log.json"
         local_trajectory.write_text(json.dumps(trajectory, ensure_ascii=False))
         # Whatever the agent left at these paths must not stand in for the trajectory or the result.

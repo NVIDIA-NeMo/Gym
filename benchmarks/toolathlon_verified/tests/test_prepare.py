@@ -5,10 +5,14 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from benchmarks.toolathlon_verified import prepare as prepare_module
 from benchmarks.toolathlon_verified.prepare import AGENT_WORKSPACE, PINNED_COMMIT, account_lock, prepare
+from resources_servers.toolathlon_verified.app import ToolathlonSeedRequest, ToolathlonVerifyRequest
+from resources_servers.toolathlon_verified.checkout import head_commit
 from resources_servers.toolathlon_verified.sandbox import AGENT_WORKSPACE as SERVER_AGENT_WORKSPACE
+from resources_servers.toolathlon_verified.task_data import TaskData
 
 
 def tool(name: str) -> dict:
@@ -24,6 +28,7 @@ CATALOG = {
     "local_tools": {"claim_done": [tool("local_claim_done")], "python_execute": [tool("local_python_execute")]},
     "local_tool_aliases": {"local-claim_done": "local_claim_done", "local-python-execute": "local_python_execute"},
     "errors": {"snowflake": "did not connect within 240s"},
+    "checkout_commit": PINNED_COMMIT,
 }
 TASKS = {
     "tidy-desk": (["filesystem"], ["claim_done", "python_execute", "manage_context", "history"]),
@@ -37,6 +42,7 @@ TASKS = {
 @pytest.fixture
 def checkout(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr(prepare_module, "EXPECTED_TASKS", len(TASKS))
+    monkeypatch.setattr(prepare_module, "head_commit", lambda _checkout: PINNED_COMMIT)
     collection = tmp_path / "Toolathlon" / "tasks" / "finalpool"
     for task, (servers, local_tools) in TASKS.items():
         (collection / task / "docs").mkdir(parents=True)
@@ -177,6 +183,53 @@ def test_without_a_checkout_of_the_operator_the_rows_come_from_the_clone_of_the_
     monkeypatch.delenv("TOOLATHLON_CHECKOUT", raising=False)
     monkeypatch.setattr(prepare_module, "clone_pinned_commit", lambda: checkout)
     assert "tidy-desk" in rows(prepare(None, tmp_path / "catalog.json", tmp_path / "rows.jsonl"))
+
+
+OTHER_COMMIT = "f" * 40
+
+
+@pytest.mark.parametrize("checkout_commit", [None, OTHER_COMMIT])
+def test_a_checkout_that_is_not_at_the_pinned_commit_is_refused(
+    checkout, tmp_path, monkeypatch, checkout_commit
+) -> None:
+    monkeypatch.setattr(prepare_module, "head_commit", lambda _checkout: checkout_commit)
+    with pytest.raises(SystemExit, match="not the pinned"):
+        prepare(checkout, tmp_path / "catalog.json", tmp_path / "rows.jsonl")
+    assert not (tmp_path / "rows.jsonl").exists()
+
+
+@pytest.mark.parametrize("catalog_commit", [None, OTHER_COMMIT])
+def test_a_catalog_captured_at_another_commit_than_the_checkout_is_refused(checkout, tmp_path, catalog_commit) -> None:
+    (tmp_path / "other.json").write_text(json.dumps(CATALOG | {"checkout_commit": catalog_commit}))
+    with pytest.raises(SystemExit, match="capture it again"):
+        prepare(checkout, tmp_path / "other.json", tmp_path / "rows.jsonl")
+
+
+def test_rows_prepared_from_another_commit_on_request_record_that_commit(checkout, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(prepare_module, "head_commit", lambda _checkout: OTHER_COMMIT)
+    monkeypatch.setenv("TOOLATHLON_ALLOW_OTHER_COMMIT", "1")
+    prepared = rows(prepare(checkout, tmp_path / "catalog.json", tmp_path / "rows.jsonl"))
+    assert {row["verifier_metadata"]["checkout_commit"] for row in prepared.values()} == {OTHER_COMMIT}
+
+
+def test_the_commit_of_a_folder_that_is_not_a_git_checkout_is_unknown(tmp_path) -> None:
+    assert head_commit(tmp_path) is None
+
+
+def test_prepared_rows_are_what_the_schema_declares_and_what_seed_and_verify_parse(checkout, tmp_path) -> None:
+    """One model owns the task fields: a field the preparer adds must be declared, and the server parses that model."""
+    prepared = rows(prepare(checkout, tmp_path / "catalog.json", tmp_path / "rows.jsonl"))
+    assert ToolathlonSeedRequest.model_fields["verifier_metadata"].annotation is TaskData
+    assert ToolathlonVerifyRequest.model_fields["verifier_metadata"].annotation is TaskData
+    for row in prepared.values():
+        assert set(row["verifier_metadata"]) == set(TaskData.model_fields)
+        task = ToolathlonSeedRequest.model_validate(row).verifier_metadata
+        assert task.model_dump() == row["verifier_metadata"]
+    for broken in ({"mcp_servers": 42}, {"local_tools": None}, {"tools": "filesystem_read_file"}):
+        with pytest.raises(ValidationError):
+            ToolathlonSeedRequest.model_validate(
+                {"verifier_metadata": prepared["tidy-desk"]["verifier_metadata"] | broken}
+            )
 
 
 def test_the_dataset_and_the_server_agree_on_the_workspace() -> None:

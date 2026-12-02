@@ -15,6 +15,10 @@ need a mail server, Canvas, WooCommerce or a Kubernetes cluster that the upstrea
 set ``TOOLATHLON_INCLUDE_LOCAL_SERVICE_TASKS=1`` on a host that runs them. ``TOOLATHLON_TASKS`` names a file
 with one task per line to restrict the rows further. A task is also left out when the catalog lacks one of its
 MCP servers. Every task left out is printed with its reason, never dropped silently.
+
+The checkout and the catalog must both be at the pinned commit, and every row records it. To prepare rows from
+another commit, set ``TOOLATHLON_ALLOW_OTHER_COMMIT=1``: the rows then record the commit they came from, and
+their scores are not comparable with the benchmark's.
 """
 
 import json
@@ -24,7 +28,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from resources_servers.toolathlon_verified.checkout import PINNED_COMMIT, TASK_COLLECTION, clone_pinned_commit
+from resources_servers.toolathlon_verified.checkout import (
+    PINNED_COMMIT,
+    TASK_COLLECTION,
+    clone_pinned_commit,
+    head_commit,
+)
 
 
 BENCHMARK_DIR = Path(__file__).parent
@@ -90,6 +99,7 @@ def build_row(
     launch_time: str,
     conflict_groups: list[list[str]],
     include_local_service_tasks: bool = False,
+    checkout_commit: str | None = PINNED_COMMIT,
 ) -> dict[str, Any] | str:
     """One task's row, or the reason it cannot be prepared."""
     task = task_dir.name
@@ -145,7 +155,7 @@ def build_row(
             "local_tools": local_tools,
             "local_services": local_services,
             "account_lock": account_lock(task, servers, conflict_groups),
-            "checkout_commit": PINNED_COMMIT,
+            "checkout_commit": checkout_commit,
         },
     }
 
@@ -156,8 +166,17 @@ def prepare(
     output: Path = OUTPUT_FPATH,
     tasks_file: str | Path | None = None,
     include_local_service_tasks: bool | None = None,
+    allow_other_commit: bool | None = None,
 ) -> Path:
     checkout = checkout or os.environ.get("TOOLATHLON_CHECKOUT") or clone_pinned_commit()
+    if allow_other_commit is None:
+        allow_other_commit = os.environ.get("TOOLATHLON_ALLOW_OTHER_COMMIT") == "1"
+    commit = head_commit(Path(checkout).expanduser())
+    if commit != PINNED_COMMIT and not allow_other_commit:
+        raise SystemExit(
+            f"{checkout} is at commit {commit or 'unknown'}, not the pinned {PINNED_COMMIT}; check that commit out, "
+            "or set TOOLATHLON_ALLOW_OTHER_COMMIT=1 to prepare rows whose scores are not comparable"
+        )
     collection = Path(checkout).expanduser() / "tasks" / TASK_COLLECTION
     task_dirs = sorted(path.parent for path in collection.glob("*/task_config.json"))
     if len(task_dirs) != EXPECTED_TASKS:
@@ -171,6 +190,11 @@ def prepare(
             "resources_servers/toolathlon_verified/export_tool_catalog.py"
         )
     catalog = json.loads(catalog_path.read_text())
+    if catalog.get("checkout_commit") != commit and not allow_other_commit:
+        raise SystemExit(
+            f"the tool catalog {catalog_path} was captured at commit {catalog.get('checkout_commit') or 'unknown'}, "
+            f"not at the checkout's {commit}; capture it again with export_tool_catalog.py"
+        )
     tasks_file = tasks_file or os.environ.get("TOOLATHLON_TASKS")
     selected = None
     if tasks_file:
@@ -195,6 +219,7 @@ def prepare(
             launch_time=launch_time,
             conflict_groups=conflict_groups,
             include_local_service_tasks=include_local_service_tasks,
+            checkout_commit=commit,
         )
         if isinstance(row, str):
             left_out[task_dir.name] = row
