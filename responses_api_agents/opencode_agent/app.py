@@ -908,8 +908,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: sent as chat `reasoning_effort` on every request (the model's reasoningEffort
     # option), e.g. "max". None sends none.
     reasoning_effort: Optional[str] = None
-    # Sandbox sessions: the assistant-message field that replays each turn's reasoning to the model.
-    interleaved_reasoning_field: str = "reasoning_content"
+    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: Gym's
+    # vllm_model serves reasoning inline in content, so OpenCode would replay that field empty.
+    interleaved_reasoning_field: Optional[str] = "reasoning_content"
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
@@ -1126,7 +1127,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 {"baseURL": self._resolve_model_base_url(rollout_id), "apiKey": "EMPTY"}  # pragma: allowlist secret
             )
             model = nemo.setdefault("models", {}).get(self.config.model, {})
-            model.setdefault("interleaved", {"field": "reasoning_content"})
+            if self.config.interleaved_reasoning_field is not None:
+                model.setdefault("interleaved", {"field": "reasoning_content"})
             self._deep_merge(
                 model,
                 {
@@ -1964,7 +1966,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 name
                 for name, value in (
                     ("reasoning_effort", self.config.reasoning_effort is not None),
-                    ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
+                    (
+                        "interleaved_reasoning_field",
+                        self.config.interleaved_reasoning_field not in ("reasoning_content", None),
+                    ),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
@@ -3224,7 +3229,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
         # The Gym model server substitutes its own model; the ID OpenCode sends selects its model-family prompts.
         model_id = self.config.sandbox_model_id
-        model: dict[str, Any] = {"interleaved": {"field": self.config.interleaved_reasoning_field}}
+        model: dict[str, Any] = {}
+        if self.config.interleaved_reasoning_field is not None:
+            model["interleaved"] = {"field": self.config.interleaved_reasoning_field}
         if model_id != "dummy_model":
             model["reasoning"] = self.config.thinking
         if self.config.declare_model_limits:

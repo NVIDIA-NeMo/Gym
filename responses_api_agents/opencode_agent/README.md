@@ -347,7 +347,10 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
 - `reasoning_effort`: sent as chat `reasoning_effort` on every request (the model's `reasoningEffort`
   option), e.g. `max`.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
-  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
+  (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`). `null` sets no field, also
+  for local calls through a model server. Gym's `vllm_model` serves reasoning inline in `content`, so OpenCode
+  replays the field empty; under token capture with `parent_resolution: source_history` that empty field stops
+  each call from chaining to the one before it, so set `null` there.
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
   output budget from the context left (default `fixed`: `max_output_tokens`).
 - `declare_model_limits: false`: the model's size stays unknown to OpenCode, so it compacts only when

@@ -100,6 +100,15 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
 
 
+def test_null_interleaved_reasoning_field_sets_no_replay_field(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, interleaved_reasoning_field=None)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert "interleaved" not in config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
 def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only():
     script = """
