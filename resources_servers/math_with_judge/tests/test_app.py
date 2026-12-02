@@ -1856,6 +1856,8 @@ class TestLentSandboxCheck:
                 PROVIDER_REQUEST_FAILED,
             ),
             (None, {}, SandboxRuntimeInstallError("killed", return_code=137), PROVIDER_REQUEST_FAILED),
+            # Python's subprocess, as the local provider and the docker CLI use, reports a signal as a negative code.
+            (None, {}, SandboxRuntimeInstallError("killed", return_code=-9), PROVIDER_REQUEST_FAILED),
             (None, {"error_type": "timeout"}, None, PROVIDER_REQUEST_FAILED),
             (None, {"return_code": 1}, None, VERIFIER_ERROR),
         ],

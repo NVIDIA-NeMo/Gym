@@ -750,7 +750,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             except _RuntimeBuildError:
                 raise
             except SandboxRuntimeInstallError as error:
-                if error.error_type is None and (error.return_code is None or error.return_code < 128):
+                if error.error_type is None and (error.return_code is None or 0 <= error.return_code < 128):
                     # The sandbox ran the step to its end and it failed, as it will in every sandbox of this image.
                     raise _image_refusal(str(error)) from error
                 raise InconclusiveCheck(
