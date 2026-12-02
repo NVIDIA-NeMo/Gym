@@ -94,6 +94,11 @@ def _harbor_config_paths(benchmark: str, harbor: HarborBenchmark, planned: Optio
             f"Benchmark {benchmark!r} runs the Harbor target {harbor.target!r}: serve it with the "
             "PlannedBenchmark that plan_benchmark returned for it"
         )
+    if planned.plan.benchmark.name != benchmark:
+        raise ConfigError(
+            f"The plan is for benchmark {planned.plan.benchmark.name!r}, not {benchmark!r}: serve the benchmark "
+            "that was planned"
+        )
     if planned.harbor.target != harbor.target:
         raise ConfigError(
             f"The plan is for Harbor target {planned.harbor.target!r}, but {benchmark!r} runs {harbor.target!r}"

@@ -12,12 +12,11 @@ starts the servers from that config. `prepare_harbor_run` does the same preparat
 
 import glob
 import json
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
-
-import yaml
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.data.tasks.harbor.build_plan import BuildError
@@ -36,6 +35,7 @@ from nemo_gym.data.tasks.harbor.registry import ImageConfigError
 from nemo_gym.data.tasks.harbor.settings import pairing_override_from_overrides, preparation_settings
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.environment.benchmark_preparation import read_jsonl_rows
+from nemo_gym.utils.text import hydra_literal
 
 
 @dataclass(frozen=True)
@@ -98,25 +98,32 @@ def prepare_harbor_run(
     sandbox: str | None,
     work_dir: Path,
 ) -> PreparedHarborRun:
-    """Resolve the benchmark's Harbor target into rows and write the run config under `work_dir`.
+    """Resolve the benchmark's Harbor target into rows and write the run config in a new directory under `work_dir`.
 
-    `task_ids` selects tasks by exact id (None: every task). `overrides` and `sandbox` play the roles of the
-    command-line overrides and `--sandbox NAME` of `gym eval run`: the `builds:`, sandbox and Compose overlay
-    settings preparation reads come from the benchmark's config with `overrides` merged on top. A task that cannot
+    `task_ids` selects tasks by exact id (None: every task); an empty selection is a `ConfigError`, raised before
+    anything is prepared. `overrides` and `sandbox` play the roles of the command-line overrides and `--sandbox NAME`
+    of `gym eval run`: the `builds:`, sandbox and Compose overlay settings preparation reads come from the benchmark's
+    config, then `env.yaml`, then `overrides`, the last winning as a command-line override does. A task that cannot
     load, or a selected id that is not a task of the target, is a `ConfigError`.
+
+    Every call writes into a directory of its own under `work_dir`, so two plans prepared there never share, or
+    overwrite, each other's files.
     """
+    if task_ids is not None and not task_ids:
+        raise ConfigError("task_ids is empty: pass None to plan every task, or at least one task id")
     work_dir.mkdir(parents=True, exist_ok=True)
-    overrides_path = work_dir / "overrides.yaml"
-    overrides_path.write_text(yaml.safe_dump(dict(overrides)))
-    entries = [json.dumps(str(path), ensure_ascii=False) for path in (benchmark.config_path, overrides_path.resolve())]
-    tokens = [f"+config_paths=[{','.join(entries)}]"]
+    plan_dir = Path(tempfile.mkdtemp(prefix="harbor-plan-", dir=work_dir))
     agent = benchmark.agent
     only = None if task_ids is None else [glob.escape(task_id) for task_id in task_ids]
     try:
+        tokens = [
+            f"+config_paths=[{json.dumps(str(benchmark.config_path), ensure_ascii=False)}]",
+            *_override_tokens(overrides),
+        ]
         prepared = prepare_target(
             benchmark.target,
             only=only,
-            output_root=work_dir,
+            output_root=plan_dir,
             rows_name=f"tasks_{agent.instance_name}.jsonl",
             agent=agent.impl_name,
             allow_unsupported_pairing=pairing_override_from_overrides(tokens),
@@ -136,6 +143,20 @@ def prepare_harbor_run(
         config_paths=tuple(str(path) for path in config_paths),
     )
     return PreparedHarborRun(run=run, rows=read_jsonl_rows(prepared.rows_path), taskset=prepared.taskset)
+
+
+def _override_tokens(overrides: Mapping[str, Any], prefix: str = "") -> list[str]:
+    """`overrides` as `++key.path=value` tokens: the command-line layer, which the settings readers merge above
+    `env.yaml`. A non-empty mapping is spelled out key by key; any other value, an empty mapping included, is written
+    with `hydra_literal`, which keeps its type and raises `ValueError` for a value Hydra cannot read back."""
+    tokens: list[str] = []
+    for key, value in overrides.items():
+        path = f"{prefix}{key}"
+        if isinstance(value, Mapping) and value:
+            tokens.extend(_override_tokens(value, f"{path}."))
+        else:
+            tokens.append(f"++{path}={hydra_literal(value)}")
+    return tokens
 
 
 def _require_selection(prepared: PreparedTaskset, task_ids: Sequence[str] | None) -> None:

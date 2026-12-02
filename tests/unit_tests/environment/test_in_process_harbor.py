@@ -12,12 +12,15 @@ from omegaconf import OmegaConf
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig, ConfigError
+from nemo_gym.data.tasks.harbor import build_options
 from nemo_gym.data.tasks.harbor.hub import DATASETS_DIR_ENV
 from nemo_gym.environment.in_process import PlannedBenchmark, TaskRunner, plan_benchmark, serve_benchmark
+from nemo_gym.environment.in_process import harbor as harbor_module
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_base_record, write_task
 
 
 AGENT_CONFIG = "responses_api_agents/harbor_oracle_agent/configs/harbor_oracle_agent.yaml"
+TERMINUS_CONFIG = "responses_api_agents/terminus_2_agent/configs/terminus_2_agent.yaml"
 PINNED = "ubuntu@sha256:" + "a" * 64
 REPINNED = "ubuntu@sha256:" + "b" * 64
 HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
@@ -25,23 +28,22 @@ HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
 
 @pytest.fixture
 def harbor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A two-task Harbor dataset and a benchmark `fixture_harbor` that runs it with eight repeats."""
+    """A two-task Harbor dataset and a benchmark `fixture_harbor` that runs it with eight repeats, plus two other
+    benchmarks with the same target: another harness (`fixture_harbor_terminus`) and the same harness with other
+    settings (`fixture_harbor_slow`)."""
     dataset = tmp_path / "datasets" / "fixture_ds"
     for name in ("alpha", "beta"):
         write_task(dataset / name, dockerfile=PULL_DOCKERFILE, extra={})
     write_base_record(dataset)
-    benchmark = tmp_path / "extra" / "benchmarks" / "fixture_harbor" / "config.yaml"
-    benchmark.parent.mkdir(parents=True)
-    benchmark.write_text(
-        yaml.safe_dump(
-            {
-                "harbor_target": str(dataset),
-                "config_paths": [AGENT_CONFIG],
-                "builds": {"enabled": False},
-                "num_repeats": 8,
-            }
-        )
-    )
+    presets = {
+        "fixture_harbor": {"config_paths": [AGENT_CONFIG], "num_repeats": 8},
+        "fixture_harbor_terminus": {"config_paths": [TERMINUS_CONFIG], "num_repeats": 8},
+        "fixture_harbor_slow": {"config_paths": [AGENT_CONFIG], "num_repeats": 2},
+    }
+    for name, settings in presets.items():
+        benchmark = tmp_path / "extra" / "benchmarks" / name / "config.yaml"
+        benchmark.parent.mkdir(parents=True)
+        benchmark.write_text(yaml.safe_dump({"harbor_target": str(dataset), "builds": {"enabled": False}, **settings}))
     monkeypatch.setenv(NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, str(tmp_path / "extra"))
     monkeypatch.setenv(DATASETS_DIR_ENV, str(tmp_path / "datasets"))
     return dataset
@@ -107,13 +109,71 @@ class TestPlanHarborBenchmark:
         assert planned.harbor.sandbox == "docker"
         assert any(path.endswith("providers/docker/configs/docker.yaml") for path in planned.harbor.config_paths)
 
-    def test_overrides_reach_the_settings_preparation_reads(self, harbor: Path, tmp_path: Path) -> None:
-        planned = plan_benchmark(
-            "fixture_harbor", work_dir=tmp_path / "work", overrides={"builds": {"enabled": False, "tool": "docker"}}
-        )
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            ({}, (True, "podman")),
+            ({"builds": {"enabled": False, "tool": "docker"}}, (False, "docker")),
+        ],
+    )
+    def test_overrides_win_over_env_yaml_during_preparation(
+        self,
+        harbor: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        overrides: dict,
+        expected: tuple[bool, str],
+    ) -> None:
+        """`env.yaml` sits above the benchmark's own config; the caller's overrides sit above `env.yaml`."""
+        (tmp_path / "env.yaml").write_text(yaml.safe_dump({"builds": {"enabled": True, "tool": "podman"}}))
+        monkeypatch.setattr(build_options, "_resolve_under_cwd_or_install", lambda relative: tmp_path / relative)
+        seen = {}
 
-        assert planned.task_ids() == ["alpha", "beta"]
-        assert yaml.safe_load((tmp_path / "work" / "overrides.yaml").read_text())["builds"]["tool"] == "docker"
+        def capture(target, **kwargs):
+            seen.update(kwargs)
+            raise _Stop
+
+        monkeypatch.setattr(harbor_module, "prepare_target", capture)
+
+        with pytest.raises(_Stop):
+            plan_benchmark("fixture_harbor", work_dir=tmp_path / "work", overrides=overrides)
+
+        assert (seen["build"].enabled, seen["build"].tool) == expected
+
+    def test_an_empty_selection_is_refused_before_anything_is_prepared(
+        self, harbor: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(harbor_module, "prepare_target", lambda *args, **kwargs: pytest.fail("prepared"))
+
+        with pytest.raises(ConfigError, match="task_ids is empty"):
+            _plan(tmp_path / "work", [])
+
+        assert not (tmp_path / "work").exists()
+
+    @pytest.mark.parametrize("task_ids", [None, ["alpha"], ["beta", "alpha"]])
+    def test_the_plan_the_rows_the_runner_and_the_served_tasks_agree(
+        self, harbor: Path, tmp_path: Path, task_ids: list[str] | None
+    ) -> None:
+        planned = _plan(tmp_path / "work", task_ids)
+
+        expected = sorted(task_ids or ["alpha", "beta"])
+        run_config = yaml.safe_load(Path(planned.harbor.config_paths[0]).read_text())
+        served = run_config["harbor_fixture_5fds_environment"]["environment_servers"]["harbor"]["tasksets"]
+        assert planned.task_ids() == expected
+        assert sorted(row["task_id"]["task_id"] for row in planned.rows) == expected
+        assert sorted(TaskRunner(planned.rows, registry_server=HEAD).task_ids()) == expected
+        assert sorted(served["fixture_ds"]["tasks"]) == expected
+
+    def test_two_plans_in_one_work_dir_keep_their_own_files(self, harbor: Path, tmp_path: Path) -> None:
+        first = _plan(tmp_path / "work", ["alpha"])
+        second = _plan(tmp_path / "work", ["beta"])
+
+        assert first.harbor.config_paths[0] != second.harbor.config_paths[0]
+        for planned, task in ((first, "alpha"), (second, "beta")):
+            restored = PlannedBenchmark.from_json(planned.to_json())
+            run_config = yaml.safe_load(Path(restored.harbor.config_paths[0]).read_text())
+            server = run_config["harbor_fixture_5fds_environment"]["environment_servers"]["harbor"]
+            assert list(server["tasksets"]["fixture_ds"]["tasks"]) == [task]
 
     def test_a_sandbox_is_refused_for_a_benchmark_that_composes_its_own_servers(self) -> None:
         with pytest.raises(ConfigError, match="not one"):
@@ -178,6 +238,10 @@ class TestChangedInputs:
         assert after.task_digests() == before.task_digests()
 
 
+class _Stop(Exception):
+    pass
+
+
 class _FakeServerSupervisor:
     started_with = None
 
@@ -233,9 +297,20 @@ class TestServeHarborBenchmark:
             with serve_benchmark("fixture_harbor", planned=other):
                 pass
 
+    @pytest.mark.parametrize("other", ["fixture_harbor_terminus", "fixture_harbor_slow"])
+    def test_a_plan_for_another_benchmark_with_the_same_target_is_refused(
+        self, harbor: Path, tmp_path: Path, other: str
+    ) -> None:
+        planned = _plan(tmp_path / "work", ["alpha"])
+
+        with pytest.raises(ConfigError, match="The plan is for benchmark 'fixture_harbor'"):
+            with serve_benchmark(other, planned=planned):
+                pass
+        assert _FakeServerSupervisor.started_with is None
+
     def test_a_plan_whose_files_are_on_another_machine_is_refused(self, harbor: Path, tmp_path: Path) -> None:
         planned = _plan(tmp_path / "work", ["alpha"])
-        (tmp_path / "work" / "fixture_ds" / "run_config_harbor_oracle_agent.yaml").unlink()
+        Path(planned.harbor.config_paths[0]).unlink()
 
         with pytest.raises(ConfigError, match="plan it again here"):
             with serve_benchmark("fixture_harbor", planned=planned):

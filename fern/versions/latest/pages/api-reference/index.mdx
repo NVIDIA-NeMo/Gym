@@ -175,14 +175,16 @@ with serve_benchmark("terminal_bench_2_1/opencode", model_type="vllm_model", ove
 - `sandbox` names the sandbox provider, as `--sandbox` does. The `builds:` and sandbox blocks the preparation reads come
   from the benchmark's config with `overrides` merged on top.
 - `work_dir` is required. It holds the rows and the configuration files the servers start from, so it must outlive
-  `serve_benchmark`.
+  `serve_benchmark`. Each plan writes into a directory of its own under it, so two plans never share files.
+- An empty `task_ids` list is a `ConfigError`; pass `None` for every task.
+- `overrides` win over `env.yaml` during preparation, as command-line overrides do.
 - The plan lists each task once, whatever `num_repeats` the benchmark sets; each `run_task` call runs one rollout.
 - `PlannedBenchmark.harbor` records the target, the dataset digests, the images and the configuration files. The task
   digests change with a task folder's content, and every row carries the digest of its whole dataset, so a change to any
   task of the dataset changes every task's digest. Compare `harbor.dataset_digest` and `harbor.images` to detect a moved
   dataset or image reference.
-- `serve_benchmark` requires the `planned` benchmark and refuses one planned for another target or whose configuration
-  files are not on this machine: plan again in the process that serves.
+- `serve_benchmark` requires the `planned` benchmark and refuses one planned for another benchmark, even one with the
+  same target, or whose configuration files are not on this machine: plan again in the process that serves.
 
 ### Constraints
 
