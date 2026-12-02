@@ -1,0 +1,57 @@
+name: hle_diamond/text/code_execution
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: knowledge
+description: HLE-Diamond text-only variant in which the model can run code in the harness's offline
+  sandbox, the 728 of 1000 questions without an image, graded by LLM-as-a-judge sliced by partition.
+modality:
+- text
+licensing: MIT
+authors:
+- rshahbazyan
+maintainers:
+- rimashahbazyan
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- knowledge/knowledge_uncertainty
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+domains:
+- mathematics
+- physics
+- humanities
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../../opencode.yaml
+resources_server: equivalence_llm_judge
+agent_server: opencode_agent
+datasets:
+- name: hle_diamond_text
+  type: benchmark
+  jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl
+  prepare_script: benchmarks/hle_diamond/prepare_text.py
+  prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+standard_prompt_config: benchmarks/hle_diamond/prompts/opencode.yaml
+adopted_from:
+  source: https://huggingface.co/datasets/cais/hle-diamond
+  ref: 04eeb7efa7e3e4f83a00cbd5ce436a38fd5dda23  # pragma: allowlist secret
+  reconciled: '2026-10-24'
+lifecycle: active
