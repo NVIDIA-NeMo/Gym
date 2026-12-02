@@ -13,6 +13,10 @@ config_paths:
   - benchmarks/birdbench/config.yaml
   - responses_api_agents/auto_ontology_agent/configs/auto_ontology_agent.yaml
 
+# Each episode holds a sandbox and its Postgres from seed to close, so the run's concurrency bounds the live sandboxes:
+# as many as the agent runs episodes at once (max_concurrent_episodes). `--concurrency` overrides it.
+num_samples_in_parallel: 8
+
 prepare_script_args:
   agent_context: true
 

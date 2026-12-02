@@ -122,3 +122,13 @@ def test_the_pairing_s_rows_are_bird_sql_s_so_its_task_data_checks_them():
     assert "auto_ontology_agent" not in config
     agent = config["birdbench_bird_sql_environment_server"]["environment_servers"]["single_agent_turn"]["agent_server"]
     assert agent["name"] == "auto_ontology_agent"
+
+
+def test_the_pairing_bounds_its_live_sandboxes():
+    """Each episode holds a sandbox from seed to close: the run starts no more than the agent runs at once."""
+    import yaml
+
+    config = yaml.safe_load((AUTO_ONTOLOGY_DIR.parent / "auto_ontology_agent.yaml").read_text())
+    agent_config = AUTO_ONTOLOGY_DIR.parents[2] / "responses_api_agents" / "auto_ontology_agent" / "app.py"
+    episodes = re.search(r"max_concurrent_episodes: int = Field\(default=(\d+)", agent_config.read_text())
+    assert config["num_samples_in_parallel"] == int(episodes.group(1))
