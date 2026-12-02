@@ -402,6 +402,20 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 `model_request_error`; unrecognized causes remain `unknown`. The environment decides whether
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
+
+Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
+
+| Ending | Reported cause |
+| --- | --- |
+| The model's context window is exceeded | `model_context_limit` |
+| A connection error, a terminated request, or a model idle timeout | `model_transport_error` |
+| A model response stream that opens and delivers no event before the first-event timeout | `model_transport_error` |
+| The reply watchdog stops the run ("Reply operation stalled") while it waits for the model | `model_transport_error` |
+| OpenClaw stops the turn because the model repeated a tool call with invalid arguments, or to a tool that does not exist | `agent_invalid_output` |
+
+The reply watchdog also stops a run whose tool makes no progress. That stop counts as the model's only when the
+transcript shows no tool call without a result; otherwise it stays a runtime failure. A turn stopped on a call that
+kept failing inside its tool stays `unknown`, because the failure can be the tool's.
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
 messages carrying cumulative usage do not count again or override the model's terminal status.

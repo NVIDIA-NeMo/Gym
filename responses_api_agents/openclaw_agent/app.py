@@ -62,6 +62,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
     MODEL_CONTEXT_LIMIT,
@@ -671,6 +672,48 @@ def _envelope_reports_error(envelope: dict[str, Any]) -> bool:
     )
 
 
+# OpenClaw ends a turn when the model keeps making one tool call that fails the same way three times in a row. The
+# assistant message that ends the turn has this error code, and its error message is one fixed sentence that names
+# the tool and why the call failed. Two of the reasons are decided before the tool runs: the arguments do not pass
+# the tool's validation, or no such tool exists. A call that failed inside the tool is left out: that failure can
+# be the tool's own.
+_REPEATED_TOOL_ERROR_CODE = "openclaw_repeated_tool_error"
+_REPEATED_UNUSABLE_TOOL_CALL = re.compile(
+    r"OpenClaw stopped this turn: the same [A-Za-z0-9_.-]{1,64} call failed 3 times "
+    r"\((?:invalid arguments|unknown tool)\)\. Check the tool inputs or service, then use a changed request\."
+)
+# The error of a model request whose response stream opened and delivered no event before OpenClaw's first-event
+# timeout. The provider, API and model names and a hint follow the sentence.
+_FIRST_EVENT_TIMEOUT = re.compile(
+    r"(?:[a-z]+ )?HTTP stream opened but did not deliver a first SSE event within \d+ms after streaming headers "
+    r"\(first-event timeout\)\."
+)
+# OpenClaw's reply watchdog stops a run that made no progress, and the CLI exits 1 with one of these lines on stderr:
+# the run's task failed with the watchdog's abort, or the model request that asks for the final answer after the
+# tools have settled was cancelled by it. The run's last assistant message does not record the stop.
+_REPLY_STALLED = re.compile(
+    r'^(?:\[[^\]\n]+\] )?(?:lane task error: lane=\S+ durationMs=\d+ error="Reply operation stalled" errorName=AbortError\b'
+    r"|settled-turn finalization was cancelled: .* error=Reply operation stalled — preserving cancellation$)",
+    re.MULTILINE,
+)
+# Marks the result of a run the reply watchdog stopped while it waited for the model; OpenClaw never writes this key.
+_REPLY_STALLED_RESULT_KEY = "gym_reply_stalled"
+
+
+def _reply_stalled_waiting_for_model(stderr: str, transcript_items: list[Any]) -> bool:
+    """Whether OpenClaw's reply watchdog stopped the run while it waited for the model.
+
+    The watchdog also stops a run whose tool makes no progress, so its abort alone does not name the model. The
+    transcript settles it: an assistant message is written before its tool calls run and each result is written
+    when its tool ends, so a run with no tool call left without a result was not inside a tool.
+    """
+    if not _REPLY_STALLED.search(_ANSI.sub("", stderr)):
+        return False
+    calls = {item.call_id for item in transcript_items if getattr(item, "type", None) == "function_call"}
+    results = {item.call_id for item in transcript_items if getattr(item, "type", None) == "function_call_output"}
+    return calls <= results
+
+
 def _runtime_matches(report: str, version: str) -> bool:
     try:
         package, node, engines = report.splitlines()
@@ -813,18 +856,28 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read pinned assistant errors or the CLI's typed context-overflow envelope."""
+        """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
+        if native_result.get(_REPLY_STALLED_RESULT_KEY):
+            return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
         if context_overflow:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") in {"error", "aborted"}:
-            if message in {"Connection error.", "terminated"} or re.fullmatch(
-                r"LLM idle timeout \(\d+(?:\.\d+)?s\): no response from model", message
+            if (
+                message in {"Connection error.", "terminated"}
+                or re.fullmatch(r"LLM idle timeout \(\d+(?:\.\d+)?s\): no response from model", message)
+                or _FIRST_EVENT_TIMEOUT.match(message)
             ):
                 return AgentOutcome(failure_kind=MODEL_TRANSPORT_ERROR)
         if native_result.get("stopReason") == "error":
+            # A transcript that keeps the message's error code must name this stop; the sentence is checked either
+            # way, because only the sentence says why the call failed.
+            if native_result.get("errorCode") in {None, _REPEATED_TOOL_ERROR_CODE} and (
+                _REPEATED_UNUSABLE_TOOL_CALL.fullmatch(message)
+            ):
+                return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
             if match:
                 return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=int(match[1]))
         return AgentOutcome(failure_kind="unknown")
@@ -1481,6 +1534,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             for item in parse_openclaw_session_items(events, include_input=True)
             if getattr(item, "role", None) not in {"user", "system", "developer"}
         ]
+        transcript_items = output
         try:
             envelope = _decode_last_json_dict_suffix(stdout) or {}
             fallback = _openclaw_output_items(envelope)
@@ -1684,6 +1738,18 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
             return self.report_outcome(response, terminal_result)
+        if (
+            result
+            and result["return_code"] == 1
+            and not result["timed_out"]
+            and not result["error"]
+            and any(event.get("type") == "message" for event in events)
+            and _reply_stalled_waiting_for_model(artifacts.get("stderr.log", ""), transcript_items)
+        ):
+            # The reply watchdog stopped a run that was waiting for the model: the model did not answer, as with
+            # an idle timeout. Without a transcript of the run, or with a tool still running, the exit stays a
+            # runtime failure.
+            return self.report_outcome(response, {_REPLY_STALLED_RESULT_KEY: True})
         return response
 
     def model_post_init(self, __context: Any) -> None:
