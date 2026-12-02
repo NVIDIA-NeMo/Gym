@@ -68,9 +68,10 @@ competitive_coding_challenges_environment_server:
         name: competitive_coding_challenges_simple_agent
       # Each admitted episode holds a verifier group while its grade waits for one of the server's
       # num_parallel_requests slots, so admit no more episodes than that; excess episodes wait at admission.
-      # Raise both together.
+      # Raise both together. Admission covers model generation too, so long generations run 16 at a time.
       max_concurrent_episodes: 16
-      queue_timeout_seconds: 21600
+      # Long enough for a whole benchmark sent at once (IOI: 1,700 episodes) to wait instead of failing at admission.
+      queue_timeout_seconds: 604800
       # Simple Agent only calls the model, in its own process. Just before grading, the Environment Server starts one
       # group with no network, from the image and working directory competitive_coding_challenges declares, and
       # lends it to /verify.
