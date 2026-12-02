@@ -297,9 +297,9 @@ def restore_index_entry(gym_job_id: str, run_dir: str | Path) -> SubmissionRecor
         if Path(record.run_dir).resolve() != directory:
             raise ValueError(
                 f"This machine's job index has submission {gym_job_id!r} in {record.run_dir}, not in {directory}; "
-                "nothing was done. A copy of a run keeps its submission id, and its job script, outputs and mounts "
-                f"still name the original directory, so it cannot be resubmitted as a run of its own. Remove {entry} "
-                "only if that entry is stale."
+                "nothing was done. A copy of a run keeps its submission id, and its saved job script still runs in "
+                f"the original directory, so the copy cannot be resubmitted as a run of its own. Remove {entry} only "
+                "if that entry is stale."
             )
         return record
     manifest = directory / MANIFEST_NAME
