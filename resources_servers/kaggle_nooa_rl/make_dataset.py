@@ -12,18 +12,31 @@ import json
 import sys
 from pathlib import Path
 
+from resources_servers.kaggle_nooa_rl.task_data import TaskData
+
+
+def make_rows(task_ids: list[str]) -> list[dict]:
+    """One row per task; a task id the schema rejects (e.g. ``../x``) raises before anything is written."""
+    rows = []
+    for task_id in task_ids:
+        TaskData.model_validate({"task_id": task_id})
+        rows.append(
+            {
+                "task_id": task_id,
+                "responses_create_params": {"input": [{"role": "user", "content": f"Kaggle task {task_id}"}]},
+            }
+        )
+    return rows
+
 
 def main() -> None:
     task_list, out = Path(sys.argv[1]), Path(sys.argv[2])
     tasks = [line.strip() for line in task_list.read_text().splitlines() if line.strip()]
+    rows = make_rows(tasks)
     with out.open("w") as stream:
-        for task_id in tasks:
-            row = {
-                "task_id": task_id,
-                "responses_create_params": {"input": [{"role": "user", "content": f"Kaggle task {task_id}"}]},
-            }
+        for row in rows:
             stream.write(json.dumps(row) + "\n")
-    print(f"{len(tasks)} rows -> {out}")
+    print(f"{len(rows)} rows -> {out}")
 
 
 if __name__ == "__main__":

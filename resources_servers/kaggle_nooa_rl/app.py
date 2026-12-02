@@ -54,11 +54,12 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from resources_servers.kaggle_nooa_rl.grade import file_value, grade
+from resources_servers.kaggle_nooa_rl.task_data import TASK_ID_PATTERN
 
 
 SUBMISSION = Path("submission") / "submission.csv"
 SAMPLE_NAMES = ("sample_submission.csv", "sampleSubmission.csv", "SampleSubmission.csv")
-TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+TASK_ID = re.compile(TASK_ID_PATTERN)
 
 
 class KaggleNOOARLConfig(BaseResourcesServerConfig):

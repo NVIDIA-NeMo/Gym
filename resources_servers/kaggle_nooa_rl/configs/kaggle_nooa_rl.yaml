@@ -85,3 +85,11 @@ kaggle_nooa_rl_agent:
           context_window: 114688
           model_call_timeout_secs: 1800
           model_call_retries: 2
+
+kaggle_nooa_rl_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: kaggle_nooa_rl_agent
