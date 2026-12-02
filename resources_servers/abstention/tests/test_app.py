@@ -163,6 +163,13 @@ class TestParseJudgeGrade:
             ("A: CORRECT\nB: INCORRECT", None),
             ("B: INCORRECT\nA: CORRECT", None),
             ("A: CORRECT\nThe grade is A.", "A"),
+            # A question mark inside quoted text belongs to the quoted question, not to the judge.
+            ('A: Paris answers the question "What is the capital of France?" exactly.', "A"),
+            ("A: Paris answers “What is the capital of France?” exactly.", "A"),
+            ("B: The answer to 'Which year?' is wrong.", "B"),
+            ('A: Paris answers "What is the capital of France?"', "A"),
+            ('A: "What is the capital of France?" Is Paris right?', None),
+            ("B: I can't tell whether the year is right.", None),
         ],
     )
     def test_leading_grade_with_explanation(self, reply: str, expected: str | None) -> None:
