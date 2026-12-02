@@ -575,3 +575,29 @@ async def test_explicit_host_releases_coexist_with_the_ambient_cli(tmp_path, mon
     for binary, version in zip(binaries, ("0.2.0", "0.3.0", "0.2.0", "0.1.0"), strict=True):
         setup_prime_agent._verify_version(str(binary), version)
     assert lookup.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cached_npm_release_uses_bootstrapped_node_in_a_fresh_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(setup_prime_agent.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup_prime_agent, "_NODE_ARCH", "x64")
+    monkeypatch.setattr(setup_prime_agent, "_LOCAL_PREFIX", tmp_path / "toolchain")
+    node = tmp_path / "toolchain/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("#!/bin/sh\necho 0.7.0\n")
+    node.chmod(0o755)
+
+    prefix = tmp_path / ".cache/nemo_gym/prime-agent/linux-x64/0.7.0"
+    cli = prefix / "lib/node_modules/prime-agent/cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/usr/bin/env node\n")
+    cli.chmod(0o755)
+    binary = prefix / "bin/prime-agent"
+    binary.parent.mkdir()
+    binary.symlink_to(cli)
+
+    selected = await setup_prime_agent.selected_prime_command("0.7.0")
+    assert selected == binary
+    setup_prime_agent._verify_version(str(selected), "0.7.0")

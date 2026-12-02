@@ -66,6 +66,12 @@ def _install_node_locally() -> Path:
     return _LOCAL_PREFIX / "bin"
 
 
+def _use_local_node() -> None:
+    with install_lock(_LOCAL_PREFIX.with_suffix(".lock")):
+        bin_dir = _install_node_locally()
+    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+
 def _run_installer(version: str | None) -> None:
     with tempfile.TemporaryDirectory(prefix="prime-agent-install-") as temp_dir:
         script = Path(temp_dir) / "install.sh"
@@ -98,6 +104,8 @@ async def selected_prime_command(version: str) -> Path:
     prefix = Path.home() / ".cache/nemo_gym/prime-agent" / platform_name / version
     binary = prefix / "bin/prime-agent"
     if binary.is_file():
+        if (prefix / "lib/node_modules/prime-agent").is_dir() and not shutil.which("node"):
+            await asyncio.to_thread(_use_local_node)
         return binary
     if existing := shutil.which("prime-agent"):
         try:
@@ -117,6 +125,8 @@ async def selected_prime_command(version: str) -> Path:
     )
 
     def install() -> None:
+        if package != native and not shutil.which("npm"):
+            _use_local_node()
         with install_lock(prefix.parent / f"{version}.lock"):
             if binary.is_file():
                 return
@@ -128,10 +138,6 @@ async def selected_prime_command(version: str) -> Path:
                     with tarfile.open(archive, "r:gz") as tar:
                         tar.extractall(bindir, filter="data")
                 else:
-                    if not shutil.which("npm"):
-                        with install_lock(_LOCAL_PREFIX.with_suffix(".lock")):
-                            node = _install_node_locally()
-                        os.environ["PATH"] = str(node) + os.pathsep + os.environ.get("PATH", "")
                     subprocess.run(
                         ["npm", "install", "--global", "--prefix", str(staging), "--ignore-scripts", str(archive)],
                         check=True,
@@ -157,8 +163,7 @@ def ensure_prime_agent(version: str | None = None) -> None:
 
     if shutil.which("npm") is None:
         LOG.info("npm not found. Installing local Node.js")
-        bin_dir = _install_node_locally()
-        os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+        _use_local_node()
 
     for attempt in range(1, 4):
         try:
