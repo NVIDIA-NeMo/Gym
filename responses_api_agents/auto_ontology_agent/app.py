@@ -24,6 +24,7 @@ import asyncio
 import json
 import logging
 import random
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    NothingCapturedError,
     SandboxCommand,
     SandboxNetworkAccess,
     SandboxSession,
@@ -294,6 +296,10 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
             return SandboxCommand(argv=[self.config.catalog_python, SANDBOX_RUNNER, task_path, result_path])
 
         async def collect() -> dict[str, Any]:
+            # The runner writes its result only when the episode ends; with none, say so rather than fail the read.
+            found = await session.sandbox.exec(f"test -f {shlex.quote(result_path)}", timeout_s=60)
+            if found.error_type is None and found.return_code == 1:
+                raise NothingCapturedError("The episode wrote no result")
             return json.loads(await read_text(session.sandbox, path=result_path))
 
         async with self._episodes:
@@ -304,6 +310,13 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
                     timeout=self.config.episode_timeout_seconds,
                     close_timeout=self.config.close_timeout_seconds,
                 )
+            except NothingCapturedError:
+                # An episode stopped at its time limit has no result, but it is an answer the task did not get: grade
+                # it. Only when the supervisor confirms it stopped the episode there; any other missing result fails.
+                cleanup = session.cleanup
+                if not (cleanup and cleanup["timed_out"] and cleanup["cleanup_confirmed"]):
+                    raise
+                state.episode = {"reason": "episode_timeout", "sql": None}
             except Exception:
                 log = await session.read_output_log()
                 LOG.error(
@@ -316,6 +329,7 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
         # outcome policy decides whether to grade it, run it again or fail it, by the call's HTTP status: it is not a
         # task the agent did not answer.
         failure = state.episode.get("model_failure")
+        timed_out = state.episode.get("reason") == "episode_timeout"
         response = NeMoGymResponse(
             id=f"resp_{uuid4().hex}",
             created_at=int(time()),
@@ -331,7 +345,11 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
                 "auto_ontology_tool_calls": str(state.episode.get("tool_calls")),
             },
             **(
-                {"status": "failed", "error": {"code": "server_error", "message": failure["error"]}} if failure else {}
+                {"status": "failed", "error": {"code": "server_error", "message": failure["error"]}}
+                if failure
+                else {"status": "incomplete"}
+                if timed_out
+                else {}
             ),
         )
         return self.report_outcome(response, failure) if failure else response
