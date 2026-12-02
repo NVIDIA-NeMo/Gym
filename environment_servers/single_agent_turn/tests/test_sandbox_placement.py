@@ -278,6 +278,53 @@ async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
     assert AGENT_PATH in _paths(client)
 
 
+async def test_model_only_simple_agent_warns_once_and_omits_only_that_turns_http_grant(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {"responses_api_models": {"vllm_model": {}}}
+    replies = list(client.responses)
+    for attempt in (1, 2):
+        client.responses = list(replies)
+        client.calls.clear()
+        request = _request()
+        request.episode_id = request.episode_id.model_copy(update={"attempt": attempt})
+        result = await server.run_request(request)
+        assert result.failure is None, result.failure
+        assert result.result.reward == 1.0
+        assert _agent_seed(client).sandbox_access is None
+        assert _agent_seed(client).tool_accesses == []
+    assert sum("omitting the direct_http grant" in message for message in caplog.messages) == 1
+
+    # A subsequent tool-using row in the same deployment still needs a sandbox.
+    client.calls.clear()
+    client.responses = list(replies)
+    result = await server.run_request(_with_tools(_request()))
+    _assert_refused_before_agent(result, client)
+
+    client.calls.clear()
+    client.responses = [_seed_reply(sandbox_access=_sandbox_access("borrowed")), *replies[1:]]
+    result = await server.run_request(_with_tools(_request()))
+    assert result.failure is None, result.failure
+    assert [grant.name for grant in _agent_seed(client).tool_accesses] == ["resources.direct_http"]
+
+
+async def test_tools_in_model_overrides_prevent_omitting_the_direct_http_grant(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, client = _environment_server(resources_tool_transports=["direct_http"])
+    _bind_agent(client, model_server={"type": "responses_api_models", "name": "policy_model"})
+    client.global_config_dict.policy_model = {
+        "responses_api_models": {"vllm_model": {"request_overrides": {"tools": [CODE_INTERPRETER]}}}
+    }
+    result = await server.run_request(_request())
+
+    _assert_refused_before_agent(result, client)
+    assert "policy_model.request_overrides" in result.failure.failure_reason
+    assert "omitting the direct_http grant" not in caplog.text
+
+
 @pytest.mark.parametrize("transport", ["direct_http", "mcp"])
 async def test_a_resources_tool_grant_requires_a_sandbox_even_without_row_tools(transport: str) -> None:
     server, client = _environment_server(resources_tool_transports=[transport])
