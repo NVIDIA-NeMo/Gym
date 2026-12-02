@@ -263,6 +263,9 @@ adapter then omits `tools` and passes `permission` exactly as given.
 Setting `compaction.auto: false` keeps OpenCode from
 summarizing the session and continuing from the summary, in model calls that training cannot join
 to the scored call; a run that fills the context then ends with a context-limit error.
+With automatic compaction on, OpenCode 1 still exits 1 after it compacts away a context overflow and finishes;
+such a run, whose only error events name `ContextOverflowError` and whose last reply after the compaction summary
+finished with `stop`, is classified from its messages rather than failed for its exit code.
 `compaction.reserved` (a positive integer) is the token buffer OpenCode 1 keeps below `context_window`:
 automatic compaction starts after a call whose tokens reach `context_window` minus this buffer. Unset,
 the buffer is the smaller of 20000 and `max_output_tokens`. It moves only that trigger;
