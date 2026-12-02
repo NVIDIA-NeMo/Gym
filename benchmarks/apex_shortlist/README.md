@@ -57,6 +57,14 @@ without search. These presets preserve the standard boxed-answer prompt and
 symbolic grading, with 16 dataset repeats per question.
 Keep collection repeats at one.
 
+Results under one taskset are compared as one measurement. `apex_shortlist`'s own config gives the model one call
+and no tools, so these presets, where the model can run code in the harness's sandbox, measure something else and
+file their results under the catalog entry `apex_shortlist/code_execution`
+([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config is `opencode.yaml`). OpenCode and Pi
+share it although their built-in tools differ, and their 14,400 s budget, which APEX Shortlist does not set, goes with
+the harness. `gym list benchmarks` lists `opencode.yaml` as `apex_shortlist/code_execution`;
+`--benchmark apex_shortlist/opencode` still selects it. The deprecated `*_legacy_agent` presets keep `apex_shortlist`.
+
 `apex_shortlist/opencode` runs `opencode_agent` through this benchmark's `single_agent_turn_legacy` Environment
 Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image built from
 [`offline_science_image`](../../responses_api_agents/opencode_sandboxed_agent/offline_science_image), which reaches
