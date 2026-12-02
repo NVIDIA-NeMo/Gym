@@ -18,8 +18,12 @@ Example override from NeMo RL:
 
 ```bash
 uv run python examples/nemo_gym/run_grpo_nemo_gym.py --config path/to/grpo.yaml \
-  env.nemo_gym.config_paths='[responses_api_models/vllm_model/configs/vllm_model_for_training.yaml,resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml,responses_api_agents/simple_agent/configs/simple_agent.yaml,nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml]'
+  env.nemo_gym.config_paths='[responses_api_models/vllm_model/configs/vllm_model_for_training.yaml,resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml,responses_api_agents/simple_agent/configs/simple_agent.yaml,nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml]' \
+  ++env.nemo_gym.sandbox.opensandbox.networking.enforces_network_policy=true
 ```
+
+The OpenSandbox router must enforce egress rules; without `enforces_network_policy: true` the server refuses to start
+(see [Sandbox](#sandbox)).
 
 Please see the resources server YAML for settings that can be modified, such as:
 ```yaml
@@ -132,6 +136,9 @@ Where each part runs:
    competitive_coding_challenges_resources_server:
      resources_servers:
        competitive_coding_challenges:
+         # Every grade on this host shares its CPUs: keep num_parallel_requests x test_batch_size (4) within them,
+         # here 8 x 4 = 32. Lower max_concurrent_episodes below with it.
+         num_parallel_requests: 8
          sandbox_config:
            provider_options:
              volumes:
@@ -140,13 +147,16 @@ Where each part runs:
    competitive_coding_challenges_environment_server:
      environment_servers:
        single_agent_turn_legacy:
+         max_concurrent_episodes: 8
          verifier_sandbox:
            provider_options:
              volumes:
                - <problem_dir>:/data/ccc:ro
    ```
 
-   Both sandboxes run with `--network none`; the default Docker provider config allows that.
+   Both sandboxes run with `--network none`; the default Docker provider config allows that. Docker refuses a
+   container with more CPUs than the host has, so on a host with fewer than 8 CPUs lower `resources.cpu` in both
+   `sandbox_config` and `verifier_sandbox`, keeping it at least `test_batch_size`.
 
    This example is for NVIDIA's OpenSandbox cells on AWS, with the problem data in their shared S3
    bucket:
@@ -204,18 +214,23 @@ Where each part runs:
    (8 by default); Communication tasks run a manager and the submission per test, so about half the
    CPUs keeps them from competing. The runner checks the CPUs of the sandbox it runs in, which for a
    lent verifier sandbox come from the pairing's `verifier_sandbox.resources`: with fewer than
-   `test_batch_size`, it does not grade, and the row is masked as `verifier_error`.
+   `test_batch_size`, it does not grade, and the row is masked as `verifier_error`. E2B fixes a
+   sandbox's CPUs when its template is built and ignores `resources`, so build the template with at
+   least `test_batch_size` CPUs.
 
    **Concurrency.** `num_parallel_requests` (16) caps the grades each server worker runs at once,
    in lent verifier sandboxes and in its own. The shipped pairing admits at most 16 episodes at
-   once per Environment Server worker (`max_concurrent_episodes`), and the rest wait at admission
-   for up to 6 hours: each admitted episode holds a verifier sandbox until its grade gets a slot, so
-   this keeps the verifier sandboxes at 16, each with 8 CPUs and 16 GiB. The cap covers the whole
-   episode, model generation included, so long generations, such as IOI's, run 16 at a time per
-   worker. To run more at once, raise `max_concurrent_episodes` and `num_parallel_requests`
-   together, and make sure the provider can run that many sandboxes of `sandbox_config.resources`.
-   Docker's CPU limit is a cap, not a reservation, so on one Docker host keep `num_parallel_requests`
-   times `test_batch_size` within the host's CPUs.
+   once per Environment Server worker (`max_concurrent_episodes`), and the rest wait at admission:
+   each admitted episode holds a verifier sandbox until its grade gets a slot, so this keeps the
+   verifier sandboxes at 16, each with 8 CPUs and 16 GiB. The cap covers the whole episode, model
+   generation included, so long generations, such as IOI's, run 16 at a time per worker; send
+   episodes at that rate (`gym eval run --concurrency 16`). To run more at once, raise
+   `max_concurrent_episodes` and `num_parallel_requests` together, keeping `max_concurrent_episodes`
+   times the Environment Server's workers within `num_parallel_requests` times this server's
+   workers, and make sure the provider can run that many sandboxes of `sandbox_config.resources`.
+   Docker's CPU limit is a cap, not a reservation, so every grade on one Docker host shares its
+   CPUs: keep `num_parallel_requests` times `test_batch_size` within the host's CPUs, as in the
+   Docker example above.
 
    **Network.** Both the server's own sandboxes and the lent verifier sandbox start with no network.
    Docker (with its default network settings or `network: none`), E2B, and OpenSandbox with a router
@@ -229,11 +244,14 @@ Where each part runs:
    OpenSandbox cells, the `nemo.nvidia.com/sys-resource` metadata above grants the capability.
 
 A failure of the sandbox itself, not of the submission, returns `mask_sample: true` with
-`failure_kind` set to `provider_unavailable` (the sandbox could not start or be borrowed) or
-`verifier_error` (the runner failed or produced no valid result), and `failure_reason` holding the
-details. Gym's aggregate metrics leave masked samples out of every score, and count them as
-`masked/<failure_kind>_count` next to `coverage/masked_rollouts`; whether training skips them is up to
-the trainer.
+`failure_kind` set to `provider_unavailable` (this server's own sandbox could not start, or the lent
+one could not be borrowed or take the files) or `verifier_error` (the runner failed or produced no
+valid result), and `failure_reason` holding the details. Gym's aggregate metrics leave masked samples
+out of every score, and count them as `masked/<failure_kind>_count` next to `coverage/masked_rollouts`;
+whether training skips them is up to the trainer. These counts cover only rows this server returned:
+in the shipped pairing, a verifier sandbox that the Environment Server cannot start, or an episode
+that times out at admission, fails the episode instead, and shows in the run's failures file and
+coverage.
 
 What the sandbox protects: the host, the network and other rollouts. It does not protect the grade
 from the submission. The runner and the submission run as the same user, and each test's expected
