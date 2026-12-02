@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.data.task_data import load_task_data_schema, normalize_task_fields
+from nemo_gym.data import load_task_data_schema, normalize_task_fields
 from resources_servers.kaggle_nooa_rl import app
 from resources_servers.kaggle_nooa_rl.make_dataset import make_rows
 from resources_servers.kaggle_nooa_rl.task_data import TASK_ID_PATTERN, TaskData
