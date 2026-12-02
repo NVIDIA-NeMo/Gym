@@ -474,7 +474,9 @@ class CaptureStore:
 
         ``snapshot`` is the ``capture_identity`` taken before the capture was read, so every row it covers was read.
         The claims file's lock is held throughout: no call can claim meanwhile, and with no claim outstanding no write
-        is still on its way to the capture, so a row that landed after the snapshot keeps every file.
+        is still on its way to the capture, so a row that landed after the snapshot keeps every file. The capture's
+        own lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader still reading a delta
+        capture needs its blobs, which an open file handle does not keep.
         """
         claims = self.claims_path_for(rollout_id)
         for _ in range(_CLAIM_APPEND_ATTEMPTS):
@@ -489,17 +491,25 @@ class CaptureStore:
                     if _has_outstanding_claim(handle.read()):
                         return False
                     try:
-                        current = _file_identity(os.stat(self.path_for(rollout_id)))
+                        capture = self.path_for(rollout_id).open("rb")
                     except FileNotFoundError:
                         return False
-                    if current != snapshot:
-                        return False
-                    self.path_for(rollout_id).unlink()
-                    self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
-                    # The delta format's blobs: only this rollout's capture lines name them.
-                    shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
-                    claims.unlink()
-                    return True
+                    with capture:
+                        if not _lock_within(capture, fcntl.LOCK_EX, lock_wait_s):
+                            return False
+                        # Locked, then checked: the path must still name the file locked, unchanged since the snapshot.
+                        try:
+                            current = _file_identity(os.stat(self.path_for(rollout_id)))
+                        except FileNotFoundError:
+                            return False
+                        if current != snapshot or current != _file_identity(os.fstat(capture.fileno())):
+                            return False
+                        self.path_for(rollout_id).unlink()
+                        self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
+                        # The delta format's blobs: only this rollout's capture lines name them.
+                        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+                        claims.unlink()
+                        return True
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         return False
@@ -587,18 +597,25 @@ class CaptureStore:
         with path.open("rb") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
             try:
-                yield from handle
+                # Not ``yield from handle``: closing this generator would close the file before the unlock below.
+                for line in handle:
+                    yield line
             finally:
                 # A reader abandoned mid-file is finalized late, maybe after its file; closing it unlocks too.
                 if not handle.closed:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def _lines(self, rollout_id: str) -> Iterator[bytes]:
-        """The non-empty lines of a rollout's capture, stripped."""
-        for line in self._raw_lines(rollout_id):
-            stripped = line.strip()
-            if stripped:
-                yield stripped
+        """The non-empty lines of a rollout's capture, stripped.
+
+        Callers close it (``closing``) when they stop early, so the shared lock is released then and not when the
+        generator is collected: cleanup after a merge waits on that lock.
+        """
+        with closing(self._raw_lines(rollout_id)) as lines:
+            for line in lines:
+                stripped = line.strip()
+                if stripped:
+                    yield stripped
 
     def iter_available(self, rollout_id: str, *, payloads: bool = True) -> Iterator[tuple[int, dict[str, Any] | None]]:
         """Yield ``(capture_index, exchange)`` for each line in append order, one at a time.
@@ -635,9 +652,10 @@ class CaptureStore:
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         exchanges: list[dict[str, Any]] = []
-        for line in self._lines(rollout_id):
-            parsed = orjson.loads(line)
-            exchanges.append(reader.decode(parsed) if isinstance(parsed, dict) else parsed)
+        with closing(self._lines(rollout_id)) as lines:
+            for line in lines:
+                parsed = orjson.loads(line)
+                exchanges.append(reader.decode(parsed) if isinstance(parsed, dict) else parsed)
         return exchanges
 
     def read_available(self, rollout_id: str) -> tuple[list[tuple[int, dict[str, Any]]], int]:
@@ -661,8 +679,8 @@ class CaptureStore:
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         marker = orjson.dumps(CAPTURE_FORMAT_KEY)
-        with destination.open("wb") as output:
-            for line in self._raw_lines(rollout_id):
+        with destination.open("wb") as output, closing(self._raw_lines(rollout_id)) as lines:
+            for line in lines:
                 exchange = None
                 if marker in line:
                     try:

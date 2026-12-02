@@ -31,6 +31,7 @@ blob is read once, so a fully read rollout holds about its unique content rather
 
 import hashlib
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict, deque
@@ -142,6 +143,8 @@ class DeltaCaptureWriter:
         # Recently forgotten rollouts, to notice when one is still active; bounded like ``_recent``.
         self._forgotten: OrderedDict[str, None] = OrderedDict()
         self._warned_forgotten = False
+        # Rollouts whose blob directory this writer made durable in its parents; bounded like ``_recent``.
+        self._durable_blob_dirs: OrderedDict[str, None] = OrderedDict()
 
     def prepare(self, exchange: dict[str, Any]) -> PreparedExchange:
         """Hash the request's history items and large fields; the costly part, done outside the file lock."""
@@ -181,13 +184,31 @@ class DeltaCaptureWriter:
         line = extract_data_urls(line, [], blobs)
         if blobs:
             directory = self._blob_root / rollout_id
-            written = [write_blob(directory, digest, text) for _, digest, text in blobs]
-            if any(written):
-                # One directory fsync makes every new blob of the line durable before the line names them.
-                fsync_directory(directory)
+            for _, digest, text in blobs:
+                write_blob(directory, digest, text)
+            self._make_blob_names_durable(rollout_id, directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
         return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
+
+    def _make_blob_names_durable(self, rollout_id: str, directory: Path) -> None:
+        """Fsync the blob directory before a line names its blobs, whether or not this line wrote them.
+
+        A blob found already there may be left by a write whose directory fsync failed, so its name is durable only
+        after a fsync that succeeds now. The directory's own entries in its parents are fsynced once per rollout
+        and writer. A failed fsync raises, so the line is not appended.
+        """
+        with self._lock:
+            parents_durable = rollout_id in self._durable_blob_dirs
+        if not parents_durable:
+            fsync_directory(directory.parent.parent)
+            fsync_directory(directory.parent)
+        fsync_directory(directory)
+        if not parents_durable:
+            with self._lock:
+                self._durable_blob_dirs[rollout_id] = None
+                while len(self._durable_blob_dirs) > _RECENT_ROLLOUTS:
+                    self._durable_blob_dirs.popitem(last=False)
 
     def remember(self, rollout_id: str, prepared: PreparedExchange, offset: int) -> None:
         """Record a line that is now durable at ``offset`` as a candidate base for later calls."""
@@ -286,10 +307,15 @@ class CaptureReader:
         if not isinstance(inherited, list) or not all(isinstance(name, str) for name in inherited):
             raise CaptureDecodeError("inherited_keys must be a list of field names")
         skipped = {key, *inherited} if not self._payloads else set()
-        for entry in spec.get("blobs") or []:
+        blobs = spec.get("blobs") or []
+        if not isinstance(blobs, list):
+            raise CaptureDecodeError("blobs must be a list of blob references")
+        for entry in blobs:
             if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], list):
                 raise CaptureDecodeError("malformed blob reference")
             path, digest = entry
+            if not all(isinstance(step, str) or type(step) is int for step in path):
+                raise CaptureDecodeError(f"blob path {path!r} has a step that is neither a key nor an index")
             if path[:1] == ["request"] and len(path) > 1 and path[1] in skipped:
                 continue
             _set_path(line, path, self._blob(digest))
@@ -361,19 +387,24 @@ class CaptureReader:
                 text = data.decode("utf-8")
             except (OSError, UnicodeDecodeError) as error:
                 raise CaptureDecodeError(f"blob {digest} is unreadable: {error}") from error
+            # A blob is named by its content's hash: a damaged or replaced file fails here, not in a consumer.
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise CaptureDecodeError(f"blob {digest} does not hold the content its name is the hash of")
             self._blobs[digest] = text
         return text
 
 
 def _same_json(left: Any, right: Any) -> bool:
-    """Whether two parsed JSON values serialize the same: Python's ``==`` also equates ``1``, ``1.0`` and ``true``
-    and ignores key order, so sharing on it alone could return an item the line does not hold."""
+    """Whether two parsed JSON values serialize the same: Python's ``==`` also equates ``1``, ``1.0`` and ``true``,
+    ``0.0`` and ``-0.0``, and ignores key order, so sharing on it alone could return an item the line does not hold."""
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):
         return list(left) == list(right) and all(_same_json(value, right[key]) for key, value in left.items())
     if isinstance(left, list):
         return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    if isinstance(left, float):
+        return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
     return left == right
 
 

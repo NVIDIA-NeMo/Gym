@@ -564,6 +564,127 @@ def test_delete_removes_the_capture_its_markers_and_its_blobs(tmp_path: Path) ->
     assert store.blob_dir_for("0-1").is_dir() and len(store.read("0-1")) == 3
 
 
+def _two_image_calls() -> list[dict]:
+    """Two calls whose second line names a blob of its own, read only when that line is decoded."""
+    first = [{"role": "user", "content": "task"}, _tool_output(0, _image(0))]
+    return [_responses_exchange("c0", first), _responses_exchange("c1", first + [_tool_output(1, _image(1))])]
+
+
+def test_cleanup_after_a_merge_waits_for_a_reader_still_reading_the_capture(tmp_path: Path) -> None:
+    """An open capture file keeps its lines readable after an unlink, but not the blobs a later delta line names."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _two_image_calls())
+    snapshot = store.capture_identity("0-0")
+    reader = store.iter_available("0-0")
+    read = [next(reader)]
+    deleted: list[bool] = []
+    cleanup = threading.Thread(
+        target=lambda: deleted.append(store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=10))
+    )
+    cleanup.start()
+    cleanup.join(timeout=0.3)
+    assert cleanup.is_alive()  # waiting on the reader's lock, the blobs still there
+
+    read += list(reader)
+    cleanup.join(timeout=10)
+
+    assert [exchange for _, exchange in read] == expected
+    assert deleted == [True]
+    assert not store.path_for("0-0").exists() and not store.blob_dir_for("0-0").exists()
+
+
+def test_cleanup_after_a_merge_keeps_the_capture_when_a_reader_holds_it_too_long(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    snapshot = store.capture_identity("0-0")
+    reader = store.iter_available("0-0")
+    next(reader)
+
+    assert store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=0.05) is False
+    assert store.path_for("0-0").exists() and store.blob_dir_for("0-0").is_dir()
+    reader.close()
+
+
+def test_a_blob_left_by_a_failed_directory_fsync_is_made_durable_before_a_line_names_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The blob's rename landed but its directory fsync failed; a later writer finds the file and must not trust it."""
+    exchange = _responses_exchange("c0", [{"role": "user", "content": "task"}, _tool_output(0, _image(0))])
+    blob_dir = CaptureStore(tmp_path).blob_dir_for("0-0")
+    real_fsync = os.fsync
+    synced: list[Path] = []
+
+    def fsync(fd: int, *, fail_blob_dir: bool) -> None:
+        path = Path(f"/proc/self/fd/{fd}").resolve()
+        if fail_blob_dir and path == blob_dir:
+            raise OSError(5, "Input/output error")
+        synced.append(path)
+        real_fsync(fd)
+
+    monkeypatch.setattr("nemo_gym.models.capture_format.os.fsync", lambda fd: fsync(fd, fail_blob_dir=True))
+    with pytest.raises(OSError):
+        CaptureStore(tmp_path, capture_format="delta").record("0-0", exchange)
+    assert len(list(blob_dir.iterdir())) == 1  # the renamed blob stays
+    capture = CaptureStore(tmp_path).path_for("0-0")
+    assert not capture.exists() or capture.read_bytes() == b""
+
+    # A fresh writer whose barrier fails again appends nothing.
+    with pytest.raises(OSError):
+        CaptureStore(tmp_path, capture_format="delta").record("0-0", exchange)
+    assert not capture.exists() or capture.read_bytes() == b""
+
+    monkeypatch.setattr("nemo_gym.models.capture_format.os.fsync", lambda fd: fsync(fd, fail_blob_dir=False))
+    synced.clear()
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", [exchange])
+
+    assert blob_dir in synced and synced.index(blob_dir) < synced.index(capture)
+    assert store.read("0-0") == expected
+
+
+@pytest.mark.parametrize("payloads", [True, False])
+@pytest.mark.parametrize(
+    "spec",
+    [{"version": 2, "blobs": 42}, {"version": 2, "blobs": [[["request", [], 0], "0" * 64]]}],
+    ids=["blobs not a list", "path step not a key or index"],
+)
+def test_malformed_format_metadata_makes_only_its_line_unreadable(tmp_path: Path, spec: dict, payloads: bool) -> None:
+    store = CaptureStore(tmp_path)
+    damaged = {"model_call_id": "bad", "request": {"input": [{"image_url": None}]}, CAPTURE_FORMAT_KEY: spec}
+    intact = {"model_call_id": "ok", "status_code": 200, "request": {"model": "m", "input": []}}
+    store.path_for("0-0").write_bytes(orjson.dumps(damaged) + b"\n" + orjson.dumps(intact) + b"\n")
+
+    read = list(store.iter_available("0-0", payloads=payloads))
+
+    assert [index for index, exchange in read if exchange is None] == [0]
+    assert read[1][1]["model_call_id"] == "ok"
+    if payloads:
+        with pytest.raises(ValueError):
+            store.read("0-0")
+
+
+def test_a_blob_whose_content_does_not_match_its_name_is_refused(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _two_image_calls())
+    damaged = next(blob for blob in store.blob_dir_for("0-0").iterdir() if blob.read_text() == _image(1))
+    damaged.write_text(_image(7))  # valid UTF-8, another image
+
+    read, invalid = store.read_available("0-0")
+
+    assert invalid == 1 and read == [(0, expected[0])]
+
+
+def test_full_format_reads_keep_the_sign_of_zero(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path)
+    lines = [
+        orjson.dumps({"model_call_id": call_id, "request": {"input": [{"role": "user", "x": zero}]}}) + b"\n"
+        for call_id, zero in (("a", 0.0), ("b", -0.0))
+    ]
+    store.path_for("0-0").write_bytes(b"".join(lines))
+
+    assert [orjson.dumps(exchange) for exchange in store.read("0-0")] == [line.rstrip(b"\n") for line in lines]
+
+
 def test_the_capture_format_is_read_from_the_global_config(tmp_path: Path) -> None:
     config = ModelCallCaptureConfig.model_validate(
         {"observability_enabled": True, "model_call_capture_dir": str(tmp_path), "model_call_capture_format": "delta"}
