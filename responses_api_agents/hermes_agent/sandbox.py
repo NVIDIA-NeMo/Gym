@@ -9,14 +9,21 @@ import os
 import subprocess
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
-from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxPlatform, SandboxPythonRuntime, SandboxSession
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.agents import (
+    AgentSessionState,
+    NothingCapturedError,
+    SandboxCommand,
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxSession,
+)
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
 from nemo_gym.sandbox import read_text, upload_text
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.hermes_agent.runtime import (
@@ -26,6 +33,7 @@ from responses_api_agents.hermes_agent.runtime import (
     source_checkout,
     stage_source,
 )
+from responses_api_agents.hermes_agent.sandbox_runner import WORKER_EXIT_FILE
 
 
 LOG = logging.getLogger(__name__)
@@ -113,6 +121,26 @@ _SANDBOX_OBSERVER = f"{_SANDBOX_RUNTIME_DIR}/sandbox_observer.py"
 _SANDBOX_MODEL_KWARGS = f"{_SANDBOX_RUNTIME_DIR}/model_kwargs.py"
 
 
+def _presence_command(path: str) -> str:
+    """Shell that prints ``present`` or ``absent`` for ``path``, or exits 3 when it cannot tell.
+
+    ``[ -e ]`` is also false for a file inside a folder the user cannot search, so the file counts as absent only
+    when the nearest existing folder above it can be searched.
+    """
+    return (
+        f"path={quote(path)}; "
+        'if [ -e "$path" ] || [ -L "$path" ]; then echo present; exit; fi; '
+        'dir=$(dirname "$path"); '
+        "while :; do "
+        'if [ -d "$dir" ]; then '
+        'if [ -x "$dir" ]; then echo absent; exit; fi; echo "cannot search $dir" >&2; exit 3; '
+        "fi; "
+        'if [ "$dir" = / ]; then exit 3; fi; '
+        'dir=$(dirname "$dir"); '
+        "done"
+    )
+
+
 class HarnessProcessInfo(BaseModel):
     """Optional identity of the Hermes harness process, separate from cleanup evidence."""
 
@@ -140,6 +168,13 @@ class HermesSandboxSession(AgentSessionState):
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     task: asyncio.Task[NeMoGymResponse] | None = None
     runtime_info: HarnessProcessInfo | None = None
+    # Failures the activation observed and carried on past; each request that waits for it reports them.
+    observed_failures: list[NgFailureEvent] = field(default_factory=list)
+    # The signal that ended the Hermes worker before it wrote its output, as the worker's waiting parent recorded
+    # it; ``None`` without that record.
+    worker_signal: int | None = None
+    # The task's own MCP servers and skills directory, as the borrowed sandbox's task context file declares them.
+    task_context: dict[str, JsonValue] = field(default_factory=dict)
 
     async def install_runtime(self, *, install_timeout: float) -> None:
         """Reuse or install the pinned runtime and stage the Hermes harness files.
@@ -219,12 +254,54 @@ class HermesSandboxSession(AgentSessionState):
             ],
         )
 
+    async def _output_exists(self) -> bool | None:
+        """Whether Hermes left an output file, or ``None`` when the sandbox did not say or could not tell."""
+        try:
+            probe = await self.session.sandbox.exec(
+                _presence_command(f"{self.session.session_dir}/output.json"), cwd="/", timeout_s=30
+            )
+        except Exception:
+            LOG.warning("Could not check for the Hermes output file", exc_info=True)
+            return None
+        if probe.error_type is not None or probe.return_code != 0:
+            return None
+        return {"present": True, "absent": False}.get((probe.stdout or "").strip())
+
+    async def _recorded_worker_signal(self) -> int | None:
+        """The signal the worker's waiting parent recorded as the worker's end, or ``None``.
+
+        ``None`` covers every case without that evidence: no record, a record that could not be read, and a
+        record of a worker that exited with a code of its own.
+        """
+        try:
+            ended = await self.read_json(WORKER_EXIT_FILE)
+        except Exception:
+            LOG.info("No record of how the Hermes worker ended", exc_info=True)
+            return None
+        signal_number = ended.get("signal")
+        return signal_number if type(signal_number) is int and signal_number > 0 else None
+
     async def collect_artifacts(self) -> dict[str, JsonValue]:
-        """Copy Hermes output before close removes files, including interrupted output."""
+        """Copy Hermes output before close removes files, including interrupted output.
+
+        Raises ``NothingCapturedError`` only when the sandbox confirms that Hermes wrote no output. An output that
+        is there and could not be read is read once more; if that fails too, or the sandbox does not say or cannot
+        tell whether the file is there (a folder above it that the user cannot search), the read's own error is
+        raised, so a failed transfer or an unreachable file never passes for a missing output.
+        """
         try:
             output = await self.read_json("output.json")
         except Exception as error:
-            logs = await self.session.read_output_log()
-            raise RuntimeError(f"Hermes sandbox runner exited without output: {logs}") from error
+            exists = await self._output_exists()
+            if exists is False:
+                self.worker_signal = await self._recorded_worker_signal()
+                logs = await self.session.read_output_log()
+                raise NothingCapturedError(f"Hermes sandbox runner exited without output: {logs}") from error
+            if exists is None:
+                raise RuntimeError(f"Hermes output could not be read: {type(error).__name__}: {error}") from error
+            try:
+                output = await self.read_json("output.json")
+            except Exception as second:
+                raise RuntimeError(f"Hermes output could not be read: {type(second).__name__}: {second}") from second
         self.runtime_info = parse_runtime_info(output.get("runtime"))
         return output

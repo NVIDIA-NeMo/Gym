@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.request
@@ -60,6 +61,136 @@ def _run(payload: dict, session: Path) -> dict:
     if process.returncode:
         raise RuntimeError(output.get("error") or process.stderr)
     return output
+
+
+def worker_cli(session: Path, worker_body: str, *, launcher: tuple[str, ...] = ()) -> subprocess.Popen:
+    """Start the worker's command line with ``worker_body`` standing in for the Hermes conversation.
+
+    ``worker_body`` is the body of a function that gets ``input_path`` and ``output_path`` and returns the worker's
+    exit code. Everything around it is the worker's own start: its ``main()``, the fork and the waiting parent.
+    """
+    driver = f"""
+import importlib.util, os, pathlib, signal, sys, time
+spec = importlib.util.spec_from_file_location("sandbox_runner", {sandbox_runner.__file__!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+def worker(input_path, output_path):
+{textwrap.indent(textwrap.dedent(worker_body).strip(), "    ")}
+module._run_worker = worker
+sys.argv = ["sandbox_runner.py", {str(session / "input.json")!r}, {str(session / "output.json")!r}]
+raise SystemExit(module.main())
+"""
+    return subprocess.Popen(
+        [*launcher, sys.executable, "-I", "-c", driver], cwd=session, stderr=subprocess.PIPE, text=True
+    )
+
+
+def worker_exit_record(session: Path) -> dict | None:
+    record = session / sandbox_runner.WORKER_EXIT_FILE
+    return json.loads(record.read_text()) if record.exists() else None
+
+
+@pytest.mark.parametrize(
+    "worker_body, status, record",
+    [
+        ("return 0", 0, {"exit_code": 0}),
+        ("return 143", 143, {"exit_code": 143}),
+        ("os._exit(137)", 137, {"exit_code": 137}),
+        ("os.kill(os.getpid(), signal.SIGKILL)", 137, {"signal": 9}),
+        ("os.kill(os.getpid(), signal.SIGTERM)", 143, {"signal": 15}),
+    ],
+    ids=["finished", "exited-143", "exited-137", "killed", "terminated"],
+)
+def test_the_waiting_parent_records_whether_a_signal_or_an_exit_code_ended_the_worker(
+    tmp_path, worker_body, status, record
+) -> None:
+    """The process that launched the worker gets one status for a worker a signal ended and for a worker that
+    exited with 128 plus that signal's number. Only the record says which it was. A record an earlier run left
+    is replaced."""
+    (tmp_path / sandbox_runner.WORKER_EXIT_FILE).write_text(json.dumps({"signal": 31}))
+
+    process = worker_cli(tmp_path, worker_body)
+    _, stderr = process.communicate(timeout=60)
+
+    assert process.returncode == status, stderr
+    assert worker_exit_record(tmp_path) == record
+
+
+def test_a_stop_signal_sent_to_the_waiting_parent_reaches_the_worker(tmp_path) -> None:
+    """The supervisor sends TERM to the process it started, which is the waiting parent. The worker saves its
+    work on TERM, so the parent passes the signal on and ends with the worker's own exit code."""
+    process = worker_cli(
+        tmp_path,
+        """
+        received = []
+        signal.signal(signal.SIGTERM, lambda *_: received.append("term"))
+        pathlib.Path("ready").touch()
+        while not received:
+            time.sleep(0.01)
+        pathlib.Path("saved").write_text(str(os.getpid()))
+        return 7
+        """,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "ready").exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "ready").exists(), "the worker never started"
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=30)
+
+    assert process.returncode == 7, stderr
+    assert int((tmp_path / "saved").read_text()) != process.pid
+    assert worker_exit_record(tmp_path) == {"exit_code": 7}
+
+
+def test_a_kill_that_takes_the_waiting_parent_too_leaves_no_record(tmp_path) -> None:
+    """Without the parent nobody saw how the worker ended, so there is no evidence, also not a stale one."""
+    (tmp_path / sandbox_runner.WORKER_EXIT_FILE).write_text(json.dumps({"signal": 9}))
+
+    process = worker_cli(tmp_path, "os.kill(os.getppid(), signal.SIGKILL); time.sleep(0.2); return 0")
+    process.communicate(timeout=60)
+
+    assert process.returncode == -signal.SIGKILL
+    assert worker_exit_record(tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor contract")
+@pytest.mark.parametrize(
+    "worker_body, record",
+    [("os.kill(os.getpid(), signal.SIGKILL)", {"signal": 9}), ("return 137", {"exit_code": 137})],
+    ids=["killed", "exited-137"],
+)
+def test_the_supervisor_receipt_is_the_same_for_a_killed_worker_and_one_that_exited_137(
+    tmp_path, worker_body, record
+) -> None:
+    """Under the real supervisor both workers leave the receipt of an exit with 137; the record tells them apart."""
+    process = worker_cli(
+        tmp_path,
+        worker_body,
+        launcher=(
+            "bash",
+            str(SUPERVISOR_SCRIPT),
+            "--timeout",
+            "60",
+            "--cleanup-timeout",
+            "5",
+            "--stop-file",
+            str(tmp_path / STOP_REQUEST_FILE),
+            "--receipt",
+            str(tmp_path / "cleanup.json"),
+            "--",
+        ),
+    )
+    _, stderr = process.communicate(timeout=60)
+
+    receipt = json.loads((tmp_path / "cleanup.json").read_text())
+    assert (receipt["return_code"], receipt["timed_out"], receipt["cleanup_confirmed"]) == (137, False, True), stderr
+    assert worker_exit_record(tmp_path) == record
 
 
 def test_sandbox_iteration_limit_stays_on_child_when_observations_are_imported() -> None:
@@ -115,9 +246,14 @@ def _completion(message: dict) -> dict:
 
 
 class _ModelServer:
-    """Answer chat completions over HTTP in order and record each request body."""
+    """Answer chat completions over HTTP in order and record each request body.
 
-    def __init__(self, answers: list[dict], *, status_codes: list[int] | None = None) -> None:
+    ``delays`` holds, per request in order, the seconds to wait before answering; later requests answer at once.
+    """
+
+    def __init__(
+        self, answers: list[dict], *, status_codes: list[int] | None = None, delays: list[float] | None = None
+    ) -> None:
         self.answers = answers
         self.requests: list[dict] = []
         self.request_headers: list[dict[str, str]] = []
@@ -133,14 +269,20 @@ class _ModelServer:
                     body = gzip.decompress(body)
                 server.requests.append(json.loads(body))
                 server.request_headers.append(dict(self.headers))
-                answer = server.answers[min(len(server.requests), len(server.answers)) - 1]
+                received = len(server.requests)
+                answer = server.answers[min(received, len(server.answers)) - 1]
                 payload = json.dumps(answer).encode()
-                index = min(len(server.requests), len(server.answers)) - 1
-                self.send_response(status_codes[index] if status_codes is not None else 200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                index = min(received, len(server.answers)) - 1
+                if delays is not None and received <= len(delays):
+                    time.sleep(delays[received - 1])
+                try:
+                    self.send_response(status_codes[index] if status_codes is not None else 200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client dropped a delayed request.
 
             def log_message(self, *_args) -> None:
                 pass
@@ -966,6 +1108,72 @@ def test_configured_context_length_reaches_the_pinned_worker(tmp_path) -> None:
 
     assert result["error"] == "Prompt used 65500 of 65536 context tokens; no room to answer"
     assert agent.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
+
+
+def test_configured_model_call_stale_timeout_is_the_limit_for_any_model_name(tmp_path) -> None:
+    """Unset, Hermes keys this limit on the model's name. Configured, a name on its reasoning-model list and any
+    other name get the same limit, and a run with the setting still completes."""
+    agent = _hermes(model_call_stale_timeout_seconds=1500)
+    names = ["qwen3-coder", "policy_model"]
+    driver = """
+import json, pathlib, sys
+sys.path[:0] = json.loads(sys.argv[1])
+import sandbox_runner
+status = sandbox_runner._run_worker(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+from run_agent import AIAgent
+limits = {}
+for name in json.loads(sys.argv[5]):
+    hermes = AIAgent(
+        base_url=sys.argv[6], api_key='gym', model=name, provider='custom', api_mode='chat_completions',
+        enabled_toolsets=[], quiet_mode=True, skip_context_files=True, skip_memory=True,
+    )
+    limits[name] = hermes._compute_non_stream_stale_timeout({'messages': []})
+pathlib.Path(sys.argv[4]).write_text(json.dumps(limits))
+raise SystemExit(status)
+"""
+    input_path, output_path, report_path = (tmp_path / name for name in ("input.json", "output.json", "report.json"))
+    with _ModelServer([_completion({"content": "done"})]) as model:
+        input_path.write_text(json.dumps(_payload(model.base_url, config_yaml=agent._build_config())))
+        process = subprocess.run(
+            [
+                str(host_python()),
+                "-I",
+                "-c",
+                driver,
+                json.dumps([str(Path(sandbox_runner.__file__).parent)]),
+                str(input_path),
+                str(output_path),
+                str(report_path),
+                json.dumps(names),
+                model.base_url,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+
+    assert process.returncode == 0, process.stderr
+    assert json.loads(output_path.read_text())["result"]["final_response"] == "done"
+    assert json.loads(report_path.read_text()) == {name: 1500.0 for name in names}
+
+
+def test_model_call_dropped_at_the_stale_timeout_is_observed_and_the_retry_answers(tmp_path) -> None:
+    """Hermes drops a model call that stays silent past the configured stale timeout and retries it itself. The run
+    completes on the retry, and the worker's output names the dropped call once."""
+    agent = _hermes(model_call_stale_timeout_seconds=1)
+    with _ModelServer([_completion({"content": "done"})], delays=[4.0]) as model:
+        output = _run(_payload(model.base_url, config_yaml=agent._build_config(), max_turns=4), tmp_path)
+
+    assert len(model.requests) == 2
+    assert output["result"]["completed"]
+    assert output["result"]["final_response"] == "done"
+    [timeout] = output["observations"]["model_call_timeouts"]
+    assert (timeout["invocation_id"], timeout["model_call"], timeout["attempt"]) == ("root", 1, 1)
+    assert timeout["elapsed_ms"] >= 1000
+    assert output["observations"]["invocations"][0]["status"] == "completed"
+    assert output["observations"]["invocations"][0]["model_response_ids"] == ["chatcmpl-test"]
 
 
 def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path) -> None:
