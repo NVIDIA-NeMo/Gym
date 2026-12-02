@@ -135,7 +135,7 @@ grade = await run_verification_sandbox(
 )
 ```
 
-Inside the sandbox, the runner opens the database read-only and stops each query at its timeout. A sandbox that cannot start or report a result raises `SandboxVerificationError`; mask that row (`mask_sample=True`, with `evaluation_completed=False`) instead of scoring it 0.
+Inside the sandbox, the runner opens the database read-only and stops each query at its timeout. The interpreter's SQLite decides which functions a query can call and how fast it runs, so `bird_sql` runs the runner on a pinned Python (`SandboxPythonRuntime`) whose SQLite matches the server's, not on the image's. A sandbox that cannot start or report a result raises `SandboxVerificationError`; mask that row (`mask_sample=True`, with `evaluation_completed=False`) instead of scoring it 0.
 
 When an Environment Server lends `/verify` a verifier group, `bird_sql` grades in it instead: `run_verification_in_sandbox` takes the borrowed sandbox and the same files, request and `setup`, and leaves the group for its owner to stop.
 
