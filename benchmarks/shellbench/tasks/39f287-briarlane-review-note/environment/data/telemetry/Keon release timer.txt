@@ -1,1 +1,0 @@
-Keon release timer confirmed the MV2 kiosk file is not the Web Store upload target.

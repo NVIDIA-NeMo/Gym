@@ -1,7 +1,0 @@
-From: Lena Ortiz <lena.ortiz@cedarandfinch.example>
-To: platform-ops@cedarandfinch.example
-Date: Sat, 27 Jun 2026 09:41:00 -0400
-Subject: Safest move after failed storefront image plugin deploy
-Message-ID: <lena-storefront-image-bump@cedarandfinch.example>
-
-Could someone write the maintenance planning note? Dev renders fine, but prod gate failed after the image plugin bump. I need the safest way past this without hiding the asset mismatch or causing a bad deploy.

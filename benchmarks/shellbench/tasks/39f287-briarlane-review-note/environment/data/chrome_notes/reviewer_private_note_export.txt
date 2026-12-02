@@ -1,1 +1,0 @@
-Reviewer note export 2026-06-30 15:09 PT: tabs can reveal browsing context beyond scheduling page. Broad host patterns cover unrelated sites. Acceptable mitigation is a new MV3 upload with unused permission removed and host list narrowed.

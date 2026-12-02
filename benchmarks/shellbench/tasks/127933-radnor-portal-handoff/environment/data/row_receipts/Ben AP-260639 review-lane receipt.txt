@@ -1,5 +1,0 @@
-Maya kept the owner value at the top of her note.
-
-AP-260637 / RHP-73037 appears at queue position 37 in the June 29 partial export.
-Owner: Luis Ortega. Status: Pending medical review. Due date: 2026-07-02.
-Source note from Tara: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

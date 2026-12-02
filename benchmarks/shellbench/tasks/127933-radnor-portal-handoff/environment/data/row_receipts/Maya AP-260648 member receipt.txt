@@ -1,5 +1,0 @@
-Noor checked the page-five group before saving the line.
-
-AP-260642 / RHP-73042 appears at queue position 42 in the June 29 partial export.
-Owner: Noor Patel. Status: Pending medical review. Due date: 2026-07-07.
-Source note from Vikram: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

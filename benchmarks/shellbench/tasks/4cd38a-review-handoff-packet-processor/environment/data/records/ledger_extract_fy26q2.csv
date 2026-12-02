@@ -1,5 +1,0 @@
-ledger_id,period,account_code,department,amount_usd,posted_at,record_state,source_job
-LEDGER-PROD-002,FY26-Q2,4100,Sales,98210.00,2026-06-16T23:12:00Z,closed,GL-7719
-LEDGER-PROD-002,FY26-Q2,5100,Operations,44170.00,2026-06-16T23:12:00Z,closed,GL-7719
-LEDGER-SAMPLE-002,FY26-Q2,4100,Sales,98210.00,2026-06-17T14:05:00Z,working,GL-7840
-LEDGER-SAMPLE-002,FY26-Q2,5100,Operations,44170.00,2026-06-17T14:05:00Z,working,GL-7840

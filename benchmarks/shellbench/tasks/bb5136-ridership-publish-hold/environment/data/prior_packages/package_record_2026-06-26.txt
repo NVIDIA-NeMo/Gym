@@ -1,4 +1,0 @@
-Norwood Transit package record 2026-06-26
-Decision: published
-Total riders: 121447
-Note: minor fare retry

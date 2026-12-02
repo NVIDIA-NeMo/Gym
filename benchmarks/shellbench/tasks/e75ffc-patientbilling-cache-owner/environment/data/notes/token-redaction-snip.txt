@@ -1,1 +1,0 @@
-Copy package names, task names, and non-secret cache keys only. Remove signed artifact URLs, runner IPs, and OIDC token hashes before sharing a diagnosis note.

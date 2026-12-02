@@ -1,5 +1,0 @@
-Ben left this status receipt near the printer.
-
-AP-260647 / RHP-73047 appears at queue position 47 in the June 29 partial export.
-Owner: Ben Walsh. Status: Pending medical review. Due date: 2026-07-12.
-Source note from Mona: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

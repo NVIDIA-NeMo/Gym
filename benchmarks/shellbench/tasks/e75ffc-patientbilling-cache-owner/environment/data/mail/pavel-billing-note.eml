@@ -1,7 +1,0 @@
-From: Pavel Patel <pavel.patel@rivertonhealth.example>
-To: Revenue Applications <rev-apps@rivertonhealth.example>
-Date: Mon, 29 Jun 2026 16:05:00 +0000
-Subject: Billing build note from Pavel
-Message-ID: <20260629.pavel.billing@rivertonhealth.example>
-
-Pavel verified the lockfile alias billing-ui points to charge-entry-ui.

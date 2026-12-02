@@ -1,7 +1,0 @@
-field_name,required,notes
-case_id,yes,packet item identifier
-decision,yes,plain-language handling decision
-evidence_refs,yes,semicolon-separated paths or local state names
-route_or_extract,yes,route value extract value or state marker used
-status,yes,item-level status after reconciliation
-local_action,yes,local action or no-effect action status

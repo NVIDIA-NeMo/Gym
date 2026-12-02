@@ -1,2 +1,0 @@
-Calendar handling note from Omar, saved Apr 12
-When my calendar has family pickup, school, dentist, or Fatima shift details, treat them as private scheduling constraints only. Use the work deadline if needed, but do not quote the household reason in staff materials or packet notes.

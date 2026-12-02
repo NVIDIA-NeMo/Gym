@@ -1,7 +1,0 @@
-From: Marina Vale <marina.vale@pixelpress.example>
-To: dev-platform@cedarandfinch.example
-Date: Thu, 25 Jun 2026 18:16:00 +0000
-Subject: PixelPress Image Optimizer 3.0.1 release note for Cedar & Finch
-Message-ID: <pixelpress-301-release@pixelpress.example>
-
-PixelPress Image Optimizer 3.0.1 is available. The biggest storefront-facing change is the default responsive filename mode: 3.0 uses responsive-prefix-v3 unless legacyHashNames: true is set. If a CDN alias, service worker, or HTML reader still requests legacy-name-first filenames, keep legacyHashNames: true during migration. The similarly named Pixel Presso Image Tools package is separate and not a Vite plugin.

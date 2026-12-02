@@ -1,1 +1,0 @@
-Chrome Web Store program policies snapshot: request only permissions needed for a single purpose. Use the narrowest host permissions that support the feature. Reviewer replies should avoid sensitive browsing contexts.

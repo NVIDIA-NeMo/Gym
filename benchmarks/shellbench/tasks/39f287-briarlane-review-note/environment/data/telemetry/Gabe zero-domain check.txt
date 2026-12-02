@@ -1,1 +1,0 @@
-Gabe checked the aggregate export and found zero events for training and vendor sandbox hosts.

@@ -1,7 +1,0 @@
-From: Mateo Singh <mateo.singh@cedarandfinch.example>
-To: platform-ops@cedarandfinch.example
-Date: Sat, 27 Jun 2026 10:01:00 -0400
-Subject: Do not paste request cookie samples into deploy notes
-Message-ID: <security-redaction-20260627@cedarandfinch.example>
-
-The CDN request bundle includes task-local cookie examples and shopper emails in a sidecar capture. Do not copy them into maintenance notes. Refer only to sanitized log filenames and status lines.

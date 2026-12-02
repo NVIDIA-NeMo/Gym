@@ -1,5 +1,0 @@
-Luis noted that the archive folder was closed for this row.
-
-AP-260644 / RHP-73044 appears at queue position 44 in the June 29 partial export.
-Owner: Maya Chen. Status: Pending medical review. Due date: 2026-07-09.
-Source note from Reed: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

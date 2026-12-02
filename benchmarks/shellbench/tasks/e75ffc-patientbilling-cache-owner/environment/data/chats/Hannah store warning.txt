@@ -1,1 +1,0 @@
-Hannah: pruning Nadia's local pnpm store may make her laptop reproduce CI, but it is not the recovery sequence for shared CI.

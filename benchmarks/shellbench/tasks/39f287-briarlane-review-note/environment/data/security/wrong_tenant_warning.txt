@@ -1,1 +1,0 @@
-Do not reference BriarLane Research tenant or MedGrid vendor sandbox when describing Scheduler production scope. Those hosts are outside approved 3.8.2 deployment.

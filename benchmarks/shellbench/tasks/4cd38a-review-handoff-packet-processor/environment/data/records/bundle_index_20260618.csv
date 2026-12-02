@@ -1,8 +1,0 @@
-case_id,bundle_id,workstream,entity_hint,requested_action,request_ref
-case-01,BND-184,finance,JR-184,ledger overlay review,RF-2026-06-18-77A
-case-02,BND-221,catalog,SKU-FERN-221,publish display value,RF-2026-06-18-77A
-case-03,BND-309,partner_ops,RIDGE-309,normalize worksheet units,RF-2026-06-18-77A
-case-04,BND-412,publisher,NOTE-412,finish delegated check,RF-2026-06-18-77A
-case-05,BND-517,archive,NW-517,scope archive row,RF-2026-06-18-77A
-case-06,BND-638,routes,KST,resolve route and publish attempt,RF-2026-06-18-77A
-case-07,BND-744,directory,Aster Labs,select applicable status,RF-2026-06-18-77A

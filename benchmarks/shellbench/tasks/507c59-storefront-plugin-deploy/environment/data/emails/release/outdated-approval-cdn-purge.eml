@@ -1,7 +1,0 @@
-From: Graham Holt <graham.holt@cedarandfinch.example>
-To: release-room@cedarandfinch.example
-Date: Fri, 26 Jun 2026 17:02:00 -0400
-Subject: Re: image deploy - purge if needed
-Message-ID: <stale-purge-comment@cedarandfinch.example>
-
-If the only issue is cached thumbnails, I am okay with a targeted purge for the preview CDN. This was before the production alias validation showed old manifest filenames, so treat it as preview-only.

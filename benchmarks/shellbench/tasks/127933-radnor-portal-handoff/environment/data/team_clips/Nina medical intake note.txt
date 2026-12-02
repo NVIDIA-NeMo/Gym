@@ -1,3 +1,0 @@
-Nina medical intake note
-Date: 2026-06-29
-Mentions using all 128 rows, but the note says this assumes the archive copy is current and has not been verified against today's export.

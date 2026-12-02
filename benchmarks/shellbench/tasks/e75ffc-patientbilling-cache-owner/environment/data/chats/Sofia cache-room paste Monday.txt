@@ -1,1 +1,0 @@
-Sofia 11:47: I see March dist restored inside June CI. Can we evict only b15e2a? Ilya 11:49: yes, plus the failed app object. No pool purge.

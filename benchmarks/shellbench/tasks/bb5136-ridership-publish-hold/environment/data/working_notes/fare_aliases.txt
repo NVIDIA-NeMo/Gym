@@ -1,1 +1,0 @@
-Media reconciliation in dashboard equals Pass adjustment in CSV. Use CSV term in text note.

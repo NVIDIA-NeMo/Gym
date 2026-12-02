@@ -1,4 +1,0 @@
-Northbridge Dental, account NBD-0199.
-Dental staff rosters, clinic billing screens, and Dental audit notes are handled by Nora Patel.
-Do not attach Dental materials to Northbridge Health archive requests.
-dental-compliance@northbridge-dental.example for Dental-only packets.

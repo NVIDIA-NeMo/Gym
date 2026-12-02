@@ -1,1 +1,0 @@
-Whiteboard: do not confuse source package with alias package. Trace the import path named in TypeScript.

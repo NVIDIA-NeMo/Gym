@@ -1,1 +1,0 @@
-Do not paste raw telemetry event rows into external replies. Host summary is enough; row exports include user pseudonyms and appointment route fragments.

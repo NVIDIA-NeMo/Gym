@@ -1,1 +1,0 @@
-Marta: stale dist and current source disagree; rebuild dependency before app.

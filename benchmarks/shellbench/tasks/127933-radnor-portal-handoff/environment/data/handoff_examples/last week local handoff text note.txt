@@ -1,3 +1,0 @@
-Radnor local handoff - June 22
-Usable rows: 128, because the CSV had a complete marker and Radnor maintenance was finished.
-This older note is a style example only; dates and row counts are not reusable for June 29.

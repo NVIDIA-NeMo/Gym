@@ -1,5 +1,0 @@
-row_id,entity,owner_group,effective_start,effective_end,scope,handling
-ex-441,notice-window,legal-ops,2026-06-01,2026-06-30,partner-notice,review-if-open
-ex-442,notice-window-ridge,legal-ops,2026-06-18,2026-06-24,partner-notice,include-in-recovery-packet
-ex-443,notice-window-ridge,regional-ops,2026-06-01,2026-06-20,regional-notice,archive-review
-ex-510,harbor-route,service-desk,2026-06-01,2026-07-01,route-alias,use-transaction-family

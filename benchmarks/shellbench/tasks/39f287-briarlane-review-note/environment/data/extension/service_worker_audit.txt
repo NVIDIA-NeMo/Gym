@@ -1,1 +1,0 @@
-2026-06-30 code search by Ishan Rao: service_worker.js imports storage only. No chrome.tabs calls remain after overlay branch merge.

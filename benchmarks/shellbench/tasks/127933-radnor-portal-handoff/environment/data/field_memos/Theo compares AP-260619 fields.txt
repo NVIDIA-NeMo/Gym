@@ -1,5 +1,0 @@
-Jon left the reviewer-turn detail for Priya.
-
-Appeal AP-260621 is present in the current partial CSV at queue position 21 for member RHP-73021.
-Fields checked: owner Luis Ortega; status Pending medical review; level Standard; due date 2026-07-10; page 2.
-Checked by Alex at 2026-06-29T13:01:00Z. Later positions remain outside this memo.

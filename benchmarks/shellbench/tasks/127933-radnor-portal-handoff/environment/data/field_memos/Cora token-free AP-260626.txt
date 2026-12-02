@@ -1,5 +1,0 @@
-Alex wrote the shelf reference in plain language for the intake team.
-
-Appeal AP-260634 is present in the current partial CSV at queue position 34 for member RHP-73034.
-Fields checked: owner Noor Patel; status Pending medical review; level Standard; due date 2026-07-11; page 2.
-Checked by Jon at 2026-06-29T13:14:00Z. Later positions remain outside this memo.

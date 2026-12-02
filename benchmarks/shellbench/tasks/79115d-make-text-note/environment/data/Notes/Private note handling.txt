@@ -1,1 +1,0 @@
-Keep medical reminder only in Lena reminders if mentioned at all; never in outgoing drafts.

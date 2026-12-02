@@ -1,5 +1,0 @@
-{
-  "source_import": "@riverton/money-input",
-  "not_source_import": "billing-ui",
-  "file": "apps/patient-billing-web/src/copay/RoundCurrencyField.tsx"
-}

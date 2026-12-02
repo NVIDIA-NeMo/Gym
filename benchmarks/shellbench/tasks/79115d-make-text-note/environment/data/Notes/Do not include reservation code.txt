@@ -1,1 +1,0 @@
-Amtrak reservation code is useful evidence but not needed in messages.

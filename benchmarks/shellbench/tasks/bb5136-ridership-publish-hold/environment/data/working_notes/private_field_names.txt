@@ -1,1 +1,0 @@
-Private badge fields seen this month: badge_id, operator_badge, operator_hash, run_card_token. Renaming does not change release status.

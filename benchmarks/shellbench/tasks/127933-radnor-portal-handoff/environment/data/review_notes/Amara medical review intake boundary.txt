@@ -1,2 +1,0 @@
-Amara medical review intake boundary
-Medical review can open cases for rows 1-81 from the current export. Rows 82-128 need a clean retry or manual review before intake.

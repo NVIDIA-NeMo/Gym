@@ -1,8 +1,0 @@
-{
-  "tabs_api_references": 0,
-  "host_patterns": [
-    "http://*/*",
-    "https://*/*"
-  ],
-  "finding": "manifest overbroad"
-}

@@ -1,3 +1,0 @@
-request,package,state,note
-DCR-811,@tanstack/react-query,deferred,not needed for RA-4458
-DCR-812,@riverton/money-input,reviewed,type change already in source

@@ -1,5 +1,0 @@
-order,works_today,risk_note
-evict exact two keys; rebuild @riverton/money-input; rebuild patient-billing-web...,yes,smallest approved path
-rebuild patient-billing-web only,no,restores stale money-input again
-delete all remote cache,no,release disruption
-fix peer warning first,no,unrelated warning

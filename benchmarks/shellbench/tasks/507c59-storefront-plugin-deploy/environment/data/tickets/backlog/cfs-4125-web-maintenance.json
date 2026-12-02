@@ -1,7 +1,0 @@
-{
-  "environment": "admin",
-  "key": "CFS-4125",
-  "note": "Background ticket with no current production storefront deploy authority.",
-  "status": "Closed",
-  "title": "Search facet trim"
-}

@@ -1,1 +1,0 @@
-Rina asked support not to page Patient Access for money-input unless charge-entry-ui fails too.

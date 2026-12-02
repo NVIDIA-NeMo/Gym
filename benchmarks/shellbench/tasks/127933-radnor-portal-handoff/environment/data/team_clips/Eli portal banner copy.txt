@@ -1,3 +1,0 @@
-Eli portal banner copy
-Date: 2026-06-29
-The saved portal queue counter reads 128 pending appeals; it does not provide every CSV handoff field.

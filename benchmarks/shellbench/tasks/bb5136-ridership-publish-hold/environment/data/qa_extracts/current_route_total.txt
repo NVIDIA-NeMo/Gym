@@ -1,1 +1,0 @@
-Accepted route total from route_exports/Norwood_Ridership_2026-06-29.csv is 127,842. The file has no operator_hash column.

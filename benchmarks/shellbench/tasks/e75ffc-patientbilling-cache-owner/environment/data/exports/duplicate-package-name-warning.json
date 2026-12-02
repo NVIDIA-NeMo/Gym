@@ -1,3 +1,0 @@
-{
-  "warning": "billing-ui string appears in old comments; it is an alias to charge-entry-ui, not money-input"
-}

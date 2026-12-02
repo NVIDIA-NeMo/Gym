@@ -1,7 +1,0 @@
-{
-  "actor": "Graham Holt",
-  "recordedAt": "2026-06-04T08:00:00Z",
-  "risk": "low",
-  "summary": "Routine system change export. No authority over storefront image plugin production rollback.",
-  "system": "catalog"
-}

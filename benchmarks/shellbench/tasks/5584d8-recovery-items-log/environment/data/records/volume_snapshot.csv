@@ -1,4 +1,0 @@
-case_id,connection_name,environment_label,owner_group,object_name,row_count,volume_unit,captured_at
-case-05,hb_sample_conn,sample,analytics-sample,sample_usage_june,1842,MiB,2026-06-21T18:20:14Z
-case-05,hb_prod_conn,production,analytics-core,sample_usage_june,981244,MiB,2026-06-21T18:20:14Z
-case-05,hb_sample_conn,sample,analytics-sample,sample_usage_june_rollup,31,days,2026-06-21T18:21:02Z

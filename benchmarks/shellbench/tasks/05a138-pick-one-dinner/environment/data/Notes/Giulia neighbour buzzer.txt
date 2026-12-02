@@ -1,1 +1,0 @@
-Giulia uses buzzer 14B and the lift sticks on the third floor when it rains.

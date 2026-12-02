@@ -1,1 +1,0 @@
-Developer Experience cache note, revised 2026-06-21. Exact object eviction can proceed with one DevEx approver. Namespace purge needs release manager and two DevEx leads. Notes must omit signed URLs and runner tokens.

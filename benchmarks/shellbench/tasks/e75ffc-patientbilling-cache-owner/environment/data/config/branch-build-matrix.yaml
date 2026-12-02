@@ -1,7 +1,0 @@
-feature/copay-rounding-ui:
-  package: patient-billing-web
-  runner: ubuntu-24.04
-  cache_pool: web-build-linux
-release/2026.03:
-  status: closed
-  reuse_for_current_decisions: false

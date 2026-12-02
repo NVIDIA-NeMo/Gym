@@ -1,7 +1,0 @@
-{
-  "actor": "Jon Bell",
-  "recordedAt": "2026-06-10T09:00:00Z",
-  "risk": "low",
-  "summary": "Routine system change export. No authority over storefront image plugin production rollback.",
-  "system": "search"
-}

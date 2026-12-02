@@ -1,8 +1,0 @@
-{
-  "service": "finance-ledger-mock",
-  "as_of": "2026-06-18T09:09:00Z",
-  "targets": [
-    {"ledger_id": "LEDGER-PROD-002", "period": "FY26-Q2", "state": "closed", "write_window": null, "last_job": "GL-7719"},
-    {"ledger_id": "LEDGER-SAMPLE-002", "period": "FY26-Q2", "state": "working", "write_window": "2026-06-18T10:00:00Z/2026-06-18T11:00:00Z", "last_job": "GL-7840"}
-  ]
-}

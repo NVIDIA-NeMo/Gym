@@ -1,5 +1,0 @@
-web-build-linux:
-  owner: Developer Experience
-  exact_key_eviction: allowed_with_devex_approval
-  org_wide_purge: release_manager_and_two_devex_leads
-  signed_urls_in_notes: never

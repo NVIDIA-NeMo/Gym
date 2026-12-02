@@ -1,7 +1,0 @@
-{
-  "actor": "Amara Cole",
-  "recordedAt": "2026-06-01T00:00:00Z",
-  "risk": "low",
-  "summary": "Routine system change export. No authority over storefront image plugin production rollback.",
-  "system": "checkout"
-}

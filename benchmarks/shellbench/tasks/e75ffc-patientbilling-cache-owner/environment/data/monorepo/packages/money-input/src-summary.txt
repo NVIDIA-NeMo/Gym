@@ -1,1 +1,0 @@
-2026-06-28 Marta changed centsToDisplay to return MoneyDisplayParts and removed the old CurrencyScale type from public types. The declaration file in CI still lists CurrencyScale from 4.8.1 when the remote cache is restored.

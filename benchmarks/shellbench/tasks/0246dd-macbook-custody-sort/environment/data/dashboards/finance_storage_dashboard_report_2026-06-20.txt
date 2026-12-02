@@ -1,1 +1,0 @@
-Finance Storage Dashboard export note. This dashboard groups folders by name only. The Finance folder may include personal household documents and is not an authority for transfer. Atlas Budget shows cloud copy time before the endpoint local save event.

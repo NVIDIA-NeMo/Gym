@@ -1,6 +1,0 @@
-directory_id,display_name,alias,owner_group,status,updated_at,join_key
-ACCT-KST-OLD,Kestrel Logistics,KST,retired-routes,inactive,2026-05-12T12:03:00Z,kestrel
-ACCT-KST-19,Kestrel West,KST,partner-routes,active,2026-06-17T16:11:00Z,kestrel
-AST-LABS,Aster Labs,Aster Labs,market-data,active,2026-06-17T10:02:12Z,aster
-ASTR-LGC,Aster Laboratory Archive,Aster Labs,archive-desk,closed,2026-06-18T07:40:00Z,aster
-NW-517,Northwind Legacy,Northwind,archive-desk,closed,2026-05-30T11:00:00Z,northwind

@@ -1,5 +1,0 @@
-Maya wrote current-only across the top of the paper copy.
-
-AP-260645 / RHP-73045 appears at queue position 45 in the June 29 partial export.
-Owner: Luis Ortega. Status: Waiting on records. Due date: 2026-07-10.
-Source note from Kira: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

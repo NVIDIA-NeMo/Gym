@@ -1,4 +1,0 @@
-train,depart,arrive_station,arrive_time,change_deadline,note
-Acela 2254,12:00 PM,Newark Penn Station (NWK),3:43 PM,12:05 PM,"reasonable switch only if actually available before noon"
-Northeast Regional 176,12:55 PM,Newark Penn Station (NWK),scheduled 3:06 PM,,active ticket
-Northeast Regional 178,1:35 PM,New York Penn Station (NYP),4:55 PM,,wrong station and too late

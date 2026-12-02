@@ -1,7 +1,0 @@
-From: Rina Feld <rina.feld@rivertonhealth.example>
-To: Nadia Cole <nadia.cole@rivertonhealth.example>
-Date: Mon, 29 Jun 2026 10:58:02 -0400
-Subject: billing-ui is ours, but money-input is not
-Message-ID: <20260629145802.rina.patientaccess@rivertonhealth.example>
-
-Patient Access still owns charge-entry-ui and the billing-ui alias. We do not own @riverton/money-input after the weekend move. Route that part to Revenue Applications.

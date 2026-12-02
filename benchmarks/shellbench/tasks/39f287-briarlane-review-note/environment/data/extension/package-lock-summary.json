@@ -1,6 +1,0 @@
-{
-  "candidate_version": "3.8.2",
-  "web_store_upload_manifest": "extension/manifest_mv3_scheduler.json",
-  "legacy_manifest": "extension/manifest_mv2_enterprise_hold.json",
-  "zip": "briar-scheduler-3.8.2-cws.zip"
-}

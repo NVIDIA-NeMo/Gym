@@ -1,5 +1,0 @@
-Ben compared this row with the header order in the workbook.
-
-AP-260643 / RHP-73043 appears at queue position 43 in the June 29 partial export.
-Owner: Ben Walsh. Status: Pending medical review. Due date: 2026-07-08.
-Source note from Aya: June 29 partial CSV before failed close marker. This receipt does not authorize filling any missing later range.

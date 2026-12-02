@@ -1,5 +1,0 @@
-diff --git a/overlay/appointment_overlay.js b/overlay/appointment_overlay.js
-+const ALLOWED_HOSTS = new Set(["schedule.briarlanehealth.com","northpoint-care.briarlanehealth.com","westlake-clinic.briarlanehealth.com"]);
-+if (ALLOWED_HOSTS.has(location.hostname)) mountAppointmentOverlay({mode:"clinic-embedded"});
-- chrome.tabs.query({active:true,currentWindow:true}, cb)
-+ // 3.8.2 overlay reads current document location and DOM only; no tab enumeration.

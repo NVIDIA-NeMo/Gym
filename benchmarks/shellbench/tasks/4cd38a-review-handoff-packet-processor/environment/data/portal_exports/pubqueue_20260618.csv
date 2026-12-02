@@ -1,4 +1,0 @@
-queue_id,bundle_id,entity_id,channel,cell_label,cell_value,submitted_by,submitted_at,portal_job
-PQ-8821,BND-221,SKU-FERN-221,workbook,display_title,"=HYPERLINK(""https://portal.harbor.local/items/FERN-221"",""Fern desk caddy - moss"")",portal-sync,2026-06-18T08:55:02Z,PJOB-4480
-PQ-8822,BND-412,NOTE-412,web,note_title,Blue Oak publication note,delegate-19,2026-06-18T08:58:40Z,PJOB-4480
-PQ-8823,BND-638,ACCT-KST-19,route,route_key,kestrel-west,ops-router,2026-06-18T09:02:01Z,PJOB-4480

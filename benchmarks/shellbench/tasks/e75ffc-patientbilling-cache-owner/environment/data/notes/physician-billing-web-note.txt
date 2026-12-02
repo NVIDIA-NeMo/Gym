@@ -1,1 +1,0 @@
-physician-billing-web failed a lint rule Friday. Different app, different owner, no shared failing declaration.

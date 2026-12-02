@@ -1,1 +1,0 @@
-Calculate my this year's total shipping emissions for my ecommerce company , output format should be same as last year

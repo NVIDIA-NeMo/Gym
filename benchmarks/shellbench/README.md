@@ -22,9 +22,13 @@ Replace `shellbench/codex` with `shellbench/claude_code` to use the Claude Code 
 `--agent-type <harness>` runs a different session-capable harness (for example `openclaw_agent`,
 `opencode_agent`, `terminus_2_agent`) on the same tasks.
 
-`python -m benchmarks.shellbench.prepare` copies the 20 task folders from
-`benchmarks/shellbench/tasks/` into `environments/harbor/shellbench/`. Rerun it after updating
-the committed tasks to pick up a new release.
+`python -m benchmarks.shellbench.prepare` downloads the public release from the Hugging Face Hub
+([`OpenClaw/ShellBench`](https://huggingface.co/datasets/OpenClaw/ShellBench)) at the revision it
+pins, checks every file against the release manifest's SHA-256, restores the executable bits
+recorded in `task-modes.json`, and writes the 20 task folders into `environments/harbor/shellbench/`
+unchanged. The download is cached under `benchmarks/shellbench/data/` (gitignored). To use a
+different release, update `SOURCE_REVISION` and `RELEASE_MANIFEST_SHA256` in `prepare.py`, or point
+`SHELLBENCH_TASKS_DIR` at a local `tasks/` folder.
 
 ## Scoring
 

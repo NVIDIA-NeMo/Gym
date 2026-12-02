@@ -1,7 +1,0 @@
-{
-  "environment": "admin",
-  "key": "CFS-4260",
-  "note": "Similar package name; not evidence for storefront deploy safety.",
-  "status": "Done",
-  "title": "Admin media cleanup with Pixel Presso"
-}

@@ -1,8 +1,0 @@
-Subject: Appointment change request
-
-Hi [Name],
-
-Could you move my appointment to [time] if it is still available? If not, [backup] would work. Please keep the existing appointment until you confirm the new time.
-
-Thanks,
-Daniel

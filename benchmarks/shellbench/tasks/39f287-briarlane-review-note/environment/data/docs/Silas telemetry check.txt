@@ -1,1 +1,0 @@
-Silas telemetry check removed private details from a draft so the reviewer reply stays technical.

@@ -1,7 +1,0 @@
-Cora's note avoids the copied portal URL.
-
-Appeal AP-260680 appears at queue position 80 for member RHP-73080; the visible owner is Maya Chen and the status reads Waiting on records.
-
-The due date in the current partial export is 2026-07-09. I am leaving the older same-name CSV out of this note because its batch is not today's partial batch.
-
-No browser address, token text, or page-history fragment belongs in the handoff. This note is only a row-level receipt.

@@ -1,5 +1,0 @@
-{
-  "lockfile": "pnpm-lock.yaml",
-  "patient_billing_dep": "link:../../packages/money-input",
-  "alias_billing_ui": "@riverton/charge-entry-ui@2.9.5"
-}

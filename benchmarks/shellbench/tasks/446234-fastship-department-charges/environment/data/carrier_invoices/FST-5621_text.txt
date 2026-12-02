@@ -1,9 +1,0 @@
-FST-5621 2026-06-01 due 2026-06-15
-FastShip invoice FST-5621 total printed as 524.50; total includes a subtotal row that the remittance note says is not payable.
-FS-MAY-1040 | freight | D101 | 140.00 | regular freight
-FS-MAY-1040 | fuel surcharge | D101 | 18.20 | 13 percent fuel
-FS-MAY-1040 | delay fee | D101 | 35.00 | late scan code DQ
-FS-MAY-1041 | freight | D220 | 210.00 | regular freight
-FS-MAY-1041 | fuel surcharge | D220 | 27.30 | 13 percent fuel
-FS-MAY-1041 | reweigh fee | D220 | 42.00 | no weight certificate attached
-SUBTOTAL-MAY-A | subtotal |  | 472.50 | section subtotal only

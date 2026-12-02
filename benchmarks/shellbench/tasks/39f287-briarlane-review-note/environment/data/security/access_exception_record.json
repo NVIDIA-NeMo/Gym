@@ -1,6 +1,0 @@
-{
-  "id": "SEC-7418",
-  "status": "conditional",
-  "condition": "three explicit BriarLane clinic domains only",
-  "denied": "wildcard host access"
-}

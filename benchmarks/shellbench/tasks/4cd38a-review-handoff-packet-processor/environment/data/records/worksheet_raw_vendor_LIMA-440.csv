@@ -1,4 +1,0 @@
-vendor_file,row_key,bundle_id,partner_id,measure_name,value,unit,captured_at,provenance_note
-LIMA-440.csv,17,BND-309,RIDGE-309,monthly recycled input,1.2,metric tons,2026-06-17T19:20:00Z,partner workbook
-LIMA-440.csv,18,BND-309,RIDGE-309,monthly recycled input,1200,kg,2026-06-18T08:15:00Z,portal preview
-LIMA-440.csv,19,BND-309,RIDGE-309,monthly recycled input,2645.55,lb,2026-05-31T23:59:00Z,old dashboard snapshot

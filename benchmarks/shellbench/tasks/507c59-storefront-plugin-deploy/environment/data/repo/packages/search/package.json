@@ -1,9 +1,0 @@
-{
-  "main": "src/index.ts",
-  "name": "@cedar-finch/search",
-  "private": true,
-  "scripts": {
-    "build": "tsc -p tsconfig.json"
-  },
-  "version": "0.0.0"
-}

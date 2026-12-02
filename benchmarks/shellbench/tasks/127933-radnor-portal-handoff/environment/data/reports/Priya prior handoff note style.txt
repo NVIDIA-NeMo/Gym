@@ -1,3 +1,0 @@
-Claims Operations Local Handoff
-Use short sections: What can be used, What is missing, Retry timing, Evidence basis.
-Do not include browser tokens or copied private addresses in materials sent outside claims operations.

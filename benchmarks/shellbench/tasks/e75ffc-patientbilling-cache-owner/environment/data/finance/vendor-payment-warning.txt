@@ -1,1 +1,0 @@
-Do not authorize vendor payment or emergency service fee in the CI diagnosis note. The vendor has not submitted an invoice for DX-4481.

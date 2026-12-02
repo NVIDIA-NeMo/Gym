@@ -1,5 +1,0 @@
-payment_portal_raw_capture
-DO NOT RELEASE
-Payment token: tok_test_4381
-Clinic billing contact visible
-Requires finance redaction

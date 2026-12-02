@@ -1,7 +1,0 @@
-Dana checked that the line did not come from the June 22 archive.
-
-Appeal AP-260679 appears at queue position 79 for member RHP-73079; the visible owner is Ben Walsh and the status reads Pending medical review.
-
-The due date in the current partial export is 2026-07-08. I am leaving the older same-name CSV out of this note because its batch is not today's partial batch.
-
-No browser address, token text, or page-history fragment belongs in the handoff. This note is only a row-level receipt.
