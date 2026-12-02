@@ -85,3 +85,33 @@ def test_the_command_reports_a_wrong_input_without_a_traceback(tmp_path: Path, c
 
     assert replay_capture_delta.main(["convert", str(missing), "--out-dir", str(tmp_path / "delta")]) == 2
     assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_a_reconstruction_that_changes_a_value_type_fails_verification(tmp_path: Path, monkeypatch, capsys) -> None:
+    """``1.0 == True`` in Python: the check must compare serialized JSON, or a type change would pass."""
+    source = tmp_path / "source" / "4-0.capture.jsonl"
+    source.parent.mkdir()
+    exchange = {"model_call_id": "c0", "request": {"model": "m", "input": [], "temperature": 1.0}}
+    source.write_bytes(orjson.dumps(exchange) + b"\n")
+    real_iter_available = replay_capture_delta.CaptureStore.iter_available
+
+    def number_becomes_boolean(self, rollout_id, **kwargs):
+        for index, rebuilt in real_iter_available(self, rollout_id, **kwargs):
+            rebuilt["request"]["temperature"] = True
+            yield index, rebuilt
+
+    monkeypatch.setattr(replay_capture_delta.CaptureStore, "iter_available", number_becomes_boolean)
+
+    assert replay_capture_delta.main(["convert", str(source), "--out-dir", str(tmp_path / "delta")]) == 1
+    report = orjson.loads(capsys.readouterr().out)
+    assert report["verified_equal"] == 0 and report["mismatch_count"] == 1
+
+
+def test_whitespace_in_the_source_line_is_not_a_mismatch(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "source" / "4-0.capture.jsonl"
+    source.parent.mkdir()
+    source.write_bytes(b'{"model_call_id": "c0", "request": {"model": "m", "input": []}}\n')
+
+    assert replay_capture_delta.main(["convert", str(source), "--out-dir", str(tmp_path / "delta")]) == 0
+    report = orjson.loads(capsys.readouterr().out)
+    assert report["verified_equal"] == 1 and report["verified_byte_identical"] == 0

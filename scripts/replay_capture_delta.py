@@ -16,8 +16,10 @@
 
 ``convert`` streams a ``<rollout_id>.capture.jsonl`` file one line at a time into a delta-format store under
 ``--out-dir`` (``<rollout_id>.capture.jsonl`` and ``blobs/<rollout_id>/``), then reads the delta capture back
-and checks that every rebuilt exchange equals its original line, byte for byte once serialized. The source is
-only read. It prints one JSON report: sizes, line counts, timings and the process's peak RSS after each phase.
+and checks that every rebuilt exchange serializes like its original line: the same JSON, value types and key
+order included. Only whitespace may differ; ``verified_byte_identical`` counts the lines that match byte for
+byte as stored, and the command fails on any other difference. The source is only read. It prints one JSON
+report: sizes, line counts, timings and the process's peak RSS after each phase.
 
 Run it on a large capture under a memory cap, in its own process, for example::
 
@@ -97,9 +99,11 @@ def convert(source: Path, out_dir: Path) -> dict[str, Any]:
                 if _parses_to_dict(original):
                     mismatches.append(index)
                 continue
-            if rebuilt == orjson.loads(original):
+            serialized = orjson.dumps(rebuilt)
+            # Compared serialized, not with ``==``, which equates ``1.0`` with ``true`` and ignores key order.
+            if serialized == orjson.dumps(orjson.loads(original)):
                 equal += 1
-                identical += orjson.dumps(rebuilt) == original
+                identical += serialized == original
             else:
                 mismatches.append(index)
     verify_s = time.monotonic() - started
