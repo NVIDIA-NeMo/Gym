@@ -33,6 +33,7 @@ from responses_api_agents.hermes_agent.runtime import (
     source_checkout,
     stage_source,
 )
+from responses_api_agents.hermes_agent.sandbox_runner import WORKER_EXIT_FILE
 
 
 LOG = logging.getLogger(__name__)
@@ -169,6 +170,9 @@ class HermesSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     # Failures the activation observed and carried on past; each request that waits for it reports them.
     observed_failures: list[NgFailureEvent] = field(default_factory=list)
+    # The signal that ended the Hermes worker before it wrote its output, as the worker's waiting parent recorded
+    # it; ``None`` without that record.
+    worker_signal: int | None = None
     # The task's own MCP servers and skills directory, as the borrowed sandbox's task context file declares them.
     task_context: dict[str, JsonValue] = field(default_factory=dict)
 
@@ -263,6 +267,20 @@ class HermesSandboxSession(AgentSessionState):
             return None
         return {"present": True, "absent": False}.get((probe.stdout or "").strip())
 
+    async def _recorded_worker_signal(self) -> int | None:
+        """The signal the worker's waiting parent recorded as the worker's end, or ``None``.
+
+        ``None`` covers every case without that evidence: no record, a record that could not be read, and a
+        record of a worker that exited with a code of its own.
+        """
+        try:
+            ended = await self.read_json(WORKER_EXIT_FILE)
+        except Exception:
+            LOG.info("No record of how the Hermes worker ended", exc_info=True)
+            return None
+        signal_number = ended.get("signal")
+        return signal_number if type(signal_number) is int and signal_number > 0 else None
+
     async def collect_artifacts(self) -> dict[str, JsonValue]:
         """Copy Hermes output before close removes files, including interrupted output.
 
@@ -276,6 +294,7 @@ class HermesSandboxSession(AgentSessionState):
         except Exception as error:
             exists = await self._output_exists()
             if exists is False:
+                self.worker_signal = await self._recorded_worker_signal()
                 logs = await self.session.read_output_log()
                 raise NothingCapturedError(f"Hermes sandbox runner exited without output: {logs}") from error
             if exists is None:

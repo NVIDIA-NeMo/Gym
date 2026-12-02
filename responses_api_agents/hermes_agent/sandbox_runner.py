@@ -21,6 +21,9 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+# Where the worker's waiting parent records how the worker ended, beside the worker's input and output.
+WORKER_EXIT_FILE = "worker_exit.json"
+
 _MODEL_API_KEY = "gym"
 _COMPRESSION_CONFIG_KEY = "compression"
 
@@ -213,6 +216,48 @@ def _run_worker(input_path: Path, output_path: Path) -> int:
     return 0
 
 
+def _wait_for_forked_worker(record_path: Path) -> int | None:
+    """Fork the worker and, in the parent, record how it ended. Returns ``None`` in the child, which is the worker.
+
+    The process that launched this one sees a worker a signal ended and a worker that exited with 128 plus that
+    signal's number as the same status. The parent sees the difference and writes it to ``record_path``:
+    ``{"signal": N}`` or ``{"exit_code": N}``. It forks before Hermes is loaded, so it stays small and an
+    out-of-memory kill takes the worker. It passes TERM, INT and HUP on to the worker and ends with the status a
+    shell reports for it. A parent that is killed too leaves no record.
+    """
+    relayed = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+    record_path.unlink(missing_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # A signal that arrives around the fork waits until the parent can pass it on.
+    signal.pthread_sigmask(signal.SIG_BLOCK, relayed)
+    worker = os.fork()
+    if worker == 0:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, relayed)
+        return None
+
+    def relay(signum: int, _frame: object) -> None:
+        try:
+            os.kill(worker, signum)
+        except ProcessLookupError:
+            pass
+
+    for signum in relayed:
+        signal.signal(signum, relay)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, relayed)
+    _, status = os.waitpid(worker, 0)
+    if os.WIFSIGNALED(status):
+        ended, code = {"signal": os.WTERMSIG(status)}, 128 + os.WTERMSIG(status)
+    else:
+        ended = {"exit_code": os.WEXITSTATUS(status)}
+        code = ended["exit_code"]
+    try:
+        _write_atomic(record_path, ended)
+    except OSError as error:
+        print(f"Could not record how the Hermes worker ended: {error}", file=sys.stderr)
+    return code
+
+
 def main() -> int:
     """Run the worker CLI with ``--host DIR`` and pipes on the host, or with input and output paths in the sandbox."""
     if len(sys.argv) != 3:
@@ -239,6 +284,9 @@ def main() -> int:
             result_pipe.write(json.dumps(result))
         return 0
     input_path, output_path = map(Path, sys.argv[-2:])
+    status = _wait_for_forked_worker(input_path.with_name(WORKER_EXIT_FILE))
+    if status is not None:
+        return status
     return _run_worker(input_path, output_path)
 
 

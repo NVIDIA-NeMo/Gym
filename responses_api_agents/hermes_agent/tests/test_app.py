@@ -708,12 +708,16 @@ class TestSanity:
         stop = [command for command in sandbox.commands if "touch" in command and "stop.request" in command]
         assert len(stop) == 1
 
-    def _session_without_output(self, monkeypatch, receipt: dict, *, output_file="absent", downloads=()):
+    def _session_without_output(
+        self, monkeypatch, receipt: dict, *, output_file="absent", downloads=(), worker_exit=None
+    ):
         """A sandbox session whose Hermes process ended as ``receipt`` says.
 
         ``output_file`` is what the sandbox answers when asked whether the output file is there (``present``,
         ``absent``, or anything else for no answer). ``downloads`` holds, per download of that file in order, the
-        error it raises or the output it returns; once used up, the file is not found.
+        error it raises or the output it returns; once used up, the file is not found. ``worker_exit`` is the
+        record the worker's waiting parent left of how the worker ended: its content, an error its download
+        raises, or ``None`` for no record.
         """
         pending = list(downloads)
 
@@ -726,6 +730,12 @@ class TestSanity:
                     Path(local_path).write_text(json.dumps({"cleanup_confirmed": True, "error": None, **receipt}))
                 elif remote_path.endswith("/output.log"):
                     Path(local_path).write_text("Killed\n")
+                elif remote_path.endswith("/worker_exit.json"):
+                    if worker_exit is None:
+                        raise FileNotFoundError(remote_path)
+                    if isinstance(worker_exit, BaseException):
+                        raise worker_exit
+                    Path(local_path).write_text(json.dumps(worker_exit))
                 else:
                     answer = pending.pop(0) if pending else FileNotFoundError(remote_path)
                     if isinstance(answer, BaseException):
@@ -753,7 +763,9 @@ class TestSanity:
         on the request's report that survives a replay and a policy that grades the run."""
         from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, agent_outcome_policy
 
-        hermes, request = self._session_without_output(monkeypatch, {"return_code": 137, "timed_out": False})
+        hermes, request = self._session_without_output(
+            monkeypatch, {"return_code": 137, "timed_out": False}, worker_exit={"signal": 9}
+        )
         body = NeMoGymResponseCreateParamsNonStreaming(input="fix bug")
 
         with RequestFailureLog.capture() as activation_log:
@@ -762,7 +774,7 @@ class TestSanity:
             replayed = await hermes.responses(request, body)
 
         assert response.status == replayed.status == "failed"
-        assert "killed before it wrote its output (exit 137)" in response.error.message
+        assert "killed before it wrote its output (signal 9)" in response.error.message
         assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_run_error"}
         # The shared default neither grades nor repeats a harness run that broke; a deployment chooses otherwise.
         assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) == "fail"
@@ -778,7 +790,7 @@ class TestSanity:
             "agent",
             "hermes.run",
         )
-        assert event.failure_reason == "Hermes was killed before it wrote its output (exit 137)"
+        assert event.failure_reason == "Hermes was killed before it wrote its output (signal 9)"
 
     async def test_a_process_stopped_at_its_deadline_before_its_output_reaches_the_outcome_policy(
         self, monkeypatch
@@ -806,13 +818,42 @@ class TestSanity:
         [invocation] = hermes._session_records["session"].state.observations.records
         assert (invocation.status, invocation.stop_reason) == ("incomplete", "wall_time")
 
-    @pytest.mark.parametrize("return_code", [1, 255])
+    @pytest.mark.parametrize(
+        "return_code, worker_exit",
+        [
+            (1, {"exit_code": 1}),
+            (255, {"exit_code": 255}),
+            (143, {"exit_code": 143}),
+            (137, {"exit_code": 137}),
+            (137, None),
+            (137, TimeoutError("download timed out")),
+            (137, {"signal": 15}),
+            (137, {"signal": "9"}),
+            (137, {"signal": True}),
+            (1, {"signal": 9}),
+        ],
+        ids=[
+            "exit-1",
+            "exit-255",
+            "exited-143-itself",
+            "exited-137-itself",
+            "no-record",
+            "record-not-read",
+            "record-of-another-signal",
+            "record-not-a-number",
+            "record-a-boolean",
+            "status-of-another-exit",
+        ],
+    )
     async def test_a_process_that_exited_on_its_own_before_its_output_stays_an_error(
-        self, monkeypatch, return_code
+        self, monkeypatch, return_code, worker_exit
     ) -> None:
-        # Not the deadline, and not the exit code a shell gives a process a signal ended (255 names no signal): the
-        # harness may never have started, so nothing is returned for grading.
-        hermes, request = self._session_without_output(monkeypatch, {"return_code": return_code, "timed_out": False})
+        """Not the deadline, and no record that a signal ended the worker which matches the exit status: the
+        harness may never have started, or left with that code itself, so nothing is returned for grading. A
+        status in the signal range is no evidence: a process that exits with 137 reports what a kill does."""
+        hermes, request = self._session_without_output(
+            monkeypatch, {"return_code": return_code, "timed_out": False}, worker_exit=worker_exit
+        )
 
         with RequestFailureLog.capture() as log:
             with pytest.raises(RuntimeError, match="Hermes sandbox runner exited without output"):

@@ -187,8 +187,6 @@ def _model_rejection_status(error: object) -> int | None:
 _DEADLINE_SLACK_SEC = 2.0
 # Marks the result of a Hermes process that was killed before it wrote its output; Hermes never writes this key.
 _KILLED_RESULT_KEY = "gym_process_killed"
-# Linux numbers its signals 1 to 64, and a shell reports a process one of them ended as 128 plus that number.
-_HIGHEST_SIGNAL = 64
 # The ``operation`` of the harness failure reported for a Hermes process that ended without its output.
 _RUN_OPERATION = "hermes.run"
 
@@ -512,16 +510,18 @@ class HermesAgentVerifyResponse(BaseVerifyResponse):
     )
 
 
-def _ended_without_output(session: SandboxSession[Any], error: BaseException) -> dict[str, Any] | None:
+def _ended_without_output(state: HermesSandboxSession, error: BaseException) -> dict[str, Any] | None:
     """The result of a Hermes process the supervisor saw end before it wrote its output, or ``None``.
 
     Only an output the sandbox confirmed absent counts: a transfer that failed says nothing about the file. Stopped
-    at its deadline, the process used its whole budget: a time-limit result with no transcript. Ended otherwise
-    with the exit code a shell gives a process a signal ended (128 plus a signal number), it ran and was killed.
-    Both are failed results whose cause the environment's outcome policy decides on. Any other exit without output
-    may be a harness that never started, and stays an error: a code such as 255 names no signal.
+    at its deadline, the process used its whole budget: a time-limit result with no transcript. Ended otherwise, it
+    ran and was killed only when the worker's waiting parent recorded the signal that ended it and the exit status
+    is the one a shell reports for that signal (128 plus its number). Both are failed results whose cause the
+    environment's outcome policy decides on. Any other exit without output may be a harness that never started,
+    and stays an error: the exit status alone does not say, because a process that exits with 137 of its own
+    accord and one that SIGKILL ended report the same status.
     """
-    cleanup, capture_error = session.cleanup, session.capture_error
+    cleanup, capture_error = state.session.cleanup, state.session.capture_error
     if not isinstance(capture_error, NothingCapturedError):
         return None
     if error is not capture_error and error.__cause__ is not capture_error:
@@ -536,14 +536,14 @@ def _ended_without_output(session: SandboxSession[Any], error: BaseException) ->
             "stop_reason": "wall_time",
             "error": "Hermes reached its time limit before it wrote its output",
         }
-    code = cleanup["return_code"]
-    if isinstance(code, int) and 128 < code <= 128 + _HIGHEST_SIGNAL:
+    killed_by = state.worker_signal
+    if killed_by is not None and cleanup["return_code"] == 128 + killed_by:
         return {
             "messages": [],
             "completed": False,
             "failed": True,
             _KILLED_RESULT_KEY: True,
-            "error": f"Hermes was killed before it wrote its output (exit {code})",
+            "error": f"Hermes was killed before it wrote its output (signal {killed_by})",
         }
     return None
 
@@ -1044,7 +1044,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             output = artifacts
         except Exception as error:
             # A Hermes process that ran and ended without its output is returned with its cause, not raised.
-            ended = _ended_without_output(state.session, error)
+            ended = _ended_without_output(state, error)
             if ended is None:
                 raise
             LOG.warning("Hermes session %s ended without output: %s", agent_session_id, error)
