@@ -6,10 +6,28 @@ integration_profile: custom-gym-verifier
 domain: other
 description: GOT-10k val single-object tracking (180 sequences). The model sees the first frame with
   the target box and frames sampled at 1 fps, and returns one box per frame on a 0-1000 grid, scored by IoU.
-modality: text, image
+modality:
+- text
+- image
 licensing: CC-BY-NC-SA-4.0
 authors:
 - Pulkit Khandelwal
+maintainers:
+- pulkitkumar95
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- general
+primary_metric: visible_gt_AO
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0

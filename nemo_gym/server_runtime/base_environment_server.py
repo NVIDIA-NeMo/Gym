@@ -10,7 +10,7 @@ import logging
 import re
 import shlex
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -58,6 +58,7 @@ from nemo_gym.server_runtime.attempt_sandbox import (
     AttemptSandboxConfig,
     SandboxGroupSpec,
     VerifierMode,
+    VerifierSandboxConfig,
     verifier_group_key,
 )
 from nemo_gym.server_runtime.base_server import SimpleServer
@@ -98,7 +99,9 @@ CleanupCallback = Callable[[], Awaitable[None]]
 _LABEL_LIMIT = 63
 # The owned sandbox block of a server whose base class starts attempt sandboxes: its sandbox_config, started on its
 # sandbox_provider. Such a server lists it in owned_sandbox_blocks and sets lends_sandboxes.
-ATTEMPT_SANDBOX_BLOCKS: Mapping[str, str] = MappingProxyType({"sandbox_config": "sandbox_provider"})
+ATTEMPT_SANDBOX_BLOCKS: Mapping[str, str] = MappingProxyType(
+    {"sandbox_config": "sandbox_provider", "verifier_sandbox": "verifier_sandbox.provider"}
+)
 
 
 class BaseEnvironmentServerConfig(BaseRunServerInstanceConfig):
@@ -124,28 +127,34 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
     """Configure an Environment Server whose base class starts, lends and stops each attempt's sandbox group.
 
     ``sandbox_provider`` names a top-level sandbox provider block and ``sandbox_config`` the group's settings; set both
-    or neither. They say how a group starts, not whether: where the agent and the verifier run is fixed per task. The
-    agent borrows a group started at seed when the task has tools or sidecars or the agent cannot run its loop without
-    a sandbox; ``/verify`` runs where the Resources Server's seed declares (``VerifierMode``). Each group starts from
-    ``sandbox_config`` with what the Resources Server declares (``SandboxGroupSpec``) over it, and stops once nothing
+    or neither. Together they start a group at seed for the agent on every attempt. For a checked model-only
+    agent, ``verifier_sandbox`` starts just the separate verifier's group at verification.
+    The Resources Server's seed declares where verification runs (``VerifierMode``). Each group starts from
+    ``sandbox_config`` with the Resources Server's overrides (``SandboxGroupSpec``), and stops once nothing
     borrows it. Unset, the server starts no sandbox, as before, and refuses a Resources Server whose declaration needs
-    one. ``ttl_s`` must exceed ``default_episode_timeout_seconds`` plus ``cleanup_timeout_seconds``.
+    one. Size ``ttl_s`` to cover the episode, cleanup and any checkpoint pauses.
     """
 
     sandbox_provider: str | None = None
     sandbox_config: AttemptSandboxConfig | None = None
+    verifier_sandbox: VerifierSandboxConfig | None = None
 
     @model_validator(mode="after")
     def _sandbox_provider_and_config_together(self) -> Self:
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
             raise ValueError("set sandbox_provider and sandbox_config together, or neither")
-        if self.sandbox_config is not None and self.default_episode_timeout_seconds is not None:
-            # The provider must not reclaim a sandbox while its episode, or the episode's cleanup, still uses it.
+        if self.verifier_sandbox is not None and self.sandbox_config is not None:
+            raise ValueError("choose either the agent's sandbox_config or a verifier_sandbox")
+        config = self.sandbox_config or self.verifier_sandbox
+        if config is not None and self.default_episode_timeout_seconds is not None:
+            # The configured timeouts give a lower bound. A checkpoint pauses the episode deadline while a
+            # provider that enforces the lifetime keeps counting.
             lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
-            if self.sandbox_config.ttl_s <= lifetime:
+            if config.ttl_s <= lifetime:
+                block = "sandbox_config" if self.sandbox_config is not None else "verifier_sandbox"
                 raise ValueError(
-                    f"sandbox_config.ttl_s ({self.sandbox_config.ttl_s}) must exceed default_episode_timeout_seconds "
-                    f"plus cleanup_timeout_seconds ({lifetime})"
+                    f"{block}.ttl_s ({config.ttl_s}) must exceed default_episode_timeout_seconds "
+                    f"plus cleanup_timeout_seconds ({lifetime}), with additional time for checkpoint pauses"
                 )
         return self
 
@@ -487,7 +496,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                                 request.episode_id,
                                 request.task.model_dump(mode="json"),
                                 deadline,
-                                restart=self.checkpoint_mode == "restart_only",
+                                restart=self.checkpoint_mode_in_effect() == "restart_only",
                             )
                             begun = True
                         response = await self.run(request, cleanup)
@@ -568,7 +577,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         settings = checkpoint_settings(getattr(self.server_client, "global_config_dict", None))
         if settings is None:
             return
-        self._checkpoint = EnvironmentParticipant(mode=self.checkpoint_mode)
+        mode = self.checkpoint_mode_in_effect()
+        if mode not in _ENVIRONMENT_CHECKPOINT_MODES:
+            raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
+        self._checkpoint = EnvironmentParticipant(mode=mode)
         install_server_participant(
             app,
             self._checkpoint,
@@ -630,6 +642,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         for episode_id in sorted(unconfirmed, key=lambda episode_id: episode_id.capture_key):
             LOGGER.error(f"Episode cleanup unconfirmed at shutdown: episode_id={episode_id.capture_key}")
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        """How this instance's episodes take part in checkpoints; the class's ``checkpoint_mode`` unless an override
+        knows better, such as a protocol whose configuration runs steps between which it records no boundary."""
+        return self.checkpoint_mode
 
     @abstractmethod
     async def run(self, request: EpisodeRequestT, cleanup: CleanupContext) -> EpisodeResponseT:
@@ -730,9 +747,22 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
 
     @property
     def starts_attempt_sandboxes(self) -> bool:
-        """Whether this server starts attempt sandbox groups: its config sets ``sandbox_provider``."""
+        """Whether this server owns an agent or verifier sandbox group for the attempt."""
         settings = self._attempt_sandbox_settings()
-        return settings is not None and settings.sandbox_config is not None
+        return settings is not None and (settings.sandbox_config is not None or settings.verifier_sandbox is not None)
+
+    @property
+    def _primary_sandbox_provider_field(self) -> str:
+        settings = self._attempt_sandbox_settings()
+        if settings is not None and settings.verifier_sandbox is not None:
+            return "verifier_sandbox.provider"
+        return super()._primary_sandbox_provider_field
+
+    def check_verifier_only_agent(self, request: EpisodeRequestT) -> None:
+        """Refuse verifier-only placement unless this protocol verifies the agent is model-only."""
+        raise self._attempt_sandbox_refusal(
+            f"{type(self).__name__} cannot verify a model-only agent for verifier_sandbox"
+        )
 
     def check_sandbox_provider(self) -> None:
         """Refuse at startup what the server's sandbox providers cannot do (``SimpleServer.check_sandbox_provider``).
@@ -746,11 +776,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             ValueError: Naming the first need the configuration or the provider cannot meet.
         """
         starts = self.starts_attempt_sandboxes
-        if starts and (
-            not ATTEMPT_SANDBOX_BLOCKS.items() <= dict(self.owned_sandbox_blocks).items() or not self.lends_sandboxes
-        ):
+        provider_field = self._primary_sandbox_provider_field
+        block = "sandbox_config" if provider_field == "sandbox_provider" else "verifier_sandbox"
+        if starts and (self.owned_sandbox_blocks.get(block) != provider_field or not self.lends_sandboxes):
             raise ValueError(
-                f"{type(self).__name__} starts attempt sandboxes from sandbox_config, so it sets "
+                f"{type(self).__name__} starts attempt sandboxes from {block}, so it sets "
                 "lends_sandboxes = True and lists ATTEMPT_SANDBOX_BLOCKS in owned_sandbox_blocks"
             )
         super().check_sandbox_provider()
@@ -764,24 +794,18 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
-        task_tools: Sequence[str] = (),
-        agent_runs_loop_without_sandbox: bool = False,
         resources_server: str = "the Resources Server",
     ) -> AttemptSandbox | None:
         """Decide at seed, from the Resources seed reply, which sandbox groups this server starts for the attempt.
 
         ``key`` names the agent's group in ``self.sandboxes`` and must be unique to the attempt. ``lent`` is a sandbox
         the Resources seed lent itself: without ``sandbox_provider`` it is lent on and this server starts none; with
-        it, the attempt fails, since one attempt has one sandbox owner. ``group`` and ``verifier_mode`` are what the
-        seed declared, and ``task_tools`` names the tools the task declares or the episode grants. The agent borrows a
-        group started at seed when the task has tools or sidecars, or when it cannot run its loop without a sandbox
-        (``agent_runs_loop_without_sandbox``, from the agent's capabilities). ``/verify`` runs where ``verifier_mode``
-        says. Returns ``None`` when this server starts no group. Without ``sandbox_provider`` the agent keeps running
-        where it ran before, and only a declaration that needs a group is refused.
+        it, the attempt fails because the Environment Server owns the sandbox. An agent sandbox starts at seed.
+        A verifier-only pairing requires a separate group, started just before grading. ``group`` describes its contents and ``verifier_mode`` selects where verification
+        runs. Without a configured provider this server starts no group and refuses declarations that require one.
 
         Raises:
-            NgFailureEvent: A terminal seed failure, which no retry changes: a declaration that needs a group
-                without a ``sandbox_provider`` to start it, ``shared`` with no agent group to share, a separate
+            NgFailureEvent: A terminal seed failure for a declaration without a configured provider, a separate
                 verifier on a provider that cannot apply ``no_network``, a group without an image or a working
                 directory, sidecars on a provider that cannot start them, a sidecar that serves tools on a server that
                 does not grant them (``grants_tool_sidecars``), or a Resources Server that lends a sandbox although
@@ -790,16 +814,21 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         settings = self._attempt_sandbox_settings()
         if settings is None:
             raise TypeError(f"{type(self).__name__} has no AttemptSandboxEnvironmentServerConfig")
-        if lent is not None:
-            if settings.sandbox_config is not None:
-                # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
-                raise self._attempt_sandbox_refusal(
-                    f"Resources Server {resources_server} lent a sandbox, but Environment Server {self.config.name!r} "
-                    "starts the attempt's sandbox itself (sandbox_provider is set); a Resources Server only borrows "
-                    "the sandbox the Environment Server lends"
-                )
-            return None
-        config = settings.sandbox_config
+        config = settings.sandbox_config or settings.verifier_sandbox
+        if settings.verifier_sandbox is not None and (
+            verifier_mode != "separate" or lent is not None or (group and (group.sidecars or group.prepare))
+        ):
+            raise self._attempt_sandbox_refusal(
+                "verifier_sandbox requires verifier_mode 'separate' and a seed with no agent sandbox, "
+                "task preparation or sidecars"
+            )
+        if lent is not None and config is not None:
+            # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
+            raise self._attempt_sandbox_refusal(
+                f"Resources Server {resources_server} lent a sandbox, but Environment Server {self.config.name!r} "
+                "starts the attempt's sandbox itself (sandbox_provider is set); a Resources Server only borrows "
+                "the sandbox the Environment Server lends"
+            )
         if config is None:
             needs = [
                 *(["a sandbox group"] if group is not None else []),
@@ -812,14 +841,6 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 )
             return None
         declared = group or SandboxGroupSpec()
-        lend_to_agent = bool(task_tools or declared.sidecars) or not agent_runs_loop_without_sandbox
-        if verifier_mode == "shared" and not lend_to_agent:
-            raise self._attempt_sandbox_refusal(
-                f"{resources_server} declares verifier_mode 'shared', but the agent borrows no group to share: the "
-                "task has no tools and the agent runs its loop without a sandbox; declare 'separate' instead"
-            )
-        if not lend_to_agent and verifier_mode == "none":
-            return None
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
         if image is None or workdir is None:
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
@@ -835,29 +856,27 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     f"{resources_server} declares verifier_mode 'separate', whose group starts with no_network, but "
                     f"{error}"
                 ) from error
-        if lend_to_agent:
-            if declared.sidecars and not isinstance(self.sandboxes.provider, SupportsSandboxSidecars):
+        if declared.sidecars and not isinstance(self.sandboxes.provider, SupportsSandboxSidecars):
+            raise self._attempt_sandbox_refusal(
+                "the seed's sandbox_group declares sidecars, which provider "
+                f"{type(self.sandboxes.provider).__name__} of {settings.sandbox_provider!r} cannot start"
+            )
+        for sidecar in declared.sidecars:
+            try:
+                check_network_rule(self.sandboxes.provider, sidecar.network)
+            except ValueError as error:
                 raise self._attempt_sandbox_refusal(
-                    "the seed's sandbox_group declares sidecars, which provider "
-                    f"{type(self.sandboxes.provider).__name__} of {settings.sandbox_provider!r} cannot start"
-                )
-            for sidecar in declared.sidecars:
-                try:
-                    check_network_rule(self.sandboxes.provider, sidecar.network)
-                except ValueError as error:
-                    raise self._attempt_sandbox_refusal(
-                        f"sidecar {sidecar.name!r} reaches only its own hosts, but {error}"
-                    ) from error
-            serving = [sidecar.name for sidecar in declared.sidecars if sidecar.tools_port is not None]
-            if serving and not self.grants_tool_sidecars:
-                raise self._attempt_sandbox_refusal(
-                    f"sidecars {serving} serve tools on a tools_port, but {type(self).__name__} does not grant a "
-                    "sidecar's tools to the agent (grants_tool_sidecars), so the verifier would grade an untouched "
-                    "state"
-                )
+                    f"sidecar {sidecar.name!r} reaches only its own hosts, but {error}"
+                ) from error
+        serving = [sidecar.name for sidecar in declared.sidecars if sidecar.tools_port is not None]
+        if serving and not self.grants_tool_sidecars:
+            raise self._attempt_sandbox_refusal(
+                f"sidecars {serving} serve tools on a tools_port, but {type(self).__name__} does not grant a "
+                "sidecar's tools to the agent (grants_tool_sidecars), so the verifier would grade an untouched "
+                "state"
+            )
         return AttemptSandbox(
             key=key,
-            lend_to_agent=lend_to_agent,
             verifier_mode=verifier_mode,
             group=group,
             image=image,
@@ -872,32 +891,37 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
-        task_tools: Sequence[str] = (),
-        agent_runs_loop_without_sandbox: bool = False,
         resources_server: str = "the Resources Server",
         prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
     ) -> tuple[AttemptSandbox | None, SandboxAccess | None]:
         """Plan the attempt's sandbox groups at seed (``plan_attempt_sandbox``) and start the agent's.
 
-        Returns the plan, which the episode keeps for ``verifier_sandbox_access``, and the access the agent is lent,
-        or ``None`` for an agent lent none. No checkpoint can rebuild a group, and the declaration may carry files and
-        environment variables, so an episode with a plan becomes a restart before any group starts: no checkpoint
-        exports it, and after a crash it starts over from its input. Register ``stop_attempt_sandbox`` with the plan's
-        key in the episode's cleanup first.
+        Returns the plan, which the episode keeps for ``verifier_sandbox_access``, and the access this server lends.
+        Without a plan both are ``None``. The caller can still forward a Resources-owned sandbox.
+        This server deliberately marks episodes with a plan for restart before it starts the group. After a crash
+        they replay from input with a fresh group. Register ``stop_attempt_sandbox`` with the plan's key
+        in episode cleanup first.
+
+        SWE Resources Servers using ``CheckpointedSandboxSessionResourcesServer`` can export their task sandbox
+        through ``OwnedSandboxes`` and fork it on restore. Moving such a task to an Environment Server group gives
+        up that continuation until this lifecycle exports and restores its groups. A fork restores the main sandbox
+        with the saved spec's environment and starts each sidecar afresh from its image.
         """
         attempt = self.plan_attempt_sandbox(
             key=key,
             lent=lent,
             group=group,
             verifier_mode=verifier_mode,
-            task_tools=task_tools,
-            agent_runs_loop_without_sandbox=agent_runs_loop_without_sandbox,
             resources_server=resources_server,
         )
         if attempt is None:
             return None, None
+        settings = self._attempt_sandbox_settings()
+        verifier_only = settings is not None and settings.verifier_sandbox is not None
+        if verifier_only:
+            self.check_verifier_only_agent(request)
         await self.checkpoint_restart(request)
-        if not attempt.lend_to_agent:
+        if verifier_only:
             return attempt, None
         return attempt, await self.start_attempt_sandbox(request, attempt, stage="seed", prepare=prepare)
 
@@ -905,13 +929,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         self,
         request: EpisodeRequestT,
         attempt: AttemptSandbox | None,
-        *,
-        prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
         **evidence: Any,
     ) -> SandboxAccess | None:
         """The access ``/verify`` is lent once the agent has closed, or ``None`` for a verifier lent none.
 
-        ``shared`` lends the group the agent borrowed. ``separate`` first stops the agent's group, if any, then starts
+        ``shared`` lends the group the agent borrowed. ``separate`` releases the agent's group, then starts
         a fresh group for the verifier alone, with ``no_network``, and lends that: the verifier gets the response, not
         the agent's files. ``none`` lends nothing and releases the agent's group before ``/verify`` runs. Release the
         groups once ``/verify`` has replied (``release_attempt_sandbox``). A group that cannot start or be described
@@ -921,13 +943,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             return None
         if attempt.verifier_mode == "shared":
             return await self.attempt_sandbox_access(attempt, stage="verification", **evidence)
-        if attempt.lend_to_agent:
-            await self.release_attempt_sandbox(attempt.key)
+        await self.release_attempt_sandbox(attempt.key)
         if attempt.verifier_mode == "none":
             return None
-        return await self.start_attempt_sandbox(
-            request, attempt, stage="verification", for_verifier=True, prepare=prepare, **evidence
-        )
+        return await self.start_attempt_sandbox(request, attempt, stage="verification", for_verifier=True, **evidence)
 
     async def start_attempt_sandbox(
         self,
@@ -943,8 +962,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         return the operate-scope access a borrower takes it with.
 
         The agent's group is ``attempt.key``; with ``for_verifier``, a separate verifier's group is
-        ``attempt.verifier_key``, starts with ``no_network`` and without the declared sidecars, and is prepared only
-        when it is the attempt's first group.
+        ``attempt.verifier_key``. It uses ``no_network`` and the declared files and environment, without the sidecars.
 
         The group starts from ``sandbox_config`` with the declared image, working directory, environment variables,
         files and sidecars over it. Each sidecar starts with its own rule (``SandboxGroupSidecar.network``), never the
@@ -957,9 +975,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         Server's error is.
         """
         settings = self._attempt_sandbox_settings()
-        assert settings is not None and settings.sandbox_config is not None  # plan_attempt_sandbox returned a plan
+        assert settings is not None
+        config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
+        assert config is not None  # The plan has a configuration for the group being started.
         group = attempt.group or SandboxGroupSpec()
-        config = settings.sandbox_config
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -997,8 +1016,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             access = await self.sandboxes.access(key, workdir=attempt.workdir)
         except Exception as error:
             raise dependency_failure(error, stage=stage, terminal=False, name_error_type=True, **evidence) from error
-        # The task is prepared once, in the attempt's first group.
-        if prepare is not None and group.prepare and not (for_verifier and attempt.lend_to_agent):
+        if prepare is not None and group.prepare and not for_verifier:
             try:
                 await prepare(access)
             except Exception as error:
@@ -1026,7 +1044,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         group's stop is tried even when the other's fails: a separate verifier's group starts after a failed stop of
         the agent's, and must not outlive it.
         """
-        owned = self._owned_sandboxes.get("sandbox_provider")
+        owned = self._owned_sandboxes.get(self._primary_sandbox_provider_field)
         if owned is not None:
             try:
                 await owned.stop(verifier_group_key(key))
