@@ -280,6 +280,51 @@ async def test_compose_specs_startup_metadata_sidecar_operations(tmp_path, monke
     assert env.closed and env.resources[-1]["compose_project"] == "project"
 
 
+async def test_every_compose_service_of_a_public_task_keeps_its_internet(tmp_path, monkeypatch):
+    env, _, _, create = make_environment(tmp_path, monkeypatch, compose=True)
+    assert env.settings.network_mode == "public"
+    await env.start()
+    specs = create.call_args.kwargs["service_specs"]
+    assert set(specs) == {"main", "db"}
+    # Not only main: on an enforcing deployment a service left on the deny default could not reach its peers.
+    assert {name: spec.provider_options.get("network_policy") for name, spec in specs.items()} == {
+        "main": PUBLIC_NETWORK,
+        "db": PUBLIC_NETWORK,
+    }
+    await env.stop()
+
+
+@pytest.mark.parametrize(
+    ("config", "task_config", "policies"),
+    [
+        # A None policy is unset, as the providers read it: the public task still gets its allow policy.
+        ({"sandbox_provider_options": {"network_policy": None}}, {}, {"main": PUBLIC_NETWORK, "db": PUBLIC_NETWORK}),
+        # The deployment's own restriction wins for every service.
+        (
+            {
+                "sandbox_provider": {
+                    "opensandbox": {
+                        "connection": {"domain": "example.invalid"},
+                        "create": {"network_rule": "no_network"},
+                    }
+                }
+            },
+            {},
+            {"main": None, "db": None},
+        ),
+    ],
+    ids=["null-policy", "deployment-restriction"],
+)
+async def test_compose_services_follow_the_task_and_the_deployment(
+    tmp_path, monkeypatch, config, task_config, policies
+):
+    env, _, _, create = make_environment(tmp_path, monkeypatch, compose=True, config=config, task_config=task_config)
+    await env.start()
+    specs = create.call_args.kwargs["service_specs"]
+    assert {name: spec.provider_options.get("network_policy") for name, spec in specs.items()} == policies
+    await env.stop()
+
+
 @pytest.mark.parametrize(
     "task_name,service,user,extension",
     [

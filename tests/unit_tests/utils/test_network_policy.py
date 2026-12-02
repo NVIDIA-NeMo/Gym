@@ -79,3 +79,10 @@ def test_a_public_task_gets_an_allow_policy_where_the_provider_denies_by_default
 )
 def test_a_public_task_does_not_override_the_egress_a_provider_block_chooses(provider_config, options):
     assert public_network_options(provider_config, options) == options
+
+
+def test_a_policy_that_is_none_counts_as_unset_and_an_empty_one_as_a_policy():
+    # Both providers read a None policy as none given, so the task still needs its allow policy.
+    assert public_network_options({"opensandbox": {}}, {"network_policy": None}) == {"network_policy": ALLOW_ALL}
+    assert public_network_options({"opensandbox": {}}, {}) == {"network_policy": ALLOW_ALL}
+    assert public_network_options({"opensandbox": {}}, {"network_policy": {}}) == {"network_policy": {}}

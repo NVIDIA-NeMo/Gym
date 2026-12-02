@@ -5890,6 +5890,37 @@ class TestVerifierNetwork:
         verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
         assert "network_policy" not in verifier.provider_options
 
+    @pytest.mark.parametrize(
+        ("provider", "policy"),
+        [
+            ({"opensandbox": {}}, PUBLIC_NETWORK),
+            ({"e2b": {}}, PUBLIC_NETWORK),
+            ({"opensandbox": {"create": {"network_rule": "no_network"}}}, None),
+            ({"e2b": {"create": {"allow_internet_access": False}}}, None),
+        ],
+    )
+    def test_a_compose_sidecar_of_a_public_task_keeps_its_internet_unless_the_deployment_restricts_it(
+        self, tmp_path, monkeypatch, provider, policy
+    ):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
+        )
+        main = server._sandbox_spec(task, "/app")
+        sidecar = server._sidecar_spec(task, main, {"image": "org/db:1"})
+        # The sidecar's policy is its own, built for its block: it is not main's options copied over.
+        assert sidecar.provider_options.get("network_policy") == policy == main.provider_options.get("network_policy")
+
+    def test_a_null_configured_policy_is_unset_for_a_public_phase(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
+        server.config.sandbox_provider_options = {"network_policy": None}
+        main = server._sandbox_spec(task, "/app")
+        assert main.provider_options["network_policy"] == PUBLIC_NETWORK
+        assert (
+            server._sidecar_spec(task, main, {"image": "org/db:1"}).provider_options["network_policy"]
+            == PUBLIC_NETWORK
+        )
+
     def test_a_public_phase_adds_no_policy_where_the_provider_leaves_egress_open(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
         monkeypatch.setattr(

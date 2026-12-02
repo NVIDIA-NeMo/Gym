@@ -95,7 +95,8 @@ def public_network_options(provider_config: Mapping[str, Any], provider_options:
     Where the provider ``provider_config`` names (a resolved block, ``{name: settings}``) would apply its default
     rule, ``model_only``, an allow-by-default ``network_policy`` is added, so the task keeps the internet it declares.
 
-    The options are unchanged when they already carry a policy, when the provider has no such default, and whenever
+    The options are unchanged when they already carry a policy (one that is ``None`` is unset, as the providers read
+    it; an empty one is a policy), when the provider has no such default, and whenever
     the provider block makes its own choice of egress, which a task does not override: a ``create.network_rule``
     other than ``model_only`` (``inherit`` already leaves egress open and may accept no policy at all; ``no_network``
     and ``hosts_only`` are the operator's restriction), a ``create.allow_internet_access`` that is set, either way,
@@ -107,7 +108,7 @@ def public_network_options(provider_config: Mapping[str, Any], provider_options:
     create = (settings.get("create") if isinstance(settings, Mapping) else None) or {}
     if (
         name not in _DEFAULT_DENY_PROVIDERS
-        or "network_policy" in options
+        or options.get("network_policy") is not None
         or create.get("network_rule", "model_only") != "model_only"
         or create.get("allow_internet_access") is not None
         or create.get("network")
