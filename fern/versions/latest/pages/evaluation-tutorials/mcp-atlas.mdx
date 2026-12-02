@@ -154,6 +154,39 @@ server sets no per-task wall-clock deadline. The bridge default gives a response
 sandbox TTL do not reproduce the upstream task deadline. Real program deadlines still need runtime
 qualification before scores are accepted.
 
+## Run other harnesses
+
+`benchmarks/mcp_atlas/` has a preset for each of OpenCode, OpenClaw, Hermes, Pi and Codex. A preset runs this
+benchmark's resources server, backend, judge and tasks with that harness in place of the Simple Agent. The harness runs
+in a sandbox of its own and takes the task's tools over MCP from the resources server, which grants each rollout only
+its task's tools. Prepare the preset's rows and pass the harness as the agent type:
+
+```bash
+gym eval prepare --benchmark mcp_atlas/opencode
+gym eval run --benchmark mcp_atlas/opencode --agent-type opencode_agent \
+  --config /absolute/path/mcp-atlas-network.yaml \
+  --model-type vllm_model --model-url http://POLICY_HOST:8000/v1 --model POLICY_MODEL \
+  --output results/mcp_atlas/opencode.jsonl \
+  ++mcp_atlas_sandbox_image=ghcr.io/scaleapi/mcp-atlas:1.2.7 \
+  ++mcp_atlas_judge_api_key='${oc.env:MCP_ATLAS_JUDGE_API_KEY}' \
+  '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}' \
+  ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
+```
+
+The harnesses refuse sampling settings and tool lists in the request, so set sampling on the model server as above,
+not with `--temperature` or `--top-p`. `propagate_context_overflow_errors` lets a harness compact when its prompt
+fills the context; Pi needs it, and it applies to every benchmark in the run. These runs are not comparable with the
+Simple Agent's: the harness's own loop, prompt and built-in tools replace it. There is no NOOA preset.
+
+<Warning>
+The harness reaches the resources server from its sandbox, so code the model runs there can also reach the server's
+session routes, including `/verify`, and act on its own rollout. Inspect masked rollouts before reporting a score.
+</Warning>
+
+The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/mcp_atlas/README.md#session-harnesses)
+lists each preset's agent type, tool names, context and time limits, concurrency and the routes a harness's sandbox
+can reach.
+
 ## Inspect results and failures
 
 The verifier judges each ground-truth claim against the final assistant answer. A fulfilled claim scores
