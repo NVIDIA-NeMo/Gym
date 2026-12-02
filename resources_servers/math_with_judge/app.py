@@ -604,8 +604,10 @@ Example output: "My final verdict is different [[A!=B]]"."""
             }
             await upload_text(sandbox, path=f"{directory}/library_check.py", text=_LIBRARY_CHECK.read_text())
             await upload_text(sandbox, path=f"{directory}/request.json", text=json.dumps(request))
+            # Shell text, like every other command here: E2B, Daytona, Enroot and bwrap cannot run an argument list.
+            check = [LIBRARY_CHECK_RUNTIME.python, "-I", f"{directory}/library_check.py", f"{directory}/request.json"]
             result = await sandbox.exec(
-                [LIBRARY_CHECK_RUNTIME.python, "-I", f"{directory}/library_check.py", f"{directory}/request.json"],
+                shlex.join(check),
                 cwd="/",
                 timeout_s=self.config.library_verifier_timeout_seconds + _SANDBOX_CHECK_STARTUP_SECONDS,
             )

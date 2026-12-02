@@ -15,6 +15,7 @@
 import asyncio
 import json
 import multiprocessing as mp
+import shlex
 import subprocess
 import sys
 from copy import deepcopy
@@ -45,7 +46,9 @@ from nemo_gym.core import (
     TaskId,
 )
 from nemo_gym.sandbox import SandboxAccess, SandboxExecResult
+from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, SandboxGroupSpec
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge import app as math_with_judge_app
 from resources_servers.math_with_judge import library_check as math_library
@@ -1513,13 +1516,15 @@ class _FakeLentSandbox:
 
     async def exec(self, command: Any, *, cwd: str, timeout_s: float, **kwargs: Any) -> SandboxExecResult:
         self.commands.append(command)
-        if isinstance(command, str):
-            assert command.startswith("mkdir -p ")
+        if not isinstance(command, str):
+            # As AsyncSandbox refuses a list for a provider without SupportsSandboxExecArgv, such as E2B.
+            raise SandboxExecArgvUnsupportedError("this sandbox runs shell text only")
+        if command.startswith("mkdir -p "):
             self.local(command.removeprefix("mkdir -p ").strip("'")).mkdir(parents=True, exist_ok=True)
             return SandboxExecResult(stdout="", stderr="", return_code=0)
         if self.error_type is not None:
             return SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type=self.error_type)
-        python, flag, script, request = command
+        python, flag, script, request = shlex.split(command)
         completed = subprocess.run(
             [sys.executable, flag, str(self.local(script)), str(self.local(request))],
             capture_output=True,
@@ -1563,6 +1568,50 @@ class _InstalledRuntime:
         if self.install_error is not None:
             raise self.install_error
         self.installed = True
+
+
+class _ShellOnlyProvider:
+    """A provider without ``SupportsSandboxExecArgv``, as E2B is: a real sandbox hands it shell text only.
+
+    Its files live under ``root``, and the check runs with this test's Python.
+    """
+
+    name = "shell_only"
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.commands: list[str] = []
+
+    def local(self, path: str) -> Path:
+        return self.root / path.lstrip("/")
+
+    async def connect(self, descriptor: Any) -> SandboxHandle:
+        return SandboxHandle(sandbox_id=str(descriptor["sandbox_id"]), provider_name=self.name, raw=None)
+
+    async def serialize_handle(self, handle: SandboxHandle, *, scope: str | None = None) -> dict[str, Any]:
+        return {"sandbox_id": handle.sandbox_id}
+
+    async def exec(self, handle: SandboxHandle, command: str, *, timeout_s: float | None = None, **kwargs: Any):
+        self.commands.append(command)
+        words = shlex.split(command)
+        if words[:2] == ["mkdir", "-p"]:
+            self.local(words[2]).mkdir(parents=True, exist_ok=True)
+            return SandboxExecResult(stdout="", stderr="", return_code=0)
+        _, flag, script, request = words
+        completed = subprocess.run(
+            [sys.executable, flag, str(self.local(script)), str(self.local(request))],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        return SandboxExecResult(stdout=completed.stdout, stderr=completed.stderr, return_code=completed.returncode)
+
+    async def upload_file(self, handle: SandboxHandle, local_path: Path | str, remote_path: str) -> None:
+        self.local(remote_path).parent.mkdir(parents=True, exist_ok=True)
+        self.local(remote_path).write_bytes(Path(local_path).read_bytes())
+
+    async def aclose(self) -> None:
+        pass
 
 
 class TestLentSandboxCheck:
@@ -1641,7 +1690,7 @@ class TestLentSandboxCheck:
 
         assert (response.reward, response.library_reward, response.mask_sample) == (reward, reward, False)
         assert response.extracted_answer == ("4" if reward else "5")
-        python, flag, script, request = sandbox.commands[-1]
+        python, flag, script, request = shlex.split(sandbox.commands[-1])
         assert (python, flag) == (_InstalledRuntime.python, "-I")
         assert (
             sandbox.local(script).read_text()
@@ -1653,6 +1702,21 @@ class TestLentSandboxCheck:
         )
         assert sandbox.disconnected
         assert "ng_sandbox_access" not in response.model_dump()
+
+    async def test_the_check_runs_on_a_provider_that_takes_only_shell_text(
+        self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        # A real sandbox refuses an argument list before running it on such a provider, which would mask every row.
+        provider = _ShellOnlyProvider(tmp_path)
+        sandbox = await BorrowedSandbox.connect({"sandbox_id": "lent"}, provider=provider, owns_provider=True)
+        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+
+        response = await server.verify(self._request("\\boxed{4}"))
+
+        assert (response.reward, response.mask_sample) == (1.0, False)
+        _, flag, script, request = shlex.split(provider.commands[-1])
+        assert (flag, Path(script).name, Path(request).name) == ("-I", "library_check.py", "request.json")
 
     async def test_the_runtime_is_installed_when_the_sandbox_lacks_it(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
