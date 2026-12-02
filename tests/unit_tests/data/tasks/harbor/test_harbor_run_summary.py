@@ -625,7 +625,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
     only once its servers are up. One that dies before that (servers that fail to start) must not pass the files
     an earlier run left under those names off as its own; a resumed run's cached rows are its own; a fresh start
     that reaches the collector rewrites the files and owns them."""
-    from nemo_gym.cli.eval import RunHelper
+    from nemo_gym.cli.eval import ServerSupervisor
 
     write_task(tmp_path / "ds" / "a")
     output_dir = tmp_path / "results" / "harbor" / "validation" / "ds"
@@ -658,7 +658,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
         raise RuntimeError("environment server failed to start")
 
     # Resumed (the fixture's default): the servers fail to start, and the cached rows are still this run's.
-    monkeypatch.setattr(RunHelper, "start", failing_start)
+    monkeypatch.setattr(ServerSupervisor, "start", failing_start)
     with pytest.raises(RuntimeError, match="failed to start"):
         oracle_collection.invoke()
     resumed = json.loads(summary_path.read_text())
@@ -691,7 +691,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
     assert {path: path.read_bytes() for path in earlier} == earlier
 
     # A fresh start that reaches the collector: it clears and rewrites the files, which are then this run's.
-    monkeypatch.setattr(RunHelper, "start", lambda *args: None)
+    monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
     monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
     validation_cli("+disable_aggregation=true", "+resume_from_cache=false")
     assert len(oracle_collection.dispatched) == 2
@@ -716,7 +716,7 @@ def test_a_resumed_run_that_fails_at_startup_does_not_link_another_stems_newer_r
     """Review (round 38): reports for `rollouts.jsonl`, then for `second.jsonl` in the same folder; resuming the
     first and failing during server startup (before the collector's `_remove_health_reports`) must not link the
     second run's newer reports as the first's."""
-    from nemo_gym.cli.eval import RunHelper
+    from nemo_gym.cli.eval import ServerSupervisor
 
     write_task(tmp_path / "ds" / "a")
     output_dir = tmp_path / "results" / "harbor" / "validation" / "ds"
@@ -733,7 +733,7 @@ def test_a_resumed_run_that_fails_at_startup_does_not_link_another_stems_newer_r
     def failing_start(*args):
         raise RuntimeError("environment server failed to start")
 
-    monkeypatch.setattr(RunHelper, "start", failing_start)
+    monkeypatch.setattr(ServerSupervisor, "start", failing_start)
     with pytest.raises(RuntimeError, match="failed to start"):
         oracle_collection.invoke()
     resumed = json.loads(run_summary_path_for(first).read_text())
@@ -903,6 +903,48 @@ def test_eval_run_writes_the_summary_for_a_model_run(tmp_path, monkeypatch, caps
     assert "Run summary written to" in capsys.readouterr().out
     # A fresh run (no cache to check) reads its selected rows once, for the summary, after the collector ran.
     assert order == ["dispatch", "rows"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "hinted"), [("opencode_agent", True), ("miniswe_sandboxed_agent", False)], ids=["has-limit", "no-limit"]
+)
+def test_eval_run_names_the_output_limit_flag_when_the_endpoint_refused_the_limit(
+    tmp_path, monkeypatch, capsys, agent, hinted
+):
+    """A rollout the endpoint refused because the harness asked for more output tokens than the model allows ends
+    `model_request_rejected`, ungraded; the run names the flag that lowers the limit, for a harness that has one."""
+    write_task(tmp_path / "ds" / "a")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
+
+    def collect(target, tokens):
+        from nemo_gym.config.global_config import get_global_config_dict
+
+        rollouts = Path(get_global_config_dict().output_jsonl_fpath)
+        write_jsonl(rollouts, [])
+        # The failure row a harbor run saved for OpenCode's refused first request (a real run's message).
+        refused = result(
+            _ng_failure_class="model_request_rejected",
+            _ng_failure_legacy_class="environment_server_failed",
+            failure_kind="model_request_rejected",
+            _ng_failure_stage="agent",
+            _ng_failure_message="HTTP 400: litellm.BadRequestError: AzureException BadRequestError - max_tokens is "
+            "too large: 131072. This model supports at most 32768 completion tokens, whereas you provided 131072.",
+        )
+        write_jsonl(failures_path_for(rollouts), [{k: v for k, v in refused.items() if k != "reward"}])
+
+    monkeypatch.setattr(main_module, "dispatch", collect)
+    argv = ["gym", "eval", "run", str(tmp_path / "ds"), "--agent", agent, "--model-type", "vllm_model"]
+    argv += ["+policy_model_name=test-model", "+policy_base_url=http://localhost:1", "+policy_api_key=none"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main_module.main()
+
+    summary = json.loads((tmp_path / "results/harbor/ds/rollouts_run_summary.json").read_text())
+    (entry,) = summary["tasks"]
+    assert (entry["status"], entry["failure_kind"]) == ("failed", "model_request_rejected")
+    out = capsys.readouterr().out
+    assert ("Run again with a lower limit: --max-output-tokens <n>." in out) is hinted
+    assert "Run summary written to" in out
 
 
 def test_eval_run_reads_the_selected_rows_inside_the_summary_guard(tmp_path, monkeypatch, capfd):

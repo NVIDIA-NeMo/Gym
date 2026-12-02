@@ -61,6 +61,7 @@ from nemo_gym.data.tasks.harbor.prepare import (
     AgentSelection,
     PreparedTaskset,
     build_run,
+    harness_output_limit,
     prepare_target,
     resolve_agent,
     run_images,
@@ -1329,7 +1330,7 @@ class TestMultiStepTasks:
         assert [task.config.step_verifier_timeout_sec(t.config) for t in task.turns] == [1200.0, 1200.0]
         assert (
             "step(s) '01_plan', '02_implement' name no [steps.verifier].timeout_sec and are graded within Harbor's "
-            "step default of 1200s (600s times the dataset's timeout_multiplier), not the task's "
+            "step default of 1200s (600s times the dataset's timeout multipliers), not the task's "
             "[verifier].timeout_sec = 240s"
         ) in caplog.text
 
@@ -1343,6 +1344,38 @@ class TestMultiStepTasks:
         assert task.config.verifier.timeout_sec == 1200.0
         assert [task.config.step_verifier_timeout_sec(t.config) for t in task.turns] == [1200.0, 1200.0]
         assert "Harbor's step default" not in caplog.text
+
+    def test_a_verifier_timeout_multiplier_scales_the_verifier_budgets_alone(self, tmp_path, caplog):
+        """`[gym.defaults] verifier_timeout_multiplier` widens what the verifier gets, on top of `timeout_multiplier`,
+        and leaves every agent budget to `timeout_multiplier`: a benchmark whose published runs gave the verifiers
+        a longer allowance than the agents can say so without editing its tasks."""
+        root = write_multi_step_task(tmp_path / "t")
+        (tmp_path / "dataset.toml").write_text("[gym.defaults]\nverifier_timeout_multiplier = 3.0\n")
+        task = load_task(root)
+        assert task.config.verifier.timeout_sec == 360.0  # HELLO_TOML's 120 s, scaled by the verifier factor
+        assert task.config.agent.timeout_sec == 120.0  # the agent budget is untouched
+        plan, implement = task.turns
+        assert task.config.step_agent_timeout_sec(plan.config) == 2400.0  # the step's own agent budget, untouched
+        assert [task.config.step_verifier_timeout_sec(t.config) for t in task.turns] == [1800.0, 1800.0]
+
+        (tmp_path / "dataset.toml").write_text(
+            "[gym.defaults]\ntimeout_multiplier = 2.0\nverifier_timeout_multiplier = 3.0\n"
+        )
+        toml = (root / "task.toml").read_text()
+        (root / "task.toml").write_text(
+            toml.replace('name = "02_implement"\n', 'name = "02_implement"\n[steps.verifier]\ntimeout_sec = 50.0\n')
+        )
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.data.tasks.harbor.task"):
+            task = load_task(root)
+        assert (task.config.agent.timeout_sec, task.config.verifier.timeout_sec) == (240.0, 720.0)
+        plan, implement = task.turns
+        assert task.config.step_agent_timeout_sec(plan.config) == 4800.0
+        # A named step verifier budget scales by both factors; an unnamed one inherits the step default scaled by both.
+        assert implement.config.verifier.timeout_sec == 300.0
+        assert task.config.step_verifier_timeout_sec(plan.config) == 3600.0
+        assert task.config._verifier_timeout_multiplier == 6.0
+        assert "600s times the dataset's timeout multipliers" in caplog.text
+        assert task.digest != load_task(write_multi_step_task(tmp_path / "u")).digest  # the factor is in the digest
 
     def test_a_shared_step_with_its_own_verifier_environment_is_refused_as_harbor_refuses_it(self, tmp_path):
         """Harbor's `_validate_mode_env_consistency` is on `VerifierConfig`, and a step's verifier is one, so a step
@@ -2472,15 +2505,43 @@ class TestCli:
         prepared.output_dir.mkdir(parents=True)
         return prepared
 
-    def test_build_run_advertises_node_ip_for_the_model_server_only(self, tmp_path):
+    @pytest.mark.parametrize("agent_name", ["hermes_agent", "simple"])
+    def test_build_run_advertises_node_ip_for_the_model_server_only(self, tmp_path, agent_name):
         """The sandboxed harness reaches the model server, so that is the one server the run config moves off
         loopback; the head server (its config endpoint returns the merged configuration), the agent and the
         environment server are not named and keep 127.0.0.1."""
-        agent = resolve_agent("hermes_agent")
+        agent = resolve_agent(agent_name)
         path, _ = build_run(self._prepared(tmp_path), agent, sandbox="opensandbox", overrides=[])
         written = yaml.safe_load(path.read_text())
         assert written["use_absolute_ip"] is True
         assert written["absolute_ip_server_types"] == ["responses_api_models"]
+        # A laptop's hostname may not resolve; a task-folder run falls back to the default route's address.
+        assert written["absolute_ip_route_fallback"] is True
+
+    @pytest.mark.parametrize("agent_name", ["opencode_agent", "hermes_agent"])
+    def test_a_benchmark_run_keeps_the_task_folder_run_settings_out(self, tmp_path, agent_name):
+        """A Harbor-backed ``--benchmark`` run goes through ``build_run`` too, but behaves as any other benchmark run:
+        no default-route fallback, and the model server's configuration refusals stay as they always were."""
+        agent = resolve_agent(agent_name)
+        path, _ = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[], benchmark_run=True)
+        written = yaml.safe_load(path.read_text())
+        assert written["use_absolute_ip"] is True
+        assert "absolute_ip_route_fallback" not in written
+        assert "forward_configuration_refusals" not in written
+
+    @pytest.mark.parametrize(
+        "agent_name,forwarded",
+        [("opencode_agent", True), ("pi_agent", True), ("hermes_agent", False), ("harbor_oracle_agent", False)],
+    )
+    def test_build_run_forwards_configuration_refusals_only_for_harnesses_that_report_them(
+        self, tmp_path, agent_name, forwarded
+    ):
+        """OpenCode and Pi report a refusal of invalid run settings as a rejected request, given its 400; any other
+        harness keeps the 500 the model server always gave it."""
+        agent = AgentSelection(tmp_path / "agent.yaml", agent_name, agent_name)
+        path, _ = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[])
+        written = yaml.safe_load(path.read_text())
+        assert written.get("forward_configuration_refusals", False) is forwarded
 
     def test_build_run_leaves_host_side_agent_on_loopback(self, tmp_path):
         agent = AgentSelection(tmp_path / "agent.yaml", "harbor_oracle_agent", "harbor_oracle_agent")
@@ -2494,6 +2555,82 @@ class TestCli:
         agent = AgentSelection(tmp_path / "agent.yaml", "hermes_agent", "hermes_agent", runs_in_sandbox=True)
         _, tokens = build_run(self._prepared(tmp_path), agent, sandbox=None, overrides=[override])
         assert [token for token in tokens if "use_absolute_ip" in token] == [override]
+
+    def test_resolve_agent_marks_harnesses_with_an_output_limit(self):
+        assert resolve_agent("opencode_agent").has_output_limit is True
+        assert resolve_agent("pi_agent").has_output_limit is True
+        assert resolve_agent("hermes_agent").has_output_limit is False
+        assert resolve_agent("terminus_2_sandboxed").has_output_limit is False
+
+    @pytest.mark.parametrize("flag", ["+responses_create_params.max_output_tokens=16384"])
+    def test_max_output_tokens_sets_the_harness_limit(self, tmp_path, flag):
+        """A task row takes no request overrides (the harness sends its own requests), so `--max-output-tokens`
+        becomes the harness's own `max_output_tokens` and leaves the collector's overrides."""
+        agent = resolve_agent("opencode_agent")
+        path, tokens = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[flag])
+        generated = yaml.safe_load(path.read_text())["harbor_ds_agent"]["responses_api_agents"]["opencode_agent"]
+        assert generated["max_output_tokens"] == 16384
+        assert not any(token.lstrip("+").startswith("responses_create_params.") for token in tokens)
+
+    def test_max_output_tokens_is_a_command_line_override_of_the_generated_agent(self, tmp_path):
+        """A config overlay loads after the generated YAML, so the limit must also reach the command line, which is
+        merged last; otherwise an overlay's `max_output_tokens` would beat the flag."""
+        agent = resolve_agent("opencode_agent")
+        _, tokens = build_run(
+            self._prepared(tmp_path),
+            agent,
+            sandbox="docker",
+            overrides=["+responses_create_params.max_output_tokens=32768"],
+        )
+        assert "++harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens=32768" in tokens
+
+    def test_no_output_limit_override_without_the_flag(self, tmp_path):
+        agent = resolve_agent("opencode_agent")
+        _, tokens = build_run(self._prepared(tmp_path), agent, sandbox="docker", overrides=[])
+        assert not any("max_output_tokens" in token for token in tokens)
+
+    @pytest.mark.parametrize(
+        ("agent_name", "value", "message"),
+        [
+            ("hermes_agent", "16384", "hermes_agent has no `max_output_tokens` setting"),
+            ("opencode_agent", "0", "must be a positive integer"),
+            ("opencode_agent", "lots", "must be a positive integer"),
+        ],
+    )
+    def test_max_output_tokens_is_refused_when_it_cannot_apply(self, agent_name, value, message):
+        agent = resolve_agent(agent_name)
+        with pytest.raises(ValueError, match=message):
+            harness_output_limit([f"+responses_create_params.max_output_tokens={value}"], agent)
+
+    def test_max_output_tokens_is_ignored_for_the_oracle(self):
+        agent = resolve_agent("harbor_oracle")
+        assert harness_output_limit(["+responses_create_params.max_output_tokens=16"], agent) is None
+
+    def test_max_output_tokens_takes_the_last_request_limit_given(self):
+        """The command line puts a flag's translation before the raw overrides and merges the last override of a key
+        last, so a raw request limit after the flag is the effective one."""
+        agent = resolve_agent("opencode_agent")
+        overrides = [
+            "+responses_create_params.max_output_tokens=32768",
+            "++responses_create_params.max_output_tokens=8192",
+        ]
+        assert harness_output_limit(overrides, agent) == 8192
+
+    def test_max_output_tokens_flag_comes_before_an_explicit_override_of_the_generated_agent(self, tmp_path):
+        """An explicit override of the generated agent's own limit is more specific than the flag, so it is merged
+        after the flag's translation."""
+        agent = resolve_agent("opencode_agent")
+        limit = "harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens"
+        _, tokens = build_run(
+            self._prepared(tmp_path),
+            agent,
+            sandbox="docker",
+            overrides=["+responses_create_params.max_output_tokens=32768", f"++{limit}=8192"],
+        )
+        assert [token for token in tokens if token.startswith(f"++{limit}=")] == [
+            f"++{limit}=32768",
+            f"++{limit}=8192",
+        ]
 
     def test_build_run_merges_caller_overlays_after_component_defaults(self, tmp_path):
         """A later config_paths entry wins and replaces lists, so a run overlay must come after the
@@ -3271,7 +3408,7 @@ class TestDatasetConfig:
         assert (a.agent.timeout_sec, a.verifier.timeout_sec) == (60.0, 80.0)
         assert (task.config.step_agent_timeout_sec(a), task.config.step_verifier_timeout_sec(a)) == (60.0, 80.0)
         assert b.agent.timeout_sec is None and task.config.step_agent_timeout_sec(b) == 240.0
-        assert b.verifier.timeout_sec is None and task.config._timeout_multiplier == 2.0
+        assert b.verifier.timeout_sec is None and task.config._verifier_timeout_multiplier == 2.0
         row = materialize_task(task, "ds").model_dump(mode="json")
         turns = row["task_input"]["turns"]
         assert [turn["responses_create_params"]["metadata"]["agent_timeout_sec"] for turn in turns] == [
@@ -3364,6 +3501,57 @@ def test_generated_run_passes_full_config_validation(tmp_path, monkeypatch, task
     run = E2ERolloutCollectionConfig.model_validate(config)
     assert run.environment_routing_mode == "taskset"
     assert taskset in run.environment_server_routes
+
+
+@pytest.mark.usefixtures("fake_registry")  # prepare records base images; never reach Docker Hub
+@pytest.mark.parametrize(
+    ("raw_overrides", "expected"),
+    [
+        # The flag beats a config file that sets the generated agent's own limit.
+        ([], 32768),
+        # An explicit override of that limit is more specific than the flag, so it follows it.
+        (["++harbor_ds_agent.responses_api_agents.opencode_agent.max_output_tokens=8192"], 8192),
+        # A raw request limit given after the flag replaces it, as any later override of a key does.
+        (["++responses_create_params.max_output_tokens=8192"], 8192),
+    ],
+)
+def test_max_output_tokens_precedence_in_the_loaded_run_config(tmp_path, monkeypatch, raw_overrides, expected):
+    import sys
+
+    import nemo_gym.config.global_config as global_config
+    from nemo_gym import PARENT_DIR
+    from nemo_gym.cli.main import _merge_config_paths
+    from nemo_gym.config.global_config import get_global_config_dict
+
+    write_task(tmp_path / "ds" / "a")
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        yaml.safe_dump(
+            {"harbor_ds_agent": {"responses_api_agents": {"opencode_agent": {"max_output_tokens": 131072}}}}
+        )
+    )
+    prepared = prepare_target(str(tmp_path / "ds"), output_root=tmp_path / "out")
+    # The command line puts the translated flags, here the overlay and the limit, before the raw overrides.
+    _, tokens = build_run(
+        prepared,
+        resolve_agent("opencode_agent"),
+        sandbox="opensandbox",
+        overrides=[
+            f"+config_paths=[{PARENT_DIR / 'responses_api_models/openai_model/configs/openai_model.yaml'}]",
+            f"+config_paths=[{overlay}]",
+            "+responses_create_params.max_output_tokens=32768",
+            *raw_overrides,
+            "+policy_model_name=test-model",
+            "+policy_base_url=http://127.0.0.1:1/v1",
+            "+policy_api_key=unused",
+        ],
+    )
+    monkeypatch.setattr(sys, "argv", ["e2e", *_merge_config_paths(tokens)])
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    monkeypatch.setattr(global_config, "gethostbyname", lambda _: "192.0.2.20")
+    config = get_global_config_dict()
+    assert config["harbor_ds_agent"]["responses_api_agents"]["opencode_agent"]["max_output_tokens"] == expected
+    assert "responses_create_params" not in config or "max_output_tokens" not in config["responses_create_params"]
 
 
 def test_interrupted_cache_repair_preserves_pending_pins(tmp_path, registry_repo, monkeypatch):
@@ -4793,3 +4981,97 @@ def test_a_task_shipping_harbors_seed_trajectory_loads_for_the_oracle_and_the_fi
     assert is_covered("trajectory.json") and content_hash(root) != before
     # The package store's hash (what a fetch verifies) covers the file as the folder digest does.
     assert archive_hash(root) == content_hash(root)
+
+
+class TestHarborOutputRoot:
+    """`+harbor_output_root=DIR` moves a task TARGET's prepared rows and run config out of the working directory."""
+
+    def _target_args(self, tmp_path):
+        import argparse
+
+        def fail(message):
+            raise SystemExit(message)
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        return argparse.Namespace(
+            target=str(folder), agent="hermes_agent", sandbox="opensandbox", _parser=argparse.Namespace(error=fail)
+        )
+
+    def _prepare(self, args, overrides, sandbox="opensandbox"):
+        agent = resolve_agent("hermes_agent")
+        prepared = cli_eval._prepare_for_agent(args, overrides, agent, sandbox)
+        config_path, tokens = build_run(prepared, agent, sandbox=sandbox, overrides=overrides)
+        return prepared, config_path, tokens
+
+    def test_prepared_rows_do_not_depend_on_the_working_directory_when_the_output_root_is_set(
+        self, tmp_path, monkeypatch
+    ):
+        """A submitted run prepares in a fresh checkout on every allocation. The run config names the rows file, and a
+        continuation compares that config with the saved run's, so with the output root set (to a folder in the job
+        directory) two preparations from different working directories must write the same config."""
+        args = self._target_args(tmp_path)
+        root = tmp_path / "job" / "artifacts" / "harbor"
+        overrides = [f"+harbor_output_root={root}"]
+        configs = []
+        for name in ("checkout_a", "checkout_b"):
+            checkout = tmp_path / name
+            checkout.mkdir()
+            monkeypatch.chdir(checkout)
+            prepared, config_path, tokens = self._prepare(args, overrides)
+            assert config_path.parent == root / "ds" and prepared.rows_path.is_relative_to(root)
+            assert not any("harbor_output_root" in token for token in tokens)
+            configs.append(config_path.read_text())
+            assert not (checkout / "results").exists()
+        assert configs[0] == configs[1]
+        assert str(root / "ds") in configs[0]
+
+    @pytest.mark.parametrize("quoted", ["'{root}'", "{root}"])
+    def test_a_hydra_quoted_output_root_is_the_path_it_spells(self, tmp_path, monkeypatch, quoted):
+        """`+harbor_output_root='/tmp/prepared rows'` is the folder `/tmp/prepared rows`, not a name with quotes in
+        it that lands beneath the working directory."""
+        from nemo_gym.data.tasks.harbor.prepare import output_root_from_overrides
+
+        root = tmp_path / "prepared rows"
+        overrides = ["+harbor_output_root=" + quoted.format(root=root)]
+        assert output_root_from_overrides(overrides) == root
+        monkeypatch.chdir(tmp_path)
+        prepared, config_path, _ = self._prepare(self._target_args(tmp_path), overrides, sandbox=None)
+        assert config_path.parent == root / "ds" and prepared.rows_path.is_relative_to(root)
+        assert not any(path.name.startswith("'") for path in tmp_path.iterdir())
+
+    def test_an_empty_output_root_is_the_default_and_a_non_path_is_refused(self, tmp_path, monkeypatch):
+        from nemo_gym.data.tasks.harbor.prepare import DEFAULT_OUTPUT_ROOT, output_root_from_overrides
+
+        assert output_root_from_overrides([]) == DEFAULT_OUTPUT_ROOT
+        assert output_root_from_overrides(["+harbor_output_root=''"]) == DEFAULT_OUTPUT_ROOT
+        with pytest.raises(ValueError, match="path string"):
+            output_root_from_overrides(["+harbor_output_root=3"])
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit, match="path string"):
+            self._prepare(self._target_args(tmp_path), ["+harbor_output_root=3"])
+
+    @pytest.mark.parametrize("overrides", [[], ["+harbor_output_root={root}"]])
+    def test_the_oracle_run_prepares_under_the_output_root(self, tmp_path, monkeypatch, overrides):
+        """`gym eval run TARGET --agent harbor_oracle_agent` goes through the validation path; with the output root set
+        it prepares and renders there too, keeping its own validation/ folder, so a submitted oracle run does not
+        write into the checkout."""
+        root = tmp_path / "job" / "artifacts" / "harbor"
+        overrides = [token.format(root=root) for token in overrides]
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        def capture(target, **kwargs):
+            seen.update(kwargs)
+            raise Stop
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(cli_eval, "prepare_target", capture)
+        args = self._target_args(tmp_path)
+        with pytest.raises(Stop):
+            cli_eval.validate_target(args, overrides, agent=resolve_agent("harbor_oracle_agent"))
+        expected = root if overrides else Path("results/harbor")
+        assert seen["output_root"] == expected / "validation"
+        assert seen["render_root"] == expected
