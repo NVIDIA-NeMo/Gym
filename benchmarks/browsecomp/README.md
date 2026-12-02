@@ -71,9 +71,10 @@ The session preset is a catalog entry of its own, `browsecomp/builtin_search`
 ([`builtin_search/manifest.yaml`](builtin_search/manifest.yaml)), and files its results under that taskset. The
 environment grants it no tools: OpenCode searches with its built-in web search, and the `opencode_search` Resources
 Server's judge grades the answer. `browsecomp`'s research agent uses the BrowseComp Resources Server's search tools and
-judge instead, so the two are not one measurement. `gym list benchmarks` lists the preset as `browsecomp/builtin_search`;
-`--benchmark browsecomp/configs/browsecomp_opencode` still selects it. The deprecated relay preset keeps the taskset
-`browsecomp`; do not pool its results with either.
+judge instead, so the two are not one measurement. `gym list benchmarks` lists the preset as
+`browsecomp/builtin_search`; `--benchmark browsecomp/configs/browsecomp_opencode` still selects it. The deprecated relay
+preset runs the same questions, sandbox, search and grading, so both presets now report under
+`browsecomp/builtin_search`, not under `browsecomp`, whose own config uses another verifier, judge and search.
 
 `configs/browsecomp_opencode.yaml` was the relay preset until the session preset took its name. A launcher, overlay or
 training config that composes it for the relay must now name `configs/browsecomp_opencode_legacy_agent.yaml`, and a
