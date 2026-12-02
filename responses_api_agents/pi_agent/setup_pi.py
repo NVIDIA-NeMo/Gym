@@ -93,9 +93,7 @@ def ensure_pi(
     overrides that local runs use, so it sees the Pi that will run. A version that is not exact, such as ``latest``
     or an npm range, is installed as given and not checked.
     """
-    ensure_selected_npm_cli(
-        _PI_PKG, "pi", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK
-    )
+    ensure_selected_npm_cli(_PI_PKG, "pi", version, install_node=_install_node_locally, node_lock=_INSTALL_LOCK)
     local_bin = Path.home() / ".local" / "bin"
     if not shutil.which("pi"):
         if (local_bin / "pi").is_file():
