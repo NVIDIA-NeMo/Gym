@@ -16,6 +16,9 @@ from nemo_gym.core.responses_api_types import (
 )
 
 
+LOOPING_EXCLUDED_KEY = "_ng_looping_excluded"
+
+
 @dataclass(frozen=True)
 class LoopingLimits:
     """Immutable per-response bounds for relevant text, item/part counts, and search work."""
@@ -177,7 +180,8 @@ def looping_metrics(rows: Iterable[Mapping[str, object]]) -> dict[str, int | flo
     for row in rows:
         enabled |= "is_looping" in row
         if (
-            row.get("_ng_no_persist")
+            row.get(LOOPING_EXCLUDED_KEY)
+            or row.get("_ng_no_persist")
             or row.get("_ng_failure_counts_as_zero")
             or row.get("_ng_failure_class") is not None
         ):

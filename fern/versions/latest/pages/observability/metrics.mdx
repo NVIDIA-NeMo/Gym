@@ -109,9 +109,12 @@ from it.
 
 ```yaml
 assess_looping: true
+looping_workers: 4
 ```
 
 Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
+
+`looping_workers` sets the number of CPU processes used for these checks and defaults to one. Finished rollouts share this persistent pool; several checks can run concurrently while HTTP generation slots remain available. Size the pool within the collection process's CPU budget. The 30-second assessment deadline includes waiting for a worker; excessive queueing reduces coverage.
 
 Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
 

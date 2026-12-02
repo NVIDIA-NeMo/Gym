@@ -68,7 +68,14 @@ class LoopingAssessor:
 
                     future.add_done_callback(release)
                     submitted = True
-                    return await asyncio.shield(asyncio.wrap_future(future))
+                    wrapped = asyncio.wrap_future(future)
+
+                    def consume_exception(done: asyncio.Future) -> None:
+                        if not done.cancelled():
+                            done.exception()
+
+                    wrapped.add_done_callback(consume_exception)
+                    return await asyncio.shield(wrapped)
                 finally:
                     if not submitted:
                         self._capacity.release()

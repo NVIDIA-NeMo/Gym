@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import gc
 import os
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
@@ -14,6 +15,7 @@ from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.metrics.looping import LoopingLimits, assess_text, collect_response_text
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.rollouts.looping import LoopingAssessor
+from nemo_gym.rollouts.rollout_collection import _counted_failure_row
 
 
 @pytest.mark.parametrize("period", [1, 73, 4096])
@@ -72,16 +74,23 @@ async def test_spawned_assessment_recovers_after_worker_crash():
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monkeypatch, cancel):
+@pytest.mark.parametrize("late_error", [False, True], ids=["worker-success", "late-worker-error"])
+async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monkeypatch, cancel, late_error):
     import nemo_gym.rollouts.looping as module
 
     future = Future()
     future.set_running_or_notify_cancel()
+    ready = Future()
+    ready.set_result(False)
     pool = Mock()
-    pool.submit.return_value = future
+    pool.submit.side_effect = [future, ready]
     monkeypatch.setattr(module, "ProcessPoolExecutor", Mock(return_value=pool))
     reader = Mock(wraps=module.collect_response_text)
     monkeypatch.setattr(module, "collect_response_text", reader)
+    # Log capture must not retain the timeout traceback while we check future cleanup.
+    monkeypatch.setattr(module.logger, "warning", Mock())
+    exception_handler = Mock()
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", exception_handler)
     assessor = LoopingAssessor(timeout_s=30 if cancel else 0)
     task = asyncio.create_task(assessor.assess({"output": []}))
     await asyncio.sleep(0)
@@ -96,23 +105,36 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
     await asyncio.sleep(0)
     assert reader.call_count == 1
     assert pool.submit.call_args.args[1] == ()
-    future.set_result(False)
+    if late_error:
+        future.set_exception(ValueError("late worker failure"))
+    else:
+        future.set_result(False)
     assert (await second) is False
     assessor.close()
     pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    pool.submit.side_effect = None
+    del future, task
+    gc.collect()
+    await asyncio.sleep(0)
+    exception_handler.assert_not_called()
 
 
 def test_metrics_include_masked_outputs_and_exclude_imputed_zeros():
+    failure = {"_ng_failure_class": "request_failure"}
+    imputed = _counted_failure_row(failure)
+    assert "_ng_no_persist" not in imputed
+    assert failure == {"_ng_failure_class": "request_failure"}
     rows = [
         {"reward": 1, "is_looping": True, "mask_sample": True},
         {"reward": 1, "is_looping": False},
         {"reward": 1},
-        {"reward": 0, "_ng_failure_counts_as_zero": True},
+        imputed,
     ]
     rows = [row | {"_ng_rollout_index": index} for index, row in enumerate(rows)]
     metrics = compute_aggregate_metrics(rows).agent_metrics
     assert metrics["looping/rate"] == 0.5
     assert metrics["looping/coverage"] == pytest.approx(2 / 3)
+    assert metrics["mean/reward"] == pytest.approx(2 / 3)
     assert "mean/is_looping" not in metrics
     runs = []
     for labels in ([True, False], [False] * 8):

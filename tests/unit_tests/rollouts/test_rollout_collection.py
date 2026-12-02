@@ -823,9 +823,28 @@ class TestRolloutCollection:
             disable_aggregation=True,
             disable_health_check=True,
             assess_looping=True,
+            looping_workers=2,
             dispatch_reservation_interval_s=0.0,
         )
         dispatched = []
+        active_assessments = peak_assessments = 0
+        overlap = asyncio.Event()
+        original_assess = nemo_gym.rollouts.rollout_collection.LoopingAssessor.assess
+
+        async def assess(self, response):
+            nonlocal active_assessments, peak_assessments
+            active_assessments += 1
+            peak_assessments = max(peak_assessments, active_assessments)
+            if active_assessments >= 2:
+                overlap.set()
+            try:
+                if max_resident_tasks != 1:
+                    await asyncio.wait_for(overlap.wait(), 10)
+                return await original_assess(self, response)
+            finally:
+                active_assessments -= 1
+
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection.LoopingAssessor, "assess", assess)
 
         async def post(
             server_name: str,
@@ -849,7 +868,14 @@ class TestRolloutCollection:
             result["response"] = {"output": []}
 
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "enrich_run_result", rewrite_response)
+        assessor_factory = MagicMock(wraps=nemo_gym.rollouts.rollout_collection.LoopingAssessor)
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "LoopingAssessor", assessor_factory)
         await RolloutCollectionHelper().run_from_config(config)
+        assessor_factory.assert_called_once_with(max_workers=2)
+        if max_resident_tasks == 1:
+            assert peak_assessments == 1
+        else:
+            assert peak_assessments >= 2
         saved = [orjson.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
         assert len(saved) == 8
         assert all(row["is_looping"] is True for row in saved)
@@ -886,6 +912,38 @@ class TestRolloutCollection:
             "gamma",
         ]
         empty_global_config.assert_called_once_with()
+
+    @pytest.mark.parametrize("judge_failed", [False, True])
+    async def test_parallel_assessment_uses_only_retained_judge_generation(
+        self, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock, judge_failed: bool
+    ) -> None:
+        module = nemo_gym.rollouts.rollout_collection
+        generation = {"output": [{"content": "loop " * 600}]}
+        response = {
+            NG_FAILURE_CLASS_KEY: "judge_failed" if judge_failed else ENVIRONMENT_SERVER_FAILURE_CLASS,
+            "_ng_failure_kind": None,
+            "response": generation,
+        }
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=FakeResponse(200, response)), agent_names=("agent",)
+        )
+        assessor = SimpleNamespace(assess=AsyncMock(side_effect=lambda value: True if value else None))
+        row = {
+            AGENT_REF_KEY_NAME: {"name": "agent"},
+            ROLLOUT_ID_KEY_NAME: "looping-test",
+            "_ng_run_id": "looping-test-run",
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "responses_create_params": {"input": []},
+        }
+        completions = RolloutCollectionHelper()._run_examples_with_metadata(
+            [row], validate_results=True, route_failures_to_sidecar=True, looping_assessor=assessor
+        )
+        [completed] = [await future for future in completions]
+        retained = generation if judge_failed else None
+        assessor.assess.assert_awaited_once_with(retained)
+        assert completed.is_looping is (True if judge_failed else None)
+        assert module._collected_outcome(completed, completed.result).record.get("response") == retained
 
     @pytest.mark.parametrize(
         ("num_samples_in_parallel", "expected_limit"),
@@ -4556,13 +4614,13 @@ class TestRolloutCollection:
         assert [row[TASK_INDEX_KEY_NAME] for row in rows] == [1, 2]
         assert all(row["reward"] == 0.0 for row in rows)
 
-        # Dataset fields are added later; synthetic rows stay marked for exclusion.
+        # Dataset fields are added later; synthetic rows stay excluded from looping counts.
         assert rows[0] == {
             TASK_INDEX_KEY_NAME: 1,
             ROLLOUT_INDEX_KEY_NAME: 0,
             "agent_ref": {"name": "my_agent"},
             "reward": 0.0,
-            NG_NO_PERSIST_KEY: True,
+            "_ng_looping_excluded": True,
         }
 
         assert _missing_rollout_rows_counted_as_zero([tmp_path / "absent.jsonl"], [], set()) == []

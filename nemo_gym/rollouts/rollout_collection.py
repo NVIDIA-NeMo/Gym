@@ -126,7 +126,7 @@ from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, Failu
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION, FailureHeader, FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
-from nemo_gym.metrics.looping import looping_metrics
+from nemo_gym.metrics.looping import LOOPING_EXCLUDED_KEY, looping_metrics
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
 from nemo_gym.rollouts.batch_status import (
     BatchStatusTracker,
@@ -907,6 +907,7 @@ class _CompletedRollout:
     failure_report: Optional[FailureReport] = None
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
+    is_looping: bool | None = None
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -1761,6 +1762,9 @@ class SharedRolloutCollectionConfig(
     assess_looping: bool = Field(
         default=False,
         description="Check returned assistant and reasoning text for severe repetition; disabled by default.",
+    )
+    looping_workers: int = Field(
+        default=1, ge=1, description="CPU processes for looping assessment in this collection."
     )
     batch_manifest_fpath: Optional[str] = Field(
         default=None,
@@ -3287,7 +3291,7 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
     scored["mask_sample"] = False
     if _matches_failure_class(row, {JUDGE_FAILED}):
         scored["reward"] = 0.0
-    scored[NG_NO_PERSIST_KEY] = True
+    scored[LOOPING_EXCLUDED_KEY] = True
     scored.setdefault("reward", 0.0)
     return scored
 
@@ -3423,7 +3427,7 @@ def _missing_rollout_rows_counted_as_zero(
                     ROLLOUT_INDEX_KEY_NAME: row.get(ROLLOUT_INDEX_KEY_NAME),
                     AGENT_REF_KEY_NAME: row.get(AGENT_REF_KEY_NAME),
                     "reward": 0.0,
-                    NG_NO_PERSIST_KEY: True,
+                    LOOPING_EXCLUDED_KEY: True,
                 }
                 if NG_ENVIRONMENT_SERVER_KEY in row:
                     zero[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
@@ -4961,7 +4965,7 @@ executions → not run again (left to recovery)
             if owned_token_source is not None:
                 output_files.push_async_callback(owned_token_source.close)
             output_files.enter_context(store)
-            looping_assessor = LoopingAssessor() if config.assess_looping else None
+            looping_assessor = LoopingAssessor(max_workers=config.looping_workers) if config.assess_looping else None
             if looping_assessor is not None:
                 output_files.callback(looping_assessor.close)
             output_files.push_async_callback(_cancel_and_join, agent_complete_tasks)
@@ -5039,6 +5043,7 @@ executions → not run again (left to recovery)
                 drain_margin_s=config.drain_margin_s,
                 dispatch_reservation_interval_s=config.dispatch_reservation_interval_s,
                 latency_tracker=latency_tracker,
+                **({"looping_assessor": looping_assessor} if looping_assessor is not None else {}),
                 **({"run_timing": run_timing} if run_timing is not None else {}),
             )
             if hasattr(dispatches, "aclose"):
@@ -5094,7 +5099,7 @@ executions → not run again (left to recovery)
                 _record_policy_model_server(result, global_config, self._agent_name_for_row(row, global_config))
 
                 if looping_assessor is not None:
-                    result["is_looping"] = await looping_assessor.assess(result.get("response"))
+                    result["is_looping"] = completed.is_looping
 
                 # Fold this rollout's captured model calls into its record (uniform across agents; no-op
                 # when capture is off), project ng_trajectory and assemble ng_perf. Never alters the
@@ -6244,6 +6249,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         run_timing: Optional[RunTimingReport] = None,
         record_unrouted_failures: bool = False,
         _connect_grace_s: Optional[float] = None,
+        looping_assessor: LoopingAssessor | None = None,
     ) -> Iterator[Future]:  # pragma: no cover
         """
         Internal dispatch shared by ``run_examples`` and Gym's own collection paths.
@@ -6533,12 +6539,28 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     else:
                         tracker.record_failure(elapsed)
 
+        async def assessed_post(row: Dict) -> _CompletedRollout:
+            completed = await _post_subroutine(row)
+            result = completed.result
+            if isinstance(result, dict) and result.get(NG_DISPATCH_DRAINED_KEY):
+                return completed
+            response = None
+            if isinstance(result, dict):
+                response = result.get("response")
+            else:
+                response = completed.verification_response
+            if looping_assessor is not None:
+                completed = replace(completed, is_looping=await looping_assessor.assess(response))
+            return completed
+
+        post = assessed_post if looping_assessor is not None else _post_subroutine
+
         async def observed_post(row: Dict) -> _CompletedRollout:
             # Create the inner coroutine only after the task starts: cancellation
             # before admission must not leave an unawaited request coroutine.
-            return await count_resident(_post_subroutine(row), observer)
+            return await count_resident(post(row), observer)
 
-        awaitables = map(observed_post if observer is not None else _post_subroutine, examples)
+        awaitables = map(observed_post if observer is not None else post, examples)
         if max_resident_tasks is not None:
             return _BoundedCompletionIterator(awaitables, max_resident_tasks=max_resident_tasks, total=len(examples))
 
