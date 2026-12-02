@@ -290,15 +290,21 @@ try:
 except (OSError, ValueError) as e:
     sys.exit(f"[summary] no aggregate metrics to summarize: {e}")
 names = ["no_sql", "sql-timeout", "gold-sql-timeout", "pred-sql-timeout",
-         "sql_errors", "gold-sql-error", "pred-sql-error", "sandbox_error", "unclean"]
+         "sql_errors", "gold-sql-error", "pred-sql-error", "unclean"]
 for entry in entries:
     am = entry.get("agent_metrics", {})
-    total = am.get("rollouts_count")
-    if not total:
+    total = am.get("rollouts_count") or 0
+    # Rows the verifier could not grade (a sandbox that never graded, a gold query that failed) are masked and left
+    # out of every score above, so they are counted apart.
+    masked = {key[len("masked/"):-len("_count")]: count for key, count in am.items()
+              if key.startswith("masked/") and key.endswith("_count")}
+    if not total and not masked:
         continue
-    print(f"=== BIRD failure breakdown over {total} rollouts ===")
+    print(f"=== BIRD failure breakdown over {total} scored rollouts ===")
     for name in names:
         count = am.get(f"{name}_count")
-        if count is not None:
+        if count is not None and total:
             print(f"  {name:<18} {count:>6}  ({100 * count / total:5.2f}%)")
+    for reason, count in sorted(masked.items()):
+        print(f"  masked, {reason:<24} {count:>6}")
 PY

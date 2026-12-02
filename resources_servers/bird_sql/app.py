@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -38,6 +39,7 @@ from weakref import WeakValueDictionary
 from fastapi import FastAPI
 from pydantic import ConfigDict, Field
 
+from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import (
     PROVIDER_UNAVAILABLE,
     VERIFIER_ERROR,
@@ -244,7 +246,6 @@ _FAILURE_SCORE_NAMES = (
     "gold-sql-error",
     "pred-sql-error",
     "sql_errors",
-    "sandbox_error",
     "unclean",
 )
 
@@ -618,7 +619,6 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             "gold-sql-error": gold_error,
             "pred-sql-error": pred_error,
             "sql_errors": gold_error or pred_error,
-            "sandbox_error": reason == FailureCode.SANDBOX_ERROR,
             # Clean = ran to a verdict: correct, or a well-formed query with a wrong answer.
             "unclean": reason not in (FailureCode.NONE, FailureCode.RESULT_MISMATCH),
         }
@@ -649,6 +649,22 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             len(rollouts),
             " ".join(f"{name}={metrics[f'{name}_count']}" for name in _FAILURE_SCORE_NAMES),
         )
+        return metrics
+
+    async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
+        """As the base, plus ``masked/<failure_reason>_count`` for each row the verifier masked.
+
+        The base leaves masked rows out of every metric, ``compute_metrics`` included, so a verifier failure that masks
+        the row, such as a sandbox that never graded (``sandbox_error``), shows only in these counts and in
+        ``coverage/masked_rollouts``.
+        """
+        metrics = await super().aggregate_metrics(body)
+        masked = Counter(
+            getattr(reason, "value", reason)
+            for row in body.verify_responses
+            if row.get("mask_sample") and (reason := row.get("failure_reason")) is not None
+        )
+        metrics.agent_metrics.update({f"masked/{reason}_count": count for reason, count in sorted(masked.items())})
         return metrics
 
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:

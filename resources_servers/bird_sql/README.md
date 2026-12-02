@@ -76,7 +76,9 @@ a query also matched a question whose gold result is empty.
   result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group,
   which runs one grade at a time, or on a fresh sandbox. If every attempt fails, the row is masked with
   `failure_reason: sandbox_error`, `evaluation_completed: false` and `failure_kind` `provider_unavailable` or
-  `verifier_error`, and counted in the `sandbox_error` metric. Nothing falls back to running the query on the server.
+  `verifier_error`. Gym leaves masked rows out of every score, so the aggregate metrics count them apart, by
+  `failure_reason`: `masked/sandbox_error_count`, beside `coverage/masked_rollouts`. Nothing falls back to running the
+  query on the server.
 
 The Spark and PostgreSQL dialects below are not sandboxed yet: the model's query runs on their engines. They declare
 no verifier group, so an Environment Server pairing them must not set `verifier_sandbox` (`eval.sh --dialect` removes

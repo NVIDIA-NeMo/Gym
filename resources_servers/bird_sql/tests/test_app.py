@@ -19,6 +19,7 @@ from omegaconf import OmegaConf
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import (
     PROVIDER_UNAVAILABLE,
     VERIFIER_ERROR,
@@ -1198,7 +1199,7 @@ class TestComputeMetrics:
                 r(0.0, extracted=None, failure_reason="no_sql_extracted"),
                 r(0.0, extracted=None, failure_reason="no_sql_extracted"),
             ],
-            [r(0.0, failure_reason="sandbox_error"), r(0.0)],  # a masked sandbox failure, a wrong result
+            [r(0.0, failure_reason="unknown_error"), r(0.0)],  # a verifier crash, a wrong result
         ]
         metrics = server_with_mocked_dbs.compute_metrics(tasks)
 
@@ -1211,7 +1212,6 @@ class TestComputeMetrics:
             "gold-sql-error": 1,
             "pred-sql-error": 1,
             "sql_errors": 2,
-            "sandbox_error": 1,
             "unclean": 7,  # everything except the correct and the two wrong-result rollouts
         }
         assert {k: metrics[f"{k}_count"] for k in expected_counts} == expected_counts
@@ -1219,7 +1219,36 @@ class TestComputeMetrics:
         assert metrics["pass@1[avg-of-2]/no_sql"] == pytest.approx(100 * 2 / 10)
         assert metrics["pass@1[avg-of-2]/unclean"] == pytest.approx(100 * 7 / 10)
         assert metrics["pass@1[avg-of-2]/sql-timeout"] == pytest.approx(100 * 2 / 10)
-        assert metrics["pass@1[avg-of-2]/sandbox_error"] == pytest.approx(100 * 1 / 10)
+
+    @pytest.mark.asyncio
+    async def test_aggregate_metrics_count_masked_rows_by_failure_reason(self, server_with_mocked_dbs):
+        """Masked rows never reach compute_metrics, so a sandbox outage shows only in these counts."""
+
+        def row(task: int, rollout: int, reward: float, reason: str, masked: bool = False) -> dict:
+            return {
+                "_ng_task_index": task,
+                "_ng_rollout_index": rollout,
+                **self._task_result(reward, failure_reason=reason),
+                **({"mask_sample": True, "failure_kind": "provider_unavailable"} if masked else {}),
+            }
+
+        rows = [
+            row(0, 0, 1.0, "none"),
+            row(0, 1, 0.0, "result_mismatch"),
+            row(1, 0, 0.0, "sandbox_error", masked=True),
+            row(1, 1, 0.0, "sandbox_error", masked=True),
+            row(2, 0, 0.0, "gold_execution_error", masked=True),
+        ]
+
+        metrics = await server_with_mocked_dbs.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+
+        agent = metrics.agent_metrics
+        assert {key: value for key, value in agent.items() if key.startswith("masked/")} == {
+            "masked/gold_execution_error_count": 1,
+            "masked/sandbox_error_count": 2,
+        }
+        assert agent["coverage/masked_rollouts"] == 3
+        assert agent["rollouts_count"] == 2
 
     def test_unknown_error_is_unclean_but_not_a_named_failure(self, server_with_mocked_dbs):
         scores = server_with_mocked_dbs._score_fn(self._task_result(0.0, failure_reason="unknown_error"))
