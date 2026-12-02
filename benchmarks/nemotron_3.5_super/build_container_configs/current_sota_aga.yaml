@@ -38,7 +38,7 @@ shared_run_warmup_env_vars:
   SEGMENT: 1
   SLURM_COMMENT: '{"OccupiedIdleGPUsJobReaper":{"exemptIdleTimeMins":"720","reason":"benchmarking","description":"POR - https://nvaiinfa.aha.io/ideas/ideas/NMP-I-791"}}'
   SBATCH_CPU_PARTITION: cpu
-  SBATCH_CPU_QOS: batch
+  SBATCH_CPU_QOS: cpu_normal
   MOUNTS: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
   # Copy the same pinned x86_64 ripgrep binary here; it runs in the sandbox.
   # Check the sandbox connection in env.yaml too. Its /mnt/s3-data runtime
