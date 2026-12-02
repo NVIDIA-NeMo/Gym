@@ -32,6 +32,8 @@ sandbox:
   opensandbox:
     networking:
       enabled: true
+      # Set true only for a deployment enforcing destination ports on egress rules.
+      rule_ports_enforced: false
 
 judge_model:
   responses_api_models:

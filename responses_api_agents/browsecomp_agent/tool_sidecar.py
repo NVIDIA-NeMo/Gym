@@ -136,12 +136,16 @@ def sidecar_spec(
         name="tools",
         image=config.image,
         resources=config.resources,
+        ports=(config.port,),
+        provider_options={
+            "network_policy": restricted_network_policy("opensandbox", [f"https://{_SEARCH_HOSTS[search_provider]}"])
+        },
         env={
             "BROWSECOMP_TOOL_SETTINGS": json.dumps({**settings, "port": config.port}),
             "BROWSECOMP_TOOL_TOKEN": tool_token,
         },
     )
-    policy = restricted_network_policy("opensandbox", [model_url, f"https://{_SEARCH_HOSTS[search_provider]}"])
+    policy = restricted_network_policy("opensandbox", [model_url])
     return replace(spec, sidecars=(tools,), provider_options={**spec.provider_options, "network_policy": policy})
 
 

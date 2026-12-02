@@ -36,13 +36,13 @@ CONFIG = {
 
 
 @pytest.mark.parametrize(
-    "model,targets",
+    "model,target",
     [
-        ("http://model:8000/v1", ["api.tavily.com", "model"]),
-        ("http://10.20.30.40:8000/v1", ["10.20.30.40", "api.tavily.com"]),
+        ("http://model:8000/v1", "model"),
+        ("http://10.20.30.40:8000/v1", "10.20.30.40"),
     ],
 )
-def test_native_policy_allows_only_search_and_inference(model, targets):
+def test_main_reaches_inference_and_tools_sidecar_reaches_search(model, target):
     spec = sidecar_spec(
         SandboxSpec(image="python:3.13-slim", ttl_s=600, metadata={"episode": "one"}),
         config=BrowsecompToolSidecarConfig(**CONFIG),
@@ -54,10 +54,14 @@ def test_native_policy_allows_only_search_and_inference(model, targets):
     assert spec.metadata == {"episode": "one"}
     assert len(spec.sidecars) == 1 and spec.sidecars[0].name == "tools"
     assert spec.sidecars[0].env["BROWSECOMP_TOOL_TOKEN"] == "test-grant"
+    assert spec.sidecars[0].ports == (8080,)
+    assert spec.sidecars[0].provider_options == {
+        "network_policy": {"defaultAction": "deny", "egress": [{"action": "allow", "target": "api.tavily.com"}]}
+    }
     assert spec.provider_options == {
         "network_policy": {
             "defaultAction": "deny",
-            "egress": [{"action": "allow", "target": target} for target in targets],
+            "egress": [{"action": "allow", "target": target}],
         }
     }
     assert not spec.ports, "Tools need no externally exposed pod port"
@@ -177,7 +181,9 @@ def seeded_agent(monkeypatch):
     server_client.head_server_config = SimpleNamespace(host="head", port=11000)
     server_client._build_server_base_url.return_value = "http://head:11000"
     monkeypatch.setattr(
-        app, "resolve_provider_config", lambda *args: {"opensandbox": {"networking": {"enabled": True}}}
+        app,
+        "resolve_provider_config",
+        lambda *args: {"opensandbox": {"networking": {"enabled": True, "rule_ports_enforced": True}}},
     )
     sidecar = MagicMock(
         start=AsyncMock(), close=AsyncMock(), metrics=AsyncMock(return_value={"async_tavily_calls": []})
@@ -208,10 +214,13 @@ async def test_seed_creates_tools_sidecar_and_replaces_host_tool_access(seeded_a
     sidecar.close.assert_awaited_once()
 
 
-async def test_disabled_peer_networking_rejects_seed_before_allocation(seeded_agent, monkeypatch):
+@pytest.mark.parametrize(
+    "networking,missing", [({}, "networking.enabled"), ({"enabled": True}, "networking.rule_ports_enforced")]
+)
+async def test_missing_peer_capability_rejects_seed_before_allocation(seeded_agent, monkeypatch, networking, missing):
     agent, app, _, _ = seeded_agent
-    monkeypatch.setattr(app, "resolve_provider_config", lambda *args: {"opensandbox": {}})
-    with pytest.raises(AgentSeedRejectedError, match="networking.enabled"):
+    monkeypatch.setattr(app, "resolve_provider_config", lambda *args: {"opensandbox": {"networking": networking}})
+    with pytest.raises(AgentSeedRejectedError, match=missing):
         await agent._seed_agent_session_state(_seed())
     app.AsyncSandbox.assert_not_called()
 
@@ -370,7 +379,6 @@ async def test_runner_receives_no_host_cookies_or_callbacks_and_returns_metrics(
     assert payload["model_url"] == (model_base_url or "http://model:9001/v1")
     spec = app.AsyncSandbox.return_value.start.await_args.args[0]
     assert {rule["target"] for rule in spec.provider_options["network_policy"]["egress"]} == {
-        "api.tavily.com",
         "10.20.30.40" if model_base_url else "model",
     }
     sidecar.metrics.assert_awaited_once()

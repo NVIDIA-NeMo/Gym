@@ -502,11 +502,12 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 "tool_sidecar requires an agent-owned OpenSandbox sandbox and one direct HTTP resources grant"
             )
-        if (
-            sidecar_config is not None
-            and provider_config["opensandbox"].get("networking", {}).get("enabled") is not True
-        ):
-            raise AgentSeedRejectedError("tool_sidecar requires OpenSandbox networking.enabled=true")
+        if sidecar_config is not None:
+            networking = provider_config["opensandbox"].get("networking") or {}
+            if networking.get("enabled") is not True:
+                raise AgentSeedRejectedError("tool_sidecar requires OpenSandbox networking.enabled=true")
+            if networking.get("rule_ports_enforced") is not True:
+                raise AgentSeedRejectedError("tool_sidecar requires OpenSandbox networking.rule_ports_enforced=true")
         if owns_sandbox:
             try:
                 spec = dict(self.config.sandbox_config)

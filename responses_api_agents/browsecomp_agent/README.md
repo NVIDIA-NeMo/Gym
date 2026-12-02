@@ -48,6 +48,8 @@ Host `/v1/responses` and `/run` are disabled by default. Development-only compat
 
 The [sidecar configuration](../../resources_servers/browsecomp_advanced_harness/configs/browsecomp_opensandbox_tool_sidecar.yaml) runs the agent and tools in separate sandboxes in one OpenSandbox placement group. It requires provider support for named sidecars, direct peer IPs, and a main image where the provider can set the `tools` hostname. The agent calls `http://tools:8080` with a per-rollout bearer grant. The tools sandbox holds the search credential. The supervisor reads its metrics before teardown, and the outside verifier checks the exclusion-list digest before grading.
 
+Set `++sandbox.opensandbox.networking.rule_ports_enforced=true` when your OpenSandbox deployment enforces port-specific egress. The agent refuses to start a sidecar without this capability.
+
 Build the tools image from the same Gym revision as the agent. Supply the same exclusion list to the build and the outside resources server.
 
 ```bash
@@ -56,7 +58,7 @@ docker build -f resources_servers/browsecomp_advanced_harness/Dockerfile.tools \
   -t browsecomp-tools:local .
 ```
 
-Set `GYM_BROWSECOMP_TOOLS_IMAGE` to an image the provider can pull and `BROWSECOMP_POLICY_MODEL_HOST` to a sandbox-reachable address on the machine running the Gym policy adapter (port 8000 in the example). Keep the head, agent, verifier and judge on loopback. Supply the upstream policy, search and judge settings named in the configuration. For an external Responses service with a deployment prefix, set `tool_sidecar.model_base_url` to its full API base URL and disable Gym token capture. The provider allows egress to the selected search API and policy host, and adds the tools peer to the main sandbox's policy.
+Set `GYM_BROWSECOMP_TOOLS_IMAGE` to an image the provider can pull and `BROWSECOMP_POLICY_MODEL_HOST` to a sandbox-reachable address on the machine running the Gym policy adapter (port 8000 in the example). Keep the head, agent, verifier and judge on loopback. Supply the upstream policy, search and judge settings named in the configuration. For an external Responses service with a deployment prefix, set `tool_sidecar.model_base_url` to its full API base URL and disable Gym token capture. The main sandbox may reach the policy host and the tools service port. The tools sidecar may reach the selected search API.
 
 ## License
 
