@@ -130,6 +130,8 @@
     "tests/unit_tests/agents/test_agent_session_retries.py": 0.47,
     "tests/unit_tests/agents/test_agent_sessions.py": 1.28,
     "tests/unit_tests/metrics/test_aggregate_metrics.py": 1.78,
+    "tests/unit_tests/benchmarks/bioprobench/test_prepare.py": 0.03,
+    "tests/unit_tests/benchmarks/bioprobench/test_scoring.py": 0.01,
     "tests/unit_tests/benchmarks/test_arc_agi_create_dataset.py": 1.72,
     "tests/unit_tests/rollouts/test_batch_status.py": 0.5,
     "tests/unit_tests/benchmarks/test_beam_prepare.py": 0.04,

@@ -18,7 +18,7 @@ REVISION = "dec67450c8040250ea7751c7a3e77b3ac1e2e853"  # pragma: allowlist secre
 SOURCE = f"https://huggingface.co/datasets/BioProBench/BioProBench/resolve/{REVISION}"
 HERE = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = HERE / "data" / "test"
-TASK_TYPES = ['ORD', 'ERR', 'PQA']
+TASK_TYPES = ["ORD", "ERR", "PQA"]
 
 
 def render_task(task_type: TaskType, row: dict) -> tuple[str, dict, str]:
@@ -73,6 +73,7 @@ def render_task(task_type: TaskType, row: dict) -> tuple[str, dict, str]:
 def _write_dataset(destination: Path, task_type: TaskType, rows: list[dict]) -> None:
     destination.mkdir()
     (destination / "dataset.toml").write_text(
+        f"# Source: {SOURCE}/{task_type}_test.json\n"
         f'[dataset]\nname = "nemo-gym/bioprobench-{task_type.lower()}"\nversion = "0.1.0"\n\n'
         '# Source task data is licensed under CC BY-NC 4.0.\n[gym]\ntype = "benchmark"\nverified = false\n'
         'allowed_agents = ["direct_text_agent"]\n',
