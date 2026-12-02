@@ -714,10 +714,9 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         if not parsed_ok:
             # A judge reply with no parseable ``correct: yes|no`` verdict is an unusable grade, not a
             # wrong answer: raising JudgeError routes the row to the judge_failed sidecar (reward excluded
-            # from aggregate metrics) instead of silently scoring a correct answer 0 with no mask. This
-            # matches the sibling search-judge servers (opencode_search, browsecomp_advanced_harness),
-            # which share this judge prompt and treat an invalid verdict as the documented exception in
-            # nemo_gym.verification.judge.
+            # from aggregate metrics) instead of silently scoring a correct answer 0 with no mask.
+            # Tavily explicitly adopts the per-benchmark invalid-verdict exception documented in
+            # nemo_gym.verification.judge; sibling search servers keep malformed replies as scored zeros.
             return judge_evaluation, JudgeError("tavily_search judge reply had no parseable 'correct: yes|no' verdict")
         return judge_evaluation, None
 
