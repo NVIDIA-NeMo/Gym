@@ -20,6 +20,7 @@ from nemo_gym.agents import (
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     AgentSessionSetupError,
+    NothingCapturedError,
     OutcomeAction,
     agent_outcome_policy,
     check_agent_seed_rejected,
@@ -217,11 +218,17 @@ async def test_a_taken_port_is_retried_on_another(sandbox: AsyncMock) -> None:
 
 
 class _FakeSession:
-    """A sandbox session that stages the activation, then collects ``result`` as the runner would write it."""
+    """A sandbox session that stages the activation, then collects ``result`` as the runner would write it.
 
-    def __init__(self, result: dict[str, Any]) -> None:
+    With no ``result`` the runner wrote none, and ``cleanup`` is the supervisor's receipt.
+    """
+
+    def __init__(self, result: dict[str, Any] | None, cleanup: dict[str, Any] | None = None) -> None:
         self.session_dir = "/tmp/auto-ontology-sessions/s1"
-        self.sandbox = object()
+        self.sandbox = AsyncMock()
+        # `test -f` on the result file.
+        self.sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0 if result else 1)
+        self.cleanup = cleanup
         self.result = result
         self.uploads: dict[str, str] = {}
         self.argv: list[str] = []
@@ -274,7 +281,8 @@ def activate(monkeypatch: pytest.MonkeyPatch, staged: dict[str, str]):  # noqa: 
             "_agent_session_id_from_request",
             lambda self, request: "session",
         )
-        staged[f"{session.session_dir}/result.json"] = json.dumps(session.result)
+        if session.result is not None:
+            staged[f"{session.session_dir}/result.json"] = json.dumps(session.result)
         return state
 
     return seat
@@ -402,6 +410,30 @@ async def test_an_episode_that_submitted_nothing_is_graded(activate) -> None:  #
 
     assert reply.status != "failed"
     assert agent_outcome_policy(reply) == OutcomeAction.VERIFY
+
+
+async def test_an_episode_stopped_at_its_time_limit_is_graded_as_incomplete(activate) -> None:  # noqa: ANN001
+    agent = _agent()
+    activate(agent, _FakeSession(None, cleanup={"timed_out": True, "cleanup_confirmed": True}))
+
+    reply = await agent.responses(_request(), NeMoGymResponseCreateParamsNonStreaming(input="question"))
+
+    assert reply.status == "incomplete"
+    assert reply.output_text == "Auto Ontology submitted no query (episode_timeout)."
+    assert agent_outcome_policy(reply) == OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    "cleanup",
+    [None, {"timed_out": False, "cleanup_confirmed": True}, {"timed_out": True, "cleanup_confirmed": False}],
+    ids=["no receipt", "the runner crashed", "the stop is not confirmed"],
+)
+async def test_an_episode_with_no_result_otherwise_fails_the_activation(activate, cleanup) -> None:  # noqa: ANN001
+    agent = _agent()
+    activate(agent, _FakeSession(None, cleanup=cleanup))
+
+    with pytest.raises(NothingCapturedError):
+        await agent.responses(_request(), NeMoGymResponseCreateParamsNonStreaming(input="question"))
 
 
 def test_the_runner_reports_the_model_server_s_status_or_no_reply() -> None:
