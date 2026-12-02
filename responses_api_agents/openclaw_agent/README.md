@@ -43,35 +43,12 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
-OpenClaw removes `<think>` tags from an assistant reply before it returns the reply on later requests. It
-returns reasoning that arrived in a separate field (`reasoning_content`) instead. Gym's `vllm_model` sends a
-reasoning model's reasoning inline, as `<think>` tags, unless told otherwise, so by default a model served that
-way does not see its earlier reasoning in an OpenClaw session. Set `separate_reasoning_in_chat_replies: true` on
-that model server to give OpenClaw the reasoning in the field it returns:
-
-```yaml
-policy_model:
-  responses_api_models:
-    vllm_model:
-      uses_reasoning_parser: true
-      separate_reasoning_in_chat_replies: true
-```
-
-Separately, at the default `thinking: off`, OpenClaw 2026.11.5 discards a reply's reasoning as it arrives, unless
-it recognizes the model ID as one that needs the reasoning returned. Set its compat flag on the agent for any
-model server whose replies carry `reasoning_content` (`vllm_model` with the setting above, or another server in
-front of such an endpoint); OpenClaw then keeps the reasoning and returns it as `reasoning_content`:
-
-```yaml
-openclaw_agent:
-  responses_api_agents:
-    openclaw_agent:
-      model_compat:
-        requiresReasoningContentOnAssistantMessages: true
-```
-
-The model's chat template must keep the returned reasoning too. For Super templates that default to dropping
-historical thinking, also set `chat_template_kwargs.truncate_history_thinking: false` on the same server.
+To let the model see its earlier reasoning after a tool call, add
+`--config responses_api_agents/openclaw_agent/configs/profiles/replay_reasoning.yaml` after your
+OpenClaw and vLLM model configs. This preset keeps OpenClaw’s `thinking` set to `off` and uses the
+reasoning effort configured on the model server. Omit the preset to keep the default behavior.
+If your model’s chat template discards historical reasoning, enable history in the template as well
+(for example, `chat_template_kwargs.truncate_history_thinking: false` for templates supporting that option).
 
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
@@ -115,9 +92,10 @@ Session install/close timeouts default to 600/60 seconds.
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json`
-- `openclaw_version`: exact version to pin on install (npm ranges such as `^2026.9.0`
-  are rejected); overridden by the `OPENCLAW_VERSION` env var, and falls back to
-  `setup_openclaw.DEFAULT_OPENCLAW_VERSION`. An already-installed `openclaw` is only
+- `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+  Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
+  The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
+  An already-installed `openclaw` is only
   reused when `openclaw --version` reports exactly the resolved version; anything else
   is reinstalled on first local use after a restart. The `node` it would run must also satisfy the
   release's `engines.node` range, since 2026.11.5 prints its version on an unsupported Node but refuses to run.
