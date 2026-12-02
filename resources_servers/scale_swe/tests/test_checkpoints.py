@@ -11,6 +11,7 @@ exports the capture alone, with scale_swe's own capture outcomes.
 import asyncio
 import time
 from pathlib import Path
+from runpy import run_path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,7 +28,6 @@ from resources_servers.scale_swe.verification import TEST_OUTPUT_BEGIN, Verifica
 from resources_servers.swebench.testing.checkpoint_conformance import (
     FakeSandboxProvider,
     FakeSnapshotProvider,
-    check_sandbox_session_checkpoints,
     checkpointing_config,
 )
 
@@ -186,33 +186,16 @@ async def restore(client: httpx.AsyncClient, checkpoint_dir: Path) -> None:
         assert reply.status_code == 200, reply.text
 
 
-async def test_scale_swe_conforms_to_the_sandbox_session_checkpoint_contract(tmp_path: Path) -> None:
-    def factory(provider: Any, global_config: dict) -> Any:
-        provider._exec_results = git_results
-        return make_server(provider, global_config)
-
-    await check_sandbox_session_checkpoints(factory, episode_seed(), tmp_path / "state", verify_body=verify_body())
+# gym env test runs from the server directory, whose local tests package shadows the root tests package.
+_helpers = run_path(str(Path(__file__).resolve().parents[3] / "tests/helpers/swe_repo_task_checkpoints.py"))
 
 
-async def test_an_episode_seed_lends_the_prepared_checkout_and_keeps_what_the_capture_needs(tmp_path: Path) -> None:
-    provider = FakeSnapshotProvider(git_results)
-    server = make_server(provider, checkpointing_config(tmp_path))
-    async with http(server) as client:
-        reply = await seed(client, episode_seed())
-
-    access = reply.json()["sandbox_access"]
-    assert access["workdir"] == WORKDIR
-    assert access["connection"]["provider_config_ref"] == "sandbox"
-    assert server._export_task_sandbox_state("rs-1") == {
-        "pristine_untracked": ["notes.txt"],
-        "base_commit": BASE_COMMIT,
-    }
-    # A replayed verify grades the saved patch, so the checkpoint does not wait for grading.
-    assert reply.headers["x-ng-checkpoint-verify"] == "replay"
-    [box] = provider.boxes.values()
-    # The repository is prepared (anti-cheat scrub, committer identity) before the agent gets the sandbox.
-    assert any("anti_cheat" in command for command in box["commands"]), box["commands"]
-    assert any("git config --global user.email" in command for command in box["commands"])
+@pytest.mark.parametrize("scenario", [*_helpers["SCENARIOS"], "restore_applies_the_restoring_job_s_egress_rule"])
+async def test_the_checkpoints_every_repository_task_server_shares(monkeypatch, tmp_path, scenario):
+    # The seed reads HEAD: the patch is taken against the commit the agent starts from.
+    await _helpers["check_repo_task_checkpoints"](
+        monkeypatch, tmp_path, "scale_swe", "ScaleSWE", scenario, records_base_commit=True
+    )
 
 
 async def test_verify_captures_the_patch_once_grades_it_in_a_fresh_sandbox_and_replays_the_verdict(
@@ -363,105 +346,6 @@ async def test_a_restore_keeps_the_outcome_of_a_capture_that_failed(
             assert reply["failure_kind"] == "verifier_error"
 
 
-async def test_a_restore_continues_in_a_fork_and_captures_against_the_saved_base(
-    tmp_path: Path, grading: AsyncMock
-) -> None:
-    provider = FakeSnapshotProvider(git_results)
-    config = checkpointing_config(tmp_path / "state")
-    async with http(make_server(provider, config)) as client:
-        await seed(client, episode_seed())
-        await checkpoint(client, "c1", tmp_path / "ckpt")
-    assert len(provider.snapshots) == 1
-
-    async with http(make_server(provider, config)) as client:
-        await restore(client, tmp_path / "ckpt")
-        reseeded = await seed(client, episode_seed(attempt=1))
-        verified = await client.post("/ng-rollout/r-a1/verify", json=verify_body())
-
-    fork = reseeded.json()["sandbox_access"]["connection"]["descriptor"]["sandbox_id"]
-    assert provider.boxes[fork]["from_snapshot"] is not None, "the replacement attempt continues in the fork"
-    assert provider.created_from_image() == 1, "the fork is not set up again"
-    assert verified.status_code == 200, verified.text
-    [diff] = [command for command in provider.boxes[fork]["commands"] if "add -N ." in command]
-    assert f"diff {BASE_COMMIT}" in diff, "the patch is taken against the same base after a restore"
-    assert verified.json()["model_patch"] == AGENT_SECTION, (
-        "the files untracked before the agent started are restored with the session"
-    )
-    assert graded_patches(grading) == [AGENT_SECTION]
-
-
-async def test_a_restore_forks_the_agent_sandbox_with_the_restoring_job_s_egress_rule(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The saved rule allows the host of the model server that ran when the checkpoint was taken."""
-    model_url = {"now": "http://10.0.0.1:8000"}
-    for module in ("resources_servers.scale_swe.app", "resources_servers.swebench.repo_task_sessions"):
-        monkeypatch.setattr(f"{module}.resolve_provider_config", lambda *_: {"opensandbox": {}})
-    monkeypatch.setattr("resources_servers.swebench.repo_task_sessions.get_global_config_dict", lambda: {})
-    monkeypatch.setattr("resources_servers.swebench.agent_network.resolve_provider_config", lambda *_: ["opensandbox"])
-    monkeypatch.setattr("resources_servers.swebench.agent_network.get_server_url", lambda _: model_url["now"])
-
-    class RecordingProvider(FakeSnapshotProvider):
-        """Keeps the egress rule each sandbox was created with."""
-
-        def __init__(self) -> None:
-            super().__init__(git_results)
-            self.rules: dict[str, Any] = {}
-
-        async def create(self, spec: Any) -> Any:
-            handle = await super().create(spec)
-            self.rules[handle.sandbox_id] = spec.provider_options.get("network_policy")
-            return handle
-
-        async def create_from_snapshot(self, snapshot_id: str, spec: Any) -> Any:
-            handle = await super().create_from_snapshot(snapshot_id, spec)
-            self.rules[handle.sandbox_id] = spec.provider_options.get("network_policy")
-            return handle
-
-    def allowing(host: str) -> dict[str, Any]:
-        return {"defaultAction": "deny", "egress": [{"action": "allow", "target": host}]}
-
-    provider = RecordingProvider()
-    config = checkpointing_config(tmp_path / "state")
-    blocked = {
-        "enforce_agent_no_network": True,
-        "sandbox_model_server": {"type": "responses_api_models", "name": "policy_model"},
-    }
-    async with http(make_server(provider, config, **blocked)) as client:
-        await seed(client, episode_seed())
-        await checkpoint(client, "c1", tmp_path / "ckpt")
-    [seeded] = provider.rules
-    assert provider.rules[seeded] == allowing("10.0.0.1")
-
-    # The job is resubmitted on other nodes: its model server has another host.
-    model_url["now"] = "http://10.0.0.2:8000"
-    async with http(make_server(provider, config, **blocked)) as client:
-        reply = await client.post(
-            "/ng-control/v1/checkpoint/restore",
-            json=control("r1", checkpoint_dir=str(tmp_path / "ckpt"), episode_ids=[{"rollout_id": "r"}]),
-            headers=AUTH,
-        )
-        assert reply.status_code == 200, reply.text
-
-    [fork] = [sandbox_id for sandbox_id in provider.rules if sandbox_id != seeded]
-    assert provider.boxes[fork]["from_snapshot"] is not None
-    assert provider.rules[fork] == allowing("10.0.0.2"), "the fork can reach the model server that now runs"
-
-
-async def test_an_agent_s_own_run_still_seeds_with_the_flat_row(graders: FakeSandboxProvider) -> None:
-    provider = FakeSnapshotProvider(git_results)
-    async with http(make_server(provider, {})) as client:
-        seeded = await client.post("/seed_session", json={**ROW, "responses_create_params": {"input": []}})
-        verified = await client.post("/verify", json=verify_body())
-
-    assert seeded.status_code == 200, seeded.text
-    # The task sandbox is on the provider every task sandbox shares.
-    assert seeded.json()["sandbox_handle"] in provider.boxes
-    assert verified.status_code == 200, verified.text
-    assert verified.json()["model_patch"] == AGENT_SECTION
-    assert provider.live() == [] and graders.live() == []
-
-
 async def test_an_agent_s_own_run_cannot_replace_an_episode_session(graders: FakeSandboxProvider) -> None:
     provider = FakeSnapshotProvider(git_results)
     server = make_server(provider, {})
@@ -529,14 +413,3 @@ async def test_a_commit_during_the_stop_after_capture_waits_and_snapshots_nothin
     assert committed.status_code == 200, committed.text
     assert provider.snapshots == {}, "a session past its capture exports its capture, not a sandbox"
     await server.shutdown()
-
-
-def test_a_golden_patch_server_holds_no_session_state() -> None:
-    server = make_server(
-        FakeSnapshotProvider(git_results),
-        {"checkpoint": {"enabled": True, "control_auth_token": TOKEN}},
-        is_verifying_golden_patch=True,
-    )
-    # No state_dir is needed: golden-patch grading seeds no episode sessions, so it checkpoints nothing.
-    server.setup_webserver()
-    assert server.checkpoint_participant.mode == "restart_only"
