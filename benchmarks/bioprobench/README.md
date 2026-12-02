@@ -225,8 +225,8 @@ for the saved demo.
 The benchmark tests live in the core CI test tree:
 
 ```bash
-pytest tests/unit_tests/benchmarks/bioprobench/ -q
-pytest --collect-only tests/unit_tests/benchmarks/bioprobench/ -q
+pytest tests/unit_tests/benchmarks/test_bioprobench.py -q
+pytest --collect-only tests/unit_tests/benchmarks/test_bioprobench.py -q
 ```
 
 The agent server has its own component suite:
