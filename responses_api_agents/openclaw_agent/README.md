@@ -17,13 +17,25 @@ Token IDs and generation log probabilities reach the Gym capture store when the 
 checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
 OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
 that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
-model-visible history must not reuse the original token prefix. A local framework probe using the saved CLI exchanges
+model-visible history must not reuse the original token prefix. Correlated token capture now requires
+`token_id_capture.parent_resolution: source_history`; the adapter refuses `fingerprint` capture before starting
+model inference. A bound model that returns inline token arrays without this supported capture path is also refused,
+because OpenClaw does not return those arrays in its rewritten transcript. Uncaptured inference remains available
+with `return_token_id_information: false` on the bound model.
+
+A local framework probe using the saved CLI exchanges
 represented all four sampled calls as separate roots with source-history capture, `forest_training: true`, and
 `selection_policy: all_captured`. That policy includes usable attempts even if OpenClaw later discards them. Its token
 IDs and log probabilities were synthetic; this does not qualify real-model training, resumed sessions, or compaction.
 The ordinary single-chain segment path retained only the final root in that probe and omitted earlier sampled calls.
 Keep the original exchanges for validation and use a framework version supporting the selected forest configuration.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
+
+For a completed reply, the adapter preserves the provider response ID of the retained final model message. The
+native terminal message must match the returned text and reasoning exactly; a CLI-only mirror, changed fallback,
+failed message, conflicting response ID, later user turn, or ambiguous transcript branch cannot declare that identity.
+This lets capture distinguish separate roots that produce identical final text without changing OpenClaw's replay.
+The provider runtime and actual tool execution remain unchanged.
 
 ## Quick start
 
