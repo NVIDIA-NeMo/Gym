@@ -48,8 +48,8 @@ mcp_atlas_openclaw_agent:
       # The OpenClaw process, inside the environment server's default_episode_timeout_seconds.
       timeout: 2400
       model_timeout_seconds: 1800
-      # No mcp_tool_timeout_seconds: the agent writes it as mcp.servers.<name>.timeout, which OpenClaw 2026.11.5
-      # refuses (its MCP probe fails on the config), so OpenClaw keeps its own MCP request timeout.
+      # Above the resources server's tool_call_timeout_s (1,860 s), so its own timeout message reaches the model.
+      mcp_tool_timeout_seconds: 1900
       datasets:
         - name: mcp_atlas
           type: benchmark
