@@ -26,7 +26,6 @@ from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
 from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
@@ -528,13 +527,14 @@ Example output: "My final verdict is different [[A!=B]]"."""
     def refuse_without_verifier_sandbox(self, access: SandboxAccess | None) -> None:
         """Refuse a /verify that lends no sandbox when this server has no own_verifier_sandbox to grade in.
 
-        It is answered as the request's missing field, HTTP 422, before anything is graded. A subclass whose ``verify``
-        does not call this class's ``verify`` calls this first.
+        It is answered as the request's missing field, HTTP 422 with FastAPI's body, before anything is graded. As an
+        HTTPException it keeps that status under observe_verifier too. A subclass whose ``verify`` does not call this
+        class's ``verify`` calls this first.
         """
         if access is None and self.config.own_verifier_sandbox is None:
             message = "Field required: grading needs a sandbox lent to /verify, or own_verifier_sandbox configured"
-            raise RequestValidationError(
-                [{"type": "missing", "loc": ("body", NG_SANDBOX_ACCESS_KEY), "msg": message, "input": None}]
+            raise HTTPException(
+                422, [{"type": "missing", "loc": ["body", NG_SANDBOX_ACCESS_KEY], "msg": message, "input": None}]
             )
 
     async def verify(self, body: LibraryJudgeMathVerifyRequest) -> LibraryJudgeMathVerifyResponse:

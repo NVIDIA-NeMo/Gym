@@ -1714,16 +1714,28 @@ class TestLentSandboxCheck:
         }
         return TestClient(server.setup_webserver(), raise_server_exceptions=False).post("/verify", json=row)
 
+    @mark.parametrize("observed", [False, True], ids=["plain", "observed"])
     @mark.parametrize("answer", ["", "4", "\\boxed{4}"])
-    def test_verify_without_a_sandbox_refuses_before_scoring(self, server, answer: str) -> None:
+    def test_verify_without_a_sandbox_refuses_before_scoring(
+        self, server, tmp_path: Path, answer: str, observed: bool
+    ) -> None:
         from fastapi.testclient import TestClient
 
+        path = "/verify"
+        if observed:
+            # gym eval submit turns observability on; its rollout routes run /verify inside observe_verifier.
+            server.server_client.global_config_dict = {
+                "observability_enabled": True,
+                "model_call_capture_dir": str(tmp_path),
+            }
+            path = "/ng-rollout/r1/verify"
         # The response model deliberately hides the loan in dumps, as would a replayed or direct request.
         row = self._request(answer).model_dump(mode="json")
         assert "ng_sandbox_access" not in row
-        response = TestClient(server.setup_webserver()).post("/verify", json=row)
+        response = TestClient(server.setup_webserver(), raise_server_exceptions=False).post(path, json=row)
         assert response.status_code == 422
-        assert any(error["loc"][-1] == "ng_sandbox_access" for error in response.json()["detail"])
+        # ns_tools tells a grader that needs a loan by exactly this location.
+        assert any(error["loc"] == ["body", "ng_sandbox_access"] for error in response.json()["detail"])
         assert "reward" not in response.json()
 
     @mark.parametrize(("answer", "reward"), [("2 + 2 = \\boxed{4}", 1.0), ("\\boxed{5}", 0.0)])

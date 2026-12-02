@@ -668,6 +668,19 @@ class TestLentSandbox:
         assert result.reward == approx(1.0)
         assert result.extracted_verdict == "TRUE"
 
+    def test_a_request_without_a_loan_is_refused_before_grading(self, server: UGPhysicsJudgeResourcesServer) -> None:
+        # This verify calls _verify_answer itself, so it must refuse as math_with_judge's does: HTTP 422 for the
+        # missing field, with nothing graded, while no own_verifier_sandbox is configured.
+        from fastapi.testclient import TestClient
+
+        row = self._request().model_dump(mode="json")
+        assert "ng_sandbox_access" not in row
+
+        response = TestClient(server.setup_webserver(), raise_server_exceptions=False).post("/verify", json=row)
+
+        assert response.status_code == 422
+        assert any(error["loc"] == ["body", "ng_sandbox_access"] for error in response.json()["detail"])
+
     async def test_a_sandbox_that_cannot_check_masks_the_sample(
         self, server: UGPhysicsJudgeResourcesServer, monkeypatch: MonkeyPatch
     ) -> None:
