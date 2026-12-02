@@ -1,3 +1,6 @@
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 math_with_code:
   resources_servers:
     math_with_code:
@@ -41,5 +44,13 @@ math_with_code_environment_server:
       agent_server:
         type: responses_api_agents
         name: math_with_code_simple_agent
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports:
       - direct_http

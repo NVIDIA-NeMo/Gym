@@ -18,8 +18,11 @@ python -m scripts.run_harness_conformance \
 Repeat `--harness` for a matrix; omit it to select every registered harness.
 Always use a **new output directory**; existing directories are rejected.
 
-- Simple Agent needs `sh` and uses a direct HTTP shell tool, without a sandbox.
-- Other registered adapters require Linux. Their runtimes come from locked Python
+- Session probes run on Linux. Simple Agent borrows a Docker sandbox from the probe Resources Server.
+  Its direct HTTP shell tool runs the scripted commands in that same container. Codex and the other
+  agent-owned probes start their own Docker containers. Run these probes on a host with a local Docker
+  daemon and its default bridge. Only the per-episode marker directory is mounted from the host.
+- Adapter runtimes come from locked Python
   dependencies or session setup. Hermes runs in its own pinned Python 3.14 worker, which
   the adapter builds on first use with `git`, `uv` and network access.
 - Terminus requires root and `tmux` in a disposable Linux runner. Its runtime creates
@@ -27,8 +30,7 @@ Always use a **new output directory**; existing directories are rejected.
   For example: `sudo .venv/bin/python -m scripts.run_harness_conformance
   --harness terminus_2_sandboxed --output /tmp/terminus-new-run`.
 - NOOA's CI definition uses a disposable container. Mini-SWE, Terminus and NOOA
-  borrow Resources-owned local workspaces; other sandboxed probes use agent-owned
-  workspaces. Commands execute through Gym's local provider.
+  borrow Resources-owned local workspaces on the disposable runner.
 
 The adapter runs its real harness. The runner uses `single_agent_turn_legacy` for
 adapters implementing session seed and close, otherwise `legacy_agent` forwards to

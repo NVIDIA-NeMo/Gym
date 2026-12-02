@@ -71,6 +71,8 @@ class Probe:
     judge_calls: list[dict] = field(default_factory=list)
     seeded: int = 0
     closed: int = 0
+    marker_directory: Path | None = None
+    tool_sandbox: AsyncSandbox | None = field(default=None, init=False)
     finished: bool = False
     completion_proposed: bool = False
     finish_call: dict | None = None
@@ -124,7 +126,7 @@ class Probe:
             if bare in SHELL_TOOLS:
                 index = len(self.tool_calls)
                 token = f"probe_{uuid4().hex}"
-                marker = self.directory / f"tool-{index}.txt"
+                marker = (self.marker_directory or self.directory) / f"tool-{index}.txt"
                 code = self.scenario.tool_exit_code if index == 0 else 0
                 command = f"printf %s {shlex.quote(token)} > {shlex.quote(str(marker))}; printf %s {shlex.quote(token)}; exit {code}"
                 if self.tool_protocol == "terminal_json":
@@ -529,6 +531,17 @@ class Probe:
 
         async def bash(request: Request) -> JSONResponse:
             body = await request.json()
+            if self.tool_sandbox is not None:
+                command = body.get("command")
+                if not isinstance(command, str) or not any(
+                    call["arguments"].get("command") == command for call in self.tool_calls
+                ):
+                    return JSONResponse({"error": "expected a scripted probe command"}, status_code=400)
+                result = await self.tool_sandbox.exec(command, timeout_s=10)
+                return JSONResponse(
+                    {"stdout": result.stdout, "stderr": result.stderr, "exit_code": result.return_code},
+                    status_code=200 if result.return_code == 0 and not result.error_type else 400,
+                )
             process = await asyncio.create_subprocess_exec(
                 "sh",
                 "-c",

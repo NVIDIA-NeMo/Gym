@@ -12,7 +12,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.server_runtime import ClientDisconnectCancellationMiddleware
 from responses_api_agents.wildclawbench_agent.app import WildClawAgent
-from responses_api_agents.wildclawbench_agent.tests.helpers import make_agent, make_pipeline
+from responses_api_agents.wildclawbench_agent.tests.helpers import NativeWorkerTestDriver, make_agent, make_pipeline
 
 
 @pytest.mark.asyncio
@@ -43,7 +43,9 @@ else:
 """
     )
     script.chmod(0o700)
-    environment, agent, resources, calls = make_pipeline(tmp_path, str(script), monkeypatch)
+    environment, agent, resources, calls = make_pipeline(
+        tmp_path, str(script), monkeypatch, driver=NativeWorkerTestDriver
+    )
     monkeypatch.setattr(WildClawAgent, "resolve_model_base_url", lambda *args: "http://localhost/v1")
     original_wait = asyncio.wait_for
 

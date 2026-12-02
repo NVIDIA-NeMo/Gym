@@ -1,3 +1,6 @@
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 mcp_atlas:
   resources_servers:
     mcp_atlas:
@@ -70,4 +73,12 @@ mcp_atlas_environment_server:
         type: responses_api_agents
         name: mcp_atlas_simple_agent
       # The task's tools are the resources server's routes, called over HTTP from the agent session.
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports: [direct_http]

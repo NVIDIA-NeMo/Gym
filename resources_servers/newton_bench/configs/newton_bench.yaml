@@ -1,6 +1,9 @@
 # NewtonBench through the single-agent-turn Environment Server. The Environment Server seeds the Resources Server
 # and Simple Agent sessions, grants the agent direct HTTP access to the experiment and Python tools, runs one agent
 # turn, verifies, then closes both sessions.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
@@ -43,5 +46,13 @@ newton_bench_single_agent_turn:
       agent_server:
         type: responses_api_agents
         name: newton_bench_session_agent
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports:
       - direct_http

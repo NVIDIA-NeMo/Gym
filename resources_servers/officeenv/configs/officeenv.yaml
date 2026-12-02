@@ -6,6 +6,9 @@
 # simple agent one step per activation and reads the resources session's task state between steps (end_on_task_state),
 # so an episode ends before the next model call once its task has ended (complete_task), when the model answers
 # without calling a tool, or after max_episode_steps steps.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
@@ -57,6 +60,14 @@ officeenv_environment_server:
         type: responses_api_agents
         name: officeenv_simple_agent
       # The agent calls the tool routes directly, with the episode's session cookie.
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports: [direct_http]
       # One step per activation: each names this limit, and the simple agent takes one step whatever its max_steps.
       max_episode_steps: 50

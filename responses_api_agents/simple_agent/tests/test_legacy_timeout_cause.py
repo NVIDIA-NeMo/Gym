@@ -175,7 +175,7 @@ async def test_policy_failure_survives_vllm_agent_environment_store(
                 config=SimpleAgentConfig(
                     host="127.0.0.1",
                     port=0,
-                    entrypoint="",
+                    entrypoint="app.py",
                     name="agent",
                     final_on_model_timeout=mode != "timeout_retry",
                     max_model_retries=1 if mode == "503_agent_retried" else 0,

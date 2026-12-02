@@ -22,7 +22,7 @@ from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.rollouts.harness_capabilities import digest_file
 
-from .local_sandbox import prepare_sandbox
+from .local_sandbox import docker_bridge_host, docker_sandbox_spec, prepare_sandbox
 from .registry import HARNESSES
 from .scenarios import SCENARIOS, Scenario
 
@@ -76,9 +76,10 @@ def _config(
     *,
     use_agent_sessions: bool = False,
     scenario: Scenario | None = None,
+    sandbox_host: str = "127.0.0.1",
 ) -> dict:
-    def server(port: int) -> dict:
-        return {"name": "unused", "host": "127.0.0.1", "port": port, "entrypoint": "app.py", "num_workers": 1}
+    def server(port: int, host: str = "127.0.0.1") -> dict:
+        return {"name": "unused", "host": host, "port": port, "entrypoint": "app.py", "num_workers": 1}
 
     defaults_path = (
         Path(__file__).resolve().parents[2] / f"responses_api_agents/{harness}_agent/configs/{harness}_agent.yaml"
@@ -104,6 +105,8 @@ def _config(
     for field in [*settings.get("pop_fields", []), *mode.get("pop_fields", [])]:
         agent.pop(field, None)
     agent = OmegaConf.merge(agent, mode.get("harness_overrides") or {})
+    if use_agent_sessions and mode["sandbox_backend"] == "docker" and agent.get("sandbox_provider"):
+        agent.sandbox_config = OmegaConf.merge(agent.get("sandbox_config") or {}, docker_sandbox_spec(directory))
     if mode.get("requires_workspace"):
         (directory / "workspace").mkdir()
     environment_type = "single_agent_turn_legacy" if use_agent_sessions else "legacy_agent"
@@ -122,12 +125,19 @@ def _config(
             },
         )
     config = {
-        "head_server": {"host": "127.0.0.1", "port": ports["policy_model"]},
+        "head_server": {"host": sandbox_host, "port": ports["policy_model"]},
         "observability_enabled": True,
         "model_call_capture_dir": str(directory / "capture"),
-        "policy_model": {"responses_api_models": {"probe": {**server(ports["policy_model"]), "name": "policy_model"}}},
+        "policy_model": {
+            "responses_api_models": {"probe": {**server(ports["policy_model"], sandbox_host), "name": "policy_model"}}
+        },
         "probe_resources": {
-            "resources_servers": {"probe": {**server(ports["probe_resources"]), "name": "probe_resources"}}
+            "resources_servers": {
+                "probe": {
+                    **server(ports["probe_resources"], sandbox_host if harness == "simple" else "127.0.0.1"),
+                    "name": "probe_resources",
+                }
+            }
         },
         "probe_agent": {"responses_api_agents": {f"{harness}_agent": agent}},
         "probe_environment": {"environment_servers": {environment_type: environment}},
@@ -137,7 +147,8 @@ def _config(
             "responses_api_models": {"probe": {**server(ports["judge_model"]), "name": "judge_model"}}
         }
     if use_agent_sessions and mode["sandbox_backend"]:
-        config["probe_sandbox"] = {mode["sandbox_backend"]: {"concurrency": 1}}
+        backend = mode["sandbox_backend"]
+        config["probe_sandbox"] = {backend: {} if backend == "docker" else {"concurrency": 1}}
     return OmegaConf.to_container(OmegaConf.create(config), resolve=True, throw_on_missing=True)
 
 
@@ -147,7 +158,7 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
     agent_cls = getattr(module, HARNESSES[harness].agent)
     config_cls = agent_cls.model_fields["config"].annotation
     use_agent_sessions = agent_cls.supports_agent_sessions()
-    if use_agent_sessions and HARNESSES[harness].session_requires_linux and sys.platform != "linux":
+    if use_agent_sessions and sys.platform != "linux":
         raise RuntimeError(
             "Conformance probes using agent sessions require Linux; run the probes on a Linux host or in a container"
         )
@@ -170,8 +181,14 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
         if scenario.judge_verifier:
             names.append("judge_model")
         sockets = {name: stack.enter_context(socket.socket()) for name in names}
-        for sock in sockets.values():
-            sock.bind(("127.0.0.1", 0))
+        uses_docker = use_agent_sessions and settings.session.sandbox_backend == "docker"
+        sandbox_host = docker_bridge_host() if uses_docker else "127.0.0.1"
+        for name, sock in sockets.items():
+            visible = name == "policy_model" or (harness == "simple" and name == "probe_resources")
+            sock.bind((sandbox_host if visible else "127.0.0.1", 0))
+        if uses_docker:
+            probe.marker_directory = directory / "markers"
+            probe.marker_directory.mkdir()
         config = _config(
             harness,
             directory,
@@ -179,6 +196,7 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
             timeout,
             use_agent_sessions=use_agent_sessions,
             scenario=scenario,
+            sandbox_host=sandbox_host,
         )
         os.environ["NEMO_GYM_CONFIG_DICT"] = json.dumps(config)
         (directory / "launch.json").write_text(json.dumps(config, indent=2) + "\n")
@@ -237,6 +255,22 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
         sandbox_stack = AsyncExitStack()
         try:
             sandbox_access = await sandbox_stack.enter_async_context(prepare_sandbox(directory, settings))
+            if uses_docker and harness == "simple":
+                from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider
+
+                sandbox = AsyncSandbox(create_provider(config["probe_sandbox"]))
+                spec = SandboxSpec(**docker_sandbox_spec(directory, image="python:3.13-slim"))
+                await sandbox.start(spec)
+                sandbox_stack.push_async_callback(sandbox.stop)
+                probe.tool_sandbox = sandbox
+                sandbox_access = {
+                    "connection": {
+                        "kind": "direct",
+                        "provider_config_ref": "probe_sandbox",
+                        "descriptor": await sandbox.serialize(),
+                    },
+                    "workdir": spec.workdir,
+                }
             apps = {
                 "policy_model": probe.model_app(
                     assistant_message_header=client.assistant_message_header("policy_model")

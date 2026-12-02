@@ -3,6 +3,9 @@
 config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 example_single_tool_call:
   resources_servers:
     example_single_tool_call:
@@ -36,5 +39,13 @@ example_single_tool_call_single_agent_turn:
       agent_server:
         type: responses_api_agents
         name: example_single_tool_call_session_agent
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: [example_single_tool_call]
       resources_tool_transports:
       - direct_http

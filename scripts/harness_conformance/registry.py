@@ -35,7 +35,6 @@ class HarnessDefinition:
     runtime_metadata: dict[str, str] = field(default_factory=dict)
     requires_root: bool = False
     required_commands: tuple[str, ...] = ()
-    session_requires_linux: bool = True
     ci_container: dict[str, str] = field(default_factory=dict)
     ci_packages: tuple[str, ...] = ()
 
@@ -56,7 +55,7 @@ class HarnessDefinition:
                         "sandbox_config": {"workdir": str(directory / "workspace")},
                     },
                     "tool_transports": [],
-                    "sandbox_backend": "local",
+                    "sandbox_backend": "docker",
                 },
                 "legacy": {
                     "harness_overrides": {
@@ -92,10 +91,9 @@ HARNESSES = {
     "simple": HarnessDefinition(
         agent="SimpleAgent",
         builtin=True,
-        session_requires_linux=False,
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"max_steps": 6},
-            "session": {"harness_overrides": None, "tool_transports": ["direct_http"], "sandbox_backend": None},
+            "session": {"harness_overrides": None, "tool_transports": ["direct_http"], "sandbox_backend": "docker"},
             "task_overrides": {
                 "responses_create_params": {
                     "model": "conformance-model",
@@ -369,6 +367,7 @@ HARNESSES = {
         agent="MiniSWESandboxedAgent",
         base_settings=lambda directory, timeout: {
             "requires_sandbox": True,
+            "session": {"sandbox_backend": "local"},
             "harness_overrides": {
                 "harness": {"step_limit": 6, "step_timeout_sec": 10},
                 "agent_timeout_sec": timeout,
@@ -426,6 +425,7 @@ HARNESSES = {
         ci_packages=("tmux",),
         base_settings=lambda directory, timeout: {
             "requires_sandbox": True,
+            "session": {"sandbox_backend": "local"},
             "requires_tmux": True,
             "probe_overrides": {"final_responses": 2, "tool_protocol": "terminal_json"},
             "inherit_adapter_defaults": True,

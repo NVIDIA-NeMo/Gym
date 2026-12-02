@@ -109,7 +109,9 @@ def _environment_server() -> tuple[SingleAgentTurnEnvironmentServer, _Client]:
     global_config = OmegaConf.create(
         {
             "resources": {"resources_servers": {"test": {"host": "resources", "port": 8000, "entrypoint": "app.py"}}},
-            "agent": {"responses_api_agents": {"test": {"host": "agent", "port": 8001, "entrypoint": "app.py"}}},
+            "agent": {
+                "responses_api_agents": {"simple_agent": {"host": "agent", "port": 8001, "entrypoint": "app.py"}}
+            },
         }
     )
     response = _agent_response()
@@ -467,7 +469,7 @@ def test_task_source_naming_another_instance_is_rejected() -> None:
 
 def _adapter_with_different_agent_resources() -> tuple[SingleAgentTurnLegacyEnvironmentServer, _Client]:
     environment_server, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update(
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update(
         {"resources_server": {"type": "resources_servers", "name": "agents_resources"}}
     )
     return SingleAgentTurnLegacyEnvironmentServer(config=environment_server.config, server_client=client), client
@@ -682,7 +684,7 @@ async def test_protocol_failure_metadata_survives_collection(
 async def test_a_flat_row_keeps_the_agents_skip_verification_after_leaving_the_relay() -> None:
     # Under the legacy_agent relay, the agent's /run honored the setting Gym copies into agent configs.
     environment_server, client = _environment_server()
-    client.global_config_dict.agent.responses_api_agents.test.update(
+    client.global_config_dict.agent.responses_api_agents.simple_agent.update(
         {"skip_verification": True, "skip_verification_reward": 0.25}
     )
     del client.responses[4]
