@@ -3,9 +3,11 @@
 """Incremental file sync between a task's shared-filesystem run directory and its sandbox.
 
 Both sides use the same absolute task-root path. A single manifest records the
-state (type, size, whole-second mtime or link target) both sides last agreed
-on, so each direction moves only changed entries as one tar delta. Tar keeps
-mtimes, which keeps both listings comparable after a transfer.
+state both sides last agreed on: type, link target, and for a file its size plus
+its sha256 (files below ``HASH_LIMIT``) or its whole-second mtime (larger files,
+which tar keeps). Each direction moves only changed entries as one tar delta. A
+content hash catches a rewrite that keeps size and mtime; for files of
+``HASH_LIMIT`` or more, only size and mtime are compared.
 
 The broker uploads the staged public task data itself.
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import logging
 import os
 import shlex
@@ -40,6 +43,8 @@ EXCLUDES = (
     "logs/nooa-mlebench.log",
 )
 REMOTE_TMP = "/tmp/.nooa-sync"
+# Files below this size are compared by sha256 on both sides.
+HASH_LIMIT = 64 << 20
 
 Key = tuple
 
@@ -55,8 +60,28 @@ def excluded(relative: str, extra: set[str] | frozenset[str] = frozenset()) -> b
     return False
 
 
-def host_manifest(root: Path, extra: set[str] | frozenset[str] = frozenset()) -> dict[str, Key]:
-    """List files, symlinks and directories under ``root`` without following links."""
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_key(size: int, mtime: float, sha256: str | None) -> Key:
+    return ("f", size, f"sha256:{sha256}") if sha256 is not None else ("f", size, int(mtime))
+
+
+def host_manifest(
+    root: Path,
+    extra: set[str] | frozenset[str] = frozenset(),
+    cache: dict[str, tuple[tuple, str]] | None = None,
+) -> dict[str, Key]:
+    """List files, symlinks and directories under ``root`` without following links.
+
+    ``cache`` (relative path -> (stat identity, sha256)) skips re-hashing an untouched file; the
+    stat identity includes ctime, which a rewrite always changes.
+    """
     manifest: dict[str, Key] = {}
     pending = [root]
     while pending:
@@ -76,20 +101,60 @@ def host_manifest(root: Path, extra: set[str] | frozenset[str] = frozenset()) ->
                 pending.append(Path(entry.path))
             elif entry.is_file(follow_symlinks=False):
                 stat = entry.stat(follow_symlinks=False)
-                manifest[relative] = ("f", stat.st_size, int(stat.st_mtime))
+                sha256 = None
+                if stat.st_size < HASH_LIMIT:
+                    identity = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+                    cached = cache.get(relative) if cache is not None else None
+                    if cached is not None and cached[0] == identity:
+                        sha256 = cached[1]
+                    else:
+                        try:
+                            sha256 = _sha256_file(entry.path)
+                        except OSError:  # gone or replaced by a link meanwhile
+                            continue
+                        if cache is not None:
+                            cache[relative] = (identity, sha256)
+                manifest[relative] = file_key(stat.st_size, stat.st_mtime, sha256)
     return manifest
 
 
-def sandbox_listing_command(root: str, output: str) -> str:
-    """``find`` records: type, size, mtime, link target, relative path (NUL-separated)."""
+def sandbox_listing_script(root: str) -> str:
+    """``find`` records on stdout: type, size, mtime, link target, relative path (NUL-separated)."""
+    return f"cd {shlex.quote(root)} && find . -mindepth 1 -path ./data -prune -o -printf '%y\\0%s\\0%T@\\0%l\\0%P\\0'"
+
+
+def sandbox_hash_script(root: str) -> str:
+    """``sha256sum -z`` of every regular file below ``HASH_LIMIT`` on stdout."""
     return (
-        f"mkdir -p {REMOTE_TMP} && cd {shlex.quote(root)} && "
-        f"find . -mindepth 1 -path ./data -prune -o "
-        f"-printf '%y\\0%s\\0%T@\\0%l\\0%P\\0' > {shlex.quote(output)}"
+        f"cd {shlex.quote(root)} && find . -mindepth 1 -path ./data -prune -o "
+        f"-type f -size -{HASH_LIMIT}c -print0 | xargs -0 -r sha256sum -z --"
     )
 
 
-def parse_sandbox_listing(raw: bytes, extra: set[str] | frozenset[str] = frozenset()) -> dict[str, Key]:
+def sandbox_listing_command(root: str, output: str) -> str:
+    """The listing to ``output`` and the hashes to ``output``.sum."""
+    out = shlex.quote(output)
+    sums = shlex.quote(output + ".sum")
+    return (
+        f"mkdir -p {REMOTE_TMP} && {{ {sandbox_listing_script(root)}; }} > {out} && "
+        f"{{ {sandbox_hash_script(root)}; }} > {sums}"
+    )
+
+
+def parse_sandbox_hashes(raw: bytes) -> dict[str, str]:
+    """``sha256sum -z`` output ("<hex>  ./<path>" records) -> relative path: hex."""
+    hashes = {}
+    for record in raw.split(b"\0"):
+        if len(record) > 66:
+            path = record[66:].decode("utf-8", "surrogateescape")
+            hashes[path[2:] if path.startswith("./") else path] = record[:64].decode()
+    return hashes
+
+
+def parse_sandbox_listing(
+    raw: bytes, extra: set[str] | frozenset[str] = frozenset(), sums: bytes = b""
+) -> dict[str, Key]:
+    hashes = parse_sandbox_hashes(sums)
     fields = raw.split(b"\0")
     manifest: dict[str, Key] = {}
     for index in range(0, len(fields) - 4, 5):
@@ -103,7 +168,10 @@ def parse_sandbox_listing(raw: bytes, extra: set[str] | frozenset[str] = frozens
         elif kind == "d":
             manifest[path] = ("d",)
         elif kind == "f":
-            manifest[path] = ("f", int(size), int(float(mtime)))
+            sha256 = hashes.get(path) if int(size) < HASH_LIMIT else None
+            if int(size) < HASH_LIMIT and sha256 is None:
+                continue  # appeared after the hash pass: the next sync sees it
+            manifest[path] = file_key(int(size), float(mtime), sha256)
     return manifest
 
 
@@ -173,6 +241,7 @@ class SandboxSync:
         self.scratch_dir = Path(scratch_dir or tempfile.gettempdir())
         self.synced: dict[str, Key] = {}
         self.ignored: set[str] = set()
+        self.host_hashes: dict[str, tuple[tuple, str]] = {}  # host_manifest's sha256 cache
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -212,9 +281,10 @@ class SandboxSync:
         await self._run(sandbox_listing_command(str(self.root), listing), 600)
         try:
             raw = await self.sandbox.read_bytes(listing)
+            sums = await self.sandbox.read_bytes(listing + ".sum")
         finally:
-            await self._run(f"rm -f {listing}", 60)
-        current = parse_sandbox_listing(raw, self.ignored)
+            await self._run(f"rm -f {listing} {listing}.sum", 60)
+        current = parse_sandbox_listing(raw, self.ignored, sums)
         copy, delete = delta(current, self.synced)
         if copy:
             names = f"{REMOTE_TMP}/names.{tag}"
@@ -248,7 +318,7 @@ class SandboxSync:
     async def _pull(self) -> SyncStats:
         started = time.monotonic()
         stats = SyncStats("shared->sandbox")
-        current = await asyncio.to_thread(host_manifest, self.root, frozenset(self.ignored))
+        current = await asyncio.to_thread(host_manifest, self.root, frozenset(self.ignored), self.host_hashes)
         copy, delete = delta(current, self.synced)
         tag = uuid.uuid4().hex
         root = shlex.quote(str(self.root))

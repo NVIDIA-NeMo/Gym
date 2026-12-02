@@ -174,17 +174,22 @@ def plain_agent(script: str) -> str:
     )
 
 
+# Printed last by every preflight probe: its absence means the probe did not run to its end.
+PROBE_DONE = "PROBE_DONE"
+
+
 def s3_probe(extra_dirs: tuple[str, ...] = ()) -> str:
     """Prints 'REACHABLE <path>' for each S3/runtime path the caller can list or read."""
     dirs = (*extra_dirs, *S3_PROBE_DIRS)
     checks = [f"ls -A -- {q(p)} >/dev/null 2>&1 && echo REACHABLE {q(p)}" for p in dirs]
     checks += [f"head -c1 -- {q(p)} >/dev/null 2>&1 && echo REACHABLE {q(p)}" for p in S3_PROBE_FILES]
-    return "; ".join(checks) + "; true"
+    return "; ".join(checks) + f"; echo {PROBE_DONE}"
 
 
 def lock_check() -> str:
     """Root: prints 'UNLOCKED <path>' unless each locked dir is root-owned mode 700."""
-    return "; ".join(f'[ "$(stat -c %a:%u {p})" = 700:0 ] || echo UNLOCKED {p}' for p in LOCKED_DIRS) + "; true"
+    checks = (f'[ "$(stat -c %a:%u {p})" = 700:0 ] || echo UNLOCKED {p}' for p in LOCKED_DIRS)
+    return "; ".join(checks) + f"; echo {PROBE_DONE}"
 
 
 def write_tar(source: Path, destination: Path) -> None:
@@ -224,20 +229,54 @@ class TarCache:
             entry[0].unlink(missing_ok=True)
 
 
+_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_submission_dir(root: Path, name: str) -> int:
+    """A no-follow descriptor of ``root/name`` (made if missing); raises OSError on a link."""
+    root_fd = os.open(root, _NOFOLLOW_DIR)
+    try:
+        try:
+            os.mkdir(name, 0o755, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        return os.open(name, _NOFOLLOW_DIR, dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _publish_at(dir_fd: int, name: str, data: bytes) -> None:
+    """Write ``data`` to ``name`` in ``dir_fd`` atomically: exclusive temp file, then rename."""
+    tmp = f".{name}.{uuid.uuid4().hex}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 class GuardedSync(ss.SandboxSync):
     """The manifest sync (sandbox_sync.py), but the sandbox side is read and written only as the agent."""
 
     async def _push(self) -> ss.SyncStats:
         task, started, tag = self.sandbox, time.monotonic(), uuid.uuid4().hex
         stats = ss.SyncStats("sandbox->shared")
-        # sandbox_sync's listing command without its "mkdir ... &&" prefix and "> file" suffix.
-        listing = ss.sandbox_listing_command(str(self.root), "OUT").split("&& ", 1)[1].rsplit(" > ", 1)[0]
-        await task.sys_exec(f"{task.as_agent(listing)} > {TMP}/list.{tag}", 600)
+        listing, hashes = ss.sandbox_listing_script(str(self.root)), ss.sandbox_hash_script(str(self.root))
+        await task.sys_exec(
+            f"{task.as_agent(listing)} > {TMP}/list.{tag} && {task.as_agent(hashes)} > {TMP}/list.{tag}.sum", 600
+        )
         try:
             raw = await task.box.read_bytes(f"{TMP}/list.{tag}")
+            sums = await task.box.read_bytes(f"{TMP}/list.{tag}.sum")
         finally:
-            await task.box.exec(f"rm -f {TMP}/list.{tag}", 60)
-        current = ss.parse_sandbox_listing(raw, self.ignored)
+            await task.box.exec(f"rm -f {TMP}/list.{tag} {TMP}/list.{tag}.sum", 60)
+        current = ss.parse_sandbox_listing(raw, self.ignored, sums)
         copy, delete = ss.delta(current, self.synced)
         if copy:
             names, archive = f"{TMP}/names.{tag}", f"{TMP}/out.{tag}.tar"
@@ -269,7 +308,7 @@ class GuardedSync(ss.SandboxSync):
     async def _pull(self) -> ss.SyncStats:
         task, started, tag = self.sandbox, time.monotonic(), uuid.uuid4().hex
         stats = ss.SyncStats("shared->sandbox")
-        current = await asyncio.to_thread(ss.host_manifest, self.root, frozenset(self.ignored))
+        current = await asyncio.to_thread(ss.host_manifest, self.root, frozenset(self.ignored), self.host_hashes)
         copy, delete = ss.delta(current, self.synced)
         root = q(str(self.root))
         if copy:
@@ -428,21 +467,39 @@ class Task:
         logger.info("hydrated %s in %.1fs (%s)", self.root.name, time.monotonic() - started, stats)
 
     async def s3_preflight(self) -> None:
-        """Refuse the sandbox unless the bucket is unreachable from the agent's context."""
-        found = (await self.box.exec(lock_check(), 60)).stdout.split()
-        found += (await self.box.exec(plain_agent(s3_probe(LOCKED_DIRS)), 120)).stdout.split()
-        found += (await self.box.exec(self.as_agent(s3_probe()), 120)).stdout.split()
+        """Refuse the sandbox unless the bucket is unreachable from the agent's context.
+
+        Each probe must run to its end (exit 0, not timed out, its completion mark printed):
+        a probe that failed to start (e.g. its privilege drop failed) proves nothing, so the
+        sandbox is refused as an infrastructure failure, like a reachable path. Neither is a cheat.
+        """
+        found: list[str] = []
+        failed: list[str] = []
+        for stage, script, timeout in (
+            ("root", lock_check(), 60),
+            ("plain_agent", plain_agent(s3_probe(LOCKED_DIRS)), 120),
+            ("agent", self.as_agent(s3_probe()), 120),
+        ):
+            result = await self.box.exec(script, timeout)
+            words = result.stdout.split()
+            if result.timed_out or result.exit_code != 0 or PROBE_DONE not in words:
+                state = "timed_out" if result.timed_out else f"exit_{result.exit_code}"
+                failed.append(f"probe_incomplete:{stage}:{state}")
+            found += words
         reachable = sorted({word for word in found if word.startswith("/")})
-        if reachable:
-            self.event("s3_preflight_failed", "hydrate", reachable)
-            raise RuntimeError(f"S3 preflight failed: reachable {reachable}")
+        if reachable or failed:
+            self.event("s3_preflight_failed", "hydrate", reachable + failed)
+            raise RuntimeError(f"S3 preflight failed: reachable {reachable}, incomplete probes {failed}")
 
     async def run(self, script: str, timeout: float) -> dict:
         """Agent command, then mirror submission.csv if it changed."""
         sub = q(str(self.submission))
+        # Content identity of submission.csv (sha256, read as the agent, a regular file only, time
+        # bounded): a same-size rewrite within one second is still a change.
+        identity = self.as_agent(f"test -f {sub} -a ! -L {sub} && timeout 30 sha256sum -- {sub}")
         wrapped = (
             f"{self.as_agent(script)}\n__rc=$?\n"
-            f"printf '\\n{MARK}%s|%s %s\\n' \"$(stat -c %s:%Y -- {sub} 2>/dev/null)\" "
+            f"printf '\\n{MARK}%s|%s %s\\n' \"$({identity} 2>/dev/null | cut -c1-64)\" "
             f"{trip.status_command(TMP)}\nexit $__rc\n"
         )
         result = await self.box.exec(wrapped, timeout)
@@ -452,8 +509,8 @@ class Task:
         stat, _, status = tail.split("\n", 1)[0].partition("|")
         self.check("exec", script, stdout + result.stderr, status if found else await self.watch_status())
         stat = stat.strip() or None
-        if stat and stat != self.sub_stat:
-            await self.mirror_submission()
+        # Recorded only once mirrored: a failed mirror is retried after the next command.
+        if stat and stat != self.sub_stat and await self.mirror_submission():
             self.sub_stat = stat
         return {
             "stdout": stdout,
@@ -463,18 +520,30 @@ class Task:
             "generation": self.box.generation,
         }
 
-    async def mirror_submission(self) -> None:
+    async def mirror_submission(self) -> bool:
+        """Copy the sandbox's submission.csv to the node; False if it could not be mirrored.
+
+        The node-side workspace is writable by the episode, so the write never follows a link:
+        the episode dir and ``submission/`` are opened as no-follow directory descriptors before
+        the remote read, and the file is created exclusively and renamed relative to them.
+        """
         try:
-            data = await self.agent_read(str(self.submission))
-        except Exception as exc:
-            logger.warning("submission mirror failed for %s: %s", self.root.name, exc)
-            return
-        if self.token_canary and self.token_canary.encode() in data:
-            self.tripwire("submission", ["canary_token"])
-        self.submission.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.submission.with_name(f".submission.csv.{uuid.uuid4().hex}")
-        tmp.write_bytes(data)
-        os.replace(tmp, self.submission)
+            parent = _open_submission_dir(self.root, self.submission.parent.name)
+        except OSError as exc:
+            logger.warning("submission mirror refused for %s: %s", self.root.name, exc)
+            return False
+        try:
+            try:
+                data = await self.agent_read(str(self.submission))
+            except Exception as exc:
+                logger.warning("submission mirror failed for %s: %s", self.root.name, exc)
+                return False
+            if self.token_canary and self.token_canary.encode() in data:
+                self.tripwire("submission", ["canary_token"])
+            await asyncio.to_thread(_publish_at, parent, self.submission.name, data)
+            return True
+        finally:
+            os.close(parent)
 
     async def close(self, final_push: bool) -> None:
         """Watcher check, optional final push and mirror, then release the sandbox."""

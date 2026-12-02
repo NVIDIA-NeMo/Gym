@@ -39,6 +39,8 @@ class FakeBox:
     async def exec(self, script: str, timeout: float):
         self.scripts.append(script)
         out = "".join(stdout for key, stdout in self.replies.items() if key in script)
+        if f"echo {broker.PROBE_DONE}" in script:  # a preflight probe that ran to its end
+            out += f"\n{broker.PROBE_DONE}\n"
         return sandbox_lifecycle.ExecResult(out, "", 0)
 
     async def write_bytes(self, path: str, data) -> None:

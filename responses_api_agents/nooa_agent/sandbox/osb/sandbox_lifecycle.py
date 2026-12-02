@@ -235,11 +235,16 @@ class TaskSandbox:
         if self._sandbox is not None and self._loop is asyncio.get_running_loop():
             return self._sandbox
         async with self._lock():
+            self._raise_if_killed()  # a kill() that ran while this call waited for the lock
             if self._sandbox is None:
                 await self._create()
             elif self._loop is not asyncio.get_running_loop():
                 await self._reconnect()
         return self._sandbox
+
+    def _raise_if_killed(self) -> None:
+        if self.killed:
+            raise SandboxFatal("sandbox was already released for this task")
 
     async def _create(self) -> None:
         from opensandbox import Sandbox
@@ -250,9 +255,11 @@ class TaskSandbox:
             raise SandboxFatal(self.fatal_error)
         last_error: BaseException | None = None
         for attempt in range(CREATE_ATTEMPTS):
+            self._raise_if_killed()
             try:
                 started = time.monotonic()
                 async with CreateSlot():
+                    self._raise_if_killed()
                     self._sandbox = await Sandbox.create(
                         settings.image,
                         entrypoint=["tail", "-f", "/dev/null"],
@@ -279,6 +286,10 @@ class TaskSandbox:
         else:
             self.fatal_error = f"sandbox create failed: {last_error}"
             raise SandboxFatal(self.fatal_error) from last_error
+        if self.killed:
+            # Released while the provider was creating it: dispose of the late handle now.
+            await self._kill_current()
+            self._raise_if_killed()
         self.generation += 1
         self._loop = asyncio.get_running_loop()
         self._keepalive = asyncio.create_task(self._renew_forever())
@@ -292,6 +303,9 @@ class TaskSandbox:
                 raise SandboxFatal(self.fatal_error) from exc
             finally:
                 self._hydrating = False
+            if self.killed:  # released during hydration
+                await self._kill_current()
+                self._raise_if_killed()
 
     async def _reconnect(self) -> None:
         """The SDK transport is loop-bound; reattach on a new event loop."""
@@ -347,8 +361,13 @@ class TaskSandbox:
             pass
 
     async def kill(self) -> None:
+        """Release the sandbox. A create, recovery or hydration in progress is joined (it stops at
+        its next step: a hydration command fails, a late provider handle is killed), so no
+        sandbox or renewal task outlives this call."""
         self.killed = True
         await self._kill_current()
+        async with self._lock():
+            await self._kill_current()
 
     async def _call(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
         """Run one SDK call; translate a vanished sandbox into recreate + SandboxLost."""

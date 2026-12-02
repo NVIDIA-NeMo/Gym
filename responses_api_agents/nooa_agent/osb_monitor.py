@@ -42,6 +42,10 @@ class OsbMonitor:
         self.tripwire: list[str] | None = None  # evidence of the first tripwire
         self.fatal: str | None = None
         self.stop = asyncio.Event()  # set on a tripwire or a fatal fault: end the episode
+        # One request at a time: a request and the handling of its reply share the ``seen``
+        # cursor, so overlapping polls (the watcher, the pre-call check, finalize) would apply
+        # one event twice and skip the next one.
+        self._cursor = asyncio.Lock()
 
     async def _post(self, op: str, timeout: float) -> dict[str, Any]:
         connector = aiohttp.UnixConnector(path=self._socket)
@@ -79,7 +83,8 @@ class OsbMonitor:
     async def poll(self) -> bool:
         """New events since the last poll; a broker that does not answer is only logged."""
         try:
-            self.handle((await self._post("events", 30))["events"])
+            async with self._cursor:
+                self.handle((await self._post("events", 30))["events"])
             return True
         except Exception as error:  # noqa: BLE001
             LOGGER.warning("broker events unavailable: %s: %s", type(error).__name__, error)
@@ -99,6 +104,7 @@ class OsbMonitor:
         """After the worker stopped: final push and mirror (if the worker did not close its
         sandbox), sandbox released, and the remaining events."""
         try:
-            self.handle((await self._post("finalize", timeout))["events"])
+            async with self._cursor:
+                self.handle((await self._post("finalize", timeout))["events"])
         except Exception as error:  # noqa: BLE001 -- the file on the node is graded as it is
             LOGGER.warning("broker finalize failed: %s: %s", type(error).__name__, error)
