@@ -198,6 +198,33 @@ def ask_user(task: dict[str, Any], calls: list[dict[str, Any]]) -> Callable[[str
     return ask
 
 
+def capture_model_failures() -> list[BaseException]:
+    """The model calls Auto Ontology's ReAct loop gives up on, from now on.
+
+    The loop ends with "model_error" and keeps only the text of the call it gave up on: keep the error itself, for
+    ``model_failure``. The interactive pipeline runs the same loop.
+    """
+    from auto_ontology.retrieval.text_to_sql.react import loop
+
+    failures: list[BaseException] = []
+    invoke = loop.invoke_with_retry
+
+    def invoke_with_retry(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return invoke(*args, **kwargs)
+        except Exception as error:
+            failures.append(error)
+            raise
+
+    loop.invoke_with_retry = invoke_with_retry
+    return failures
+
+
+def ended_by_a_model_failure(session: Any, failures: list[BaseException]) -> bool:
+    """Whether the interactive pipeline's last ReAct run ended on a model call it gave up on."""
+    return bool(failures) and (getattr(session, "path_state", None) or {}).get("react_end_reason") == "model_error"
+
+
 def run(task: dict[str, Any]) -> dict[str, Any]:
     """Answer the task's question with one ReAct episode, as Auto Ontology's ReactSQLAgent does."""
     if task.get("pipeline") == "interactive":
@@ -205,7 +232,6 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
     os.environ.update(episode_environment(task))
 
     from auto_ontology.connectors import get_connectors
-    from auto_ontology.retrieval.text_to_sql.react import loop
     from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
     from auto_ontology.retrieval.text_to_sql.react.loop import run_episode
     from auto_ontology.retrieval.text_to_sql.react.run_sql import connector_for
@@ -229,18 +255,7 @@ def run(task: dict[str, Any]) -> dict[str, Any]:
         question=task["question"],
         ask_user=asker,
     )
-    # The loop ends with "model_error" and keeps only the text of the model call it gave up on: keep the error itself.
-    failures: list[BaseException] = []
-    invoke = loop.invoke_with_retry
-
-    def invoke_with_retry(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return invoke(*args, **kwargs)
-        except Exception as error:
-            failures.append(error)
-            raise
-
-    loop.invoke_with_retry = invoke_with_retry
+    failures = capture_model_failures()
     result = run_episode(
         get_llm_client(),
         context,
@@ -362,6 +377,7 @@ def run_interactive(task: dict[str, Any]) -> dict[str, Any]:
     }[turn["kind"]]
     ask = next(tool for tool in task["tools"] if tool["definition"]["function"]["name"] == "ask_user")
     calls: list[dict[str, Any]] = []
+    failures = capture_model_failures()
     sql, reply, reason, steps = None, None, "step_limit", 0
     while steps < task["max_steps"]:
         steps += 1
@@ -371,7 +387,14 @@ def run_interactive(task: dict[str, Any]) -> dict[str, Any]:
             calls.append({"name": "ask_user", "arguments": {"question": action.question}, "reply": answer})
             apply_user_answer(session, user_answer(answer))
             continue
-        if isinstance(action, SubmitSQLAction):
+        if (
+            isinstance(action, SubmitSQLAction)
+            and not action.sql.strip()
+            and ended_by_a_model_failure(session, failures)
+        ):
+            # No query because the model call failed, not because the model wrote none: the outcome policy decides.
+            reason = "model_error"
+        elif isinstance(action, SubmitSQLAction):
             sql = without_database_qualifier(action.sql)
             reply = call_tool(task["submit"], {"sql": sql})
             apply_submit_result(session, submission_result(reply))
@@ -389,6 +412,7 @@ def run_interactive(task: dict[str, Any]) -> dict[str, Any]:
         "trajectory": None,
         "environment_tool_calls": calls,
         "submit_reply": reply,
+        "model_failure": model_failure(failures[-1]) if reason == "model_error" else None,
     }
 
 
@@ -610,6 +634,7 @@ def run_a_interact(task: dict[str, Any]) -> dict[str, Any]:
         numeric_type_alignment=True,
     )
 
+    failures = capture_model_failures()
     turn_type, debug_error, follow_up = TurnType.INITIAL, None, None
     submitted: set[str] = set()
     questions_blocked = False
@@ -659,7 +684,8 @@ def run_a_interact(task: dict[str, Any]) -> dict[str, Any]:
         if not action.sql.strip():
             recovered = str((getattr(session, "path_state", None) or {}).get("sql_code") or "").strip()
             if not recovered:
-                reason = "empty_sql"
+                # No query because the model call failed, not because the model wrote none: the outcome policy decides.
+                reason = "model_error" if ended_by_a_model_failure(session, failures) else "empty_sql"
                 break
             action = SubmitSQLAction(recovered)
         if action.sql in submitted:
@@ -699,6 +725,7 @@ def run_a_interact(task: dict[str, Any]) -> dict[str, Any]:
         "submit_reply": reply,
         # The agent's account and the server's last word on it, which agree unless the two rules part.
         "budget": {"initial": budget.initial, "remaining": budget.remaining, "server_coins_left": coins_left},
+        "model_failure": model_failure(failures[-1]) if reason == "model_error" else None,
     }
 
 
