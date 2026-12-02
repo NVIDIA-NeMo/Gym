@@ -2964,179 +2964,21 @@ _STALLED_TASK = (
     "errorName=AbortError\n"
     "[openclaw] The CLI command failed.\n[openclaw] For help, run `openclaw doctor`.\n"
 )
-_STALLED_FINALIZATION = (
-    "[diagnostic] reply watchdog: sessionKey=agent:main:explicit:s1 action=warn reason=no_semantic_progress\n"
-    "[agent/embedded] settled post-tool turn lacked a final answer: runId=r1 sessionId=s1 provider=gym/policy "
-    "\u2014 running isolated finalization\n"
-    "[agent/embedded] settled-turn finalization was cancelled: runId=r1 sessionId=s1 provider=gym/policy "
-    "error=Reply operation stalled \u2014 preserving cancellation\n"
-    "[agent/embedded] incomplete turn detected: runId=r1 sessionId=s1 provider=gym/policy stopReason=length "
-    "hasLastAssistant=yes payloads=0 tools=1 \u2014 surfacing error to user\n"
-    "[openclaw] The CLI command failed.\n[openclaw] For help, run `openclaw doctor`.\n"
-)
 
 
-@pytest.mark.parametrize(
-    "stderr,last_stop_reason",
-    [
-        # The model never answered the request that followed the tool result.
-        (_STALLED_TASK, None),
-        # The model's last answer ran out of output tokens, and the request for a final answer got none.
-        (_STALLED_FINALIZATION, "length"),
-        ("\x1b[33m" + _STALLED_TASK.replace("\n", "\x1b[0m\n\x1b[33m"), None),
-    ],
-)
-def test_run_the_reply_watchdog_stopped_while_waiting_for_the_model_is_a_transport_error(
-    setup, stderr, last_stop_reason
-):
-    from nemo_gym.agents import agent_outcome_policy
-    from nemo_gym.core import NeMoGymResponse
-
+def test_run_the_reply_watchdog_stopped_stays_a_runtime_failure(setup):
+    """The watchdog's stop does not say whether the model or a tool made no progress, so it reports no cause."""
     agent, sandbox = setup
-    transcript = [json.loads(line) for line in events(stop_reason=last_stop_reason or "stop").splitlines()]
-    transcript = transcript[:3] if last_stop_reason else transcript[:2]
-    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
-    sandbox.result["return_code"] = 1
-    sandbox.stderr = stderr
-    with TestClient(agent.setup_webserver()) as client:
-        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
-        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["status"] == "failed"
-        assert body["error"]["message"].startswith("OpenClaw exited 1: ")
-        assert "Reply operation stalled" in body["error"]["message"]
-        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_transport_error"}
-        assert any(item["type"] == "function_call_output" for item in body["output"])
-        assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == "retry"
-        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
-
-
-def _tool_call_message(call_id: str) -> dict:
-    block = {"type": "toolCall", "id": call_id, "name": "bash", "arguments": {"command": "sleep 3600"}}
-    return {"type": "message", "message": {"role": "assistant", "content": [block], "stopReason": "toolUse"}}
-
-
-def _tool_result_message(call_id: str, text: str) -> dict:
-    content = [{"type": "text", "text": text}]
-    return {
-        "type": "message",
-        "message": {"role": "toolResult", "toolCallId": call_id, "toolName": "bash", "content": content},
-    }
-
-
-def _interrupted_tool_result_message(call_id: str, *, marked_by_detail: bool) -> dict:
-    """The result OpenClaw 2026.11.5 writes itself for a tool call that was interrupted before it recorded one."""
-    event = _tool_result_message(
-        call_id,
-        "Tool call interrupted before a result was recorded; its outcome is unknown."
-        if marked_by_detail
-        # Releases before the detail key marked the result by this text alone.
-        else "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair.",
-    )
-    event["message"]["isError"] = True
-    if marked_by_detail:
-        event["message"]["details"] = {"openclawSyntheticMissingToolResult": True, "reason": "missing_tool_result"}
-    return event
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "tool_running",
-        "reused_id_tool_running",
-        "result_before_its_call",
-        "interrupted_tool",
-        "interrupted_tool_marked_by_text",
-        "no_transcript",
-        "other_exit",
-        "watchdog_warning_only",
-        "cleanup",
-    ],
-)
-def test_stalled_run_that_does_not_show_a_wait_for_the_model_stays_a_runtime_failure(setup, case):
-    agent, sandbox = setup
-    transcript = [json.loads(line) for line in events().splitlines()][:2]
     sandbox.result["return_code"] = 1
     sandbox.stderr = _STALLED_TASK
-    if case == "tool_running":
-        # The tool call has no result yet: the run may have stalled inside the tool.
-        transcript = transcript[:1]
-    elif case == "reused_id_tool_running":
-        # A later call reuses the ID of a call that has its result. That result answers the first call only.
-        transcript.append(_tool_call_message("tool-1"))
-    elif case == "result_before_its_call":
-        # Two results for the first call do not answer a call made after them.
-        transcript += [_tool_result_message("tool-1", "/app"), _tool_call_message("tool-1")]
-    elif case == "interrupted_tool":
-        # OpenClaw wrote the result itself: it says the tool was interrupted, not that it ended.
-        transcript += [_tool_call_message("tool-2"), _interrupted_tool_result_message("tool-2", marked_by_detail=True)]
-    elif case == "interrupted_tool_marked_by_text":
-        transcript += [
-            _tool_call_message("tool-2"),
-            _interrupted_tool_result_message("tool-2", marked_by_detail=False),
-        ]
-    elif case == "no_transcript":
-        transcript = []
-    elif case == "other_exit":
-        sandbox.result["return_code"] = 2
-    elif case == "watchdog_warning_only":
-        # The watchdog's warning is not its stop.
-        sandbox.stderr = _STALLED_TASK.splitlines()[0] + "\nunexpected worker exception\n"
-    elif case == "cleanup":
-        sandbox.result["error"] = "cleanup failed"
-    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
-    with TestClient(agent.setup_webserver()) as client:
-        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
-        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == 502, response.text
-        client.post("/v1/agent_sessions/close", json=close_body(session_id))
-
-
-@pytest.mark.parametrize("case", ["reused_id", "tool_error", "result_after_an_interruption"])
-def test_stalled_run_whose_every_tool_call_has_its_own_result_is_a_transport_error(setup, case):
-    agent, sandbox = setup
-    transcript = [json.loads(line) for line in events().splitlines()][:2]
-    if case == "reused_id":
-        # Two calls share an ID and each has a result: one result per call, in transcript order.
-        transcript += [_tool_call_message("tool-1"), _tool_result_message("tool-1", "done")]
-    elif case == "tool_error":
-        # A tool that ended with an error still ended: its result is the tool's own.
-        failed = _tool_result_message("tool-2", "exit 1")
-        failed["message"]["isError"] = True
-        transcript += [_tool_call_message("tool-2"), failed]
-    elif case == "result_after_an_interruption":
-        # The tool's own result arrived after OpenClaw had written that the call was interrupted.
-        transcript += [
-            _tool_call_message("tool-2"),
-            _interrupted_tool_result_message("tool-2", marked_by_detail=True),
-            _tool_result_message("tool-2", "done"),
-        ]
-    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
-    sandbox.result["return_code"] = 1
-    sandbox.stderr = _STALLED_TASK
-    with TestClient(agent.setup_webserver()) as client:
-        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
-        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["status"] == "failed"
-        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_transport_error"}
-        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
-
-
-def test_supervisor_deadline_on_a_stalled_run_is_not_a_model_transport_error(setup):
-    agent, sandbox = setup
-    sandbox.result.update(timed_out=True, return_code=143)
-    sandbox.stderr = _STALLED_TASK
+    # Every tool call in the transcript has its result: even then the stop is not reported as the model's.
     sandbox.events = "\n".join(events().splitlines()[:2])
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == 200, response.text
-        assert response.json()["status"] == "incomplete"
-        assert "ng_agent_outcome" not in response.json()["metadata"]
-        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+        assert response.status_code == 502, response.text
+        assert "Reply operation stalled" in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id))
 
 
 @pytest.mark.parametrize("transcript_available", [False, True])
