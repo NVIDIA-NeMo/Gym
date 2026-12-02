@@ -964,6 +964,32 @@ async def test_startup_fails_when_the_verifier_sandbox_cannot_grade(server_with_
         await server_with_mocked_dbs._probe_sandbox()
 
 
+@pytest.mark.asyncio
+async def test_startup_says_when_the_pinned_python_cannot_be_downloaded(server_with_mocked_dbs, monkeypatch):
+    """An offline host fails startup on the runtime's download, which the error names, not on the sandbox."""
+
+    class OfflineRuntime:
+        python = "/tmp/nemo-gym-bird-sql-grader-runtime-test/python/bin/python3"
+
+        async def is_installed(self, sandbox) -> bool:
+            return False
+
+        async def install(self, sandbox, *, timeout_s: float) -> None:
+            raise OSError("Network is unreachable")
+
+    monkeypatch.setattr("resources_servers.bird_sql.verifier_sandbox.GRADER_RUNTIME", OfflineRuntime())
+    # Grade on the pinned runtime, as the shipped config does, instead of this test's interpreter.
+    server = server_with_mocked_dbs
+    server._sqlite_sandbox_config = server._sqlite_sandbox_config.model_copy(update={"python": None})
+
+    with pytest.raises(RuntimeError) as raised:
+        await server._probe_sandbox()
+
+    message = str(raised.value)
+    assert message.startswith("BIRD cannot grade without its pinned Python: downloading the grader's pinned Python")
+    assert "Network is unreachable" in message and "cache_dir" in message and "sandbox_config.python" in message
+
+
 def test_server_refuses_to_start_without_its_sandbox_block(tmp_path, monkeypatch):
     """A missing provider config fails startup instead of masking every row."""
     monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)

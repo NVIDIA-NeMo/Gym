@@ -36,8 +36,10 @@ _RUNNER_SOURCES = {name: (_HERE / name).read_text() for name in ("sandbox_runner
 # environment, so a query gets the functions and the query planner the host grader had, whatever SQLite the image has.
 # Built once on this host (downloaded and checked; see SandboxPythonRuntime) and uploaded once into each sandbox.
 GRADER_RUNTIME = SandboxPythonRuntime(harness="bird-sql-grader", requirements=(), import_check="import sqlite3")
-# Covers a cold host download of the CPython build (about 35 MB) and the upload and unpacking in the sandbox.
-_RUNTIME_INSTALL_TIMEOUT_S = 600.0
+# Covers the upload and unpacking in the sandbox, and the host's one download of the CPython build (about 35 MB). A
+# fresh sandbox lives ready_timeout_s, the runner's deadline and 300 s more (run_verification_sandbox), so the install
+# ends inside those 300 s and leaves time for the database upload.
+_RUNTIME_INSTALL_TIMEOUT_S = 240.0
 # Interpreter start-up and writing the result, on top of the two queries.
 _RUNNER_OVERHEAD_S = 30.0
 # The startup probe grades this as both the gold and the model's query: it must match, and returns the version.
@@ -73,6 +75,10 @@ class BirdSqlSandboxConfig(SandboxVerificationConfig):
                 f"sandbox_config.resources.memory_mib ({memory_mib})"
             )
         return self
+
+
+class GraderRuntimeError(RuntimeError):
+    """The pinned Python could not be downloaded to this host or installed in the sandbox."""
 
 
 @dataclass
@@ -231,11 +237,18 @@ def _python(config: BirdSqlSandboxConfig) -> str:
 async def _ensure_runtime(sandbox: AsyncSandbox, config: BirdSqlSandboxConfig) -> None:
     """Upload the pinned runtime into ``sandbox`` unless an interpreter is configured or it is already there.
 
-    A runtime an earlier attempt installed in a lent group is reused. A failure raises, which the caller reports as a
-    sandbox that could not take the files (``provider_unavailable``).
+    A runtime an earlier attempt installed in a lent group is reused. A failed install raises ``GraderRuntimeError``,
+    which the caller reports as a sandbox that could not take the files (``provider_unavailable``) and the startup
+    probe as the runtime's download.
     """
-    if config.python is None and not await GRADER_RUNTIME.is_installed(sandbox):
+    if config.python is not None or await GRADER_RUNTIME.is_installed(sandbox):
+        return
+    try:
         await GRADER_RUNTIME.install(sandbox, timeout_s=_RUNTIME_INSTALL_TIMEOUT_S)
+    except Exception as error:
+        raise GraderRuntimeError(
+            f"downloading the grader's pinned Python to this host, or installing it in the sandbox, failed: {error!r}"
+        ) from error
 
 
 def _grade_request(

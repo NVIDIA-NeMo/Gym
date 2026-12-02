@@ -78,6 +78,7 @@ from resources_servers.bird_sql.eval_utils import (
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
+    GraderRuntimeError,
     LentDelivery,
     SqliteGrade,
     grade_in_fresh_sandbox,
@@ -376,6 +377,14 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 check_databases=[f"{mounted}/{path.parent.name}/{path.name}" for path in databases] if mounted else (),
             )
         except (SandboxVerificationError, RuntimeError) as e:
+            if isinstance(e.__cause__, GraderRuntimeError):
+                raise RuntimeError(
+                    f"BIRD cannot grade without its pinned Python: {e.__cause__}. It is downloaded once (about 35 MB, "
+                    "from GitHub or UV_PYTHON_INSTALL_MIRROR) into sandbox_python under Gym's cache_dir, which must be "
+                    "writable. On a host without internet access, put the archive there first, or set "
+                    "sandbox_config.python to an interpreter in the image, whose SQLite then grades "
+                    '(resources_servers/bird_sql/README.md, "Python and SQLite").'
+                ) from e
             raise RuntimeError(
                 f"BIRD verifier sandbox from image {self.config.sandbox_config.image!r} cannot grade: {e}"
             ) from e

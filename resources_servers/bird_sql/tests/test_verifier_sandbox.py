@@ -22,6 +22,7 @@ from nemo_gym.sandbox.testing import FakeSandboxProvider
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
+    GraderRuntimeError,
     LentDelivery,
     SqliteGrade,
     grade_in_fresh_sandbox,
@@ -436,6 +437,8 @@ class TestFreshSandbox:
             await grade(provider, database)
 
         assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "HTTP 503" in str(raised.value)
+        # The startup probe tells this apart from a sandbox that failed.
+        assert isinstance(raised.value.__cause__, GraderRuntimeError)
         assert provider.commands == [] and provider.closed == ["fake-1"]
 
     @pytest.mark.parametrize(
@@ -708,6 +711,7 @@ class TestLentSandbox:
             await grade_lent(await lent_sandbox(provider), database)
 
         assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "failed with 2" in str(raised.value)
+        assert isinstance(raised.value.__cause__, GraderRuntimeError)
         assert not any("sandbox_runner.py" in command for command, _ in provider.commands)
 
     @pytest.mark.asyncio
