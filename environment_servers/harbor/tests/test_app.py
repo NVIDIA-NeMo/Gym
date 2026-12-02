@@ -1502,11 +1502,23 @@ class TestAgentStage:
         return response
 
     @pytest.mark.parametrize(
-        ("outcome", "terminal"),
-        [('{"failure_kind":"unknown"}', False), ('{"failure_kind":"model_transport_error"}', False), ("{", True)],
-        ids=["unknown-retried", "transport-retried", "malformed-failed"],
+        ("outcome", "terminal", "kind"),
+        [
+            ('{"failure_kind":"unknown"}', False, None),
+            ('{"failure_kind":"model_transport_error"}', False, None),
+            ('{"failure_kind":"model_request_rejected"}', True, "model_request_rejected"),
+            ('{"failure_kind":"model_request_error","status_code":503}', False, None),
+            ("{", True, None),
+        ],
+        ids=[
+            "unknown-retried",
+            "transport-retried",
+            "rejected-request-failed",
+            "server-error-retried",
+            "malformed-failed",
+        ],
     )
-    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal):
+    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal, kind):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn(outcome)
         server.server_client.observations = {"source": "harness", "records": [], "gaps": []}
@@ -1515,6 +1527,10 @@ class TestAgentStage:
 
         assert response.result is None
         assert response.failure.stage == "agent" and response.failure.terminal is terminal
+        # Only a rejected request is named; any other cause stays the environment-side failure it always was.
+        assert response.failure.failure_kind == kind
+        selected = response.failure_report.events[response.failure_report.failure_id]
+        assert (selected.failure_kind, selected.http_status) == (kind or "environment_episode_failed", None)
         assert response.failure.failure_reason == "stream disconnected before completion"
         assert response.failure.partial_response.status == "failed"
         assert response.failure.agent_observations is not None
@@ -4077,6 +4093,32 @@ GREETING = "hi"
         seed = server.server_client.seed_bodies()[0]
         assert "env" not in seed["sandbox_access"]
 
+    @pytest.mark.parametrize("implementation", ["harbor_oracle_agent", "hermes_agent"])
+    async def test_the_oracles_verifier_gets_the_transcript_as_every_harness_does(
+        self, tmp_path, monkeypatch, implementation
+    ):
+        """Harbor's oracle writes no /logs/agent/trajectory.json, but Gym writes the server's ATIF transcript there for
+        the oracle as for any other harness, so a task verifier that reads it also passes under the oracle. The
+        reserved path is cleared, then the transcript uploaded, before test.sh, and the same bytes are kept with the
+        verifier logs."""
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=self.SOLUTION_TOML, agent_implementation=implementation, solution=True
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.reward == 1.0 and result.verifier_mode == "shared"
+        commands = [c["command"] for c in sandbox.execs]
+        test_sh = next(i for i, c in enumerate(commands) if "test.sh" in c and "timeout" in c)
+        cleared = next(i for i, c in enumerate(commands) if "rm -rf -- /logs/agent/trajectory.json" in c)
+        (upload,) = [i for i, c in enumerate(commands) if "tar -xzf" in c and "-C /logs/agent;" in c]
+        assert cleared < upload < test_sh
+        host_copy = (Path(result.verifier_logs_dir) / "trajectory.json").read_bytes()
+        assert uploaded_file(sandbox, "trajectory.json") == [host_copy]
+        assert json.loads(host_copy)["steps"][0]["message"] == "Create hello.txt"
+
     async def test_a_task_without_a_solution_uploads_nothing_for_the_oracle(self, tmp_path, monkeypatch):
         """The oracle finds no /solution/solve.sh and reports the task unvalidated; the seed is not at fault."""
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch, agent_implementation="harbor_oracle_agent")
@@ -5669,6 +5711,10 @@ class TestVerifierNetwork:
         "[verifier]\n",
         '[verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["PyPI.org", "*.nvidia.com", "pypi.org", "10.0.0.7"]\n',
     )
+    # Upstream's spelling: the restriction on `[verifier.environment]` only, no `[verifier]` policy, no dataset override.
+    ENVIRONMENT_NO_NETWORK_TOML = SEPARATE_TOML.replace(
+        'docker_image = "org/verifier:1"\n', 'docker_image = "org/verifier:1"\nallow_internet = false\n'
+    )
 
     def prepared(self, tmp_path, monkeypatch, *, toml, provider="opensandbox", **config):
         agent = AgentSandbox()
@@ -5706,6 +5752,25 @@ class TestVerifierNetwork:
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
         # The agent's own sandbox is created as before: public, with the deployment's options only.
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        assert verifier.stopped and agent.stopped
+
+    async def test_a_verifier_environment_without_internet_gives_only_the_verifier_a_deny_all_policy(
+        self, tmp_path, monkeypatch
+    ):
+        """`[verifier.environment] allow_internet = false` with no `[verifier]` policy is the separate verifier's
+        network, as Harbor resolves it: its sandbox alone is created under the deny-all policy, the agent's stays
+        public, and the result reports `no-network`."""
+        toml = self.ENVIRONMENT_NO_NETWORK_TOML
+        assert "allow_internet = false" in toml and "network_mode" not in toml
+        server, task, agent, verifier, specs, _ = self.prepared(tmp_path, monkeypatch, toml=toml)
+        response = await run_episode(server, task)
+        result = response.result
+        assert result is not None, response.failure
+        assert (result.reward, result.verifier_mode, result.verifier_network) == (1.0, "separate", "no-network")
+        (spec,) = specs
+        assert spec.image == "org/verifier:1"
+        assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
         assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
         assert verifier.stopped and agent.stopped
 
@@ -5831,10 +5896,11 @@ class TestVerifierNetwork:
         # The deployment's options are not mutated.
         assert server.config.sandbox_provider_options["network_policy"] == baseline
 
+    @pytest.mark.parametrize("toml", ["NO_NETWORK_TOML", "ENVIRONMENT_NO_NETWORK_TOML"])
     @pytest.mark.parametrize("provider", ["docker", "daytona"])
-    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider):
+    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider, toml):
         server, task, _, _, specs, created = self.prepared(
-            tmp_path, monkeypatch, toml=self.NO_NETWORK_TOML, provider=provider
+            tmp_path, monkeypatch, toml=getattr(self, toml), provider=provider
         )
         response = await run_episode(server, task)
         failure = response.failure

@@ -2818,6 +2818,17 @@ def test_usage_still_reports_incorrect_invocation_total(tmp_path: Path) -> None:
     }
 
 
+def test_a_rollout_without_response_usage_leaves_the_token_comparison_unobserved(tmp_path: Path) -> None:
+    # An agent that cannot determine its usage reports none, along with a gap, rather than a partial sum. The captured
+    # calls still have token counts, but there is nothing to compare them against.
+    record = _record(0, 0)
+    record["ng_trajectory"]["gaps"] = [{"code": "model_call_usage_unavailable", "detail": "msg_2: step stopped"}]
+    calls = [_call(), _call(model_call_id="c2", response_id="r2", tokens_in=5, tokens_out=3)]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
+
+
 def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
     from nemo_gym.config.config_types import ConfigError
 
@@ -4353,7 +4364,11 @@ def _tool_call_failed_findings(tmp_path: Path, tool_calls: list[dict], **record_
 
 def test_tool_outputs_that_report_the_harness_tool_could_not_run_are_one_counted_finding(tmp_path: Path) -> None:
     failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") for i in range(129)]
-    ok = [_tool_call(1000, "3 matches"), _tool_call(1001, None), _tool_call(1002, "the ripgrep execution failed")]
+    ok = [
+        _tool_call(1000, "3 matches") | {"tool_name": "bash"},
+        _tool_call(1001, None),
+        _tool_call(1002, "the ripgrep execution failed") | {"tool_name": "bash"},
+    ]
 
     record, findings = _tool_call_failed_findings(tmp_path, [*failed, *ok], reward=0.0)
 
@@ -4379,6 +4394,58 @@ def test_a_completed_tool_call_that_prints_the_marker_is_not_a_tool_failure(tmp_
     _, findings = _tool_call_failed_findings(tmp_path, [completed, failed, other_tool])
     [finding] = findings
     assert finding.detail["count"] == 1
+
+
+def test_a_marked_search_next_to_a_search_that_ran_is_not_a_tool_failure(tmp_path: Path) -> None:
+    # OpenCode returns the marker when a search names a path that does not exist; a search that returned
+    # output in the same rollout shows ripgrep runs, so the marked call is a model path error.
+    bad_path = _tool_call(1, "ripgrep execution failed: no such file or directory") | {"status": "failed"}
+    matches = _tool_call(2, "src/app.py:3: def main()") | {"status": "completed"}
+    glob_ok = _tool_call(3, "src/app.py") | {"tool_name": "glob", "status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path])
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path, matches])
+    assert findings == []
+
+    _, findings = _tool_call_failed_findings(tmp_path, [glob_ok, bad_path])
+    assert findings == []
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+@pytest.mark.parametrize(
+    "unsuccessful",
+    [
+        _tool_call(2, "ripgrep: permission denied") | {"status": "failed"},
+        _tool_call(2, "Tool execution aborted") | {"status": "cancelled"},
+        _tool_call(2, "src/app.py") | {"tool_name": "glob"},
+    ],
+    ids=["failed", "cancelled", "no-status"],
+)
+def test_a_search_that_did_not_complete_does_not_show_the_search_tool_runs(
+    tmp_path: Path, unsuccessful: dict, marked_first: bool
+) -> None:
+    # OpenCode keeps the error text of a failed or cancelled call as its output, so only a completed search
+    # shows that ripgrep runs.
+    marked = _tool_call(1, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"}
+    calls = [marked, unsuccessful] if marked_first else [unsuccessful, marked]
+
+    _, findings = _tool_call_failed_findings(tmp_path, calls)
+
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+
+def test_a_search_with_no_output_or_another_tool_does_not_show_the_search_tool_runs(tmp_path: Path) -> None:
+    failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"} for i in range(3)]
+    no_output = [_tool_call(10, None), _tool_call(11, "  "), _tool_call(12, {"unrelated": "x"})]
+    other_tool = _tool_call(13, "3 matches") | {"tool_name": "bash", "status": "completed"}
+    completed_marker = _tool_call(14, "ripgrep execution failed: quoted") | {"status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [*failed, *no_output, other_tool, completed_marker])
+
+    [finding] = findings
+    assert finding.detail["count"] == 3
 
 
 def test_a_trajectory_without_failed_tool_outputs_has_no_tool_call_failed_finding(tmp_path: Path) -> None:

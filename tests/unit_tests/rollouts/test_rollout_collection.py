@@ -80,6 +80,7 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
 )
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import BaseEpisodeRequest, EpisodeId
@@ -14573,6 +14574,71 @@ class TestEnvironmentServerRouting:
         assert record[nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "legacy_agent"
         assert record[AGENT_REF_KEY_NAME] == {"name": "hermes_legacy"}
 
+    async def test_run_from_config_names_a_flat_rows_taskset_on_its_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flat row whose dataset declares a taskset without a route runs as today, and its record names the taskset.
+
+        The agent's reply cannot set or replace the name: the collector writes it from the row.
+        """
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_bytes(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
+                    TASKSET_STAMP_KEY_NAME: "aime24",
+                }
+            )
+            + b"\n"
+        )
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                assert server_name == "legacy_environment"
+                assert json[TASKSET_STAMP_KEY_NAME] == "aime24"
+                return FakeResponse(200, {"reward": 1.0, "response": {}, TASKSET_STAMP_KEY_NAME: "echoed"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        client.global_config_dict = self._mixed_batch_config()
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: client.global_config_dict
+        )
+
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_jsonl_fpath),
+                output_jsonl_fpath=str(output_jsonl_fpath),
+                disable_health_check=True,
+            )
+        )
+
+        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
+        assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
+
+    def test_every_record_names_its_taskset_under_one_key(self) -> None:
+        """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
+        completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
+        stamp = nemo_gym.rollouts.rollout_collection._stamp_collector_fields
+        identity = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        rows = {
+            "episode": self._materialized_row() | identity,
+            "flat": {TASKSET_STAMP_KEY_NAME: "aime24"} | identity,
+            "unnamed": dict(identity),
+        }
+        records = {name: {} for name in rows}
+        for name, row in rows.items():
+            stamp(completed(row=row, result=records[name], rollout_latency_ms=None), records[name])
+
+        assert {name: record.get(TASKSET_STAMP_KEY_NAME) for name, record in records.items()} == {
+            "episode": "swe_pro",
+            "flat": "aime24",
+            "unnamed": None,
+        }
+
     async def test_progress_reward_averages_only_results_that_report_a_reward(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -16573,20 +16639,55 @@ class TestEnrichRunResult:
         assert call["model_call_id"] == "c1" and call["request"] is None and call["response"] is None
         assert CaptureStore(tmp_path).path_for("g1_g0_a0").exists(), "the bodies stay in the store"
 
-    async def test_deleting_the_capture_keeps_the_payloads_on_the_record(self, tmp_path: Path) -> None:
+    async def test_deleting_the_capture_keeps_the_payloads_on_the_record(self, tmp_path: Path, monkeypatch) -> None:
+        import threading
+
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        self._store_call(tmp_path, "g1_g0_a0", "c1", "first")
+        path = CaptureStore(tmp_path).path_for("g1_g0_a0")
+        result = {"response": {"output": []}, "reward": 0.0}
+        gate, deleted = threading.Event(), threading.Event()
+        clear = rollout_collection.clear_model_call_capture_after_snapshot
+
+        def held_clear(snapshot) -> None:
+            gate.wait(5)
+            clear(snapshot)
+            deleted.set()
+
+        monkeypatch.setattr(rollout_collection, "clear_model_call_capture_after_snapshot", held_clear)
+        await rollout_collection.enrich_run_result(
+            self._row(), result, capture_dirs=[tmp_path], observability_enabled=True, delete_capture=True
+        )
+
+        # Returned while the deletion is held: it starts as the result is handed back and is not awaited.
+        assert path.exists() and not deleted.is_set()
+        [call] = result["ng_trajectory"]["model_calls"]
+        assert call["response"]["output"][0]["content"][0]["text"] == "first"
+        gate.set()
+        assert await asyncio.to_thread(deleted.wait, 5)
+        assert not path.exists()
+
+    async def test_a_capture_that_cannot_be_opened_is_reported_and_kept(self, tmp_path: Path, monkeypatch) -> None:
         from nemo_gym.models.model_call_capture import CaptureStore
         from nemo_gym.rollouts.rollout_collection import enrich_run_result
 
         self._store_call(tmp_path, "g1_g0_a0", "c1", "first")
+
+        def unreadable(*_args, **_kwargs):
+            raise PermissionError("capture not readable")
+
+        monkeypatch.setattr(CaptureStore, "capture_identity", unreadable)
+        monkeypatch.setattr(CaptureStore, "read_available", unreadable)
         result = {"response": {"output": []}, "reward": 0.0}
 
         await enrich_run_result(
             self._row(), result, capture_dirs=[tmp_path], observability_enabled=True, delete_capture=True
         )
 
-        [call] = result["ng_trajectory"]["model_calls"]
-        assert call["response"]["output"][0]["content"][0]["text"] == "first"
-        assert not CaptureStore(tmp_path).path_for("g1_g0_a0").exists()
+        assert [gap["code"] for gap in result["ng_model_call_capture"]["gaps"]] == ["model_call_capture_unreadable"]
+        assert CaptureStore(tmp_path).path_for("g1_g0_a0").exists()
 
     async def test_deleting_the_capture_without_payloads_is_refused(self, tmp_path: Path) -> None:
         from nemo_gym.rollouts.rollout_collection import enrich_run_result
@@ -17451,6 +17552,146 @@ class TestRunRecordWriter:
                 delete_model_call_capture=True,
             )
         assert self._lines(run_dir / "rollouts-step_3.jsonl") == [written]
+
+    async def test_a_recorded_shard_deletes_a_capture_only_after_writing_its_row(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                keys.append(maybe_rollout_id_from_run_body(examples[0]))
+                TestEnrichRunResult._store_call(capture_dir, keys[0], "c1", "first")
+                future = Future()
+                future.set_result(
+                    _CompletedRollout(row=examples[0], result={"reward": 1.0, "response": {}}, rollout_latency_ms=1.0)
+                )
+                return iter([future])
+
+        at_write = []
+        write = rollout_collection._RunRecordWriter.write
+
+        def observed_write(self, record):
+            at_write.append(CaptureStore(capture_dir).path_for(keys[0]).exists())
+            return write(self, record)
+
+        monkeypatch.setattr(rollout_collection._RunRecordWriter, "write", observed_write)
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()],
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                delete_model_call_capture=True,
+            )
+        )
+        await completion
+
+        assert at_write == [True]
+        assert not CaptureStore(capture_dir).path_for(keys[0]).exists()
+
+    @pytest.mark.parametrize("record_omitted_rollouts", [False, True])
+    async def test_a_recorded_shard_keeps_the_capture_of_a_row_it_does_not_save(
+        self, tmp_path: Path, record_omitted_rollouts: bool
+    ) -> None:
+        from nemo_gym.models.model_call_capture import CaptureStore
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+        interrupted = {
+            NG_FAILURE_CLASS_KEY: "kill_shaped",
+            NG_NO_PERSIST_KEY: True,
+            "ng_agent_observations": {"source": "harness", "records": []},
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                keys.append(maybe_rollout_id_from_run_body(examples[0]))
+                TestEnrichRunResult._store_call(capture_dir, keys[0], "c1", "before the kill")
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=interrupted, rollout_latency_ms=1.0))
+                return iter([future])
+
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()],
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                record_omitted_rollouts=record_omitted_rollouts,
+                delete_model_call_capture=True,
+            )
+        )
+        await completion
+
+        assert CaptureStore(capture_dir).path_for(keys[0]).exists() is not record_omitted_rollouts
+
+    async def test_a_staged_shard_deletes_its_captures_only_once_it_is_published(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import threading
+
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                futures = []
+                for row in examples:
+                    keys.append(maybe_rollout_id_from_run_body(row))
+                    TestEnrichRunResult._store_call(capture_dir, keys[-1], "c1", "first")
+                    future = Future()
+                    future.set_result(
+                        _CompletedRollout(row=row, result={"reward": 1.0, "response": {}}, rollout_latency_ms=1.0)
+                    )
+                    futures.append(future)
+                return iter(futures)
+
+        deleted, both_deleted = [], threading.Event()
+        clear = rollout_collection.clear_model_call_capture_after_snapshot
+
+        def counted_clear(snapshot) -> None:
+            clear(snapshot)
+            deleted.append(snapshot.rollout_id)
+            if len(deleted) == 2:
+                both_deleted.set()
+
+        monkeypatch.setattr(rollout_collection, "clear_model_call_capture_after_snapshot", counted_clear)
+        rows = [TestEnrichRunResult._row("a"), {**TestEnrichRunResult._row("b"), TASK_INDEX_KEY_NAME: 4}]
+        first, second = list(
+            Helper().run_examples(
+                rows,
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                record_staging_dir=tmp_path / "local",
+                delete_model_call_capture=True,
+            )
+        )
+        await first
+
+        # The first row is only staged: its capture stays until the shard reaches the run folder.
+        assert deleted == [] and all(CaptureStore(capture_dir).path_for(key).exists() for key in keys)
+        await second
+        assert (tmp_path / "run" / "rollouts-s.jsonl").exists()
+        assert await asyncio.to_thread(both_deleted.wait, 5)
+        assert not any(CaptureStore(capture_dir).path_for(key).exists() for key in keys)
 
     @pytest.mark.parametrize("scope_rollout_ids", [True, False])
     async def test_a_caller_with_unique_ids_can_keep_them_in_a_recorded_shard(
@@ -18735,3 +18976,22 @@ def test_an_episode_request_carries_a_rollout_that_skips_token_capture(
     assert request.skip_token_capture is bool(episode_setting)
     # The model leaves the setting out when it is false, so a request that does not skip is unchanged.
     assert ("skip_token_capture" in request.model_dump()) is bool(episode_setting)
+
+
+def test_a_counted_judge_failure_counts_as_zero_whatever_placeholder_it_carries():
+    import nemo_gym.rollouts.rollout_collection as rollout_collection
+
+    row = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "_ng_failure_class": "judge_failed",
+        "failure_kind": "judge_unparseable",
+        "mask_sample": True,
+        "reward": 3.0,
+    }
+    [counted] = rollout_collection._counted_failure_rows([row], ["judge_failed"])
+    assert (counted["reward"], counted["mask_sample"]) == (0.0, False)
+    [kept] = rollout_collection._counted_failure_rows(
+        [row | {"_ng_failure_class": "agent_run_error"}], ["agent_run_error"]
+    )
+    assert kept["reward"] == 3.0
