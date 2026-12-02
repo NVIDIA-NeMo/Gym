@@ -2107,6 +2107,10 @@ def prefix_root(tmp_path):
     (tmp_path / "row-7.json").write_text(json.dumps(SPEC))
     (tmp_path / "not-json.json").write_text("{")
     (tmp_path / "no-budget.json").write_text(json.dumps({"prefix": []}))
+    (tmp_path / "bad-step.json").write_text(json.dumps(SPEC | {"prefix": [{"tool_calls": "api_search"}]}))
+    unpaired = {"tool_calls": [_call("p", "api_search", "{}")], "captured_observations": ["a", "b"]}
+    (tmp_path / "unpaired.json").write_text(json.dumps(SPEC | {"suffix": [unpaired]}))
+    (tmp_path / "not-a-block.json").write_text(json.dumps([SPEC]))
     (tmp_path.parent / "outside.json").write_text(json.dumps(SPEC))
     return tmp_path
 
@@ -2137,6 +2141,9 @@ class TestAgentSession:
             ({"path": "../outside.json"}, {}, "must be relative|resolves outside|\\.\\."),
             ({"path": "not-json.json"}, {}, "is not JSON"),
             ({"path": "no-budget.json"}, {}, "prefix_pass_k.max_forwards"),
+            ({"path": "bad-step.json"}, {}, "no list of named tool calls"),
+            ({"path": "unpaired.json"}, {}, "do not pair"),
+            ({"path": "not-a-block.json"}, {}, "not an object"),
         ],
     )
     def test_a_seed_this_agent_cannot_run_is_refused(self, prefix_root, seed_kwargs, config, match):

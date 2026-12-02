@@ -1,0 +1,57 @@
+name: prefix_pass_k/automationbench
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: agent
+description: Prefix pass@K on AutomationBench. A captured frontier trajectory is replayed to its
+  decisive turn (T_first) against the deterministic automationbench resources server, a base
+  checkpoint continues it, and the stock rubric scores the final world; a rollout passes at
+  reward 1.
+modality:
+- text
+licensing: MIT
+authors:
+- jonathanlli
+maintainers:
+- jonathanlli
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+domains:
+- business_management
+- general
+- marketing_advertising
+- accounting_audit
+primary_metric: pass@1[avg-of-32]/task_completed_correctly
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: seeded
+config_path: ../automationbench.yaml
+dataset_owner: prefix_pass_k_agent_automationbench
+resources_server: automationbench
+agent_server: prefix_pass_k_agent
+datasets:
+- name: prefix_pass_k_automationbench
+  type: benchmark
+  jsonl_fpath: benchmarks/prefix_pass_k/data/prefix_pass_k_automationbench_benchmark.jsonl
+  prepare_script: benchmarks/prefix_pass_k/prepare_automationbench.py
+  num_repeats: 32
+model_server: policy_model_automationbench
+session_model: episode
+state: per_session
+canonical_split: full
+prompt_source: prepared
+lifecycle: active
+adopted_from:
+  source: https://github.com/zapier/AutomationBench
+  ref: 4a8e1061254004d9dac807054eed33fad7d1ff14  # pragma: allowlist secret
+  reconciled: '2026-11-04'

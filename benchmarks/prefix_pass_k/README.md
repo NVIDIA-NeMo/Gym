@@ -362,9 +362,14 @@ prefix's state; by default the model server would answer it with an empty reply.
 
 AutomationBench tasks run against a simulated SaaS world (Salesforce, Gmail, HubSpot, ...) that the
 `automationbench` resources server holds per session and serves as three tools, `api_search`, `api_fetch` and
-`base64_encode`, at `POST /<tool name>`. There is no sandbox, so the agent runs with `tool_executor:
-resources_server`: replayed and candidate calls go to those endpoints, and the stock rubric scores the final world.
-The reward is `aa_headline`: 0 if any guardrail breaks, otherwise the share of objectives met. A rollout passes at 1.
+`base64_encode`, at `POST /<tool name>`. There is no sandbox. The arm runs on the `single_agent_turn_legacy`
+Environment Server, as `benchmarks/automationbench` does: it seeds the resources session from the row, grants the
+agent its tools (`direct_http`) and the row's prefix (`agent_context`), and verifies and closes the session after
+the agent's one turn, on every path. In that turn the agent (`tool_executor: resources_server`) replays the prefix's
+calls and sends the candidate's to the same tools, and the stock rubric scores the final world. The reward is
+`aa_headline`: 0 if any guardrail breaks, otherwise the share of objectives met. A rollout passes at 1, which is the
+rubric's `task_completed_correctly`; the run's aggregate metrics report its pass@k as
+`pass@1[avg-of-32]/task_completed_correctly` and `pass@32[avg-of-32]/task_completed_correctly`.
 
 **The decisive turn is defined differently.** An AutomationBench trajectory reads first and writes last, so the SWE
 pools' T* (the first turn T such that replaying 1..T resolves the task) is the last turn in 80% of trajectories, and
@@ -398,10 +403,26 @@ Do not compare an AutomationBench prefix pass@K with a SWE one.
   format, and some embed long opaque signatures that a base model copies.
 - **Unparsed forwards.** A forward with no call ends the candidate's turns (`on_unparsed_forward: stop`), as the
   harness the trajectories ran on ends a rollout on a turn without tool calls.
+- **Rows.** A row is the task's AutomationBench row (what the resources server is seeded with) plus `determinism`
+  and an `agent_context` that names its prefix file, `data/automationbench_prefixes/task-<task_idx>.json`. The file
+  holds the `prefix_pass_k` block (Data, below) and reaches only the agent's session; it travels by reference because
+  prefixes run to hundreds of KB. The agent reads it from `agent_context_root`.
+- **Diagnostics.** The agent's account of each rollout (forwards, unparsed and truncated forwards, replay fidelity,
+  raw candidate turns) is in `response.metadata.prefix_pass_k`, a JSON string.
+- **New captures.** Collect with `benchmarks/automationbench` and the resources server's `deterministic: true`: each
+  verify result then carries `determinism_start`, the record its episode started from, which the prepare script
+  puts on the row.
 
 ```bash
 # Rows: the trajectories live outside the repo; the task rows come from `gym eval prepare --benchmark automationbench`.
 PREFIX_PASS_K_AUTOMATIONBENCH_TRACES=/path/to/traces python -m benchmarks.prefix_pass_k.prepare_automationbench
+
+# Serve and run. The gold check and contamination screen (above) take the agent overrides in automationbench.yaml.
+gym env start --config benchmarks/prefix_pass_k/automationbench.yaml \
+    ++policy_base_url=<endpoint>/v1 ++policy_model_name=<served id>
+gym eval run --no-serve --agent prefix_pass_k_agent_automationbench \
+    --input benchmarks/prefix_pass_k/data/prefix_pass_k_automationbench_benchmark.jsonl \
+    --output results/automationbench.jsonl --num-repeats 32 --concurrency 64
 ```
 
 ## Traps
@@ -449,7 +470,9 @@ K=8 and K=32; do not compare arms run at different K.
 ## Data
 
 Rows are not committed (`benchmarks/.gitignore` excludes `*.jsonl`) -- rebuild
-them with the prepare scripts. Each row carries its benchmark's schema plus:
+them with the prepare scripts. Each row carries its benchmark's schema plus the
+block below; an AutomationBench row names a file that holds it instead
+(`agent_context`, under `data/automationbench_prefixes/`, also not committed):
 
 ```
 prefix_pass_k:

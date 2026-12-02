@@ -333,6 +333,31 @@ def tool_call_requests(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple
     return requests
 
 
+def function_calling_spec_problem(spec: Any) -> Optional[str]:
+    """What is wrong with a function-calling `prefix_pass_k` block an agent session would replay, or None.
+
+    Each step of `prefix`, `target` and `suffix` needs a list of tool calls, each with a function name, and as many
+    captured observations, if it carries them, as it has calls.
+    """
+    if not isinstance(spec, dict):
+        return "the prefix_pass_k block is not an object"
+    prefix, suffix, target = spec.get("prefix", []), spec.get("suffix", []), spec.get("target", {})
+    if not isinstance(prefix, list) or not isinstance(suffix, list) or not isinstance(target, dict):
+        return "prefix and suffix must be lists of steps, target a step"
+    for where, step in [*(("prefix", s) for s in prefix), ("target", target), *(("suffix", s) for s in suffix)]:
+        if where == "target" and not step:
+            continue
+        calls = step.get("tool_calls") if isinstance(step, dict) else None
+        if not isinstance(calls, list) or not all(
+            isinstance(call, dict) and isinstance((call.get("function") or {}).get("name"), str) for call in calls
+        ):
+            return f"a {where} step has no list of named tool calls"
+        observations = step.get("captured_observations")
+        if observations is not None and (not isinstance(observations, list) or len(observations) != len(calls)):
+            return f"a {where} step's captured_observations do not pair with its tool calls"
+    return None
+
+
 def _default_commit_outcome_policy() -> StageOutcomePolicyConfig:
     """Count Git rejection as zero; leave execution failures ungraded without retrying commits."""
     shared = StageOutcomePolicyConfig()
@@ -703,8 +728,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             spec = json.loads(path.read_text())
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r} is not JSON: {error}") from None
-        if not isinstance(spec, dict) or not isinstance(spec.get("prefix", []), list):
-            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r} holds no prefix_pass_k block")
+        problem = function_calling_spec_problem(spec)
+        if problem is not None:
+            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r}: {problem}")
         try:
             max_forwards = self._max_forwards(spec)
         except ValueError as error:
