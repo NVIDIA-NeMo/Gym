@@ -59,7 +59,6 @@ from nemo_gym.core import (
     SESSION_LOST,
     VERIFIER_TIMEOUT,
     FailureBoundary,
-    FailureClass,
     FailureReport,
     FailureReportRow,
     ModelFailureDetails,
@@ -1349,21 +1348,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
             if isinstance(outcome, SingleAgentTurnResult):
                 return outcome
-
-            reply = outcome.reply
-            if reply is not None and reply.failure_outcome_action in (OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO):
-                action, attribution = reply.failure_outcome_action, reply.failure_outcome_attribution
-            else:
-                action, attribution = policy.action, policy.attribution
-            if action == OutcomeAction.RETRY and http_retries:
-                http_retries -= 1
-                continue
-            if action == OutcomeAction.COUNT_AS_ZERO:
-                return outcome.counted_zero(grade_fields, attribution)
-            # FAIL stops here. An exhausted RETRY asks collection for a fresh rollout.
-            raise outcome.episode_failure(
-                action, attribution, terminal=action == OutcomeAction.FAIL
-            ) from outcome.cause
+            result = outcome.apply_policy(policy, grade_fields, retries_remaining=http_retries)
+            if result is not OutcomeAction.RETRY:
+                return result
+            http_retries -= 1
 
     async def _prepare_verification(
         self,
@@ -1608,32 +1596,36 @@ class _VerifierTimeout:
     invocations: list[VerifierInvocation]
     agent_evidence: dict[str, Any]
 
-    def counted_zero(self, grade_fields: dict[str, Any], attribution: FailureClass | None) -> SingleAgentTurnResult:
-        fields = self.reply.model_dump() if self.reply is not None else grade_fields
-        return SingleAgentTurnResult.counted_timeout(
-            fields, attribution, self.report, self.cause.failure_reason, self.invocations
-        )
+    def apply_policy(
+        self, policy: OutcomeDecision, grade_fields: dict[str, Any], *, retries_remaining: int
+    ) -> SingleAgentTurnResult | Literal[OutcomeAction.RETRY]:
+        """Honor a settled verifier decision. Apply the environment policy to an unresolved timeout."""
+        action, attribution = policy.action, policy.attribution
+        reply = self.reply
+        if reply is not None and reply.failure_outcome_action in (OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO):
+            action, attribution = reply.failure_outcome_action, reply.failure_outcome_attribution
 
-    def episode_failure(
-        self,
-        action: OutcomeAction,
-        attribution: FailureClass | None,
-        *,
-        terminal: bool,
-    ) -> NgFailureEvent:
-        return handled_episode_failure(
+        if action == OutcomeAction.RETRY and retries_remaining > 0:
+            return OutcomeAction.RETRY
+        if action == OutcomeAction.COUNT_AS_ZERO:
+            fields = reply.model_dump() if reply is not None else grade_fields
+            return SingleAgentTurnResult.counted_timeout(
+                fields, attribution, self.report, self.cause.failure_reason, self.invocations
+            )
+        # FAIL stops the episode. Exhausted RETRY delegates a fresh rollout to collection.
+        raise handled_episode_failure(
             stage="verification",
             operation="episode",
             failure_kind=self.cause.failure_kind,
             failure_reason=self.cause.failure_reason,
-            terminal=terminal,
+            terminal=action == OutcomeAction.FAIL,
             evidence=self.agent_evidence
             | {
                 "verifier_invocations": self.invocations,
                 "failure_outcome_action": action,
                 "failure_outcome_attribution": attribution,
             },
-        )
+        ) from self.cause
 
 
 class _VerificationAttempts:
