@@ -22,7 +22,12 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from nemo_gym.agents.mcp_tool_names import MCPToolIdentity, MCPToolNaming, record_mcp_tool_identities
+from nemo_gym.agents.mcp_tool_names import (
+    MCPToolIdentity,
+    MCPToolNaming,
+    record_mcp_tool_identities,
+    resolve_observed_mcp_tools,
+)
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.mcp_tool_identities import (
     MCP_TOOL_IDENTITIES_METADATA_KEY,
@@ -298,3 +303,71 @@ def test_verify_keeps_a_harness_tool_whose_name_starts_like_this_server() -> Non
     recorded = {"store_fetch": ("store", "fetch"), "store_append": ("store", "append")}
     assert _verified("store_fetch", {"append"}, recorded) == "store_fetch"
     assert _verified("store_append", {"append"}, recorded) == "append"
+
+
+def test_observed_tool_calls_get_their_mcp_server_and_tool_whoever_made_them() -> None:
+    """A subagent's calls and an earlier activation's calls are in the session's observations, not in a response."""
+    from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ToolCallObservation
+
+    cut = "workplace_assistant__" + "t" * 43
+    bundle = AgentObservationBundle(
+        source="test",
+        records=[
+            ToolCallObservation(invocation_id="root", tool_call_id="c1", tool_name=f"{SERVER}__{TOOL}"),
+            ToolCallObservation(invocation_id="child", tool_call_id="c2", tool_name=f"{SERVER}__calendar_list"),
+            ToolCallObservation(invocation_id="child", tool_call_id="c3", tool_name="exec"),
+            ToolCallObservation(invocation_id="child", tool_call_id="c4", tool_name=cut),
+            ToolCallObservation(invocation_id="child", tool_call_id="c5", tool_name=cut),
+        ],
+    )
+
+    resolved = resolve_observed_mcp_tools(bundle, OPENCLAW, [SERVER])
+
+    assert [(r.tool_name, r.mcp_server, r.mcp_tool) for r in resolved.records] == [
+        (f"{SERVER}__{TOOL}", SERVER, TOOL),
+        (f"{SERVER}__calendar_list", SERVER, "calendar_list"),
+        ("exec", None, None),
+        (cut, None, None),
+        (cut, None, None),
+    ]
+    assert [(gap.code, gap.detail) for gap in resolved.gaps] == [("mcp_tool_name_unresolved", cut)]
+    # Resolving again, as a later close of the same session would, adds nothing.
+    assert resolve_observed_mcp_tools(resolved, OPENCLAW, [SERVER]) == resolved
+    # A session without MCP servers is left as it is.
+    assert resolve_observed_mcp_tools(bundle, OPENCLAW, []) is bundle
+
+
+def test_reverifying_an_exported_trajectory_credits_only_this_servers_tool() -> None:
+    """Two servers may serve a tool of one name; the export names both calls by it and keeps each server."""
+    from nemo_gym.trajectory.atif_export import transcript_to_atif
+    from nemo_gym.trajectory.atif_reverification import atif_trajectory_to_response, build_atif_verify_payload
+
+    def exported(emitted: str, server: str) -> NeMoGymResponse:
+        response = _response([emitted, "exec"])
+        record_mcp_tool_identities(response, OPENCLAW, [server])
+        output = [item.model_dump(mode="json") for item in response.output]
+        output[2:2] = [{"type": "function_call_output", "call_id": f"c{i}", "output": "ok"} for i in range(2)]
+        trajectory = transcript_to_atif(
+            "x",
+            output,
+            session_id="s",
+            agent_name="agent",
+            agent_version="1",
+            mcp_tool_identities=recorded_mcp_tool_identities(response),
+        )
+        assert trajectory.steps[1].tool_calls[0].function_name == TOOL
+        rebuilt = atif_trajectory_to_response(trajectory)
+        assert [item.name for item in rebuilt.output if item.type == "function_call"] == [emitted, "exec"]
+        assert recorded_mcp_tool_identities(rebuilt) == {emitted: (server, TOOL)}
+        # The task's own request metadata replaces the response's, and the record survives it.
+        payload = build_atif_verify_payload(
+            {"responses_create_params": {"input": "x", "metadata": {"run": "7"}}}, trajectory
+        )
+        assert payload["response"]["metadata"]["run"] == "7"
+        assert recorded_mcp_tool_identities(payload["response"]) == {emitted: (server, TOOL)}
+        return rebuilt
+
+    own = exported(f"{SERVER}__{TOOL}", SERVER)
+    foreign = exported(f"other__{TOOL}", "other")
+    assert _verify(own)["reward"] == 1.0
+    assert _verify(foreign)["reward"] == 0.0

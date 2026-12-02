@@ -50,6 +50,7 @@ from nemo_gym.agents.agent_activation_types import (
     AgentContinuationRequirements,
 )
 from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome, policy_timeout_failure
+from nemo_gym.agents.mcp_tool_names import MCPToolNaming, resolve_observed_mcp_tools
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
 from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
@@ -779,6 +780,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     # The seed reply says so, and an environment server then continues an episode with tool grants after a restore
     # instead of starting it over.
     rebinds_tool_accesses: ClassVar[bool] = False
+    # How the harness names an MCP tool for its model. With it, a session's close gives every observed tool
+    # call of a granted MCP server that server's name and the tool's own name, beside the emitted name.
+    mcp_tool_naming: ClassVar[MCPToolNaming | None] = None
     _checkpoint_participant: Optional[AgentSessionParticipant] = PrivateAttr(default=None)
     _restart_only: Optional[RestartOnlyAgentParticipant] = PrivateAttr(default=None)
 
@@ -1203,6 +1207,17 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             result = report_completed_rollout_stop(result)
         if self._restart_only is not None and record.episode_id is not None:
             self._restart_only.close_session(agent_session_id, record.episode_id)
+        if self.mcp_tool_naming is not None and result.agent_observations is not None:
+            granted = [
+                access.name for access in self.effective_tool_accesses(record.state.request) if access.kind == "mcp"
+            ]
+            result = result.model_copy(
+                update={
+                    "agent_observations": resolve_observed_mcp_tools(
+                        result.agent_observations, self.mcp_tool_naming, granted
+                    )
+                }
+            )
         return result
 
     async def _close_continuation_session(self, record: _AgentSessionRecord) -> AgentCloseSessionResponse:

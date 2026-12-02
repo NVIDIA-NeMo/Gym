@@ -242,6 +242,7 @@ class ClaudeCodeAgentVerifyResponse(BaseVerifyResponse):
 
 
 class ClaudeCodeAgent(SimpleResponsesAPIAgent):
+    mcp_tool_naming = CLAUDE_CODE_MCP_NAMING
     config: ClaudeCodeAgentConfig
     # Sandbox sessions run the CLI inside the sandbox, which calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True

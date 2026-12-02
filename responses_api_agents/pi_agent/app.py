@@ -832,6 +832,8 @@ class PiAgentVerifyResponse(BaseVerifyResponse):
 class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
 
+    mcp_tool_naming = PI_MCP_NAMING
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
 

@@ -38,6 +38,7 @@ from nemo_gym.core.mcp_tool_identities import (
     UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY,
 )
 from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, ObservationGap, ToolCallObservation
 
 
 class MCPToolIdentity(NamedTuple):
@@ -123,3 +124,33 @@ def record_mcp_tool_identities(response: NeMoGymResponse, naming: MCPToolNaming,
         recorded[UNRESOLVED_MCP_TOOL_NAMES_METADATA_KEY] = json.dumps(unresolved)
     if recorded:
         response.metadata = {**(response.metadata or {}), **recorded}
+
+
+def resolve_observed_mcp_tools(
+    observations: AgentObservationBundle, naming: MCPToolNaming, servers: Iterable[str]
+) -> AgentObservationBundle:
+    """`observations` with the MCP server and tool of each tool call `naming` resolves.
+
+    A session's observations hold every tool call of the session: those of each activation, and those a
+    subagent made, which no response lists. Each call keeps the name the model emitted as ``tool_name`` and gains
+    ``mcp_server`` and ``mcp_tool``. A name that belongs to one of `servers` but cannot be resolved is added as an
+    ``mcp_tool_name_unresolved`` gap, once per name.
+    """
+    servers = list(servers)
+    if not servers:
+        return observations
+    records = []
+    unresolved: list[str] = []
+    for record in observations.records:
+        if isinstance(record, ToolCallObservation) and record.tool_name and record.mcp_tool is None:
+            identity = naming.resolve(record.tool_name, servers)
+            if identity is not None:
+                record = record.model_copy(update={"mcp_server": identity.server, "mcp_tool": identity.tool})
+            elif record.tool_name not in unresolved and naming.is_unresolved(record.tool_name, servers):
+                unresolved.append(record.tool_name)
+        records.append(record)
+    reported = {gap.detail for gap in observations.gaps if gap.code == "mcp_tool_name_unresolved"}
+    gaps = [
+        ObservationGap(code="mcp_tool_name_unresolved", detail=name) for name in unresolved if name not in reported
+    ]
+    return observations.model_copy(update={"records": records, "gaps": [*observations.gaps, *gaps]})

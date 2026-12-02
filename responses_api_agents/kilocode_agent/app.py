@@ -412,6 +412,8 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
     that field, under the rollout's prefix, so ``token_id_capture`` applies to them.
     """
 
+    mcp_tool_naming = KILO_MCP_NAMING
+
     def classify_outcome(self, native_result: Mapping[str, object]) -> AgentOutcome:
         """Preserve the HTTP status carried by the pinned CLI's APIError event."""
         data = native_result.get("data")

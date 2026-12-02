@@ -770,6 +770,8 @@ class OpenClawAgentVerifyResponse(BaseVerifyResponse):
 class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
 
+    mcp_tool_naming = OPENCLAW_MCP_NAMING
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read pinned assistant errors or the CLI's typed context-overflow envelope."""
         context_overflow = native_result.get("kind") == "context_overflow"

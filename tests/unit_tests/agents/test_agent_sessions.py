@@ -730,3 +730,52 @@ def test_session_detection_distinguishes_base_stubs_and_inherited_implementation
     assert SessionAgent.supports_agent_sessions()
     assert InheritedSessionAgent.supports_agent_sessions()
     assert PublicSessionAgent.supports_agent_sessions()
+
+
+def test_a_session_close_names_the_mcp_server_and_tool_of_every_observed_call() -> None:
+    """A subagent's calls and an earlier activation's calls appear only in the session's observations."""
+    from nemo_gym.agents.mcp_tool_names import MCPToolNaming
+    from nemo_gym.trajectory.trajectory_record import ToolCallObservation
+
+    observations = AgentObservationBundle(
+        source="harness",
+        records=[
+            ToolCallObservation(invocation_id="activation-1", tool_call_id="c1", tool_name="weather__get_weather"),
+            ToolCallObservation(invocation_id="child", tool_call_id="c2", tool_name="weather__forecast"),
+            ToolCallObservation(invocation_id="activation-2", tool_call_id="c3", tool_name="exec"),
+            ToolCallObservation(invocation_id="activation-2", tool_call_id="c4", tool_name="other__get_weather"),
+        ],
+    )
+
+    class Agent(_StoppableAgent):
+        mcp_tool_naming = MCPToolNaming(separator="__")
+
+        async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+            return AgentCloseSessionResponse(
+                agent_session_id=state.request.agent_session_id, agent_observations=observations
+            )
+
+    async def scenario() -> AgentCloseSessionResponse:
+        agent = Agent.model_construct(config=MagicMock(num_workers=1, tool_accesses=[]), server_client=MagicMock())
+        agent._installed = asyncio.Event()
+        agent._installed.set()
+        agent._sandbox_session = MagicMock(expired=False, expire_completed=False)
+        grant = MCPToolAccess(
+            name="weather", required=True, connection=MCPStreamableHTTPConnection(url="http://resources:8000/mcp")
+        )
+        await agent.seed_agent_session(MagicMock(session={}), _seed_request(tool_accesses=[grant]))
+        return await agent.close_agent_session(
+            MagicMock(session={}),
+            AgentCloseSessionRequest(
+                agent_session_id="agent-session", episode_id=EpisodeId(rollout_id="rollout", attempt=2)
+            ),
+        )
+
+    records = asyncio.run(scenario()).agent_observations.records
+    assert [(record.tool_name, record.mcp_server, record.mcp_tool) for record in records] == [
+        ("weather__get_weather", "weather", "get_weather"),
+        ("weather__forecast", "weather", "forecast"),
+        ("exec", None, None),
+        # A server the session was not granted is not one of its MCP servers.
+        ("other__get_weather", None, None),
+    ]

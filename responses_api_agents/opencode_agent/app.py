@@ -972,6 +972,8 @@ class OpenCodeAgentVerifyResponse(BaseVerifyResponse):
 class OpenCodeAgent(SimpleResponsesAPIAgent):
     """Run OpenCode locally or in a borrowed or agent-owned sandbox session."""
 
+    mcp_tool_naming = OPENCODE_MCP_NAMING
+
     @staticmethod
     def _reported_model_error(
         native_result: Mapping[str, Any], cleanup: dict | None, *, reprompted: bool = False
