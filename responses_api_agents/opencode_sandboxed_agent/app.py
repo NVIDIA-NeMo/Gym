@@ -50,6 +50,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    observe_sandbox_oom,
     restricted_network_policy,
     sandbox_server_url,
     seed_mcp_servers,
@@ -81,7 +82,6 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     NgFailureEvent,
-    SandboxFailureDetails,
     agent_route_failure,
     observe_failure,
 )
@@ -1895,16 +1895,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 and exc.failure_kind == PROVIDER_OOM_KILLED
             ):
                 raise
-            observe_failure(exc)
-            details = exc.details
-            observation = SandboxObservation(
-                role="agent",
-                provider=details.provider if isinstance(details, SandboxFailureDetails) else None,
-                sandbox_id=details.sandbox_id if isinstance(details, SandboxFailureDetails) else None,
-                stage=exc.stage or "agent",
-                outcome="oom",
-                failure_id=exc.event_id,
-            )
+            observation = observe_sandbox_oom(exc)
             self._sandbox_id_to_run_result[request.cookies["sandbox_id"]] = {
                 "opencode_failed": True,
                 "opencode_exit_code": None,

@@ -69,6 +69,7 @@ from nemo_gym.agents import (
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
+    observe_sandbox_oom,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
@@ -94,9 +95,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
     NgFailureEvent,
-    SandboxFailureDetails,
     UnsupportedContentError,
-    observe_failure,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -3677,16 +3676,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             else None
         )
         if execution_oom is not None:
-            observe_failure(execution_oom)
-            details = execution_oom.details
-            observation = SandboxObservation(
-                role="agent",
-                provider=details.provider if isinstance(details, SandboxFailureDetails) else None,
-                sandbox_id=details.sandbox_id if isinstance(details, SandboxFailureDetails) else None,
-                outcome="oom",
-                stage=execution_oom.stage or "agent",
-                failure_id=execution_oom.event_id,
-            )
+            observation = observe_sandbox_oom(execution_oom)
             observations.records.append(observation)
         observations.gaps.append(
             ObservationGap(
