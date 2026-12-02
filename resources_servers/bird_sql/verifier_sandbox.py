@@ -15,6 +15,7 @@ inconclusive, which the caller masks instead of scoring the answer zero. Nothing
 """
 
 import json
+import shlex
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,7 +78,7 @@ class BirdSqlSandboxConfig(SandboxVerificationConfig):
 @dataclass
 class LentDelivery:
     """What one ``/verify`` has put in the lent group: the path of the row's database once an attempt uploaded it, so
-    a retry in the group grades on that copy instead of uploading the database again."""
+    a retry in the group grades on that copy, once it has the database's size, instead of uploading it again."""
 
     database: str | None = None
 
@@ -170,11 +171,12 @@ async def grade_in_lent_sandbox(
     """Grade one answer in ``sandbox``, the verifier group an Environment Server lent ``/verify``, and leave it up.
 
     The runner and request go into a new directory under ``config.work_dir``, as in a fresh sandbox, and the database
-    too, unless an earlier attempt of the same ``/verify`` (``delivered``) already uploaded it; that copy is kept for
-    retries, and the Environment Server stops the group once ``/verify`` replies. The runner waits for any earlier
-    runner in the group to exit (``lock_path``), so its query timeouts never share the group's CPU, and its deadline
-    leaves room for one such wait. The group started from the image this server declared, with no network; its CPU
-    and memory are the Environment Server's ``verifier_sandbox.resources``.
+    too, unless an earlier attempt of the same ``/verify`` (``delivered``) already uploaded it. That copy is kept for
+    retries, and uploaded again over itself when its size is wrong; the Environment Server stops the group once
+    ``/verify`` replies. The runner waits for any earlier runner in the group to exit (``lock_path``), so its query
+    timeouts never share the group's CPU, and its deadline leaves room for one such wait. The group started from the
+    image this server declared, with no network; its CPU and memory are the Environment Server's
+    ``verifier_sandbox.resources``.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files or the database,
@@ -186,13 +188,18 @@ async def grade_in_lent_sandbox(
     # Kept for a retry, which grades on it; the group is stopped once /verify replies.
     request["delete_database"] = False
     if deliver_database is not None and delivered.database is not None:
-        request["database"], deliver_database = delivered.database, None
+        request["database"] = delivered.database
 
     async def setup(held: AsyncSandbox, call_dir: str) -> None:
         await _ensure_runtime(held, config)
-        if deliver_database is not None:
+        if deliver_database is None:
+            return
+        if delivered.database is None:
             await deliver_database(held, call_dir)
             delivered.database = f"{call_dir}/{database.name}"
+        elif await _size_in(held, delivered.database) != request["database_bytes"]:
+            # An upload that ended early but reported success: the runner refuses the short copy, on every retry.
+            await held.upload(database, delivered.database)
 
     return await run_verification_in_sandbox(
         sandbox,
@@ -207,6 +214,13 @@ async def grade_in_lent_sandbox(
         env=cpu_cap_env(config.resources.cpu) | config.env,
         setup=setup,
     )
+
+
+async def _size_in(sandbox: AsyncSandbox, path: str) -> int | None:
+    """The size of ``path`` in ``sandbox``, or ``None`` when ``stat`` cannot tell it."""
+    result = await sandbox.exec(f"stat -c %s {shlex.quote(path)}", cwd="/", timeout_s=30)
+    output = (result.stdout or "").strip()
+    return int(output) if result.return_code == 0 and result.error_type is None and output.isdigit() else None
 
 
 def _python(config: BirdSqlSandboxConfig) -> str:

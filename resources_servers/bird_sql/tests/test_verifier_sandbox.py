@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -297,6 +298,8 @@ class ScriptedProvider(FakeSandboxProvider):
         self.uploads: list[tuple[Path, str]] = []
         # The text of each uploaded file but the database, read at upload: a lent sandbox gets them by upload.
         self.texts: dict[str, str] = {}
+        # The size of each uploaded database, which `stat -c %s` reports.
+        self.sizes: dict[str, int] = {}
         self.commands: list[tuple[str, dict]] = []
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -309,11 +312,16 @@ class ScriptedProvider(FakeSandboxProvider):
         if self.upload_error is not None and target_path.endswith(".sqlite"):
             raise self.upload_error
         self.uploads.append((source_path, target_path))
-        if not target_path.endswith(".sqlite"):
+        if target_path.endswith(".sqlite"):
+            self.sizes[target_path] = Path(source_path).stat().st_size
+        else:
             self.texts[target_path] = Path(source_path).read_text()
 
     async def exec(self, handle: SandboxHandle, command: str, **kwargs) -> SandboxExecResult:
         self.commands.append((command, kwargs))
+        if command.startswith("stat -c %s "):
+            size = self.sizes.get(shlex.split(command)[-1])
+            return SandboxExecResult(f"{size}\n", None, 0) if size is not None else SandboxExecResult("", "", 1)
         if self.hang is not None and "sandbox_runner.py" in command:
             await self.hang.wait()
         return self.execution if "sandbox_runner.py" in command else SandboxExecResult("", None, 0)
@@ -635,6 +643,53 @@ class TestLentSandbox:
         [(_first_dir, _first), (second_dir, second)] = requests_in_order(provider)
         assert database_uploads(provider) == [(database, f"{second_dir}/TestDB.sqlite")]
         assert second["database"] == "TestDB.sqlite" and delivered.database == f"{second_dir}/TestDB.sqlite"
+
+    @pytest.mark.asyncio
+    async def test_a_copy_cut_short_is_uploaded_again_by_the_retry(self, tmp_path, database):
+        """An upload that reports success but writes half the file fails the real runner; the retry uploads again."""
+
+        class CutsFirstUploadShort(AsyncSandbox):
+            def __init__(self, provider: dict) -> None:
+                super().__init__(provider)
+                self.database_uploads: list[str] = []
+
+            async def upload(self, local_path: Path, remote_path: str) -> None:
+                if remote_path.endswith(".sqlite"):
+                    self.database_uploads.append(remote_path)
+                    if len(self.database_uploads) == 1:
+                        Path(remote_path).write_bytes(local_path.read_bytes()[: local_path.stat().st_size // 2])
+                        return
+                await super().upload(local_path, remote_path)
+
+        sandbox = CutsFirstUploadShort({"local": {}})
+        await sandbox.start(SandboxSpec())
+        config = BirdSqlSandboxConfig(python=sys.executable, work_dir=str(tmp_path / "work"), memory_limit_mib=None)
+        delivered = LentDelivery()
+
+        async def attempt() -> SqliteGrade:
+            return await grade_in_lent_sandbox(
+                sandbox,
+                config=config,
+                database=database,
+                db_id="TestDB",
+                gold_sql="SELECT x FROM t",
+                pred_sql="SELECT x FROM t ORDER BY x DESC",
+                sql_execution_timeout_s=10.0,
+                delivered=delivered,
+            )
+
+        try:
+            with pytest.raises(SandboxVerificationError) as raised:
+                await attempt()
+            assert raised.value.failure_kind == VERIFIER_ERROR
+            grade = await attempt()
+        finally:
+            await sandbox.stop()
+
+        assert (grade.match, grade.error) == (True, None)
+        # The retry found the copy short and uploaded the database again, over the copy it then graded.
+        assert sandbox.database_uploads == [delivered.database, delivered.database]
+        assert Path(delivered.database).stat().st_size == database.stat().st_size
 
     @pytest.mark.asyncio
     async def test_a_group_that_has_the_runtime_is_not_given_it_again(self, database, runtime):
