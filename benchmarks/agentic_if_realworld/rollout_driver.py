@@ -281,6 +281,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     raise ValueError("Complete delivery missing trusted Gym projection; reconcile receipt")
                 return {
                     "complete": complete,
+                    "model_responded": model_responded(receipt, rollout),
                     "terminal": receipt.get("terminal", False),
                     "dispatch_status": receipt.get("dispatch_status"),
                     "reason": receipt.get("reason"),
@@ -434,6 +435,25 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         report.replace(output.parent / report.name)
     finally:
         lock.close()
+
+
+def model_responded(receipt: dict, rollout: dict) -> bool:
+    """Return whether the model itself produced an attempt's answer, complete or not.
+
+    False for a provider or transport error, for a request refused before generation (it has no output tokens,
+    such as one beyond the context window) and for a provider content filter: none is the model's failure.
+    """
+    response = rollout.get("response") or {}
+    choice = ((receipt.get("response") or {}).get("choices") or [{}])[0]
+    return (
+        receipt["status"] == "generated"
+        and not receipt.get("terminal", False)
+        and not response.get("error")
+        and ((response.get("usage") or {}).get("output_tokens") or 0) > 0
+        # A Gym response reports a content filter in incomplete_details, a raw receipt in its finish reason.
+        and (response.get("incomplete_details") or {}).get("reason") != "content_filter"
+        and choice.get("finish_reason") != "content_filter"
+    )
 
 
 def write_reports(output: Path, results: list[dict], dataset: Dataset) -> None:

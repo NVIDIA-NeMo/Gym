@@ -72,8 +72,16 @@ synthetic prompt is separately identified and is only for plumbing checks;
 it does not replace the benchmark's prompt or establish judge quality. Original
 source hashes remain distinct from public packaging hashes.
 All checks passing yields reward 1; an established violation yields reward 0.
-Exhausted delivery attempts or unresolved delivered reviews are unscored with
-`mask_sample: true`, a failure kind and a reason. The numeric placeholder is
+In the adaptive profile, a task whose every scheduled attempt the model answered
+without completing one (a length stop, repetition, or an empty or reasoning-only
+answer) also yields reward 0: it is a scored failure of all its checks with
+reason `no_complete_model_delivery`, it is never judged, and the summary counts
+such tasks as `undelivered`. A task with an attempt the model did not answer (a
+provider or transport error, a provider content filter, or a request refused
+before generation, such as one beyond the context window) and an unresolved
+delivered review are unscored with `mask_sample: true`, a failure kind and a
+reason. The native profile makes one attempt and leaves an incomplete answer
+unscored. The numeric placeholder is
 excluded from quality metrics. Set an approved judge model and endpoint through
 `AGENTIC_IF_JUDGE_MODEL` and `AGENTIC_IF_JUDGE_ENDPOINT`; credentials come from
 `AGENTIC_IF_JUDGE_API_KEY`. The reasoning setting is medium. A model or settings
@@ -154,9 +162,9 @@ uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.
 
 `rollouts.summary.json` reports both views, subtype overlap, expected tasks,
-pass/fail/unscored counts and coverage. `rollouts_aggregate_metrics.json` exposes
+pass/fail/unscored counts, the `undelivered` count among the fails and coverage. `rollouts_aggregate_metrics.json` exposes
 `composite/complete_accuracy`, which stays null until every declared task has a
-valid grade. The driver calls the Resources Server's standard aggregation
+valid grade or is an undelivered failure. The driver calls the Resources Server's standard aggregation
 endpoint and saves Gym's task/repeat metrics, baseline statistics and environment
 identity alongside the benchmark metrics. Native collection and reverification
 use that same endpoint, including masked and unattempted tasks. Never substitute

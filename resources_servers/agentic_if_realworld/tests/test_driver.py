@@ -457,8 +457,16 @@ def test_adaptive_capture_selected_parameters_and_resume(
         assert verification[0]["responses_create_params"]["metadata"] == record["responses_create_params"]["metadata"]
         assert verification[0]["responses_create_params"]["max_output_tokens"] == selected[1]
         assert record["item_verdict"] == "pass" and record["mask_sample"] is False
-    else:
+    elif fail_last_dispatch:
+        # A failed dispatch took the last attempt away from the model: the task stays unscored.
         assert not verification and record["mask_sample"] is True and record["scoring_status"] == "not_scored"
+    else:
+        # The model answered every attempt and completed none: a scored failure that is never judged.
+        assert not verification and record["mask_sample"] is False and record["item_verdict"] == "fail"
+        assert record["reason"] == core.UNDELIVERED and record["reward"] == 0.0
+        metrics = core.read(tmp_path / "out_aggregate_metrics.json")[0]["key_metrics"]
+        assert metrics["composite/complete_accuracy"] == 0.0 and metrics["complete"] is True
+        assert metrics["fail"] == metrics["undelivered"] == 1
     assert record["_ng_attempt_index"] == last_stage
     assert record["ng_model_call_capture"]["rollout_id"] == calls[-1][2]
     assert len(record["ng_model_call_capture"]["calls"]) == 1
@@ -544,6 +552,43 @@ def test_adaptive_capture_selected_parameters_and_resume(
             finally:
                 saved.write_bytes(original)
         assert len(calls) == last_stage + 1 and len(judge_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "receipt,response,answered",
+    [
+        ({"status": "generated"}, {"usage": {"output_tokens": 9}, "incomplete_details": None, "error": None}, True),
+        (
+            {"status": "generated"},
+            {"usage": {"output_tokens": 131072}, "incomplete_details": {"reason": "max_output_tokens"}},
+            True,
+        ),
+        # A request refused before generation, such as one beyond the context window, has no output tokens.
+        ({"status": "generated"}, {"usage": {"output_tokens": 0}}, False),
+        ({"status": "generated", "terminal": True}, {"usage": {"output_tokens": 0}}, False),
+        ({"status": "generated", "terminal": True}, {"usage": None, "error": {"code": "server_error"}}, False),
+        (
+            {"status": "generated"},
+            {"usage": {"output_tokens": 5}, "incomplete_details": {"reason": "content_filter"}},
+            False,
+        ),
+        (
+            {"status": "generated", "response": {"choices": [{"finish_reason": "content_filter"}]}},
+            {"usage": {"output_tokens": 5}},
+            False,
+        ),
+        (
+            {"status": "generated", "response": {"choices": [{"finish_reason": "length"}]}},
+            {"usage": {"output_tokens": 32768}},
+            True,
+        ),
+        ({"status": "delivery_error"}, {"usage": {"output_tokens": 5}}, False),
+        ({"status": "generated"}, None, False),
+    ],
+)
+def test_model_responded_only_when_the_model_produced_the_answer(receipt, response, answered):
+    rollout = {} if response is None else {"response": response}
+    assert rollout_driver.model_responded(receipt, rollout) is answered
 
 
 @pytest.mark.parametrize("revision", [None, "runtime-revision", "runtime-revision-dirty"])

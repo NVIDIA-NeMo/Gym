@@ -10,6 +10,7 @@ import pytest
 from resources_servers.agentic_if_realworld.benchmark.core import (
     PHASES,
     ROOT,
+    UNDELIVERED,
     Dataset,
     bounded_schema,
     digest,
@@ -313,6 +314,51 @@ def test_connect_failure_stops_and_explicit_resume_retries_same_phase(dataset, t
     with pytest.raises(ValueError, match="Raw transport binding changed"):
         asyncio.run(run_cell(dataset, "synthetic", **args, resume=True))
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("ending", ["every_attempt_incomplete", "attempt_not_answered", "one_attempt_not_answered"])
+def test_exhausted_schedule_fails_only_when_the_model_answered_every_attempt(dataset, tmp_path, ending):
+    calls = []
+
+    async def generate(row, seed, cap, receipt_id, attempt_index):
+        calls.append((seed, cap))
+        return {
+            "complete": False,
+            # A provider error ends the schedule at once; a refused or filtered request only spends its attempt.
+            "terminal": ending == "attempt_not_answered",
+            "model_responded": ending == "every_attempt_incomplete"
+            or (ending == "one_attempt_not_answered" and len(calls) != 2),
+        }
+
+    async def no_judge(*args, **kwargs):
+        raise AssertionError("An incomplete answer must never be judged")
+
+    args = {"directory": tmp_path / "run", "settings": {}, "generate": generate, "verify": no_judge}
+    result = asyncio.run(run_cell(dataset, "synthetic", **args))
+    dispatched = [PHASES[0]] if ending == "attempt_not_answered" else list(PHASES)
+    assert calls == dispatched
+    summary = summarize([result], dataset)
+    if ending != "every_attempt_incomplete":
+        assert result["mask_sample"] is True and result["reason"] == "incomplete_delivery_budget_exhausted"
+        assert summary["complete"] is False and summary["complete_accuracy"] is None and summary["undelivered"] == 0
+    else:
+        assert result["item_verdict"] == "fail" and result["reason"] == UNDELIVERED
+        assert result["mask_sample"] is False and result["reward"] == 0.0
+        assert summary["complete"] is True and summary["complete_accuracy"] == 0.0
+        assert summary["fail"] == summary["undelivered"] == 1
+        assert all(values["fail"] == 1 for values in summary["subtypes"].values())
+    assert asyncio.run(run_cell(dataset, "synthetic", **args, resume=True)) == result
+    validated = asyncio.run(run_cell(dataset, "synthetic", **args, resume=True, validate_only=True))
+    assert validated == (result if ending == "every_attempt_incomplete" else None)
+    assert calls == dispatched
+    if ending == "every_attempt_incomplete":
+        # A saved failure is derived again from its journal on resume, never trusted as written.
+        journal = next((tmp_path / "run" / "cells").glob("*.json"))
+        state = read(journal)
+        state["attempts"][0]["model_responded"] = False
+        write(journal, state)
+        with pytest.raises(ValueError, match="undelivered result differs"):
+            asyncio.run(run_cell(dataset, "synthetic", **args, resume=True))
 
 
 def test_broken_policy_streams_exhaust_only_the_frozen_schedule(dataset, tmp_path, monkeypatch):
