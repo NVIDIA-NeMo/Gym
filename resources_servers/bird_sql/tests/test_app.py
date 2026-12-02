@@ -15,7 +15,9 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
+from omegaconf import OmegaConf
 
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     PROVIDER_UNAVAILABLE,
@@ -26,7 +28,15 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     RequestFailureLog,
 )
-from nemo_gym.server_runtime import SimpleResourcesServer, verifier_observability
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
+from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
+    SandboxGroupSpec,
+    SimpleResourcesServer,
+    verifier_observability,
+)
 from nemo_gym.trajectory import VerifierInvocation
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.bird_sql.app import (
@@ -863,6 +873,273 @@ def test_server_refuses_to_start_without_its_sandbox_block(tmp_path, monkeypatch
 
     with pytest.raises(ValueError, match="'sandbox' is not defined"):
         BirdSqlResourcesServer(config=config, server_client=server_client())
+
+
+# ---------------------------------------------------------------------------
+# The verifier group an Environment Server lends /verify
+# ---------------------------------------------------------------------------
+
+_ACCESS = {
+    "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "attempt-1"}},
+    "workdir": "/tmp/bird_sql",
+}
+
+
+def _lent_request(
+    text: str = "```sql\nSELECT x FROM t\n```", access: dict = _ACCESS, **kwargs
+) -> BirdSqlVerifyRequest:
+    body = _make_verify_request(text, **kwargs).model_dump(mode="json")
+    return BirdSqlVerifyRequest.model_validate(body | {NG_SANDBOX_ACCESS_KEY: access})
+
+
+class _LentSandbox:
+    """Stands in for the BorrowedSandbox that borrow() returns; records whether its client was released."""
+
+    def __init__(self, disconnect_error: Exception | None = None) -> None:
+        self.disconnected = 0
+        self._disconnect_error = disconnect_error
+
+    async def disconnect(self) -> None:
+        self.disconnected += 1
+        if self._disconnect_error is not None:
+            raise self._disconnect_error
+
+
+def _no_fresh_sandbox(monkeypatch) -> None:
+    async def fresh(**_kwargs):
+        raise AssertionError("a lent group was given, so no sandbox of this server's own may start")
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", fresh)
+
+
+def test_the_seed_declares_a_separate_verifier_from_the_grading_image(server_with_mocked_dbs, tmp_path):
+    declaration = server_with_mocked_dbs.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
+    assert declaration == {
+        "sandbox_group": SandboxGroupSpec(image="python:3.13.14-slim-trixie", workdir=str(tmp_path / "verify")),
+        "verifier_mode": "separate",
+    }
+
+
+def test_spark_declares_no_verifier_group(tmp_path, monkeypatch):
+    """Spark (and PostgreSQL) grade on their engines in this server, so the seed asks for no sandbox."""
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    monkeypatch.setattr("resources_servers.bird_sql.setup_bird_spark.ensure_bird_spark", lambda *_a: {})
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1", port=20099, entrypoint="", bird_sql_dir=str(tmp_path), dialect="spark"
+    )
+    server = BirdSqlResourcesServer(config=config, server_client=server_client())
+
+    declaration = server.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
+
+    assert declaration == {"sandbox_group": None, "verifier_mode": "none"}
+    assert ResourcesSeedSessionResponse(resources_session_id="s", **declaration).model_dump() == {
+        "resources_session_id": "s",
+        "resources_tools": None,
+        "sandbox_access": None,
+    }
+
+
+def test_shipped_pairing_allocates_only_the_grader():
+    recipe = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/bird_sql.yaml")
+    environment = recipe.bird_sql_environment_server.environment_servers.single_agent_turn_legacy
+    config = SingleAgentTurnLegacyEnvironmentServerConfig(
+        **environment, name="bird_sql_environment_server", host="127.0.0.1", port=8000
+    )
+    grader = recipe.bird_sql_resources_server.resources_servers.bird_sql
+    assert config.sandbox_provider is None and config.sandbox_config is None
+    assert config.verifier_sandbox.provider == grader.sandbox_provider
+    # The per-query timeouts run on the same CPU as in a fresh sandbox, and the runner's cap fits in its memory.
+    assert config.verifier_sandbox.resources == grader.sandbox_config.resources
+    assert grader.sandbox_config.memory_limit_mib < config.verifier_sandbox.resources["memory_mib"]
+    # A tool grant would make the Environment Server refuse the verifier-only placement.
+    assert not config.resources_tool_transports
+
+
+def test_the_access_is_read_from_the_wire_key_and_never_dumped():
+    request = _lent_request()
+    assert request.ng_sandbox_access == SandboxAccess.model_validate(_ACCESS)
+    assert NG_SANDBOX_ACCESS_KEY not in request.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_verify_grades_in_the_lent_group_with_the_real_runner(server_with_mocked_dbs, tiny_db, monkeypatch):
+    """The lent group gets the runner and the database and grades both queries; this server starts no sandbox."""
+
+    class _Held(AsyncSandbox):
+        disconnected = 0
+
+        async def disconnect(self) -> None:
+            type(self).disconnected += 1
+
+    held = _Held({"local": {}})
+    await held.start(SandboxSpec())
+    borrowed = []
+
+    async def _borrow(access):
+        borrowed.append(access)
+        return held
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    _no_fresh_sandbox(monkeypatch)
+    _refuse_host_execution(monkeypatch)
+    try:
+        right = await server_with_mocked_dbs.verify(_lent_request(gt_sql="SELECT x FROM t ORDER BY x DESC"))
+        wrong = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT x FROM t WHERE x > 1\n```"))
+        # Its owner stops it: the grades leave it running.
+        assert (await held.exec("true")).return_code == 0
+    finally:
+        await held.stop()
+
+    _assert_scored(right, 1.0, FailureCode.NONE)
+    _assert_scored(wrong, 0.0, FailureCode.RESULT_MISMATCH)
+    assert borrowed == [SandboxAccess.model_validate(_ACCESS)] * 2
+    assert _Held.disconnected == 2
+    assert NG_SANDBOX_ACCESS_KEY not in right.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_grade_in_the_lent_group_is_retried_there_then_masked(server_with_mocked_dbs, monkeypatch):
+    """Each attempt borrows the lent group again and grades in a new directory of it; nothing runs on this host."""
+    lent, attempts = _LentSandbox(), []
+
+    async def _borrow(access):
+        return lent
+
+    async def _grade(sandbox, **kwargs):
+        attempts.append(sandbox)
+        raise SandboxVerificationError(VERIFIER_ERROR, "runner was killed")
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
+    _no_fresh_sandbox(monkeypatch)
+    _refuse_host_execution(monkeypatch)
+
+    with RequestFailureLog.capture() as log:
+        resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
+
+    assert attempts == [lent] * (server_with_mocked_dbs.config.inconclusive_verification_retries + 1)
+    assert lent.disconnected == len(attempts)
+    assert (resp.reward, resp.mask_sample, resp.evaluation_completed) == (0.0, True, False)
+    assert (resp.failure_kind, resp.failure_reason) == (VERIFIER_ERROR, FailureCode.SANDBOX_ERROR)
+    assert _observed_verifier_failures(log) == [
+        ("resources_server", VERIFIER_ERROR, "verify", "verification", "SandboxVerificationError")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_in_the_lent_group_scores_its_grade(server_with_mocked_dbs, monkeypatch):
+    outcomes = [SandboxVerificationError(PROVIDER_UNAVAILABLE, "upload reset"), SqliteGrade(True, None)]
+
+    async def _borrow(access):
+        return _LentSandbox()
+
+    async def _grade(sandbox, **kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
+    _no_fresh_sandbox(monkeypatch)
+
+    resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
+
+    _assert_scored(resp, 1.0, FailureCode.NONE)
+    assert outcomes == []
+
+
+@pytest.mark.asyncio
+async def test_a_lent_group_that_cannot_be_borrowed_is_masked_as_provider_unavailable(
+    server_with_mocked_dbs, monkeypatch
+):
+    borrows = []
+
+    async def _borrow(access):
+        borrows.append(access)
+        raise RuntimeError("provider 'docker' cannot reconnect")
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    _no_fresh_sandbox(monkeypatch)
+
+    resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
+
+    assert len(borrows) == server_with_mocked_dbs.config.inconclusive_verification_retries + 1
+    assert (resp.mask_sample, resp.failure_kind, resp.failure_reason) == (
+        True,
+        PROVIDER_UNAVAILABLE,
+        FailureCode.SANDBOX_ERROR,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_missing_provider_sdk_fails_the_request_instead_of_masking_every_row(
+    server_with_mocked_dbs, monkeypatch
+):
+    async def _borrow(access):
+        raise ImportError("no provider SDK")
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    with pytest.raises(ImportError):
+        await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_release_keeps_the_grade(server_with_mocked_dbs, monkeypatch, caplog):
+    lent = _LentSandbox(disconnect_error=TimeoutError())
+
+    async def _borrow(access):
+        return lent
+
+    async def _grade(sandbox, **kwargs):
+        return SqliteGrade(True, None)
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
+
+    resp = await server_with_mocked_dbs.verify(_lent_request("```sql\nSELECT 1\n```"))
+
+    _assert_scored(resp, 1.0, FailureCode.NONE)
+    assert lent.disconnected == 1
+    assert "could not release its client" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_grades_in_one_lent_group_run_one_at_a_time(server_with_mocked_dbs, monkeypatch):
+    """A /verify resent after a dropped connection must not share the group's CPU and memory with the first."""
+    running, peak, overlap = {}, {}, []
+
+    async def _borrow(access):
+        sandbox = _LentSandbox()
+        sandbox.sandbox_id = access.connection.descriptor["sandbox_id"]
+        return sandbox
+
+    async def _grade(sandbox, **kwargs):
+        running[sandbox.sandbox_id] = running.get(sandbox.sandbox_id, 0) + 1
+        peak[sandbox.sandbox_id] = max(peak.get(sandbox.sandbox_id, 0), running[sandbox.sandbox_id])
+        overlap.append(sum(running.values()))
+        await asyncio.sleep(0.05)
+        running[sandbox.sandbox_id] -= 1
+        return SqliteGrade(True, None)
+
+    def _request(sandbox_id: str) -> BirdSqlVerifyRequest:
+        access = {**_ACCESS, "connection": {**_ACCESS["connection"], "descriptor": {"sandbox_id": sandbox_id}}}
+        return _lent_request("```sql\nSELECT 1\n```", access=access)
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.borrow", _borrow)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_lent_sandbox", _grade)
+    await asyncio.wait_for(
+        asyncio.gather(
+            *(server_with_mocked_dbs.verify(_request(name)) for name in ("attempt-1", "attempt-1", "attempt-2"))
+        ),
+        timeout=10,
+    )
+
+    # The two grades in attempt-1's group ran one after the other; attempt-2's did not wait for them.
+    assert peak == {"attempt-1": 1, "attempt-2": 1}
+    assert max(overlap) == 2
+    # No lock outlives the grades that held it.
+    assert len(server_with_mocked_dbs._lent_sandbox_locks) == 0
 
 
 # ---------------------------------------------------------------------------

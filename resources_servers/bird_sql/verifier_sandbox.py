@@ -2,25 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Grade a BIRD SQLite answer in a verifier sandbox, so neither the model's SQL nor the gold SQL runs on this server.
 
-Each grade runs ``sandbox_runner.py`` in a fresh sandbox through ``run_verification_sandbox``: the runner, a copy of
-``eval_utils.py`` and the request go in as files, and the row's database is uploaded from this server (or found in the
-image under ``databases_dir``). The runner and its request are self-contained, with the database path relative to the
-runner's directory, so the same files can grade in a sandbox the Environment Server lends once that exists.
+Each grade runs ``sandbox_runner.py`` in its own directory of a sandbox: the runner, a copy of ``eval_utils.py`` and
+the request go in as files, and the row's database is uploaded from this server (or found in the image under
+``databases_dir``). The runner and its request are self-contained, with the database path relative to the runner's
+directory, so the same files grade in the verifier group an Environment Server lends ``/verify``
+(``grade_in_lent_sandbox``, through ``run_verification_in_sandbox``) and in a fresh sandbox of this server's own
+(``grade_in_fresh_sandbox``, through ``run_verification_sandbox``).
 
 A sandbox that cannot start, run the runner or report a valid result raises ``SandboxVerificationError``: the grade is
 inconclusive, which the caller masks instead of scoring the answer zero. Nothing falls back to running on the host.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pydantic import Field, model_validator
 
-from nemo_gym.sandbox import AsyncSandbox
-from nemo_gym.verification import SandboxVerificationConfig, run_verification_sandbox
+from nemo_gym.sandbox import AsyncSandbox, cpu_cap_env
+from nemo_gym.verification import SandboxVerificationConfig, run_verification_in_sandbox, run_verification_sandbox
 from resources_servers.bird_sql.eval_utils import _OUTER_TIMEOUT_BUFFER_S
 
 
@@ -109,6 +111,65 @@ async def grade_in_fresh_sandbox(
         SandboxVerificationError: ``provider_unavailable`` if the sandbox could not start or receive the database,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
+    request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
+    return await run_verification_sandbox(
+        provider=provider,
+        config=config,
+        files=_RUNNER_SOURCES,
+        request=request,
+        exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
+        parse_result=parse_grade,
+        metadata=metadata,
+        work_dir=config.work_dir,
+        setup=deliver_database,
+    )
+
+
+async def grade_in_lent_sandbox(
+    sandbox: AsyncSandbox,
+    *,
+    config: BirdSqlSandboxConfig,
+    database: Path,
+    db_id: str,
+    gold_sql: str,
+    pred_sql: str,
+    sql_execution_timeout_s: float,
+) -> SqliteGrade:
+    """Grade one answer in ``sandbox``, the verifier group an Environment Server lent ``/verify``, and leave it up.
+
+    The runner, request and database go into a new directory under ``config.work_dir``, as in a fresh sandbox. The
+    group started from the image this server declared, with no network; its CPU and memory are the Environment
+    Server's ``verifier_sandbox.resources``, and its owner stops it.
+
+    Raises:
+        SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files or the database,
+            ``verifier_error`` if it could not run the runner or report a valid result.
+    """
+    request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
+    return await run_verification_in_sandbox(
+        sandbox,
+        files=_RUNNER_SOURCES,
+        request=request,
+        exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
+        parse_result=parse_grade,
+        work_dir=config.work_dir,
+        python=config.python,
+        # The environment a fresh sandbox of config starts with.
+        env=cpu_cap_env(config.resources.cpu) | config.env,
+        setup=deliver_database,
+    )
+
+
+def _grade_request(
+    config: BirdSqlSandboxConfig,
+    database: Path,
+    db_id: str,
+    gold_sql: str,
+    pred_sql: str,
+    sql_execution_timeout_s: float,
+) -> tuple[dict[str, Any], Callable[[AsyncSandbox, str], Awaitable[None]] | None]:
+    """The runner's request for one grade, and the step that uploads the database into its directory, unless
+    ``config.databases_dir`` names the image's copy."""
     upload = config.databases_dir is None
     request = {
         # Relative to the runner's directory when uploaded there.
@@ -125,17 +186,7 @@ async def grade_in_fresh_sandbox(
     async def deliver_database(sandbox: AsyncSandbox, call_dir: str) -> None:
         await sandbox.upload(database, f"{call_dir}/{database.name}")
 
-    return await run_verification_sandbox(
-        provider=provider,
-        config=config,
-        files=_RUNNER_SOURCES,
-        request=request,
-        exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
-        parse_result=parse_grade,
-        metadata=metadata,
-        work_dir=config.work_dir,
-        setup=deliver_database if upload else None,
-    )
+    return request, deliver_database if upload else None
 
 
 async def probe_sandbox(

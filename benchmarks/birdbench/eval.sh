@@ -40,8 +40,10 @@
 #                                            README.md, "Dialects and splits") and is meant for generating training
 #                                            data. Not gym's own `--split` (that one is fixed to `benchmark`).
 #   --sandbox-config PATH                  Default: nemo_gym/sandbox/providers/docker/configs/docker.yaml. The provider
-#                                            config whose `sandbox` block the server starts its verifier sandboxes from
-#                                            (SQLite dialect), e.g. nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml.
+#                                            config whose `sandbox` block the verifier sandboxes start from (SQLite
+#                                            dialect): the Environment Server's verifier group for each grade, and the
+#                                            server's own startup probe, e.g.
+#                                            nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml.
 #   --version NAME                         Default: dev_20240627. Which release of BIRD dev's questions (dev split only):
 #                                            dev_20240627, dev_20251106, minidev_20250704 or minidev_20261028 (see
 #                                            README.md, "Versions"). All run on the same databases.
@@ -232,9 +234,12 @@ if [[ "${DIALECT}" != "sqlite" || "${SPLIT}" != "dev" || "${VERSION}" != "dev_20
         DIALECT_ARGS+=("+birdbench_bird_sql_resources_server.resources_servers.bird_sql.spark_warehouse_dir=resources_servers/bird_sql/.bird_sql/spark_warehouse_${SPLIT}")
     fi
 fi
-SANDBOX_ARGS=()
 if [[ "${DIALECT}" == "sqlite" ]]; then
     SANDBOX_ARGS=(--config "${SANDBOX_CONFIG}")
+else
+    # Spark and PostgreSQL grade on their engines in the Resources Server, so the Environment Server starts no
+    # verifier sandbox (bird_sql declares none for them).
+    SANDBOX_ARGS=("++birdbench_bird_sql_environment_server.environment_servers.single_agent_turn_legacy.verifier_sandbox=null")
 fi
 mkdir -p "${OUTPUT_DIR}"
 

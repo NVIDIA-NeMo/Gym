@@ -13,13 +13,14 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle, SandboxSpec
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
 from nemo_gym.sandbox.testing import FakeSandboxProvider
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.bird_sql.verifier_sandbox import (
     BirdSqlSandboxConfig,
     SqliteGrade,
     grade_in_fresh_sandbox,
+    grade_in_lent_sandbox,
     probe_sandbox,
     runner_timeout_s,
 )
@@ -178,6 +179,8 @@ class ScriptedProvider(FakeSandboxProvider):
         self.hang = hang
         self.specs: list[SandboxSpec] = []
         self.uploads: list[tuple[Path, str]] = []
+        # The text of each uploaded file but the database, read at upload: a lent sandbox gets them by upload.
+        self.texts: dict[str, str] = {}
         self.commands: list[tuple[str, dict]] = []
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -190,6 +193,8 @@ class ScriptedProvider(FakeSandboxProvider):
         if self.upload_error is not None and target_path.endswith(".sqlite"):
             raise self.upload_error
         self.uploads.append((source_path, target_path))
+        if not target_path.endswith(".sqlite"):
+            self.texts[target_path] = Path(source_path).read_text()
 
     async def exec(self, handle: SandboxHandle, command: str, **kwargs) -> SandboxExecResult:
         self.commands.append((command, kwargs))
@@ -332,6 +337,119 @@ class TestFreshSandbox:
             await task
 
         assert provider.closed == ["fake-1"]
+
+
+async def lent_sandbox(provider: ScriptedProvider) -> AsyncSandbox:
+    """A sandbox someone else started and holds, as the Environment Server does with the verifier group it lends."""
+    sandbox = AsyncSandbox(provider)
+    await sandbox.start(SandboxSpec(image="python:3.13.14-slim-trixie", workdir="/tmp/bird_sql"))
+    provider.specs.clear()
+    return sandbox
+
+
+async def grade_lent(sandbox: AsyncSandbox, database: Path, **config) -> SqliteGrade:
+    return await grade_in_lent_sandbox(
+        sandbox,
+        config=BirdSqlSandboxConfig(**config),
+        database=database,
+        db_id="TestDB",
+        gold_sql="SELECT x FROM t",
+        pred_sql="SELECT 1",
+        sql_execution_timeout_s=30.0,
+    )
+
+
+class TestLentSandbox:
+    """The verifier group lent to /verify gets the same runner, request and database, in a directory of its own."""
+
+    @pytest.mark.asyncio
+    async def test_delivers_the_runner_request_and_database_into_a_new_directory_and_leaves_the_group(self, database):
+        provider = ScriptedProvider()
+        sandbox = await lent_sandbox(provider)
+
+        result = await grade_lent(sandbox, database, resources={"cpu": 1, "memory_mib": 4096})
+
+        assert result == SqliteGrade(match=True, error=None)
+        [request_path] = [path for path in provider.texts if path.endswith("/request.json")]
+        work_dir = request_path.removesuffix("/request.json")
+        assert work_dir.startswith("/tmp/bird_sql/") and "/" not in work_dir.removeprefix("/tmp/bird_sql/")
+        assert provider.texts[f"{work_dir}/sandbox_runner.py"] == (SERVER_DIR / "sandbox_runner.py").read_text()
+        assert provider.texts[f"{work_dir}/eval_utils.py"] == (SERVER_DIR / "eval_utils.py").read_text()
+        assert json.loads(provider.texts[request_path]) == {
+            "database": "TestDB.sqlite",
+            "gold_sql": "SELECT x FROM t",
+            "pred_sql": "SELECT 1",
+            "timeout_s": 30.0,
+            "memory_limit_mib": 3072,
+            "delete_database": True,
+            "database_bytes": database.stat().st_size,
+        }
+        # The database goes into the grade's own directory after the files, before the runner.
+        assert database_uploads(provider) == [(database, f"{work_dir}/TestDB.sqlite")]
+        mkdir, runner = provider.commands
+        assert mkdir[0] == f"mkdir -p {work_dir}"
+        assert runner[0].startswith(f"cd {work_dir} && python3 sandbox_runner.py request.json result.json")
+        assert runner[1]["timeout_s"] == runner_timeout_s(30.0)
+        # The thread caps a fresh sandbox of the same resources starts with.
+        assert runner[1]["env"] == cpu_cap_env(1)
+        # Nothing was started for the grade, and the group is left for its owner to stop.
+        assert provider.specs == [] and provider.closed == []
+
+    @pytest.mark.asyncio
+    async def test_databases_dir_grades_the_image_copy_without_uploading(self, database):
+        provider = ScriptedProvider()
+
+        await grade_lent(await lent_sandbox(provider), database, databases_dir="/data/bird")
+
+        [request_path] = [path for path in provider.texts if path.endswith("/request.json")]
+        request = json.loads(provider.texts[request_path])
+        assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
+        assert request["delete_database"] is False and request["database_bytes"] is None
+        assert database_uploads(provider) == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_database_upload_is_provider_unavailable_and_runs_no_query(self, database):
+        provider = ScriptedProvider(upload_error=OSError("disk full"))
+
+        with pytest.raises(SandboxVerificationError) as raised:
+            await grade_lent(await lent_sandbox(provider), database)
+
+        assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "disk full" in str(raised.value)
+        assert not any("sandbox_runner.py" in command for command, _ in provider.commands)
+        assert provider.closed == []
+
+    @pytest.mark.parametrize(
+        ("pred_sql", "expected"),
+        [
+            ("SELECT x FROM t ORDER BY x DESC", SqliteGrade(match=True, error=None)),
+            ("SELECT x FROM t WHERE x > 1", SqliteGrade(match=False, error=None)),
+            ("DROP TABLE t", SqliteGrade(match=False, error="pred_sql_error")),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_real_runner_grades_in_a_held_local_sandbox(self, tmp_path, database, pred_sql, expected):
+        """The real runner grades a database copy in a sandbox that stays up (the local provider, in tests)."""
+        sandbox = AsyncSandbox({"local": {}})
+        await sandbox.start(SandboxSpec())
+        try:
+            grade = await grade_in_lent_sandbox(
+                sandbox,
+                config=BirdSqlSandboxConfig(
+                    python=sys.executable, work_dir=str(tmp_path / "work"), memory_limit_mib=None
+                ),
+                database=database,
+                db_id="TestDB",
+                gold_sql="SELECT x FROM t",
+                pred_sql=pred_sql,
+                sql_execution_timeout_s=10.0,
+            )
+        finally:
+            await sandbox.stop()
+        assert (grade.match, grade.error) == (expected.match, expected.error)
+        assert grade.sqlite_version == sqlite3.sqlite_version
+        # Only the uploaded copy is deleted, and the writing query never reached the original.
+        assert list((tmp_path / "work").glob("*/TestDB.sqlite")) == []
+        assert sqlite3.connect(str(database)).execute("SELECT count(*) FROM t").fetchone() == (3,)
 
 
 def test_the_memory_cap_must_stay_below_the_sandbox_memory():

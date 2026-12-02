@@ -32,24 +32,32 @@ ensure_bird_sql()
 
 ## Verifier sandbox
 
-With the default SQLite dialect, every grade starts a fresh sandbox from `sandbox_provider`, runs the gold query
-and then the model's query in it, and stops it. The sandbox runs `sandbox_runner.py` with an uploaded copy of
-`eval_utils.py` (through `run_verification_sandbox`), so a query is executed, timed out and compared by the same code
-as before; this server only reads the verdict. The database is opened read-only, so a query that writes
+With the default SQLite dialect, the gold query and then the model's query run in a verifier sandbox. The sandbox
+runs `sandbox_runner.py` with an uploaded copy of `eval_utils.py`, so a query is executed, timed out and compared by
+the same code as before; this server only reads the verdict. The database is opened read-only, so a query that writes
 (`DROP TABLE`, `DELETE`) fails as the model's error instead of changing the database later grades read; before, such
 a query also matched a question whose gold result is empty.
 
+- **Where it runs.** bird_sql declares a separate verifier (`verifier_mode: separate`). In the shipped pairing
+  (`bird_sql_environment_server`), Simple Agent only calls the model. Just before grading, the Environment Server
+  starts one group with no network from its `verifier_sandbox` block, with the image and working directory bird_sql
+  declares (`sandbox_config.image` and `sandbox_config.work_dir`), and lends it to `/verify`, which grades there
+  (`run_verification_in_sandbox`). The Environment Server stops the group after grading. A caller that lends no
+  group, such as `gym eval reverify` or a direct `/verify`, gets a fresh sandbox per grade from `sandbox_provider`
+  (`run_verification_sandbox`), stopped after the grade. An Environment Server with neither `verifier_sandbox` nor
+  `sandbox_config` refuses the episode at seed; nothing falls back to running the query on a host.
 - **Provider.** `sandbox_provider: sandbox` names a top-level block from a provider config, for example
   `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. The server refuses to start
-  without it.
+  without it, since it runs the startup probe and every grade that no group is lent for. The shipped
+  `verifier_sandbox.provider` names the same block.
 - **Image and database.** `sandbox_config.image` (default `python:3.13.14-slim-trixie`) needs Python 3.11+ with
   `sqlite3`, and the shell its provider runs commands with (bash for E2B and OpenSandbox, so not Alpine).
   Its SQLite version decides which SQL functions a query can call, so keep it pinned. The default image has SQLite
   3.46.1, which lacks `IF()` (added in 3.48), while a server's own uv-managed Python may have a newer SQLite. A model
   answer using `IF()` now fails as the model's error; `IIF()` and `CASE` work. The row's database
-  is uploaded into each sandbox (dev's largest is about 600 MB). To skip the upload, set
+  is uploaded into each grade's directory (dev's largest is about 600 MB). To skip the upload, set
   `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that holds
-  `<db_id>/<db_id>.sqlite`.
+  `<db_id>/<db_id>.sqlite`; the Environment Server's `verifier_sandbox` needs the same mount.
 - **Limits.** The verifier applies the provider's `no_network` rule. Docker must use its default network configuration
   or `network: none`; E2B denies outbound traffic. On OpenSandbox, use a router that enforces sandbox egress and set
   `sandbox.opensandbox.networking.enforces_network_policy=true`. Providers without this capability are refused. The runner
@@ -57,19 +65,22 @@ a query also matched a question whose gold result is empty.
   per call. Each query keeps `sql_execution_timeout_s`, now on the sandbox's CPU (`resources.cpu: 1`), so a gold
   query near the limit can time out (masked) where a larger host did not. `sandbox_config.memory_limit_mib` caps
   the runner's address space, so a query that needs more memory fails as the model's error instead of killing the
-  sandbox. `max_concurrency` bounds the sandboxes running at once.
+  sandbox. The verifier group gets the Environment Server's `verifier_sandbox.resources`, which the shipped pairing
+  sets to the same CPU and memory. `max_concurrency` bounds the grades running at once, in lent groups and fresh
+  sandboxes alike. The shipped Environment Server does not cap episodes, so a group started for an episode can wait
+  for a free grade; set its `max_concurrent_episodes` to bound the groups alive at once.
 - **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a sandbox
   before it serves, exactly as it grades a row. A provider or image that cannot grade stops startup instead of
   masking every row, and the log names the SQLite version that grades.
-- **Failures.** A sandbox that cannot start, run the runner or report a result is retried on a fresh sandbox
-  `inconclusive_verification_retries` times (default 2). If every attempt fails, the row is masked with
+- **Failures.** A grade whose sandbox cannot start or be borrowed, take the files, run the runner or report a
+  result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group,
+  which runs one grade at a time, or on a fresh sandbox. If every attempt fails, the row is masked with
   `failure_reason: sandbox_error`, `evaluation_completed: false` and `failure_kind` `provider_unavailable` or
   `verifier_error`, and counted in the `sandbox_error` metric. Nothing falls back to running the query on the server.
-- **Attempt sandbox.** A BIRD attempt is answer-only and runs in no sandbox, so the grader starts its own. If an
-  Environment Server lends `/verify` the sandbox the attempt ran in, the grader still starts its own: grading in the
-  lent sandbox is not supported yet.
 
-The Spark and PostgreSQL dialects below are not sandboxed yet: the model's query runs on their engines.
+The Spark and PostgreSQL dialects below are not sandboxed yet: the model's query runs on their engines. They declare
+no verifier group, so an Environment Server pairing them must not set `verifier_sandbox` (`eval.sh --dialect` removes
+it).
 
 ## Spark SQL dialect (experimental)
 
@@ -142,7 +153,8 @@ For a full BIRD dev run, see `benchmarks/birdbench/README.md`.
 
 1. Extract SQL from the model output (last ` ```sql ... ``` ` code block, with
    comments stripped and whitespace collapsed).
-2. Start a verifier sandbox with the per-`db_id` SQLite database.
+2. Deliver the per-`db_id` SQLite database to the verifier sandbox: the group the Environment Server lent
+   `/verify`, or a fresh one.
 3. In the sandbox, execute the ground-truth SQL, then the predicted SQL, against that database.
 4. Compare result sets via unordered set equality.
 5. Return reward `1.0` on match, `0.0` otherwise (no SQL block, a result
