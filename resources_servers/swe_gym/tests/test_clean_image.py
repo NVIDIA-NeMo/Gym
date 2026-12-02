@@ -309,14 +309,19 @@ async def test_server_selects_audited_agent_image_and_leaves_verifier_image(admi
         sandbox_config=admission["sandbox_config"],
         agent_image_manifests={body.instance_id: admission["manifest_path"]},
         name="swe_gym",
+        sandbox_provider_options=lambda _, *, for_agent: {},
     )
+    sandbox = SimpleNamespace(start=AsyncMock())
     server = SimpleNamespace(
-        config=config, _session_id_to_clean_base={}, _session_id_to_sandbox={}, _verifier_sandboxes={}
+        config=config,
+        new_task_sandbox=lambda *_: sandbox,
+        _session_id_to_base_commit={},
+        _session_id_to_sandbox={},
+        _verifier_sandboxes={},
     )
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app, "resolve_provider_config", lambda *args: admission["provider_config"])
     monkeypatch.setattr(app, "resolve_provider_metadata", lambda *args: {})
-    sandbox = SimpleNamespace(start=AsyncMock())
     factory = lambda *args: sandbox
     monkeypatch.setattr(app, "AsyncSandbox", factory)
     await app.SWEGymResourcesServer._create_sandbox(server, body, session_id="agent")
@@ -324,7 +329,7 @@ async def test_server_selects_audited_agent_image_and_leaves_verifier_image(admi
     assert spec.image == "sha256:" + "a" * 64
     assert not spec.files and not spec.provider_options
     assert spec.metadata["image-scanner"] == str(SCANNER_VERSION)
-    assert server._session_id_to_clean_base["agent"] == admit_agent_image(**admission).agent_base_commit
+    assert server._session_id_to_base_commit["agent"] == admit_agent_image(**admission).agent_base_commit
     # The companion verifier defense owns this path; no new image policy or files are imposed here.
     await app.SWEGymResourcesServer._create_sandbox(server, body, files={"hidden": "server only"})
     verifier_spec = sandbox.start.call_args.args[0]
@@ -382,7 +387,7 @@ async def test_server_refuses_policy_access_after_failed_probe(monkeypatch, prob
 
 
 @pytest.mark.asyncio
-async def test_patch_capture_uses_reconstructed_commit(monkeypatch):
+async def test_patch_capture_uses_reconstructed_commit_after_restore(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -392,10 +397,13 @@ async def test_patch_capture_uses_reconstructed_commit(monkeypatch):
     monkeypatch.setattr(app, "capture_model_patch", capture)
     server = SimpleNamespace(
         _session_id_to_sandbox={"agent": object()},
-        _session_id_to_clean_base={"agent": "fresh-base"},
+        _session_id_to_base_commit={"agent": "fresh-base"},
         _session_id_to_pristine_untracked={},
         config=SimpleNamespace(patch_capture_mode="worktree"),
     )
+    state = app.SWEGymResourcesServer._export_task_sandbox_state(server, "agent")
+    server._session_id_to_base_commit.clear()
+    app.SWEGymResourcesServer._restore_task_sandbox_state(server, "agent", state)
     await app.SWEGymResourcesServer._extract_model_patch(server, "agent", "/testbed", "source-base")
     assert capture.call_args.args[2] == "fresh-base"
 

@@ -50,11 +50,13 @@ from anyio import CancelScope
 from omegaconf import DictConfig, OmegaConf
 from pydantic import ValidationError
 
+import nemo_gym.cli.eval
 import nemo_gym.client.http_client
 import nemo_gym.models.token_capture.delivery
 import nemo_gym.rollouts.batch_status
 import nemo_gym.rollouts.rollout_collection
 import nemo_gym.rollouts.rollout_perf
+import nemo_gym.rollouts.rollout_store
 import nemo_gym.rollouts.trajectory_builder
 import nemo_gym.server_runtime.base_server
 from nemo_gym.artifacts.rollout_rows import (
@@ -78,6 +80,7 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
 )
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import BaseEpisodeRequest, EpisodeId
@@ -400,6 +403,134 @@ def driver_metric_reader(monkeypatch: pytest.MonkeyPatch):
 
     yield collected
     provider.shutdown()
+
+
+class TestResentRunIsRecorded:
+    """A /run that dropped after it may have been delivered, was resent, and answered is recorded on the saved row."""
+
+    async def _collect(self, tmp_path, monkeypatch, empty_global_config, errors: list) -> list[dict]:
+        source = tmp_path / "input.jsonl"
+        source.write_text(json.dumps(failing_row(0)) + "\n")
+        output = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(source),
+            output_jsonl_fpath=str(output),
+            route_failures_to_sidecar=True,
+            upload_rollouts=False,
+            disable_aggregation=True,
+            disable_health_check=True,
+            num_samples_in_parallel=1,
+        )
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            for error in errors:
+                _on_transport_failure(error, True)  # the client reports each dropped attempt, then resends
+            return FakeResponse(200, {"response": {"output": []}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        await RolloutCollectionHelper().run_from_config(config)
+        return [json.loads(line) for line in output.read_text().splitlines()]
+
+    @staticmethod
+    def _recorded(row: dict) -> list[dict]:
+        return [
+            event
+            for event in (row.get("_ng_failure_events") or {}).values()
+            if event.get("operation") == "scored_despite_failure"
+        ]
+
+    async def test_a_dropped_connection_that_was_resent_leaves_an_event_on_the_row(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        from aiohttp import ServerDisconnectedError
+
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [ServerDisconnectedError()])
+
+        # The result is as before, and the row says it may have run twice.
+        assert row["reward"] == 1.0 and row.get("_ng_failure_id") is None
+        (event,) = self._recorded(row)
+        assert (event["boundary"], event["failure_kind"]) == ("collection", "transport_peer_drop")
+        assert (
+            "may have run more than once" in event["failure_reason"]
+            and "ServerDisconnectedError" in event["failure_reason"]
+        )
+
+    async def test_a_refused_connection_that_was_retried_is_routine_and_not_recorded(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [_refused_connection()])
+
+        assert row["reward"] == 1.0
+        assert self._recorded(row) == []
+
+    async def test_a_run_that_was_not_resent_is_not_recorded(self, tmp_path, monkeypatch, empty_global_config):
+        [row] = await self._collect(tmp_path, monkeypatch, empty_global_config, [])
+
+        assert self._recorded(row) == []
+
+    @pytest.mark.parametrize("dropped", [True, False])
+    async def test_a_shard_recorded_without_an_attempt_bound_still_records_a_resend(
+        self, tmp_path, monkeypatch, empty_global_config, dropped
+    ):
+        from aiohttp import ServerDisconnectedError
+
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            # run_examples sets no attempt bound, so the client's own retries do the resending.
+            assert "_max_num_tries" not in kwargs
+            _on_transport_failure(ServerDisconnectedError() if dropped else _refused_connection(), True)
+            return FakeResponse(200, {"response": {"output": []}, "reward": 1.0})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        [future] = list(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(0)], record_output_dir=tmp_path, record_shard="shard", route_failures_to_sidecar=True
+            )
+        )
+        _, result = await future
+
+        saved = [json.loads(line) for line in (tmp_path / "rollouts-shard.jsonl").read_text().splitlines()]
+        assert [r["reward"] for r in saved] == [result["reward"]] == [1.0]
+        events = [
+            e
+            for e in (saved[0].get("_ng_failure_events") or {}).values()
+            if e.get("operation") == "scored_despite_failure"
+        ]
+        assert [e["failure_kind"] for e in events] == (["transport_peer_drop"] if dropped else [])
+        assert saved[0].get("_ng_failure_id") is None
+
+    async def test_an_unbounded_dispatch_that_dropped_after_connecting_is_not_reported_as_not_sent(
+        self, tmp_path, monkeypatch, empty_global_config
+    ):
+        """A connection that dropped before the final refusal may have delivered /run, so the row says so."""
+        from aiohttp import ServerDisconnectedError
+
+        from tests.unit_tests.rollouts.test_rollout_recovery import _refused_connection
+
+        async def post(*, _on_transport_failure=None, **kwargs):
+            assert "_max_num_tries" not in kwargs  # run_examples sets no attempt bound
+            _on_transport_failure(ServerDisconnectedError(), True)  # connected, then dropped
+            refused = _refused_connection()
+            _on_transport_failure(refused, True)  # every later attempt was refused
+            raise refused
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "_record_rollout_health", lambda *args: None)
+        [future] = list(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(0)], record_output_dir=tmp_path, record_shard="shard", route_failures_to_sidecar=True
+            )
+        )
+        await future
+
+        failures = [json.loads(line) for line in (tmp_path / "rollouts-shard_failures.jsonl").read_text().splitlines()]
+        # Before the callback was always installed, nothing was recorded here and this read "not_sent".
+        assert [f["_ng_failure_record"]["delivery"] for f in failures] == ["possibly_delivered"]
 
 
 class TestRecoveryDriverMetrics:
@@ -1996,6 +2127,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             assert url_path == "/run"
             started.append((json[AGENT_REF_KEY_NAME]["name"], json[TASK_INDEX_KEY_NAME]))
@@ -2048,6 +2180,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             nonlocal active_total, max_active_total
             assert url_path == "/run"
@@ -2106,6 +2239,7 @@ class TestRolloutCollection:
             *,
             _resend_after_disconnect: bool = True,
             _max_num_tries: int | None = None,
+            _on_transport_failure=None,
         ) -> FakeResponse:
             nonlocal active
             assert server_name == "gamma_environment_server"
@@ -3943,6 +4077,130 @@ class TestRolloutCollection:
         persisted = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
         assert sorted(r[TASK_INDEX_KEY_NAME] for r in persisted) == [0, 1]
 
+    async def test_allow_incomplete_aggregate_waits_until_nothing_is_left_to_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
+    ) -> None:
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_text(
+            "\n".join(
+                json.dumps({"responses_create_params": {"input": []}, "agent_ref": {"name": "my_agent"}, "x": i})
+                for i in range(2)
+            )
+            + "\n"
+        )
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs):
+            if json["x"] == 0:
+                raise http_error(500, "unhandled tool-call json")
+            return FakeResponse(200, {"reward": 1.0, "response": {"usage": {"total_tokens": 3}}})
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+
+        # The failed rollout can still be retried, so the run is not yet at the point where its score is accepted.
+        with pytest.raises(RuntimeError, match="EVAL FAILED: 1/2 samples completed"):
+            await RolloutCollectionHelper().run_from_config(
+                RolloutCollectionConfig(
+                    input_jsonl_fpath=str(input_jsonl_fpath),
+                    output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+                    route_failures_to_sidecar=True,
+                    disable_health_check=True,
+                    require_complete=True,
+                    allow_incomplete_aggregate=True,
+                )
+            )
+        assert not (tmp_path / "output_aggregate_metrics.json").exists()
+
+    @pytest.mark.parametrize(
+        ("allow", "aggregation"),
+        [(True, "answers"), (False, "answers"), (True, "fails"), (True, "stalls"), (True, "nothing-scored")],
+        ids=["allowed", "not-allowed", "aggregation-fails", "aggregation-stalls", "nothing-scored"],
+    )
+    async def test_allow_incomplete_aggregate_writes_the_settled_score_of_a_run_with_nothing_left_to_retry(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        empty_global_config: MagicMock,
+        allow: bool,
+        aggregation: str,
+    ) -> None:
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+        rows = [
+            {
+                "responses_create_params": {"input": []},
+                AGENT_REF_KEY_NAME: {"name": "my_agent"},
+                TASK_INDEX_KEY_NAME: task_index,
+                ROLLOUT_INDEX_KEY_NAME: 0,
+            }
+            for task_index in range(3)
+        ]
+        (tmp_path / "output_materialized_inputs.jsonl").write_bytes(b"\n".join(orjson.dumps(r) for r in rows) + b"\n")
+        # Two rollouts are scored (or none), and the rest are out of attempts: nothing is left to retry.
+        scored = 0 if aggregation == "nothing-scored" else 2
+        output_jsonl_fpath.write_bytes(b"".join(orjson.dumps({**r, "reward": 1.0}) + b"\n" for r in rows[:scored]))
+        _failures_path_for(output_jsonl_fpath).write_bytes(
+            b"".join(
+                orjson.dumps({**r, NG_FAILURE_CLASS_KEY: AGENT_RUN_ERROR_FAILURE_CLASS, NG_TERMINAL_KEY: True}) + b"\n"
+                for r in rows[scored:]
+            )
+        )
+        metrics_fpath = tmp_path / "output_aggregate_metrics.json"
+        # An earlier segment's aggregate describes other rows, so it never survives as this run's.
+        metrics_fpath.write_text("[]")
+
+        async def post(server_name: str, url_path: str, json: dict, **kwargs):
+            assert url_path == "/aggregate_metrics"
+            if aggregation == "stalls":
+                await asyncio.Event().wait()
+            if aggregation == "fails":
+                return FakeResponse(500, {"detail": "boom"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        # The optional aggregate of an incomplete run is bounded, so a server that never answers cannot hold it.
+        monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.AGENT_COMPLETE_AGGREGATION_TIMEOUT_S", 0.01)
+        exported: dict = {}
+        monkeypatch.setattr(
+            "nemo_gym.rollouts.rollout_collection.export_metrics", lambda metrics, **kw: exported.update(metrics)
+        )
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples: list[dict], *args, **kwargs):
+                return []
+
+        with pytest.raises(
+            RuntimeError, match=f"EVAL FAILED: {scored}/3 samples completed. .*No tasks are eligible for retry"
+        ):
+            await Helper().run_from_config(
+                RolloutCollectionConfig(
+                    input_jsonl_fpath=str(tmp_path / "input.jsonl"),
+                    output_jsonl_fpath=str(output_jsonl_fpath),
+                    resume_from_cache=True,
+                    allow_unsafe_resume=True,
+                    disable_health_check=True,
+                    require_complete=True,
+                    allow_incomplete_aggregate=allow,
+                )
+            )
+
+        # The run stays rejected as incomplete either way, also when its optional aggregation fails or stalls. Only
+        # the opt-in publishes the score of the settled rollouts, and only when there are any.
+        assert metrics_fpath.exists() == (allow and scored > 0)
+        assert ("allow_incomplete_aggregate is set" in capsys.readouterr().out) == allow
+        if allow and aggregation == "answers":
+            assert orjson.loads(metrics_fpath.read_bytes())[0]["key_metrics"]["mean/reward"] == 1.0
+        if aggregation in ("fails", "stalls"):
+            assert "aggregation_error" in orjson.loads(metrics_fpath.read_bytes())[0]
+        # No exporter receives the incomplete aggregate as the run's score, live or after the run.
+        assert not any(key.endswith("mean/reward") for key in exported)
+        (tmp_path / "output_resolved_config.yaml").write_text("require_complete: true\n")  # as the CLI saves it
+        assert f"{scored}/3 rollouts settled" in nemo_gym.rollouts.rollout_store.incomplete_run_export_error(
+            output_jsonl_fpath
+        )
+        # The coverage file beside the score is what marks the run as incomplete.
+        coverage = orjson.loads((tmp_path / "output_coverage.json").read_bytes())
+        assert (coverage["complete"], coverage["successful"], coverage["expected"]) == (False, scored, 3)
+
     async def test_a_complete_strict_run_writes_its_aggregate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -5649,7 +5907,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -5700,7 +5960,9 @@ class TestRolloutCollection:
                 assert examples == []
                 return []
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -5757,7 +6019,9 @@ class TestRolloutCollection:
                 )
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         config = RolloutCollectionConfig(
@@ -7087,7 +7351,9 @@ class TestRolloutCollection:
                 )
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 aggregated["results"] = results
                 aggregated["rows"] = rows
                 return None
@@ -7187,7 +7453,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 aggregated["results"] = results
                 return None
 
@@ -7358,6 +7626,16 @@ class TestRolloutCollection:
                 *args,
                 **kwargs,
             ):
+                from hashlib import sha256
+
+                from nemo_gym.utils.path_utils import provenance_path_for
+
+                provenance = orjson.loads(provenance_path_for(output_jsonl_fpath).read_bytes())
+                assert (
+                    provenance["materialized_inputs_sha256"]
+                    == sha256(config.materialized_jsonl_fpath.read_bytes()).hexdigest()
+                )
+                assert str(input_jsonl_fpath) in provenance["datasets"]
                 futures = []
                 for example in examples:
                     future = Future()
@@ -7371,7 +7649,9 @@ class TestRolloutCollection:
 
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 """Compute aggregate metrics locally (no server needed)."""
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
@@ -7529,7 +7809,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -7612,7 +7894,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 stripped = [{k: v for k, v in r.items() if k not in ("responses_create_params",)} for r in results]
                 agg = compute_aggregate_metrics(stripped)
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -7888,7 +8172,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
                 metrics_fpath.write_bytes(orjson.dumps([]))
                 return metrics_fpath
@@ -8512,7 +8798,9 @@ class TestRolloutCollection:
 
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 return None
 
         actual_returned_results = await TestRolloutCollectionHelper().run_from_config(config)
@@ -8606,7 +8894,9 @@ class TestRolloutCollection:
                     futures.append(future)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 captured["results"] = results
                 captured["rows"] = rows
                 metrics_fpath = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
@@ -8679,7 +8969,9 @@ class TestRolloutCollection:
                 future.set_result(_CompletedRollout(row=example, result={"case": "new"}, rollout_latency_ms=None))
                 return [future]
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 captured["results"] = results
                 captured["rows"] = rows
                 return None
@@ -9235,7 +9527,7 @@ class TestRunExamplesAclose:
         consumed = asyncio.Queue()
         consumer_calls = 0
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             await gates[index].wait()
             return FakeResponse(200, {"task": index})
@@ -9284,7 +9576,7 @@ class TestRunExamplesAclose:
         gate = asyncio.Event()
         finished = asyncio.Event()
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             if index != 0:
                 await asyncio.Event().wait()
@@ -9328,7 +9620,7 @@ class TestRunExamplesAclose:
         finished = asyncio.Event()
         started, cancelled = [], []
 
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             index = json[TASK_INDEX_KEY_NAME]
             started.append(index)
             try:
@@ -9531,7 +9823,7 @@ class TestRunExamplesAclose:
 
     @staticmethod
     def _helper(slow_task_indices: set, started: list, cancelled: list) -> RolloutCollectionHelper:
-        async def post(server_name, url_path, json):  # noqa: A002
+        async def post(server_name, url_path, json, **_):  # noqa: A002
             task_index = json[TASK_INDEX_KEY_NAME]
             started.append(task_index)
             if task_index in slow_task_indices:
@@ -9794,7 +10086,7 @@ class TestDispatchBudget:
         }
 
     def _helper(self, posted: list) -> RolloutCollectionHelper:
-        async def post(server_name, url_path, json, *, _resend_after_disconnect=True):  # noqa: A002
+        async def post(server_name, url_path, json, *, _resend_after_disconnect=True, _on_transport_failure=None):  # noqa: A002
             posted.append(json[TASK_INDEX_KEY_NAME])
             return MagicMock(status=200)
 
@@ -10301,7 +10593,7 @@ class TestDispatchOrderReachesTheServer:
 
         posted: list = []
 
-        async def post(server_name, url_path, json, *, _resend_after_disconnect=True):  # noqa: A002
+        async def post(server_name, url_path, json, *, _resend_after_disconnect=True, _on_transport_failure=None):  # noqa: A002
             posted.append(json[TASK_INDEX_KEY_NAME])
             await asyncio.sleep(0)
             return MagicMock(status=200)
@@ -10636,7 +10928,9 @@ class TestDisableAggregationAndCallerTaskIndex:
                     futures.append(fut)
                 return futures
 
-            async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+            async def _call_aggregate_metrics(
+                self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            ):
                 raise AssertionError("aggregator must not run when disable_aggregation=True")
 
         await Helper().run_from_config(config)
@@ -10721,7 +11015,9 @@ class TestRolloutAggregationHelper:
 
         captured: dict[str, list] = {}
 
-        async def fake_call(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def fake_call(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             captured["results"] = results
             captured["rows"] = rows
             captured["output_fpath"] = output_fpath
@@ -10781,7 +11077,9 @@ class TestRolloutAggregationHelper:
             )
         )
 
-        async def _noop(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _noop(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
             return m
@@ -10829,7 +11127,9 @@ class TestRolloutAggregationHelper:
         shard.write_text(json.dumps(record) + "\n")
         output_fpath = tmp_path / "rollouts.jsonl"
 
-        async def _noop(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _noop(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
             return m
@@ -10922,7 +11222,9 @@ class TestRolloutAggregationHelper:
         )
         output_fpath = tmp_path / "rollouts.jsonl"
 
-        async def fake_call(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def fake_call(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             metrics_path.write_text("[]")
             return metrics_path
@@ -14272,6 +14574,71 @@ class TestEnvironmentServerRouting:
         assert record[nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "legacy_agent"
         assert record[AGENT_REF_KEY_NAME] == {"name": "hermes_legacy"}
 
+    async def test_run_from_config_names_a_flat_rows_taskset_on_its_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flat row whose dataset declares a taskset without a route runs as today, and its record names the taskset.
+
+        The agent's reply cannot set or replace the name: the collector writes it from the row.
+        """
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_bytes(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
+                    TASKSET_STAMP_KEY_NAME: "aime24",
+                }
+            )
+            + b"\n"
+        )
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                assert server_name == "legacy_environment"
+                assert json[TASKSET_STAMP_KEY_NAME] == "aime24"
+                return FakeResponse(200, {"reward": 1.0, "response": {}, TASKSET_STAMP_KEY_NAME: "echoed"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        client.global_config_dict = self._mixed_batch_config()
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: client.global_config_dict
+        )
+
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_jsonl_fpath),
+                output_jsonl_fpath=str(output_jsonl_fpath),
+                disable_health_check=True,
+            )
+        )
+
+        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
+        assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
+
+    def test_every_record_names_its_taskset_under_one_key(self) -> None:
+        """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
+        completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
+        stamp = nemo_gym.rollouts.rollout_collection._stamp_collector_fields
+        identity = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        rows = {
+            "episode": self._materialized_row() | identity,
+            "flat": {TASKSET_STAMP_KEY_NAME: "aime24"} | identity,
+            "unnamed": dict(identity),
+        }
+        records = {name: {} for name in rows}
+        for name, row in rows.items():
+            stamp(completed(row=row, result=records[name], rollout_latency_ms=None), records[name])
+
+        assert {name: record.get(TASKSET_STAMP_KEY_NAME) for name, record in records.items()} == {
+            "episode": "swe_pro",
+            "flat": "aime24",
+            "unnamed": None,
+        }
+
     async def test_progress_reward_averages_only_results_that_report_a_reward(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -14940,7 +15307,11 @@ class TestLiveHealthEvaluation:
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "is_metrics_exporter_active", lambda: True)
         seen_at_await: list[str] = []
 
-        async def cancelled_thread(*args, **kwargs):
+        original_to_thread = asyncio.to_thread
+
+        async def cancelled_thread(function, *args, **kwargs):
+            if function is not nemo_gym.rollouts.rollout_collection._record_rollout_health:
+                return await original_to_thread(function, *args, **kwargs)
             seen_at_await.append(capsys.readouterr().out)
             raise asyncio.CancelledError
 
@@ -15987,6 +16358,40 @@ def test_fallback_excludes_verifier_calls_with_conflicting_agent_ownership(with_
     assert trajectory.verifier_invocations[0].model_calls[0].model_dump(exclude_none=True) == judge_ref
 
 
+async def test_review_provenance_skipped_metadata_does_not_prevent_dispatch(
+    tmp_path: Path, empty_global_config, caplog
+) -> None:
+    from nemo_gym.utils.path_utils import provenance_path_for
+
+    source = tmp_path / "input.jsonl"
+    source.write_bytes(b'{"agent_ref":{"name":"a"},"responses_create_params":{"input":[],"metadata":"secret"}}\n')
+    output = tmp_path / "rollouts.jsonl"
+    dispatched = []
+
+    class Helper(RolloutCollectionHelper):
+        def _run_examples_with_metadata(self, examples, *args, **kwargs):
+            provenance = orjson.loads(provenance_path_for(output).read_bytes())
+            assert provenance["status"] == "available"
+            assert provenance["input_sampling_rows_skipped"] == 1
+            assert provenance["materialized_inputs_sha256"]
+            dispatched.extend(examples)
+            future = Future()
+            future.set_result(_CompletedRollout(row=examples[0], result={"reward": 1.0}, rollout_latency_ms=None))
+            return [future]
+
+    await Helper().run_from_config(
+        RolloutCollectionConfig(
+            input_jsonl_fpath=str(source),
+            output_jsonl_fpath=str(output),
+            disable_aggregation=True,
+            upload_rollouts=False,
+        )
+    )
+    assert len(dispatched) == 1
+    assert orjson.loads(output.read_bytes())["reward"] == 1.0
+    assert "secret" not in caplog.text
+
+
 class TestResumeTerminalGateUsesTheLatestAttempt:
     """Resume gates a rollout as sidecar-terminal by its latest row, picked by the rule scoring uses.
 
@@ -16234,20 +16639,55 @@ class TestEnrichRunResult:
         assert call["model_call_id"] == "c1" and call["request"] is None and call["response"] is None
         assert CaptureStore(tmp_path).path_for("g1_g0_a0").exists(), "the bodies stay in the store"
 
-    async def test_deleting_the_capture_keeps_the_payloads_on_the_record(self, tmp_path: Path) -> None:
+    async def test_deleting_the_capture_keeps_the_payloads_on_the_record(self, tmp_path: Path, monkeypatch) -> None:
+        import threading
+
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        self._store_call(tmp_path, "g1_g0_a0", "c1", "first")
+        path = CaptureStore(tmp_path).path_for("g1_g0_a0")
+        result = {"response": {"output": []}, "reward": 0.0}
+        gate, deleted = threading.Event(), threading.Event()
+        clear = rollout_collection.clear_model_call_capture_after_snapshot
+
+        def held_clear(snapshot) -> None:
+            gate.wait(5)
+            clear(snapshot)
+            deleted.set()
+
+        monkeypatch.setattr(rollout_collection, "clear_model_call_capture_after_snapshot", held_clear)
+        await rollout_collection.enrich_run_result(
+            self._row(), result, capture_dirs=[tmp_path], observability_enabled=True, delete_capture=True
+        )
+
+        # Returned while the deletion is held: it starts as the result is handed back and is not awaited.
+        assert path.exists() and not deleted.is_set()
+        [call] = result["ng_trajectory"]["model_calls"]
+        assert call["response"]["output"][0]["content"][0]["text"] == "first"
+        gate.set()
+        assert await asyncio.to_thread(deleted.wait, 5)
+        assert not path.exists()
+
+    async def test_a_capture_that_cannot_be_opened_is_reported_and_kept(self, tmp_path: Path, monkeypatch) -> None:
         from nemo_gym.models.model_call_capture import CaptureStore
         from nemo_gym.rollouts.rollout_collection import enrich_run_result
 
         self._store_call(tmp_path, "g1_g0_a0", "c1", "first")
+
+        def unreadable(*_args, **_kwargs):
+            raise PermissionError("capture not readable")
+
+        monkeypatch.setattr(CaptureStore, "capture_identity", unreadable)
+        monkeypatch.setattr(CaptureStore, "read_available", unreadable)
         result = {"response": {"output": []}, "reward": 0.0}
 
         await enrich_run_result(
             self._row(), result, capture_dirs=[tmp_path], observability_enabled=True, delete_capture=True
         )
 
-        [call] = result["ng_trajectory"]["model_calls"]
-        assert call["response"]["output"][0]["content"][0]["text"] == "first"
-        assert not CaptureStore(tmp_path).path_for("g1_g0_a0").exists()
+        assert [gap["code"] for gap in result["ng_model_call_capture"]["gaps"]] == ["model_call_capture_unreadable"]
+        assert CaptureStore(tmp_path).path_for("g1_g0_a0").exists()
 
     async def test_deleting_the_capture_without_payloads_is_refused(self, tmp_path: Path) -> None:
         from nemo_gym.rollouts.rollout_collection import enrich_run_result
@@ -16747,6 +17187,328 @@ class TestRunRecordWriter:
         with pytest.raises(ValueError, match="shard label"):
             _RunRecordWriter(tmp_path, label)
 
+    @staticmethod
+    def _staged_rows(count: int) -> list[dict]:
+        return [
+            {TASK_INDEX_KEY_NAME: index, ROLLOUT_INDEX_KEY_NAME: 0, AGENT_REF_KEY_NAME: {"name": "a"}}
+            for index in range(count)
+        ]
+
+    @staticmethod
+    def _shard_files(run_dir: Path) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in sorted(run_dir.iterdir()) if not path.name.endswith(".lock")}
+
+    def test_a_staged_shard_reaches_the_run_folder_whole_once_its_last_row_settles(self, tmp_path: Path) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        status_rows = self._staged_rows(2)
+        # Rows that name no server, so the manifest's configuration identity needs no servers configured.
+        rows = [{key: row[key] for key in (TASK_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME)} for row in status_rows]
+        staged = _RunRecordWriter(
+            tmp_path / "run", "step_1", rows=rows, status_rows=status_rows, run_id="r", staging_dir=tmp_path / "local"
+        )
+        staged.write({**rows[0], "reward": 1.0})
+        staged.row_settled()
+        # Nothing but the shard's lock touches the run folder before the shard is published.
+        assert self._shard_files(tmp_path / "run") == {}
+        staged.write({**rows[1], NG_FAILURE_CLASS_KEY: "agent_run_error"})
+        assert self._shard_files(tmp_path / "run") == {}
+        staged.row_settled()
+        assert list((tmp_path / "local").iterdir()) == []
+        published = self._shard_files(tmp_path / "run")
+        status = json.loads(published.pop("rollouts-step_1_batch_status.json"))
+        assert status["members"]["a"]["completed_rollout_count"] == 1
+
+        # The files a writer in the run folder itself writes, the manifest included: it names the run folder's
+        # files, not the staged ones, so resume computes the same one.
+        direct = _RunRecordWriter(tmp_path / "run", "step_1", rows=rows, status_rows=status_rows, run_id="r")
+        direct.write({**rows[0], "reward": 1.0})
+        direct.write({**rows[1], NG_FAILURE_CLASS_KEY: "agent_run_error"})
+        written = self._shard_files(tmp_path / "run")
+        del written["rollouts-step_1_batch_status.json"]
+        assert published == written
+        assert direct.manifest.config_digest == staged.manifest.config_digest != "unrecorded"
+
+    def test_a_row_that_raised_still_counts_toward_publishing(self, tmp_path: Path) -> None:
+        """A failed /run without route_failures_to_sidecar writes nothing, and the shard is still published."""
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        rows = self._staged_rows(2)
+        writer = _RunRecordWriter(tmp_path / "run", "s", rows=rows, status_rows=rows, staging_dir=tmp_path / "local")
+        writer.write({**rows[0], "reward": 1.0})
+        writer.row_settled()
+        writer.row_settled()  # the second row raised before writing a record
+
+        assert self._lines(writer.rollouts_fpath) == [{**rows[0], "reward": 1.0}]
+        status = json.loads(writer.status_fpath.read_text())
+        assert (
+            status["members"]["a"]["completed_rollout_count"],
+            status["members"]["a"]["remaining_rollout_count"],
+        ) == (
+            1,
+            1,
+        )
+        assert list((tmp_path / "local").iterdir()) == []
+
+    def test_rows_awaited_after_an_early_close_land_in_the_published_shard(self, tmp_path: Path) -> None:
+        """Three rows, one awaited, close, two awaited: the shard holds all three, as without staging."""
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        rows = self._staged_rows(3)
+        received: list[dict] = []
+        writer = _RunRecordWriter(
+            tmp_path / "run",
+            "s",
+            rows=rows,
+            status_rows=rows,
+            staging_dir=tmp_path / "local",
+            sink=lambda kind, record: received.append(record),
+        )
+        writer.write({**rows[0], "reward": 1.0})
+        writer.row_settled()
+        writer.close()
+        assert [row[TASK_INDEX_KEY_NAME] for row in self._lines(writer.rollouts_fpath)] == [0]
+        for row in rows[1:]:
+            writer.write({**row, "reward": 1.0})
+            writer.row_settled()
+
+        assert [row[TASK_INDEX_KEY_NAME] for row in self._lines(writer.rollouts_fpath)] == [0, 1, 2]
+        assert received == self._lines(writer.rollouts_fpath)
+        status = json.loads(writer.status_fpath.read_text())
+        assert (
+            status["members"]["a"]["completed_rollout_count"],
+            status["members"]["a"]["remaining_rollout_count"],
+        ) == (
+            3,
+            0,
+        )
+        assert list((tmp_path / "local").iterdir()) == []
+
+    def test_the_sink_receives_a_staged_shard_when_it_is_published_in_write_order(self, tmp_path: Path) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        received: list[tuple[str, dict]] = []
+        rows = self._staged_rows(3)
+        writer = _RunRecordWriter(
+            tmp_path / "run",
+            "s",
+            rows=rows,
+            record_omitted_rollouts=True,
+            staging_dir=tmp_path / "local",
+            sink=lambda kind, record: received.append((kind, record)),
+        )
+        writer.write({**rows[0], NG_FAILURE_CLASS_KEY: "agent_run_error", NG_FAILURE_MAX_ATTEMPTS_KEY: 3})
+        writer.write({**rows[1], "reward": 1.0})
+        writer.write({**rows[2], NG_FAILURE_CLASS_KEY: "kill_shaped", NG_NO_PERSIST_KEY: True})
+        assert received == []
+        writer.close()
+
+        assert [kind for kind, _ in received] == ["failure", "rollout", "omitted"]
+        failures = self._lines(writer.failures_fpath)
+        assert [record for _, record in received] == [failures[0], *self._lines(writer.rollouts_fpath), failures[1]]
+
+    def test_a_superseded_staged_writer_does_not_publish_or_reach_the_sink(self, tmp_path: Path) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        received: list[float] = []
+
+        def sink(kind: str, record: dict) -> None:
+            received.append(record["reward"])
+
+        first = _RunRecordWriter(tmp_path / "run", "s", staging_dir=tmp_path / "node0", sink=sink)
+        second = _RunRecordWriter(tmp_path / "run", "s", staging_dir=tmp_path / "node1", sink=sink)
+        first.write({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0})
+        second.write({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0})
+
+        with pytest.raises(RuntimeError, match="replaced by another writer.*stay in"):
+            first.close()
+        assert self._shard_files(tmp_path / "run") == {}
+        assert received == []
+        [kept] = (tmp_path / "node0").iterdir()
+        assert self._lines(kept / "rollouts-s.jsonl") == [
+            {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0}
+        ]
+        second.close()
+        assert [row["reward"] for row in self._lines(second.rollouts_fpath)] == [1.0]
+        assert received == [1.0]
+
+    def test_the_earlier_shard_under_the_label_stays_readable_until_the_staged_one_is_published(
+        self, tmp_path: Path
+    ) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+        from nemo_gym.rollouts.rollout_recovery import resume_drift_path_for
+
+        earlier = _RunRecordWriter(tmp_path, "step_1", rows=self._staged_rows(2), status_rows=self._staged_rows(2))
+        earlier.write({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0})
+        resume_drift_path_for(earlier.manifest_fpath).write_text("{}")
+        replayed = _RunRecordWriter(tmp_path, "step_1", staging_dir=tmp_path / "local")
+        assert [row["reward"] for row in self._lines(earlier.rollouts_fpath)] == [0.0]
+        assert earlier.status_fpath.exists()
+        # The staged writer owns the label from the moment it opens.
+        with pytest.raises(RuntimeError, match="replaced by another writer"):
+            earlier.write({TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 0.0})
+
+        replayed.write({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0})
+        replayed.close()
+
+        assert [row["reward"] for row in self._lines(replayed.rollouts_fpath)] == [1.0]
+        # What the earlier writer left and this shard does not have is gone with it, its status included.
+        assert not replayed.materialized_fpath.exists() and not replayed.manifest_fpath.exists()
+        assert not replayed.status_fpath.exists()
+        assert not resume_drift_path_for(replayed.manifest_fpath).exists()
+
+    def test_publishing_places_the_rollouts_file_and_then_the_status_file_last(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Readers find a shard by its rollouts file (the Store, aggregation) or by its status (gym eval status)."""
+        from nemo_gym.rollouts import rollout_collection
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        rows = self._staged_rows(1)
+        writer = _RunRecordWriter(tmp_path / "run", "s", rows=rows, status_rows=rows, staging_dir=tmp_path / "local")
+        copied: list[str] = []
+        copyfile = shutil.copyfile
+
+        def recording_copyfile(source, target):
+            copied.append(Path(source).name)
+            return copyfile(source, target)
+
+        monkeypatch.setattr(rollout_collection.shutil, "copyfile", recording_copyfile)
+        writer.write({**rows[0], "reward": 1.0})
+        writer.row_settled()
+
+        assert copied[-2:] == ["rollouts-s.jsonl", "rollouts-s_batch_status.json"]
+        assert set(copied) == set(self._shard_files(tmp_path / "run"))
+
+    @pytest.mark.parametrize("failing", ["rollouts-s.jsonl", "rollouts-s_batch_status.json"])
+    def test_a_failed_copy_leaves_the_label_without_a_shard_and_keeps_the_staged_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        rows = self._staged_rows(1)
+        received: list[dict] = []
+        writer = _RunRecordWriter(
+            tmp_path / "run",
+            "s",
+            rows=rows,
+            status_rows=rows,
+            staging_dir=tmp_path / "local",
+            sink=lambda kind, record: received.append(record),
+        )
+        copyfile = shutil.copyfile
+
+        def failing_copyfile(source, target):
+            if Path(source).name == failing:
+                raise OSError(28, "No space left on device")
+            return copyfile(source, target)
+
+        monkeypatch.setattr(rollout_collection.shutil, "copyfile", failing_copyfile)
+        writer.write({**rows[0], "reward": 1.0})
+        with pytest.raises(OSError, match="publishing rollouts-s.jsonl failed.*No space left.*stay in"):
+            writer.row_settled()
+
+        # What this publish copied is removed again and no temporary copy is left: readers find no shard.
+        assert [path.name for path in (tmp_path / "run").iterdir()] == [".rollouts-s.jsonl.lock"]
+        assert received == []
+        [kept] = (tmp_path / "local").iterdir()
+        assert self._lines(kept / "rollouts-s.jsonl") == [{**rows[0], "reward": 1.0}]
+        monkeypatch.setattr(rollout_collection.shutil, "copyfile", copyfile)
+        writer.close()  # a retry publishes it
+        assert self._lines(writer.rollouts_fpath) == [{**rows[0], "reward": 1.0}]
+        assert received == [{**rows[0], "reward": 1.0}]
+
+    def test_a_staged_shard_of_no_rows_is_published_when_opened(self, tmp_path: Path) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        writer = _RunRecordWriter(tmp_path / "run", "s", rows=[], staging_dir=tmp_path / "local")
+        assert writer.rollouts_fpath.read_bytes() == b""
+        assert list((tmp_path / "local").iterdir()) == []
+
+    async def test_the_iterator_reports_each_handed_out_row_as_settled_whether_it_returned_or_raised(self) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RowResultIterator
+
+        settled: list[int] = []
+        ok, failed = Future(), Future()
+        ok.set_result(_CompletedRollout(row={}, result={"reward": 1.0}, rollout_latency_ms=1.0))
+        failed.set_exception(RuntimeError("run failed"))
+        completions = _RowResultIterator(iter([ok, failed]), on_settled=lambda: settled.append(1))
+
+        first, second = list(completions)
+        await first
+        with pytest.raises(RuntimeError, match="run failed"):
+            await second
+        assert len(settled) == 2
+
+    @pytest.mark.parametrize("close", ["aclose", "aclose_and_drain"])
+    async def test_a_publish_that_fails_on_close_is_retried_by_the_next_close(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close: str
+    ) -> None:
+        from nemo_gym.rollouts import rollout_collection
+
+        rows = self._staged_rows(2)
+
+        class Completions:
+            def __init__(self, futures):
+                self._futures = iter(futures)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._futures)
+
+            async def aclose(self):
+                pass
+
+            async def aclose_and_drain(self):
+                return []
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict={})
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                futures = []
+                for row in examples:
+                    future = Future()
+                    future.set_result(_CompletedRollout(row=row, result={"reward": 1.0}, rollout_latency_ms=1.0))
+                    futures.append(future)
+                return Completions(futures)
+
+        run_dir = tmp_path / "run"
+        completions = Helper().run_examples(
+            rows, record_output_dir=run_dir, record_shard="s", record_staging_dir=tmp_path / "local"
+        )
+        await next(completions)
+        copyfile = shutil.copyfile
+        copies: list[str] = []
+
+        def failing_copyfile(source, target):
+            raise OSError(28, "No space left on device")
+
+        def counting_copyfile(source, target):
+            copies.append(Path(source).name)
+            return copyfile(source, target)
+
+        monkeypatch.setattr(rollout_collection.shutil, "copyfile", failing_copyfile)
+        with pytest.raises(OSError, match="publishing .* failed.*No space left"):
+            await getattr(completions, close)()
+        assert [path.name for path in run_dir.iterdir()] == [".rollouts-s.jsonl.lock"]
+
+        monkeypatch.setattr(rollout_collection.shutil, "copyfile", counting_copyfile)
+        await getattr(completions, close)()
+        assert [row[TASK_INDEX_KEY_NAME] for row in self._lines(run_dir / "rollouts-s.jsonl")] == [0]
+        assert list((tmp_path / "local").iterdir()) == []
+        published = len(copies)
+        await getattr(completions, close)()
+        assert len(copies) == published
+
+    def test_run_examples_refuses_a_staging_dir_without_a_run_folder(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="record_staging_dir"):
+            RolloutCollectionHelper().run_examples([], record_staging_dir=tmp_path)
+
     async def test_run_examples_writes_each_enriched_record_to_its_shard(self, tmp_path: Path) -> None:
         capture_dir = tmp_path / "capture"
         global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
@@ -16790,6 +17552,146 @@ class TestRunRecordWriter:
                 delete_model_call_capture=True,
             )
         assert self._lines(run_dir / "rollouts-step_3.jsonl") == [written]
+
+    async def test_a_recorded_shard_deletes_a_capture_only_after_writing_its_row(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                keys.append(maybe_rollout_id_from_run_body(examples[0]))
+                TestEnrichRunResult._store_call(capture_dir, keys[0], "c1", "first")
+                future = Future()
+                future.set_result(
+                    _CompletedRollout(row=examples[0], result={"reward": 1.0, "response": {}}, rollout_latency_ms=1.0)
+                )
+                return iter([future])
+
+        at_write = []
+        write = rollout_collection._RunRecordWriter.write
+
+        def observed_write(self, record):
+            at_write.append(CaptureStore(capture_dir).path_for(keys[0]).exists())
+            return write(self, record)
+
+        monkeypatch.setattr(rollout_collection._RunRecordWriter, "write", observed_write)
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()],
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                delete_model_call_capture=True,
+            )
+        )
+        await completion
+
+        assert at_write == [True]
+        assert not CaptureStore(capture_dir).path_for(keys[0]).exists()
+
+    @pytest.mark.parametrize("record_omitted_rollouts", [False, True])
+    async def test_a_recorded_shard_keeps_the_capture_of_a_row_it_does_not_save(
+        self, tmp_path: Path, record_omitted_rollouts: bool
+    ) -> None:
+        from nemo_gym.models.model_call_capture import CaptureStore
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+        interrupted = {
+            NG_FAILURE_CLASS_KEY: "kill_shaped",
+            NG_NO_PERSIST_KEY: True,
+            "ng_agent_observations": {"source": "harness", "records": []},
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                keys.append(maybe_rollout_id_from_run_body(examples[0]))
+                TestEnrichRunResult._store_call(capture_dir, keys[0], "c1", "before the kill")
+                future = Future()
+                future.set_result(_CompletedRollout(row=examples[0], result=interrupted, rollout_latency_ms=1.0))
+                return iter([future])
+
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()],
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                record_omitted_rollouts=record_omitted_rollouts,
+                delete_model_call_capture=True,
+            )
+        )
+        await completion
+
+        assert CaptureStore(capture_dir).path_for(keys[0]).exists() is not record_omitted_rollouts
+
+    async def test_a_staged_shard_deletes_its_captures_only_once_it_is_published(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        import threading
+
+        from nemo_gym.models.model_call_capture import CaptureStore
+        from nemo_gym.rollouts import rollout_collection
+
+        capture_dir = tmp_path / "capture"
+        global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture_dir)}
+        keys = []
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict=global_config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                futures = []
+                for row in examples:
+                    keys.append(maybe_rollout_id_from_run_body(row))
+                    TestEnrichRunResult._store_call(capture_dir, keys[-1], "c1", "first")
+                    future = Future()
+                    future.set_result(
+                        _CompletedRollout(row=row, result={"reward": 1.0, "response": {}}, rollout_latency_ms=1.0)
+                    )
+                    futures.append(future)
+                return iter(futures)
+
+        deleted, both_deleted = [], threading.Event()
+        clear = rollout_collection.clear_model_call_capture_after_snapshot
+
+        def counted_clear(snapshot) -> None:
+            clear(snapshot)
+            deleted.append(snapshot.rollout_id)
+            if len(deleted) == 2:
+                both_deleted.set()
+
+        monkeypatch.setattr(rollout_collection, "clear_model_call_capture_after_snapshot", counted_clear)
+        rows = [TestEnrichRunResult._row("a"), {**TestEnrichRunResult._row("b"), TASK_INDEX_KEY_NAME: 4}]
+        first, second = list(
+            Helper().run_examples(
+                rows,
+                record_output_dir=tmp_path / "run",
+                record_shard="s",
+                record_staging_dir=tmp_path / "local",
+                delete_model_call_capture=True,
+            )
+        )
+        await first
+
+        # The first row is only staged: its capture stays until the shard reaches the run folder.
+        assert deleted == [] and all(CaptureStore(capture_dir).path_for(key).exists() for key in keys)
+        await second
+        assert (tmp_path / "run" / "rollouts-s.jsonl").exists()
+        assert await asyncio.to_thread(both_deleted.wait, 5)
+        assert not any(CaptureStore(capture_dir).path_for(key).exists() for key in keys)
 
     @pytest.mark.parametrize("scope_rollout_ids", [True, False])
     async def test_a_caller_with_unique_ids_can_keep_them_in_a_recorded_shard(
@@ -16975,7 +17877,8 @@ class TestRunRecordWriter:
             Helper().run_examples([TestEnrichRunResult._row()], record_output_dir=tmp_path, record_shard="s")
         assert [row["reward"] for row in self._lines(tmp_path / "rollouts-s.jsonl")] == [1.0]
 
-    async def test_the_store_reads_a_shard_like_an_eval_run(self, tmp_path: Path, monkeypatch) -> None:
+    @pytest.mark.parametrize("staged", [False, True], ids=["written in place", "staged node-locally"])
+    async def test_the_store_reads_a_shard_like_an_eval_run(self, tmp_path: Path, monkeypatch, staged: bool) -> None:
         """A failed /run lands as the typed failure row collection writes, and the Store recovers from the shard."""
         from nemo_gym.rollouts.rollout_collection import RUN_ID_KEY, RolloutStore, _failure_diagnostics
 
@@ -17021,11 +17924,15 @@ class TestRunRecordWriter:
                 record_output_dir=run_dir,
                 record_shard="step_1",
                 route_failures_to_sidecar=True,
+                record_staging_dir=tmp_path / "local" if staged else None,
             )
         )
         results = {
             row[TASK_INDEX_KEY_NAME]: result for row, result in [await completion for completion in completions]
         }
+        if staged:
+            # Published after the last record, and the staging folder is gone.
+            assert list((tmp_path / "local").iterdir()) == []
         # Dispatch ran on copies that name the shard's run; the caller's rows are untouched.
         assert all(RUN_ID_KEY in row for row in dispatched) and RUN_ID_KEY not in scored_row
         assert results[3]["reward"] == 1.0
@@ -18069,3 +18976,22 @@ def test_an_episode_request_carries_a_rollout_that_skips_token_capture(
     assert request.skip_token_capture is bool(episode_setting)
     # The model leaves the setting out when it is false, so a request that does not skip is unchanged.
     assert ("skip_token_capture" in request.model_dump()) is bool(episode_setting)
+
+
+def test_a_counted_judge_failure_counts_as_zero_whatever_placeholder_it_carries():
+    import nemo_gym.rollouts.rollout_collection as rollout_collection
+
+    row = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "_ng_failure_class": "judge_failed",
+        "failure_kind": "judge_unparseable",
+        "mask_sample": True,
+        "reward": 3.0,
+    }
+    [counted] = rollout_collection._counted_failure_rows([row], ["judge_failed"])
+    assert (counted["reward"], counted["mask_sample"]) == (0.0, False)
+    [kept] = rollout_collection._counted_failure_rows(
+        [row | {"_ng_failure_class": "agent_run_error"}], ["agent_run_error"]
+    )
+    assert kept["reward"] == 3.0
