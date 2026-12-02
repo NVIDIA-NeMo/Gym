@@ -36,6 +36,7 @@ from app import (
 from sacrebleu.tokenizers import tokenizer_spm
 
 from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core import NeMoGymResponse
 
 
@@ -537,6 +538,67 @@ class TestScoreMissingComet:
         saved = [json.loads(line) for line in jsonl.read_text().splitlines()]
         assert all(row["comet_score"] == 0.91 for row in saved)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pre_scored", [False, True])
+    async def test_aggregate_response_preserves_segment_scores_without_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_scored: bool
+    ) -> None:
+        server = _make_server(compute_comet=True, comet_batch_size=1, language_consistency_backend=None)
+        calls = self._stub_pool(server, n_actors=1)
+        monkeypatch.delenv("WMT_COMET_CHECKPOINT_JSONL", raising=False)
+        # No evaluator-container file or shared client/server filesystem is available.
+        real_exists = Path.exists
+        monkeypatch.setattr(
+            Path,
+            "exists",
+            lambda path: False if str(path) == "/results/evaluator_rollouts.jsonl" else real_exists(path),
+        )
+        rows = [
+            {
+                "_ng_task_index": task_index,
+                "_ng_rollout_index": rollout_index,
+                "text": "Hello world.",
+                "translation": "Hallo Welt.",
+                "generation": generation,
+                "source_language": "en",
+                "target_language": target,
+                "reward": 0.0,
+                "comet_score": score if pre_scored else None,
+            }
+            for task_index, rollout_index, generation, target, score in [
+                (8, 2, "Hallo Welt.", "de_DE", 0.8),
+                (2, 0, "", "fr_FR", 0.0),
+                (8, 0, "Hallo Welt.", "de_DE", 0.6),
+            ]
+        ]
+        # Task grouping sorts task indices while retaining each task's input row order.
+        import app as app_module
+
+        scores = iter([0.0, 0.8, 0.6])
+        monkeypatch.setattr(app_module.ray, "get", lambda refs: [[next(scores)] for _ in refs])
+        # Match the real HTTP boundary: server-side dict mutations cannot update the caller's rows.
+        body = AggregateMetricsRequest.model_validate_json(json.dumps({"verify_responses": rows}))
+        result = await server.aggregate_metrics(body)
+        artifact = tmp_path / "rollouts_aggregate_metrics.json"
+        artifact.write_text(json.dumps([result.model_dump(mode="json")]))
+        saved = AggregateMetrics.model_validate(json.loads(artifact.read_text())[0])
+        records = {
+            (group["_ng_task_index"], score["_ng_rollout_index"]): score
+            for group in saved.group_level_metrics
+            for score in group["comet_scores"]
+        }
+        assert records == {
+            (2, 0): {"_ng_rollout_index": 0, "source_language": "en", "target_language": "fr_FR", "comet_score": 0.0},
+            (8, 0): {"_ng_rollout_index": 0, "source_language": "en", "target_language": "de_DE", "comet_score": 0.6},
+            (8, 2): {"_ng_rollout_index": 2, "source_language": "en", "target_language": "de_DE", "comet_score": 0.8},
+        }
+        assert saved.agent_metrics["xx->xx/comet"] == pytest.approx(40.0)
+        assert "per_task_metrics" not in saved.agent_metrics
+        assert "comet_scores" not in saved.agent_metrics
+        assert len(calls) == (0 if pre_scored else 3)
+        if not pre_scored:
+            assert all(row["comet_score"] is None for row in rows)
+
     def test_skips_already_scored_and_scores_empty_generation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         server = _make_server(compute_comet=True, comet_num_shards=1, comet_batch_size=8)
         calls = self._stub_pool(server, n_actors=1)
@@ -715,6 +777,7 @@ class TestComputeMetrics:
 
         # No COMET when disabled
         assert not any(k.endswith("/comet") for k in m)
+        assert "per_task_metrics" not in m
 
     def test_comet_disabled_does_not_call_ray(self) -> None:
         """With compute_comet=False, compute_metrics must not call Ray's
@@ -871,6 +934,7 @@ class TestComputeMetrics:
         assert "en->de_DE/chrF" in m
         assert "en->de_DE/spBLEU" in m
         assert not any(k.endswith("/comet") for k in m)
+        assert "per_task_metrics" not in m
 
     def test_no_language_consistency_rows_emits_no_language_consistency_keys(self) -> None:
         """Rollouts without language_consistency_score yield no /language_consistency keys."""

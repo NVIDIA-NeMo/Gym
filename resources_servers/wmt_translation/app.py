@@ -25,7 +25,8 @@ Two scoring layers:
     ``(source_language, target_language, rollout_index)``, computes
     corpus-chrF and corpus-spBLEU, fills missing per-row xCOMET-XXL scores
     with batched ``predict`` on the extra_gpu actor pool (checkpointing
-    ``rollouts.jsonl`` after each wave), and aggregates COMET and
+    a configured rollout file after each wave), returns per-segment COMET
+    scores through ``per_task_metrics`` for the run artifact, and aggregates COMET and
     language-consistency into per-pair + cross-pair means
     (``xx->xx``, ``<src>->xx``, ``xx->{tgt}``) with ``std_dev_across_runs``.
 """
@@ -884,6 +885,28 @@ class WmtTranslationResourcesServer(SimpleResourcesServer):
                 m, s = _mean_std(agg["language_consistency"])
                 metrics[f"xx->{tgt}/language_consistency"] = m
                 metrics[f"xx->{tgt}/language_consistency_std_dev_across_runs"] = s
+
+        # The resources server may not share a filesystem with the evaluation client.
+        # Return scores through the aggregation response so the client saves them with
+        # the run even when the optional per-wave checkpoint cannot be written.
+        if self.config.compute_comet:
+            metrics["per_task_metrics"] = [
+                {
+                    "_ng_task_index": task_rollouts[0].get("_ng_task_index", 0),
+                    "comet_scores": [
+                        {
+                            "_ng_rollout_index": rollout.get("_ng_rollout_index", 0),
+                            "source_language": rollout.get("source_language"),
+                            "target_language": rollout.get("target_language"),
+                            "comet_score": float(rollout["comet_score"]),
+                        }
+                        for rollout in task_rollouts
+                        if rollout.get("comet_score") is not None
+                    ],
+                }
+                for task_rollouts in tasks
+                if task_rollouts
+            ]
 
         return metrics
 

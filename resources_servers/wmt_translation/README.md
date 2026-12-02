@@ -70,9 +70,26 @@ original generation text stored in rollout output is not modified.
 When `compute_comet: true`, `verify()` leaves `comet_score` unset.
 `compute_metrics()` then fills missing scores with batched xCOMET-XXL
 `predict` calls (`comet_batch_size` triples per extra_gpu actor, one
-wave of `comet_num_shards` actors at a time) and checkpoints
-`evaluator_rollouts.jsonl` after each wave. Already-scored resume rows
+wave of `comet_num_shards` actors at a time). Already-scored resume rows
 are skipped; empty generations are scored like any other row.
+
+Every successful aggregation saves per-segment scores in the run's
+`<rollouts-stem>_aggregate_metrics.json`: within each server entry in that
+file, each `group_level_metrics` entry has
+its `_ng_task_index` and a `comet_scores` list containing `_ng_rollout_index`,
+`source_language`, `target_language`, and `comet_score` (0–1) for each scored
+rollout. These records include repeats beyond the common repeat count used
+for corpus aggregation, so uneven repeat counts do not discard scores. Join
+on task and rollout indices to the stored generations and references for
+bootstrap confidence bands by language pair. The corpus COMET metrics remain
+on their existing 0–100 scale.
+
+This persistence does not require a shared filesystem or environment variable.
+The original rollout JSONL is not rewritten by the aggregation response, so
+its `comet_score` fields can still be null. For optional per-wave resume
+checkpoints, set `WMT_COMET_CHECKPOINT_JSONL` to an existing rollout JSONL
+visible to the resources server. If unset, checkpointing uses
+`/results/evaluator_rollouts.jsonl` only when that file exists.
 
 When `language_consistency_backend` is configured, `verify()` also computes a
 per-row `language_consistency_score` in-process. WMT24++ selects the
