@@ -71,9 +71,12 @@ as the sandboxed presets' 14,400 s, goes with the harness and never splits a tas
 | `hle_diamond/text/with_tools` | 728 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools` |
 | `hle_diamond/with_tools` | 1000 | the sandbox and upstream's `web_search` and `web_fetch` (`hle_web_tools`) | `opencode_hle_tools_full` |
 
-The deprecated relay presets keep the tasksets they had, `hle_diamond/text` for the five `*_legacy_agent`
-presets and `hle_diamond` for `opencode_full` and `opencode_search_full`, although each lets the model run code
-in a sandbox and four of them grant Tavily search. Do not pool their results with those of the presets above.
+Each deprecated `*_legacy_agent` preset takes the taskset of the session preset it copies: `opencode` and `pi`'s
+copies run `hle_diamond/text/code_execution`, and the `opencode_search`, `pi_search` and `opencode_reference`
+copies run `hle_diamond/text/tavily_search`. `opencode_full` and `opencode_search_full` copy no session preset
+(none runs the full set with only the sandbox, or with Tavily search), so they keep `hle_diamond`, although each
+lets the model run code in a sandbox and `opencode_search_full` grants Tavily search. Do not pool those two
+presets' results with `config.yaml`'s.
 
 **Deprecated relay presets.** A preset named `*_legacy_agent` runs a deprecated sandboxed agent
 (`opencode_sandboxed_agent` or `pi_sandboxed_agent`) behind the `legacy_agent` relay and goes away
