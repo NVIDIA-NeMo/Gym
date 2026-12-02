@@ -134,6 +134,7 @@ getent() { printf '10.0.0.1 node0\n'; }
                     self.assertEqual(status, 0, stderr)
                     args = stderr.rstrip("\0").split("\0")
                     self.assertIn("--container-image=/test/image.sqsh", args)
+                    self.assertIn("--container-env=UCX_TLS,UCX_NET_DEVICES,UCX_RNDV_SCHEME,UCX_RNDV_THRESH", args)
                     mounts = next(
                         arg.removeprefix("--container-mounts=")
                         for arg in args
