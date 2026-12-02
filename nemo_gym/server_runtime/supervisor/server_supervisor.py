@@ -64,6 +64,7 @@ from nemo_gym.config.global_config import resolve_server_dir as _resolve_server_
 from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAILED
 from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled, initialize_ray, ray_is_installed
 from nemo_gym.server_runtime.registry_server import HeadServer, ServerInstanceDisplayConfig
+from nemo_gym.server_runtime.supervisor.collector import LocalCollector, interrupts_held, start_local_collector
 from nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher import H2PingSidecarManager, start_h2_ping_sidecar
 from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
 from nemo_gym.server_runtime.supervisor.server_venv import (
@@ -670,6 +671,7 @@ class ServerSupervisor:  # pragma: no cover
     _memory_profiling_config: MemoryProfilingConfig
     _telemetry_metrics_enabled: bool
     _h2_ping_sidecar: H2PingSidecarManager | None
+    _collector: LocalCollector | None = None
     # Created by `_start`, so its clock starts with the startup it measures.
     _startup: Optional[SupervisorStartup] = None
     _server_shutdown_timeout_seconds: float = _GRACEFUL_SHUTDOWN_TIMEOUT_SEC
@@ -688,6 +690,7 @@ class ServerSupervisor:  # pragma: no cover
             self._output_tails = dict()
             self._head_server = None
             self._h2_ping_sidecar = None
+            self._collector = None
             # Until every server is ready, a server that exits is a failed start (see poll()).
             self._servers_ready = False
             try:
@@ -753,7 +756,17 @@ class ServerSupervisor:  # pragma: no cover
         # the only channel these settings have — the servers share no memory with this one.
         # Also mints the run id they all report, so a backend can group one run's processes.
         telemetry_config = telemetry_config_from_global_config(global_config_dict)
-        configure_telemetry_env(telemetry_config)
+        run_id = configure_telemetry_env(telemetry_config)
+        # Before this process's telemetry and any server start exporting to it. A dry run exports nothing.
+        if not global_config_dict[DRY_RUN_KEY_NAME]:
+            start_local_collector(
+                telemetry_config,
+                run_id,
+                global_config_dict,
+                own=lambda collector: setattr(self, "_collector", collector),
+            )
+            if self._collector is not None:
+                self._startup.mark("start_collector")
         init_telemetry(server_name="supervisor", server_type="supervisor")
         self._memory_profiler = None
         self._memory_profiling_config = memory_profiling_config_from_env(telemetry_config.memory_profiling)
@@ -935,18 +948,20 @@ class ServerSupervisor:  # pragma: no cover
             global_config_dict = get_global_config_dict()
         # With a log dir the launch command merges stderr into stdout before `tee`, so the errors are on stdout.
         merged = bool(global_config_dict.get(NEMO_GYM_LOG_DIR_KEY_NAME))
-        process = run_command(
-            command,
-            dir_path,
-            server_name=server_name,
-            project_root=project_root,
-            global_config_dict=global_config_dict,
-            stdout_target=PIPE if merged else None,
-            stderr_target=None if merged else PIPE,
-            extra_env=extra_env,
-            start_new_session=start_new_session,
-        )
-        self._processes[server_name] = process
+        # Recorded before an interrupt unwinds, so shutdown stops a server in its own session.
+        with interrupts_held():
+            process = run_command(
+                command,
+                dir_path,
+                server_name=server_name,
+                project_root=project_root,
+                global_config_dict=global_config_dict,
+                stdout_target=PIPE if merged else None,
+                stderr_target=None if merged else PIPE,
+                extra_env=extra_env,
+                start_new_session=start_new_session,
+            )
+            self._processes[server_name] = process
         self._output_tails[server_name] = (
             _OutputTail(process.stdout, sys.stdout) if merged else _OutputTail(process.stderr, sys.stderr)
         )
@@ -1176,6 +1191,20 @@ Process `{process_name}` stderr:
                 sleep(max(0.0, min(sleep_interval, deadline - monotonic())))
 
     def shutdown(self) -> None:
+        try:
+            self._shutdown()
+        finally:
+            # A shutdown cut short while it waits for the servers still stops the collector, in its own session.
+            self._stop_collector()
+
+    def _stop_collector(self) -> None:
+        collector = getattr(self, "_collector", None)
+        if collector is not None:
+            print("Stopping the OpenTelemetry Collector...")
+            collector.stop()
+            self._collector = None
+
+    def _shutdown(self) -> None:
         # First, so that a shutdown cut short while it waits for the servers leaves no file. The config holds API
         # keys, and nothing that reads the file starts from here on.
         if self._config_dict_file is not None:
@@ -1248,6 +1277,9 @@ rpc_client.h:203: Failed to connect to GCS within 60 seconds. GCS may have been 
             print("Stopping h2-ping-sidecar...")
             h2_ping_sidecar.stop()
             self._h2_ping_sidecar = None
+
+        # After every server has exited, so what each one flushed on its way out reaches the collector's files.
+        self._stop_collector()
 
         # None before the head server starts and after an earlier shutdown.
         if self._head_server is not None:

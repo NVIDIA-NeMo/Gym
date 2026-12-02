@@ -73,6 +73,7 @@ def collector_document(
     otlp_grpc_port: int | str = OTLP_GRPC_PORT,
     otlp_http_port: int | str = OTLP_HTTP_PORT,
     health_port: int | str = COLLECTOR_HEALTH_PORT,
+    health_path: str = "/",
     healthy_body: str | None = None,
     listen_host: str = "0.0.0.0",
 ) -> dict:
@@ -82,8 +83,8 @@ def collector_document(
     `resource` processor actions stamped on everything, and `file_dir` where `{metrics,traces,logs}.jsonl`
     are written. `engine_rollout_ids` copies the rollout id out of vLLM's request spans. The receivers and the
     health check listen on `listen_host`: every interface by default, for processes on other nodes. A port can be a
-    `${env:...}` reference the collector expands at startup. With `healthy_body`, a healthy collector answers its
-    health check with it.
+    `${env:...}` reference the collector expands at startup. The health check answers on `health_path` only, and
+    with `healthy_body`, a healthy collector answers with it.
     """
     token = f"${{env:{token_env}}}"
     # Each producer's own `service.name` survives as the display identity before `resource` overwrites it.
@@ -152,6 +153,7 @@ def collector_document(
         "extensions": {
             "health_check": {
                 "endpoint": f"{listen_host}:{health_port}",
+                **({"path": health_path} if health_path != "/" else {}),
                 **({"response_body": {"healthy": healthy_body}} if healthy_body is not None else {}),
             }
         },

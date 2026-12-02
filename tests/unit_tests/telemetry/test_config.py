@@ -26,7 +26,7 @@ import os
 import pytest
 from omegaconf import OmegaConf
 
-from nemo_gym.telemetry.config import TelemetryConfig
+from nemo_gym.telemetry.config import CollectorConfig, TelemetryConfig
 from nemo_gym.telemetry.setup import (
     configure_telemetry_env,
     is_telemetry_env_enabled,
@@ -157,6 +157,39 @@ def test_otlp_destination_env_wins_over_yaml(clean_otel_env):
     configure_telemetry_env(TelemetryConfig(enabled=True, otlp_endpoint="https://from-yaml.example"))
 
     assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://set-by-hand.example"
+
+
+def test_with_a_collector_a_blank_destination_env_var_does_not_hide_the_yaml_value(clean_otel_env):
+    clean_otel_env.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", " ")
+    clean_otel_env.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "")
+    clean_otel_env.setenv("OTEL_EXPORTER_OTLP_HEADERS", "")
+
+    configure_telemetry_env(
+        TelemetryConfig(
+            enabled=True,
+            otlp_endpoint="https://from-yaml.example",
+            otlp_protocol="grpc",
+            otlp_headers="x-key=from-yaml",
+            collector=CollectorConfig(),
+        )
+    )
+
+    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://from-yaml.example"
+    assert os.environ["OTEL_EXPORTER_OTLP_PROTOCOL"] == "grpc"
+    # An empty headers variable clears configured credentials, collector or not.
+    assert os.environ["OTEL_EXPORTER_OTLP_HEADERS"] == ""
+
+
+def test_without_a_collector_an_empty_env_var_still_overrides_the_yaml_value(clean_otel_env):
+    clean_otel_env.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+    clean_otel_env.setenv("OTEL_EXPORTER_OTLP_HEADERS", "")
+
+    configure_telemetry_env(
+        TelemetryConfig(enabled=True, otlp_endpoint="https://from-yaml.example", otlp_headers="x-key=from-yaml")
+    )
+
+    assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == ""
+    assert os.environ["OTEL_EXPORTER_OTLP_HEADERS"] == ""
 
 
 def test_unset_otlp_fields_write_nothing(clean_otel_env):
