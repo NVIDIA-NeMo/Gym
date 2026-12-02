@@ -52,10 +52,11 @@ logger = logging.getLogger(__name__)
 # label and/or value in markdown emphasis (``**correct:** yes``, ``**correct**: yes``,
 # ``correct: **yes**``, ``*correct:* yes``) even though the prompt asks for plain ``correct: yes``;
 # a literal ``"correct: (yes|no)"`` scan returned no match for those forms, so a correct answer
-# silently scored reward 0. ``\b`` keeps the label the ``correct`` field (not the ``correct``
-# inside ``incorrect``); the value stays exactly yes/no. ``re.search`` keeps the first-match
-# behavior of the previous parser.
-_JUDGE_VERDICT_RE = re.compile(r"\**\bcorrect\**\s*:\s*\**\s*(yes|no)\b", re.IGNORECASE)
+# silently scored reward 0. The pattern is anchored to the start of a line so only a standalone
+# ``correct`` field line is the verdict: a ``correct: yes`` quoted inside the reasoning text, or the
+# ``correct`` inside ``incorrect``, is not. The value stays exactly yes/no. ``re.search`` keeps the
+# first-match behavior of the previous parser.
+_JUDGE_VERDICT_RE = re.compile(r"^[ \t]*\**correct\**[ \t]*:[ \t]*\**[ \t]*(yes|no)\b", re.IGNORECASE | re.MULTILINE)
 
 # Tavily's /search rejects more than 150 ``exclude_domains`` with HTTP 400 ("Max 150 domains are allowed";
 # https://docs.tavily.com/documentation/api-reference/endpoint/search, confirmed by direct probes on 2026-10-16:

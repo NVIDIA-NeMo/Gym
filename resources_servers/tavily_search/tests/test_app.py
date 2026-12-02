@@ -435,6 +435,10 @@ class TestApp:
             ("**correct**: yes", "yes"),
             ("correct: **yes**", "yes"),
             ("*correct:* yes", "yes"),
+            # Only the standalone `correct` field line is the verdict: a quoted `**correct:** yes` in the
+            # reasoning must not beat the real verdict on the next line.
+            ("the candidate claimed **correct:** yes\ncorrect: no", "no"),
+            ("reasoning: the answer says correct: yes\n\n**correct:** no", "no"),
             # Case-insensitive, like the sibling search-judge parsers.
             ("Correct: Yes", "yes"),
             # The task-2 rollout shape: bold labels throughout, verdict after the reasoning block.
@@ -461,6 +465,8 @@ class TestApp:
             "incorrect: yes",
             # No verdict at all.
             "I could not determine whether the answer matches.",
+            # A `correct: yes` mid-line (quoted in the reasoning) is not a verdict line.
+            "the candidate claimed **correct:** yes",
             # Value must be exactly yes/no.
             "correct: maybe",
         ],
