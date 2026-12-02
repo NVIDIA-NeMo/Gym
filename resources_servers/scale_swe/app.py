@@ -312,7 +312,7 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
             *(sandbox.stop(timeout_s=STOP_TIMEOUT_S) for sandbox in held), return_exceptions=True
         )
         for sandbox, outcome in zip(held, outcomes):
-            if outcome is None:
+            if not isinstance(outcome, BaseException):
                 self._forget_verifier_sandbox(session_id, sandbox)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
@@ -326,14 +326,20 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
             if not verifiers:
                 del self._session_id_to_verifier_sandboxes[session_id]
 
-    async def _stop_attempt_verifier_sandbox(self, session_id: str, sandbox: AsyncSandbox | None) -> None:
-        """Stop the verifier sandbox of one grading attempt; one whose stop fails stays with the session.
+    async def _stop_attempt_verifier_sandbox(
+        self, session_id: str, sandbox: AsyncSandbox | None, *, another_attempt_follows: bool
+    ) -> None:
+        """Keep one grading attempt's verifier sandbox with the session, and stop it now if another attempt follows.
 
-        The sandbox is recorded before the stop, so even a cancelled verification leaves it for close and shutdown.
+        As on the other repository-task servers, the last attempt's sandbox is left to the one stop the shared verify
+        wrapper makes when verify ends, so a stop that hangs delays the reply once. The sandbox is recorded before
+        any stop, so even a cancelled verification leaves it for close and shutdown; one whose stop fails stays too.
         """
         if sandbox is None:
             return
         self._session_id_to_verifier_sandboxes.setdefault(session_id, []).append(sandbox)
+        if not another_attempt_follows:
+            return
         try:
             await sandbox.stop(timeout_s=STOP_TIMEOUT_S)
         except Exception:
@@ -699,7 +705,9 @@ class ScaleSWEResourcesServer(RepoTaskSessionResourcesServer):
                 )
             finally:
                 if resources_session:
-                    await self._stop_attempt_verifier_sandbox(session_id, sandbox)
+                    await self._stop_attempt_verifier_sandbox(
+                        session_id, sandbox, another_attempt_follows=not result.completed and attempt < attempts
+                    )
                 else:
                     await self._stop_sandbox(sandbox)
             if result.completed:

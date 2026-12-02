@@ -864,17 +864,37 @@ def slow_verifier_stops(server, stop) -> None:
     server._create_sandbox.side_effect = create
 
 
-async def test_failed_verifier_stop_is_retried_before_verify_returns(server, grading, sandboxes):
+async def test_a_failed_verifier_stop_is_tried_once_before_verify_returns_and_close_retries_it(
+    server, grading, sandboxes
+):
     request = SimpleNamespace(session={})
     await server.seed_session(request, seed())
     slow_verifier_stops(server, [OSError("provider unavailable"), None])
 
     assert (await server.verify(request, verify_body())).reward == 1.0
     task_sandbox, verifier = sandboxes
-    assert verifier.stop.await_count == 2
-    assert not server._session_id_to_verifier_sandboxes
+    # One stop before the reply, as on the other repository-task servers: a hung provider delays it once.
+    assert verifier.stop.await_count == 1
+    assert server._session_id_to_verifier_sandboxes == {"attempt": [verifier]}
     await server.close_resources_session(SimpleNamespace(session={}), close())
-    assert "attempt" in server._task_session_fences
+    assert verifier.stop.await_count == 2
+    assert not server._session_id_to_verifier_sandboxes and "attempt" in server._task_session_fences
+
+
+async def test_an_inconclusive_attempt_s_verifier_is_stopped_before_the_retry(server, grading, sandboxes):
+    request = SimpleNamespace(session={})
+    await server.seed_session(request, seed())
+    inconclusive = VerificationResult(
+        completed=False, resolved=False, patch_applied=False, test_results=None, test_output="", error="no verdict"
+    )
+    grading.run.side_effect = [inconclusive, RESOLVED]
+
+    assert (await server.verify(request, verify_body())).reward == 1.0
+    task_sandbox, first, second = sandboxes
+    # The first attempt's sandbox is stopped before the retry starts; the last one is stopped once, when verify ends.
+    first.stop.assert_awaited_once()
+    second.stop.assert_awaited_once()
+    assert not server._session_id_to_verifier_sandboxes
 
 
 async def test_shutdown_retries_a_verifier_stop_that_failed(server, grading, sandboxes):
