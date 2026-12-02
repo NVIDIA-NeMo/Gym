@@ -55,9 +55,12 @@ class RunRecorder:
         *,
         timeout_s: float | None,
         stdin: bytes | None = None,
+        spawned: asyncio.Event | None = None,
         semaphore: asyncio.Semaphore | None = None,
     ) -> tuple[int, str, str]:
         self.calls.append({"argv": list(argv), "timeout_s": timeout_s, "stdin": stdin, "semaphore": semaphore})
+        if spawned is not None:
+            spawned.set()
         return self._responder(list(argv))
 
 

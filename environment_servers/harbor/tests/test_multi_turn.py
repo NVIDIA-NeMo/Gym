@@ -28,7 +28,7 @@ from environment_servers.harbor.app import (
     roll_up_turns,
 )
 from environment_servers.harbor.entrypoint import HealthcheckFailed
-from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S
+from environment_servers.harbor.sandboxes import HELD_CREATE_MARGIN_S, SEED_CREATE_GRACE_S
 from environment_servers.harbor.steps import HEALTHCHECK_EXEC_GRACE_S
 from environment_servers.harbor.tests.conftest import (
     IMAGE_PATH,
@@ -2803,6 +2803,122 @@ name = "check"
 """
 
 
+def test_each_separate_turns_budget_reserves_its_verifier_providers_cancelled_create_hold(tmp_path, monkeypatch):
+    """Every turn that verifies separately reserves, beyond its ready timeout, the time the provider its verifier
+    starts on may hold a cancelled create (Docker: its docker run, then an inspect and a removal). The provider is
+    the turn's own, which GPU routing can make differ from the task's; nothing is reserved without enforced task
+    timeouts, where no task deadline exists and the budget only meets default_episode_timeout_seconds."""
+    server, task, _, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        SEPARATE_STEPS,
+        {"plan": "P", "build": "B", "check": "C"},
+        head=SEPARATE_STEPS_HEAD,
+        base=TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n'),
+    )
+    task = load_task(task.path)
+    separate_turns = sum(server._turn_separate(task, turn) for turn in task.turns)
+    assert separate_turns == 3
+    docker = {"docker": {"create": {"start_timeout_s": 100.0}, "exec": {"default_timeout_s": 10.0}}}
+    blocks = {"sandbox": {"opensandbox": {}}, "sandbox_gpu": docker}
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: blocks)
+    base = server._post_seed_budget_s(task)
+    # The verifiers start on the GPU block, here Docker, while the task's own block is OpenSandbox.
+    monkeypatch.setattr(server, "_provider_ref", lambda view: "sandbox" if view is task else "sandbox_gpu")
+    assert server._post_seed_budget_s(task) == base + separate_turns * 120.0
+    server.config.enforce_task_timeouts = False
+    assert server._post_seed_budget_s(task) == base - separate_turns * (SEED_CREATE_GRACE_S + HELD_CREATE_MARGIN_S)
+
+
+TIMED_STEP = """
+[[steps]]
+name = "{name}"
+[steps.agent]
+timeout_sec = 0.4
+[steps.verifier]
+timeout_sec = 0.1
+"""
+# Two shared steps, then a separate one whose verifier asks for a GPU: GPU routing starts it on the GPU block.
+GPU_VERIFIED_LAST_STEPS = (
+    TIMED_STEP.format(name="plan")
+    + TIMED_STEP.format(name="build")
+    + TIMED_STEP.format(name="check")
+    + 'environment_mode = "separate"\n[steps.verifier.environment]\ndocker_image = "org/step-verifier:1"\ngpus = 1\n'
+)
+
+
+async def test_a_last_turns_verifier_create_held_past_the_ready_grace_ends_masked_before_the_task_deadline(
+    tmp_path, monkeypatch
+):
+    """The last turn's separate verifier starts on the GPU block, here Docker, while the task's own block is
+    OpenSandbox. The earlier turns use up nearly all of their own allowances; the last verifier create is cancelled
+    only after the ready timeout and its grace, and Docker then holds it for most of its declared hold. The turn's
+    budget reserves the grace, the hold and the unwind margin on the verifier's provider, so the completed rollout
+    ends masked as a provider failure after that one attempt, not at the task deadline."""
+
+    class Agent(FakeSandbox):
+        async def exec(self, command, **kwargs):
+            if "timeout -s KILL" in command:  # test.sh
+                await asyncio.sleep(0.08)  # of the step's 0.1 s
+            return await super().exec(command, **kwargs)
+
+    server, task, agent, _ = multi_turn_server(
+        tmp_path,
+        monkeypatch,
+        GPU_VERIFIED_LAST_STEPS,
+        {"plan": "P", "build": "B", "check": "C"},
+        sandbox=Agent(),
+        sandbox_ready_timeout_s=0.05,
+        harness_setup_allowance_s=0,
+        verifier_grace_s=0.05,
+        gpu_sandbox_provider="sandbox_gpu",
+    )
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.SEED_CREATE_GRACE_S", 0.8)
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.HELD_CREATE_MARGIN_S", 0.3)
+    # Docker may hold a cancelled create for its docker run (0.2 s), then an inspect and a removal (0.05 s each).
+    docker = {"docker": {"create": {"start_timeout_s": 0.2}, "exec": {"default_timeout_s": 0.05}}}
+    blocks = {"sandbox": {"opensandbox": {}}, "sandbox_gpu": docker}
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: blocks)
+    assert [server._turn_separate(task, turn) for turn in task.turns] == [False, False, True]
+    view = server._turn_verifier_view(task, task.turns[2])
+    assert server._provider_ref(task) == "sandbox" and server._provider_ref(view) == "sandbox_gpu"
+    assert server._cancelled_create_hold_s(task) == 0.0
+    assert server._cancelled_create_hold_s(view) == pytest.approx(0.3)
+    held: list[str] = []
+
+    class HeldCreate:
+        """Never ready; once cancelled, it keeps running for most of Docker's declared hold."""
+
+        def __init__(self, provider_config):
+            held.append(next(iter(provider_config)))
+
+        async def start(self, spec):
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                held.append("cancelled")
+                await asyncio.sleep(0.27)
+                raise
+
+        async def stop(self):
+            held.append("stopped")
+
+    monkeypatch.setattr("environment_servers.harbor.sandboxes.AsyncSandbox", HeldCreate)
+    # Each turn's harness takes most of its allowance (setup 0 plus the step's 0.4 s).
+    server.server_client.turn_hooks.append(lambda: asyncio.sleep(0.35))
+
+    response = await server.run_request(request_for(task))
+
+    assert response.failure is None, response.failure
+    result = response.result
+    assert result.mask_sample is True and result.failure_kind == "provider_unavailable", result.failure_reason
+    assert "HarborSeedTimeoutError: the sandbox was not ready within 0.85s" in result.failure_reason
+    # The shared turns were graded in the agent's sandbox; the last turn's one verifier create, on Docker, was held
+    # and then released, and the deadline left no room for a retry.
+    assert sum("timeout -s KILL" in call["command"] for call in agent.execs) == 2
+    assert held == ["docker", "cancelled", "stopped"] and not server._sandboxes
+
+
 async def test_a_separate_mode_task_verifies_each_turn_in_its_own_sandbox_while_the_agents_keeps_running(
     tmp_path, monkeypatch
 ):
@@ -3314,4 +3430,6 @@ def test_the_budget_counts_a_verifier_sandbox_start_per_separate_turn(tmp_path, 
         ),
         {"plan": "P", "build": "B", "check": "C"},
     )
-    assert server._post_seed_budget_s(task) == shared_only[0]._post_seed_budget_s(shared_only[1]) + 900
+    assert server._post_seed_budget_s(task) == shared_only[0]._post_seed_budget_s(shared_only[1]) + (
+        900 + SEED_CREATE_GRACE_S + HELD_CREATE_MARGIN_S
+    )
