@@ -4,6 +4,10 @@ The image tools agent adds iterative image inspection to an existing NeMo Gym ag
 
 Each request must include `image_tools_base_agent_ref`. The referenced agent name selects an entry from `resource_servers_by_agent`, which determines the resource server used for tool execution and final verification.
 
+The image-crop loop uses the legacy whole-episode relay. For deployments that still select it, configure
+a Gym provider named `sandbox` for symbolic grading. Math rows create a fresh verifier group with egress
+disabled; the model's crop observations and auxiliary reward are retained.
+
 ## Configuration
 
 The agent configuration controls:

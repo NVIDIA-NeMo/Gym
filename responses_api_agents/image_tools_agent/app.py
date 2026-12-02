@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 from fastapi import Request, Response
 from PIL import Image
-from pydantic import ConfigDict, PrivateAttr
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
@@ -24,7 +24,13 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     accumulate_response_usage,
 )
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
+from nemo_gym.server_runtime.sandbox_lending import (
+    DELEGATED_VERIFIER_SANDBOX_BLOCKS,
+    DelegatedVerifierSandboxConfig,
+    delegated_verify_body,
+)
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.image_tools import (
     ImageToolsGymToolConfig,
@@ -35,6 +41,7 @@ from resources_servers.image_tools import (
 
 
 class ImageToolsAgentConfig(BaseResponsesAPIAgentConfig):
+    delegated_verifier_sandbox: DelegatedVerifierSandboxConfig | None = None
     model_server: ModelServerRef
     resource_servers_by_agent: dict[str, ResourcesServerRef]
     max_steps: int = 5
@@ -64,6 +71,7 @@ class ImageToolsAgentRunRequest(BaseRunRequest):
 
 
 class ImageToolsAgentVerifyRequest(BaseVerifyRequest):
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
     model_config = ConfigDict(extra="allow")
 
 
@@ -138,6 +146,7 @@ def _final_assistant_response(response: NeMoGymResponse) -> NeMoGymResponse:
 
 
 class ImageToolsAgent(SimpleResponsesAPIAgent):
+    owned_sandbox_blocks = DELEGATED_VERIFIER_SANDBOX_BLOCKS
     config: ImageToolsAgentConfig
     _logic: ImageToolsGymToolLogic = PrivateAttr()
 
@@ -354,23 +363,29 @@ class ImageToolsAgent(SimpleResponsesAPIAgent):
         verify_request_body = body.model_dump()
         verify_request_body["response"] = _final_assistant_response(model_response).model_dump()
         verify_request = ImageToolsAgentVerifyRequest.model_validate(verify_request_body)
-        verify_response = await self.server_client.post(
-            server_name=resource_name,
-            url_path="/verify",
-            json=verify_request.model_dump(),
-            cookies=resource_cookies,
-        )
-        await raise_for_status(verify_response)
-        verify_response_json = await get_response_json(verify_response)
+        async with delegated_verify_body(
+            resource_name,
+            verify_request.model_dump(),
+            config=self.config.delegated_verifier_sandbox,
+            owner_for=self._sandboxes_on,
+        ) as payload:
+            verify_response = await self.server_client.post(
+                server_name=resource_name, url_path="/verify", json=payload, cookies=resource_cookies
+            )
+            await raise_for_status(verify_response)
+            verify_response_json = await get_response_json(verify_response)
 
-        base_reward = float(verify_response_json.get("reward", 0.0))
+        if "reward" not in verify_response_json:
+            raise ValueError(f"Verifier {resource_name!r} returned no reward")
+        base_reward = float(verify_response_json["reward"])
         aux_reward = float(rollout_info["image_tools_aux_reward"])
         verify_response_json["base_reward"] = base_reward
         verify_response_json["image_tools_aux_reward"] = aux_reward
         # Add auxiliary rewards to the base score, capped above at 1.0.
         # Positive bonuses can raise any score below the cap; negative penalties
         # still apply at every base score, including a correct answer's 1.0.
-        verify_response_json["reward"] = min(1.0, base_reward + aux_reward)
+        if not verify_response_json.get("mask_sample"):
+            verify_response_json["reward"] = min(1.0, base_reward + aux_reward)
         verify_response_json["image_tools_base_agent_ref"] = body.image_tools_base_agent_ref
         verify_response_json.update(rollout_info)
         verify_response_json["response"] = model_response.model_dump()

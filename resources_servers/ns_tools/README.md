@@ -1,6 +1,16 @@
 # Description
 This is a resources server for executing NeMo Skills tools (e.g., stateful Python code execution) with math verification via math_with_judge.
 
+The Environment Server lends Simple Agent a per-attempt sandbox that can reach the policy model and the
+ns_tools endpoint. The NeMo Skills tool service executes Python in its existing sandbox. For the
+`math_with_judge` target in `delegated_verifier_sandbox.targets`, ns_tools creates a fresh network-isolated
+Gym sandbox and lends it to the downstream grader. Configure a Gym provider named `sandbox` alongside
+the existing NeMo Skills endpoint, and use model and Resources Server addresses reachable from the agent
+container. Set `OPENSANDBOX_ENFORCES_NETWORK_POLICY=true` only when the deployment enforces packet-level egress rules. The shipped grader has 6 GiB and a one-hour lifetime. When mapping a custom math grader
+instance, add its instance name to `delegated_verifier_sandbox.targets`. Other graders keep their original
+scoring paths.
+
+
 It integrates with the NeMo Skills ToolManager to dynamically load and execute tools, maintaining stateful sessions across multiple tool calls within a rollout.
 
 # Example usage
@@ -11,6 +21,7 @@ The following are example commands for running this resources server with the si
 gym env start \
     --resources-server ns_tools \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
     --model-type vllm_model \
     --model-url http://localhost:8000/v1 \
     --model Qwen/Qwen3-8B \

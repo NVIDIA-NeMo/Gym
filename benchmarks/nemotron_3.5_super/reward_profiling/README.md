@@ -454,6 +454,8 @@ rewards before a run finishes.
 | `NUM_SHARDS` | 02, 03_run_sharded | how many jobs to split across |
 | `MODEL`, `CONTAINER` | 03 | checkpoint path, eval sqsh |
 | `SANDBOX_CONTAINER` | 03 | required by `ns_tools` and `math_formal_lean` |
+| `OPENSANDBOX_ENFORCES_NETWORK_POLICY` | 03 | set to `true` only on deployments that enforce packet-level egress rules |
+| `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY` | 03 | endpoint and credential for the separate Math-Verify sandbox in the math-bearing manifests |
 | `NUM_PREFILL_NODES`, `NUM_DECODE_NODES` | 03 | P/D split; nodes = P + D |
 | `SBATCH_ACCOUNT`, `SBATCH_GRES` | 03 | `nemotron_n4_post`, `gpu:4` — only when the manifest's `sbatch` block is silent |
 | `WALLTIME`, `MAX_ROUNDS` | 03 | per-job limit; total attempts per shard (100) |
