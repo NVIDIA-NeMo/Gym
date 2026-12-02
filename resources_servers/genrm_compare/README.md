@@ -429,9 +429,7 @@ By default an HTTP error aborts collection.
 
 Judge failures (including judge deadlines) use Gym's standard `JudgeError` failsafe instead. Each member
 receives HTTP 200 with its original generated `response`, `_ng_failure_class: judge_failed`, and
-`_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, not a valid GenRM score. It is 0.0 on main
-today. Once [#6675](https://github.com/NVIDIA-NeMo/Gym/pull/6675) and
-[#6673](https://github.com/NVIDIA-NeMo/Gym/pull/6673) land, it is the server's
+`_ng_failure_judge_error`. The failsafe's `reward` is a placeholder, not a valid GenRM score: the server's
 `judge_failure_placeholder_reward()`, which for this server is `default_score` (3.0 by default).
 The collector automatically saves these rows in the failures sidecar and excludes them from reward
 metrics by default. They are not counted by an `agent_run_error` zero-fill policy. An explicit

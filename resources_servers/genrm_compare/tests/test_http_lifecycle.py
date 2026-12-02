@@ -290,7 +290,8 @@ def assert_judge_failure(status, body, reason, *, persisted=False):
     else:
         validated = BaseVerifyResponse.model_validate(body)
         assert validated.mask_sample is True and validated.failure_kind == "judge_failed"
-        assert body["reward"] == 0  # Failsafe placeholder; never a scored result.
+        # Failsafe placeholder, never a scored result: GenRM's neutral default_score, not the failsafe's usual 0.
+        assert body["reward"] == 3.0
 
 
 async def test_judge_failure_preserves_answer_and_diagnostics_through_run(services):
@@ -328,10 +329,6 @@ async def test_failed_comparisons_through_run(services, monkeypatch, failing_pai
         if index in masked:
             assert_judge_failure(status, body, f"rollout_index={index} lost a comparison")
             assert "judge unavailable for this pair" in body["failure_reason"]
-            # The reward is the server's judge-failure placeholder, never a GenRM score; servers without
-            # judge_failure_placeholder_reward use the failsafe's 0.0.
-            placeholder = getattr(services.resource, "judge_failure_placeholder_reward", None)
-            assert body["reward"] == (placeholder() if placeholder else 0.0)
             continue
         # Every scored rollout keeps both comparisons: 4 as response_1 and 2 as response_2.
         assert status == 200 and "_ng_failure_class" not in body
