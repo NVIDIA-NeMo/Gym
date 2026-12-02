@@ -1,0 +1,58 @@
+name: hle/code_execution
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: knowledge
+description: Short answer questions in which the model can run code in the harness's offline sandbox,
+  graded with LLM-as-a-judge
+modality:
+- text
+licensing: unknown
+authors:
+- fsiino-nvidia
+maintainers:
+- fsiino-nvidia
+capabilities:
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- reasoning/spatial_temporal_reasoning
+- knowledge
+- knowledge/expert_knowledge
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- planning_and_autonomy
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/multi_step_tool_use
+domains:
+- mathematics
+- physics
+- computer_science
+- biology
+- chemistry
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../opencode.yaml
+resources_server: equivalence_llm_judge
+agent_server: opencode_agent
+datasets:
+- name: hle
+  type: benchmark
+  jsonl_fpath: benchmarks/hle/data/hle_benchmark.jsonl
+  prepare_script: benchmarks/hle/prepare.py
+  prompt_config: benchmarks/hle/prompts/opencode.yaml
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+standard_prompt_config: benchmarks/hle/prompts/opencode.yaml
+lifecycle: active

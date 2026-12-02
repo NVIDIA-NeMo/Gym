@@ -119,11 +119,15 @@ These text-only presets preserve standard preparation and grading, with the
 Explanation/Answer/Confidence instructions in a single user message and one repeat.
 Keep collection repeats at one.
 
-Results under one taskset are compared as one measurement, so the search presets have their own:
-`hle/opencode_search` and `hle/pi_search` run the catalog entry `hle/tavily_search`
-([`tavily_search/manifest.yaml`](tavily_search/manifest.yaml), whose config is `opencode_search.yaml`), while
-`hle/opencode` and `hle/pi` run `hle`. `gym list benchmarks` lists `opencode_search.yaml` as `hle/tavily_search`;
-`--benchmark hle/opencode_search` still selects it. The deprecated `*_search_legacy_agent` presets keep `hle`.
+Results under one taskset are compared as one measurement. HLE gives the model no tools, so the sandboxed presets
+have tasksets of their own: `hle/opencode` and `hle/pi`, where the model can run code in the harness's sandbox, run
+the catalog entry `hle/code_execution` ([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config
+is `opencode.yaml`), and `hle/opencode_search` and `hle/pi_search`, which add Tavily search, run `hle/tavily_search`
+([`tavily_search/manifest.yaml`](tavily_search/manifest.yaml), whose config is `opencode_search.yaml`). OpenCode and
+Pi share each of these tasksets although their built-in tools differ, and the 14,400 s budget, which HLE does not
+set, goes with the harness. `gym list benchmarks` lists `opencode.yaml` as `hle/code_execution` and
+`opencode_search.yaml` as `hle/tavily_search`; `--benchmark hle/opencode` and `hle/opencode_search` still select
+them. The deprecated `*_legacy_agent` presets keep `hle`.
 
 `hle/opencode` and `hle/opencode_search` run `opencode_agent` through this benchmark's `single_agent_turn_legacy`
 Environment Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image
