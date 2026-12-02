@@ -41,7 +41,7 @@
 #                                            data. Not gym's own `--split` (that one is fixed to `benchmark`).
 #   --sandbox-config PATH                  Default: nemo_gym/sandbox/providers/docker/configs/docker.yaml. The provider
 #                                            config whose `sandbox` block the server starts its verifier sandboxes from
-#                                            (SQLite dialect), e.g. nemo_gym/sandbox/providers/enroot/configs/enroot.yaml.
+#                                            (SQLite dialect), e.g. nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml.
 #   --version NAME                         Default: dev_20240627. Which release of BIRD dev's questions (dev split only):
 #                                            dev_20240627, dev_20251106, minidev_20250704 or minidev_20261028 (see
 #                                            README.md, "Versions"). All run on the same databases.

@@ -253,6 +253,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             # Resolved once, so a missing or malformed sandbox block fails startup instead of every grade.
             named_configs = self.server_client.global_config_dict
             self._sandbox_provider = resolve_provider_config(self.config.sandbox_provider, named_configs)
+            self._sandbox_provider = self.config.sandbox_config.no_network_provider(self._sandbox_provider)
             self._sandbox_metadata = {
                 **resolve_provider_metadata(self.config.sandbox_provider, named_configs),
                 "benchmark": "bird_sql",

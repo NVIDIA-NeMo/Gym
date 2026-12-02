@@ -16,7 +16,7 @@ bird_sql_resources_server:
       sandbox_provider: sandbox
       sandbox_config:
         # Pinned: the image's SQLite decides which SQL functions a query can call (this one: 3.46.1, no IF()). It needs
-        # Python 3.11+ and the shell the provider runs commands with (bash for Enroot, E2B and OpenSandbox).
+        # Python 3.11+ and the shell the provider runs commands with (bash for E2B and OpenSandbox).
         image: python:3.13.14-slim-trixie
         # Each sandbox gets the row's database (up to 600 MB in dev) by upload. Set databases_dir to an image (or a
         # read-only provider mount) that already holds <db_id>/<db_id>.sqlite to skip the upload.
@@ -29,8 +29,7 @@ bird_sql_resources_server:
         # The runner's address-space cap, below memory_mib: a query that needs more fails as the model's error.
         memory_limit_mib: 3072
         provider_options:
-          # Grading needs no network. OpenSandbox and E2B enforce this; Docker and Enroot ignore it (set Docker's
-          # `network: none` instead), and Daytona and OpenShell reject the key, so remove it for them.
+          # For OpenSandbox, select a router with networking.enforces_network_policy: true.
           network_policy:
             defaultAction: deny
             egress: []
