@@ -100,6 +100,8 @@ embedding endpoint's host in `allowed_hosts`.
 - **BIRD-Interact:** c-Interact only; a-Interact's tools would stand in for Auto Ontology's own. Auto Ontology runs
   read-only queries, so it cannot solve a management task. The close's records hold each turn's input and answer; the
   model calls are in the Model Server's capture. The trajectory reports the turns unavailable (`turns_unavailable`).
-- **The Environment Server's tools:** a call the server refuses (HTTP 4xx) replies with the refusal, and a refused
-  question does not count against the allowance. A call the server does not answer (a refused connection, a timeout
-  or HTTP 5xx) fails the activation as an infrastructure error, so the task is not graded as the model's failure.
+- **The Environment Server's tools:** a call whose arguments the server refuses (HTTP 422) replies with the refusal,
+  and a refused question does not count against the allowance. A call the server does not answer (a refused
+  connection, a timeout, HTTP 5xx, or a reply cut short) or refuses for a reason the model cannot correct (HTTP 401,
+  403, 404 or 410: the episode's token, the tool or the episode) fails the activation as an infrastructure error, so
+  the task is not graded as the model's failure.

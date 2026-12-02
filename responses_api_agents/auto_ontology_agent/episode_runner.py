@@ -83,9 +83,10 @@ def model_failure(error: BaseException) -> dict[str, Any]:
 class ToolCallError(RuntimeError):
     """A call of an Environment Server's tool that the server did not answer.
 
-    ``refused`` is True when the server refused the call's arguments (HTTP 4xx). Otherwise the call got no reply (a
-    refused connection, a timeout or a server error): the task cannot go on without the server, so the activation
-    fails as an infrastructure error, not as the model's.
+    ``refused`` is True when the server refused the call's arguments (HTTP 422), which the model can correct.
+    Otherwise the call got no usable reply: a refused connection, a timeout, a server error, or a refusal the model
+    cannot correct (a missing or ungranted token, an unknown tool, an episode the server does not hold). The task
+    cannot go on without the server, so the activation fails as an infrastructure error, not as the model's.
     """
 
     def __init__(self, message: str, *, refused: bool) -> None:
@@ -108,8 +109,12 @@ def call_tool(endpoint: dict[str, Any], arguments: dict[str, Any]) -> str:
         with urllib.request.urlopen(request, timeout=TOOL_TIMEOUT_SECONDS) as response:
             reply = response.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
-        body = error.read().decode(errors="replace")
-        raise ToolCallError(f"The tool call failed with HTTP {error.code}: {body[:2000]}", refused=error.code < 500)
+        # The body only explains the failure: one that does not arrive whole leaves the failure as it is.
+        try:
+            body = error.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException) as read_error:
+            body = f"(no body: {type(read_error).__name__}: {read_error})"
+        raise ToolCallError(f"The tool call failed with HTTP {error.code}: {body[:2000]}", refused=error.code == 422)
     except (OSError, http.client.HTTPException) as error:
         # No reply, or a reply cut short (IncompleteRead, a reset connection): the server may have counted the call.
         raise ToolCallError(f"The tool call failed: {type(error).__name__}: {error}", refused=False) from error
