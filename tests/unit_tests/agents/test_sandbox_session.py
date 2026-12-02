@@ -17,17 +17,20 @@ from nemo_gym.agents.utils.sandbox_session import (
     ExpiryUnsupportedError,
     SandboxCommand,
     SandboxSession,
+    observe_sandbox_oom,
     shell_assignments,
 )
 from nemo_gym.agents.utils.supervisor_client import is_harness_termination_failure
 from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
 from nemo_gym.core.failure_records import SandboxFailureDetails
+from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
 from nemo_gym.sandbox.providers import SupportsSandboxIndependentUploads
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.trajectory.trajectory_record import SandboxObservation
 from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
@@ -402,6 +405,32 @@ async def test_oom_outside_supervised_execution_is_not_classified_as_agent_oom(s
     assert session.closed
     session.sandbox.disconnect.assert_awaited_once()
     assert any("mv /session /session.closed" in call.args[0] for call in session.sandbox.exec.await_args_list)
+
+
+@pytest.mark.parametrize(
+    ("stage", "details", "described"),
+    [
+        (
+            "seed",
+            SandboxFailureDetails(provider="opensandbox", sandbox_id="task-5"),
+            {"stage": "seed", "provider": "opensandbox", "sandbox_id": "task-5"},
+        ),
+        (None, None, {"stage": "agent", "provider": None, "sandbox_id": None}),
+    ],
+)
+def test_observe_sandbox_oom_records_the_kill_and_returns_the_sandbox_observation(stage, details, described):
+    """The kill becomes an observed failure of the request, which the request does not select, and the observation
+    names it. A failure without a stage or sandbox details gives the stage ``agent`` and no provider or sandbox ID."""
+    error = NgFailureEvent(
+        boundary="sandbox", failure_kind=PROVIDER_OOM_KILLED, failure_reason="OOMKilled", stage=stage, details=details
+    )
+
+    with RequestFailureLog.capture() as log:
+        observation = observe_sandbox_oom(error)
+
+    assert observation == SandboxObservation(role="agent", outcome="oom", failure_id=error.event_id, **described)
+    assert log.report.failure_id is None
+    assert log.report.events[error.event_id].failure_kind == PROVIDER_OOM_KILLED
 
 
 async def test_capture_failure_does_not_hide_execution_failure(session):

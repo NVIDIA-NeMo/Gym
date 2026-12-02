@@ -89,6 +89,7 @@ if TYPE_CHECKING:
         SandboxCommand,
         SandboxSession,
         SandboxSessionCheckpoint,
+        observe_sandbox_oom,
         prefer_oom_kill_setup,
         shell_assignments,
     )
@@ -187,6 +188,7 @@ _PUBLIC_API = {
     "harness_termination_failure": "utils.supervisor_client",
     "is_harness_termination_failure": "utils.supervisor_client",
     "lifecycle_observation": "utils.sandbox_observation",
+    "observe_sandbox_oom": "utils.sandbox_session",
     "parse_cleanup_receipt": "utils.supervisor_client",
     "prefer_oom_kill_setup": "utils.sandbox_session",
     "probe_sandbox_platform": "utils.sandbox_python",

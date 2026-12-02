@@ -831,6 +831,7 @@ failed responses after closing the agent:
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
 | `agent_invalid_output`, `agent_limit`, or model request errors 400/413/422 | Yes | No |
+| `provider_oom_killed` (the sandbox provider confirmed that the agent's whole sandbox was killed at its memory limit) | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
 | `model_request_rejected` (on a task-folder run, a 400 that names invalid run settings, such as an output limit above the model's cap) | No | No |
 | Other failures, including 401/403/404 or malformed metadata | No | No |

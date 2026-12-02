@@ -43,10 +43,13 @@ from nemo_gym.agents.utils.supervisor_client import (
     supervision_timeouts,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
+from nemo_gym.core.failure_records import SandboxFailureDetails
+from nemo_gym.core.failure_transport import observe_failure
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.sandbox.utils import read_text, upload_text
+from nemo_gym.trajectory.trajectory_record import SandboxObservation
 from nemo_gym.utils.deadlines import monotonic_timeout
 
 
@@ -78,6 +81,27 @@ def _provider_oom_killed(error: BaseException) -> bool:
     """Whether ``error`` is the provider's confirmation that an OOM kill took the whole sandbox."""
     return (
         isinstance(error, NgFailureEvent) and error.boundary == "sandbox" and error.failure_kind == PROVIDER_OOM_KILLED
+    )
+
+
+def observe_sandbox_oom(oom: NgFailureEvent) -> SandboxObservation:
+    """Record the provider's confirmation that an OOM kill took an agent's whole sandbox, and return its observation.
+
+    ``oom`` is that confirmation, such as a session's ``execution_oom``. It is recorded as an observed failure of the
+    request being served. The reply's failure header then carries it and does not select it as the reply's own failure.
+    The returned observation has the role ``agent`` and the outcome ``oom``, and its ``failure_id`` names the recorded
+    failure. Its provider and sandbox ID come from the failure's sandbox details. Its stage is the failure's, or
+    ``agent`` when the failure names none.
+    """
+    observe_failure(oom)
+    details = oom.details if isinstance(oom.details, SandboxFailureDetails) else None
+    return SandboxObservation(
+        role="agent",
+        provider=details.provider if details else None,
+        sandbox_id=details.sandbox_id if details else None,
+        outcome="oom",
+        stage=oom.stage or "agent",
+        failure_id=oom.event_id,
     )
 
 

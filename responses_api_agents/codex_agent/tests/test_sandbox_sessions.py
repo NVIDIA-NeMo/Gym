@@ -27,21 +27,42 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     AgentCloseSessionRequest,
+    AgentOutcome,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
+    OutcomeAction,
     RolloutStopRequest,
+    agent_outcome_policy,
     is_harness_termination_failure,
     parse_cleanup_receipt,
     raises_agent_failure,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent, TaskId
+from nemo_gym.core import (
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_OOM_KILLED,
+    EpisodeId,
+    FailureHeader,
+    FailureReport,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    NgFailureEvent,
+    TaskId,
+)
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
-from nemo_gym.sandbox import MEDIA_DIRECTORY, SandboxStatus, SandboxTransferError, SandboxUnavailableError
+from nemo_gym.sandbox import (
+    MEDIA_DIRECTORY,
+    SandboxStatus,
+    SandboxTransferError,
+    SandboxUnavailableError,
+    sandbox_failure,
+)
+from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from responses_api_agents.codex_agent.app import (
     _SANDBOX_SESSION_KEY,
     CodexAgent,
@@ -2069,6 +2090,104 @@ async def test_lost_execution_is_never_graded(setup):
     assert closed.agent_observations.records[0].status == "incomplete"
     assert not any(call.args[:1] == ("true",) for call in sandbox.exec.await_args_list)
     sandbox.status.assert_not_awaited()
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, owned):
+    """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
+    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. The reply
+    and the close keep the kill as the sandbox's observation, and every reply to the activation keeps it as a failure
+    event. The close's record of the run is `failed` too."""
+    agent, sandbox = setup
+    agent.config.report_agent_sandbox_oom = True
+    body = seed()
+    if owned:
+        agent.config.sandbox_provider = "agent-provider"
+        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
+        body.sandbox_access = None
+        sandbox.start = AsyncMock()
+    error = sandbox_failure(
+        operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="resources-owned"
+    )
+    sandbox.launch.side_effect = error
+    webapp = agent.setup_webserver()
+    agent.setup_exception_middleware(webapp)
+    with (
+        patch("responses_api_agents.codex_agent.app.AsyncSandbox", return_value=sandbox) as factory,
+        TestClient(webapp) as client,
+    ):
+        factory.connect = AsyncMock(return_value=sandbox)
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert reply.status_code == 200, reply.text
+        # A caller that lost the reply sends the request again and gets the same reply.
+        retried = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert retried.status_code == 200, retried.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+
+    response = NeMoGymResponse.model_validate(reply.json())
+    assert (response.status, response.output, response.usage) == ("failed", [], None)
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    assert outcome == AgentOutcome(failure_kind=PROVIDER_OOM_KILLED)
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    observation = SandboxObservation.model_validate_json(response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY])
+    assert observation == SandboxObservation(
+        role="agent",
+        provider="opensandbox",
+        sandbox_id="resources-owned",
+        outcome="oom",
+        stage="agent",
+        failure_id=error.event_id,
+    )
+    assert response.metadata == {
+        "harness_execution": "sandbox",
+        "codex_version": agent.config.codex_version,
+        AGENT_TIMEOUT_METADATA_KEY: str(float(agent.config.timeout)),
+        NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(exclude_none=True),
+        AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+    }
+    assert retried.json() == reply.json()
+    # Both replies carry the kill as an observed failure that they do not select, in the body and in the header.
+    for report in (
+        FailureReport.model_validate(reply.json()["failure_report"]),
+        *map(FailureHeader.decode, (reply.headers, retried.headers)),
+    ):
+        assert report.failure_id is None
+        assert report.events[error.event_id].failure_kind == PROVIDER_OOM_KILLED
+    records = closed.json()["agent_observations"]["records"]
+    assert observation.model_dump(mode="json") in records
+    [invocation] = [record for record in records if record["kind"] == "agent_invocation"]
+    assert (invocation["invocation_id"], invocation["status"], invocation["error_type"]) == (
+        "codex-smoke-a2",
+        "failed",
+        "server_error",
+    )
+    # The dead sandbox is released as any other: its owner stops it, and a borrower only disconnects.
+    if owned:
+        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_not_awaited()
+    else:
+        sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("report, kind", [(False, PROVIDER_OOM_KILLED), (True, PROVIDER_IO_TIMEOUT)])
+async def test_an_unreported_kill_and_other_sandbox_failures_stay_errors(setup, report, kind):
+    """By default the failure of a sandbox killed at its memory limit ends the activation with that error. With the
+    setting, a sandbox failure of another kind still does."""
+    agent, sandbox = setup
+    agent.config.report_agent_sandbox_oom = report
+    error = sandbox_failure(operation="exec", failure_kind=kind, provider="opensandbox", sandbox_id="resources-owned")
+    sandbox.launch.side_effect = error
+    request = Request({"type": "http", "session": {}, "path_params": {"rollout_id": "codex-smoke-a2"}})
+    await agent.seed_agent_session(request, seed())
+
+    with pytest.raises(NgFailureEvent) as raised:
+        await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+
+    assert raised.value is error
 
 
 async def test_install_failure_disconnects_without_stopping_owner(setup):
