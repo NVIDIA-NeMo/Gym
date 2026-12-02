@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 from asyncio import Semaphore
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 from time import time
@@ -700,18 +701,74 @@ _REPLY_STALLED = re.compile(
 _REPLY_STALLED_RESULT_KEY = "gym_reply_stalled"
 
 
-def _reply_stalled_waiting_for_model(stderr: str, transcript_items: list[Any]) -> bool:
+# The content block types OpenClaw reads as a tool call, the keys it reads a tool result's call ID from, and the two
+# ways it marks the result it writes itself for a call that was interrupted before a result was recorded: a detail
+# key, and the text of releases before that key.
+_TOOL_CALL_BLOCK_TYPES = frozenset({"toolCall", "toolUse", "functionCall"})
+_TOOL_RESULT_ID_KEYS = ("toolCallId", "toolUseId", "tool_call_id", "tool_use_id", "callId", "call_id")
+_MISSING_TOOL_RESULT_DETAIL = "openclawSyntheticMissingToolResult"
+_MISSING_TOOL_RESULT_TEXT = (
+    "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair."
+)
+
+
+def _is_missing_tool_result_placeholder(message: Mapping[str, Any]) -> bool:
+    """Whether a tool result is the one OpenClaw writes for a call that never recorded a result of its own."""
+    details = message.get("details")
+    if isinstance(details, dict) and details.get(_MISSING_TOOL_RESULT_DETAIL) is True:
+        return True
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "text" and block.get("text") == _MISSING_TOOL_RESULT_TEXT
+        for block in content
+    )
+
+
+def _tool_call_left_without_result(events: list[dict[str, Any]]) -> bool:
+    """Whether the transcript holds a tool call that no result of a tool answers.
+
+    Calls and results are paired in transcript order, as OpenClaw pairs them: a result answers the earliest call
+    of its ID that is still open, and answers one call only, so a result does not also cover a later call that
+    reuses its ID. The result OpenClaw writes itself for an interrupted call answers none: it says that the tool
+    did not end.
+    """
+    open_calls: Counter[str] = Counter()
+    for event in events:
+        message = event.get("message") if event.get("type") == "message" else None
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if message.get("role") == "assistant" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in _TOOL_CALL_BLOCK_TYPES:
+                    call_id = block.get("id")
+                    open_calls[call_id.strip() if isinstance(call_id, str) else ""] += 1
+        elif message.get("role") == "toolResult" and not _is_missing_tool_result_placeholder(message):
+            call_id = next(
+                (
+                    value.strip()
+                    for key in _TOOL_RESULT_ID_KEYS
+                    if isinstance(value := message.get(key), str) and value.strip()
+                ),
+                "",
+            )
+            if open_calls[call_id] > 0:
+                open_calls[call_id] -= 1
+    return any(count > 0 for count in open_calls.values())
+
+
+def _reply_stalled_waiting_for_model(stderr: str, events: list[dict[str, Any]]) -> bool:
     """Whether OpenClaw's reply watchdog stopped the run while it waited for the model.
 
     The watchdog also stops a run whose tool makes no progress, so its abort alone does not name the model. The
     transcript settles it: an assistant message is written before its tool calls run and each result is written
-    when its tool ends, so a run with no tool call left without a result was not inside a tool.
+    when its tool ends, so a run with no tool call left without a result was not inside a tool. The transcript's
+    own messages are read, not the conversation built from them, which does not keep what marks a result as
+    written by OpenClaw.
     """
     if not _REPLY_STALLED.search(_ANSI.sub("", stderr)):
         return False
-    calls = {item.call_id for item in transcript_items if getattr(item, "type", None) == "function_call"}
-    results = {item.call_id for item in transcript_items if getattr(item, "type", None) == "function_call_output"}
-    return calls <= results
+    return not _tool_call_left_without_result(events)
 
 
 def _runtime_matches(report: str, version: str) -> bool:
@@ -1534,7 +1591,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             for item in parse_openclaw_session_items(events, include_input=True)
             if getattr(item, "role", None) not in {"user", "system", "developer"}
         ]
-        transcript_items = output
         try:
             envelope = _decode_last_json_dict_suffix(stdout) or {}
             fallback = _openclaw_output_items(envelope)
@@ -1744,7 +1800,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             and not result["timed_out"]
             and not result["error"]
             and any(event.get("type") == "message" for event in events)
-            and _reply_stalled_waiting_for_model(artifacts.get("stderr.log", ""), transcript_items)
+            and _reply_stalled_waiting_for_model(artifacts.get("stderr.log", ""), events)
         ):
             # The reply watchdog stopped a run that was waiting for the model: the model did not answer, as with
             # an idle timeout. Without a transcript of the run, or with a tool still running, the exit stays a
