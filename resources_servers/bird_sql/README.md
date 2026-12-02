@@ -66,9 +66,10 @@ a query also matched a question whose gold result is empty.
   query near the limit can time out (masked) where a larger host did not. `sandbox_config.memory_limit_mib` caps
   the runner's address space, so a query that needs more memory fails as the model's error instead of killing the
   sandbox. The verifier group gets the Environment Server's `verifier_sandbox.resources`, which the shipped pairing
-  sets to the same CPU and memory. `max_concurrency` bounds the grades running at once, in lent groups and fresh
-  sandboxes alike. The shipped Environment Server does not cap episodes, so a group started for an episode can wait
-  for a free grade; set its `max_concurrent_episodes` to bound the groups alive at once.
+  sets to the same CPU and memory. `max_concurrency` bounds the grades running at once per server process, in lent
+  groups and fresh sandboxes alike. The Environment Server starts a group before `/verify` takes a slot, so the
+  shipped pairing admits at most as many episodes as there are slots (`max_concurrent_episodes: 32`); excess episodes
+  wait at admission. Raise both together.
 - **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a sandbox
   before it serves, exactly as it grades a row. A provider or image that cannot grade stops startup instead of
   masking every row, and the log names the SQLite version that grades.

@@ -954,6 +954,9 @@ def test_shipped_pairing_allocates_only_the_grader():
     assert grader.sandbox_config.memory_limit_mib < config.verifier_sandbox.resources["memory_mib"]
     # A tool grant would make the Environment Server refuse the verifier-only placement.
     assert not config.resources_tool_transports
+    # Each admitted episode holds a group while its grade waits for a slot, so admission bounds the live groups.
+    assert config.max_concurrent_episodes is not None
+    assert config.max_concurrent_episodes <= grader.max_concurrency
 
 
 def test_the_access_is_read_from_the_wire_key_and_never_dumped():

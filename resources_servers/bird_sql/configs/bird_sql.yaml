@@ -68,6 +68,10 @@ bird_sql_environment_server:
       agent_server:
         type: responses_api_agents
         name: bird_sql_simple_agent
+      # Each admitted episode holds a verifier group while its grade waits for one of bird_sql's max_concurrency slots,
+      # so admit no more episodes than that; excess episodes wait at admission. Raise both together.
+      max_concurrent_episodes: 32
+      queue_timeout_seconds: 21600
       # Simple Agent only calls the model, in its own process. Just before grading, the Environment Server starts one
       # network-isolated group with the image and working directory bird_sql declares, and lends it to /verify.
       verifier_sandbox:
