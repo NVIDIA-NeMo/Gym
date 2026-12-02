@@ -336,6 +336,147 @@ esac
     assert not (root / "packages.log").exists()
 
 
+_NEWER_GLIBC = {
+    "x86_64": (
+        "amd64",
+        "x86_64-linux-gnu",
+        "ld-linux-x86-64.so.2",
+        "ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf",  # pragma: allowlist secret
+        "ce84f2447fb7a8679e58bc54a20dc2b01b37b5802e12c57eece772a6f14bf3f0",  # pragma: allowlist secret
+    ),
+    "aarch64": (
+        "arm64",
+        "aarch64-linux-gnu",
+        "ld-linux-aarch64.so.1",
+        "01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4",  # pragma: allowlist secret
+        "ae13e2effe077e829be759182396b931d8f85cfb9cfe9d49385516ea367ef7b2",  # pragma: allowlist secret
+    ),
+}
+
+
+def _old_glibc_image(root: Path) -> tuple[Path, tuple[str, str, str, str, str]]:
+    """Stand-ins for an image whose glibc cannot load the exec helper until Node.js is pointed at a newer one.
+
+    Returns the runtime's ``node`` and this machine's ``_NEWER_GLIBC`` entry.
+    """
+    machine = os.uname().machine
+    if machine not in _NEWER_GLIBC:
+        pytest.skip(f"no newer glibc is pinned for {machine}")
+    _, libraries, loader, _, _ = _NEWER_GLIBC[machine]
+    (root / "bin/rm").symlink_to(shutil.which("rm"))
+    # Stands in for patchelf: the exec helper loads once it has pointed node at the newer glibc's loader.
+    patchelf = root / "patchelf-stand-in"
+    patchelf.write_text(
+        '#!/bin/bash\necho "$*" >> "$TEST_ROOT/patchelf.log"\n'
+        '[ "$1" != --set-interpreter ] || : > "$TEST_ROOT/patched"\n'
+    )
+    patchelf.chmod(0o755)
+    commands = {
+        "curl": 'for last; do :; done\necho "$*" >> "$TEST_ROOT/download.log"\necho fixture > "$last"\n',
+        "sha256sum": """while IFS= read -r line; do
+  printf '%s\\n' "$line" >> "$TEST_ROOT/checksums.log"
+  if [[ "$line" == *libc6.deb ]]; then exit "$TEST_GLIBC_CHECKSUM_STATUS"; fi
+done
+""",
+        # Unpacking patchelf's archive leaves its binary; every other archive is a fixture.
+        "tar": """echo "$*" >> "$TEST_ROOT/extract.log"
+if [[ "$*" == *patchelf.tar.gz* ]]; then
+  mkdir -p patchelf/bin
+  cp "$TEST_ROOT/patchelf-stand-in" patchelf/bin/patchelf
+fi
+""",
+        "dpkg-deb": f'echo "$*" >> "$TEST_ROOT/dpkg.log"\nmkdir -p "$3/lib/{libraries}"\n'
+        f': > "$3/lib/{libraries}/libc.so.6"\n: > "$3/lib/{libraries}/{loader}"\n',
+    }
+    for name, script in commands.items():
+        _replace_command(root, name, script)
+    node = root / "runtime/node/bin/node"
+    node.parent.mkdir(parents=True)
+    node.write_text("""#!/bin/bash
+case "$1" in
+  */npm-cli.js) ;;
+  -e) case "$2" in *proc-safe*) [ -f "$TEST_ROOT/patched" ] || exit 4 ;; esac ;;
+  *) echo 2026.6.11 ;;
+esac
+""")
+    node.chmod(0o755)
+    return node, _NEWER_GLIBC[machine]
+
+
+@pytest.mark.parametrize("checksum_ok", [True, False])
+def test_old_glibc_gets_a_private_newer_one_that_is_checksum_gated(
+    sandbox: tuple[Path, dict[str, str]], checksum_ok: bool
+) -> None:
+    """An image whose glibc cannot load the exec helper gets a pinned newer glibc that only our Node.js uses."""
+    root, env = sandbox
+    node, (package_arch, libraries, loader, package_sha256, patchelf_sha256) = _old_glibc_image(root)
+
+    result = run_installer(root, env | {"TEST_GLIBC_CHECKSUM_STATUS": "0" if checksum_ok else "1"})
+
+    assert f"{package_sha256}  libc6.deb" in (root / "checksums.log").read_text()
+    assert f"libc6_2.36-9+deb12u14_{package_arch}.deb" in (root / "download.log").read_text()
+    if not checksum_ok:
+        assert result.returncode not in (0, 3), result.stderr
+        assert not (root / "dpkg.log").exists()
+        assert not (root / "patchelf.log").exists()
+        assert not (root / "runtime/ready").exists()
+        return
+    assert result.returncode == 0, result.stderr
+    assert f"{patchelf_sha256}  patchelf.tar.gz" in (root / "checksums.log").read_text()
+    runtime = root / "runtime"
+    # Two calls in this order: patchelf 0.18.0 writes a file that does not start otherwise.
+    assert (root / "patchelf.log").read_text().splitlines() == [
+        f"--set-rpath {runtime}/glibc {node}",
+        f"--set-interpreter {runtime}/glibc/{loader} {node}",
+    ]
+    assert sorted(os.listdir(runtime / "glibc")) == sorted([loader, "libc.so.6"])
+    assert not (runtime / "libc6.deb").exists() and not (runtime / "patchelf").exists()
+    assert (runtime / "ready").exists()
+    assert not (root / "packages.log").exists()
+
+
+def test_a_cached_runtime_whose_helper_does_not_load_gets_the_newer_glibc_once(
+    sandbox: tuple[Path, dict[str, str]],
+) -> None:
+    """A runtime marked ready before a newer glibc was tried, as earlier installers left it, is repaired in place."""
+    root, env = sandbox
+    node, (_, _, loader, _, _) = _old_glibc_image(root)
+    runtime = root / "runtime"
+    (runtime / "ready").write_text("2026.6.11")
+    env = env | {"TEST_GLIBC_CHECKSUM_STATUS": "0"}
+
+    result = run_installer(root, env)
+
+    assert result.returncode == 0, result.stderr
+    assert (root / "patchelf.log").read_text().splitlines() == [
+        f"--set-rpath {runtime}/glibc {node}",
+        f"--set-interpreter {runtime}/glibc/{loader} {node}",
+    ]
+    assert sorted(os.listdir(runtime / "glibc")) == sorted([loader, "libc.so.6"])
+    downloads = (root / "download.log").read_text()
+    # Only the newer glibc and patchelf: Node.js and OpenClaw are not installed again.
+    assert len(downloads.splitlines()) == 2 and "nodejs.org" not in downloads
+
+    # The repaired runtime is then a cached one whose helper loads: nothing more is downloaded or patched.
+    again = run_installer(root, env)
+
+    assert again.returncode == 0, again.stderr
+    assert (root / "download.log").read_text() == downloads
+    assert len((root / "patchelf.log").read_text().splitlines()) == 2
+
+
+def test_installer_pins_the_newer_glibc_the_uploaded_runtime_is_sent():
+    """Both installers give an old image the same glibc and patchelf, pinned by the same checksums."""
+    from responses_api_agents.openclaw_agent import sandbox_runtime
+
+    installer = INSTALLER.read_text()
+    assert f"libc6_{sandbox_runtime._GLIBC_VERSION}_" in installer
+    assert sandbox_runtime._GLIBC_DOWNLOADS in installer
+    assert f"{sandbox_runtime._PATCHELF_DOWNLOADS}/{sandbox_runtime._PATCHELF_VERSION}/" in installer
+    for _, _, _, package_sha256, patchelf_sha256 in sandbox_runtime._NEWER_GLIBC.values():
+        assert package_sha256 in installer and patchelf_sha256 in installer
+
+
 def test_installer_checks_the_exec_helper_like_a_preinstalled_runtime():
     assert _EXEC_HELPER_CHECK in INSTALLER.read_text()
 
