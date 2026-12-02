@@ -60,6 +60,7 @@ gym eval resubmit             # queue a submitted benchmark again, or recover it
 gym eval aggregate            # merge sharded rollout results
 gym eval export               # export a finished run (default exporter: atif)
 gym eval status               # show saved run progress
+gym eval lustre-stats         # summarize a submitted job's Lustre metadata requests per phase
 gym eval health-check         # verify rollout artifact quality for an existing run
 gym eval profile              # compute a reward profile from rollouts
 gym eval reverify             # recompute rewards from existing rollouts without re-running inference
@@ -119,6 +120,7 @@ non-default config in that directory.
 gym eval run \
     --benchmark terminal_bench_2_1/opencode \
     --agent-type terminus_2_sandboxed_agent \
+    --sandbox opensandbox \
     --model-type vllm_model
 ```
 
@@ -148,12 +150,12 @@ renaming is involved, and the dataset's `[gym] allowed_agents` is the compatibil
 
 **The composed server instance is renamed after the agent that runs it**, so metrics and `gym env status`
 report the harness actually used: composing `terminus_2_sandboxed_agent` onto
-`terminal_bench_2_1_opencode_sandboxed_agent` produces `terminal_bench_2_1_terminus_2_sandboxed_agent`.
+`terminal_bench_2_1_opencode_sandboxed_agent` (the relay recipe `terminal_bench_2_1/opencode_legacy_agent`) produces `terminal_bench_2_1_terminus_2_sandboxed_agent`.
 `gym env start` prints the instance list, which matters for the two-step flow:
 
 ```bash
 gym env start \
-    --benchmark terminal_bench_2_1/opencode \
+    --benchmark terminal_bench_2_1/opencode_legacy_agent \
     --agent-type terminus_2_sandboxed_agent \
     --model-type vllm_model
 gym eval run --no-serve --agent terminal_bench_2_1_terminus_2_sandboxed_agent --input rows.jsonl
@@ -425,7 +427,13 @@ is the same run. Results go under `results/harbor/validation/<taskset>/` (`rollo
 names another file, the generated run config and `skipped.json`), apart from any evaluation of the same target,
 so an evaluation never resumes from the oracle's rewards. The exit code is 0 when every selected solution scored
 1, and 1 when a solution scored below 1, was masked or failed, when a task folder did not load, or when no
-selected task had a solution to run. Refer to [Author Task Folders](/main/data/task-folders/harbor-tasks).
+selected task had a solution to run. When no task is left to run (every task folder was left out, for example
+because the sandbox block lacks a setting the tasks need), the command prints `No runnable task left` with the
+reason for each task and exits 2. When every selected task fails before it is scored (for example at seed), the
+run can be rejected as incomplete. An incomplete evaluation exits 75 when eligible retries remain and the invocation
+made progress, 1 when eligible retries remain but it made no progress (for example, only admission timeouts), and 76
+when nothing is eligible for retry. See [Resume interrupted runs](#resume-interrupted-runs). Refer to
+[Author Task Folders](/main/data/task-folders/harbor-tasks).
 
 | Option | Description |
 | --- | --- |
@@ -887,7 +895,7 @@ gym eval plan --schema
 
 Collate data, start the servers, and collect rollouts. This is the main evaluation command. By default it spins up all required servers. Pass `--no-serve` to collect against servers you already started with `gym env start`.
 
-In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor task format: a task folder, a folder of task folders, a `harbor:<dataset>[@<version>]` hub reference, or the name of a committed entry under `environments/harbor/` (for example `terminal_bench_4`) after `gym dataset pull`. Such a run needs `--agent <harness>`: a folder under `responses_api_agents/`, given as `NAME` or `NAME/FLAVOR` (such as `hermes_agent`). It starts its own servers (`--no-serve` is refused) and writes under `results/harbor/<taskset>/`, or under `results/harbor/validation/<taskset>/` with `--agent harbor_oracle_agent`, which runs `gym dataset validate`. Refer to [Author Task Folders](/main/data/task-folders/harbor-tasks) for the layout and to [Task Folder Files and Storage](/main/reference/task-folder-storage) for what it writes. A benchmark whose config sets `harbor_target` runs that target under `--benchmark`, with the benchmark's harness or the one `--agent-type` names (refer to [A benchmark config that names a target](/main/agent-interactions/harbor#a-benchmark-config-that-names-a-target)).
+In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor task format: a task folder, a folder of task folders, a `harbor:<dataset>[@<version>]` hub reference, or the name of a committed entry under `environments/harbor/` (for example `terminal_bench_4`) after `gym dataset pull`. Such a run needs `--agent <harness>`: a folder under `responses_api_agents/`, given as `NAME` or `NAME/FLAVOR` (such as `hermes_agent`). It starts its own servers (`--no-serve` is refused) and writes under `results/harbor/<taskset>/`, or under `results/harbor/validation/<taskset>/` with `--agent harbor_oracle_agent`, which runs `gym dataset validate`. `--max-output-tokens` sets the harness's own output limit, for a harness whose config has a `max_output_tokens` setting, such as OpenCode, Pi, Kilo, OpenClaw, Prime, Droid and Copilot; other harnesses refuse it. Refer to [Author Task Folders](/main/data/task-folders/harbor-tasks) for the layout and to [Task Folder Files and Storage](/main/reference/task-folder-storage) for what it writes. A benchmark whose config sets `harbor_target` runs that target under `--benchmark`, with the benchmark's harness or the one `--agent-type` names (refer to [A benchmark config that names a target](/main/agent-interactions/harbor#a-benchmark-config-that-names-a-target)).
 
 | Option | Description |
 | --- | --- |
@@ -895,6 +903,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | `--sandbox PROVIDER` | Sandbox provider for the task containers (for example `opensandbox`, `docker`). Task targets only. Without it, `env.yaml` or a `--config` file must supply the `sandbox:` block, or every episode fails at seed. |
 | `--only-tasks PATTERNS`, `--exclude-tasks PATTERNS` | Comma-separated task names or globs to run or to leave out. Task targets only. |
 | `--skip-unloadable` | Run the tasks that load and record the rest in `skipped.json`. Without it, a task that does not load stops the run before any server starts. |
+| `+harbor_output_root=DIR` | Write the rows, run config, `skipped.json`, `images.json` and `verifier/` under `DIR/<taskset>/` instead of `results/harbor/<taskset>/` (a parameterized dataset also renders there). Task targets only. A run submitted with a `target` sets it to a folder in its job directory. |
 | `--config PATH` | Config file to load. Repeatable. |
 | `--benchmark NAME` | Load the named benchmark config. |
 | `--environment NAME` | Load the named environment config. Repeatable. |
@@ -995,6 +1004,7 @@ Next to `--output` (`<stem>` is its name without `.jsonl`), the run writes:
 | `<stem>_failures.jsonl` | Failed rollouts routed to the sidecar, when there are any. |
 | `<stem>_aggregate_metrics.json` | Aggregate metrics, unless aggregation is disabled. |
 | `<stem>_resolved_config.yaml` | The run's configuration, written before collection starts and overwritten by each attempt. Secrets are masked and `${...}` interpolations stay unresolved. Masking is a precaution (it also covers the password in a URL's user info), not a guarantee: keep secrets out of the config with `${oc.env:NAME}` or `env.yaml`. |
+| `<stem>_provenance.json` | What produced the run, written just before the first rollout is dispatched: Gym version and commit, model, dataset and sampling identifiers (credentials and query strings dropped from URLs), fingerprints of the inputs, prompts and templates, the seed, each model server's served models as its backends report them at `GET <base_url>/models` (the served `id` and, for vLLM, the loaded checkpoint `root`), and `efb_config_ref` when passed. Unknown values are recorded with the reason; `status: unavailable` when it cannot be written. |
 
 #### Resume interrupted runs
 
@@ -1010,6 +1020,7 @@ How it works:
 - **Matching.** Resume validates the saved manifest against the current dataset, materialized inputs, and task configuration. A configuration that differs only in operational settings (timeouts, retries, ports, concurrency, health limits, paths, tracking) resumes with a warning naming them and a line in `<stem>_manifest.resume-drift.jsonl`; a difference in a semantic setting (data and limits, repeats, agent and model, sampling, judge and grading) is refused, naming each setting. See the resume guide for the full split. The run manifest reserves execution identities and selects each logical rollout's newest attempt. Completed results are reused, including zero rewards; eligible failed or interrupted work receives a new attempt identity.
 - **Terminal failures.** A sidecar row stamped `_ng_failure_terminal` is never retried. `+retry_terminal_timeouts=true` retries rows of class `timeout_exceeded` even when they are stamped terminal. Retries still stop at `NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`. Off by default, because some agents stamp their timeouts terminal on purpose.
 - **Dispatch budget.** `+dispatch_budget_s=<seconds>` stops starting new rollouts that many seconds after collection starts; set it to the usable walltime of the allocation. It requires `--concurrency` or `+max_resident_rollout_tasks`; without either limit, the whole queue could be sent before the budget is checked. Rows that are not started are not attempts, so the next `--resume` runs them. `+drain_margin_s=<seconds>` also stops starting rows when less than that much time is left; unset, the margin is the p75 duration of the run's recorded attempts once there are at least 5. An attempt whose agent `/run` returns a usable reply is always recorded, even when the agent reports the rollout itself as failed or timed out; an attempt whose `/run` fails (an error status, or no usable reply) is recorded only if it ran at least as long as the median so far, because a quick failure says nothing about how long rollouts take. Every run ends with a latency summary over the same attempts (median, p90, p99, max) and the number of rows not started.
+- **Manifest writes.** `+dispatch_reservation_interval_s=<seconds>` (default 1) is the shortest time between the run manifest writes that reserve attempts before their requests are sent. Rollouts admitted within the interval share one write, so each one may wait up to the interval inside its concurrency slot before it starts. Set it to 0 for runs of very short rollouts. The manifest is then written once per event-loop turn, as before this setting existed.
 - **Rollouts with no result.** An attempt the agent reports as `kill_shaped` (Slurm SIGTERM, a dead Ray actor, an OOM outside the rollout) is always saved in `<stem>_failures.jsonl` as an interruption: it is the rollout's newest attempt, spends no retry, and blocks automatic replay when its execution cause is unknown. An unused failure budget does not establish that replay is safe. A row `dispatch_budget_s` never started is not an attempt and by default leaves no row; run coverage counts it as `not_started`. `+record_omitted_rollouts=true` writes one sidecar row for each such row, so the absence has a record. The row keeps the rollout's `task_index` and `rollout_index`, and carries `_ng_no_persist: true`, `_ng_omitted_rollout: true`, `_ng_dispatch_drained: true`, the class `cancelled` and a reason in `_ng_failure_message`. Such a row is evidence, not an attempt or a failure: the run history skips it, and so do scoring, `+count_failure_classes_as_zero`, aggregate and exporter metrics, the run health summary, `gym dev compare`, rollout uploads and `gym eval reverify --judge-failed-only`. A sidecar written without a run manifest can also hold `kill_shaped` rows from this option; there an interrupted row is the rollout's last attempt, so an older failure is not counted again and the rollout is missing. Rows carrying only `_ng_no_persist`, such as the `kill_shaped` rows ATIF reverification writes, are read as before. Off by default while readers of the sidecar outside NeMo Gym learn to treat these rows as not run rather than failed. A collector that is itself killed before it sees an outcome leaves no row, and its reserved attempt is counted as missing. A custom `rollout_collection_driver` such as GDPVal's multi-stage one keeps its own persistence and ignores the option.
 - **Longest first.** `+dispatch_longest_first=true` starts the rows whose earlier failed attempts ran longest first on resume, using the `elapsed_seconds` those attempts recorded. Rows with no recorded timing keep their input order and start after them. Without it, rows start in input order.
 
@@ -1248,6 +1259,19 @@ Fresh runs clear their output stem's previous status before initializing the tra
 retain strict validation. Resume loading retains compact identities rather than full input payloads,
 and general-run progress counters update incrementally as results arrive.
 
+### `gym eval lustre-stats`
+
+Summarize the Lustre metadata requests of a job whose Slurm compute sets `lustre_md_stats: true`. Pass the
+benchmark directory, which reads every `logs/lustre-md-stats-<slurm job id>.tsv` in it, or one such file:
+
+```bash
+gym eval lustre-stats <job.output_path>/<gym job id>/<benchmark>
+gym eval lustre-stats <benchmark dir>/logs/lustre-md-stats-123456.tsv --json
+```
+
+It prints one table per Slurm job, with a row per phase interval. `--json` prints a mapping from each file to its
+report. See [Lustre Metadata Load](/orchestration/how-to/lustre-metadata-stats).
+
 ### `gym eval health-check`
 
 Verify rollout quality for an existing run directory. The command reads `<run-dir>/rollouts.jsonl` by default, or the
@@ -1346,25 +1370,44 @@ If a run was collected with `--disable-aggregation` it has no `*_aggregate_metri
 
 ### `gym eval compare-suite`
 
-Compare candidate and baseline runs across several benchmarks for each model, and across a declared set of model–benchmark pairs. This command normalizes selected metrics, weights benchmarks equally, and reports `delta = candidate - baseline` with unpaired Welch confidence intervals at a default confidence level of 90%.
+Compare candidate and baseline runs across several benchmarks for each model, and across a declared set of model–benchmark pairs. This command normalizes selected metrics, weights benchmarks equally, and reports `delta = candidate - baseline` with two-sided 95% Welch confidence intervals by default. Using one endpoint at this level gives 2.5% significance for a prespecified one-sided test.
 
 ```bash
 gym eval compare-suite \
     --suite suite.yaml \
-    --confidence-level 0.90 \
     --output-dir results/suite
 ```
 
 | Option | Description |
 | --- | --- |
 | `--suite PATH` | Required YAML defining metrics and a baseline/candidate pair per model and benchmark. Either side accepts one source mapping or a nonempty list of independent runs whose repeats are pooled. |
-| `--confidence-level FRACTION` | Two-sided confidence level, strictly between zero and one. Defaults to `0.90`. |
+| `--confidence-level FRACTION` | Two-sided confidence level, strictly between zero and one. Defaults to `0.95`. |
 | `--output-dir DIR`, `-o` | Report directory; defaults to the suite YAML's directory. |
 | `--report-format` | `md`, `json`, or `both` (default). |
 
 Run paths and optional agent or environment-server selectors come from the suite YAML. See [Compare Results](/main/evaluation/compare-results#compare-a-benchmark-suite) for a complete multi-model suite YAML, source options, theoretical metric bounds, normalization, equal weighting, statistical assumptions, and coverage/exclusion behavior.
 
-Writes `suite_compare_report.md` and/or `suite_compare_report.json`. The suite JSON format is versioned independently with `"schema_version": "1"` and has no `level` field. A pooled side's path and identity fields represent its first source; its ordered `sources` list contains complete provenance. The separate [`gym eval compare`](#gym-eval-compare) command keeps its run-level reports and defaults to 95% difference intervals.
+Writes `suite_compare_report.md` and/or `suite_compare_report.json`. The suite JSON format is versioned independently with `"schema_version": "1"` and has no `level` field. A pooled side's path and identity fields represent its first source; its ordered `sources` list contains complete provenance.
+
+### `gym eval plan-repeats`
+
+Plan new repeats from directly supplied complete-pass standard deviations. One YAML file defines one benchmark, model, or suite aggregate, with equal weights across its model × benchmark entries; each entry supplies the SD of one complete-repeat benchmark score. Keep an existing baseline fixed or jointly plan a baseline reused across a configurable number of distinct candidate checkpoints.
+
+```bash
+gym eval plan-repeats \
+    --plan planning.yaml \
+    --output-dir results/repeat-planning
+```
+
+| Option | Description |
+| --- | --- |
+| `--plan PATH` | Required planning YAML containing direct SD inputs, aggregation level, baseline mode, and statistical targets. |
+| `--output-dir DIR`, `-o` | Report directory; defaults to the planning YAML's directory. |
+| `--report-format` | `md`, `json`, or `both` (default). |
+
+Writes `repeat_planning_report.md` and/or `repeat_planning_report.json`, with full-precision numerical evidence in JSON. Statistical targets, candidate experiment count, repeat increments, costs, search bounds, and optional simulation validation are configured in YAML. See [Plan Repeats](/main/evaluation/plan-repeats) for complete examples and the distinction between analytic power and validation through the comparison procedure.
+
+Follow [Plan a Comparison Budget](/main/tutorials/evaluation-tutorials/plan-repeats) for a walkthrough from SD inputs to verified example allocations and the final comparison decision.
 
 ### `gym eval reverify`
 

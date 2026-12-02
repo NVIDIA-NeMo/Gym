@@ -18,7 +18,9 @@
 The rollout replays the captured turns 1..T-1 into a fresh task container — the
 assistant text verbatim, each action re-executed so the repo reaches the state
 the trajectory was in — and from turn T the candidate model drives the agent to
-finish. The resources server scores whatever patch results, so K rollouts of one
+finish. With `handover: midpoint` the candidate takes over part way to T instead (halfway
+by default; see `handover_fraction`).
+The resources server scores whatever patch results, so K rollouts of one
 row give mean reward (n_pass/K) and true pass@K (n_pass >= 1) from Gym's own
 `num_repeats` aggregation.
 
@@ -33,6 +35,7 @@ must not drift is the *wire* — see `ACTION_FENCE`, `render_observation` and
 
 import asyncio
 import json
+import math
 import re
 import sys
 from shlex import quote
@@ -43,7 +46,8 @@ from uuid import uuid4
 
 from aiohttp import ClientConnectionError, ClientResponseError
 from fastapi import Request
-from pydantic import ConfigDict, Field
+from omegaconf import OmegaConf
+from pydantic import ConfigDict, Field, field_validator
 
 from nemo_gym.base_resources_server import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.base_responses_api_agent import (
@@ -52,12 +56,30 @@ from nemo_gym.base_responses_api_agent import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import (
+    GIT_WORKTREE_COMMIT_REJECTED,
+    PROVIDER_IO_TIMEOUT,
+    PROVIDER_REQUEST_FAILED,
+    FailureBoundary,
+    FailureClass,
+    FailureClassificationConfig,
+    FailureReportRow,
+    NgFailureEvent,
+    OutcomeAction,
+    OutcomeDecision,
+    StageOutcomePolicyConfig,
+    StagePolicyConfig,
+    agent_route_failure,
+    choose_stage_outcome,
+    failure_report_for,
+    observe_failure,
+)
 from nemo_gym.failure_kinds import AGENT_RUN_ERROR, TRANSPORT_PEER_DROP
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.sandbox import AsyncSandbox, create_provider
+from nemo_gym.sandbox import AsyncSandbox, create_provider, sandbox_failure
 from nemo_gym.sandbox.config import resolve_provider_config
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
@@ -81,6 +103,11 @@ SUBMIT_SENTINEL = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 # max_tokens alone exceeds the window is a config error and must still raise --
 # vLLM words that one without "context length".
 CONTEXT_OVERFLOW = re.compile(r"context length", re.IGNORECASE)
+
+# A chat model server folds a reasoning model's thinking into the reply as a
+# leading <think> block. The harness keeps only the reply -- mini stores
+# `content` and never `reasoning_content` -- so relay mode drops the block.
+THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 
 # `offline` points the sandbox's resolver at a port nothing listens on, so every
 # lookup fails at once, as it does in a container with no network.
@@ -194,11 +221,12 @@ def render_tool_observation(returncode: Any, output: str, exception_info: Option
 
 
 def tool_call_error_observation() -> str:
-    """The function-calling harness's reply to a captured turn with no tool call.
+    """The function-calling harness's reply to a turn with no tool call.
 
-    Only replay uses it. A LIVE generation with no usable call is never answered:
-    the reference bridge returns a 502 and mini retries the identical request, so
-    the failure costs its forward and leaves the transcript untouched.
+    Replay uses it for captured turns, and relay mode for live ones. Through the
+    base-model bridge a live generation with no usable call is never answered:
+    the bridge returns a 502 and mini retries the identical request, so the
+    failure costs its forward and leaves the transcript untouched.
     """
     return (
         "Tool call error:\n\n"
@@ -260,9 +288,61 @@ def tool_call_commands(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple
     return pairs
 
 
+def _default_commit_outcome_policy() -> StageOutcomePolicyConfig:
+    """Count Git rejection as zero; leave execution failures ungraded without retrying commits."""
+    shared = StageOutcomePolicyConfig()
+    return StageOutcomePolicyConfig(
+        classification={
+            "by_stage": {"verification": {"by_failure_kind": {GIT_WORKTREE_COMMIT_REJECTED: FailureClass.MODEL}}}
+        },
+        by_stage={
+            stage: StagePolicyConfig(
+                default_action=OutcomeAction.FAIL,
+                by_failure_kind=dict.fromkeys(rules.by_failure_kind, OutcomeAction.FAIL)
+                | {GIT_WORKTREE_COMMIT_REJECTED: OutcomeAction.COUNT_AS_ZERO},
+                by_status_code=dict.fromkeys(rules.by_status_code, OutcomeAction.FAIL),
+                by_failure_class=dict.fromkeys(rules.by_failure_class, OutcomeAction.FAIL),
+            )
+            for stage, rules in shared.by_stage.items()
+        },
+    )
+
+
 class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
     model_server: ModelServerRef
+    outcome_policy: StageOutcomePolicyConfig = Field(default_factory=_default_commit_outcome_policy)
+
+    @field_validator("outcome_policy", mode="before")
+    @classmethod
+    def retain_commit_policy_defaults(cls, value: object) -> object:
+        """Merge partial overrides over commit-specific action and classification defaults."""
+        defaults = _default_commit_outcome_policy()
+        merged = StageOutcomePolicyConfig.overlay(defaults, value)
+        if isinstance(merged, dict):
+            classification = merged.get("classification", {})
+            if isinstance(classification, FailureClassificationConfig):
+                classification = classification.model_dump(mode="json", exclude_unset=True)
+            if isinstance(classification, dict):
+                merged["classification"] = OmegaConf.to_container(
+                    OmegaConf.merge(defaults.classification.model_dump(mode="json"), classification)
+                )
+        return merged
+
+    @field_validator("outcome_policy")
+    @classmethod
+    def require_supported_commit_actions(cls, policy: StageOutcomePolicyConfig) -> StageOutcomePolicyConfig:
+        """Reject actions the commit boundary cannot execute, including retry."""
+        for rules in [policy.default_policy, *policy.by_stage.values()]:
+            actions = {
+                rules.default_action,
+                *rules.by_failure_kind.values(),
+                *rules.by_status_code.values(),
+                *rules.by_failure_class.values(),
+            }
+            if actions - {OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO}:
+                raise ValueError("Prefix pass@K commit policy supports only fail and count_as_zero")
+        return policy
 
     # Must match the wire the captured traces were shaped on (see the base-model
     # server). backticks: a fenced command in the assistant text, XML-ish
@@ -294,6 +374,21 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # the decisive turn plus a little room to recover from a format error.
     max_forwards: int = 3
     step_timeout: int = 60
+
+    # Where the candidate takes over. "target": at the decisive turn T, after
+    # replaying turns 1..T-1 (the base arms). "midpoint": part way from the first
+    # turn to T, after replaying only turns 1..floor(handover_fraction * (T-1)),
+    # so the candidate must find the decisive edit itself. A model that follows instructions needs
+    # no hand-off at the very turn that resolves the task. The turns the
+    # candidate now covers are added to its budget, so `max_forwards` keeps its
+    # meaning: the room left once it reaches turn T.
+    handover: Literal["target", "midpoint"] = "target"
+    # How far toward T the "midpoint" handover sits: 0.5 is halfway.
+    handover_fraction: float = Field(default=0.5, gt=0, lt=1)
+    # A fixed number of turns after the handover for every row, in place of the
+    # budget above. The post-trained arms use one per benchmark: the 90th
+    # percentile of the midpoint budget over that benchmark's rows.
+    forward_budget: Optional[int] = None
 
     # Gold check: replay 1..T INCLUSIVE and take no model turns, which must
     # reproduce the trajectory's resolving patch. Run this before trusting any
@@ -332,6 +427,19 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # resolving ("Could not resolve host", the capture's own error), while
     # localhost and the exec channel keep working.
     offline: bool = False
+
+    # Post-trained candidates. The reference sent base checkpoints through its
+    # base-model bridge (rendered transcript, steer, prefill), but relayed mini's
+    # own request to a post-trained model unchanged. Relay mode does the same:
+    # the tool schema rides in each function-calling request, and a reply with
+    # no usable tool call is answered with mini's tool-call error and kept in
+    # the transcript, as mini keeps it, instead of being resampled -- the
+    # bridge's 502-and-retry has no counterpart on the relay path. Pair it with
+    # a chat model server (see benchmarks/prefix_pass_k/post_trained_model.yaml).
+    relay: bool = False
+    # The tool schema relay mode sends on the function-calling wire: a JSON array
+    # of OpenAI tool definitions, as base_model's `tool_definitions_json`.
+    tool_definitions_json: Optional[str] = None
 
     debug: bool = False
 
@@ -538,23 +646,84 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         return git_state(result.stdout or "", base_commit)
 
     async def _commit_worktree(self, sandbox: AsyncSandbox) -> None:
-        """Commit whatever `git add -A` picks up -- it honours .gitignore, as the
-        working-tree extraction the decisive turns were located with did -- so a
-        committed-only collector scores the working tree."""
+        """Commit staged and untracked changes, preserving typed provider failures as causes."""
         try:
             result = await sandbox.exec(
                 "git add -A && git -c commit.gpgsign=false commit -q --no-verify --allow-empty "
                 "-m 'prefix pass@K: working tree'",
                 timeout_s=300,
             )
-        except Exception:
-            print("prefix_pass_k: worktree commit failed", format_exc(), file=sys.stderr)
-            return
-        if result.return_code != 0:
-            print(
-                f"prefix_pass_k: worktree commit exited {result.return_code}: {(result.stdout or '')[-500:]}",
-                file=sys.stderr,
+        except NgFailureEvent:
+            raise
+        except Exception as exc:
+            kind = PROVIDER_IO_TIMEOUT if isinstance(exc, TimeoutError) else PROVIDER_REQUEST_FAILED
+            if isinstance(exc, (ConnectionError, ClientConnectionError)):
+                kind = TRANSPORT_PEER_DROP
+            raise sandbox_failure(
+                operation="exec",
+                failure_kind=kind,
+                reason=f"worktree commit failed: {type(exc).__name__}: {exc}"[:500],
+                cause=exc,
+            ) from exc
+        if result.error_type is not None:
+            raise sandbox_failure(
+                operation="exec",
+                failure_kind=PROVIDER_IO_TIMEOUT if result.error_type == "timeout" else PROVIDER_REQUEST_FAILED,
+                reason=f"worktree commit failed (error={result.error_type}): {result.stderr or result.stdout or 'no details'}"[
+                    :500
+                ],
+                provider_status_reason=result.error_type,
             )
+        if result.return_code != 0:
+            raise NgFailureEvent(
+                boundary=FailureBoundary.AGENT,
+                failure_kind=GIT_WORKTREE_COMMIT_REJECTED,
+                failure_reason=f"worktree commit rejected (exit={result.return_code}): "
+                f"{result.stderr or result.stdout or 'no details'}"[:500],
+                operation="agent.git_worktree_commit",
+                stage="verification",
+            )
+
+    def _commit_failure_outcome(self, failure: NgFailureEvent, stats: Dict[str, Any]) -> OutcomeDecision:
+        """Select and persist the commit decision without replacing the originating failure evidence."""
+        stage = failure.stage or "verification"
+        decision = choose_stage_outcome(
+            failure_kind=failure.failure_kind,
+            http_status=failure.http_status,
+            stage=stage,
+            config=self.config.outcome_policy,
+        )
+        observed = failure
+        if failure.operation != "agent.git_worktree_commit" or failure.boundary != FailureBoundary.AGENT:
+            observed = agent_route_failure(failure, operation="agent.git_worktree_commit", stage=stage)
+            observed.__cause__ = failure
+        observe_failure(observed)
+        stats.update(
+            failure_outcome_action=decision.action,
+            failure_outcome_attribution=decision.attribution,
+            failure_kind=failure.failure_kind,
+            failure_reason=failure.failure_reason,
+            **FailureReportRow.fields(failure_report_for(observed)),
+        )
+        if failure.failure_kind != GIT_WORKTREE_COMMIT_REJECTED:
+            stats["exec_errors"] = 1
+        return decision
+
+    async def _prepare_worktree(
+        self, sandbox: AsyncSandbox, initial_head: Optional[str], stats: Dict[str, Any]
+    ) -> OutcomeDecision | None:
+        """Capture the candidate patch and stop grading-side Git mutations after a failed commit."""
+        if self.config.record_git_state:
+            stats.update(await self._git_state(sandbox, initial_head))
+        stats["worktree_patch"] = await self._worktree_patch(sandbox, initial_head)
+        if self.config.commit_worktree:
+            try:
+                await self._commit_worktree(sandbox)
+            except NgFailureEvent as exc:
+                return self._commit_failure_outcome(exc, stats)
+        if self.config.uncommit_worktree:
+            await self._uncommit_worktree(sandbox, initial_head)
+        return None
 
     async def _worktree_patch(self, sandbox: AsyncSandbox, base: Optional[str]) -> Optional[str]:
         """Everything the rollout changed since `base` -- commits, staged and
@@ -619,6 +788,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         """One model turn over chat completions. Returns (assistant message, finish_reason),
         or (None, "context_overflow") when the transcript no longer fits the model."""
         params: Dict[str, Any] = {"model": body.model or self.config.model_server.name, "messages": messages}
+        if self.config.relay and self.config.tool_definitions_json:
+            params["tools"] = json.loads(self.config.tool_definitions_json)
         if body.temperature is not None:
             params["temperature"] = body.temperature
         if body.top_p is not None:
@@ -647,8 +818,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         request: Request,
         messages: List[Dict[str, Any]],
         body: NeMoGymResponseCreateParamsNonStreaming,
-    ) -> tuple[str, Any]:
-        """One model turn. Returns (assistant text, usage)."""
+    ) -> tuple[Optional[str], bool]:
+        """One model turn. Returns (assistant text, whether the generation was cut off at max_output_tokens),
+        or (None, False) when the transcript no longer fits the model."""
         params = body.model_copy(update={"input": messages})
         model_response = await self.server_client.post(
             server_name=self.config.model_server.name,
@@ -656,15 +828,28 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             json=params,
             cookies=request.cookies,
         )
-        await raise_for_status(model_response)
+        try:
+            await raise_for_status(model_response)
+        except ClientResponseError as error:
+            content = getattr(error, "response_content", None) or b""
+            if CONTEXT_OVERFLOW.search(content.decode(errors="replace")):
+                return None, False
+            raise
         parsed = NeMoGymResponse.model_validate(await get_response_json(model_response))
         text = ""
         for item in parsed.output or []:
             dumped = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            if dumped.get("type", "message") != "message":
+                # A reasoning model's thinking arrives as its own item; the
+                # harness reads only the reply.
+                continue
             for part in dumped.get("content") or []:
                 if isinstance(part, dict) and part.get("text"):
                     text += part["text"]
-        return text, parsed.usage
+        # A Responses reply carries no finish_reason; the model server reports a cut-off
+        # generation as an incomplete response instead.
+        details = parsed.incomplete_details
+        return text, details is not None and details.reason == "max_output_tokens"
 
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
@@ -702,15 +887,25 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             # Commands the sandbox failed to run at all; the first one aborts the attempt.
             "exec_errors": 0,
         }
+        prefix = spec.get("prefix") or []
+        # The gold check replays the whole prefix whatever the handover: it vouches
+        # for the row, not the arm.
+        midpoint = self.config.handover == "midpoint" and not self.config.replay_through_target
+        # The epsilon keeps float error from flooring an exact product one turn short.
+        n_replayed = math.floor(len(prefix) * self.config.handover_fraction + 1e-9) if midpoint else len(prefix)
+        budget = self.config.max_forwards + len(prefix) - n_replayed
+        if self.config.forward_budget is not None and not self.config.replay_through_target:
+            budget = self.config.forward_budget
+        stats.update({"handover": self.config.handover, "handover_turn": n_replayed + 1, "forward_budget": budget})
 
         try:
-            await self._replay_prefix(sandbox, messages, spec.get("prefix") or [], stats)
+            await self._replay_prefix(sandbox, messages, prefix[:n_replayed], stats)
 
             if self.config.replay_through_target:
                 # Gold check: play the captured decisive turn instead of generating.
                 stats["submitted"] = await self._replay_step(sandbox, messages, spec.get("target") or {})
             elif self.config.wire == "function_calling":
-                for _ in range(self.config.max_forwards):
+                for _ in range(budget):
                     message, finish_reason = await self._generate_chat(request, messages, body)
                     stats["forwards"] += 1
                     stats["candidate_turns"].append(
@@ -733,14 +928,20 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                     tool_calls = message.get("tool_calls")
                     commands = tool_call_commands(tool_calls)
                     if not commands:
-                        # Resample from the SAME transcript: the reference bridge
-                        # answers an unparseable generation with a 502 and mini
-                        # retries the identical request, so the failure costs its
-                        # forward and the model never sees it.
+                        # Bridge: resample from the SAME transcript -- the reference
+                        # bridge answers an unparseable generation with a 502 and
+                        # mini retries the identical request, so the failure costs
+                        # its forward and the model never sees it. Relay: mini keeps
+                        # the reply and answers it with its tool-call error.
                         stats["unparsed_forwards"] += 1
                         stats["truncated_forwards"] += finish_reason == "length"
+                        if self.config.relay:
+                            reply = THINK_BLOCK.sub("", message.get("content") or "", count=1)
+                            messages.append({"role": "assistant", "content": reply})
+                            messages.append({"role": "user", "content": tool_call_error_observation()})
                         continue
-                    messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+                    content = THINK_BLOCK.sub("", message.get("content") or "", count=1) if self.config.relay else None
+                    messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
                     for call_id, command in commands:
                         observation, submitted = await self._exec(sandbox, command)
                         messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
@@ -752,14 +953,21 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                     if stats["submitted"]:
                         break
             else:
-                for _ in range(self.config.max_forwards):
-                    text, _usage = await self._generate(request, messages, body)
+                for _ in range(budget):
+                    text, truncated = await self._generate(request, messages, body)
                     stats["forwards"] += 1
+                    if text is None:
+                        # As on the function-calling wire: the rollout ends on its current
+                        # state, which is still graded.
+                        stats["candidate_turns"].append({"context_overflow": True})
+                        stats["context_overflow"] = True
+                        break
                     stats["candidate_turns"].append({"content": text})
                     messages.append({"role": "assistant", "content": text})
                     action = parse_action(text)
                     if action is None:
                         stats["unparsed_forwards"] += 1
+                        stats["truncated_forwards"] += truncated
                         n_actions = len(ACTION_FENCE.findall(text or ""))
                         messages.append({"role": "user", "content": format_error_observation(n_actions)})
                         continue
@@ -857,18 +1065,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
 
             stats = self._session_id_to_stats.setdefault(session_key, {})
             aborted = stats.get("exec_errors", 0) > 0
+            commit_decision = None
             if not aborted:
-                # Skipped on an aborted attempt: its sandbox just failed to run a command.
-                if self.config.record_git_state:
-                    stats.update(await self._git_state(sandbox, initial_head))
-                # The full change set, before any grading-side git steps: re-grading the
-                # rollout later, under a different collector, needs neither model nor sandbox.
-                stats["worktree_patch"] = await self._worktree_patch(sandbox, initial_head)
-                if self.config.commit_worktree:
-                    await self._commit_worktree(sandbox)
-                if self.config.uncommit_worktree:
-                    # After record_git_state, so the diagnostic still shows what the model did.
-                    await self._uncommit_worktree(sandbox, initial_head)
+                commit_decision = await self._prepare_worktree(sandbox, initial_head, stats)
 
             verify_request = PrefixPassKVerifyRequest.model_validate(body.model_dump() | {"response": response})
             try:
@@ -882,17 +1081,23 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 await raise_for_status(verify_response)
                 verify_json = await get_response_json(verify_response)
             except Exception:
-                if not aborted:
+                if not (aborted or commit_decision is not None):
                     raise
                 print("prefix_pass_k: verify failed on an aborted attempt", format_exc(), file=sys.stderr)
                 verify_json = verify_request.model_dump()
 
             stats = self._session_id_to_stats.pop(session_key, {})
-            if aborted:
+            if commit_decision is not None:
+                verify_json = verify_json | {
+                    "reward": 0.0,
+                    "mask_sample": commit_decision.action == OutcomeAction.FAIL,
+                }
+            elif aborted:
                 # The infrastructure failed, not the candidate: whatever the verifier saw is
                 # not a measurement of it, so the sample is masked out of pass@k.
                 verify_json = verify_json | {"reward": 0.0, "mask_sample": True}
-            return PrefixPassKVerifyResponse.model_validate(verify_json | stats)
+            result = FailureReportRow.merged_into(verify_json | stats, FailureReportRow.report(verify_json))
+            return PrefixPassKVerifyResponse.model_validate(result)
         finally:
             # Whatever ended the attempt -- a model or verifier error, a cancelled
             # rollout -- the session is forgotten and its sandbox stopped.

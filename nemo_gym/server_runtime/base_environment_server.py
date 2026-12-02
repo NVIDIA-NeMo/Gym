@@ -10,7 +10,7 @@ import re
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Optional, TypeVar
 
@@ -40,6 +40,9 @@ from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, Failu
 from nemo_gym.core.failure_transport import reply_failure_report, report_for_current_request
 from nemo_gym.core.model_call_sampling import MODEL_SAMPLING_NULL, encode_model_sampling
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox.providers.base import SandboxSpec
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -57,6 +60,7 @@ from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsE
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
+    END_ACTIVATION_HEADER,
     TOOL_CALL_ID_HEADER,
     TOOL_ERROR_HEADER,
     DirectHTTPToolAccess,
@@ -424,7 +428,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                                 request.episode_id,
                                 request.task.model_dump(mode="json"),
                                 deadline,
-                                restart=self.checkpoint_mode == "restart_only",
+                                restart=self.checkpoint_mode_in_effect() == "restart_only",
                             )
                             begun = True
                         response = await self.run(request, cleanup)
@@ -505,7 +509,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         settings = checkpoint_settings(getattr(self.server_client, "global_config_dict", None))
         if settings is None:
             return
-        self._checkpoint = EnvironmentParticipant(mode=self.checkpoint_mode)
+        mode = self.checkpoint_mode_in_effect()
+        if mode not in _ENVIRONMENT_CHECKPOINT_MODES:
+            raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
+        self._checkpoint = EnvironmentParticipant(mode=mode)
         install_server_participant(
             app,
             self._checkpoint,
@@ -567,6 +574,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         for episode_id in sorted(unconfirmed, key=lambda episode_id: episode_id.capture_key):
             LOGGER.error(f"Episode cleanup unconfirmed at shutdown: episode_id={episode_id.capture_key}")
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        """How this instance's episodes take part in checkpoints; the class's ``checkpoint_mode`` unless an override
+        knows better, such as a protocol whose configuration runs steps between which it records no boundary."""
+        return self.checkpoint_mode
 
     @abstractmethod
     async def run(self, request: EpisodeRequestT, cleanup: CleanupContext) -> EpisodeResponseT:
@@ -705,6 +717,14 @@ class BaseEnvironmentServerWithToolsConfig(BaseEnvironmentServerConfig):
         ),
     )
 
+    sandbox_provider: str | dict[str, Any] = Field(
+        description=(
+            "Where the episodes' data plane runs: a sandbox provider block name, such as `sandbox`, or an inline "
+            "mapping like `{docker: {}}`. `local` runs it as host subprocesses, with no isolation, and the server "
+            "logs a warning at startup."
+        )
+    )
+
     @field_validator("tool_transports")
     @classmethod
     def validate_unique_transports(cls, transports: list[ToolTransport]) -> list[ToolTransport]:
@@ -745,6 +765,7 @@ class _ToolOutcome:
     status: int
     output: JsonValue
     is_error: bool
+    ends_activation: bool = False
 
 
 class _EpisodeTokensOpenOnlyTools:
@@ -775,8 +796,11 @@ class _EpisodeTokensOpenOnlyTools:
 class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, EpisodeResponseT]):
     """An Environment Server that serves each episode's tools itself, so it needs no Resources Server.
 
-    Other Environment Servers grant the agent a Resources Server's tools; this one owns the tools, their state and
-    verification.
+    Each episode has a control plane and a data plane. The control plane is this server: it decides which operation
+    a tool call runs and with which limits, records the call and answers. The data plane is the episode's sandbox:
+    it holds the episode's world, such as a database, and runs every operation on it, the grader's included. The
+    control plane never runs such an operation in its own process; it starts the sandbox with
+    ``start_episode_sandbox`` and sends the operation there. ``sandbox_provider`` says where the data plane runs.
 
     ``run`` holds the episode's state, and ``serve_tools`` grants the agent the episode's tools until the episode
     ends, over each transport in ``tool_transports``. Every call carries the episode token in the
@@ -831,6 +855,13 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
         self._open_episodes = {}
 
     def setup_webserver(self) -> FastAPI:
+        global_config = getattr(self.server_client, "global_config_dict", None)
+        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
+        if "local" in provider_config:
+            LOGGER.warning(
+                f"{self.config.name}: sandbox_provider is local, so the data plane runs as host subprocesses with no "
+                "isolation. Use a container provider, such as docker."
+            )
         app = super().setup_webserver()
         if "mcp" in self.config.tool_transports:
             self._mount_mcp_endpoint(app)
@@ -877,6 +908,56 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
 
     def use_session_owners(self, owners: SessionOwners) -> None:
         self._session_owners = owners
+
+    async def start_episode_sandbox(
+        self,
+        request: EpisodeRequestT,
+        cleanup: CleanupContext,
+        spec: SandboxSpec,
+        setup: Callable[[AsyncSandbox], Awaitable[None]],
+        *,
+        name: str = "sandbox",
+    ) -> AsyncSandbox:
+        """Start a sandbox for this episode's data plane, run ``setup`` in it, and stop it with the episode.
+
+        The stop is registered in ``cleanup`` before the sandbox starts, so the episode's cleanup, or the shutdown
+        sweep, also stops a sandbox whose start or first stop failed. ``spec.ttl_s`` is required: the provider
+        reclaims a sandbox that a crashed server never stopped. Some providers ignore it: Docker when the spec sets
+        an ``entrypoint``, Apptainer, Enroot and ``local``. With them, a crashed server leaves its sandboxes running
+        until they are removed by hand. The spec's metadata goes over the provider's defaults, and the server's name
+        and the episode's rollout label the sandbox. A ``setup`` that fails stops the sandbox, within the cleanup
+        timeout, before its error propagates. Call it again for a second sandbox or a fresh one.
+        """
+        if spec.ttl_s is None:
+            raise ValueError(
+                f"{self.config.name}: an episode sandbox needs ttl_s, so the provider reclaims it if the server dies"
+            )
+        global_config = getattr(self.server_client, "global_config_dict", None)
+        spec = replace(
+            spec,
+            metadata=resolve_provider_metadata(self.config.sandbox_provider, global_config)
+            | spec.metadata
+            | {
+                "nemo_gym_environment": self.config.name[:63],
+                "rollout_id": request.episode_id.capture_key[:63],
+            },
+        )
+        sandbox = AsyncSandbox(resolve_provider_config(self.config.sandbox_provider, global_config))
+        stop = cleanup.register_cleanup(name, sandbox.stop)
+        await sandbox.start(spec)
+        try:
+            await setup(sandbox)
+        except BaseException:
+            try:
+                # Through the handle: the cleanup timeout bounds it, and the episode's cleanup does not stop it again.
+                await stop.close()
+            except Exception:
+                LOGGER.exception(
+                    f"Could not stop the {name} whose setup failed: episode_id={request.episode_id.capture_key}; "
+                    "the episode's cleanup tries again"
+                )
+            raise
+        return sandbox
 
     async def serve_tools(
         self, request: EpisodeRequestT, toolset: EpisodeToolset, cleanup: CleanupContext
@@ -956,11 +1037,12 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
         except ValueError:
             arguments = None
         outcome = await self._run_tool(episode, tool_name, arguments, request.headers.get(TOOL_CALL_ID_HEADER) or None)
-        return JSONResponse(
-            status_code=outcome.status,
-            content=outcome.output,
-            headers={TOOL_ERROR_HEADER: "true"} if outcome.is_error else None,
-        )
+        headers = {}
+        if outcome.is_error:
+            headers[TOOL_ERROR_HEADER] = "true"
+        if outcome.ends_activation:
+            headers[END_ACTIVATION_HEADER] = "true"
+        return JSONResponse(status_code=outcome.status, content=outcome.output, headers=headers or None)
 
     def _mount_mcp_endpoint(self, app: FastAPI) -> None:
         # Imported here, so the MCP SDK loads only in a server that grants MCP.
@@ -1031,7 +1113,7 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
     ) -> _ToolOutcome:
         """Run one call, under the episode's rollout, and record it, including a call to a tool it does not have."""
         started = perf_counter()
-        status, is_error = 200, False
+        status, is_error, ends_activation = 200, False, False
 
         def record(output: JsonValue) -> None:
             episode.calls.append(
@@ -1065,7 +1147,7 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
                         status, is_error = 504, True
                         output = {"detail": f"Tool {name!r} did not finish within {timeout} seconds"}
                     else:
-                        output, is_error = result.output, result.is_error
+                        output, is_error, ends_activation = result.output, result.is_error, result.ends_activation
         except ToolArgumentsError as error:
             status, is_error, output = 422, True, {"detail": str(error)}
         except asyncio.CancelledError:
@@ -1078,10 +1160,10 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
             if is_handled_episode_failure(error) and episode.failure is None:
                 episode.failure = error
         if not _is_json(output):
-            status, is_error = 500, True
+            status, is_error, ends_activation = 500, True, False
             output = {"detail": f"Tool {name!r} returned a value that is not JSON, such as NaN or Infinity"}
         record(output)
-        return _ToolOutcome(status=status, output=output, is_error=is_error)
+        return _ToolOutcome(status=status, output=output, is_error=is_error, ends_activation=ends_activation)
 
 
 def _is_json(value: JsonValue) -> bool:

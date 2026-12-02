@@ -25,6 +25,7 @@
 # Protected paths: only people own these. The automation bot (@svcnvidia-nemo-ci)
 # is never listed here, so its approval can never satisfy them.
 .github/ @nvidia-nemo/automation
+.gitlab/ @nvidia-nemo/automation
 docker/ @nvidia-nemo/automation
 /pyproject.toml @nvidia-nemo/automation
 /uv.lock @nvidia-nemo/automation
