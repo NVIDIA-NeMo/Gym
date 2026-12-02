@@ -34,13 +34,14 @@ With `retry`, the environment retries the same answer up to `verifier_retries` a
 when the resources server declares verification replayable at session seed. Otherwise it sends the allowance in the
 `X-NG-Verifier-Timeout-Retries` request header. A verifier that can safely retry inside one call may spend that
 allowance on the same answer. Zero requests no internal timeout retries. On a replayable HTTP call the header
-is always zero, so both boundaries cannot spend the same budget. If verification still times out or the verifier
-does not support a same-answer retry, a retryable failure requests a fresh rollout. Collection uses its existing rollout attempt budget. An exhausted timeout gets
-one unhealthy verdict. Each firing remains visible even when a later attempt succeeds.
+is always zero, so both boundaries cannot spend the same budget. If verification still times out, the environment returns a retryable episode failure.
+Collection can then start a fresh rollout within its own attempt budget. If a managed run exhausts that budget
+on the verifier timeout, the rollout health check records one unhealthy verdict. A timeout followed by a
+successful retry still contributes an occurrence to `observed_events`.
 
 Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment uses this policy for its own timer and for unresolved timeouts returned by the resources server.
 A resources server that already chose `count_as_zero` or `fail` owns that outcome and its attribution.
-Collection retains each verifier invocation across retries.
+The environment retains the verifier invocation records it receives across retries.
 
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
 

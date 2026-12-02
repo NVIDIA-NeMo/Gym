@@ -28,24 +28,22 @@ declared CPU and memory for each sandbox while preserving its storage request. T
 `task_memory_multiplier` resources-server settings can override that scaling; explicit `sandbox_config.resources`
 values take final precedence.
 
-A verifier attempt that produces no verdict (no `reward.json`, or a verifier sandbox that could not be created or
-run) is run again on a fresh sandbox with the same collected patch, at most `inconclusive_verification_retries`
-(default 2) more times; the response records `verification_attempts` and the reason of each inconclusive attempt. A
-malformed verdict, a provider timeout and a conclusive result are not run again, and a patch that breaks the test
-script stays an inconclusive, masked result after the bound as before.
+DeepSWE returns the grade its verifier produced, including a valid zero. If GNU `timeout` stops the tests on
+the model's patch before the verifier writes `reward.json`, DeepSWE reports `verifier_timeout` at the
+`verification` stage and records the task's limit in `verifier_timeout_s`. A direct `/verify` call with the
+default retry allowance returns this timeout ungraded (`evaluation_completed=false`, `mask_sample=true`).
 
-When GNU `timeout` stops tests on the model's patch, DeepSWE reports `verifier_timeout` at the
-`verification` stage. The event records the task's configured limit (`verifier.timeout_sec`).
+In a single-agent-turn episode, the environment's verification policy decides what happens next. With the
+default `retry`, it lets DeepSWE test the same patch in a fresh sandbox inside `/verify`. Two limits apply:
+`verifier_retries` on the environment bounds additional attempts after a confirmed timeout, and
+`inconclusive_verification_retries` on DeepSWE (default two) caps all additional sandbox attempts in the call.
+If a timeout is still unresolved, collection can retry the rollout. With `count_as_zero` or `fail`, the
+environment settles the first confirmed timeout. Provider-only timeouts and golden-patch deadlines remain
+inconclusive.
 
-In a single-agent-turn episode, the environment's verification policy decides what happens on timeout.
-With the default `retry`, DeepSWE can test the same captured patch in a fresh sandbox inside `/verify`.
-The environment's `verifier_retries` limits the additional timeout attempts and the existing
-`inconclusive_verification_retries` bounds all additional sandbox attempts in that call. If the limit is
-reached, DeepSWE returns the selected failure ungraded and collection can retry the rollout. With
-`count_as_zero` or `fail`, the environment settles the first timeout. Each occurrence remains observable.
-
-A direct `/verify` call returns the verifier’s grade, including a valid zero. A confirmed timeout before a verdict
-leaves the sample masked and ungraded (`evaluation_completed=false`). Provider-only timeouts and golden-patch deadlines remain inconclusive.
+DeepSWE also uses fresh sandboxes for other inconclusive attempts, such as a sandbox allocation failure or
+a missing `reward.json`, when its verification policy allows a retry. The response records the number of
+attempts in `verification_attempts` and the reasons for retries in `inconclusive_attempts`.
 
 ## Oracle checkpoint
 

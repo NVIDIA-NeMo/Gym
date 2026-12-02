@@ -1124,7 +1124,7 @@ def run_health_checks(
     _mark_duplicate_identities(digests, lines, ignored)
     keys = [(line.source_index, d.task_index, d.rollout_index) for d, line in zip(digests, lines, strict=True)]
     landed = set(keys)
-    scored = {key for key, digest in zip(keys, digests, strict=True) if digest.scored}
+    scored = landed - {key for key, digest in zip(keys, digests, strict=True) if not digest.scored}
     timings = [digest.timing for digest in digests if digest.timing is not None]
     summary = _reduce(digests, ignored)
     run = summary["run"]

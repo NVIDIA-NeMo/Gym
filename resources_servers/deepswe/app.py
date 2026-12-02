@@ -242,7 +242,7 @@ class VerifierResult(BaseModel):
     apply_failed: bool = False
     verifier_exit_code: int | None = None
     verifier_error: str | None = None
-    # The test command's limit in seconds when the tests did not finish within it on the model's patch (scored 0).
+    # Set only when the model patch reaches the in-sandbox test limit without a verdict.
     verifier_timeout_s: float | None = None
     test_output: str | None = None
     f2p_total: int = 0

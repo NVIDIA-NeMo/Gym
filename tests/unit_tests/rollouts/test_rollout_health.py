@@ -1106,6 +1106,23 @@ def test_duplicate_rollout_identity_counts_once_at_task_scope(tmp_path: Path) ->
     assert ignored.summary["tasks"]["7"]["repeats"] == 1
 
 
+@pytest.mark.parametrize(
+    "masks,expected_scored",
+    [((False, True), 0), ((True, False), 0), ((False, False), 1)],
+)
+def test_duplicate_rollout_counts_as_scored_only_if_all_records_are_scored(
+    tmp_path: Path, masks: tuple[bool, bool], expected_scored: int
+) -> None:
+    rows = [(_record(0, 0) | {"reward": 0.0, "mask_sample": mask}, [_call()]) for mask in masks]
+    rollout_path = _write_fixture(tmp_path, rows)
+    _inventory(tmp_path, 1)
+
+    artifacts = run_health_checks(rollout_path, workers=1).summary["run"]["artifacts"]
+
+    assert artifacts["completed"] == 1
+    assert artifacts["scored"] == expected_scored
+
+
 def test_duplicate_rollout_identity_is_scoped_to_stage(tmp_path: Path) -> None:
     stage_0 = {**_record(7, 0, usage={"input_tokens": 3, "output_tokens": 2}), "stage_index": 0}
     stage_1 = {**deepcopy(stage_0), "stage_index": 1}
