@@ -61,11 +61,13 @@ When `spec.image` is unset, the gateway's configured default image is used
 | `provider_options.policy` | OpenShell `SandboxPolicy` as a mapping or a policy YAML path; unset falls back to the policy baked into the sandbox image |
 | `provider_options.template_resources` | free-form driver resource passthrough (`SandboxTemplate.resources` Struct); which keys are honored is up to the gateway's compute driver |
 | `provider_options.driver_config` | free-form driver config passthrough (`SandboxTemplate.driver_config` Struct) |
+| `provider_options.privileged` | `true` asks the gateway to run the sandbox workload as root (`SandboxSpec.privileged`, the CLI's `--privileged`); needs a gateway and compute driver that support privileged mode, and a gateway without it ignores the request, so commands still run as the default user |
 
 Unknown `provider_options` keys raise `ValueError`; wrong-typed values raise `TypeError`.
 
 - `exec(user=...)` is ignored with a warning: the OpenShell exec API has no user field, so
-  commands run as the sandbox's default user (non-root in the default sandbox image).
+  commands run as the sandbox's default user (non-root in the default sandbox image). To run
+  every command as root, create the sandbox with `provider_options.privileged: true`.
 - The SDK has no file-transfer API. `upload_file` streams bytes through exec stdin
   (`mkdir -p && cat > target`, then `cat >>` appends), chunked at `exec.upload_chunk_bytes`
   (512 KiB default) because each chunk is one gRPC message that must stay under the gateway's

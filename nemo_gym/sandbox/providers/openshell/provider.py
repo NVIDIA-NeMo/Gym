@@ -68,6 +68,9 @@ SANDBOX_LABEL = "nemo-gym.sandbox"
 READY_PROBE_COMMAND = "printf openshell-sandbox-ready"
 READY_PROBE_EXPECTED = "openshell-sandbox-ready"
 SANDBOX_RUNTIME_RETURN_CODE = 125
+# `SandboxSpec.privileged = true` in protobuf wire form (field 16, varint). The pinned SDK's generated
+# messages do not declare the field, and a gateway that does not know it ignores it.
+_PRIVILEGED_WIRE = b"\x80\x01\x01"
 # Each upload chunk travels as one ExecSandboxRequest.stdin proto field, so chunks (plus the
 # rest of the request message) must stay under the gateway's gRPC max message decode size --
 # observed at 1 MiB on current gateway builds. 512 KiB leaves comfortable headroom.
@@ -343,6 +346,7 @@ class OpenShellProviderOptions:
     policy: Any | None = None
     template_resources: dict[str, Any] = field(default_factory=dict)
     driver_config: dict[str, Any] = field(default_factory=dict)
+    privileged: bool = False
 
     @classmethod
     def from_mapping(cls, options: Mapping[str, Any]) -> "OpenShellProviderOptions":
@@ -370,11 +374,15 @@ class OpenShellProviderOptions:
         driver_config = options.get("driver_config") or {}
         if not isinstance(driver_config, Mapping):
             raise TypeError(f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}")
+        privileged = options.get("privileged", False)
+        if not isinstance(privileged, bool):
+            raise TypeError(f"provider_options['privileged'] must be a bool, got {type(privileged).__name__}")
         return cls(
             providers=[str(p) for p in providers],
             policy=policy,
             template_resources=dict(template_resources),
             driver_config=dict(driver_config),
+            privileged=privileged,
         )
 
 
@@ -675,7 +683,10 @@ class OpenShellProvider:
                 "limits through SandboxTemplate.resources — pass provider_options.template_resources instead.",
                 ", ".join(ignored),
             )
-        return openshell_pb2.SandboxSpec(**kwargs)
+        pb_spec = openshell_pb2.SandboxSpec(**kwargs)
+        if options.privileged:
+            pb_spec.MergeFromString(_PRIVILEGED_WIRE)
+        return pb_spec
 
     async def _create_sandbox_with_retries(self, pb_spec: Any, name: str, labels: dict[str, str]) -> Any:
         """Issue CreateSandbox, retrying transient gRPC failures with the same name.
@@ -710,9 +721,9 @@ class OpenShellProvider:
         ``spec.ttl_s`` is not enforced (OpenShell sandboxes live until deleted) and only logs a
         warning. ``spec.entrypoint`` is unsupported: the OpenShell supervisor owns the sandbox
         entrypoint. ``spec.provider_options`` accepts ``providers`` (OpenShell credential-provider
-        names), ``policy`` (a SandboxPolicy mapping or YAML path), and ``template_resources`` /
-        ``driver_config`` (free-form driver passthrough Structs). A half-created sandbox is
-        deleted on any failure.
+        names), ``policy`` (a SandboxPolicy mapping or YAML path), ``template_resources`` /
+        ``driver_config`` (free-form driver passthrough Structs), and ``privileged`` (run the
+        workload as root). A half-created sandbox is deleted on any failure.
         """
         if spec.entrypoint:
             raise OpenShellCreateError(
