@@ -127,6 +127,23 @@ def test_eval_sh_accepts_exactly_the_known_versions():
     assert rejecting == "*"
 
 
+def test_eval_sh_drops_the_verifier_sandbox_and_its_episode_cap_for_spark_and_postgres():
+    # Spark and PostgreSQL grade on their engines in the Resources Server, so the pairing must start no verifier sandbox
+    # and drop the cap that bounds those sandboxes. Read, not run, like the version check above.
+    script = (BENCHMARK_DIR / "eval.sh").read_text()
+    (branch,) = re.findall(r'^if \[\[ "\$\{DIALECT\}" == "sqlite" \]\]; then\n(.*?)\n^fi$', script, re.S | re.M)
+    sqlite_args, other_args = branch.split("\nelse\n")
+    (server,) = re.findall(r'^\s*ENVIRONMENT_SERVER="([^"]+)"$', other_args, re.M)
+    dropped = re.findall(r'^\s*"\+\+\$\{ENVIRONMENT_SERVER\}\.([a-z_]+)=null"$', other_args, re.M)
+    assert sorted(dropped) == ["max_concurrent_episodes", "queue_timeout_seconds", "verifier_sandbox"]
+    # The path names a server of the composed config that sets these keys, so the overrides replace them instead of
+    # adding keys that nothing reads.
+    environment = OmegaConf.select(_gym_config(), server)
+    assert environment is not None and all(environment.get(key) is not None for key in dropped)
+    # The SQLite dialect keeps them and gets the sandbox provider config instead.
+    assert sqlite_args.strip() == 'SANDBOX_ARGS=(--config "${SANDBOX_CONFIG}")'
+
+
 @pytest.mark.parametrize(
     "prepare_script_args",
     [
