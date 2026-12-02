@@ -2644,36 +2644,76 @@ class TestGuardReverifyMode:
 
         assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
 
-    async def test_config_without_agent_routes_checks_every_resources_server(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """Rows route by their stamps to any resources server, not only the ones an environment server pairs."""
-        captured: list[dict] = []
-        mock_client = MagicMock()
-        mock_client.global_config_dict = {
-            "rs_paired": {"resources_servers": {"impl_paired": {}}},
-            "rs_stamped_only": {"resources_servers": {"impl_stamped": {}}},
-            "agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
-            "episode_server": {
+    @staticmethod
+    def _shared_agent_config() -> dict:
+        """One agent paired only with a stateless verifier, another paired with it and with an unsupported one."""
+
+        def pair(agent: str, resources_server: str) -> dict:
+            return {
                 "environment_servers": {
                     "single_agent_turn": {
-                        "resources_server": {"name": "rs_paired"},
-                        "agent_server": {"name": "agent"},
+                        "agent_server": {"type": "responses_api_agents", "name": agent},
+                        "resources_server": {"type": "resources_servers", "name": resources_server},
                     }
                 }
-            },
+            }
+
+        return {
+            "safe": {"resources_servers": {"impl_safe": {}}},
+            "stateful": {"resources_servers": {"impl_stateful": {}}},
+            "unique_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "shared_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "unique_episode": pair("unique_agent", "safe"),
+            "shared_safe_episode": pair("shared_agent", "safe"),
+            "shared_stateful_episode": pair("shared_agent", "stateful"),
         }
+
+    def _patch_modes(self, monkeypatch: pytest.MonkeyPatch, config: dict, modes: dict[str, ReverifyMode]) -> list:
+        queried: list[str] = []
+        mock_client = MagicMock()
+        mock_client.global_config_dict = config
+
+        async def fake_get(**kwargs: object) -> str:
+            queried.append(kwargs["server_name"])
+            return kwargs["server_name"]
+
+        async def mode_of(rs_name: str) -> ReverifyMode:
+            return modes[rs_name]
+
+        mock_client.get = fake_get
         monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", mode_of)
+        return queried
 
-        async def capture_check(_client: object, agent_to_rs: dict) -> list:
-            captured.append(dict(agent_to_rs))
-            return []
+    async def test_verifier_reachable_only_by_a_stamp_is_checked(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A row stamped with an environment server reaches a verifier the agent map leaves out; it is checked."""
+        config = self._shared_agent_config()
+        mapping = _build_agent_to_resources_server_mapping(config)
+        assert mapping == {"unique_agent": "safe"}
+        stamped = {ENVIRONMENT_SERVER_STAMP_KEY_NAME: "shared_stateful_episode"}
+        assert _rs_for_row(stamped, mapping, config) == "stateful"
+        assert _rs_for_row({ENVIRONMENT_SERVER_STAMP_KEY_NAME: "unique_episode"}, mapping, config) == "safe"
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({AGENT_REF_KEY_NAME: {"name": "shared_agent"}}, mapping, config)
 
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._check_reverify_mode", capture_check)
+        modes = {"safe": ReverifyMode.STATELESS, "stateful": ReverifyMode.UNSUPPORTED}
+        queried = self._patch_modes(monkeypatch, config, modes)
+        with pytest.raises(ConfigError, match="stateful"):
+            await _guard_reverify_mode(self._make_config(tmp_path, force=False))
+        assert sorted(queried) == ["safe", "stateful"]
 
-        await _guard_reverify_mode(self._make_config(tmp_path))
+        warning = await _guard_reverify_mode(self._make_config(tmp_path, force=True))
+        assert warning is not None and "stateful" in warning and "unsafe_" in warning
 
-        assert set(captured[0].values()) == {"rs_paired", "rs_stamped_only"}
+    async def test_stateless_verifiers_reachable_by_stamps_pass(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"safe": ReverifyMode.STATELESS, "stateful": ReverifyMode.STATELESS}
+        self._patch_modes(monkeypatch, self._shared_agent_config(), modes)
+        assert await _guard_reverify_mode(self._make_config(tmp_path, force=False)) is None
 
 
 class TestRolloutReverificationRunFromConfig:
