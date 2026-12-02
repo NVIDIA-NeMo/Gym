@@ -127,6 +127,7 @@ hermes_agent:
 | `sandbox_config` | `{}` | `SandboxSpec` fields used with `sandbox_provider`; ignored when Resources supplies a sandbox |
 | `network_access` | `inherit` | egress of an agent-owned sandbox: `inherit` (the provider's network), `model_only` (only the Model Server's host), or `model_and_tools` (also each MCP grant's host). OpenSandbox only; a session that borrows a sandbox rejects any other value than `inherit`. The Agent Server builds Hermes's runtime and uploads it, so a restricted sandbox needs no network for setup (see below). A borrowed sandbox relies on its owner's network policy. Under `model_only` a required MCP grant is refused at seed with a 422, since the policy would block its host; under `model_and_tools` a grant at an address the sandbox cannot reach, such as loopback, refuses the seed. A model URL the sandbox cannot reach (such as loopback without `use_absolute_ip`) also refuses the seed with a 422. The policy is only as strong as the OpenSandbox server's egress mode: in `dns` mode a hard-coded IP bypasses it, and full isolation needs `dns+nft`. |
 | `sandbox_runner_timeout_seconds` | `21600` | bounds one sandbox activation; the episode deadline still applies |
+| `model_call_stale_timeout_seconds` | `null` | Hermes' `providers.custom.stale_timeout_seconds`: seconds one model call may run without a response before Hermes drops and retries it; after five drops in a row the call fails. Calls are not streamed, so it bounds the whole call, thinking included. Unset, Hermes decides from the model's name and the Model Server address: 180 to 600 seconds for a name on its reasoning-model list (such as `qwen3-*` or `deepseek-r1`), otherwise no limit at a local or private address and 90 seconds elsewhere (up to 240 for long prompts). Set it to give every model the same limit, for example when comparing models or harnesses; at or above Hermes' request timeout (1800 seconds) only that timeout is left |
 | `system_prompt` | `null` | joined with request `instructions` and the first input system message, in that order; appended to Hermes' built-in prompt |
 | `session_close_retry_window_seconds` | `300` | how long a successful close's fence and saved reply last; retries do not extend it |
 | `checkpoints_enabled` | `false` | turns on Hermes' own checkpoints (`checkpoints.enabled` in its config); unrelated to Gym's partial-rollout checkpoints, which this agent joins as restart-only |
@@ -147,6 +148,11 @@ partial trajectory for verification. A compression call that timed out and an ou
 carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
+
+Hermes retries a model call it dropped at its stale timeout, so a run can complete after one. The worker records
+each dropped call, and the response's failure report carries it as an observed harness failure
+(`model_transport_error`, operation `model_request`, stage `agent`) numbered within its invocation. It is an
+observation: the response keeps its status and the episode is not retried because of it.
 
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
