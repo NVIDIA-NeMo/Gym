@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import asyncio
-import functools
 import gc
 import json
 import logging
@@ -50,7 +49,7 @@ import resources_servers.competitive_coding_challenges.app as ccc_app
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import ServerClient
-from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.config import AggregateMetricsRequest, GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import (
     PROVIDER_UNAVAILABLE,
     VERIFIER_ERROR,
@@ -58,9 +57,8 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
-from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, ResourcesSeedSessionRequest, ReverifyMode
+from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, ResourcesSeedSessionRequest, ReverifyMode, SandboxGroupSpec
 from nemo_gym.verification import SandboxVerificationError
-from resources_servers.competitive_coding_challenges import sandbox_evaluator
 from resources_servers.competitive_coding_challenges.app import (
     CompetitiveCodingChallengesResourcesServer,
     CompetitiveCodingChallengesResourcesServerConfig,
@@ -865,42 +863,69 @@ class TestLentVerifierGroup:
         server._evaluator = evaluator
         return server
 
-    def test_the_seed_declares_a_separate_verifier_that_grades_where_a_fresh_sandbox_would(self) -> None:
-        server = _make_server()
+    def test_the_seed_declares_a_separate_verifier_from_the_grading_image_and_work_dir(self) -> None:
+        """The Environment Server starts the verifier's group from whatever image and work_dir this server grades
+        with."""
+        server = _make_server(sandbox_config={"image": "registry.example/ccc-grader:1", "resources": {"cpu": 8}})
+        server.config.sandbox_config.work_dir = "/srv/grade"
+
         declaration = server.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
 
-        assert declaration["verifier_mode"] == "separate"
-        group = declaration["sandbox_group"]
-        # The group starts from the image this server grades with in its own sandboxes.
-        assert group.image == server.config.sandbox_config.image
-        # The Environment Server creates the group's working directory before lending it; each grade and the runners'
-        # lock file go under it.
-        assert group.workdir == sandbox_evaluator.DEFAULT_WORK_DIR
-        assert sandbox_evaluator.lock_path(group.workdir).startswith(f"{group.workdir}/")
-        assert (group.sidecars, group.files, group.prepare) == ([], {}, False)
+        assert declaration == {
+            "sandbox_group": SandboxGroupSpec(image="registry.example/ccc-grader:1", workdir="/srv/grade"),
+            "verifier_mode": "separate",
+        }
 
-    def test_shipped_pairing_lends_only_a_verifier_group_sized_like_the_servers_own(self) -> None:
-        recipe = OmegaConf.load(RESOURCE_SERVER_DIR / "configs/competitive_coding_challenges.yaml")
-        environment = recipe.competitive_coding_challenges_environment_server.environment_servers
-        config = SingleAgentTurnLegacyEnvironmentServerConfig(
-            **environment.single_agent_turn_legacy,
-            name="competitive_coding_challenges_environment_server",
-            host="127.0.0.1",
-            port=8000,
+    @pytest.mark.parametrize(
+        ("config_path", "prefix"),
+        [
+            (
+                "resources_servers/competitive_coding_challenges/configs/competitive_coding_challenges.yaml",
+                "competitive_coding_challenges",
+            ),
+            ("benchmarks/ioi/config.yaml", "ioi"),
+            ("benchmarks/ioi26/config.yaml", "ioi26"),
+        ],
+        ids=["ccc", "ioi", "ioi26"],
+    )
+    def test_the_shipped_pairings_lend_a_verifier_group_that_grades_like_the_servers_own(
+        self, config_path: str, prefix: str
+    ) -> None:
+        """Each pairing, as Gym resolves it (the IOI benchmarks rename theirs through _inherit_from), starts only a
+        verifier group that the Environment Server accepts, that the runner's CPU check passes, and that carries the
+        resources and labels of the Resources Server it is paired with."""
+        resolved = GlobalConfigDictParser().parse(
+            GlobalConfigDictParserConfig(
+                initial_global_config_dict=OmegaConf.merge(
+                    GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT, OmegaConf.load(GYM_ROOT / config_path)
+                ),
+                skip_load_from_cli=True,
+                skip_load_from_dotenv=True,
+                offline=True,
+            )
         )
-        grader = recipe.competitive_coding_challenges_resources_server.resources_servers.competitive_coding_challenges
+        pairing = OmegaConf.to_container(
+            resolved[f"{prefix}_environment_server"].environment_servers.single_agent_turn_legacy, resolve=True
+        )
+        config = SingleAgentTurnLegacyEnvironmentServerConfig(
+            **{**pairing, "name": f"{prefix}_environment_server", "host": "127.0.0.1", "port": 8000}
+        )
+        grader = OmegaConf.to_container(
+            resolved[f"{prefix}_resources_server"].resources_servers.competitive_coding_challenges, resolve=True
+        )
 
-        assert config.sandbox_provider is None and config.sandbox_config is None
-        assert config.verifier_sandbox.provider == grader.sandbox_provider
-        # test_batch_size tests run at once under wall-clock limits, on the CPUs and memory a fresh sandbox of this
-        # server's would get.
-        assert config.verifier_sandbox.resources == grader.sandbox_config.resources
-        assert grader.test_batch_size <= config.verifier_sandbox.resources["cpu"]
-        # A tool grant would make the Environment Server refuse the verifier-only placement.
+        # Only the verifier's group starts, on the provider the server grades with when nothing is lent.
+        assert config.sandbox_config is None and config.verifier_sandbox is not None
+        assert config.verifier_sandbox.provider == grader["sandbox_provider"]
+        # A tool grant would make the Environment Server refuse the verifier-only placement at seed.
         assert not config.resources_tool_transports
-        # Each admitted episode holds a group while its grade waits for a slot, so admission bounds the live groups.
-        assert config.max_concurrent_episodes is not None
-        assert config.max_concurrent_episodes <= grader.num_parallel_requests
+        # The runner refuses a group with fewer CPUs than test_batch_size.
+        assert config.verifier_sandbox.resources["cpu"] >= grader["test_batch_size"]
+        # A grade in the lent group runs on what a fresh sandbox of this server's gets, with its labels.
+        assert config.verifier_sandbox.resources == grader["sandbox_config"]["resources"]
+        assert config.verifier_sandbox.metadata == grader["sandbox_config"]["metadata"]
+        # Admission is bounded, and an episode over the cap waits instead of failing at once.
+        assert config.max_concurrent_episodes is not None and config.queue_timeout_seconds is not None
 
     async def test_reverify_grades_again_without_force(self) -> None:
         # gym eval reverify lends no sandbox and refuses a server that does not report stateless, so a kept answer is
@@ -918,6 +943,7 @@ class TestLentVerifierGroup:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_TOY_PROBLEM))
         split_problem_metadata(str(test_file), tmp_path / "problems")
+        group_dir = tmp_path / "group"
         server = _make_server(
             test_batch_size=1,
             sandbox_config={
@@ -926,6 +952,7 @@ class TestLentVerifierGroup:
                 "python": sys.executable,
                 "problem_data_dir": str(tmp_path / "problems"),
                 "exec_timeout_s": 60,
+                "work_dir": str(group_dir),
             },
         )
         # One test at a time: the runner refuses a sandbox with fewer CPUs than test_batch_size, and this one is the host.
@@ -952,13 +979,7 @@ class TestLentVerifierGroup:
             borrowed.append(access)
             return held
 
-        group_dir = tmp_path / "group"
         monkeypatch.setattr(ccc_app, "borrow", _borrow)
-        monkeypatch.setattr(
-            ccc_app,
-            "evaluate_in_lent_sandbox",
-            functools.partial(sandbox_evaluator.evaluate_in_lent_sandbox, work_dir=str(group_dir)),
-        )
         _no_fresh_sandbox(monkeypatch)
         try:
             right = await server.verify(_lent_request("```cpp\n// answer=5 answer=30\n```", subtask_score=5.0))
@@ -972,7 +993,7 @@ class TestLentVerifierGroup:
         assert (wrong.reward, wrong.mask_sample) == (0.0, False)
         assert borrowed == [SandboxAccess.model_validate(_ACCESS)] * 2
         assert _Held.disconnected == 2
-        # Each grade ran in its own directory of the group, after locking the group's lock file.
+        # Each grade ran in its own directory under sandbox_config.work_dir, after locking the group's lock file.
         assert len([path for path in group_dir.iterdir() if path.is_dir()]) == 2
         assert (group_dir / ".grade.lock").exists()
         assert NG_SANDBOX_ACCESS_KEY not in right.model_dump()

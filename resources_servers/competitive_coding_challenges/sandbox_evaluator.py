@@ -50,7 +50,6 @@ _CCC_DIR = Path(__file__).parent
 _RUNNER = _CCC_DIR / "sandbox" / RUNNER_FILE
 # The evaluator, uploaded under the same name so the runner can import it.
 _HARNESS_FILES = ("ccc_eval.py",)
-# Each grade writes under its own subdirectory of it, in a fresh sandbox or in a lent group.
 DEFAULT_WORK_DIR = "/tmp/ccc_verify"
 
 
@@ -59,6 +58,9 @@ class CCCSandboxConfig(SandboxVerificationConfig):
 
     # Read-only per-problem metadata inside the sandbox, laid out by split_problem_metadata.py.
     problem_data_dir: str = "/data/ccc"
+    # Absolute directory in the sandbox; each grade uses its own subdirectory, in a fresh sandbox or in the lent
+    # group, which starts in it.
+    work_dir: str = DEFAULT_WORK_DIR
     # Whole verification: grader and solution compiles plus every test that runs.
     exec_timeout_s: float = 3600
 
@@ -96,10 +98,10 @@ async def evaluate_in_sandbox(
     provider: Mapping[str, Any] | SandboxProvider,
     config: CCCSandboxConfig,
     metadata: Mapping[str, str],
-    work_dir: str = DEFAULT_WORK_DIR,
+    work_dir: str | None = None,
 ) -> dict[str, Any]:
     """Sandboxed equivalent of ``CCCEvaluator.eval_single`` in a fresh sandbox, stopped on every path; raises
-    ``SandboxVerificationError`` on infra failure."""
+    ``SandboxVerificationError`` on infra failure. ``work_dir`` defaults to ``config.work_dir``."""
     return await run_verification_sandbox(
         provider=provider,
         config=config,
@@ -108,7 +110,7 @@ async def evaluate_in_sandbox(
         exec_timeout_s=config.exec_timeout_s,
         parse_result=_parse_result,
         metadata=metadata,
-        work_dir=work_dir,
+        work_dir=work_dir or config.work_dir,
     )
 
 
@@ -118,21 +120,22 @@ async def evaluate_in_lent_sandbox(
     *,
     evaluator_config: Mapping[str, Any],
     config: CCCSandboxConfig,
-    work_dir: str = DEFAULT_WORK_DIR,
+    work_dir: str | None = None,
 ) -> dict[str, Any]:
     """Grade ``entry`` as ``evaluate_in_sandbox`` does, in ``sandbox``, the verifier group an Environment Server lent
     ``/verify``, and leave it up for its owner to stop.
 
-    The runner, evaluator and request go into a new directory under ``work_dir``, and the runner waits for any
-    earlier runner in the group to exit (``lock_path``), so test time limits never share the group's CPUs with
-    another grade. The group started from the image this server declared, with no network; its CPUs and memory are
-    the Environment Server's ``verifier_sandbox.resources``, so the runner sets the thread caps a fresh sandbox gets
-    from its own CPUs, and ``problem_data_dir`` must be mounted or baked in there too.
+    The runner, evaluator and request go into a new directory under ``work_dir`` (``config.work_dir`` by default),
+    and the runner waits for any earlier runner in the group to exit (``lock_path``), so test time limits never share
+    the group's CPUs with another grade. The group started from the image this server declared, with no network; its
+    CPUs and memory are the Environment Server's ``verifier_sandbox.resources``, so the runner sets the thread caps a
+    fresh sandbox gets from its own CPUs, and ``problem_data_dir`` must be mounted or baked in there too.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the group could not receive the files,
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
+    work_dir = work_dir or config.work_dir
     request = {
         **_request(entry, evaluator_config, config),
         "lock_path": lock_path(work_dir),

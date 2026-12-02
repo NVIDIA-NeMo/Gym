@@ -49,7 +49,6 @@ from resources_servers.competitive_coding_challenges.ccc_eval import (
     extract_final_code_block,
 )
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
-    DEFAULT_WORK_DIR,
     CCCSandboxConfig,
     evaluate_in_lent_sandbox,
     evaluate_in_sandbox,
@@ -402,9 +401,9 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
         return key
 
     def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
-        """The verifier's group starts from the image this server grades with, and each grade writes under the
-        working directory it would use in a fresh sandbox."""
-        return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=DEFAULT_WORK_DIR)
+        """The verifier's group starts from the image this server grades with, in the working directory each grade
+        writes under, as in a fresh sandbox."""
+        return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=self.config.sandbox_config.work_dir)
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()

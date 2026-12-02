@@ -30,10 +30,11 @@ competitive_coding_challenges_resources_server:
         problem_data_dir: /data/ccc
         # Whole verification (compiles plus every test run); exceeding it masks the sample.
         exec_timeout_s: 3600
-        resources:
+        # The pairing's verifier group below reuses these resources and metadata.
+        resources: &grader_resources
           cpu: 8
           memory_mib: 16384
-        metadata:
+        metadata: &grader_metadata
           benchmark: competitive-coding
         provider_options:
           # For OpenSandbox, select a router with networking.enforces_network_policy: true.
@@ -66,9 +67,11 @@ competitive_coding_challenges_environment_server:
       agent_server:
         type: responses_api_agents
         name: competitive_coding_challenges_simple_agent
-      # Each admitted episode holds a verifier group while its grade waits for one of the server's
-      # num_parallel_requests slots, so admit no more episodes than that; excess episodes wait at admission.
-      # Raise both together. Admission covers model generation too, so long generations run 16 at a time.
+      # Admission covers the whole episode, model generation included, for evaluation and training through this
+      # pairing alike. An admitted episode holds a verifier group from the end of its generation until /verify replies,
+      # waiting for one of the server's num_parallel_requests slots, so on a provider that reserves CPUs and memory per
+      # sandbox this cap bounds what waiting groups reserve. On Docker a waiting group only sleeps: keep this at or
+      # above num_parallel_requests, and lower num_parallel_requests to fit the host.
       max_concurrent_episodes: 16
       # Episodes sent beyond the cap wait here instead of failing. A whole IOI run sent at once (1,700 episodes, 16 at a
       # time) fits if episodes average up to about 1.5 hours; send at the cap's rate (gym eval run --concurrency) instead.
@@ -80,11 +83,10 @@ competitive_coding_challenges_environment_server:
         provider: sandbox
         # Covers the default episode and cleanup timeouts.
         ttl_s: 25200
-        # As the server's sandbox_config.resources: test_batch_size tests run at once under wall-clock limits.
-        resources:
-          cpu: 8
-          memory_mib: 16384
-        metadata:
-          benchmark: competitive-coding
+        # The server's own sandbox_config.resources and metadata: test_batch_size tests run at once under wall-clock
+        # limits on these CPUs. YAML aliases, since an interpolation cannot follow the instance the IOI benchmarks
+        # rename through _inherit_from.
+        resources: *grader_resources
+        metadata: *grader_metadata
         # The problem data must be at sandbox_config.problem_data_dir in this group too: add the same volume as
         # sandbox_config.provider_options.volumes here (provider_options.volumes), or bake it into the image.
