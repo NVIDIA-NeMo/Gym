@@ -31,6 +31,18 @@ request that may have reached the server is never sent twice, because the first 
 with `/close_session` when the seed reply named it. This executor needs the `function_calling` wire; the git and
 network options below are sandbox-only and are refused with it.
 
+Two limits of this executor:
+
+- **A server that answers a model's mistake with an error status masks the sample.** AutomationBench answers an unknown
+  tool or bad arguments with HTTP 200 and an error text, so the model reads it and the attempt goes on. A server with
+  typed tool endpoints answers the same mistakes with 404 or 422, and this executor aborts and masks on those, where
+  `simple_agent` hands the reply to the model. The statuses are not told apart because a lost session is a 404 too.
+  Check `mask_sample` rates before using this executor with such a server.
+- **An attempt that ends before `/verify` can leave its session on the resources server.** The seed reply names the
+  session only when checkpointing is enabled on the resources server; without it the agent has no ID to close, and
+  the session stays until the server restarts. A `/close_session` that fails or exceeds its 30 seconds is logged and
+  not retried.
+
 ## Configuration
 
 | field | default | notes |

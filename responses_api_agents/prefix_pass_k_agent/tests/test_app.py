@@ -1928,8 +1928,8 @@ class TestResourcesServerReplay:
         from aiohttp import web
         from omegaconf import OmegaConf
 
-        from nemo_gym.client.server_client import ServerClient
-        from nemo_gym.config.config_types import BaseServerConfig
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import BaseServerConfig
 
         count = 0
 
