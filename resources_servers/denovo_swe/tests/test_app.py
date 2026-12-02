@@ -100,6 +100,82 @@ class TestSeedPrepScript:
         assert "/workspace/pkg" in script
 
 
+class TestSeedPrepScriptRuns:
+    """Run the generated script with bash. A failing step must reach the receipt, and the script must stay nonfatal."""
+
+    @staticmethod
+    def _run(tmp_path, *, cleaner_exit: int, workdir_exists: bool, git_repo: bool = False):
+        import shutil
+        import subprocess
+
+        from resources_servers.denovo_swe.verification import DOCUMENT_PATH, seed_prep_script
+
+        if shutil.which("bash") is None:
+            pytest.skip("bash is not installed")
+        workdir = tmp_path / "pkg"
+        if workdir_exists:
+            workdir.mkdir()
+            (workdir / "source.py").write_text("print('the implementation')\n")
+            if git_repo:
+                subprocess.run(["git", "init", "-q", str(workdir)], check=True)
+        cleaner = tmp_path / "clean.sh"
+        cleaner.write_text(f'#!/bin/bash\nrm -f "$1/source.py"\nexit {cleaner_exit}\n')
+        document = tmp_path / "document.md"
+        document.write_text("# The spec\n")
+        script = (
+            seed_prep_script(str(workdir))
+            .replace(CLEAN_SH_PATH, str(cleaner))
+            .replace(DOCUMENT_PATH, str(document))
+            .replace("/tmp/denovoswe_clean.log", str(tmp_path / "clean.log"))
+        )
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        return result, workdir
+
+    def test_a_working_seed_prep_prints_no_failure_receipt(self, tmp_path) -> None:
+        from resources_servers.denovo_swe.verification import seed_prep_failures
+
+        result, workdir = self._run(tmp_path, cleaner_exit=0, workdir_exists=True)
+        assert result.returncode == 0
+        assert seed_prep_failures(result.stdout) == []
+        assert (workdir / "README.md").read_text() == "# The spec\n" and not (workdir / "source.py").exists()
+
+    def test_a_failing_cleaner_is_reported_and_the_script_stays_nonfatal(self, tmp_path) -> None:
+        from resources_servers.denovo_swe.verification import seed_prep_failures
+
+        result, workdir = self._run(tmp_path, cleaner_exit=3, workdir_exists=True)
+        assert result.returncode == 0  # unchanged: the script never fails
+        assert seed_prep_failures(result.stdout) == ["clean"]
+        assert (workdir / "README.md").exists()  # seeding went on: the README was still injected
+
+    def test_a_failing_readme_copy_is_reported(self, tmp_path) -> None:
+        from resources_servers.denovo_swe.verification import seed_prep_failures
+
+        result, _ = self._run(tmp_path, cleaner_exit=0, workdir_exists=False)
+        assert result.returncode == 0
+        assert seed_prep_failures(result.stdout) == ["readme"]
+
+    def test_both_failures_are_reported(self, tmp_path) -> None:
+        from resources_servers.denovo_swe.verification import seed_prep_failures
+
+        result, _ = self._run(tmp_path, cleaner_exit=1, workdir_exists=False)
+        assert result.returncode == 0
+        assert seed_prep_failures(result.stdout) == ["clean", "readme"]
+
+    def test_a_failed_amend_on_an_image_without_git_history_is_not_a_failure(self, tmp_path) -> None:
+        # The repository is created after this script runs, so the amend failing here is expected.
+        from resources_servers.denovo_swe.verification import seed_prep_failures
+
+        result, workdir = self._run(tmp_path, cleaner_exit=0, workdir_exists=True, git_repo=False)
+        assert seed_prep_failures(result.stdout) == [] and (workdir / "README.md").exists()
+
+    def test_the_receipt_is_read_from_stdout_only_where_the_marker_starts_a_line(self) -> None:
+        from resources_servers.denovo_swe.verification import SEED_PREP_FAILED_MARKER, seed_prep_failures
+
+        assert seed_prep_failures(None) == [] and seed_prep_failures("") == []
+        assert seed_prep_failures(f"noise\n{SEED_PREP_FAILED_MARKER} clean readme\n") == ["clean", "readme"]
+        assert seed_prep_failures(f"echo {SEED_PREP_FAILED_MARKER} clean") == []
+
+
 class TestBuildEvalScript:
     def test_golden_path_skips_the_wipe_and_patch_apply(self) -> None:
         script = build_eval_script(_inputs(), is_golden=True)
@@ -457,6 +533,29 @@ class TestVerifyRecordsWhatItGradesDespiteAFailure:
         (event,) = self._recorded(log)
         assert event.failure_kind == "verifier_error" and "provider gone" in event.failure_reason
 
+    async def test_a_provider_failure_keeps_its_cause_in_the_row_and_the_event(self, monkeypatch) -> None:
+        # Some providers report a failure with no usable exit code and put the cause (a 503, say) in stderr.
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from nemo_gym.core import RequestFailureLog
+
+        server, _ = self._server(monkeypatch)
+        server._session_id_to_base_commit["s1"] = "abc123"
+        sandbox = MagicMock()
+        sandbox.exec = AsyncMock(
+            return_value=SimpleNamespace(
+                return_code=-1, error_type="provider", stdout="", stderr="503 Service Unavailable"
+            )
+        )
+        server._session_id_to_sandbox["s1"] = sandbox
+        with RequestFailureLog.capture() as log:
+            result = await server.verify(self._request(), self._body())
+
+        assert "503 Service Unavailable" in result.error
+        (event,) = self._recorded(log)
+        assert "503 Service Unavailable" in event.failure_reason
+
     async def test_agent_caused_git_damage_is_graded_and_records_nothing(self, monkeypatch) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, MagicMock
@@ -604,6 +703,74 @@ class TestSeedAndRetriesRecordWhatTheyScoreDespite:
         }
         reasons = " | ".join(e.failure_reason for e in events)
         assert "wipe failed" in reasons and "init failed" in reasons and "no HEAD" in reasons
+
+    async def test_a_seed_prep_that_exits_zero_but_reports_a_failed_step_is_recorded(self, monkeypatch) -> None:
+        # The real script exits 0 whatever happens; its receipt on stdout is what says a step failed.
+        from nemo_gym.core import RequestFailureLog
+
+        sandbox = self._sandbox(**{"nemo_gym_seed_prep.sh": (0, "NEMO_GYM_SEED_PREP_FAILED: clean readme\n", "")})
+        server = self._server(monkeypatch, sandbox)
+        with RequestFailureLog.capture() as log:
+            response = await server.seed_session(self._request(), self._seed_body())
+
+        assert response.sandbox_handle == "sb-1"  # unchanged: seeding is nonfatal
+        assert server._session_id_to_base_commit["s1"] == "abc123"  # unchanged
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "verifier_error",
+            "seed",
+        )
+        assert "seed prep" in event.failure_reason and "clean, readme" in event.failure_reason
+
+    async def test_a_failing_cleaner_through_the_real_script_is_recorded_by_seed_session(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        # The reproduction from review: the generated script runs for real, its cleaner fails, and it exits 0.
+        import shutil
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nemo_gym.core import RequestFailureLog
+        from resources_servers.denovo_swe.verification import CLEAN_SH_PATH, DOCUMENT_PATH
+
+        if shutil.which("bash") is None:
+            pytest.skip("bash is not installed")
+        cleaner = tmp_path / "clean.sh"
+        cleaner.write_text("#!/bin/bash\nexit 3\n")
+        document = tmp_path / "document.md"
+        document.write_text("# The spec\n")
+        uploaded: dict = {}
+        sandbox = self._sandbox()
+        other_commands = sandbox.exec.side_effect
+
+        async def create(body, files=None):
+            uploaded.update(files or {})
+            return sandbox
+
+        async def exec_(command, **kwargs):
+            if "nemo_gym_seed_prep.sh" not in command:
+                return await other_commands(command, **kwargs)
+            script = (
+                uploaded["/tmp/nemo_gym_seed_prep.sh"]
+                .replace(CLEAN_SH_PATH, str(cleaner))
+                .replace(DOCUMENT_PATH, str(document))
+                .replace("/tmp/denovoswe_clean.log", str(tmp_path / "clean.log"))
+            )
+            ran = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+            return SimpleNamespace(return_code=ran.returncode, error_type=None, stdout=ran.stdout, stderr=ran.stderr)
+
+        sandbox.exec = AsyncMock(side_effect=exec_)
+        server = self._server(monkeypatch, sandbox)
+        server._create_sandbox = AsyncMock(side_effect=create)
+        with RequestFailureLog.capture() as log:
+            response = await server.seed_session(self._request(), self._seed_body())
+
+        assert response.sandbox_handle == "sb-1"  # a normal session, as the review reproduced
+        (event,) = self._recorded(log)
+        assert event.failure_kind == "verifier_error" and event.stage == "seed"
+        assert "clean" in event.failure_reason
 
     async def test_a_failed_untracked_listing_is_recorded_and_seeding_goes_on_as_before(self, monkeypatch) -> None:
         from nemo_gym.core import RequestFailureLog

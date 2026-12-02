@@ -67,6 +67,7 @@ from resources_servers.denovo_swe.verification import (
     VerificationResult,
     drop_patch_sections,
     run_verification,
+    seed_prep_failures,
     seed_prep_script,
     verification_files,
 )
@@ -269,7 +270,11 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
                 f"&& git -C {shlex.quote(workdir)} --no-pager diff {shlex.quote(base_commit)}"
             )
             if result.error_type is not None or result.return_code is None:
-                raise RuntimeError(f"The sandbox did not report the git exit code ({result.error_type})")
+                # Providers put the cause of a failure they report, such as a 503 response, in stderr.
+                raise RuntimeError(
+                    f"The sandbox did not report the git exit code ({result.error_type}): "
+                    f"{result.stderr or result.stdout or 'no output'}"
+                )
             if result.return_code != 0:
                 raise AgentRepositoryError(result.stderr or "git diff failed")
             return drop_patch_sections(result.stdout or "", pristine_untracked)
@@ -291,17 +296,23 @@ class DeNovoSWEResourcesServer(SimpleResourcesServer):
             body, files={"/tmp/nemo_gym_seed_prep.sh": seed_prep_script(body.workdir), DOCUMENT_PATH: document}
         )
         prep_result = await sandbox.exec("bash /tmp/nemo_gym_seed_prep.sh")
-        if prep_result.return_code != 0:
+        # The script exits 0 whatever happens, so its own failures come from its receipt, not its exit code.
+        failed_steps = seed_prep_failures(prep_result.stdout)
+        if prep_result.return_code != 0 or failed_steps:
+            cause = prep_result.stderr or prep_result.error_type or ", ".join(failed_steps)
             print(
                 f"[denovo_swe] {body.instance_id}: seed prep (wipe+README) failed during seed_session "
-                f"(non-fatal, matching build_eval_script's own tolerance): {prep_result.stderr}",
+                f"(non-fatal, matching build_eval_script's own tolerance): {cause}",
                 file=sys.stderr,
             )
             # The agent may still see the source it is meant to regenerate, so the task is not what it claims to be.
             observe_scored_despite_failure(
                 boundary=FailureBoundary.RESOURCES_SERVER,
                 failure_kind=VERIFIER_ERROR,
-                failure_reason=f"seed prep (wipe and README) failed for {body.instance_id}: {prep_result.stderr}",
+                failure_reason=(
+                    f"seed prep (wipe and README) failed for {body.instance_id}"
+                    f"{' (' + ', '.join(failed_steps) + ')' if failed_steps else ''}: {cause}"
+                ),
                 stage="seed",
             )
 

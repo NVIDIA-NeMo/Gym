@@ -984,6 +984,19 @@ class TestPartialGraderErrors:
         assert "no accuracy" in recorded[0].failure_reason
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("judge_error_count", [2, 4])
+    async def test_a_rejected_batch_without_accuracy_records_nothing(self, judge_error_count):
+        # Errors covering the whole batch (2 of 2), or more than max_judge_errors, reject the batch: its rows are
+        # masked and excluded, so they must not also carry a scored-despite-failure event.
+        server = _make_server(_make_config(batch_size=2, max_judge_errors=1))
+        with RequestFailureLog.capture() as log:
+            results = await self._verify_batch(server, {"judge_error_count": judge_error_count})
+        for resp in results:
+            data = json.loads(resp.body)
+            assert data["mask_sample"] is True and data["failure_kind"] == "judge_failed"
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
+
+    @pytest.mark.asyncio
     async def test_a_response_with_accuracy_records_nothing(self):
         server = _make_server(_make_config(batch_size=2, max_judge_errors=3))
         with RequestFailureLog.capture() as log:

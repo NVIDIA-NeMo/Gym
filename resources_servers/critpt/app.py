@@ -28,13 +28,8 @@ from fastapi import FastAPI
 from pydantic import Field, field_validator
 
 from nemo_gym.client import request
-from nemo_gym.core import FailureBoundary, observe_scored_despite_failure
-from nemo_gym.core.failure_kinds import (
-    JUDGE_FAILED,
-    JUDGE_SKIPPED,
-    PROVIDER_CREDENTIALS_REJECTED,
-    PROVIDER_QUOTA_EXHAUSTED,
-)
+from nemo_gym.core import JUDGE_FAILED, FailureBoundary, observe_scored_despite_failure
+from nemo_gym.core.failure_kinds import JUDGE_SKIPPED, PROVIDER_CREDENTIALS_REJECTED, PROVIDER_QUOTA_EXHAUSTED
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -532,14 +527,6 @@ class CritPtResourcesServer(SimpleResourcesServer):
                 )
             )
         judge_error_count = int(result.get("judge_error_count") or 0)
-        if "accuracy" not in result:
-            # The batch is scored 0.0 below, as before; the missing value is recorded.
-            observe_scored_despite_failure(
-                boundary=FailureBoundary.RESOURCES_SERVER,
-                failure_kind=JUDGE_FAILED,
-                failure_reason="The CritPt grader response has no accuracy; the batch is scored 0.0",
-                stage="verification",
-            )
         accuracy = graded_accuracy(result, self.config.batch_size, self.config.max_judge_errors)
         if accuracy is None:
             # AA could not grade more items than max_judge_errors allows; the aggregate accuracy then undercounts,
@@ -548,6 +535,15 @@ class CritPtResourcesServer(SimpleResourcesServer):
                 f"CritPt grader reported judge_error_count={judge_error_count} for the batch "
                 f"(max_judge_errors={self.config.max_judge_errors})",
                 operation="critpt.grade",
+            )
+        if "accuracy" not in result:
+            # The batch is scored 0.0 below, as before; the missing value is recorded. Only a batch that is accepted
+            # and scored is recorded: a rejected one is excluded above and is not scored.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=JUDGE_FAILED,
+                failure_reason="The CritPt grader response has no accuracy; the batch is scored 0.0",
+                stage="verification",
             )
         timeout_rate = result.get("timeout_rate", 0.0)
         # AA returns one aggregate accuracy; distribute it as each rollout's reward (matches nemo-skills).
