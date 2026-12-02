@@ -22,8 +22,8 @@
 # independently.
 
 # ── Enforced ──────────────────────────────────────────────────────────────
-# Protected paths: only teams own these. The automation bot (@svcnvidia-nemo-ci)
-# is not listed by name; it counts here only as a member of the automation team.
+# Protected paths: only teams own these. The automation bot (@svcnvidia-nemo-ci) is not listed
+# by name, but it belongs to the automation team, so its approval counts on these paths.
 .github/ @nvidia-nemo/automation
 .gitlab/ @nvidia-nemo/automation
 /docker/ @nvidia-nemo/automation
