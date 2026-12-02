@@ -249,7 +249,8 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   that states the session of another activation does not leave the usage unreconciled.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
-- Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
   final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
   the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
   about 1 call in 135, or 0.7% extra input.
