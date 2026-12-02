@@ -74,6 +74,20 @@ def _config(**limits: float | None) -> LegacyAgentEnvironmentServerConfig:
     )
 
 
+def test_dry_run_validates_the_relay_without_permission_to_serve(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    config = OmegaConf.create({"dry_run": True})
+    monkeypatch.setattr("nemo_gym.server_runtime.base_server.get_global_config_dict", lambda: config)
+    monkeypatch.setattr(ServerClient, "load_head_server_config", lambda: BaseServerConfig(host="head", port=1))
+    monkeypatch.setattr(LegacyAgentEnvironmentServer, "load_config_from_global_config", _config)
+    monkeypatch.setattr(LegacyAgentEnvironmentServer, "setup_webserver", lambda self: pytest.fail("started serving"))
+
+    assert LegacyAgentEnvironmentServer.run_webserver() is None
+    config.dry_run = False
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        LegacyAgentEnvironmentServer.run_webserver()
+
+
 def _app(*responses: _Upstream) -> tuple[TestClient, _Client]:
     client = _Client(
         head_server_config=BaseServerConfig(host="head", port=1),

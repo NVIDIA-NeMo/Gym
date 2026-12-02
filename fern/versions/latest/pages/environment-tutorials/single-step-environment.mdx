@@ -441,10 +441,10 @@ pytest -v
 
 ### Run the Servers
 
-Start the servers:
+The scaffold uses the legacy agent relay. Enable it when starting the servers and when collecting rollouts in a second shell.
 
 ```bash
-gym env start \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym env start \
     --model-type openai_model \
     --resources-server my_weather_tool
 ```
@@ -505,7 +505,7 @@ Before training, you collect rollouts to validate that your environment works en
 With your servers still running, collect rollouts against your example inputs:
 
 ```bash
-gym eval run --no-serve \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym eval run --no-serve \
     --agent my_weather_tool_simple_agent \
     --input resources_servers/my_weather_tool/data/example.jsonl \
     --output resources_servers/my_weather_tool/data/example_rollouts.jsonl \

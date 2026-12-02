@@ -14,6 +14,7 @@ import subprocess
 import sys
 from contextlib import AsyncExitStack, ExitStack, nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import uvicorn
 from omegaconf import DictConfig, OmegaConf
@@ -180,6 +181,9 @@ async def run_episode(*, harness: str, scenario_name: str, directory: Path, time
             use_agent_sessions=use_agent_sessions,
             scenario=scenario,
         )
+        # These conformance cases exercise the deprecated adapters and relay deliberately.
+        if not use_agent_sessions or harness in {"miniswe_sandboxed", "terminus_2_sandboxed"}:
+            stack.enter_context(patch.dict(os.environ, {"NEMO_GYM_ALLOW_LEGACY_RELAY": "1"}))
         os.environ["NEMO_GYM_CONFIG_DICT"] = json.dumps(config)
         (directory / "launch.json").write_text(json.dumps(config, indent=2) + "\n")
         if use_agent_sessions:

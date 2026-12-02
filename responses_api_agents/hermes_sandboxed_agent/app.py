@@ -167,8 +167,9 @@ class HermesSandboxedAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context):
         super().model_post_init(context)
-        require_legacy_opt_in(DEPRECATION_WARNING)
-        _warn_deprecated_once()
+        if context is not self._dry_run_context:
+            require_legacy_opt_in(DEPRECATION_WARNING)
+            _warn_deprecated_once()
         self._sem = asyncio.Semaphore(self.config.concurrency)
 
     async def responses(self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming) -> NeMoGymResponse:

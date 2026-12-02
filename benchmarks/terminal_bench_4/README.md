@@ -118,13 +118,13 @@ profile's keys, and `++` keys merge without an error, so map them:
   (`results/harbor/terminal_bench_4/`).
 - `tb4_concurrency`: `--concurrency`.
 
-The old commands still run under `terminal_bench_4/miniswe_legacy_agent`.
+The `terminal_bench_4/miniswe_legacy_agent` profile requires an explicit opt-in when running the legacy relay.
 
 ## The `/run` profile
 
 ```sh
 gym eval prepare --benchmark terminal_bench_4/miniswe_legacy_agent
-gym eval run --benchmark terminal_bench_4/miniswe_legacy_agent \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 gym eval run --benchmark terminal_bench_4/miniswe_legacy_agent \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 \
   --model MODEL_NAME --output results/tb4/rollouts.jsonl --concurrency 8 \
   ++use_absolute_ip=true ++tb4_split_sandbox_endpoints=true
@@ -243,7 +243,7 @@ resources owns task provisioning, grading, and cleanup.
 It requires the existing sandbox endpoint credentials and `OPENAI_API_KEY`.
 
 ```sh
-PYTHONPATH=. python benchmarks/terminal_bench_4/smoke.py \
+NEMO_GYM_ALLOW_LEGACY_RELAY=1 PYTHONPATH=. python benchmarks/terminal_bench_4/smoke.py \
   --harness miniswe --category cpu --env-file /path/to/private.env \
   --output results/tb4-smoke/cpu
 ```

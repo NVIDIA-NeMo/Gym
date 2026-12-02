@@ -14,7 +14,7 @@ without editing any config. To ablate the harness, hold everything else fixed �
 gym list agents
 gym eval run \
     --benchmark terminal_bench_2_1/opencode \
-    --agent-type terminus_2_sandboxed_agent \
+    --agent-type terminus_2_agent \
     --sandbox opensandbox \
     --model-type vllm_model
 ```
@@ -27,7 +27,7 @@ Each run writes its own `_aggregate_metrics.json` next to its rollouts file. Com
 | Harness | Pass rate |
 |---|---|
 | `opencode_agent` | 41% |
-| `terminus_2_sandboxed_agent` | 68% |
+| `terminus_2_agent` | 68% |
 
 A spread this size, with the model and dataset held identical, means the harness — not the model — is the lever to pull. Refer to [Diagnose Results](/evaluation/diagnose-results) to have an agent explain *why* the harnesses diverged, or [Aggregate Metrics](/evaluation/aggregate-metrics) to build your own comparison across shards. For the flag reference itself, see
 [Swapping the agent](/reference/cli-commands#swapping-the-agent).

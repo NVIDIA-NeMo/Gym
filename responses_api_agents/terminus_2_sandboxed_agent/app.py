@@ -645,8 +645,9 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        require_legacy_opt_in(DEPRECATION_WARNING)
-        _warn_deprecated_once()
+        if context is not self._dry_run_context:
+            require_legacy_opt_in(DEPRECATION_WARNING)
+            _warn_deprecated_once()
         self._session_sandboxes: dict[str, AsyncSandbox] = {}
         # Episode sessions are process-local. A deployment without a resources server exists only to serve
         # sessions, so a hand-written config with several workers fails at `gym env start` rather than on

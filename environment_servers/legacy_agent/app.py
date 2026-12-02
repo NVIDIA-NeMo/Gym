@@ -91,7 +91,8 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
     config: LegacyAgentEnvironmentServerConfig
 
     def model_post_init(self, context: object, /) -> None:
-        require_legacy_relay_opt_in(self.config.name)
+        if context is not self._dry_run_context:
+            require_legacy_relay_opt_in(self.config.name)
         super().model_post_init(context)
 
     def setup_webserver(self) -> FastAPI:

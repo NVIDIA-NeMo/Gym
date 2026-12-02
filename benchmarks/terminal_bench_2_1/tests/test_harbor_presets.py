@@ -15,7 +15,6 @@ import nemo_gym.cli.eval as cli_eval
 import nemo_gym.cli.main as cli_main
 import nemo_gym.config.global_config as global_config
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.config.global_config import check_legacy_relay_servers
 from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.data.tasks.harbor.prepare import PreparedTaskset, build_run, harbor_benchmark
 from tests.unit_tests.data.tasks.harbor.harbor_build_helpers import PULL_DOCKERFILE, write_task
@@ -87,7 +86,7 @@ def test_relay_cli_fails_before_preparing_data_or_starting_servers(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture,
 ) -> None:
-    from nemo_gym.data.dataset_preparation import TrainDataProcessor
+    from nemo_gym.data import TrainDataProcessor
     from nemo_gym.server_runtime.registry_server import HeadServer
 
     def unexpected_work(*args, **kwargs):
@@ -140,7 +139,7 @@ def test_terminus_harbor_runs_without_the_relay_opt_in(tmp_path: Path, monkeypat
     )
     environment = config[config.environment_server_routes.ds].environment_servers.harbor
     assert "terminus_2_agent" in config[environment.agent_server.name].responses_api_agents
-    check_legacy_relay_servers(config)
+    global_config.check_legacy_relay_servers(config)
 
 
 @pytest.mark.parametrize(

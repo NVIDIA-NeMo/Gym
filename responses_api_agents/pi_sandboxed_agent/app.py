@@ -143,11 +143,12 @@ class PiSandboxedAgent(PiAgent):
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
 
-    def model_post_init(self, __context: Any) -> None:
+    def model_post_init(self, context: object, /) -> None:
         # Pi is preinstalled in the sandbox image, never installed on the Gym host.
-        SimpleResponsesAPIAgent.model_post_init(self, __context)
-        require_legacy_opt_in(DEPRECATION_WARNING)
-        _warn_deprecated_once()
+        SimpleResponsesAPIAgent.model_post_init(self, context)
+        if context is not self._dry_run_context:
+            require_legacy_opt_in(DEPRECATION_WARNING)
+            _warn_deprecated_once()
         self.sem = Semaphore(self.config.concurrency)
 
     def _resolve_model_base_url(self, rollout_id: str | None = None) -> str:
