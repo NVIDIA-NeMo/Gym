@@ -1340,6 +1340,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         policy = self.config.verifier_timeout_decision()
         budget = self.config.verifier_retries if policy.action == OutcomeAction.RETRY else 0
         replay = handles.resources_verify_step_type == "replay"
+        # Spend the budget once. A verifier may safely repeat its tests even when its HTTP call cannot be replayed.
         http_retries = budget if replay else 0
         delegated_retries = 0 if replay else budget
         while True:
@@ -1349,8 +1350,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             if isinstance(outcome, SingleAgentTurnResult):
                 return outcome
 
-            # Honor a settled verifier decision. The environment decides every unresolved timeout.
-            action, attribution = outcome.applied_decision_or(policy)
+            reply = outcome.reply
+            if reply is not None and reply.failure_outcome_action in (OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO):
+                action, attribution = reply.failure_outcome_action, reply.failure_outcome_attribution
+            else:
+                action, attribution = policy.action, policy.attribution
             if action == OutcomeAction.RETRY and http_retries:
                 http_retries -= 1
                 continue
@@ -1358,7 +1362,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 return outcome.counted_zero(grade_fields, attribution)
             # FAIL stops here. An exhausted RETRY asks collection for a fresh rollout.
             raise outcome.episode_failure(
-                action, attribution, agent_evidence, terminal=action == OutcomeAction.FAIL
+                action, attribution, terminal=action == OutcomeAction.FAIL
             ) from outcome.cause
 
     async def _prepare_verification(
@@ -1602,14 +1606,7 @@ class _VerifierTimeout:
     reply: SingleAgentTurnResult | None
     report: FailureReport
     invocations: list[VerifierInvocation]
-
-    def applied_decision_or(self, policy: OutcomeDecision) -> tuple[OutcomeAction, FailureClass | None]:
-        if self.reply is not None and self.reply.failure_outcome_action in (
-            OutcomeAction.FAIL,
-            OutcomeAction.COUNT_AS_ZERO,
-        ):
-            return self.reply.failure_outcome_action, self.reply.failure_outcome_attribution
-        return policy.action, policy.attribution
+    agent_evidence: dict[str, Any]
 
     def counted_zero(self, grade_fields: dict[str, Any], attribution: FailureClass | None) -> SingleAgentTurnResult:
         fields = self.reply.model_dump() if self.reply is not None else grade_fields
@@ -1621,7 +1618,6 @@ class _VerifierTimeout:
         self,
         action: OutcomeAction,
         attribution: FailureClass | None,
-        agent_evidence: dict[str, Any],
         *,
         terminal: bool,
     ) -> NgFailureEvent:
@@ -1631,7 +1627,7 @@ class _VerifierTimeout:
             failure_kind=self.cause.failure_kind,
             failure_reason=self.cause.failure_reason,
             terminal=terminal,
-            evidence=agent_evidence
+            evidence=self.agent_evidence
             | {
                 "verifier_invocations": self.invocations,
                 "failure_outcome_action": action,
@@ -1654,6 +1650,7 @@ class _VerificationAttempts:
             self.by_id.setdefault(invocation.invocation_id, invocation)
 
     async def observe(self, request: Awaitable[SingleAgentTurnResult]) -> SingleAgentTurnResult | _VerifierTimeout:
+        """Return the grade or confirmed timeout. Other errors raise the episode's dependency failure."""
         try:
             result = await request
         except Exception as error:
@@ -1681,7 +1678,9 @@ class _VerificationAttempts:
                 return result
         self.log.add(report)
         self.had_timeout = True
-        return _VerifierTimeout(cause, result, report.merged(self.log.report), list(self.by_id.values()))
+        return _VerifierTimeout(
+            cause, result, report.merged(self.log.report), list(self.by_id.values()), self.agent_evidence
+        )
 
 
 def _failed_verifier_invocations(error: Exception) -> list[VerifierInvocation]:

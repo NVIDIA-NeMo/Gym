@@ -2321,6 +2321,7 @@ async def test_counted_resources_timeout_reaches_collection_as_a_grade():
             "evaluation_completed": False,
             "failure_kind": VERIFIER_TIMEOUT,
             "failure_outcome_action": "retry",
+            "failure_outcome_attribution": "model",
             "_ng_failure_class": VERIFIER_TIMEOUT,
             "_ng_failure_stage": "verification",
             "_ng_failure_terminal": False,
@@ -2331,7 +2332,7 @@ async def test_counted_resources_timeout_reaches_collection_as_a_grade():
     episode = await environment.run_request(_request())
     row = _episode_record(episode.model_dump(mode="json"))
     assert row["reward"] == 0 and not row["mask_sample"] and row["evaluation_completed"]
-    assert row["failure_outcome_action"] == "count_as_zero"
+    assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "evaluation")
     assert row["_ng_failure_id"] == timeout.event_id
     assert "_ng_failure_class" not in row
 
