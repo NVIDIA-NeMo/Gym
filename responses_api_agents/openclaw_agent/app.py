@@ -51,15 +51,16 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    MCPToolNaming,
     SandboxCommand,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     shell_assignments,
 )
-from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (

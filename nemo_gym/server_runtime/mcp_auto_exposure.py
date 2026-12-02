@@ -103,7 +103,7 @@ from starlette.routing import Mount, Route
 
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.core.episode_context import current_episode_id
-from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities
+from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities, unresolved_mcp_tool_names
 from nemo_gym.core.tool_output_images import split_tool_output_images
 from nemo_gym.server_runtime._checkpoint.errors import RolloutIdRequiredError
 from nemo_gym.server_runtime.base_resources_server import (
@@ -681,18 +681,27 @@ def _wrap_seed_session(app: FastAPI, mint_metadata: Callable[[Request, dict], di
 _UNRECORDED_ALIAS_PREFIXES = ("{server}__", "{server}_", "mcp_{server}_")
 
 
-def _verified_tool_name(server: Any, tool_names: Collection[str], identities: dict, name: str) -> str:
+def _verified_tool_name(
+    server: Any, tool_names: Collection[str], identities: dict, name: str, unresolved: Collection[str] = ()
+) -> str:
     """The name a verifier sees for a trajectory tool call named `name`.
 
     A call whose MCP identity the agent adapter recorded gets this server's tool name, or Gym's
-    ``mcp__<server>__<tool>`` for another server's tool. Any other name has this server's ``mcp__<server>__``
-    stripped. What is left may be a harness alias from an older rollout: it becomes the tool's name only when it is
-    not a tool of this server itself and it is one of this server's tools behind this server's own name.
+    ``mcp__<server>__<tool>`` for another server's tool. A recorded tool that this server does not serve is not
+    one of its tools: the harness has a tool of its own whose name starts like this server's, and the name stays
+    as emitted. So does a name the adapter recorded as unresolved, which no rule here may guess at. Any other name
+    has this server's ``mcp__<server>__`` stripped. What is left may be a harness alias from an older rollout: it
+    becomes the tool's name only when it is not a tool of this server itself and it is one of this server's tools
+    behind this server's own name.
     """
     own = advertised_name(server)
+    if name in unresolved:
+        return name
     if name in identities:
         identity_server, tool = identities[name]
-        return tool if identity_server == own else f"mcp__{identity_server}__{tool}"
+        if identity_server != own:
+            return f"mcp__{identity_server}__{tool}"
+        return tool if tool in tool_names else name
     name = server.normalize_tool_name(name)
     if name not in tool_names:
         for prefix in _UNRECORDED_ALIAS_PREFIXES:
@@ -768,9 +777,11 @@ def _wrap_verify(app: FastAPI, server: Any, tool_names: Collection[str] = ()) ->
 
         emitted = {item.call_id: item.name for item in _function_calls(container)}
         normalized = container.model_copy(deep=True)
-        identities = recorded_mcp_tool_identities(getattr(normalized, "response", None))
+        response = getattr(normalized, "response", None)
+        identities = recorded_mcp_tool_identities(response)
+        unresolved = unresolved_mcp_tool_names(response)
         for item in _function_calls(normalized):
-            item.name = _verified_tool_name(server, tool_names, identities, item.name)
+            item.name = _verified_tool_name(server, tool_names, identities, item.name, unresolved)
         kwargs[key] = normalized
 
         result = endpoint(**kwargs)

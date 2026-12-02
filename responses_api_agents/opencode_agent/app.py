@@ -60,6 +60,7 @@ from nemo_gym.agents import (
     CleanupReceipt,
     LaunchFinished,
     LaunchStopped,
+    MCPToolNaming,
     NotResumable,
     RestoredLaunch,
     SandboxNetworkAccess,
@@ -69,13 +70,13 @@ from nemo_gym.agents import (
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
+    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
     stop_and_confirm_cleanup,
     verification_failure_fields,
 )
-from nemo_gym.agents.mcp_tool_names import MCPToolNaming, record_mcp_tool_identities
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,

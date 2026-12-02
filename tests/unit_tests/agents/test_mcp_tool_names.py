@@ -275,3 +275,26 @@ def test_rollouts_stored_without_a_record_score_by_this_servers_own_alias(naming
 )
 def test_an_unrecorded_name_is_an_alias_only_of_this_servers_own_tool(name: str) -> None:
     assert _verify(_response([name, "exec"]))["reward"] == 0.0
+
+
+def _verified(name: str, tool_names: set[str], identities: dict, unresolved: tuple[str, ...] = ()) -> str:
+    pytest.importorskip("mcp")
+    from nemo_gym.server_runtime.mcp_auto_exposure import _verified_tool_name
+
+    config = BaseResourcesServerConfig(host="", port=0, entrypoint="", name="store", expose_tools_over_mcp=True)
+    server = _Workplace(config=config, server_client=MagicMock(spec=ServerClient))
+    return _verified_tool_name(server, tool_names, identities, name, unresolved)
+
+
+def test_verify_does_not_guess_at_a_name_the_adapter_left_unresolved() -> None:
+    """`store_b_x` could be `b_x` of `store` or `x` of `store_b`; the rollout says it is unresolved, and so it stays."""
+    assert _verified("store_b_x", {"b_x", "x"}, {}, unresolved=("store_b_x",)) == "store_b_x"
+    # The same name with nothing recorded is an alias from a rollout stored before adapters kept a record.
+    assert _verified("store_b_x", {"b_x", "x"}, {}) == "b_x"
+
+
+def test_verify_keeps_a_harness_tool_whose_name_starts_like_this_server() -> None:
+    """An adapter whose harness joins with `_` records `store_fetch` as `fetch` of `store`; `store` serves no `fetch`."""
+    recorded = {"store_fetch": ("store", "fetch"), "store_append": ("store", "append")}
+    assert _verified("store_fetch", {"append"}, recorded) == "store_fetch"
+    assert _verified("store_append", {"append"}, recorded) == "append"

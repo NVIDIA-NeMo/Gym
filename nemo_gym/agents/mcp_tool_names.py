@@ -31,7 +31,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 from nemo_gym.core.mcp_tool_identities import (
     MCP_TOOL_IDENTITIES_METADATA_KEY,
@@ -59,11 +59,11 @@ class MCPToolNaming:
 
     prefix: str = ""
     separator: str
-    unsafe: Optional[str] = None
-    written_servers: Optional[Callable[[Sequence[str]], Mapping[str, str]]] = None
-    max_length: Optional[int] = None
+    unsafe: str | None = None
+    written_servers: Callable[[Sequence[str]], Mapping[str, str]] | None = None
+    max_length: int | None = None
 
-    def resolve(self, name: str, servers: Iterable[str]) -> Optional[MCPToolIdentity]:
+    def resolve(self, name: str, servers: Iterable[str]) -> MCPToolIdentity | None:
         """The MCP tool a harness tool name stands for, or None.
 
         `servers` are the names the session's MCP servers were configured under, in configuration order. None is
