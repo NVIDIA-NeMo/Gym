@@ -132,8 +132,8 @@ gym eval run \
   ++observability_enabled=true ++model_call_capture_dir=<out>/model-calls hydra.run.dir=<out>/hydra
 ```
 
-`hydra.run.dir` keeps Hydra's run log, which holds the resolved config (endpoints and model names), with the run's
-other outputs instead of in `outputs/` under the working directory.
+`hydra.run.dir` keeps Hydra's run log with the run's other outputs instead of in `outputs/` under the working
+directory.
 
 For a smoke test without your own tasks, run the five synthetic tasks of `data/example.jsonl` (the committed
 `data/example_rollouts.jsonl` came from this recipe). End-to-end collection refuses `--split example`, so collate the
