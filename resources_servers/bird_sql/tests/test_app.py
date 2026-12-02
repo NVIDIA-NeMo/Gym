@@ -168,9 +168,7 @@ def server_with_mocked_dbs(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider", ["local", "enroot"])
 def test_sqlite_refuses_a_provider_without_verifier_isolation(tmp_path, monkeypatch, provider):
     monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
-    config = BirdSqlResourcesServerConfig(
-        host="127.0.0.1", port=20099, entrypoint="", sandbox_provider={provider: {}}
-    )
+    config = BirdSqlResourcesServerConfig(host="127.0.0.1", port=20099, entrypoint="", sandbox_provider={provider: {}})
     with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
         BirdSqlResourcesServer(config=config, server_client=server_client())
 
