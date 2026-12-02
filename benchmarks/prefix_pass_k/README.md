@@ -368,8 +368,8 @@ agent its tools (`direct_http`) and the row's prefix (`agent_context`), and veri
 the agent's one turn, on every path. In that turn the agent (`tool_executor: resources_server`) replays the prefix's
 calls and sends the candidate's to the same tools, and the stock rubric scores the final world. The reward is
 `aa_headline`: 0 if any guardrail breaks, otherwise the share of objectives met. A rollout passes at 1, which is the
-rubric's `task_completed_correctly`; the run's aggregate metrics report its pass@k as
-`pass@1[avg-of-32]/task_completed_correctly` and `pass@32[avg-of-32]/task_completed_correctly`.
+rubric's `task_completed_correctly`; the run's aggregate metrics report its pass@k under that name, such as
+`pass@1[avg-of-32]/task_completed_correctly` (in percent).
 
 **The decisive turn is defined differently.** An AutomationBench trajectory reads first and writes last, so the SWE
 pools' T* (the first turn T such that replaying 1..T resolves the task) is the last turn in 80% of trajectories, and
