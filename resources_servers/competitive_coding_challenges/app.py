@@ -362,14 +362,7 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
         # Fail at startup: a missing or unknown provider would otherwise mask every sample as a verifier error.
-        provider, _ = self._resolve_sandbox_target()
-        provider_name = next(iter(provider))
-        get_provider_class(provider_name)
-        if provider_name == "local":
-            raise ValueError(
-                "competitive_coding_challenges runs submissions only in a sandbox, and the `local` provider runs "
-                "them on the server's host; use a container provider such as opensandbox, docker or enroot"
-            )
+        self._resolve_sandbox_target()
 
         print(
             f"Initializing CompetitiveCodingChallenges evaluator with config: {self.config.model_dump_json(indent=2)}"
@@ -478,7 +471,9 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
                 "nemo_gym_server": self.config.name,
             }
             self._sandbox_target = (provider, metadata)
-        return self._sandbox_target
+        provider, metadata = self._sandbox_target
+        get_provider_class(next(iter(provider)))
+        return self.config.sandbox_config.no_network_provider(provider), metadata
 
     async def _evaluate_in_sandbox(self, entry: dict[str, Any]) -> dict[str, Any]:
         await self._evaluator.load_metadata()

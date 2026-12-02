@@ -686,11 +686,17 @@ class TestSandboxPath:
         with pytest.raises(ValueError, match="Unknown sandbox provider"):
             server.setup_webserver()
 
+    def test_setup_refuses_enroot_for_a_separate_verifier(self) -> None:
+        server = _make_server()
+        server._sandbox_target = ({"enroot": {}}, {})
+        with pytest.raises(ValueError, match="cannot enforce no_network"):
+            server.setup_webserver()
+
     def test_setup_refuses_the_local_provider(self) -> None:
         # The local provider runs commands on the server's host, which is exactly what this server must not do.
         server = _make_server()
         server._sandbox_target = ({"local": {}}, {})
-        with pytest.raises(ValueError, match="runs submissions only in a sandbox"):
+        with pytest.raises(ValueError, match="cannot enforce no_network"):
             server.setup_webserver()
 
     def test_setup_fails_without_a_provider_config(self, monkeypatch) -> None:
@@ -719,6 +725,7 @@ class TestSandboxPath:
         assert response.num_tests_run == 3
         entry, kwargs = calls[0]
         assert (entry["competition_id"], entry["problem_id"], entry["subtask"]) == ("comp-1", "prob-1", "samples")
+        assert kwargs["provider"]["docker"]["create"]["network"] == "none"
         assert kwargs["evaluator_config"] == self._EVALUATOR_CONFIG
         assert kwargs["metadata"] == {"nemo_gym_server": "competitive_coding_challenges"}
 

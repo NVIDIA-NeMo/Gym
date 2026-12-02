@@ -33,9 +33,7 @@ competitive_coding_challenges_resources_server:
         metadata:
           benchmark: competitive-coding
         provider_options:
-          # Submissions need no network, and must not fetch answers. OpenSandbox and E2B enforce this;
-          # Docker, Enroot, Apptainer and ECS ignore it (for Docker set `network: none` instead), and
-          # Daytona, OpenShell and bwrap reject the key, so remove it for them.
+          # For OpenSandbox, select a router with networking.enforces_network_policy: true.
           network_policy:
             defaultAction: deny
             egress: []

@@ -136,6 +136,11 @@ Where each part runs:
    config_paths:
      - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 
+   sandbox:
+     opensandbox:
+       networking:
+         enforces_network_policy: true  # Select a router that enforces sandbox egress rules.
+
    competitive_coding_challenges_resources_server:
      resources_servers:
        competitive_coding_challenges:
@@ -163,9 +168,9 @@ Where each part runs:
    `sandbox_config.resources.cpu` (8 by default); Communication tasks run a manager and the
    submission per test, so about half the CPUs keeps them from competing. The default
    `sandbox_config.provider_options.network_policy` denies all egress on OpenSandbox and E2B.
-   Docker, Enroot, Apptainer and ECS ignore the key, so they need their own setting (Docker's
-   `network: none`, as above; Enroot cannot cut the network). Daytona, OpenShell and bwrap reject it,
-   so remove it for them. The `local` provider is refused: it would run submissions on the host.
+   The verifier forces Docker's network to `none` and disables Internet on E2B. With OpenSandbox,
+   use an enforcing router and set `sandbox.opensandbox.networking.enforces_network_policy=true`.
+   Other providers are refused at startup.
 
    The sandbox must let `run.sh` raise the stack limit (`ulimit -s unlimited`): its hard
    `RLIMIT_STACK` must be unlimited, or the process needs `CAP_SYS_RESOURCE`. Otherwise
