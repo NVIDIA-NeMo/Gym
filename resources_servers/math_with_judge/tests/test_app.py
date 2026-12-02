@@ -2077,9 +2077,20 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
     assert wire["verifier_group"]["image"] == "python:3.13-slim"
 
 
-@mark.skipif(not shutil.which("docker"), reason="the check runs in a Docker sandbox")
+def _docker_answers() -> bool:
+    try:
+        return (
+            shutil.which("docker") is not None
+            and subprocess.run(["docker", "info"], capture_output=True, timeout=30).returncode == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 async def test_the_check_runs_for_real_in_a_lent_docker_sandbox() -> None:
     # The whole lent path on a real provider: borrow, install the runtime, upload, run the check, release.
+    if not _docker_answers():
+        skip("the check runs in a Docker sandbox, and no Docker daemon answers")
     server = LibraryJudgeMathResourcesServer(
         config=LibraryJudgeMathResourcesServerConfig(
             host="127.0.0.1",
@@ -2102,15 +2113,17 @@ async def test_the_check_runs_for_real_in_a_lent_docker_sandbox() -> None:
             global_config=global_config,
         )
         try:
-            config = VerifierSandboxConfig(provider="sandbox", ttl_s=900)
-            workdir = math_with_judge_app.VERIFIER_SANDBOX_WORKDIR
-            await owner.create(
-                "verify", owner.spec(config, image=server.config.verifier_sandbox_image, workdir=workdir)
-            )
-            access = await owner.access("verify", workdir=workdir)
+            # A cold host first builds the runtime (uv, a Python download and PyPI) and pulls the image.
+            async with asyncio.timeout(900):
+                config = VerifierSandboxConfig(provider="sandbox", ttl_s=900)
+                workdir = math_with_judge_app.VERIFIER_SANDBOX_WORKDIR
+                await owner.create(
+                    "verify", owner.spec(config, image=server.config.verifier_sandbox_image, workdir=workdir)
+                )
+                access = await owner.access("verify", workdir=workdir)
 
-            right = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{0.5}.")
-            wrong = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{2}.")
+                right = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{0.5}.")
+                wrong = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{2}.")
         finally:
             await owner.aclose()
 
