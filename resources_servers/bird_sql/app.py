@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -348,9 +349,10 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 f"BIRD verifier sandbox from image {self.config.sandbox_config.image!r} cannot grade: {e}"
             ) from e
         logger.warning(
-            "BIRD verifier sandbox ready: image %s grades with SQLite %s",
+            "BIRD verifier sandbox ready: image %s grades with SQLite %s (this server's Python has %s)",
             self.config.sandbox_config.image,
             sqlite_version,
+            sqlite3.sqlite_version,
         )
 
     @staticmethod

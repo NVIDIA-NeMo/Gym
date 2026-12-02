@@ -249,6 +249,34 @@ class ScriptedProvider(FakeSandboxProvider):
         target_path.write_text(self.result_text)
 
 
+class FakeRuntime:
+    """Stands in for GRADER_RUNTIME: records installs instead of uploading a CPython build."""
+
+    python = "/tmp/nemo-gym-bird-sql-grader-runtime-test/python/bin/python3"
+
+    def __init__(self, *, installed: bool = False, error: Exception | None = None) -> None:
+        self.installed = installed
+        self.error = error
+        self.installs: list[AsyncSandbox] = []
+
+    async def is_installed(self, sandbox: AsyncSandbox) -> bool:
+        return self.installed
+
+    async def install(self, sandbox: AsyncSandbox, *, timeout_s: float) -> None:
+        self.installs.append(sandbox)
+        if self.error is not None:
+            raise self.error
+        self.installed = True
+
+
+@pytest.fixture(autouse=True)
+def runtime(monkeypatch) -> FakeRuntime:
+    """No test here downloads or uploads the CPython build: grades on the default config get this instead."""
+    fake = FakeRuntime()
+    monkeypatch.setattr("resources_servers.bird_sql.verifier_sandbox.GRADER_RUNTIME", fake)
+    return fake
+
+
 async def grade(provider: ScriptedProvider, database: Path, **config) -> SqliteGrade:
     return await grade_in_fresh_sandbox(
         provider=provider,
@@ -275,10 +303,10 @@ def uploaded_request(provider: ScriptedProvider) -> tuple[str, dict]:
 
 class TestFreshSandbox:
     @pytest.mark.asyncio
-    async def test_delivers_the_runner_request_and_database_then_stops(self, database):
+    async def test_delivers_the_runner_request_and_database_then_stops(self, database, runtime):
         provider = ScriptedProvider()
 
-        result = await grade(provider, database)
+        result = await grade(provider, database, image="grader:test")
 
         assert result == SqliteGrade(match=True, error=None)
         work_dir, request = uploaded_request(provider)
@@ -296,13 +324,37 @@ class TestFreshSandbox:
             "database_bytes": database.stat().st_size,
         }
         assert database_uploads(provider) == [(database, f"{work_dir}/TestDB.sqlite")]
-        assert spec.image == "python:3.13.14-slim-trixie"
+        assert spec.image == "grader:test"
         assert spec.metadata == {"sandbox-api": "scripted", "db_id": "TestDB"}
         assert spec.ttl_s == 600 + runner_timeout_s(30.0) + 300
+        # The pinned runtime goes into the new sandbox, and the runner runs on it.
+        assert len(runtime.installs) == 1
         [(command, kwargs)] = provider.commands
-        assert command.startswith(f"cd {work_dir} && python3 sandbox_runner.py request.json result.json")
+        assert command.startswith(f"cd {work_dir} && {runtime.python} sandbox_runner.py request.json result.json")
         assert kwargs["timeout_s"] == runner_timeout_s(30.0) == 110.0
         assert provider.closed == ["fake-1"]
+
+    @pytest.mark.asyncio
+    async def test_a_configured_interpreter_runs_the_runner_without_the_runtime(self, database, runtime):
+        provider = ScriptedProvider()
+
+        await grade(provider, database, python="/usr/bin/python3")
+
+        assert runtime.installs == []
+        [(command, _kwargs)] = provider.commands
+        assert " && /usr/bin/python3 sandbox_runner.py request.json result.json" in command
+
+    @pytest.mark.asyncio
+    async def test_a_runtime_that_cannot_be_installed_is_provider_unavailable(self, database, monkeypatch):
+        failing = FakeRuntime(error=RuntimeError("Downloading the Python build failed with HTTP 503"))
+        monkeypatch.setattr("resources_servers.bird_sql.verifier_sandbox.GRADER_RUNTIME", failing)
+        provider = ScriptedProvider()
+
+        with pytest.raises(SandboxVerificationError) as raised:
+            await grade(provider, database)
+
+        assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "HTTP 503" in str(raised.value)
+        assert provider.commands == [] and provider.closed == ["fake-1"]
 
     @pytest.mark.asyncio
     async def test_databases_dir_grades_the_image_copy_without_uploading(self, database):
@@ -408,7 +460,9 @@ class TestLentSandbox:
     """The verifier group lent to /verify gets the same runner, request and database, in a directory of its own."""
 
     @pytest.mark.asyncio
-    async def test_delivers_the_runner_request_and_database_into_a_new_directory_and_leaves_the_group(self, database):
+    async def test_delivers_the_runner_request_and_database_into_a_new_directory_and_leaves_the_group(
+        self, database, runtime
+    ):
         provider = ScriptedProvider()
         sandbox = await lent_sandbox(provider)
 
@@ -435,7 +489,9 @@ class TestLentSandbox:
         assert database_uploads(provider) == [(database, f"{work_dir}/TestDB.sqlite")]
         mkdir, runner = provider.commands
         assert mkdir[0] == f"mkdir -p {work_dir}"
-        assert runner[0].startswith(f"cd {work_dir} && python3 sandbox_runner.py request.json result.json")
+        # The group gets the pinned runtime, and the runner runs on it.
+        assert runtime.installs == [sandbox]
+        assert runner[0].startswith(f"cd {work_dir} && {runtime.python} sandbox_runner.py request.json result.json")
         assert runner[1]["timeout_s"] == runner_timeout_s(30.0)
         # The thread caps a fresh sandbox of the same resources starts with.
         assert runner[1]["env"] == cpu_cap_env(1)
@@ -453,6 +509,25 @@ class TestLentSandbox:
         assert request["database"] == "/data/bird/TestDB/TestDB.sqlite"
         assert request["delete_database"] is False and request["database_bytes"] is None
         assert database_uploads(provider) == []
+
+    @pytest.mark.asyncio
+    async def test_a_group_that_has_the_runtime_is_not_given_it_again(self, database, runtime):
+        runtime.installed = True
+
+        await grade_lent(await lent_sandbox(ScriptedProvider()), database)
+
+        assert runtime.installs == []
+
+    @pytest.mark.asyncio
+    async def test_a_runtime_that_cannot_be_installed_is_provider_unavailable(self, database, runtime):
+        runtime.error = RuntimeError("Installing the bird-sql-grader Python runtime failed with 2")
+        provider = ScriptedProvider()
+
+        with pytest.raises(SandboxVerificationError) as raised:
+            await grade_lent(await lent_sandbox(provider), database)
+
+        assert raised.value.failure_kind == PROVIDER_UNAVAILABLE and "failed with 2" in str(raised.value)
+        assert not any("sandbox_runner.py" in command for command, _ in provider.commands)
 
     @pytest.mark.asyncio
     async def test_a_failed_database_upload_is_provider_unavailable_and_runs_no_query(self, database):

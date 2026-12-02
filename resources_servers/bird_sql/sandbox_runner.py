@@ -29,7 +29,7 @@ from pathlib import Path
 if sys.version_info < (3, 11):
     # eval_utils' timeouts rely on asyncio.TimeoutError being TimeoutError; on an older Python every slow query
     # would crash the runner instead of scoring as a timeout.
-    sys.exit(f"the BIRD verifier image needs Python 3.11+, got {sys.version}")
+    sys.exit(f"the BIRD grader needs Python 3.11+, got {sys.version}")
 
 from eval_utils import execute_and_compare  # noqa: E402
 

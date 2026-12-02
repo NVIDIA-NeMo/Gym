@@ -50,11 +50,16 @@ a query also matched a question whose gold result is empty.
   `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. The server refuses to start
   without it, since it runs the startup probe and every grade that no group is lent for. The shipped
   `verifier_sandbox.provider` names the same block.
-- **Image and database.** `sandbox_config.image` (default `python:3.13.14-slim-trixie`) needs Python 3.11+ with
-  `sqlite3`, and the shell its provider runs commands with (bash for E2B and OpenSandbox, so not Alpine).
-  Its SQLite version decides which SQL functions a query can call, so keep it pinned. The default image has SQLite
-  3.46.1, which lacks `IF()` (added in 3.48), while a server's own uv-managed Python may have a newer SQLite. A model
-  answer using `IF()` now fails as the model's error; `IIF()` and `CASE` work. The row's database
+- **Python and SQLite.** The runner runs on a pinned Python, not the image's: the python-build-standalone CPython
+  3.13.14 build (SQLite 3.53.1) that uv also gives this server's environment, so a query gets the functions (`IF()`,
+  `median`, two-argument `IIF`) and the query planner the grader had on the server. The server downloads it once
+  (about 35 MB, checked against its pinned SHA-256, cached under Gym's `cache_dir`; `UV_PYTHON_INSTALL_MIRROR` names
+  a mirror) and uploads it into each sandbox or lent group, where it unpacks to about 104 MB under `/tmp`; on local
+  Docker that adds about 1.4 s per grade. `sandbox_config.image` (default `python:3.13.14-slim-trixie`) then needs
+  only the shell its provider runs commands with (bash for E2B and OpenSandbox, so not Alpine), `tar` and `gzip`.
+  Setting `sandbox_config.python` to an interpreter in the image skips the upload, and that interpreter's SQLite then
+  decides which functions a query can call and how fast it runs.
+- **Database.** The row's database
   is uploaded into each grade's directory (dev's largest is about 600 MB). To skip the upload, set
   `sandbox_config.databases_dir` to a directory of an image, or of a read-only provider mount, that holds
   `<db_id>/<db_id>.sqlite`; the Environment Server's `verifier_sandbox` needs the same mount.

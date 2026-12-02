@@ -7,7 +7,8 @@ the request go in as files, and the row's database is uploaded from this server 
 ``databases_dir``). The runner and its request are self-contained, with the database path relative to the runner's
 directory, so the same files grade in the verifier group an Environment Server lends ``/verify``
 (``grade_in_lent_sandbox``, through ``run_verification_in_sandbox``) and in a fresh sandbox of this server's own
-(``grade_in_fresh_sandbox``, through ``run_verification_sandbox``).
+(``grade_in_fresh_sandbox``, through ``run_verification_sandbox``). The runner runs on ``GRADER_RUNTIME``, a pinned
+Python uploaded into the sandbox, so the queries run on the same SQLite whatever the image ships.
 
 A sandbox that cannot start, run the runner or report a valid result raises ``SandboxVerificationError``: the grade is
 inconclusive, which the caller masks instead of scoring the answer zero. Nothing falls back to running on the host.
@@ -21,14 +22,21 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
+from nemo_gym.agents import SandboxPythonRuntime
 from nemo_gym.sandbox import AsyncSandbox, cpu_cap_env
 from nemo_gym.verification import SandboxVerificationConfig, run_verification_in_sandbox, run_verification_sandbox
 from resources_servers.bird_sql.eval_utils import _OUTER_TIMEOUT_BUFFER_S
 
 
 _HERE = Path(__file__).parent
-# The runner imports eval_utils, which uses only the standard library, so any image with Python 3.11+ runs both.
+# The runner imports eval_utils, and both use only the standard library.
 _RUNNER_SOURCES = {name: (_HERE / name).read_text() for name in ("sandbox_runner.py", "eval_utils.py")}
+# The runner's interpreter: the pinned CPython build (3.13.14, with SQLite 3.53.1) that uv also gives this server's own
+# environment, so a query gets the functions and the query planner the host grader had, whatever SQLite the image has.
+# Built once on this host (downloaded and checked; see SandboxPythonRuntime) and uploaded once into each sandbox.
+GRADER_RUNTIME = SandboxPythonRuntime(harness="bird-sql-grader", requirements=(), import_check="import sqlite3")
+# Covers a cold host download of the CPython build (about 35 MB) and the upload and unpacking in the sandbox.
+_RUNTIME_INSTALL_TIMEOUT_S = 600.0
 # Interpreter start-up and writing the result, on top of the two queries.
 _RUNNER_OVERHEAD_S = 30.0
 # The startup probe grades this as both the gold and the model's query: it must match, and returns the version.
@@ -37,10 +45,15 @@ _ERROR_TAGS = frozenset({"gold_sql_error", "gold_sql_timeout", "pred_sql_error",
 
 
 class BirdSqlSandboxConfig(SandboxVerificationConfig):
-    """The verifier sandbox: one per grade. The image's SQLite decides which SQL functions a query can call."""
+    """The verifier sandbox: one per grade, from this server's provider, or the group an Environment Server lends."""
 
-    # Debian-based, so it has the bash that most providers exec through. Its SQLite is 3.46.1, which lacks IF() (3.48).
+    # Debian-based, so it has the bash that most providers exec through and the bash, tar and gzip the runtime's
+    # installer needs. Its own Python and SQLite (3.46.1) are not used unless ``python`` names them.
     image: str | None = "python:3.13.14-slim-trixie"
+    # Interpreter in the sandbox that runs the runner. Unset, ``GRADER_RUNTIME`` is uploaded and runs it. Naming an
+    # interpreter the image has skips the upload, and that interpreter's SQLite then decides which functions a query
+    # can call and how fast it runs.
+    python: str | None = None
     # Absolute directory in the sandbox; each grade uses its own subdirectory for the runner, request and database.
     work_dir: str = "/tmp/bird_sql"
     # Directory in the image, or a read-only provider mount, that holds ``<db_id>/<db_id>.sqlite``. Unset, the row's
@@ -112,16 +125,22 @@ async def grade_in_fresh_sandbox(
             ``verifier_error`` if it could not run the runner or report a valid result.
     """
     request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
+
+    async def setup(sandbox: AsyncSandbox, call_dir: str) -> None:
+        await _ensure_runtime(sandbox, config)
+        if deliver_database is not None:
+            await deliver_database(sandbox, call_dir)
+
     return await run_verification_sandbox(
         provider=provider,
-        config=config,
+        config=config.model_copy(update={"python": _python(config)}),
         files=_RUNNER_SOURCES,
         request=request,
         exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
         parse_result=parse_grade,
         metadata=metadata,
         work_dir=config.work_dir,
-        setup=deliver_database,
+        setup=setup,
     )
 
 
@@ -148,6 +167,12 @@ async def grade_in_lent_sandbox(
     """
     request, deliver_database = _grade_request(config, database, db_id, gold_sql, pred_sql, sql_execution_timeout_s)
     request["lock_path"] = f"{config.work_dir.rstrip('/')}/.grade.lock"
+
+    async def setup(held: AsyncSandbox, call_dir: str) -> None:
+        await _ensure_runtime(held, config)
+        if deliver_database is not None:
+            await deliver_database(held, call_dir)
+
     return await run_verification_in_sandbox(
         sandbox,
         files=_RUNNER_SOURCES,
@@ -155,11 +180,26 @@ async def grade_in_lent_sandbox(
         exec_timeout_s=runner_timeout_s(sql_execution_timeout_s),
         parse_result=parse_grade,
         work_dir=config.work_dir,
-        python=config.python,
+        python=_python(config),
         # The environment a fresh sandbox of config starts with.
         env=cpu_cap_env(config.resources.cpu) | config.env,
-        setup=deliver_database,
+        setup=setup,
     )
+
+
+def _python(config: BirdSqlSandboxConfig) -> str:
+    """The interpreter that runs the runner: the configured one, or the pinned runtime's."""
+    return config.python or GRADER_RUNTIME.python
+
+
+async def _ensure_runtime(sandbox: AsyncSandbox, config: BirdSqlSandboxConfig) -> None:
+    """Upload the pinned runtime into ``sandbox`` unless an interpreter is configured or it is already there.
+
+    A runtime an earlier attempt installed in a lent group is reused. A failure raises, which the caller reports as a
+    sandbox that could not take the files (``provider_unavailable``).
+    """
+    if config.python is None and not await GRADER_RUNTIME.is_installed(sandbox):
+        await GRADER_RUNTIME.install(sandbox, timeout_s=_RUNTIME_INSTALL_TIMEOUT_S)
 
 
 def _grade_request(
@@ -200,10 +240,10 @@ async def probe_sandbox(
     sql_execution_timeout_s: float,
     metadata: Mapping[str, str],
 ) -> str:
-    """Grade one known answer the way every row is graded, and return the image's SQLite version.
+    """Grade one known answer the way every row is graded, and return the SQLite version that grades.
 
-    Run once at startup with a small database, so a provider that cannot start sandboxes or deliver the database, an
-    image without Python 3.11+ or the shell its provider runs commands with, or a ``databases_dir`` the image lacks
+    Run once at startup with a small database, so a provider that cannot start sandboxes or deliver the database or
+    the runtime, an image without the shell its provider runs commands with, or a ``databases_dir`` the image lacks
     fails the server instead of masking every row.
 
     Raises:
