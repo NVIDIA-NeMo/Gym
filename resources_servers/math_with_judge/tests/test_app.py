@@ -1999,25 +1999,32 @@ class TestLentSandboxCheck:
 
         assert response.status_code == 422 and "cannot run the check's runtime" in response.json()["detail"]
 
-    async def test_inconclusive_checks_that_repeat_past_one_round_refuse_the_request(
+    async def test_inconclusive_checks_refuse_the_request_only_once_they_persist(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
-        # Two checks run at once; a third failure in a row is no burst but a lent sandbox this host never reaches.
+        # Two checks run at once. A burst of failures, even one queued far past that, is masked: a provider that is down
+        # for a while recovers. Failures that go on with no check run for _PERSISTENT_FAILURE_SECONDS are refused.
         server.config = server.config.model_copy(update={"library_verifier_max_concurrency": 2})
+        clock = [1000.0]
+        monkeypatch.setattr(math_with_judge_app, "monotonic", lambda: clock[0])
         monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
         borrow = AsyncMock(side_effect=RuntimeError("no such container"))
         monkeypatch.setattr(math_with_judge_app, "borrow", borrow)
 
-        assert [(await server.verify(self._request("\\boxed{4}"))).mask_sample for _ in range(2)] == [True, True]
+        burst = await asyncio.gather(*(server.verify(self._request("\\boxed{4}")) for _ in range(10)))
+        assert all(response.mask_sample for response in burst)
+        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS
         with raises(HTTPException) as refused:
             await server.verify(self._request("\\boxed{4}"))
-        assert refused.value.status_code == 422 and "3 checks in a row" in refused.value.detail
+        assert refused.value.status_code == 422 and "11 checks in a row" in refused.value.detail
 
-        # One check that runs starts the count again.
-        borrow.side_effect = None
-        borrow.return_value = _FakeLentSandbox(tmp_path)
+        # A quiet gap as long starts a new run of failures, and so does a check that runs.
+        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS + 1
+        assert (await server.verify(self._request("\\boxed{4}"))).mask_sample
+        borrow.side_effect, borrow.return_value = None, _FakeLentSandbox(tmp_path)
         assert (await server.verify(self._request("\\boxed{4}"))).reward == 1.0
         borrow.side_effect = RuntimeError("no such container")
+        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS
         assert (await server.verify(self._request("\\boxed{4}"))).mask_sample
 
     def test_the_check_script_times_out_like_the_server_check(self, tmp_path: Path) -> None:

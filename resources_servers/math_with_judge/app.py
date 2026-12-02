@@ -22,6 +22,7 @@ import unicodedata
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from pathlib import Path
+from time import monotonic
 from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
@@ -84,6 +85,9 @@ LIBRARY_CHECK_RUNTIME = SandboxPythonRuntime(
         "antlr4-python3-runtime==4.9.3",
     ),
 )
+# How long checks that could not run, with none run between them, must go on before a further one is refused rather
+# than masked: a provider that is down for a few minutes recovers, and one this server never reaches does not.
+_PERSISTENT_FAILURE_SECONDS = 300.0
 # Time the runtime's interpreter may take to start and import Math-Verify before the check's own timeout starts.
 _SANDBOX_CHECK_STARTUP_SECONDS = 60.0
 # The sandbox the Environment Server lent to the /verify request being served, if any.
@@ -500,8 +504,11 @@ Example output: "My final verdict is different [[A!=B]]"."""
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
 
-        # Checks in a row that could not run, with none run since: see _bounded_check.
+        # Checks in a row that could not run, with none run since, when that run began and when it last failed: see
+        # _bounded_check.
         self._inconclusive_in_a_row = 0
+        self._inconclusive_since = 0.0
+        self._last_inconclusive_at: float | None = None
         # Bounds the verifier sandboxes this server uses at once, from borrow or start to release. The host's share of
         # each is the runtime upload and the provider's calls, while the check runs on the sandbox's CPU, so a slot held
         # only around the check would leave the uploads unbounded.
@@ -626,7 +633,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             _RuntimeBuildError: When this host cannot build the check's runtime.
             HTTPException: 422, which the Environment Server does not retry, for an error every request would repeat:
                 a provider this server cannot load, an image that cannot run the runtime, or checks that could not run
-                more times in a row than ``library_verifier_max_concurrency``.
+                more times in a row than ``library_verifier_max_concurrency`` over ``_PERSISTENT_FAILURE_SECONDS``.
         """
         return await self._bounded_check(
             lambda: self._check_in_lent_sandbox(access, expected_answer, generated_answer)
@@ -650,15 +657,29 @@ Example output: "My final verdict is different [[A!=B]]"."""
             try:
                 reward, extracted_answer, outcome = await check()
             except InconclusiveCheck as error:
+                now = monotonic()
+                if (
+                    self._last_inconclusive_at is None
+                    or now - self._last_inconclusive_at > _PERSISTENT_FAILURE_SECONDS
+                ):
+                    # A quiet gap starts a new run, so failures of an earlier one do not count against this one.
+                    self._inconclusive_in_a_row, self._inconclusive_since = 0, now
                 self._inconclusive_in_a_row += 1
-                # More inconclusive checks in a row than run at once is no burst of concurrent failures but one that
-                # repeats, such as a lent sandbox this host cannot reach: refused, as masking would hide it.
-                if self._inconclusive_in_a_row > self.config.library_verifier_max_concurrency:
+                self._last_inconclusive_at = now
+                # A failure that persists, such as a lent sandbox this host cannot reach, is refused, as masking would
+                # hide it. A burst, even one queued far past the checks that run at once, is masked: it recovers.
+                lasted = now - self._inconclusive_since
+                if (
+                    self._inconclusive_in_a_row > self.config.library_verifier_max_concurrency
+                    and lasted >= _PERSISTENT_FAILURE_SECONDS
+                ):
                     raise HTTPException(
-                        422, f"{self._inconclusive_in_a_row} checks in a row could not run; the last: {error}"
+                        422,
+                        f"{self._inconclusive_in_a_row} checks in a row over {lasted:.0f} s could not run; "
+                        f"the last: {error}",
                     ) from error
                 raise
-            self._inconclusive_in_a_row = 0
+            self._inconclusive_in_a_row, self._last_inconclusive_at = 0, None
             if outcome in ("timeout", "crashed"):
                 operation.outcome = outcome
             return reward, extracted_answer
