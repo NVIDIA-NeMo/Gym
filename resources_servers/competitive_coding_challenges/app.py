@@ -35,6 +35,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyRequest,
     BaseVerifyResponse,
     ResourcesSeedSessionRequest,
+    ReverifyMode,
     SandboxGroupSpec,
     SimpleResourcesServer,
     VerifierMode,
@@ -119,6 +120,10 @@ def _resolve_test_file(test_file: str) -> str:
 
 
 class CompetitiveCodingChallengesResourcesServerConfig(BaseResourcesServerConfig):
+    # /verify grades only the request against this config and its problem data, so `gym eval reverify`, which lends no
+    # sandbox, grades a kept answer again the same way, in a fresh sandbox of this server's own.
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
+
     # These fields are populated from the NeMo-Gym config tree, so they can be
     # overridden from `run_grpo_nemo_gym.py` via Hydra CLI args instead of being
     # hard-coded in the server implementation.

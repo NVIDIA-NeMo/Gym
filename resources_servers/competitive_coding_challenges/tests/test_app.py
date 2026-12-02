@@ -58,7 +58,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
-from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, ResourcesSeedSessionRequest
+from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, ResourcesSeedSessionRequest, ReverifyMode
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.competitive_coding_challenges import sandbox_evaluator
 from resources_servers.competitive_coding_challenges.app import (
@@ -901,6 +901,11 @@ class TestLentVerifierGroup:
         # Each admitted episode holds a group while its grade waits for a slot, so admission bounds the live groups.
         assert config.max_concurrent_episodes is not None
         assert config.max_concurrent_episodes <= grader.num_parallel_requests
+
+    async def test_reverify_grades_again_without_force(self) -> None:
+        # gym eval reverify lends no sandbox and refuses a server that does not report stateless, so a kept answer is
+        # graded again through the fallback to this server's own sandbox.
+        assert await _make_server().get_reverify_mode() == ReverifyMode.STATELESS
 
     def test_the_access_is_read_from_the_wire_key_and_never_dumped(self) -> None:
         request = _lent_request()
