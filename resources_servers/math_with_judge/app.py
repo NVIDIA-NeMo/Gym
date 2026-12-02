@@ -25,12 +25,12 @@ from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
-from nemo_gym.agents import SandboxPythonRuntime, probe_sandbox_platform
-from nemo_gym.config import ModelServerRef
+from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
+from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
     PROVIDER_REQUEST_FAILED,
     PROVIDER_UNAVAILABLE,
@@ -40,7 +40,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, upload_text
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, get_provider_class, resolve_provider_config, upload_text
 from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
     BaseResourcesServerConfig,
@@ -96,8 +96,8 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     # Additional address space the verifier child may allocate in the Linux grading sandbox.
     library_verifier_memory_limit_mb: PositiveInt | None = 4096
     library_verifier_max_concurrency: PositiveInt = 32
-    # The image of the sandbox the Environment Server lends to /verify. The check's Python runtime is uploaded into
-    # it, so any Linux image with a shell works.
+    # The image of the verifier's sandbox. The check's Python runtime is uploaded into it, so the image needs only bash,
+    # tar with gzip, an executable /tmp, and glibc 2.17 or later or musl, on x86_64 or aarch64.
     verifier_sandbox_image: str = "python:3.13-slim"
     # Bounds building (on the first check) and installing the check's Python runtime in a sandbox lent to /verify.
     sandbox_install_timeout_seconds: PositiveFloat = 900.0
@@ -386,7 +386,7 @@ class _RuntimeBuildError(RuntimeError):
 
 
 class InconclusiveCheck(Exception):
-    """The check could not run in the lent sandbox: the environment failed, not the policy, so the sample is masked."""
+    """The check could not run in its sandbox: the environment failed, not the policy, so the sample is masked."""
 
     def __init__(self, failure_kind: str, reason: str) -> None:
         super().__init__(reason)
@@ -405,9 +405,39 @@ class InconclusiveCheck(Exception):
         }
 
 
+def _is_provider_config_error(reference: str, error: Exception) -> bool:
+    """Whether a sandbox that could not be borrowed or started failed on this server's configuration.
+
+    That is a missing provider SDK, or a provider block ``reference`` that does not resolve to a provider class here.
+    Every request would fail alike, so it is refused rather than masked. Any other failure, such as a sandbox that has
+    gone away, is not.
+    """
+    if isinstance(error, ImportError):
+        return True
+    if not isinstance(error, (TypeError, ValueError)):
+        return False
+    try:
+        ((name, _),) = resolve_provider_config(reference, get_global_config_dict()).items()
+        get_provider_class(name)
+    except (ImportError, TypeError, ValueError):
+        return True
+    return False
+
+
+def _image_refusal(reason: str) -> HTTPException:
+    """HTTP 422 for a verifier image that cannot run the check's runtime: every sandbox of it fails alike."""
+    return HTTPException(
+        422,
+        f"The verifier image cannot run the check's runtime: {reason}. It needs bash, tar with gzip, an executable "
+        "/tmp, and glibc 2.17 or later or musl.",
+    )
+
+
 @contextlib.contextmanager
-def checks_in_lent_sandbox(access: SandboxAccess) -> Iterator[None]:
+def checks_in_lent_sandbox(access: SandboxAccess | None) -> Iterator[None]:
     """Run the Math-Verify checks made in this context in ``access``, the sandbox lent to /verify.
+
+    With none lent, they run in the server's own_verifier_sandbox.
 
     A subclass whose ``verify`` does not call this class's ``verify`` wraps its grading in this and masks the sample on
     ``InconclusiveCheck``, so its checks run where this class's do.
@@ -461,6 +491,8 @@ Example output: "My final verdict is different [[A!=B]]"."""
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
 
+        # Checks in a row that could not run, with none run since: see _bounded_check.
+        self._inconclusive_in_a_row = 0
         # Bound concurrent checks and runtime uploads across the verifier sandboxes.
         self._library_verifier_semaphore = MeteredSemaphore(
             self.config.library_verifier_max_concurrency,
@@ -580,6 +612,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
         Raises:
             InconclusiveCheck: When the sandbox cannot run the check; the caller masks the sample.
             _RuntimeBuildError: When this host cannot build the check's runtime.
+            HTTPException: 422, which the Environment Server does not retry, for an error every request would repeat:
+                a provider this server cannot load, an image that cannot run the runtime, or checks that could not run
+                more times in a row than ``library_verifier_max_concurrency``.
         """
         return await self._bounded_check(
             lambda: self._check_in_lent_sandbox(access, expected_answer, generated_answer)
@@ -600,7 +635,18 @@ Example output: "My final verdict is different [[A!=B]]"."""
         async with resources_operation(
             self._library_verifier_semaphore, operation="verify", executor="other"
         ) as operation:
-            reward, extracted_answer, outcome = await check()
+            try:
+                reward, extracted_answer, outcome = await check()
+            except InconclusiveCheck as error:
+                self._inconclusive_in_a_row += 1
+                # More inconclusive checks in a row than run at once is no burst of concurrent failures but one that
+                # repeats, such as a lent sandbox this host cannot reach: refused, as masking would hide it.
+                if self._inconclusive_in_a_row > self.config.library_verifier_max_concurrency:
+                    raise HTTPException(
+                        422, f"{self._inconclusive_in_a_row} checks in a row could not run; the last: {error}"
+                    ) from error
+                raise
+            self._inconclusive_in_a_row = 0
             if outcome in ("timeout", "crashed"):
                 operation.outcome = outcome
             return reward, extracted_answer
@@ -610,11 +656,9 @@ Example output: "My final verdict is different [[A!=B]]"."""
     ) -> tuple[float, str | None, str]:
         try:
             sandbox = await borrow(access)
-        except (ImportError, ValueError):
-            # A missing provider SDK or a provider block this server cannot resolve would mask every sample: fail the
-            # request instead, which the Environment Server retries as an infrastructure failure.
-            raise
         except Exception as error:
+            if _is_provider_config_error(access.connection.provider_config_ref, error):
+                raise HTTPException(422, f"Cannot borrow the sandbox lent to /verify: {error!r}") from error
             raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"borrowing the lent sandbox failed: {error!r}") from error
         try:
             return await self._check_in_sandbox(sandbox, expected_answer, generated_answer)
@@ -638,6 +682,8 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 key, owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
             )
         except Exception as error:
+            if _is_provider_config_error(config.provider, error):
+                raise HTTPException(422, f"Cannot start a verifier sandbox: {error!r}") from error
             raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}") from error
         try:
             return await self._check_in_sandbox(sandbox, expected_answer, generated_answer)
@@ -659,6 +705,8 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     try:
                         async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
                             await LIBRARY_CHECK_RUNTIME.archives(platform)
+                    except SandboxRuntimeInstallError:
+                        raise
                     except (RuntimeError, TimeoutError) as error:
                         raise _RuntimeBuildError(
                             f"building the check's runtime on this host failed: {error}"
@@ -666,8 +714,18 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     await LIBRARY_CHECK_RUNTIME.install(sandbox, timeout_s=self.config.sandbox_install_timeout_seconds)
             except _RuntimeBuildError:
                 raise
-            except (RuntimeError, TimeoutError) as error:
-                raise InconclusiveCheck(VERIFIER_ERROR, f"installing the check's runtime failed: {error}") from error
+            except SandboxRuntimeInstallError as error:
+                if error.error_type is None and (error.return_code is None or error.return_code < 128):
+                    # The sandbox ran the step to its end and it failed, as it will in every sandbox of this image.
+                    raise _image_refusal(str(error)) from error
+                raise InconclusiveCheck(
+                    PROVIDER_REQUEST_FAILED, f"installing the check's runtime failed: {error}"
+                ) from error
+            except Exception as error:
+                # The sandbox did not finish a step, for example because it was stopped meanwhile.
+                raise InconclusiveCheck(
+                    PROVIDER_REQUEST_FAILED, f"installing the check's runtime failed: {error!r}"
+                ) from error
             directory = f"{LIBRARY_CHECK_RUNTIME.directory}/checks/{uuid4().hex}"
             prepared = await sandbox.exec(f"mkdir -p {shlex.quote(directory)}", cwd="/", timeout_s=30)
             if prepared.return_code != 0 or prepared.error_type is not None:
@@ -689,12 +747,16 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 cwd="/",
                 timeout_s=self.config.library_verifier_timeout_seconds + _SANDBOX_CHECK_STARTUP_SECONDS,
             )
-        except (InconclusiveCheck, _RuntimeBuildError):
+        except (InconclusiveCheck, _RuntimeBuildError, HTTPException):
             raise
         except Exception as error:
             raise InconclusiveCheck(PROVIDER_REQUEST_FAILED, f"the verifier sandbox failed: {error!r}") from error
         if result.error_type is not None:
             raise InconclusiveCheck(PROVIDER_REQUEST_FAILED, f"the check did not finish: {result.error_type}")
+        if result.return_code in (126, 127):
+            raise _image_refusal(
+                f"its Python cannot start (exit {result.return_code}): {(result.stderr or '')[-2000:]}"
+            )
         lines = (result.stdout or "").strip().splitlines()
         try:
             if result.return_code != 0 or not lines:

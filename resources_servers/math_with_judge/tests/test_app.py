@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from math_verify.errors import TimeoutException
 from pytest import MonkeyPatch, approx, fixture, mark, raises, skip
 from sympy import sympify
 from sympy.parsing import sympy_parser
 
+from nemo_gym.agents import SandboxRuntimeInstallError
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -48,7 +50,12 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResult
 from nemo_gym.sandbox.providers import registry as provider_registry
 from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle, SandboxSpec
-from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, SandboxGroupSpec
+from nemo_gym.server_runtime import (
+    ResourcesSeedSessionRequest,
+    ReverifyMode,
+    SandboxGroupSpec,
+    is_retryable_dependency_status,
+)
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.verification import is_judge_failure
@@ -1682,6 +1689,16 @@ class TestLentSandboxCheck:
             ng_sandbox_access=access,
         )
 
+    def _post(self, server: LibraryJudgeMathResourcesServer, answer: str) -> Any:
+        """POST /verify with the loan, which dumps leave out, as the Environment Server sends it."""
+        from fastapi.testclient import TestClient
+
+        request = self._request(answer)
+        row = request.model_dump(mode="json") | {
+            "ng_sandbox_access": request.ng_sandbox_access.model_dump(mode="json")
+        }
+        return TestClient(server.setup_webserver(), raise_server_exceptions=False).post("/verify", json=row)
+
     @mark.parametrize("answer", ["", "4", "\\boxed{4}"])
     def test_verify_without_a_sandbox_refuses_before_scoring(self, server, answer: str) -> None:
         from fastapi.testclient import TestClient
@@ -1801,7 +1818,14 @@ class TestLentSandboxCheck:
         ("borrow_error", "sandbox_kwargs", "install_error", "failure_kind"),
         [
             (RuntimeError("gone"), {}, None, PROVIDER_UNAVAILABLE),
-            (None, {}, RuntimeError("no wheel"), VERIFIER_ERROR),
+            # A group stopped or killed while the runtime installs: the provider failed, not the image.
+            (
+                None,
+                {},
+                SandboxRuntimeInstallError("gone", return_code=-1, error_type="container_gone"),
+                PROVIDER_REQUEST_FAILED,
+            ),
+            (None, {}, SandboxRuntimeInstallError("killed", return_code=137), PROVIDER_REQUEST_FAILED),
             (None, {"error_type": "timeout"}, None, PROVIDER_REQUEST_FAILED),
             (None, {"return_code": 1}, None, VERIFIER_ERROR),
         ],
@@ -1876,14 +1900,85 @@ class TestLentSandboxCheck:
 
         assert most == 1
 
-    async def test_an_unresolvable_provider_fails_the_request(
+    @mark.parametrize(
+        "borrow_error",
+        [ModuleNotFoundError("OpenSandbox SDK is required"), ValueError("no provider block")],
+        ids=["missing_sdk", "unresolvable_block"],
+    )
+    def test_a_provider_this_server_cannot_use_refuses_the_request_for_good(
+        self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch, borrow_error: Exception
+    ) -> None:
+        # Masking would hide the configuration error in every sample, and every retry would fail the same way.
+        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(side_effect=borrow_error))
+        monkeypatch.setattr(math_with_judge_app, "get_global_config_dict", lambda: {})
+
+        response = self._post(server, "\\boxed{4}")
+
+        assert response.status_code == 422 and not is_retryable_dependency_status(response.status_code)
+        assert str(borrow_error) in response.json()["detail"]
+
+    async def test_a_borrow_that_fails_although_the_provider_resolves_masks_the_sample(
         self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch
     ) -> None:
-        # Masking would hide a configuration error in every sample; the Environment Server retries the request.
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(side_effect=ValueError("no provider block")))
+        # The configuration resolves, so the lent sandbox itself failed, for example by going away: not a refusal.
+        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(side_effect=ValueError("sandbox does not exist")))
+        monkeypatch.setattr(math_with_judge_app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
 
-        with raises(ValueError, match="no provider block"):
+        response = await server.verify(self._request("\\boxed{4}"))
+
+        assert (response.reward, response.mask_sample, response.failure_kind) == (0.0, True, PROVIDER_UNAVAILABLE)
+
+    @mark.parametrize(
+        ("install_error", "check_exit"),
+        [
+            (SandboxRuntimeInstallError("bash: not found", return_code=127), None),
+            (SandboxRuntimeInstallError("No sandbox Python runtime is available for Linux on riscv64"), None),
+            (None, 126),
+        ],
+        ids=["installer_cannot_run", "unsupported_platform", "python_cannot_start"],
+    )
+    def test_an_image_that_cannot_run_the_runtime_refuses_the_request_for_good(
+        self,
+        server: LibraryJudgeMathResourcesServer,
+        tmp_path: Path,
+        monkeypatch: MonkeyPatch,
+        install_error: Exception | None,
+        check_exit: int | None,
+    ) -> None:
+        # Every sandbox of the image fails the same way, so masking would hide it in every sample.
+        monkeypatch.setattr(
+            math_with_judge_app, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path, return_code=check_exit))
+        )
+        monkeypatch.setattr(
+            math_with_judge_app,
+            "LIBRARY_CHECK_RUNTIME",
+            _InstalledRuntime(installed=install_error is None, install_error=install_error),
+        )
+
+        response = self._post(server, "\\boxed{4}")
+
+        assert response.status_code == 422 and "cannot run the check's runtime" in response.json()["detail"]
+
+    async def test_inconclusive_checks_that_repeat_past_one_round_refuse_the_request(
+        self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        # Two checks run at once; a third failure in a row is no burst but a lent sandbox this host never reaches.
+        server.config = server.config.model_copy(update={"library_verifier_max_concurrency": 2})
+        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        borrow = AsyncMock(side_effect=RuntimeError("no such container"))
+        monkeypatch.setattr(math_with_judge_app, "borrow", borrow)
+
+        assert [(await server.verify(self._request("\\boxed{4}"))).mask_sample for _ in range(2)] == [True, True]
+        with raises(HTTPException) as refused:
             await server.verify(self._request("\\boxed{4}"))
+        assert refused.value.status_code == 422 and "3 checks in a row" in refused.value.detail
+
+        # One check that runs starts the count again.
+        borrow.side_effect = None
+        borrow.return_value = _FakeLentSandbox(tmp_path)
+        assert (await server.verify(self._request("\\boxed{4}"))).reward == 1.0
+        borrow.side_effect = RuntimeError("no such container")
+        assert (await server.verify(self._request("\\boxed{4}"))).mask_sample
 
     def test_the_check_script_times_out_like_the_server_check(self, tmp_path: Path) -> None:
         request = tmp_path / "request.json"

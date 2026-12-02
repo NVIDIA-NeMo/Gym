@@ -18,7 +18,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nemo_gym.agents.utils import sandbox_python
-from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
+from nemo_gym.agents.utils.sandbox_python import (
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxRuntimeInstallError,
+    probe_sandbox_platform,
+)
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
@@ -111,8 +116,10 @@ async def test_probe_prefers_glibc_over_an_optional_musl_loader(getconf, ldd, mu
 async def test_the_probe_rejects_platforms_without_a_runtime(stdout: str, return_code: int, match: str) -> None:
     sandbox = _ProbedSandbox(SandboxExecResult(stdout=stdout, stderr="", return_code=return_code))
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(SandboxRuntimeInstallError, match=match) as error:
         await probe_sandbox_platform(sandbox)
+    # A platform without a runtime reports no exit status; a probe that failed reports its own.
+    assert (error.value.return_code, error.value.error_type) == (return_code or None, None)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +138,7 @@ def test_wheels_never_need_a_newer_glibc_than_the_sandbox_has(platform: SandboxP
 
 
 def test_a_glibc_older_than_the_python_build_needs_is_rejected() -> None:
-    with pytest.raises(RuntimeError, match="glibc 2.12"):
+    with pytest.raises(SandboxRuntimeInstallError, match="glibc 2.12"):
         SandboxPlatform("x86_64", "gnu", 12).wheel_platform
 
 
@@ -801,8 +808,11 @@ async def test_a_failed_remote_installer_removes_setup_and_preserves_the_runtime
 
     with monkeypatch.context() as patch:
         patch.setattr(task.sandbox, "exec", failed)
-        with pytest.raises(RuntimeError, match=f"failed with {return_code}: installer did not start"):
+        with pytest.raises(
+            SandboxRuntimeInstallError, match=f"failed with {return_code}: installer did not start"
+        ) as error:
             await runtime.install(task.sandbox, timeout_s=60)
+        assert (error.value.return_code, error.value.error_type) == (return_code, None)
 
     assert sorted(os.listdir(runtime.directory)) == ["home", "python"]
     assert accepted.exists()
@@ -849,8 +859,9 @@ async def test_a_remote_installer_keeps_its_setup_when_exec_outcome_is_unknown(t
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(install, timeout=0.1)
         else:
-            with pytest.raises(RuntimeError, match=f"failed with {error_type}"):
+            with pytest.raises(SandboxRuntimeInstallError, match=f"failed with {error_type}") as error:
                 await install
+            assert error.value.error_type == error_type
         assert checking.exists()
         assert remote is not None and not remote.done()
         (setup,) = Path(runtime.directory).glob(".setup-*")
