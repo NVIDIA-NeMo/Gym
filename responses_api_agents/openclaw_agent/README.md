@@ -43,6 +43,13 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
+To let the model see its earlier reasoning after a tool call, add
+`--config responses_api_agents/openclaw_agent/configs/profiles/replay_reasoning.yaml` after your
+OpenClaw and vLLM model configs. This preset keeps OpenClaw’s `thinking` set to `off` and uses the
+reasoning effort configured on the model server. Omit the preset to keep the default behavior.
+If your model’s chat template discards historical reasoning, enable history in the template as well
+(for example, `chat_template_kwargs.truncate_history_thinking: false` for templates supporting that option).
+
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
 `extra_args`, `env`, and `concurrency` now use class defaults unless overridden.
@@ -67,6 +74,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
