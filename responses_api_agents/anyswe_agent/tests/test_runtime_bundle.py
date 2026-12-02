@@ -6,12 +6,30 @@ import tarfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from responses_api_agents.anyswe_agent import app as anyswe_app
 from responses_api_agents.anyswe_agent.app import GymAgentHarnessProcessor, _pack_runtime
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
 
 class TestRuntimeBundle:
+    def test_selected_pi_release_gets_its_own_reusable_install(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setattr(anyswe_app, "__file__", str(tmp_path / "app.py"))
+        monkeypatch.setattr(anyswe_app, "PARENT_DIR", tmp_path)
+        scripts = tmp_path / "setup_scripts"
+        scripts.mkdir()
+        (scripts / "pi_agent_deps.sh").write_text('echo "$PI_VERSION" >> "$DEPS_DIR/installs"')
+        cfg = _config(agent_server_module="responses_api_agents.pi_agent.app", agent_kwargs={"pi_version": "1.5.2"})
+        processor = GymAgentHarnessProcessor(config=cfg)
+        first = processor.setup()
+        cfg.agent_kwargs["pi_version"] = "0.80.2"
+        second = processor.setup()
+        cfg.agent_kwargs["pi_version"] = "1.5.2"
+        assert processor.setup() == first
+        assert (first / "installs").read_text().splitlines() == ["1.5.2"]
+        assert (second / "installs").read_text().splitlines() == ["0.80.2"]
+
     def test_recipe_changes_when_nemo_gym_changes(self, tmp_path: Path) -> None:
         (tmp_path / "nemo_gym" / "token_id_capture").mkdir(parents=True)
         library_file = tmp_path / "nemo_gym" / "token_id_capture" / "lineage.py"
@@ -67,3 +85,34 @@ class TestRuntimeBundle:
         helper = (Path(__file__).parent.parent / "setup_scripts" / "_portable_python.sh").read_text()
         assert 'install_python_packages --no-deps --force-reinstall "$NEMO_GYM_ROOT"' in helper
         assert 'install_python_packages --no-deps --reinstall "$NEMO_GYM_ROOT"' in helper
+
+    def test_cline_setup_script_disables_auto_update(self) -> None:
+        # Any `cline` call, `--version` included, otherwise spawns a detached `npm update -g cline`
+        # against $DEPS_DIR on exit, unpinning the bundle the sandbox mounts.
+        script = (Path(__file__).parent.parent / "setup_scripts" / "cline_agent_deps.sh").read_text()
+        calls = [
+            line.strip() for line in script.splitlines() if "bin/cline" in line and not line.lstrip().startswith("#")
+        ]
+        assert calls
+        assert all(line.startswith("CLINE_NO_AUTO_UPDATE=1 ") for line in calls)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "responses_api_agents/hermes_agent/pyproject.toml",
+        "responses_api_agents/hermes_agent/uv.lock",
+        "uv.lock",
+        "setup.py",
+    ],
+)
+def test_recipe_changes_with_migrated_dependency_metadata(tmp_path: Path, metadata: str) -> None:
+    path = tmp_path / metadata
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("before")
+    processor = GymAgentHarnessProcessor(config=_config())
+    with patch.object(anyswe_app, "PARENT_DIR", tmp_path):
+        before = processor._recipe()
+        assert processor._recipe() == before
+        path.write_text("after")
+        assert processor._recipe() != before

@@ -197,3 +197,14 @@ def test_table_largest_change_takes_the_max_difference():
     frame = lambda v: pd.DataFrame({"Corn acres": [v]})  # noqa: E731
     store = {"f0": frame(100), "l0": frame(90), "f1": frame(50), "l1": frame(80)}
     assert _evaluate(store, task.extract) == 30
+
+
+def test_answer_reads_the_session_and_reports_lost_state() -> None:
+    from resources_servers.geobenchx_synth.synth_worker import SynthWorker, upstream_worker
+
+    worker = object.__new__(SynthWorker)
+    worker._sessions = {"live": ({"data_store": {}}, 0.0)}
+
+    assert worker.answer("live", {"type": "rows", "name": "missing"}) == {"ok": True, "value": 0}
+    lost = worker.answer("gone", {"type": "rows", "name": "missing"})
+    assert lost == {"ok": False, "result": upstream_worker.LOST_STATE, "lost_state": True}

@@ -1,15 +1,34 @@
 name: litmus-bench/config_adme_direct
-version: 0.1.0
+version: 0.2.0
 experimental: true
 kind: benchmark
 integration_profile: custom-gym-verifier
 domain: knowledge
-description: ADME Tier-5 direct property evaluation from local validation exports,
+description: Litmus-Bench ADME Tier-5 direct held-out evaluation,
   scored with per-row comparison rules.
-modality: text
-licensing: unknown
+modality:
+- text
+licensing: LicenseRef-OpenMDW-1.1
 authors:
 - Olivia Viessmann
+maintainers:
+- OliviaViessmann
+capabilities:
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- instruction_and_format_following/instruction_following
+- knowledge
+- knowledge/expert_knowledge
+- reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- chemistry
+primary_metric: pass@1[avg-of-5]/accuracy
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range:
   - 0.0
@@ -23,9 +42,9 @@ datasets:
 - name: adme-tier5-direct
   type: benchmark
   jsonl_fpath: benchmarks/litmus-bench/data/adme-tier5-direct_benchmark.jsonl
-  prepare_script: benchmarks/litmus-bench/prepare_adme_tier5.py
+  prepare_script: benchmarks/litmus-bench/prepare.py
   num_repeats: 5
 model_server: policy_model
-canonical_split: benchmark
+canonical_split: validation
 prompt_source: prepared
 lifecycle: active

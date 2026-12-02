@@ -101,6 +101,8 @@ class GeoBenchXSynthResourcesServer(SimpleResourcesServer):
             num_workers=c.num_tool_workers,
             tool_timeout_s=c.tool_timeout_s,
             max_sessions_per_worker=c.max_sessions_per_worker,
+            startup_timeout_s=c.tool_startup_timeout_s,
+            session_idle_ttl_s=c.session_idle_ttl_s,
             worker_script=WORKER_SCRIPT,
             worker_args=("--catalog", str(catalog)),
         )

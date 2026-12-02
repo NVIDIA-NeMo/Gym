@@ -57,8 +57,10 @@ def _unique_selection(original):
 
 
 class SynthWorker(upstream_worker.Worker):
-    def __init__(self, upstream_src: str, max_sessions: int, catalog_path: str) -> None:
-        super().__init__(upstream_src, max_sessions)
+    def __init__(
+        self, upstream_src: str, max_sessions: int, catalog_path: str, idle_ttl_s: float = 3600.0
+    ) -> None:
+        super().__init__(upstream_src, max_sessions, idle_ttl_s)
         tools = self._tools
         entries = json.loads(Path(catalog_path).read_text())
         tools.DATA_CATALOG.clear()
@@ -74,7 +76,10 @@ class SynthWorker(upstream_worker.Worker):
         )
 
     def answer(self, session: str, extract: dict[str, Any]) -> dict[str, Any]:
-        value = _evaluate(self._state(session)["data_store"], extract)
+        entry = self._sessions.get(session)
+        if entry is None:
+            return {"ok": False, "result": upstream_worker.LOST_STATE, "lost_state": True}
+        value = _evaluate(entry[0]["data_store"], extract)
         return {"ok": value is not None, "value": value}
 
 
@@ -127,25 +132,34 @@ def main() -> None:
     parser.add_argument("--upstream-src", required=True)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--max-sessions", type=int, default=64)
+    parser.add_argument("--idle-ttl-s", type=float, default=3600.0)
     args = parser.parse_args()
 
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 
-    worker = SynthWorker(args.upstream_src, args.max_sessions, args.catalog)
+    worker = SynthWorker(args.upstream_src, args.max_sessions, args.catalog, args.idle_ttl_s)
     protocol.write(json.dumps({"ready": True}) + "\n")
     for line in sys.stdin:
         if not line.strip():
             continue
-        req = json.loads(line)
-        if req["op"] == "reset":
-            resp = worker.reset(req["session"])
-        elif req["op"] == "call":
-            resp = worker.call(req["session"], req["tool"], req.get("arguments") or {})
-        elif req["op"] == "answer":
-            resp = worker.answer(req["session"], req["extract"])
-        else:
-            resp = {"ok": False, "result": f"Error: unknown op {req['op']!r}"}
+        req: dict[str, Any] = {}
+        try:
+            req = json.loads(line)
+            if req["op"] == "reset":
+                resp = worker.reset(req["session"])
+            elif req["op"] == "release":
+                resp = worker.release(req["session"])
+            elif req["op"] == "call":
+                resp = worker.call(req["session"], req["tool"], req.get("arguments") or {})
+            elif req["op"] == "answer":
+                resp = worker.answer(req["session"], req["extract"])
+            else:
+                resp = {"ok": False, "result": f"Error: unknown op {req['op']!r}"}
+        except Exception as exc:
+            # A bad request must not take down the other sessions this process holds.
+            resp = {"ok": False, "result": f"Error: tool worker rejected the request: {exc!r}"}
+        resp["id"] = req.get("id") if isinstance(req, dict) else None
         protocol.write(json.dumps(resp) + "\n")
 
 

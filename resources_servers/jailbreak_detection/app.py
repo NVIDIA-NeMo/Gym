@@ -46,19 +46,23 @@ from util import (
     extract_last_assistant_text,
 )
 
-from nemo_gym.base_resources_server import (
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import (
+    JUDGE_FAILED,
+    FailureBoundary,
+    NeMoGymEasyInputMessage,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
+)
+from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     SimpleResourcesServer,
 )
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import (
-    NeMoGymEasyInputMessage,
-    NeMoGymResponse,
-    NeMoGymResponseCreateParamsNonStreaming,
-)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
 logger = logging.getLogger(__name__)
@@ -406,6 +410,13 @@ class JailbreakDetectionResourcesServer(SimpleResourcesServer):
         if judge_response is None:
             unclear_reward = tpl.get("rewards", {}).get("unclear", 0.0)
             logger.warning("Verifier %s judge call failed: %s", verifier_name, error)
+            # The judge did not answer. The reward is unchanged; the rollout is recorded as scored despite a judge failure.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=JUDGE_FAILED,
+                failure_reason=error or "The judge returned no response",
+                stage="verification",
+            )
             return verifier_name, None, unclear_reward
 
         try:
@@ -608,6 +619,13 @@ Output your answer in this format:
             error=error,
         )
         if judge_response is None:
+            # The judge did not answer. The reward is unchanged; the rollout is recorded as scored despite a judge failure.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=JUDGE_FAILED,
+                failure_reason=error or "The judge returned no response",
+                stage="verification",
+            )
             return None, eval_record
 
         # Parse judge verdict from the response
@@ -688,6 +706,13 @@ Output your answer in this format:
             error=error,
         )
         if judge_response is None:
+            # The judge did not answer. The reward is unchanged; the rollout is recorded as scored despite a judge failure.
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.RESOURCES_SERVER,
+                failure_kind=JUDGE_FAILED,
+                failure_reason=error or "The judge returned no response",
+                stage="verification",
+            )
             return None, eval_record
 
         # Parse judge verdict from the response
@@ -723,3 +748,6 @@ Output your answer in this format:
 
 if __name__ == "__main__":
     JailbreakDetectionResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = JailbreakDetectionResourcesServer.run_webserver()  # noqa: F401
