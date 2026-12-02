@@ -61,15 +61,19 @@ async def test_concurrent_seeds_share_the_release_lookup(monkeypatch):
     response.json = read_manifest
     request = AsyncMock(return_value=response)
     monkeypatch.setattr(release_assets, "request", request)
-    monkeypatch.setattr(release_assets, "_RELEASES", {})
+    cached = {"goose": "b" * 64}
+    cached_url = "https://api.github.com/repos/example/goose/releases/tags/v1.0.0"
+    monkeypatch.setattr(release_assets, "_RELEASES", {cached_url: cached})
     monkeypatch.setattr(release_assets, "_RELEASE_LOCK", asyncio.Lock())
     first = asyncio.create_task(release_assets.release_checksums("example/goose", "2.0.0"))
     await request_started.wait()
+    assert await asyncio.wait_for(release_assets.release_checksums("example/goose", "1.0.0"), timeout=2) == cached
     second = asyncio.create_task(release_assets.release_checksums("example/goose", "2.0.0"))
     await asyncio.sleep(0)  # Both seeds reach the lookup before the publisher replies.
     finish.set()
     assert await asyncio.gather(first, second) == [{"goose": digest}] * 2
     request.assert_awaited_once()
+    assert request.await_args.kwargs["_max_num_tries"] == 1
 
 
 @pytest.mark.asyncio

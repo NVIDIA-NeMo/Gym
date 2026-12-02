@@ -31,13 +31,17 @@ async def release_checksums(repository: str, version: str) -> dict[str, str]:
         if kimi
         else f"https://api.github.com/repos/{repository}/releases/tags/v{version}"
     )
+    if url in _RELEASES:
+        return _RELEASES[url]
     async with _RELEASE_LOCK:
         if url in _RELEASES:
             return _RELEASES[url]
         try:
             token = None if kimi else github_metadata_token()
             headers = {"Authorization": f"Bearer {token}"} if token else {}
-            async with await request("GET", url, headers=headers, timeout=ClientTimeout(total=30)) as response:
+            async with await request(
+                "GET", url, headers=headers, timeout=ClientTimeout(total=30), _max_num_tries=1
+            ) as response:
                 if response.status == 404:
                     raise AgentSeedRejectedError(f"Release {repository} {version} was not found")
                 if not kimi and response.status in (403, 429):
