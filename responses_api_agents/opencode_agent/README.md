@@ -246,7 +246,8 @@ file at seed and declares `supports_task_tool_context`, so the environment serve
 - Each MCP server of the task becomes an OpenCode MCP server under its own name, required like a required grant: a
   server with a `url` (`sse` or `streamable-http`) is a `remote` entry, which tries streamable HTTP and then SSE, and
   a `stdio` server is a `local` entry that OpenCode starts in the sandbox. A server a grant already names keeps the
-  grant's connection and becomes required.
+  grant's connection and becomes required. The task's servers and the grants together follow the naming rule above:
+  two of them whose tools could share a name refuse the seed.
 - `skills_dir` is added to OpenCode's `skills.paths`, and that session may call the `skill` tool, which the default
   permission profile otherwise denies: the skills are part of the task.
 

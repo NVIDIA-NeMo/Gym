@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.core import AGENT_ROUTE_FAILED, PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent
+from nemo_gym.server_runtime import MCPToolAccess
 from responses_api_agents.opencode_agent.app import (
     TASK_CONTEXT_FILE,
     _task_mcp_servers,
@@ -117,7 +118,9 @@ def test_a_granted_task_server_keeps_the_grant_and_becomes_required(setup):  # n
     with TestClient(agent.setup_webserver()) as client:
         assert client.post("/v1/agent_sessions", json=body).status_code == 200
         assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 200
-    assert launched_config(sandbox)["mcp"]["task_tools"]["url"] == "http://resources.example:8000/task_tools/mcp"
+    granted = launched_config(sandbox)["mcp"]["task_tools"]
+    assert granted["url"] == "http://resources.example:8000/task_tools/mcp"
+    assert granted["headers"] == {"x-session": "token"}
     assert json.loads(sandbox.files[f"{sandbox.directory}/mcp-grants.json"]) == {
         "required": ["task_tools"],
         "optional": [],
@@ -179,6 +182,53 @@ def test_a_declaration_opencode_cannot_be_given_refuses_the_seed(setup, context,
     assert response.status_code == 422, response.text
     assert reason in response.json()["detail"]
     sandbox.launch.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "declared, granted, configured",
+    [
+        pytest.param(["company", "company_files"], [], [], id="task-task-prefix"),
+        pytest.param(["a.b", "a_b"], [], [], id="task-task-written-alike"),
+        pytest.param(["company_files"], ["company"], [], id="task-request-grant-prefix"),
+        pytest.param(["a.b"], ["a_b"], [], id="task-request-grant-written-alike"),
+        pytest.param(["company.files"], [], ["company"], id="task-configured-grant-prefix"),
+    ],
+)
+def test_task_servers_whose_tools_opencode_could_name_alike_refuse_the_seed(  # noqa: F811
+    setup, declared, granted, configured
+):
+    """The seed checks the grants before it can read the task's servers, so the merged servers are checked too."""
+    agent, sandbox = setup
+    agent.config.tool_accesses = [MCPToolAccess.model_validate(grant(name, required=False)) for name in configured]
+    declare(
+        sandbox,
+        {
+            "mcp_servers": [
+                {"name": name, "url": f"http://{index}.sidecar:1/sse"} for index, name in enumerate(declared)
+            ]
+        },
+    )
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant(name, required=True) for name in granted]
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/agent_sessions", json=body)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert all(repr(name) in detail for name in [*declared, *granted, *configured]), detail
+    sandbox.launch.assert_not_awaited()
+
+
+def test_task_servers_whose_tools_cannot_share_a_name_are_kept_beside_the_grants(setup):  # noqa: F811
+    agent, sandbox = setup
+    agent.config.tool_accesses = [MCPToolAccess.model_validate(grant("store", required=False))]
+    declare(sandbox, {"mcp_servers": [{"name": "company-files", "url": "http://sidecar:1/sse"}]})
+    connect(sandbox, ["company", "company-files", "store"])
+    body = seed().model_dump(mode="json")
+    body["tool_accesses"] = [grant("company", required=True)]
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=body).status_code == 200
+        assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 200
+    assert list(launched_config(sandbox)["mcp"]) == ["store", "company", "company-files"]
 
 
 def test_a_task_context_read_that_recovers_still_reports_the_provider_failure(setup, monkeypatch):  # noqa: F811
