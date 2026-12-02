@@ -163,9 +163,26 @@ Each input row provides the task the agent seeds its session with:
 - `system_prompt`: system prompt for the agent
 - `available_tools`: tools exposed to the model for this task
 - `target_smiles`: the target molecule the submitted pathway is scored against
+- `agent_context`: the task fields the agent reads (`SynClawAgentContext` in
+  `resources_servers/synclaw/task_data.py`), copied from the row's own fields
 
 See the *Task sets* section of the main `README.md` in the
 [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository for generating input data.
+Rows from `synclaw make-taskset` carry no `agent_context`; add it with
+`resources_servers.synclaw.task_data.with_agent_context(row)`, as
+`benchmarks/synclaw_chembl_1k/prepare.py` does.
+
+## Sessions
+
+The `single_agent_turn_legacy` Environment Server runs each episode. It opens an episode session on the Resources
+Server, seeds an agent session with the row's `agent_context` and a direct HTTP grant to the Resources Server's
+tools, and invokes the agent once. Then it closes the agent session, verifies, and closes the episode session.
+The agent builds the prompt from `agent_context` with its rollout policy, so the row's
+`responses_create_params.input` stays empty. The Resources Server holds no state per episode session: each tool
+call carries the target, and `/verify` reads the submission from the response.
+
+The agent's own `/run` and the Resources Server's prompt-building `/seed_session` still work, for callers that run
+the agent without an Environment Server.
 
 # Verification Logic
 

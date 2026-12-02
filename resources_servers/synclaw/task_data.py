@@ -8,7 +8,7 @@ Required-ness mirrors ``SynClawRunRequest`` (schema.py): ``task_id``, ``target_s
 adds to the agent's exclusions; ``available_tools`` remains informational.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -77,3 +77,32 @@ class TaskData(BaseModel):
         description="Include budget progress reminders; enforcement always applies. null inherits the agent setting.",
         json_schema_extra={"consumed_by": ["prompt", "policy", "transport"]},
     )
+
+
+class SynClawAgentContext(BaseModel):
+    """The task fields the BioNeMo-SynClaw agent reads, sent to its agent session as ``agent_context`` values.
+
+    The agent builds the prompt and the task's rollout policy from them. The Resources Server reads its own copy of
+    the task in ``task_data``, so these fields stay on the row as well.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    target_smiles: str
+    system_prompt: str
+    question: str
+    prompt_fingerprint: str | None = None
+    excluded_tools: list[str] = Field(default_factory=list)
+    max_turns: TaskBudget | None = None
+    max_tool_calls: TaskBudget | None = None
+    max_model_len: TaskBudget | None = None
+    max_tokens: TaskBudget | None = None
+    budget_feedback: bool | None = Field(None, strict=True)
+
+
+def with_agent_context(row: dict[str, Any]) -> dict[str, Any]:
+    """``row`` with the ``agent_context`` its agent session needs, copied from the row's own task fields."""
+    values = {name: row[name] for name in SynClawAgentContext.model_fields if row.get(name) is not None}
+    SynClawAgentContext.model_validate(values)
+    return {**row, "agent_context": {"agent": {"values": values}}}
