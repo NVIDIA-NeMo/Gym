@@ -189,7 +189,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
-from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap
+from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap, _turn_content
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled, managed_span
 from nemo_gym.telemetry.concurrency import MeteredSemaphore
@@ -1040,8 +1040,9 @@ async def enrich_run_result(
     ``model_call_payloads`` says where the record keeps each call's request: ``inline`` copies it, ``reference``
     names its capture line (``payload_ref``), ``none`` keeps call metadata only, as ``include_payloads=False`` does.
     ``delete_capture`` removes the rollout's capture file once it has been merged, so it requires inline payloads.
-    The deletion starts in a worker thread as this returns and is not awaited, so a cancel cannot drop a result whose
-    capture is already gone.
+    A record an earlier ``reference`` enrichment left referencing its requests gets them copied in; while one stays
+    only referenced, its capture is kept. The deletion starts in a worker thread as this returns and is not awaited,
+    so a cancel cannot drop a result whose capture is already gone.
     """
     snapshot = await _enrich_run_result(
         row,
@@ -1153,6 +1154,11 @@ async def _enrich_run_result(
                         if tool.get("model_call_id") is not None and gap not in gaps:
                             gaps.append(gap)
 
+    trajectory = result.get(NG_TRAJECTORY_KEY)
+    if kept == "inline" and isinstance(trajectory, dict) and _inline_referenced_payloads(trajectory):
+        # A request an earlier enrichment only referenced is not on the record yet: its capture stays.
+        safe_to_delete = False
+
     # Omission applies even when malformed capture prevents trajectory projection.
     if kept == "none":
         capture = result.get("ng_model_call_capture")
@@ -1166,6 +1172,41 @@ async def _enrich_run_result(
     _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)
 
     return snapshot if delete_capture and safe_to_delete else None
+
+
+def _inline_referenced_payloads(trajectory: dict[str, Any]) -> bool:
+    """Copy in what an earlier ``model_call_payloads: reference`` enrichment left only referenced; True if any remains.
+
+    Re-enriching such a record inline copies each captured call's request, but keeps the record's turns and the
+    calls' ``payload_ref``. A reference whose call now carries its request is dropped, and a turn naming the same
+    capture line takes its question from that request.
+    """
+
+    def line(ref: dict[str, Any]) -> tuple[Any, ...]:
+        return ref.get("capture_file"), ref.get("call_index"), ref.get("model_call_id")
+
+    copied: dict[tuple[Any, ...], Any] = {}
+    remaining = False
+    for call in trajectory.get("model_calls") or []:
+        ref = call.get("payload_ref") if isinstance(call, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if call.get("request") is None:
+            remaining = True
+            continue
+        copied[line(ref)] = call["request"]
+        del call["payload_ref"]
+    for turn in trajectory.get("turns") or []:
+        ref = turn.get("payload_ref") if isinstance(turn, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if line(ref) not in copied:
+            remaining = True
+            continue
+        if turn.get("question") is None:
+            turn["question"] = _turn_content(copied[line(ref)], None)[0]
+        del turn["payload_ref"]
+    return remaining
 
 
 _ENRICHMENT_KEYS = ("ng_model_call_capture", NG_TRAJECTORY_KEY, NG_PERF_KEY)

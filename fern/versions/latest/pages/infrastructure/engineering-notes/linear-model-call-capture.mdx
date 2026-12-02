@@ -118,8 +118,9 @@ Responses stay inline: each holds only its own call's output, so they grow linea
 tool-request evidence read them.
 
 The one health check input that is a request, the opening of a conversation (to tell an overflow after an answer in
-the same conversation from one in another), is read from the capture. It is read only for chains that end on an
-overflow. Without a readable capture, that check is unobserved rather than flagged.
+the same conversation from one in another), is read from the capture, without rebuilding any history. It is read
+only for chains that end on an overflow. Without a readable capture, the model or turn that comparison decides is not
+judged and its check is unobserved rather than flagged; what the check finds for other models and turns stands.
 
 `delete_model_call_capture` needs `inline`. ATIF export asks for referenced rows to be resolved first, and says how.
 

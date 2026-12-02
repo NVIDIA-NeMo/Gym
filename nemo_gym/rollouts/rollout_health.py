@@ -155,31 +155,41 @@ def _worker(payload: _WorkerInput) -> RolloutDigest:
 def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
     """Read the openings (`_conversation_head`) of the requests ``payload_ref`` entries name.
 
-    Each capture file is read once, on the first reference into it, and only each call's opening is kept.
+    Only openings are read (``CaptureStore.iter_openings``), so no history is rebuilt. Each capture file is read
+    once, on the first reference into it, in each capture dir that holds it until the line holds the named call.
     """
-    heads: dict[str, dict[int, tuple[str | None, Any]]] = {}
+    # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
+    from nemo_gym.rollouts.model_calls import capture_file_stores, iter_capture_requests
+
+    stores: dict[str, list[Any]] = {}
+    # Per capture file and position in ``stores``: each line's model call id and opening; None when unreadable.
+    heads: dict[tuple[str, int], dict[int, tuple[str | None, Any]] | None] = {}
+
+    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, Any]] | None:
+        if (capture_file, position) not in heads:
+            store, rollout_id = stores[capture_file][position]
+            try:
+                heads[capture_file, position] = {
+                    index: (model_call_id, _conversation_head({"request": request}))
+                    for index, model_call_id, request in iter_capture_requests(store, rollout_id, openings=True)
+                }
+            except OSError as error:
+                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
+                logger.debug("Could not read capture %s in %s: %s", capture_file, store.root, error)
+                heads[capture_file, position] = None
+        return heads[capture_file, position]
 
     def read(ref: dict[str, Any]) -> Any:
         capture_file, call_index = ref.get("capture_file"), ref.get("call_index")
         if not isinstance(capture_file, str) or type(call_index) is not int:
             raise PayloadUnavailable("malformed payload_ref")
-        if capture_file not in heads:
-            # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
-            from nemo_gym.rollouts.model_calls import iter_capture_requests
-
-            try:
-                heads[capture_file] = {
-                    index: (model_call_id, _conversation_head({"request": request}))
-                    for index, model_call_id, request in iter_capture_requests(capture_dirs, capture_file)
-                }
-            except OSError as error:
-                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
-                heads[capture_file] = {}
-                raise PayloadUnavailable(f"capture {capture_file} cannot be read: {error}") from error
-        found = heads[capture_file].get(call_index)
-        if found is None or ref.get("model_call_id") not in (None, found[0]):
-            raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
-        return found[1]
+        if capture_file not in stores:
+            stores[capture_file] = list(capture_file_stores(capture_dirs, capture_file))
+        for position in range(len(stores[capture_file])):
+            found = (heads_in(capture_file, position) or {}).get(call_index)
+            if found is not None and ref.get("model_call_id") in (None, found[0]):
+                return found[1]
+        raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
 
     return read
 
@@ -312,8 +322,10 @@ def _evaluate_record(
             unobserved.append(spec.id)
         try:
             findings.extend(_ROLLOUT_CHECKS[spec.id](record, trajectory, bindings, subject))
-        except PayloadUnavailable:
-            # The check needs a request the row only references and no capture provides: not observed.
+        except PayloadUnavailable as error:
+            # The check needs a request the row only references and no capture provides: what it concluded without
+            # it stands, and the check is not fully observed.
+            findings.extend(error.findings)
             unobserved.append(spec.id)
         except Exception as exc:
             unobserved.append(spec.id)

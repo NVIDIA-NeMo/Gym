@@ -440,3 +440,108 @@ def _step(value: Any, step: Any) -> Any:
     if isinstance(value, list) and type(step) is int and 0 <= step < len(value):
         return value[step]
     raise CaptureDecodeError(f"blob path step {step!r} does not resolve")
+
+
+# The request fields a conversation's opening is read from: its instructions or system prompt, or else the first
+# item of its history.
+OPENING_FIELDS = ("instructions", "system", *HISTORY_KEYS)
+
+
+class CaptureOpeningReader:
+    """Reads how each line's conversation opens, line by line in file order, without rebuilding any history.
+
+    Each returned exchange's request keeps only its ``OPENING_FIELDS`` as the rebuilt request holds them, each
+    history cut to its first item, and ``request_raw`` is dropped. A delta line takes its opening from the earlier
+    call it extends, so only blobs inside an opening are read, and equal openings are held once: memory grows with
+    the number of calls, not with their histories. A line raises ``CaptureDecodeError`` when its opening cannot be
+    rebuilt; a missing blob outside the opening goes unnoticed. Treat the exchanges as read-only.
+    """
+
+    def __init__(self, blob_dir: Path) -> None:
+        # Reads and keeps the blobs openings hold.
+        self._blob_reader = CaptureReader(blob_dir)
+        # Per call: its request cut to its opening, and the length of each history it held.
+        self._openings: dict[str, tuple[dict[str, Any], dict[str, int]]] = {}
+        self._distinct: dict[bytes, Any] = {}
+
+    def decode(self, line: dict[str, Any]) -> dict[str, Any]:
+        """The exchange a parsed line stores, its request cut to its opening."""
+        spec = line.pop(CAPTURE_FORMAT_KEY, None)
+        line.pop("request_raw", None)
+        request = line.get("request")
+        base: tuple[dict[str, Any], dict[str, int]] | None = None
+        key, shared, inherited = None, 0, []
+        if spec is not None:
+            if not isinstance(spec, dict) or spec.get("version") != DELTA_FORMAT_VERSION:
+                raise CaptureDecodeError(f"unsupported capture format {spec!r}")
+            inherited = spec.get("inherited_keys") or []
+            if not isinstance(inherited, list) or not all(isinstance(name, str) for name in inherited):
+                raise CaptureDecodeError("inherited_keys must be a list of field names")
+            base_id = spec.get("base_model_call_id")
+            if base_id is not None:
+                key = spec.get("history_key")
+                if not isinstance(request, dict) or key not in HISTORY_KEYS or not isinstance(request.get(key), list):
+                    raise CaptureDecodeError("a delta line needs a request with a history field")
+                base = self._openings.get(base_id) if isinstance(base_id, str) else None
+                if base is None:
+                    raise CaptureDecodeError(f"base call {base_id!r} is not an earlier readable line of this capture")
+                shared = spec.get("shared_prefix")
+                if type(shared) is not int or not 0 <= shared <= base[1].get(key, -1):
+                    raise CaptureDecodeError("shared_prefix does not fit the base call's history")
+            blobs = spec.get("blobs", [])
+            if not isinstance(blobs, list):
+                raise CaptureDecodeError("blobs must be a list of blob references")
+            for entry in blobs:
+                if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], list):
+                    raise CaptureDecodeError("malformed blob reference")
+                path, digest = entry
+                if not all(type(step) in (str, int) for step in path):
+                    raise CaptureDecodeError(f"malformed blob path {path!r}")
+                if _in_opening(path, request, extended=key if shared else None):
+                    _set_path(line, path, self._blob_reader._blob(digest))
+        if not isinstance(request, dict):
+            line["request"] = None
+            return line
+        opening: dict[str, Any] = {}
+        lengths: dict[str, int] = {}
+        for name in OPENING_FIELDS:
+            if base is not None and name == key:
+                items = request[name]
+                opening[name] = base[0][name] if shared else [self._held_once(item) for item in items[:1]]
+                lengths[name] = shared + len(items)
+            elif base is not None and name in inherited:
+                if name not in base[0]:
+                    raise CaptureDecodeError(f"inherited field {name!r} is not on the base call")
+                opening[name] = base[0][name]
+                if name in base[1]:
+                    lengths[name] = base[1][name]
+            elif name in request:
+                value = request[name]
+                if isinstance(value, list):
+                    opening[name] = [self._held_once(item) for item in value[:1]]
+                    lengths[name] = len(value)
+                else:
+                    opening[name] = self._held_once(value)
+        model_call_id = line.get("model_call_id")
+        if isinstance(model_call_id, str):
+            self._openings[model_call_id] = (opening, lengths)
+        line["request"] = dict(opening)
+        return line
+
+    def _held_once(self, value: Any) -> Any:
+        """``value``, or an earlier equal one: calls of one conversation then share their opening."""
+        if not isinstance(value, (dict, list, str)):
+            return value
+        return self._distinct.setdefault(_digest(value), value)
+
+
+def _in_opening(path: list[Any], request: Any, *, extended: str | None) -> bool:
+    """Whether a delta line's blob ``path`` lies inside its request's opening.
+
+    ``extended`` names the history whose first item the line takes from the call it extends.
+    """
+    if len(path) < 2 or path[0] != "request" or path[1] not in OPENING_FIELDS or not isinstance(request, dict):
+        return False
+    if not isinstance(request.get(path[1]), list):
+        return True
+    return path[1] != extended and len(path) > 2 and type(path[2]) is int and path[2] == 0
