@@ -246,7 +246,7 @@ async def _held(provider: _VerificationProvider) -> AsyncSandbox:
     return sandbox
 
 
-async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None):
+async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None, setup=None):
     return await run_verification_in_sandbox(
         sandbox,
         files=files or {"sandbox_runner.py": _RUNNER, "lib/helper.py": "X = 1\n"},
@@ -256,6 +256,7 @@ async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None):
         work_dir="/tmp/verify",
         python="/opt/venv/bin/python",
         env=env,
+        setup=setup,
     )
 
 
@@ -302,6 +303,38 @@ class TestHeldSandbox:
         with pytest.raises(SandboxVerificationError) as info:
             await _run_in(sandbox)
         assert info.value.failure_kind == PROVIDER_UNAVAILABLE
+        assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
+        assert provider.closed == []
+
+    async def test_setup_runs_in_the_call_dir_after_the_files_and_before_the_runner(self) -> None:
+        provider = _VerificationProvider()
+        sandbox = await _held(provider)
+        seen = []
+
+        async def setup(held: AsyncSandbox, call_dir: str) -> None:
+            seen.append((held, call_dir, sorted(provider.uploaded), [call["command"] for call in provider.exec_calls]))
+            await held.upload(Path(__file__), f"{call_dir}/payload.bin")
+
+        assert await _run_in(sandbox, setup=setup) == 42
+
+        call_dir = _call_dir(provider)
+        [(held, setup_dir, uploaded_before, commands_before)] = seen
+        assert held is sandbox and setup_dir == call_dir
+        assert f"{call_dir}/request.json" in uploaded_before and commands_before == [f"mkdir -p {call_dir}"]
+        assert f"{call_dir}/payload.bin" in provider.uploaded
+        assert provider.exec_calls[-1]["command"].startswith(f"cd {call_dir} && ")
+        assert provider.closed == []
+
+    async def test_a_failed_setup_is_provider_unavailable_and_runs_no_runner(self) -> None:
+        provider = _VerificationProvider()
+        sandbox = await _held(provider)
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            raise OSError("disk full")
+
+        with pytest.raises(SandboxVerificationError) as info:
+            await _run_in(sandbox, setup=setup)
+        assert info.value.failure_kind == PROVIDER_UNAVAILABLE and "disk full" in str(info.value)
         assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
         assert provider.closed == []
 

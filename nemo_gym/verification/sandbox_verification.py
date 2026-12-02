@@ -186,6 +186,7 @@ async def run_verification_in_sandbox(
     work_dir: str,
     python: str = "python3",
     env: Mapping[str, str] | None = None,
+    setup: Callable[[AsyncSandbox, str], Awaitable[None]] | None = None,
 ) -> T:
     """Grade one submission in a sandbox the caller already holds, and return the parsed result.
 
@@ -206,6 +207,8 @@ async def run_verification_in_sandbox(
         work_dir: Absolute directory in the sandbox; each call uses its own subdirectory of it.
         python: Interpreter inside the sandbox that runs the runner.
         env: Environment for the runner, on top of the sandbox's own.
+        setup: Called with ``sandbox`` and the call's own subdirectory after ``files`` are uploaded, as for
+            :func:`run_verification_sandbox`. A failure counts as a failed upload.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the files could not be uploaded, ``verifier_error`` if
@@ -223,6 +226,8 @@ async def run_verification_in_sandbox(
             )
         for path, text in _uploads(work_dir, files, request).items():
             await upload_text(sandbox, path=path, text=text)
+        if setup is not None:
+            await setup(sandbox, work_dir)
     except ImportError:
         # A missing provider SDK is a deployment error, not an outage, as in run_verification_sandbox.
         raise
