@@ -224,9 +224,13 @@ if [[ -f "$_gym_env_file" && -r "$_gym_env_file" ]]; then
         export "$_gym_env_name=$_gym_env_value"
         [[ " $_gym_env_read " == *" $_gym_env_name "* ]] || _gym_env_read+=" $_gym_env_name"
     done < "$_gym_env_file"
-    echo "Re-read from $_gym_env_file:${{_gym_env_read:- no forwarded variable}}"
+    if [[ -n "$_gym_env_read" ]]; then
+        echo "Re-read from $_gym_env_file:$_gym_env_read"
+    else
+        echo "WARNING: $_gym_env_file sets none of the forwarded variables; this job keeps the values it started with."
+    fi
 else
-    echo "WARNING: cannot read $_gym_env_file; this job keeps the forwarded values it was submitted with."
+    echo "WARNING: cannot read $_gym_env_file; this job keeps the forwarded values it started with."
 fi
 unset _gym_env_file _gym_env_line _gym_env_name _gym_env_value _gym_env_read"""
 
@@ -235,7 +239,7 @@ def _render_env_file_read(compute: SlurmComputeConfig) -> str:
     """Re-export the forward_env variables from `compute.env_file`, or '' without one.
 
     It runs first in every job of the run, chain segments and judge jobs included, so a value changed in the file
-    after submit reaches the next job, while one the file does not set keeps the value the job was submitted with.
+    after submit reaches the next job, while one the file does not set keeps the value the job started with.
     """
     if compute.env_file is None:
         return ""

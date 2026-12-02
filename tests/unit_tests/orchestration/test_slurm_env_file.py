@@ -27,8 +27,15 @@ import pytest
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
+from nemo_gym.orchestration.executors.slurm.chain import _walltime_config
 from nemo_gym.orchestration.executors.slurm.executor import _validate_env_file
+from nemo_gym.orchestration.executors.slurm.judge_profile import (
+    judge_execution_profile,
+    judge_job_config,
+    served_judge_profile,
+)
 from nemo_gym.orchestration.executors.slurm.script import _render_env_file_read, build_sbatch_script
+from tests.unit_tests.orchestration.test_judge_execution_profile import model_served, served_judge
 from tests.unit_tests.orchestration.test_slurm_executor import _FakeConnection, _install
 
 
@@ -86,6 +93,15 @@ def test_only_forwarded_names_are_read_and_a_name_the_file_lacks_keeps_its_value
     values, _ = _read(tmp_path, "OTHER_KEY=x\nJUDGE_API_KEY=key-b\n", {"HF_TOKEN": "hf-a"})
 
     assert values == {"JUDGE_API_KEY": "key-b", "HF_TOKEN": "hf-a", "OTHER_KEY": "<unset>"}
+
+
+@needs_bash
+def test_a_file_that_sets_none_of_the_forwarded_names_is_a_warning(tmp_path):
+    # Lines a dotenv reader skips: a space before `=`, another case, a name that is not forwarded.
+    values, printed = _read(tmp_path, "JUDGE_API_KEY = b\njudge_api_key=b\nOTHER_KEY=b\n", {"JUDGE_API_KEY": "key-a"})
+
+    assert values["JUDGE_API_KEY"] == "key-a"
+    assert printed.startswith(f"WARNING: {tmp_path / 'keys.env'} sets none of the forwarded variables;")
 
 
 @needs_bash
@@ -205,7 +221,7 @@ def test_a_key_rotated_after_submit_reaches_the_next_job_of_the_chain(tmp_path):
 
 @needs_bash
 def test_a_job_rendered_again_from_the_saved_record_still_re_reads_the_file(tmp_path, monkeypatch):
-    # A resubmit and a judge-only job render job.sh again from the record the submit saved.
+    # A resubmit that changes the run (a repin, a walltime raise) and a judge-only job render from the saved record.
     env_file = tmp_path / "keys.env"
     env_file.write_text("INFERENCE_API_KEY=key-a\n")
     monkeypatch.setenv("INFERENCE_API_KEY", "key-a")
@@ -238,13 +254,42 @@ def test_without_an_env_file_the_job_keeps_the_key_it_was_submitted_with(tmp_pat
 
 
 def test_the_read_comes_after_the_directives_and_before_the_chain(tmp_path):
+    # sbatch stops reading #SBATCH lines at the first command, so the block must follow every directive.
     config = _config(tmp_path, tmp_path / "keys.env")
     script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["cluster"], tmp_path)
     lines = script.splitlines()
 
     read = lines.index("# --- Re-read forwarded variables from compute.env_file ---")
-    assert all(line.startswith("#SBATCH") for line in lines[1:read] if line)
-    assert read < lines.index("# --- Auto-resume chain ---")
+    last_directive = max(i for i, line in enumerate(lines) if line.startswith("#SBATCH"))
+    assert last_directive < read < lines.index("# --- Auto-resume chain ---")
+
+
+@pytest.mark.parametrize("profile", ["cpu", "served"])
+def test_a_judge_only_job_reads_the_file_too(tmp_path, profile):
+    saved = model_served(tmp_path) if profile == "cpu" else served_judge(tmp_path)
+    compute = saved.compute["cluster"].model_copy(
+        update={"forward_env": ["INFERENCE_API_KEY"], "env_file": "/shared/keys.env"}
+    )
+    saved = saved.model_copy(update={"compute": {"cluster": compute}})
+    limit = {"max_time_s": None}
+    if profile == "cpu":
+        judge = judge_execution_profile(saved, "cluster", "cpu", "--judge-partition", limit)
+    else:
+        judge = served_judge_profile(saved, "cluster", limit)
+
+    job = judge_job_config(saved, "cluster", "bench", judge, "gym eval reverify")
+    script = build_sbatch_script(job, "bench", job.driver.benchmarks["bench"], job.compute["cluster"], tmp_path)
+
+    assert "_gym_env_file=/shared/keys.env" in script
+
+
+def test_a_walltime_raise_renders_the_read_again(tmp_path):
+    config = _config(tmp_path, tmp_path / "keys.env")
+
+    raised = _walltime_config(config, "cluster", "b", "48:00:00")
+    script = build_sbatch_script(raised, "b", raised.driver.benchmarks["b"], raised.compute["cluster"], tmp_path)
+
+    assert f"_gym_env_file={tmp_path / 'keys.env'}" in script
 
 
 @needs_bash
