@@ -83,31 +83,38 @@ def _read_capture_records(
     return calls, verifier_invocations, invalid_count
 
 
-def _capture_file_store(capture_dirs: Sequence[Path], capture_file: str) -> tuple[CaptureStore, str] | None:
-    """The store holding a capture file named by a payload reference, and the file's rollout id."""
+def capture_file_stores(capture_dirs: Sequence[Path], capture_file: str) -> Iterator[tuple[CaptureStore, str]]:
+    """Each store holding a capture file named by a payload reference, in ``capture_dirs`` order, with its rollout id.
+
+    Runs given several capture dirs (a resubmitted run) can hold the same file name for different calls, so a
+    reader tries them in order until the line holds the call the reference names.
+    """
     rollout_id = capture_file.removesuffix(".capture.jsonl")
+    if rollout_id == capture_file:
+        return
     for directory in capture_dirs:
         store = CaptureStore(directory, create=False)
         try:
-            if rollout_id != capture_file and store.path_for(rollout_id).is_file():
-                return store, rollout_id
+            if store.path_for(rollout_id).is_file():
+                yield store, rollout_id
         except ValueError:
-            return None
-    return None
+            # Not a rollout id: no capture dir can hold it.
+            return
+        except OSError as error:
+            logger.warning("Could not look for capture %s in %s: %s", capture_file, directory, error)
 
 
-def iter_capture_requests(capture_dirs: Sequence[Path], capture_file: str) -> Iterator[tuple[int, Optional[str], Any]]:
-    """Yield ``(call_index, model_call_id, request)`` for each readable line of one capture file, in order.
+def iter_capture_requests(
+    store: CaptureStore, rollout_id: str, *, openings: bool = False
+) -> Iterator[tuple[int, Optional[str], Any]]:
+    """Yield ``(call_index, model_call_id, request)`` for each readable line of one rollout's capture, in order.
 
     ``request`` is the parsed request body, or the raw body when it was not a JSON object, as the trajectory
-    projects it. Requests of consecutive calls share their common items. Nothing is yielded when no capture dir
-    holds the file.
+    projects it. Requests of consecutive calls share their common items. With ``openings`` each request holds only
+    how its conversation opens (``CaptureStore.iter_openings``), so no history is rebuilt.
     """
-    found = _capture_file_store(capture_dirs, capture_file)
-    if found is None:
-        return
-    store, rollout_id = found
-    with closing(store.iter_available(rollout_id)) as exchanges:
+    exchanges = store.iter_openings(rollout_id) if openings else store.iter_available(rollout_id)
+    with closing(exchanges):
         for index, exchange in exchanges:
             if exchange is None:
                 continue
@@ -123,8 +130,9 @@ def read_referenced_requests(
 ) -> dict[tuple[str, int], Any]:
     """The requests that ``payload_ref`` entries name, keyed by ``(capture_file, call_index)``.
 
-    Each capture file is read once and only up to the last line asked for. A reference whose line is unreadable,
-    missing, or holds another call than its ``model_call_id`` names is left out.
+    Each capture file is read once and only up to the last line still asked for, in each capture dir that holds it
+    until every line is found. A reference whose line is unreadable, missing, or holds another call than its
+    ``model_call_id`` names in every such dir is left out, as is every line of a file that cannot be read.
     """
     wanted: dict[str, dict[int, Optional[str]]] = {}
     for ref in refs:
@@ -134,14 +142,22 @@ def read_referenced_requests(
         if isinstance(capture_file, str) and type(call_index) is int:
             wanted.setdefault(capture_file, {})[call_index] = ref.get("model_call_id")
     resolved: dict[tuple[str, int], Any] = {}
-    for capture_file, indexes in wanted.items():
-        last = max(indexes)
-        with closing(iter_capture_requests(capture_dirs, capture_file)) as requests:
-            for index, model_call_id, request in requests:
-                if index in indexes and indexes[index] in (None, model_call_id):
-                    resolved[capture_file, index] = request
-                if index >= last:
-                    break
+    for capture_file, pending in wanted.items():
+        for store, rollout_id in capture_file_stores(capture_dirs, capture_file):
+            last = max(pending)
+            try:
+                with closing(iter_capture_requests(store, rollout_id)) as requests:
+                    for index, model_call_id, request in requests:
+                        if index in pending and pending[index] in (None, model_call_id):
+                            resolved[capture_file, index] = request
+                            del pending[index]
+                        if index >= last or not pending:
+                            break
+            except OSError as error:
+                # Its references stay unresolved unless another capture dir holds the file.
+                logger.warning("Could not read capture %s in %s: %s", capture_file, store.root, error)
+            if not pending:
+                break
     return resolved
 
 
@@ -152,8 +168,9 @@ def resolve_model_call_payloads(
 
     A run with ``model_call_payloads: reference`` writes ``payload_ref`` (capture file, call index, model call id)
     in place of ``model_calls[*].request`` and ``turns[*].question``. This reads those lines from the run's
-    ``model_call_capture_dir`` (one directory or several) and restores both fields; entries whose line cannot be
-    read, or now holds another call, keep only their reference. The result is a shallow copy, or the trajectory
+    ``model_call_capture_dir`` (one directory or several, tried in order) and restores both fields; entries whose
+    line cannot be read, or holds another call, in every directory keep only their reference, as do all entries of
+    a capture file that cannot be read. The result is a shallow copy, or the trajectory
     itself when it references nothing. Restored requests share their common items, so a whole rollout costs about
     its unique content: treat them as read-only.
     """

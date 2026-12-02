@@ -59,6 +59,7 @@ from nemo_gym.models.capture_format import (
     CAPTURE_FORMAT_KEY,
     CaptureDecodeError,
     CaptureFormat,
+    CaptureOpeningReader,
     CaptureReader,
     DeltaCaptureWriter,
 )
@@ -623,7 +624,19 @@ class CaptureStore:
         and ``request_raw`` is dropped, so memory stays flat however long the conversation grew. Treat yielded
         exchanges as read-only: later calls of the same rollout can share their objects.
         """
-        reader = CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads)
+        return self._iter_decoded(rollout_id, CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads))
+
+    def iter_openings(self, rollout_id: str) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        """``iter_available`` with each request cut to how its conversation opens (``CaptureOpeningReader``).
+
+        Memory grows with the number of calls, not with their histories. A line is ``None`` only when its opening
+        cannot be read.
+        """
+        return self._iter_decoded(rollout_id, CaptureOpeningReader(self.blob_dir_for(rollout_id)))
+
+    def _iter_decoded(
+        self, rollout_id: str, reader: CaptureReader | CaptureOpeningReader
+    ) -> Iterator[tuple[int, dict[str, Any] | None]]:
         # Closed here, not by the garbage collector, when the caller stops early, so the lock is released at once.
         with closing(self._lines(rollout_id)) as lines:
             for capture_index, line in enumerate(lines):
