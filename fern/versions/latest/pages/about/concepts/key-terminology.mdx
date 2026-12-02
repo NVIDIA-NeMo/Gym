@@ -140,6 +140,6 @@ Other features use some of these words in their own senses and keep them:
 | **Level bonus** | Optional window-RL reward for reaching a new best file: `window_level_weight` times its file value, for at most `window_level_max_windows` windows. |
 | **Final tail** | The policy calls after an episode's last file change. Masked (not trained) when the file changed earlier in the episode. |
 | **Strict chain** | Window RL's one chain of policy calls per episode, one call per NOOA turn; other calls are served but not trained. |
-| **Fragment root** | A token-capture root a harness declares with the `x-nemo-gym-capture-fragment-root` header when its request does not extend an earlier call. |
+| **Fragment root** | A token-capture root a harness declares with the `x-ng-capture-fragment-root` header when its request does not extend an earlier call. |
 
 Responses API and Chat Completions are listed in the mapping table above; see [Architecture](/about/architecture) and [Model Server](/model-server).

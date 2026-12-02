@@ -99,7 +99,7 @@ NG_COMMIT_COORDS_FIELD = "ng_commit_coords"
 # (the harness rewrote its history). Its value is the reason. With external staging
 # the call is then admitted as a new ``text`` root (a fragment root) instead of being
 # resolved against a parent or poisoned as an unresolved continuation.
-FRAGMENT_ROOT_HEADER = "x-nemo-gym-capture-fragment-root"
+FRAGMENT_ROOT_HEADER = "x-ng-capture-fragment-root"
 
 
 @dataclass
