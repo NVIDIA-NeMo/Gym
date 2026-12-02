@@ -62,6 +62,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
+    AGENT_ROUTE_FAILED,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
@@ -78,6 +79,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     NeMoGymSummary,
+    NgFailureEvent,
     UnsupportedContentError,
     split_text_and_media,
 )
@@ -113,7 +115,12 @@ from responses_api_agents.openclaw_agent.observability import (
     parse_openclaw_session_events,
     reconcile_openclaw_calls,
 )
-from responses_api_agents.openclaw_agent.sandbox import _SANDBOX_PATH_CHECK, OpenClawSandboxSession
+from responses_api_agents.openclaw_agent.sandbox import (
+    _SANDBOX_PATH_CHECK,
+    PROVIDER_REPLAY_READY,
+    PROVIDER_REPLAY_RECEIPT,
+    OpenClawSandboxSession,
+)
 from responses_api_agents.openclaw_agent.sandbox_runtime import upload_openclaw_runtime, uploaded_runtime_dir
 from responses_api_agents.openclaw_agent.setup_openclaw import (
     DEFAULT_NODE_VERSION,
@@ -496,7 +503,8 @@ fi
     # Create the directories that activation uploads into as the sandbox user: an upload creates missing parents
     # as root on Docker, and OpenClaw must still create its SQLite store and sessions beside the uploaded files.
     state = directory + "/home/.openclaw"
-    return bootstrap + f"{check_paths} && mkdir -p {shlex.join([state + '/media', state + '/agents/main/agent'])}"
+    owned = shlex.join([state + "/media", state + "/agents/main/agent", directory + "/provider_plugin"])
+    return bootstrap + f"{check_paths} && mkdir -p {owned}"
 
 
 # One ``openclaw mcp probe`` per MCP grant: CLI startup, connection and tool listing.
@@ -734,12 +742,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read pinned assistant errors or the CLI's typed context-overflow envelope."""
-        context_overflow = native_result.get("kind") == "context_overflow"
-        message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
-        match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
-        if context_overflow:
+        """Classify the pinned CLI's typed context limit or terminal assistant error."""
+        if native_result.get("kind") == "context_overflow":
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        message = str(native_result.get("errorMessage") or "")
+        match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
         if native_result.get("stopReason") in {"error", "aborted"}:
             if message in {"Connection error.", "terminated"} or re.fullmatch(
                 r"LLM idle timeout \(\d+(?:\.\d+)?s\): no response from model", message
@@ -951,6 +958,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         f"bash {directory}/{installer} {runtime} {self.config.openclaw_version}\n"
                         f"stderr={(installed.stderr or '')[-16000:]}; stdout={(installed.stdout or '')[-16000:]}"
                     )
+            for name in ("index.mjs", "openclaw.plugin.json"):
+                await sandbox.upload(
+                    Path(__file__).with_name("provider_plugin") / name, f"{directory}/provider_plugin/{name}"
+                )
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         except BaseException as error:
             try:
@@ -1040,10 +1051,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # workspace bootstrap files and unrelated provider/channel state.
         session_config = self._build_openclaw_config({}, state.request.episode_id.capture_key)
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
+        provider = session_config["models"]["providers"]["nemo"]
+        model = provider["models"][0]
         if media or self.config.image_input:
-            session_config["models"]["providers"]["nemo"]["models"][0]["input"] = ["text", "image"]
+            model["input"] = ["text", "image"]
         # Capture rejected attempts too: they have no responseId in the transcript.
-        session_config["models"]["providers"]["nemo"]["headers"] = {"x-session-id": session_id}
+        provider["headers"] = {"x-session-id": session_id}
+        # Collect reasoning the model emits even when the CLI requested no thinking effort.
+        model["compat"]["requiresReasoningContentOnAssistantMessages"] = True
         session_config.update(
             {
                 "agents": {
@@ -1063,7 +1078,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     # Keep MCP grant tools directly callable (see _build_openclaw_config).
                     "toolSearch": False,
                 },
-                "plugins": {"enabled": False},
+                "plugins": {
+                    "enabled": True,
+                    "allow": ["nemo-gym"],
+                    "load": {"paths": [f"{state.session.session_dir}/provider_plugin"]},
+                    "entries": {"nemo-gym": {"enabled": True}},
+                },
             }
         )
         if tuple(map(int, self.config.openclaw_version.split("-")[0].split("."))) < _MEMORY_SEARCH_MOVED_IN:
@@ -1101,6 +1121,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             "env": {
                 "OPENCLAW_STATE_DIR": f"{state.session.session_dir}/home/.openclaw",
                 "OPENCLAW_CONFIG_PATH": f"{state.session.session_dir}/home/.openclaw/openclaw.json",
+                "NEMO_GYM_OPENCLAW_REPLAY_RECEIPT": f"{state.session.session_dir}/{PROVIDER_REPLAY_RECEIPT}",
                 "OPENCLAW_TELEMETRY": "0",
                 "CLAWHUB_DISABLE_TELEMETRY": "1",
                 "OPENCLAW_EXEC_SHELL_SNAPSHOT": "0",
@@ -1173,6 +1194,43 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         ]
         if state.observations is not None:
             state.observations.gaps.extend(mcp_gaps)
+        artifacts = state.session.artifacts or {}
+        policy_receipt = artifacts.get(PROVIDER_REPLAY_RECEIPT)
+        if policy_receipt != PROVIDER_REPLAY_READY:
+            transcript = artifacts.get(f"home/.openclaw/agents/main/sessions/{session_id}.jsonl", "")
+            model_or_tool_activity = any(
+                isinstance(event.get("message"), dict) and event["message"].get("role") in {"assistant", "toolResult"}
+                for event in parse_openclaw_session_events(transcript)
+            )
+            # Startup counts toward the task budget. A supervisor timeout before
+            # any model/tool activity needs no replay policy and remains gradable.
+            startup_timeout = (
+                policy_receipt is None
+                and (state.session.cleanup or {}).get("timed_out")
+                and response.status == "incomplete"
+                and not response.output
+                and response.usage.total_tokens == 0
+                and not model_or_tool_activity
+            )
+            if not startup_timeout:
+                for record in state.observations.records:
+                    if record.kind == "agent_invocation":
+                        record.status = "failed"
+                # The receipt is the harness's own evidence that it replays model turns under the policy the adapter
+                # configured. A run that ended without it contradicts that configuration: a harness failure, not a
+                # sandbox fault, unconfirmed termination or a model outcome. Like any agent 5xx, it is ungraded and
+                # retryable. Keep the worker's own failure, such as a startup crash, in the reason.
+                cause = f": {response.error.message}" if response.error is not None else ""
+                raise NgFailureEvent(
+                    boundary="harness",
+                    failure_kind=AGENT_ROUTE_FAILED,
+                    operation="openclaw.replay_policy",
+                    stage="agent",
+                    failure_reason=(
+                        "OpenClaw did not activate the Gym provider replay policy; tool-call identity is unconfirmed"
+                        + cause
+                    )[:2000],
+                )
         if response.error is not None and AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {}):
             # Runtime and cleanup failures must not become gradable model outcomes.
             raise HTTPException(502, response.error.message)
@@ -1325,6 +1383,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         gaps = []
         artifacts = state.session.artifacts or {}
+        # Record this on interrupted activations too, before close releases the sandbox.
+        if artifacts.get(PROVIDER_REPLAY_RECEIPT) != PROVIDER_REPLAY_READY:
+            gaps.append(ObservationGap(code="provider_replay_policy_unconfirmed"))
         stdout = artifacts.get("stdout.log", "")
         if "stdout.log" not in artifacts:
             gaps.append(ObservationGap(code="agent_stdout_unavailable"))
@@ -1428,15 +1489,20 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
         envelope_error = meta.get("error") if isinstance(meta, dict) else None
+        # Both the CLI precheck and a model refusal have this typed envelope. The
+        # Environment Server can apply its policy once worker cleanup is confirmed.
         context_error = (
             envelope_error
-            if isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow"
+            if isinstance(envelope_error, dict)
+            and envelope_error.get("kind") == "context_overflow"
+            and result
+            and not result["error"]
+            and not result["timed_out"]
             else None
         )
-        terminal_result = context_error if context_error is not None else last
-        if context_error is not None:
-            error = error or str(context_error.get("message") or "OpenClaw context overflow")
-        if last.get("stopReason") == "error" or (
+        if context_error:
+            error = str(context_error.get("message") or "OpenClaw context overflow")
+        elif last.get("stopReason") == "error" or (
             last.get("stopReason") == "aborted" and not (result and result["timed_out"])
         ):
             error = error or last.get("errorMessage") or f"OpenClaw model call {last['stopReason']}"
@@ -1512,6 +1578,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
+        if context_error:
+            return self.report_outcome(response, context_error)
         if (
             result
             and (
@@ -1527,8 +1595,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             and not result["timed_out"]
             and not result["error"]
             and (
-                context_error is not None
-                or last.get("stopReason") == "error"
+                last.get("stopReason") == "error"
                 or (
                     last.get("stopReason") == "aborted"
                     and self.classify_outcome(last).failure_kind == MODEL_TRANSPORT_ERROR
@@ -1542,7 +1609,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # owns verify/retry/fail policy for the preserved model response.
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
-            return self.report_outcome(response, terminal_result)
+            return self.report_outcome(response, last)
         return response
 
     def model_post_init(self, __context: Any) -> None:
