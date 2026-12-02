@@ -25,13 +25,15 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import orjson
-from pydantic import ValidationError
+from omegaconf import OmegaConf
+from pydantic import TypeAdapter, ValidationError
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
@@ -64,6 +66,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     RunManifest,
     _get_max_rollout_attempts,
     atomic_write_json,
+    has_only_intentional_gaps,
     manifest_path_for,
     record_resubmit_offset,
     saved_failure_classification,
@@ -76,7 +79,9 @@ from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
     rerun_masked_journal_path_for,
+    resolved_config_path_for,
     resubmit_offset_path_for,
+    task_selection_path_for,
 )
 
 
@@ -124,6 +129,9 @@ def raw_outcomes_are_selected(path: Path, *, artifacts: tuple[Path, ...] | None 
 _REJUDGE_GRADING_KEYS = frozenset(
     {
         "reward",
+        "correctness",
+        "verdict",
+        "library_reward",
         "mask_sample",
         "evaluation_completed",
         "failure_kind",
@@ -288,6 +296,8 @@ class RolloutStore:
             aggregate_metrics_path_for(output),
             # A shard list an earlier aggregation into this path left names other rows.
             aggregation_sources_path_for(output),
+            # The tasks an earlier run selected by id; a subset run records its own once it starts.
+            task_selection_path_for(output),
         ):
             path.unlink(missing_ok=True)
         output.touch()
@@ -445,6 +455,11 @@ class RolloutStore:
             for k, v in failure.items()
             if k not in result and k not in _REJUDGE_GRADING_KEYS and not k.startswith(_REJUDGE_DROPPED_PREFIXES)
         }
+        # A judge outage writes a training mask into instance_config. The fresh verifier
+        # receives the original task config and owns that mask on the selected result.
+        instance = carried.get("instance_config")
+        if failure.get("mask_sample") is True and isinstance(instance, dict) and instance.get("mask_sample") is True:
+            carried["instance_config"] = {k: v for k, v in instance.items() if k != "mask_sample"}
         settled = carried | result | {REJUDGED_OBSERVATIONS_KEY: {k: v for k, v in failure.items() if k != "response"}}
         if "ng_trajectory" in failure:
             from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, VerifierInvocation
@@ -575,7 +590,8 @@ class RolloutStore:
             reservations.append((row, identity, attempt))
             next_attempt[identity] = attempt + 1
         manifest = self.manifest.model_copy(update={"next_attempt": next_attempt})
-        manifest.write(manifest_path_for(self.output))
+        # A reservation leaves the configuration identity as opening the store saved it.
+        manifest.write(manifest_path_for(self.output), write_config_identity=False)
         # Publish in memory only after all reservations are durable.
         self.manifest = self._state.manifest = manifest
         for row, identity, attempt in reservations:
@@ -697,6 +713,14 @@ class RolloutStore:
         """Return the newest allocated attempt's disposition for this rollout."""
         return self._state.disposition(logical_rollout_id(row))
 
+    def masked_retryable(self, row: dict) -> bool:
+        """Whether this rollout's selected success is masked by infrastructure and a resume will run it again."""
+        return self._state.masked_retryable(logical_rollout_id(row))
+
+    def settled(self, row: dict) -> bool:
+        """Whether this rollout's outcome is final and measured where it succeeded (``RolloutRecords.settled``)."""
+        return self._state.settled(logical_rollout_id(row))
+
     def selected(self, disposition: str) -> list[dict]:
         """Load selected payloads; use selected_records for metadata-only access."""
         return self._state.selected(disposition)
@@ -776,3 +800,38 @@ class RolloutStore:
                 "allocation_id": os.environ.get("SLURM_JOB_ID"),
             },
         )
+
+
+def coverage_complete(coverage: Mapping[str, Any]) -> bool:
+    """Whether a Store's coverage meets ``check_completion``: every rollout settled, or only intentional gaps."""
+    completed = coverage["settled"]
+    return completed == coverage["expected"] or has_only_intentional_gaps(
+        expected=coverage["expected"], completed=completed, intentionally_omitted=coverage["intentionally_omitted"]
+    )
+
+
+def incomplete_run_export_error(output: Path) -> str | None:
+    """Why the saved run at ``output`` must not be exported, or None when it may.
+
+    A run with ``require_complete`` scores only when it is complete, by the rule ``check_completion`` applies. The
+    aggregate ``allow_incomplete_aggregate`` writes for it otherwise covers the settled rollouts only and is not the
+    run's score, so no exporter publishes it. A run without ``require_complete`` accepts its aggregate as it is, and a
+    run with no Store predates coverage: neither is judged here.
+    """
+    saved_config = resolved_config_path_for(output)
+    if not saved_config.is_file():
+        return None
+    # Read as collection reads it, so a quoted "true" is strict here too.
+    if not TypeAdapter(bool).validate_python(OmegaConf.load(saved_config).get("require_complete", False)):
+        return None
+    store = RolloutStore.read(output, import_legacy=False)
+    if store is None:
+        return None
+    coverage = store.coverage()
+    if coverage_complete(coverage):
+        return None
+    return (
+        f"The run is incomplete: {coverage['settled']}/{coverage['expected']} rollouts settled "
+        f"(details in {output.stem}_coverage.json). Its aggregate covers the settled rollouts only and is not the "
+        "run's score, so it is not exported."
+    )

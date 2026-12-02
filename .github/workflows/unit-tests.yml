@@ -28,6 +28,9 @@ on:
         type: string
         default: ""
 
+permissions:
+  contents: read
+
 env:
   # Number of parallel shards for the full server suite. Keep in sync with the matrix below.
   NUM_SHARDS: "8"
@@ -52,6 +55,7 @@ jobs:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Classify changes
         id: changes
@@ -77,6 +81,11 @@ jobs:
             nemo_gym/client/**
             nemo_gym/agents/base_responses_api_agent.py
             nemo_gym/server_runtime/base_resources_server.py
+            nemo_gym/server_runtime/base_environment_server.py
+            nemo_gym/server_runtime/episode_tokens.py
+            nemo_gym/server_runtime/episode_tools.py
+            nemo_gym/server_runtime/tool_access.py
+            nemo_gym/core/episode_types.py
             nemo_gym/server_runtime/mcp_auto_exposure.py
             resources_servers/interactive_browser/**
             tests/e2e/session_routing/**
@@ -101,6 +110,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -152,6 +162,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
@@ -174,6 +185,8 @@ jobs:
       - name: Sandbox unit tests
         env:
           COVERAGE_FILE: results/.coverage.sandbox
+          # The real-bwrap tests fail here instead of skipping when bwrap or user namespaces are missing.
+          NEMO_GYM_REQUIRE_BWRAP: "1"
         run: |
           source ./scripts/ci/setup_dev.sh
           uv sync --extra dev --extra ray --extra sandbox --extra openshell --extra mlflow --extra wandb
@@ -196,6 +209,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.checkout-ref }}
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -232,9 +246,15 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
+
+      - name: Install Node.js for server tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -289,7 +309,7 @@ jobs:
   test-result:
     name: Test
     timeout-minutes: 45
-    needs: [detect, test, sandbox-tests, core-coverage, changed-server-tests]
+    needs: [detect, test, sandbox-tests, core-coverage, changed-server-tests, longmt-scoring]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -302,8 +322,15 @@ jobs:
           SANDBOX_RESULT: ${{ needs.sandbox-tests.result }}
           COVERAGE_RESULT: ${{ needs.core-coverage.result }}
           SERVERS_RESULT: ${{ needs.changed-server-tests.result }}
+          RUN_LONGMT: ${{ needs.detect.outputs.run_full == 'true' || contains(needs.detect.outputs.server_all_changed_files, 'resources_servers/longmt_eval/') }}
+          LONGMT_RESULT: ${{ needs.longmt-scoring.result }}
         run: |
           [[ "$DETECT_RESULT" == success ]] || exit 1
+          if [[ "$RUN_LONGMT" == true ]]; then
+            [[ "$LONGMT_RESULT" == success ]] || exit 1
+          else
+            [[ "$LONGMT_RESULT" == skipped ]] || exit 1
+          fi
           if [[ "$RUN_FULL" == true || "$RUN_SERVERS" == true ]]; then
             [[ "$CORE_RESULT" == success && "$SANDBOX_RESULT" == success && "$COVERAGE_RESULT" == success ]] || exit 1
           fi
@@ -324,6 +351,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -370,9 +398,15 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref }}
           submodules: 'recursive'
+          persist-credentials: false
 
       - name: Reclaim runner disk
         run: ./scripts/ci/reclaim_runner_disk.sh
+
+      - name: Install Node.js for server tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
 
       - name: Cache uv dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -410,8 +444,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate shard results
+        env:
+          RUN_FULL: ${{ needs.detect.outputs.run_full }}
         run: |
-          if [[ "${{ needs.detect.outputs.run_full }}" != "true" ]]; then
+          if [[ "$RUN_FULL" != "true" ]]; then
             echo "Full server suite not required for this change; nothing to aggregate."
             exit 0
           fi
@@ -421,3 +457,32 @@ jobs:
           fi
           echo "One or more server-suite shards failed (result: ${{ needs.server-suite.result }})."
           exit 1
+
+  longmt-scoring:
+    name: LongMT Python 3.12 scoring tests
+    needs: detect
+    if: needs.detect.outputs.run_full == 'true' || contains(needs.detect.outputs.server_all_changed_files, 'resources_servers/longmt_eval/')
+    runs-on: nemo-ci-aws-cpu-4-16
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.checkout-ref }}
+          persist-credentials: false
+      - name: Reclaim runner disk
+        run: ./scripts/ci/reclaim_runner_disk.sh
+      - name: Install system test dependencies
+        timeout-minutes: 20
+        run: bash scripts/ci/install_test_dependencies.sh
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh
+      - name: Test scoring dependencies on Python 3.12
+        env:
+          PYTHONPATH: ${{ github.workspace }}/resources_servers/longmt_eval
+          LONGMT_SCORER_TESTS_REQUIRED: '1'
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          uv run --locked --project resources_servers/longmt_eval/scoring --managed-python --python 3.12 --with pytest==9.0.3 \
+            python -m pytest -c /dev/null -p no:cacheprovider --confcutdir=resources_servers/longmt_eval/tests \
+            resources_servers/longmt_eval/tests/test_scorer.py -v -rs

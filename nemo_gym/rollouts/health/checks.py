@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.rollouts.health.types import (
     ROLLOUT_INDEX_KEY,
     TASK_INDEX_KEY,
@@ -95,6 +96,12 @@ CHECK_REGISTRY: tuple[CheckSpec, ...] = (
         evaluation_scope=CheckScope.ROLLOUT,
         subject=CheckSubject.ROLLOUT,
         reads=frozenset({CheckInput.RECORD, CheckInput.TRAJECTORY}),
+    ),
+    CheckSpec(
+        id="rollout_scored_despite_failure",
+        evaluation_scope=CheckScope.ROLLOUT,
+        subject=CheckSubject.ROLLOUT,
+        reads=frozenset({CheckInput.RECORD}),
     ),
     CheckSpec(
         id="task_consistently_unhealthy",
@@ -908,18 +915,52 @@ def _rollout_token_count_mismatch(
     return []
 
 
+def _repetition_stop_evidence(call: dict[str, Any]) -> dict[str, str]:
+    response = call.get("response")
+    response = response if isinstance(response, dict) else {}
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    evidence = {}
+    if "repetition_detected" in (
+        response.get("native_stop_reason"),
+        response.get("stop_reason"),
+        choice.get("stop_reason"),
+    ):
+        evidence["native_stop_reason"] = "repetition_detected"
+    if "repetition" in (
+        call.get("finish_reason"),
+        response.get("native_finish_reason"),
+        response.get("finish_reason"),
+        choice.get("native_finish_reason"),
+        choice.get("finish_reason"),
+    ):
+        evidence["native_finish_reason"] = "repetition"
+    return evidence
+
+
+def _is_repetition_stop(call: dict[str, Any]) -> bool:
+    return bool(_repetition_stop_evidence(call))
+
+
 def _model_call_runaway_generation(bindings: _CallBindings, subject: dict[str, int | str]) -> list[Finding]:
     return [
         Finding(
             check="model_call_runaway_generation",
             subject=subject,
             locator=_call_locator(call, position),
-            detail={"finish_reason": call.get("finish_reason")},
+            detail={
+                "finish_reason": call.get("finish_reason"),
+                **_repetition_stop_evidence(call),
+            },
         )
         for position, call in enumerate(bindings.matched_calls)
-        if not _is_length_refusal(call)
-        and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
-        and not _response_has_usable_output(call.get("response"))
+        if _is_repetition_stop(call)
+        or (
+            not _is_length_refusal(call)
+            and call.get("finish_reason") in _LENGTH_LIMIT_FINISH_REASONS
+            and call.get("response") is not None
+            and not _response_has_usable_output(call.get("response"))
+        )
     ]
 
 
@@ -945,18 +986,29 @@ def _rollout_tool_call_failed(trajectory: dict[str, Any], subject: dict[str, int
     """One finding per rollout, counting the tool outputs that open with a harness tool-failure marker.
 
     A marker counts only from a tool that returns it (``_TOOL_FAILURE_MARKERS``), and a call recorded as ``completed``
-    is not counted: a command that succeeded can print the same text, for example when it reads a log."""
-    failed = 0
+    is not counted: a command that succeeded can print the same text, for example when it reads a log.
+
+    A marker also counts only when no call to the same tools returned a non-empty output without it. OpenCode returns
+    ``ripgrep execution failed`` both when ripgrep cannot run and when a search names a path that does not exist, so a
+    search that returned results in the same rollout shows the tool works and the marked call was a bad path. Only a
+    call recorded as ``completed`` shows that: a failed or cancelled call carries its error text as output."""
+    marked: dict[str, int] = {}
+    worked: set[str] = set()
     for call in trajectory.get("tool_calls") or []:
-        if not isinstance(call, dict) or call.get("status") == "completed":
+        if not isinstance(call, dict):
             continue
+        tool_name = call.get("tool_name")
         text = _tool_output_text(call.get("output"))
         opening = text.lstrip().lower() if text is not None else ""
-        if any(
-            opening.startswith(marker) and call.get("tool_name") in tools
-            for marker, tools in _TOOL_FAILURE_MARKERS.items()
-        ):
-            failed += 1
+        for marker, tools in _TOOL_FAILURE_MARKERS.items():
+            if tool_name not in tools:
+                continue
+            if opening.startswith(marker):
+                if call.get("status") != "completed":
+                    marked[marker] = marked.get(marker, 0) + 1
+            elif opening and call.get("status") == "completed":
+                worked.add(marker)
+    failed = sum(count for marker, count in marked.items() if marker not in worked)
     if not failed:
         return []
     return [
@@ -964,6 +1016,40 @@ def _rollout_tool_call_failed(trajectory: dict[str, Any], subject: dict[str, int
             check="rollout_tool_call_failed",
             subject=subject,
             detail={"reason": "tool output reports that the harness tool could not run", "count": failed},
+        )
+    ]
+
+
+def _rollout_scored_despite_failure(record: dict[str, Any], subject: dict[str, int | str]) -> list[Finding]:
+    """One finding per rollout whose saved failure events include one a server recorded while carrying on.
+
+    A server records such an event where it swallows a failure and returns a normal result (see
+    ``observe_scored_despite_failure``), so the rollout was scored from a degraded path: a harness that crashed and
+    scores zero, a judge that fell back to a default reward, a step limit that ended the run. Other saved events, such
+    as the attempts of a model call that a retry recovered, are not counted here."""
+    events = record.get("_ng_failure_events")
+    if not isinstance(events, dict):
+        return []
+    marked = [
+        event
+        for event in events.values()
+        if isinstance(event, dict) and event.get("operation") == SCORED_DESPITE_FAILURE_OPERATION
+    ]
+    if not marked:
+        return []
+    by_kind: dict[str, int] = defaultdict(int)
+    for event in marked:
+        by_kind[str(event.get("failure_kind"))] += 1
+    return [
+        Finding(
+            check="rollout_scored_despite_failure",
+            subject=subject,
+            detail={
+                "reason": "the rollout was scored although a server recorded a failure it carried on past",
+                "count": len(marked),
+                "failure_kinds": dict(sorted(by_kind.items())),
+                "first_failure_reason": str(marked[0].get("failure_reason") or "")[:200],
+            },
         )
     ]
 
@@ -1004,5 +1090,8 @@ _ROLLOUT_CHECKS: dict[
     ),
     "rollout_tool_call_failed": lambda record, trajectory, bindings, subject: _rollout_tool_call_failed(
         trajectory, subject
+    ),
+    "rollout_scored_despite_failure": lambda record, trajectory, bindings, subject: _rollout_scored_despite_failure(
+        record, subject
     ),
 }

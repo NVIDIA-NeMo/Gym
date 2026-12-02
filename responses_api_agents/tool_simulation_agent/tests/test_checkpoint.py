@@ -173,7 +173,10 @@ class Harness:
             await self.reply_delivery.wait()
             return Reply(response.model_dump(mode="json"))
         if url_path == "/seed_session":
-            headers = {"x-ng-checkpoint-verify": "replay"}
+            headers = {
+                "x-ng-checkpoint-verify": "replay",
+                "x-ng-checkpoint-resources-session-id": "resource-session-id",
+            }
             if self.restart_resource:
                 headers["x-ng-checkpoint-restart"] = "1"
             return Reply({}, headers=headers, cookies={"session": "resource-session"})
@@ -186,8 +189,9 @@ class Harness:
             verdict = await self.verifier.verify(SingleStepToolUseArgumentComparisonVerifyRequest.model_validate(json))
             return Reply(verdict.model_dump(mode="json"))
         if url_path == "/close_session":
-            self.closes += 1
             assert kwargs["cookies"] == {"session": "resource-session"}
+            assert json["resources_session_id"] == "resource-session-id"
+            self.closes += 1
             return Reply({})
         raise AssertionError((server_name, url_path))
 
@@ -204,7 +208,7 @@ class Harness:
     async def save(self, directory: Path, checkpoint_id="c1") -> list[AgentSessionRecord]:
         await self.prepare(checkpoint_id)
         await self.controller.commit(CommitRequest(**control(checkpoint_id), checkpoint_dir=str(directory)))
-        return await self.participant.export(None)
+        return await self.participant.export(None, checkpoint_id="c")
 
     async def restore(self, directory: Path, attempt=0, checkpoint_id="c1") -> None:
         await self.controller.restore(
@@ -246,6 +250,7 @@ async def test_inflight_model_wait_saves_and_survives_a_second_restore(harnesses
     records = await first.save(tmp_path / "first")
     assert len(records) == 1 and records[0].boundary == {}
     assert records[0].episode["next"] == "model"
+    assert records[0].episode["resources_session_id"] == "resource-session-id"
     assert not first.participant.readiness().restarts
     first.model_release.set()
     await asyncio.sleep(0.02)
@@ -318,7 +323,7 @@ async def test_failed_verification_during_checkpoint_can_restart_after_restore(h
             await asyncio.sleep(0)
     assert not run.done(), "the failed replay step must stay parked until resume"
     await first.controller.commit(CommitRequest(**control(), checkpoint_dir=str(tmp_path)))
-    records = await first.participant.export(None)
+    records = await first.participant.export(None, checkpoint_id="c")
     assert records[0].episode is None
     assert records[0].session == {"model_completed": False}
 
@@ -390,7 +395,7 @@ async def test_unsupported_resource_keeps_restart_fallback(harnesses):
     await asyncio.wait_for(first.model_started.wait(), 2)
     await first.prepare()
     assert first.participant.readiness().restarts == ["rollout"]
-    assert await first.participant.export(None) == []
+    assert await first.participant.export(None, checkpoint_id="c") == []
     first.model_release.set()
     await first.controller.resume(CheckpointRequest(**control()))
     assert (await asyncio.wait_for(run, 2)).reward == 1.0

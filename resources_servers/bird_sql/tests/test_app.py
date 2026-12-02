@@ -194,6 +194,22 @@ class TestExtractSqlFromResponse:
         assert extract_sql_from_response("```SQLite\nSELECT 1\n```") is None
         assert extract_sql_from_response("```sqlalchemy\nSELECT 1\n```") is None
 
+    def test_unfinished_block_preserves_previous_complete_block(self):
+        text = "```sql SELECT 1```\n```sql SELECT 2"
+        assert extract_sql_from_response(text) == "SELECT 1"
+
+    def test_letter_requirement_preserves_cross_fence_matching(self):
+        text = "```sql 123```\n```sql SELECT 2```"
+        assert extract_sql_from_response(text) == "123```\n```sql SELECT 2"
+
+    @pytest.mark.parametrize("content", ["SELECT x " * 100_000, "1 " * 500_000], ids=["letters", "digits"])
+    def test_long_unterminated_response(self, content):
+        # Generation can exhaust its context before closing a fence. Extraction
+        # must not monopolize the resource server's event loop on that response.
+        started = time.monotonic()
+        assert extract_sql_from_response("```sql\n" + content) is None
+        assert time.monotonic() - started < 2
+
 
 # ---------------------------------------------------------------------------
 # result_sets_match
@@ -897,6 +913,24 @@ def _java_available() -> bool:
         return subprocess.run(["java", "-version"], capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+class TestSparkTableNames:
+    def test_sanitizes_and_keeps_ordinary_names(self):
+        from resources_servers.bird_sql.setup_bird_spark import spark_table_names
+
+        assert spark_table_names("shop", ["t", "Sales Team", "voice-actors"]) == {
+            "t": "t",
+            "Sales Team": "Sales_Team",
+            "voice-actors": "voice_actors",
+        }
+
+    @pytest.mark.parametrize("pair", [["Sales Team", "Sales_Team"], ["Sales Team", "sales_team"], ["a-b", "a b"]])
+    def test_two_tables_loading_as_one_name_are_refused(self, pair):
+        from resources_servers.bird_sql.setup_bird_spark import spark_table_names
+
+        with pytest.raises(ValueError, match="table-name collision in 'shop'"):
+            spark_table_names("shop", pair)
 
 
 requires_spark = pytest.mark.skipif(

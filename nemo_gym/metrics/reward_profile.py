@@ -14,6 +14,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import logging
 import math
 import re
 import statistics
@@ -23,15 +24,15 @@ from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import orjson
-from pandas import DataFrame, Series, notna
-from pandas.core.groupby.generic import DataFrameGroupBy
 from pydantic import Field
-from scipy import stats
 
 
+# numpy, pandas and scipy are imported where profiling uses them, so that importing this module, as every agent
+# server does for AggregateMetricsMixin, does not load them.
 if TYPE_CHECKING:
+    from pandas import DataFrame, Series
+    from pandas.core.groupby.generic import DataFrameGroupBy
     from wandb import Histogram
 
 from nemo_gym.config.config_types import AggregateMetrics, BaseNeMoGymCLIConfig
@@ -185,6 +186,8 @@ class RewardProfiler:
         return rollout_info
 
     def histogram(self, data: Series) -> Optional["Histogram"]:
+        import numpy as np
+
         # W&B doesn't accept empty histograms
         data = data.dropna()
         if data.empty:
@@ -206,6 +209,17 @@ class RewardProfiler:
             )
             return None
 
+        minimum, maximum = float(data.min()), float(data.max())
+        if not math.isfinite(minimum) or not math.isfinite(maximum) or not math.isfinite(maximum - minimum):
+            logging.getLogger(__name__).warning(
+                "Skipping histogram for column %r: degenerate float64 range (n=%d, min=%r, max=%r)",
+                data.name,
+                len(data),
+                minimum,
+                maximum,
+            )
+            return None
+
         try:
             return Histogram(data)
         except ValueError as error:
@@ -214,6 +228,8 @@ class RewardProfiler:
             return Histogram(np_histogram=np.histogram(data, bins=1))
 
     def describe_dataframe(self, df: DataFrame) -> DataFrame:
+        from pandas import DataFrame
+
         stat_index = [
             Stat.MEAN,
             Stat.MAX,
@@ -243,6 +259,8 @@ class RewardProfiler:
         return DataFrame(d, index=stat_index).stack(future_stack=True)
 
     def calculate_metrics_single_df(self, grouped_df: DataFrameGroupBy) -> List[Dict[str, Any]]:
+        from pandas import notna
+
         grouped_metrics_df: DataFrame = grouped_df.apply(self.describe_dataframe, include_groups=False)
         grouped_metrics_df.columns = grouped_metrics_df.columns.map("/".join)
         grouped_metrics_df: DataFrame = grouped_metrics_df.reset_index()
@@ -257,6 +275,8 @@ class RewardProfiler:
         self, mean: float, sem: float, n: int, confidence: float = 0.95
     ) -> Optional[Tuple[float, float]]:
         """Return (ci_low, ci_high) t-interval at the given confidence level, or None when n <= 1."""
+        from scipy import stats
+
         if n <= 1:
             return None
         if sem == 0:
@@ -348,6 +368,8 @@ class RewardProfiler:
         repeats. Existing summaries and uncertainty estimates are retained in the input
         rows but excluded here to avoid calculating statistics over statistics.
         """
+        from pandas import DataFrame
+
         if not repeat_level_metrics:
             return []
 
@@ -400,6 +422,8 @@ class RewardProfiler:
         results: List[Dict[str, Any]],
         allow_partial_rollouts: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        from pandas import DataFrame
+
         aligned_rows_and_results = self.align_rows_and_results(
             rows, results, allow_partial_rollouts=allow_partial_rollouts
         )
@@ -1012,6 +1036,8 @@ def _group_by_task(verify_responses: List[Dict[str, Any]]) -> List[List[Dict[str
 
 
 def _stat(values: List[float], stat: str) -> float:
+    from pandas import Series
+
     if stat == Stat.MEAN:
         return statistics.fmean(values)
     if stat == Stat.MEDIAN:
@@ -1173,6 +1199,12 @@ def _add_completion_token_metrics(
         if isinstance(response.get("ng_perf"), dict):
             perf_by_repeat[response.get(ROLLOUT_INDEX_KEY_NAME, 0)].append(response["ng_perf"])
 
+    if not perf_by_repeat:
+        return
+
+    if any(ROLLOUT_INDEX_KEY_NAME not in row for row in repeat_level_metrics):
+        # Custom resources server rows cannot be matched to a repeat; keep them as published.
+        return
     repeat_rows = {row[ROLLOUT_INDEX_KEY_NAME]: row for row in repeat_level_metrics}
     token_repeat_rows = []
     for repeat_idx, records in perf_by_repeat.items():
@@ -1183,7 +1215,6 @@ def _add_completion_token_metrics(
         row = repeat_rows.get(repeat_idx)
         if row is None:
             row = {
-                AGENT_REF_KEY_NAME: {"name": "agent"},
                 ROLLOUT_INDEX_KEY_NAME: repeat_idx,
             }
             repeat_level_metrics.append(row)
@@ -1195,6 +1226,38 @@ def _add_completion_token_metrics(
     repeat_level_metrics.sort(key=lambda row: row[ROLLOUT_INDEX_KEY_NAME])
     for aggregate in profiler._aggregate_repeat_level_metrics(token_repeat_rows):
         agent_metrics.update({name: value for name, value in aggregate.items() if name != AGENT_REF_KEY_NAME})
+
+
+def _summarize_perf(verify_responses: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Summarize ``ng_perf`` over every supplied row; rows without one count toward coverage only."""
+    return compute_perf_summary(
+        [row["ng_perf"] for row in verify_responses if isinstance(row.get("ng_perf"), dict)],
+        total_rollouts=len(verify_responses),
+    )
+
+
+def add_perf_metrics(
+    metrics: AggregateMetrics,
+    verify_responses: List[Dict[str, Any]],
+) -> AggregateMetrics:
+    """Return benchmark metrics enriched with performance statistics from ``ng_perf``.
+
+    Account for every supplied rollout, including masked samples, without running
+    benchmark scoring or requiring unique task/repeat identities. Merge token statistics
+    into the corresponding repeat rows and compute their across-repeat confidence intervals.
+    Missing observations do not imply zero usage. Neither input is modified.
+
+    This function owns the performance statistics: when any row carries ``ng_perf`` it replaces
+    ``perf_summary`` rather than merging into one already in ``metrics`` (a summary the resources server
+    published itself is kept only when nothing was observed). If existing repeat rows lack
+    ``_ng_rollout_index``, preserve them and skip the per-repeat token merge.
+    """
+    result = metrics.model_copy(deep=True)
+    result.perf_summary = _summarize_perf(verify_responses) or result.perf_summary
+    _add_completion_token_metrics(
+        RewardProfiler(), verify_responses, result.repeat_level_metrics, result.agent_metrics
+    )
+    return result
 
 
 def compute_aggregate_metrics(
@@ -1225,17 +1288,14 @@ def compute_aggregate_metrics(
     scored, masked = _partition_on_mask(verify_responses)
     coverage = _coverage_metrics(verify_responses, scored, masked)
 
-    # Observability coverage is measured over every rollout that ran, masked or not: a
-    # masked sample still executed and still reported its own latency.
-    perf_summary = compute_perf_summary(
-        [vr["ng_perf"] for vr in verify_responses if isinstance(vr.get("ng_perf"), dict)],
-        total_rollouts=len(verify_responses),
-    )
-
     if not scored:
         # Every rollout was masked. Publishing means over an empty set would invent a
-        # zero; report what happened instead.
-        return AggregateMetrics(agent_metrics=dict(coverage), key_metrics=dict(coverage), perf_summary=perf_summary)
+        # zero; preserve the coverage-only shape for direct resources server or agent callers.
+        return AggregateMetrics(
+            agent_metrics=dict(coverage),
+            key_metrics=dict(coverage),
+            perf_summary=_summarize_perf(verify_responses),
+        )
 
     rp = RewardProfiler()
 
@@ -1313,18 +1373,18 @@ def compute_aggregate_metrics(
             compute_repeat_metrics_fn,
         )
 
-    _add_completion_token_metrics(rp, verify_responses, repeat_level_metrics, serialized_agent)
-
     serialized_repeat_level_metrics = [
         {k: v for k, v in entry.items() if k != AGENT_REF_KEY_NAME} for entry in repeat_level_metrics
     ]
 
-    return AggregateMetrics(
-        group_level_metrics=serialized_group,
-        agent_metrics=serialized_agent,
-        key_metrics=key_metrics,
-        perf_summary=perf_summary,
-        repeat_level_metrics=serialized_repeat_level_metrics,
+    return add_perf_metrics(
+        AggregateMetrics(
+            group_level_metrics=serialized_group,
+            agent_metrics=serialized_agent,
+            key_metrics=key_metrics,
+            repeat_level_metrics=serialized_repeat_level_metrics,
+        ),
+        verify_responses,
     )
 
 

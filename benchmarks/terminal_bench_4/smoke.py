@@ -111,7 +111,8 @@ async def main(args):
     config.tb4_agent_artifacts_dir = str(args.output / "agent")
     config.tb4_max_steps = args.steps
     agent_name = "terminal_bench_4_" + args.harness
-    profile = OmegaConf.load(root / f"{args.harness}.yaml")
+    # The legacy /run preset: this runner exercises the TB4 resources server's own sessions.
+    profile = OmegaConf.load(root / f"{args.harness}_legacy_agent.yaml")
     del profile["config_paths"]
     config = OmegaConf.merge(config, profile)
     ports = {name: free_port() for name in ["terminal_bench_4", agent_name, "policy_model"]}
@@ -195,7 +196,9 @@ async def main(args):
                             _ng_task_index=manifest["tasks"].index(task),
                             _ng_rollout_index=0,
                         )
-                        merge_model_call_capture_into_record(result, [capture_dir], include_payloads=True)
+                        await asyncio.to_thread(
+                            merge_model_call_capture_into_record, result, [capture_dir], include_payloads=True
+                        )
                         _attach_trajectory_record(result, result)
                         rollout_records.append(result)
                         agent_observed = bool((result.get("response") or {}).get("output"))

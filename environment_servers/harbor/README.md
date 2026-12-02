@@ -24,7 +24,8 @@ One `/run` call is one whole episode, and no Resources Server takes part. For ea
    by `separate_verifier_for_artifacts` for a task with `artifacts`), collect `/logs/artifacts` and the task's
    `artifacts`, stop the agent's sandbox and restore them into a fresh one, which gets `tests/` only if its image
    has no `/tests/test.sh` or a Python verifier grades the task. Then write the agent's transcript to
-   `/logs/agent/trajectory.json` (ATIF), run `test.sh` and read `reward.json`, else `reward.txt`.
+   `/logs/agent/trajectory.json` (ATIF; for `harbor_oracle_agent` too, though Harbor's oracle writes none, so a
+   verifier that reads it works under the oracle), run `test.sh` and read `reward.json`, else `reward.txt`.
 4. **Cleanup.** Stop every sandbox of the episode, whatever happened before.
 
 Once `test.sh` has run, the sample counts: a missing or invalid reward file scores 0 with a `failure_kind`. A Gym-side
@@ -178,9 +179,9 @@ byte with a fixture held outside the agent workdir.
 `data/example.jsonl` contains their materialized rows. `data/example_rollouts.jsonl` records actual
 Qwen2.5-0.5B-Instruct commands, execution results, and verifier outputs; `data/example_metrics.json`
 records their measured scores and runtime. These are smoke examples from a single-command harness,
-not a Hermes benchmark. They used llama.cpp on CPU and Enroot sandboxes with an in-process handoff
-because Enroot cannot serialize sandbox access. Provider expiration and the distributed handoff
-were not exercised by these examples.
+not a Hermes benchmark. They used llama.cpp on CPU and Enroot sandboxes with an in-process handoff,
+recorded before the Enroot provider supported `serialize()` and `connect()`. Provider expiration and
+the distributed handoff were not exercised by these examples.
 
 To run the bundled tasks with Hermes and a configured sandbox provider and model:
 
