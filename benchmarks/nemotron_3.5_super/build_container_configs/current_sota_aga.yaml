@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
+
+slurm_run:
+  account: nemotron_n4_longeval
+  qos: n4_longeval
+  partition: batch_long
+
+num_samples_in_parallel: 5120
+
+run:
+  env:
+    NUM_PREFILL_NODES: 6
+    NUM_DECODE_NODES: 6
+    EXPERIMENT_NAME: swe_8n-11/super_3.5_GA-BF16-rewardprofiling
+    SBATCH_TIMELIMIT: "04:00:00"
+  args: |
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_8n-11.yaml \
+    ++num_samples_in_parallel=${num_samples_in_parallel}
