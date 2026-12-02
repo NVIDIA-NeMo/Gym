@@ -36,6 +36,7 @@ from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 from omegaconf.resolvers.oc import env as _oc_env
 from pydantic import BaseModel, Field, ValidationError
+from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 from tqdm.auto import tqdm
@@ -1056,11 +1057,13 @@ def validate() -> None:
     for warning in _check_environment_server_configs(global_config_dict):
         rich.print(f"[yellow]Warning:[/yellow] {escape(warning)}", file=sys.stderr)
     if incomplete_config_error is not None:
-        rich.print(
+        # The error names config keys and `++<key>=<value>` overrides to copy; soft_wrap keeps each line whole.
+        Console(stderr=True).print(
             "[yellow]Warning:[/yellow] this config does not define model server configuration "
             "and will not start as-is. Re-run with [bold]--strict[/bold] to fail on this "
-            f"instead of warning.\n{incomplete_config_error}",
-            file=sys.stderr,
+            f"instead of warning.\n{escape(str(incomplete_config_error))}",
+            soft_wrap=True,
+            highlight=False,
         )
     rich.print("[green]✓[/green] Config is valid.")
 
