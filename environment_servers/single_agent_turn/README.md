@@ -35,8 +35,9 @@ when the resources server declares verification replayable at session seed. Othe
 to a fresh rollout attempt. Collection uses its existing rollout attempt budget. An exhausted timeout gets
 one unhealthy verdict. Each firing remains visible even when a later attempt succeeds.
 
-Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment applies the same verification policy (default `retry`)
-whether its own timer fires or the resources server reports the selected timeout.
+Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment uses this policy for its own timer and for unresolved timeouts returned by the resources server.
+A resources server that already chose `count_as_zero` or `fail` owns that outcome and its attribution.
+Collection retains each verifier invocation across retries.
 
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
 

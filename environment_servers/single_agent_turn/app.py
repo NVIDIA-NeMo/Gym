@@ -115,7 +115,6 @@ from nemo_gym.trajectory import (
     AgentObservationBundle,
     TrajectoryRecord,
     VerifierInvocation,
-    failure_observations,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -1358,47 +1357,67 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
         evidence = dict(partial_response=agent_response, agent_observations=observations, trajectory=trajectory)
         log = RequestFailureLog.current() or RequestFailureLog()
+        by_id: dict[str, VerifierInvocation] = {}
+
+        def retain(invocations: list[VerifierInvocation]) -> list[VerifierInvocation]:
+            for invocation in invocations:
+                by_id.setdefault(invocation.invocation_id, invocation)
+            return list(by_id.values())
+
         retries = self.config.verifier_retries if handles.resources_verify_step_type == "replay" else 0
         for attempt in range(retries + 1):
             try:
                 result = await self._request_verification(body, handles.resources_cookies)
             except Exception as error:
-                invocations = _failed_verifier_invocations(error)
+                invocations = retain(_failed_verifier_invocations(error))
                 if not isinstance(error, NgFailureEvent) or not error.event.is_verifier_timeout:
                     raise dependency_failure(
-                        error, stage="verification", verifier_invocations=invocations, **evidence
+                        error, stage="verification", verifier_invocations=invocations or None, **evidence
                     ) from error
                 cause, report = error, failure_report_for(error)
                 result = None
             else:
+                invocations = retain(result.ng_verifier_invocations)
                 report = result.failure_report or FailureReport()
                 cause = rebuild_failure(report)
                 if cause is None or not cause.event.is_verifier_timeout:
                     if attempt:
-                        result = result.model_copy(update={"failure_report": report.merged(log.report)})
+                        result = result.model_copy(
+                            update={
+                                "failure_report": report.merged(log.report),
+                                NG_VERIFIER_INVOCATIONS_KEY: invocations,
+                            }
+                        )
                     return result
-                invocations = result.ng_verifier_invocations
 
             log.add(report)
-            decision = self.config.verifier_timeout_decision()
-            if decision.action == OutcomeAction.RETRY and attempt < retries:
+            # The resources server has already settled a counted grade or a terminal failure.
+            if result is not None and result.failure_outcome_action in (
+                OutcomeAction.COUNT_AS_ZERO,
+                OutcomeAction.FAIL,
+            ):
+                action, attribution = result.failure_outcome_action, result.failure_outcome_attribution
+            else:
+                decision = self.config.verifier_timeout_decision()
+                action, attribution = decision.action, decision.attribution
+            if action == OutcomeAction.RETRY and attempt < retries:
                 continue
-            if decision.action == OutcomeAction.COUNT_AS_ZERO:
+            if action == OutcomeAction.COUNT_AS_ZERO:
                 fields = result.model_dump() if result else self._verify_body(request, agent_response)
                 return SingleAgentTurnResult.counted_timeout(
-                    fields, decision, report.merged(log.report), cause.failure_reason, invocations
+                    fields, attribution, report.merged(log.report), cause.failure_reason, invocations
                 )
             raise handled_episode_failure(
                 stage="verification",
                 operation="episode",
                 failure_kind=cause.failure_kind,
                 failure_reason=cause.failure_reason,
-                terminal=decision.action == OutcomeAction.FAIL,
+                terminal=action == OutcomeAction.FAIL,
                 evidence=evidence
                 | {
                     "verifier_invocations": invocations,
-                    "failure_outcome_action": decision.action,
-                    "failure_outcome_attribution": decision.attribution,
+                    "failure_outcome_action": action,
+                    "failure_outcome_attribution": attribution,
                 },
             ) from cause
 
@@ -1597,16 +1616,18 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         )
 
 
-def _failed_verifier_invocations(error: Exception) -> list | None:
-    """Recover verifier observations carried in an unsuccessful HTTP reply."""
+def _failed_verifier_invocations(error: Exception) -> list[VerifierInvocation]:
+    """Recover typed verifier observations carried in an unsuccessful HTTP reply."""
     http_error = error.http_error if isinstance(error, NgFailureEvent) else error
     content = getattr(http_error, "response_content", None)
     if not content:
-        return None
+        return []
     try:
-        return failure_observations(json.loads(content)).get(NG_VERIFIER_INVOCATIONS_KEY)
+        payload = json.loads(content)
+        values = payload.get(NG_VERIFIER_INVOCATIONS_KEY, []) if isinstance(payload, dict) else []
+        return TypeAdapter(list[VerifierInvocation]).validate_python(values)
     except (ValueError, TypeError):
-        return None
+        return []
 
 
 def _cookies(response: Any) -> dict[str, str]:

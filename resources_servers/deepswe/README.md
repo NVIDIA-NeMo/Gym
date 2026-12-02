@@ -40,11 +40,11 @@ When GNU `timeout` stops tests on the model's patch, DeepSWE reports `verifier_t
 The OpenCode benchmark recipe sets the resources server's
 `outcome_policy.by_stage.verification.by_failure_kind.verifier_timeout` to `retry`. DeepSWE then tests the
 same collected patch in a fresh sandbox, up to `inconclusive_verification_retries` additional times (default 2).
-If the patch still times out, single-agent-turn applies **its own verification policy**. Its default `retry`
+If the patch still times out, the recipe returns an unresolved `retry` and single-agent-turn applies its verification policy. Its default `retry`
 requests a fresh rollout. Set the environment policy to `count_as_zero` to grade the timeout zero, or `fail`
 to stop ungraded. Each timeout remains observable, including those recovered by a later attempt.
 
-Direct resources-server callers receive DeepSWE's own decision. Without the recipe override its default for this
+A settled `count_as_zero` or `fail` from DeepSWE is preserved by single-agent-turn, including its attribution. Direct resources-server callers receive DeepSWE's own decision. Without the recipe override its default for this
 kind is `count_as_zero`. Provider-only timeouts and a golden patch past its limit stay inconclusive.
 
 ## Oracle checkpoint

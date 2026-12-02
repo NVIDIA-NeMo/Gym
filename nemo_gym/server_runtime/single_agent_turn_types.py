@@ -12,7 +12,6 @@ from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse
 from nemo_gym.core.failure_kinds import VERIFIER_TIMEOUT, FailureClass
 from nemo_gym.core.failure_records import EpisodeFailure, FailureReport
 from nemo_gym.core.failure_transport import FailureReportRow
-from nemo_gym.core.outcome_policy import OutcomeDecision
 from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME, AgentContext
 from nemo_gym.server_runtime.base_resources_server import BaseVerifyResponse
@@ -109,9 +108,14 @@ class SingleAgentTurnResult(BaseVerifyResponse):
 
     @classmethod
     def counted_timeout(
-        cls, fields: dict, decision: OutcomeDecision, report: FailureReport, reason: str, invocations: list | None
+        cls,
+        fields: dict,
+        attribution: FailureClass | None,
+        report: FailureReport,
+        reason: str,
+        invocations: list[VerifierInvocation],
     ) -> "SingleAgentTurnResult":
-        """Create a grade only after the environment policy selected count_as_zero."""
+        """Project the counted zero and the attribution recorded by the boundary that chose it."""
         # Direct resources callers can get sidecar routing keys; the environment carries the report beside its grade.
         fields = fields.copy()
         for key in (
@@ -129,8 +133,8 @@ class SingleAgentTurnResult(BaseVerifyResponse):
                 "mask_sample": False,
                 "evaluation_completed": True,
                 "failure_kind": VERIFIER_TIMEOUT,
-                "failure_outcome_action": decision.action,
-                "failure_outcome_attribution": decision.attribution,
+                "failure_outcome_action": "count_as_zero",
+                "failure_outcome_attribution": attribution,
                 "failure_reason": reason,
                 "failure_report": report,
                 "ng_verifier_invocations": invocations or [],

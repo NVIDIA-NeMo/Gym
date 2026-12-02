@@ -2317,6 +2317,106 @@ async def test_counted_resources_timeout_reaches_collection_as_a_grade():
     assert "_ng_failure_class" not in row
 
 
+@pytest.mark.parametrize("final_action", ["success", "count_as_zero", "fail", "retry", "dependency_error"])
+async def test_replayed_verify_keeps_invocation_evidence_and_respects_settled_outcomes(final_action):
+    from nemo_gym.core import VERIFIER_TIMEOUT, failure_report_for
+    from nemo_gym.rollouts.rollout_collection import _episode_record
+
+    environment, client = _environment_server()
+    client.responses[0].headers["x-ng-checkpoint-verify"] = "replay"
+    base = json.loads(client.responses[4].body)
+
+    def verify_reply(invocation_id, action):
+        invocation = {
+            "invocation_id": invocation_id,
+            "status": "incomplete",
+            "failure_kind": VERIFIER_TIMEOUT,
+            "sandbox_observations": [{"role": "verifier", "sandbox_id": invocation_id, "outcome": "timeout"}],
+        }
+        if action == "success":
+            return {**base, "ng_verifier_invocations": [{"invocation_id": invocation_id, "status": "completed"}]}
+        timeout = NgFailureEvent(
+            boundary="resources_server",
+            stage="verification",
+            operation="verify",
+            operation_id=invocation_id,
+            failure_kind=VERIFIER_TIMEOUT,
+            failure_reason="limit expired",
+        )
+        return {
+            **base,
+            "reward": 0.0,
+            "mask_sample": action != "count_as_zero",
+            "evaluation_completed": action == "count_as_zero",
+            "failure_kind": VERIFIER_TIMEOUT,
+            "failure_outcome_action": action,
+            "failure_outcome_attribution": "model",
+            "failure_report": failure_report_for(timeout).model_dump(mode="json"),
+            "ng_verifier_invocations": [invocation],
+        }
+
+    first = verify_reply("verify-first", "retry")
+    client.responses[4] = _Response(first)
+    if final_action == "dependency_error":
+        client.responses.insert(5, RuntimeError("verifier unavailable"))
+    else:
+        last = verify_reply("verify-second", final_action)
+        if final_action == "retry":
+            # A verifier may repeat earlier evidence in its response.
+            last["ng_verifier_invocations"] += first["ng_verifier_invocations"]
+        client.responses.insert(5, _Response(last))
+
+    episode = await environment.run_request(_request())
+    row = _episode_record(episode.model_dump(mode="json"))
+    invocations = row["ng_verifier_invocations"]
+    ids = [invocation["invocation_id"] for invocation in invocations]
+    assert ids == (["verify-first"] if final_action == "dependency_error" else ["verify-first", "verify-second"])
+    assert invocations[0]["sandbox_observations"][0]["sandbox_id"] == "verify-first"
+    if final_action == "success":
+        assert row["reward"] == 1.0 and episode.failure is None
+    elif final_action == "count_as_zero":
+        assert row["reward"] == 0.0 and not row["mask_sample"] and row["evaluation_completed"]
+        assert row["failure_outcome_attribution"] == "model" and episode.failure is None
+    elif final_action == "fail":
+        assert episode.failure.terminal and row["failure_outcome_action"] == "fail"
+        assert row["failure_outcome_attribution"] == "model"
+    elif final_action == "retry":
+        assert not episode.failure.terminal and row["failure_outcome_action"] == "retry"
+    else:
+        assert episode.failure.stage == "verification"
+
+
+@pytest.mark.parametrize("action", ["count_as_zero", "fail"])
+async def test_settled_verifier_decision_skips_replay_even_when_retries_remain(action):
+    from nemo_gym.core import VERIFIER_TIMEOUT, failure_report_for
+
+    environment, client = _environment_server()
+    client.responses[0].headers["x-ng-checkpoint-verify"] = "replay"
+    cause = NgFailureEvent(
+        boundary="resources_server",
+        operation="verify",
+        stage="verification",
+        failure_kind=VERIFIER_TIMEOUT,
+        failure_reason="limit expired",
+    )
+    client.responses[4] = _Response(
+        json.loads(client.responses[4].body)
+        | {
+            "reward": 0,
+            "failure_kind": VERIFIER_TIMEOUT,
+            "failure_outcome_action": action,
+            "failure_outcome_attribution": "model",
+            "mask_sample": action == "fail",
+            "evaluation_completed": action == "count_as_zero",
+            "failure_report": failure_report_for(cause).model_dump(mode="json"),
+        }
+    )
+    episode = await environment.run_request(_request())
+    assert sum(path == "/verify" for _, path, _ in client.calls) == 1
+    outcome = episode.result if action == "count_as_zero" else episode.failure
+    assert outcome.failure_outcome_action == action and outcome.failure_outcome_attribution == "model"
+
+
 async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_path):
     from nemo_gym.core import FailureReportRow, VerifierTimeoutDetails, failure_report_for
     from nemo_gym.rollouts import RolloutStore, RunManifest, run_health_checks
@@ -2337,10 +2437,10 @@ async def test_exhausted_verification_reaches_the_rollout_budget_and_health(tmp_
             "responses_create_params": {"input": "task"},
             "response": _agent_response().model_dump(mode="json"),
             "reward": 0.0,
-            "mask_sample": False,
-            "evaluation_completed": True,
+            "mask_sample": True,
+            "evaluation_completed": False,
             "failure_kind": kind,
-            "failure_outcome_action": "count_as_zero",
+            "failure_outcome_action": "retry",
             "failure_outcome_attribution": "model",
             **FailureReportRow.fields(report),
             "failure_report": report.model_dump(mode="json"),
