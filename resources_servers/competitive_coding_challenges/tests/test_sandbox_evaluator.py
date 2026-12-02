@@ -294,6 +294,54 @@ class TestLentSandbox:
         assert json.loads((work / "result.json").read_text())["test_case_results"]["01-a"]["score"] == 5.0
 
 
+def _load_runner():
+    """sandbox_runner.py as a module, importing the uploaded ccc_eval from beside it, as in the sandbox."""
+    sys.path.insert(0, str(_CCC_DIR))
+    try:
+        spec = importlib.util.spec_from_file_location("ccc_sandbox_runner", _RUNNER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(_CCC_DIR))
+    return module
+
+
+class TestUsableCpus:
+    """Tests run test_batch_size at a time under wall-clock limits, so the runner checks the CPUs it may use."""
+
+    _HOST = float(len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else float(os.cpu_count())
+
+    @pytest.mark.parametrize(
+        ("files", "expected"),
+        [
+            ({"cpu.max": "200000 100000\n"}, 2.0),
+            ({"cpu.max": "150000 100000\n"}, 1.5),
+            ({"cpu.max": "max 100000\n"}, None),
+            ({"cpu/cpu.cfs_quota_us": "300000\n", "cpu/cpu.cfs_period_us": "100000\n"}, 3.0),
+            ({"cpu/cpu.cfs_quota_us": "-1\n", "cpu/cpu.cfs_period_us": "100000\n"}, None),
+            ({}, None),
+        ],
+        ids=["v2-quota", "v2-fraction", "v2-unlimited", "v1-quota", "v1-unlimited", "none"],
+    )
+    def test_a_cgroup_quota_caps_the_affinity(self, tmp_path: Path, files: dict, expected: float | None) -> None:
+        for name, text in files.items():
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_text(text)
+        assert _load_runner().usable_cpus(tmp_path) == (self._HOST if expected is None else min(self._HOST, expected))
+
+    def test_a_sandbox_with_fewer_cpus_than_the_test_batch_fails_before_grading(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        runner = _load_runner()
+        monkeypatch.setattr(runner, "usable_cpus", lambda: 2.0)
+        request = tmp_path / "request.json"
+        request.write_text(json.dumps({"entry": {}, "problem_file": "/absent", "config": {"test_batch_size": 4}}))
+
+        with pytest.raises(SystemExit, match=r"the sandbox has 2 CPUs, fewer than test_batch_size \(4\)"):
+            runner.main(request, tmp_path / "result.json")
+        assert not (tmp_path / "result.json").exists() and not (tmp_path / "work").exists()
+
+
 def test_problem_file_sanitizes_identifiers() -> None:
     assert problem_file("/data", "ioi 26", "a/b") == "/data/ioi_26/a_b.jsonl"
     assert problem_file("/data", None, "toy") == "/data/_/toy.jsonl"
@@ -494,7 +542,7 @@ _GPP_RUN = (
     reason="needs docker and CCC_SANDBOX_IMAGE built from sandbox/",
 )
 class TestDockerProvider:
-    async def _grade(self, tmp_path: Path, code: str) -> dict:
+    async def _grade(self, tmp_path: Path, code: str, cpu: float = 2) -> dict:
         test_file = tmp_path / "metadata.json"
         test_file.write_text(json.dumps(_toy_metadata(_GPP_COMPILE, _GPP_RUN)))
         split_problem_metadata(str(test_file), tmp_path / "problems")
@@ -503,7 +551,7 @@ class TestDockerProvider:
         )["sandbox"]["docker"]
         config = CCCSandboxConfig(
             image=_DOCKER_IMAGE,
-            resources={"cpu": 2, "memory_mib": 4096},
+            resources={"cpu": cpu, "memory_mib": 4096},
             provider_options={"volumes": [f"{tmp_path / 'problems'}:/data/ccc:ro"]},
         )
         return await evaluate_in_sandbox(
@@ -521,3 +569,10 @@ class TestDockerProvider:
     async def test_wall_clock_limit_fails_the_test(self, tmp_path: Path) -> None:
         result = await self._grade(tmp_path, "int main() { while (true) {} }")
         assert result["test_case_results"]["01-a"]["score"] == 0.0
+
+    async def test_a_container_with_fewer_cpus_than_the_test_batch_is_not_graded(self, tmp_path: Path) -> None:
+        # Docker's --cpus is a cgroup quota; nproc in the container still counts the host's CPUs.
+        with pytest.raises(SandboxVerificationError) as info:
+            await self._grade(tmp_path, "int main() {}", cpu=1)
+        assert info.value.failure_kind == VERIFIER_ERROR
+        assert "the sandbox has 1 CPUs, fewer than test_batch_size (2)" in str(info.value)

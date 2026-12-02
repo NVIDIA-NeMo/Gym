@@ -44,6 +44,7 @@ from ccc_eval import CCCEvaluator
 # NeMo Skills sandbox default RLIMIT_AS/RLIMIT_DATA (NEMO_SKILLS_SANDBOX_MEM_LIMIT, 50 GiB).
 # run.sh lowers the address-space limit to the problem's memory limit.
 _MEM_LIMIT_KB = 50 * 1024 * 1024
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 class ProcessSandbox:
@@ -109,6 +110,27 @@ class ProcessSandbox:
         pass
 
 
+def usable_cpus(cgroup_root: Path = _CGROUP_ROOT) -> float:
+    """CPUs this process may run on: its CPU affinity, capped by its cgroup's CPU quota when one is set.
+
+    A container's CPU limit is a quota (cgroup v2 ``cpu.max``, v1 ``cpu.cfs_quota_us``); ``nproc`` still counts the
+    host's CPUs.
+    """
+    affinity = getattr(os, "sched_getaffinity", None)
+    cpus = float(len(affinity(0)) if affinity else os.cpu_count() or 1)
+    try:
+        quota, period = (cgroup_root / "cpu.max").read_text().split()[:2]
+        return cpus if quota == "max" else min(cpus, int(quota) / int(period))
+    except (OSError, ValueError):
+        pass
+    try:
+        quota = int((cgroup_root / "cpu" / "cpu.cfs_quota_us").read_text())
+        period = int((cgroup_root / "cpu" / "cpu.cfs_period_us").read_text())
+    except (OSError, ValueError):
+        return cpus
+    return min(cpus, quota / period) if quota > 0 else cpus
+
+
 def _disable_core_dumps() -> None:
     # Hosts that pipe core dumps to a handler such as systemd-coredump ignore a zero RLIMIT_CORE, and a dump can
     # take seconds: long enough to turn a crashing submission into a timeout. The kernel skips piped dumps when the
@@ -119,6 +141,15 @@ def _disable_core_dumps() -> None:
 
 def main(request_path: Path, result_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    test_batch_size = int(request["config"].get("test_batch_size") or 1)
+    cpus = usable_cpus()
+    if cpus < test_batch_size:
+        # Tests run test_batch_size at a time under wall-clock limits: on fewer CPUs they share them, and correct
+        # submissions fail on time. Fail the grade, which the server masks, instead of scoring them 0.
+        sys.exit(
+            f"the sandbox has {cpus:g} CPUs, fewer than test_batch_size ({test_batch_size}): give the grading "
+            f"sandbox at least {test_batch_size} CPUs or lower test_batch_size"
+        )
     if request.get("lock_path"):
         # One grade at a time in a sandbox that stays up: a runner left by an earlier /verify (whose client went away,
         # or that ran on another worker) finishes before this one's tests start their wall-clock limits. The lock is
