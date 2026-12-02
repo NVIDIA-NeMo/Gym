@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import shlex
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,11 +12,15 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from environment_servers.harbor.session import HarborSessionMixin
 from nemo_gym.core import AGENT_ROUTE_FAILED, PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent
+from nemo_gym.data.tasks.harbor import HarborComposeOverlay, HarborEnvironment
 from nemo_gym.server_runtime import MCPToolAccess
 from responses_api_agents.opencode_agent.app import (
     TASK_CONTEXT_FILE,
+    OpenCodeAgent,
     _task_mcp_servers,
+    _task_skills_dir,
 )
 from responses_api_agents.opencode_agent.runtime import OPENCODE_V2_VERSION
 from responses_api_agents.opencode_agent.tests.test_mcp_grants import grant, read_params
@@ -290,6 +295,54 @@ def test_a_task_context_read_that_recovers_still_reports_the_provider_failure(se
     assert report.events[outage.event_id].failure_kind == PROVIDER_UNAVAILABLE
     # The seed succeeded: the event is an observation, not the reply's own failure.
     assert report.failure_id is None
+
+
+async def test_the_file_harbor_writes_reaches_opencode_as_its_servers_and_skills():
+    """Harbor's own writer produces the file this adapter reads, so a change on either side fails here."""
+    task_environment = HarborEnvironment.model_validate(
+        {
+            "mcp_servers": [
+                {"name": "browser", "url": "http://browser-mcp:3080/sse"},
+                {"name": "search", "transport": "http", "url": "http://search-mcp:8000/mcp"},
+                {"name": "files", "transport": "stdio", "command": "npx", "args": ["-y", "files-server"]},
+            ],
+            "skills_dir": ".agents/skills",
+        }
+    )
+    overlay = HarborComposeOverlay.model_validate(
+        {"mcp_servers": [{"name": "search", "transport": "streamable-http", "url": "http://overlay-mcp:9000/mcp"}]}
+    )
+    written = []
+
+    async def record(command, **kwargs):
+        written.append(command)
+        return SimpleNamespace(return_code=0, stdout="", stderr="", error_type=None)
+
+    class Writer(HarborSessionMixin):
+        config = SimpleNamespace(compose_overlay=overlay)
+
+    task = SimpleNamespace(config=SimpleNamespace(environment=task_environment))
+    await Writer()._write_task_context(SimpleNamespace(exec=record), task, "/app")
+    (command,) = written
+    words = shlex.split(command)
+    # ``printf %s <payload> > <file>``: the payload is the file's bytes.
+    assert words[words.index("printf") + 3 : words.index("printf") + 5] == [">", TASK_CONTEXT_FILE]
+    payload = words[words.index("printf") + 2]
+
+    async def read(command, **kwargs):
+        assert TASK_CONTEXT_FILE in command
+        return SimpleNamespace(return_code=0, stdout=payload, stderr="", error_type=None)
+
+    context = await OpenCodeAgent._read_task_context(SimpleNamespace(exec=read))
+    assert _task_mcp_servers(context, None) == {
+        # Harbor's default transport is sse; OpenCode's remote entry tries streamable HTTP and then SSE.
+        "browser": {"type": "remote", "url": "http://browser-mcp:3080/sse", "enabled": True, "oauth": False},
+        # The job-level overlay's entry replaces the task's of the same name, in the task entry's position.
+        "search": {"type": "remote", "url": "http://overlay-mcp:9000/mcp", "enabled": True, "oauth": False},
+        "files": {"type": "local", "command": ["npx", "-y", "files-server"], "enabled": True},
+    }
+    # A relative skills_dir is written resolved against the working directory.
+    assert _task_skills_dir(context) == "/app/.agents/skills"
 
 
 @pytest.mark.parametrize("failure", [{"return_code": 1}, {"error_type": "sandbox"}])
