@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import contextlib
 import importlib.metadata
 import json
 import multiprocessing as mp
 import shlex
+import shutil
 import subprocess
 import sys
 from copy import deepcopy
@@ -27,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import HTTPException
 from math_verify.errors import TimeoutException
+from omegaconf import OmegaConf
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from pytest import MonkeyPatch, approx, fixture, mark, raises, skip
@@ -37,6 +40,7 @@ from nemo_gym.agents import SandboxRuntimeInstallError
 from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
+from nemo_gym.config.global_config import scoped_global_config_dict
 from nemo_gym.core import (
     PROVIDER_REQUEST_FAILED,
     PROVIDER_UNAVAILABLE,
@@ -52,7 +56,7 @@ from nemo_gym.core import (
     NgFailureEvent,
     TaskId,
 )
-from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResult
+from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResult, create_provider
 from nemo_gym.sandbox.providers import registry as provider_registry
 from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import (
@@ -62,6 +66,7 @@ from nemo_gym.server_runtime import (
     is_retryable_dependency_status,
 )
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
+from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
 from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.verification import is_judge_failure
 from resources_servers.math_with_judge import app as math_with_judge_app
@@ -843,9 +848,13 @@ class TestApp:
         process = ctx.Process(target=_allocate_after_cap, args=(limit_mb, 512, child_connection))
         process.start()
         child_connection.close()
-        process.join(timeout=30)
-
-        assert result_connection.poll(timeout=0) and result_connection.recv() == outcome
+        try:
+            process.join(timeout=30)
+            assert result_connection.poll(timeout=0) and result_connection.recv() == outcome
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
 
     @mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS is enforced on Linux only")
     async def test_the_verifier_scores_an_answer_past_the_memory_cap_0(
@@ -1735,9 +1744,10 @@ class TestLentSandboxCheck:
             sandbox.local(script).read_text()
             == Path(math_with_judge_app.__file__).with_name("library_check.py").read_text()
         )
-        assert (
-            json.loads(sandbox.local(request).read_text())["timeout_s"]
-            == server.config.library_verifier_timeout_seconds
+        sent = json.loads(sandbox.local(request).read_text())
+        assert (sent["timeout_s"], sent["memory_limit_mb"]) == (
+            server.config.library_verifier_timeout_seconds,
+            server.config.library_verifier_memory_limit_mb,
         )
         assert sandbox.disconnected
         assert "ng_sandbox_access" not in response.model_dump()
@@ -1878,14 +1888,24 @@ class TestLentSandboxCheck:
     async def test_an_answer_whose_check_times_out_in_the_sandbox_scores_0(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
-        # The answer, not the sandbox, failed: it is scored, not masked.
+        # The answer, not the sandbox, failed: it is scored, not masked, and the operation is labeled a timeout.
         server.config = server.config.model_copy(update={"library_verifier_timeout_seconds": 1e-6})
         monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path)))
         monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        operations, resources_operation = [], math_with_judge_app.resources_operation
+
+        @contextlib.asynccontextmanager
+        async def recorded_operation(*args: Any, **kwargs: Any) -> Any:
+            async with resources_operation(*args, **kwargs) as operation:
+                operations.append(operation)
+                yield operation
+
+        monkeypatch.setattr(math_with_judge_app, "resources_operation", recorded_operation)
 
         response = await server.verify(self._request("\\boxed{4}"))
 
         assert (response.reward, response.mask_sample, response.failure_kind) == (0.0, False, None)
+        assert [operation.outcome for operation in operations] == ["timeout"]
 
     async def test_checks_in_lent_sandboxes_share_the_verifier_limit(
         self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch
@@ -1997,7 +2017,9 @@ class TestLentSandboxCheck:
         )
         script = Path(math_with_judge_app.__file__).with_name("library_check.py")
 
-        completed = subprocess.run([sys.executable, "-I", str(script), str(request)], capture_output=True, text=True)
+        completed = subprocess.run(
+            [sys.executable, "-I", str(script), str(request)], capture_output=True, text=True, timeout=120
+        )
 
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout) == {"reward": 0.0, "extracted_answer": None, "outcome": "timeout"}
@@ -2032,6 +2054,46 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
     wire = reply.model_dump()
     assert wire["verifier_mode"] == "separate"
     assert wire["verifier_group"]["image"] == "python:3.13-slim"
+
+
+@mark.skipif(not shutil.which("docker"), reason="the check runs in a Docker sandbox")
+async def test_the_check_runs_for_real_in_a_lent_docker_sandbox() -> None:
+    # The whole lent path on a real provider: borrow, install the runtime, upload, run the check, release.
+    server = LibraryJudgeMathResourcesServer(
+        config=LibraryJudgeMathResourcesServerConfig(
+            host="127.0.0.1",
+            port=1,
+            entrypoint="",
+            name="math_with_judge",
+            should_use_judge=False,
+            judge_model_server=ModelServerRef(type="responses_api_models", name="math_judge"),
+            judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    global_config = OmegaConf.create({"sandbox": {"docker": {}}})
+    with scoped_global_config_dict(global_config):
+        owner = OwnedSandboxes(
+            create_provider({"docker": {}}),
+            state_dir=None,
+            server_name="math_with_judge_test",
+            provider_config_ref="sandbox",
+            global_config=global_config,
+        )
+        try:
+            config = VerifierSandboxConfig(provider="sandbox", ttl_s=900)
+            workdir = math_with_judge_app.VERIFIER_SANDBOX_WORKDIR
+            await owner.create(
+                "verify", owner.spec(config, image=server.config.verifier_sandbox_image, workdir=workdir)
+            )
+            access = await owner.access("verify", workdir=workdir)
+
+            right = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{0.5}.")
+            wrong = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{2}.")
+        finally:
+            await owner.aclose()
+
+    assert (right[0], wrong[0]) == (1.0, 0.0)
 
 
 class TestCheckRuntime:
