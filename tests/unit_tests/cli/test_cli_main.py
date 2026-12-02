@@ -2087,7 +2087,7 @@ class TestAgentSelector:
             *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
         )
         assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
-        (warning,) = [message for message in warnings if message.startswith("--sandbox replaced")]
+        (warning,) = [message for message in warnings if message.startswith("--sandbox selected")]
         assert warning.endswith("no longer apply: sandbox.opensandbox")
 
     def test_sandbox_keeps_an_interpolation_a_config_file_gives_for_the_selected_provider(
@@ -2138,6 +2138,203 @@ class TestAgentSelector:
         from nemo_gym.sandbox.config import SANDBOX_BLOCK_RESERVED_KEYS
 
         assert gc.SANDBOX_BLOCK_SETTINGS_KEYS == SANDBOX_BLOCK_RESERVED_KEYS
+
+    def _resolve_profile(
+        self, monkeypatch: MonkeyPatch, *extra: str, sandbox: str | None, dotenv: Path | None = None
+    ) -> DictConfig:
+        """Resolve gpqa with Claude Code's benchmark profile, extra config files or overrides, and `--sandbox`."""
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--model-type", "vllm_model"]
+        argv += ["--sandbox", sandbox] if sandbox else []
+        argv += [*extra, *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent")]
+        if dotenv is None:
+            return self._resolve(monkeypatch, *argv)
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        return gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                        "anthropic_api_key": "test-placeholder",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+
+    @staticmethod
+    def _providers(block: DictConfig) -> set[str]:
+        return {str(key) for key in block} - set(gc.SANDBOX_BLOCK_SETTINGS_KEYS)
+
+    @pytest.mark.parametrize("directive", ["_inherit_from", "_copy"])
+    @pytest.mark.parametrize("provider", ["opensandbox", "docker"])
+    def test_sandbox_keeps_the_settings_a_block_inherits(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, directive: str, provider: str
+    ) -> None:
+        """A block written with `_inherit_from` or `_copy` is read with what it inherits: its settings stay
+        when the flag names the provider in use and when it switches provider."""
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        shared = tmp_path / "shared.yaml"
+        shared.write_text(
+            "sandbox_defaults:\n  owner_concurrency:\n    starts: 2\n    stops: 4\n"
+            f"  volume_sources:\n    data: /mnt/data\nsandbox:\n  {directive}: sandbox_defaults\n"
+        )
+        without = self._resolve_profile(monkeypatch, "--config", str(shared), sandbox=None)
+        resolved = self._resolve_profile(monkeypatch, "--config", str(shared), sandbox=provider)
+        for config in (without, resolved):
+            assert OmegaConf.to_container(config.sandbox.owner_concurrency) == {"starts": 2, "stops": 4}
+            assert OmegaConf.to_container(config.sandbox.volume_sources) == {"data": "/mnt/data"}
+        assert self._providers(without.sandbox) == {"opensandbox"}
+        assert self._providers(resolved.sandbox) == {provider}
+
+    @pytest.mark.parametrize("directive", ["_inherit_from", "_copy"])
+    def test_sandbox_keeps_the_tuning_a_block_inherits_for_the_selected_provider(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, directive: str
+    ) -> None:
+        """The provider's own config is only the defaults under what the block inherits."""
+        shared = tmp_path / "shared.yaml"
+        shared.write_text(
+            "sandbox_defaults:\n  docker:\n    create:\n      use_init: false\n      start_timeout_s: 123\n"
+            f"sandbox:\n  {directive}: sandbox_defaults\n"
+        )
+        resolved = self._resolve_profile(monkeypatch, "--config", str(shared), sandbox="docker")
+        assert self._providers(resolved.sandbox) == {"docker"}
+        assert resolved.sandbox.docker.create.use_init is False
+        assert resolved.sandbox.docker.create.start_timeout_s == 123
+        assert resolved.sandbox.docker.create.keepalive_shell == "/bin/sh"
+
+    def test_sandbox_replaces_the_provider_of_a_block_that_is_an_alias_into_another_file(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """`sandbox: ${sandbox_defaults}` resolves in the merged config, not in the one file that holds it."""
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        (tmp_path / "a.yaml").write_text(
+            "sandbox_defaults:\n  volume_sources:\n    data: /mnt/data\n"
+            "  opensandbox:\n    connection:\n      api_key: unused\n"
+        )
+        (tmp_path / "b.yaml").write_text("sandbox: ${sandbox_defaults}\n")
+        files = ["--config", str(tmp_path / "a.yaml"), "--config", str(tmp_path / "b.yaml")]
+        without = self._resolve_profile(monkeypatch, *files, sandbox=None)
+        assert self._providers(without.sandbox) == {"opensandbox"}
+        resolved = self._resolve_profile(monkeypatch, *files, sandbox="docker")
+        assert self._providers(resolved.sandbox) == {"docker"}
+        assert resolved.sandbox.docker.create.keepalive_shell == "/bin/sh"
+        assert OmegaConf.to_container(resolved.sandbox.volume_sources) == {"data": "/mnt/data"}
+        # The block the alias pointed to is another block of the workload and is left as written.
+        assert self._providers(resolved.sandbox_defaults) == {"opensandbox"}
+
+    def test_sandbox_holds_a_copy_of_the_block_to_the_selected_provider(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A provider env.yaml configures reaches a copy of the block too; the agent that names the copy must
+        still resolve exactly one provider, with its tuning."""
+        from nemo_gym.sandbox.config import resolve_provider_config
+
+        copy = tmp_path / "copy.yaml"
+        copy.write_text("task_sandbox:\n  _copy: sandbox\n")
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text(
+            "sandbox:\n  opensandbox:\n    connection:\n      api_key: unused\n"
+            "  docker:\n    create:\n      use_init: false\n"
+        )
+        agent = "++gpqa_mcqa_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_provider=task_sandbox"
+        resolved = self._resolve_profile(monkeypatch, "--config", str(copy), agent, sandbox="docker", dotenv=dotenv)
+        assert self._providers(resolved.sandbox) == {"docker"}
+        assert self._providers(resolved.task_sandbox) == {"docker"}
+        named = resolved.gpqa_mcqa_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_provider
+        provider = resolve_provider_config(named, OmegaConf.to_container(resolved, resolve=True))
+        assert set(provider) == {"docker"}
+        assert resolved.task_sandbox.docker.create.use_init is False
+
+    def test_sandbox_keeps_labels_given_as_an_interpolation(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text("labels:\n  team: review\nsandbox:\n  default_metadata: ${labels}\n")
+        resolved = self._resolve_profile(monkeypatch, sandbox="docker", dotenv=dotenv)
+        assert self._providers(resolved.sandbox) == {"docker"}
+        assert OmegaConf.to_container(resolved.sandbox.default_metadata, resolve=True) == {"team": "review"}
+
+    @pytest.mark.parametrize("provider", ["opensandbox", "docker"])
+    def test_sandbox_leaves_a_copy_that_runs_on_a_provider_of_its_own(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, provider: str
+    ) -> None:
+        """A copy that drops the provider it copied and names another is another block of the workload."""
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        copy = tmp_path / "copy.yaml"
+        copy.write_text(
+            "judge_sandbox:\n  _copy: sandbox\n  _delete_key: opensandbox\n  local:\n    shell: /bin/zsh\n"
+        )
+        resolved = self._resolve_profile(monkeypatch, "--config", str(copy), sandbox=provider)
+        assert self._providers(resolved.sandbox) == {provider}
+        assert self._providers(resolved.judge_sandbox) == {"local"}
+        assert resolved.judge_sandbox.local.shell == "/bin/zsh"
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            # The config files give the provider in use, with a setting of its own config taken out.
+            "sandbox:\n  opensandbox:\n    _delete_key: attribution\n",
+            "sandbox:\n  default_metadata: null\n",
+            # The block is moved to another name.
+            "task_sandbox:\n  _inherit_from: sandbox\n",
+        ],
+    )
+    def test_sandbox_naming_the_provider_the_config_files_give_changes_nothing(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, block: str
+    ) -> None:
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        extra = tmp_path / "extra.yaml"
+        extra.write_text(block)
+        without = self._resolve_profile(monkeypatch, "--config", str(extra), sandbox=None)
+        resolved = self._resolve_profile(monkeypatch, "--config", str(extra), sandbox="opensandbox")
+        assert OmegaConf.to_container(resolved, resolve=False) == OmegaConf.to_container(without, resolve=False)
+
+    @pytest.mark.parametrize(
+        "moved", ["task_sandbox:\n  _inherit_from: sandbox\n", "task_sandbox: ${inherit_from:sandbox}\n"]
+    )
+    def test_sandbox_switches_the_provider_of_a_block_moved_to_another_name(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, moved: str
+    ) -> None:
+        """`_inherit_from` at the top level moves the block; the block under its new name is the one to hold."""
+        extra = tmp_path / "moved.yaml"
+        extra.write_text(moved)
+        resolved = self._resolve_profile(monkeypatch, "--config", str(extra), sandbox="docker")
+        assert "sandbox" not in resolved
+        assert self._providers(resolved.task_sandbox) == {"docker"}
+        assert resolved.task_sandbox.default_metadata["sandbox-api"] == "docker-cli"
+
+    def test_sandbox_replaces_the_label_of_a_replaced_provider_when_the_selected_one_ships_in_a_search_root(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The replaced provider's own label is looked up in every search root, not only beside the selected
+        provider's config."""
+        mine = tmp_path / "nemo_gym" / "sandbox" / "providers" / "mine" / "configs" / "mine.yaml"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("sandbox:\n  default_metadata:\n    sandbox-api: mine\n  mine:\n    setting: 1\n")
+        monkeypatch.setenv("NEMO_GYM_EXTRA_ROOTS", str(tmp_path))
+        resolved = self._resolve_profile(monkeypatch, sandbox="mine")
+        assert self._providers(resolved.sandbox) == {"mine"}
+        assert resolved.sandbox.default_metadata["sandbox-api"] == "mine"
+
+    def test_sandbox_replaces_the_replaced_providers_own_label_and_keeps_one_the_run_gives(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        without = self._resolve_profile(monkeypatch, sandbox=None)
+        own_label = without.sandbox.default_metadata["sandbox-api"]
+        switched = self._resolve_profile(monkeypatch, sandbox="docker")
+        assert switched.sandbox.default_metadata["sandbox-api"] not in (own_label, None)
+        given = self._resolve_profile(monkeypatch, "++sandbox.default_metadata.sandbox-api=mine", sandbox="docker")
+        assert given.sandbox.default_metadata["sandbox-api"] == "mine"
+
+    def test_sandbox_says_when_the_block_is_not_a_mapping(self, monkeypatch: MonkeyPatch) -> None:
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        resolved = self._resolve_profile(monkeypatch, "++sandbox=not_a_block", sandbox="docker")
+        assert resolved.sandbox == "not_a_block"
+        assert [message for message in warnings if "not a mapping" in message]
 
     def test_sandbox_naming_the_provider_in_use_still_drops_another_one_set_on_the_command_line(
         self, monkeypatch: MonkeyPatch
