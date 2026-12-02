@@ -42,7 +42,7 @@ taken. On a remote sandbox provider, give the Model Server an address the sandbo
 | `environment` | none | Auto Ontology's settings in the sandbox, such as the embedding key (`DEFAULT_MODELS_API_KEY`) or `TEXT_TO_SQL_REACT_MAX_TOOL_CALLS`. They cannot change the model |
 | `catalog_ports` | 20000 to 60000 | The ports an episode's catalog may take |
 | `setup_timeout_seconds`, `episode_timeout_seconds`, `close_timeout_seconds` | 300, 1800, 60 | Limits on the seed, the episode and the close. An episode stopped at its limit answers with no query, as an incomplete response that is graded |
-| `max_concurrent_episodes` | 8 | Episodes this server runs at once. Each session holds its sandbox and Postgres from seed to close, so the run's concurrency bounds the sandboxes |
+| `max_concurrent_episodes` | 8 | Episodes this server runs at once. Each session holds its sandbox and Postgres from seed to close, so the run's concurrency bounds the sandboxes: BIRD dev's config sets it to 8 (`num_samples_in_parallel`) |
 
 ## Known limits
 
