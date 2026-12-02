@@ -236,7 +236,7 @@ def test_custom_check_is_separate_from_required_ci_and_probe_permissions():
     workflow = yaml.safe_load((root / ".github/workflows/harness-conformance.yml").read_text())
     assert main["harness_conformance"]["needs"] == ["pre-flight", "classify_changes"]
     assert main["harness_conformance"]["name"] == "Harness conformance (non-blocking)"
-    assert "harness_conformance" not in main["Nemo_CICD_Test"]["needs"]
+    assert "harness_conformance" in main["Nemo_CICD_Test"]["needs"]
     assert "harness_conformance" not in main["notify-failure"]["needs"]
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"]["TESTED_SHA"] == "${{ inputs.checkout-ref || github.sha }}"
@@ -253,7 +253,7 @@ def test_custom_check_is_separate_from_required_ci_and_probe_permissions():
     )
     assert workflow["jobs"]["report"]["if"] == "always()"
     assert workflow["jobs"]["report"]["name"] == "Publish check"
-    assert set(workflow["jobs"]["report"]["needs"]) == {"select", "probe"}
+    assert workflow["jobs"]["report"]["needs"] == "probe"
 
 
 @pytest.mark.parametrize("harness", ["hermes", "stirrup"])
@@ -287,6 +287,7 @@ def test_selection_emits_runtime_requirements_before_dependencies_are_installed(
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     matrix = json.loads(values["matrix"])["include"]
     assert [row["harness"] for row in matrix] == json.loads(values["harnesses"]) == list(HARNESSES)
+    assert set(json.loads(values["required_harnesses"])) == {"simple", "hermes", "nooa"}
     rows = {row["harness"]: row for row in matrix}
     assert rows["nooa"]["container"] == {"image": "python:3.13.14-slim", "options": "--init"}
     assert rows["nooa"]["packages"] == "git curl"

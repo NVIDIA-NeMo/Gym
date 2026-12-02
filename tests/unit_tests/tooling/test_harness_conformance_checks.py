@@ -52,6 +52,33 @@ def test_mixed_probe_results_fail_p0_with_per_harness_explanation(tmp_path, monk
         assert f"| {harness} | {status} |" in check["output"]["summary"]
 
 
+@pytest.mark.parametrize(("code", "exit_status"), [(0, 0), (1, 1), (2, 1), (None, 1)])
+def test_required_gate_uses_selected_evidence_even_if_optional_probes_failed(tmp_path, monkeypatch, code, exit_status):
+    for key, value in {
+        "GITHUB_REPOSITORY": "example/Gym",
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SHA": "head",
+        "TESTED_SHA": "tested",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "SELECTED_HARNESSES": '["nooa"]',
+        "PROBE_JOB_RESULT": "failure",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def download(harnesses, *, output, **kwargs):
+        assert harnesses == ["nooa"]
+        if code is not None:
+            write_probe_result(output, "nooa", code)
+        return {}
+
+    monkeypatch.setattr(checks, "download_artifacts", download)
+    assert checks.main(required=True) == exit_status
+    assert "| nooa |" in (tmp_path / "summary").read_text()
+
+
 def test_successful_probe_passes_p0(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_SHA", "tested-sha")
     write_probe_result(tmp_path, "pi", 0)
