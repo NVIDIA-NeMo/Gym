@@ -131,6 +131,21 @@ def output_fpath_for(
     return DATA_DIR / f"birdbench_{dialect}_{name}{suffix}.jsonl"
 
 
+def agent_task(entry: dict, *, include_evidence: bool) -> dict:
+    """The task in an ``auto_ontology_agent`` row's agent context: the question, its evidence apart, and its database.
+
+    The agent writes its own prompts from it and reads it as its ``AutoOntologyTask``, which needs a question of its own:
+    evidence alone is no task.
+    """
+    if not (entry.get("question") or "").strip():
+        raise ValueError(f"BIRD question {entry.get('question_id')} has no question for the agent context")
+    return {
+        "question": entry["question"],
+        "evidence": (entry.get("evidence") or "") if include_evidence else "",
+        "database": entry["db_id"],
+    }
+
+
 # A table heading of a spark/postgres ``sql_context``: ``- `db_id`.`table`:`` (see build_db_values.render_sql_context).
 _QUOTED_TABLE_HEADING = re.compile(r"^- `[^`]+`\.`([^`]+)`:$", re.MULTILINE)
 
@@ -418,14 +433,8 @@ def prepare(
             if version != DEFAULT_VERSION:
                 row.update(question_id=entry["question_id"], bird_version=version)
             if agent_context:
-                # The agent writes its own prompts from the task, with the evidence apart; it ignores the input.
-                task = {
-                    "question": entry["question"],
-                    "evidence": (evidence or "") if include_evidence else "",
-                    "database": db_id,
-                }
                 row["responses_create_params"] = {"input": [{"role": "user", "content": question}]}
-                row["agent_context"] = {"agent": {"values": task}}
+                row["agent_context"] = {"agent": {"values": agent_task(entry, include_evidence=include_evidence)}}
             else:
                 row["sql_context"] = db_handles[db_id].sql_context_for_question(question)
             f_out.write(json.dumps(row) + "\n")
