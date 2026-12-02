@@ -593,6 +593,66 @@ def test_cleanup_after_a_merge_waits_for_a_reader_still_reading_the_capture(tmp_
     assert not store.path_for("0-0").exists() and not store.blob_dir_for("0-0").exists()
 
 
+def _run_before_the_readers_lock(monkeypatch, store: CaptureStore, rollout_id: str, action) -> list:
+    """Run ``action`` once, right after a reader opens the capture and before it takes its shared lock."""
+    real_open = Path.open
+    ran: list = []
+
+    def open_then_act(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        if self == store.path_for(rollout_id) and args[:1] == ("rb",) and not ran:
+            ran.append(None)
+            ran[0] = action()
+        return handle
+
+    monkeypatch.setattr(Path, "open", open_then_act)
+    return ran
+
+
+def test_a_reader_that_opened_the_capture_before_cleanup_reads_it_as_missing(tmp_path: Path, monkeypatch) -> None:
+    """Cleanup can take the capture's lock between a reader's open and its lock; the reader must not then decode the
+    deleted file, whose blobs are gone too."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    snapshot = store.capture_identity("0-0")
+    cleanup = lambda: store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=1)  # noqa: E731
+    ran = _run_before_the_readers_lock(monkeypatch, store, "0-0", cleanup)
+
+    assert store.read_available("0-0") == ([], 0)
+    assert ran == [True]
+
+
+def test_an_export_that_opened_the_capture_before_cleanup_fails_and_leaves_no_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    snapshot = store.capture_identity("0-0")
+    cleanup = lambda: store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=1)  # noqa: E731
+    ran = _run_before_the_readers_lock(monkeypatch, store, "0-0", cleanup)
+    destination = tmp_path / "export.capture.jsonl"
+
+    with pytest.raises(FileNotFoundError):
+        store.copy_full("0-0", destination)
+    assert ran == [True] and not destination.exists()
+
+
+def test_a_reader_that_opened_a_capture_replaced_before_its_lock_reads_the_new_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    first, second = _two_image_calls()
+    _write(store, "0-0", [first])
+
+    def replace() -> None:
+        store.delete("0-0")
+        store.record("0-0", second)
+
+    _run_before_the_readers_lock(monkeypatch, store, "0-0", replace)
+
+    assert store.read("0-0") == [orjson.loads(orjson.dumps(second))]
+
+
 def test_cleanup_after_a_merge_keeps_the_capture_when_a_reader_holds_it_too_long(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path, capture_format="delta")
     _write(store, "0-0", _two_image_calls())
