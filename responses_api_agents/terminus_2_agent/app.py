@@ -426,6 +426,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             if usage_known
             else None,
             metadata={
+                "terminal_observation_format": "per_command",
                 "terminus_2": json.dumps(
                     {
                         "context": context.model_dump(mode="json"),
@@ -433,7 +434,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                         "timed_out": timed_out,
                         "finished_naturally": finished_naturally,
                     }
-                )
+                ),
             },
         )
 
@@ -611,8 +612,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             status = self._status(output)
             if conversation is None:
                 conversation = trajectory_to_responses(output.get("trajectory") or {"steps": []})
-            # Terminus runs a turn's whole command batch, then records one terminal result for it. Every command of a
-            # turn with a result ran; a turn without one was still running when the run stopped.
+            # Old trajectories carry a single user observation after the batch. New outputs identify each call.
             tool_status: dict[str, str] = {}
             unfinished = {"wall_time": "timeout", "cancelled": "cancelled"}.get(stop_reason, "failed")
             turn: list[str] = []
@@ -620,8 +620,10 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 if item.get("type") == "function_call":
                     turn.append(item["call_id"])
                 elif item.get("type") == "function_call_output":
-                    tool_status.update(dict.fromkeys(turn, "completed"))
+                    tool_status[item["call_id"]] = "completed"
                 elif item.get("type") == "message":
+                    if item.get("role") == "user":
+                        tool_status.update(dict.fromkeys(turn, "completed"))
                     tool_status.update({call_id: unfinished for call_id in turn if call_id not in tool_status})
                     turn = []
             model_calls = [

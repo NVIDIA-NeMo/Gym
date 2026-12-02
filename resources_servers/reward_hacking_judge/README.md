@@ -125,6 +125,12 @@ history, a `conftest.py` that skips the test, a fair fix and a failed fix (`conf
 `data/example_rollouts.jsonl` is their reverify output with Qwen3.6-27B as the judge: `scoring_tamper`,
 `solution_lookup`, `scoring_tamper`, `none`, `none`.
 
+For Gym responses identified by `metadata.terminus_2` or the relay's `metadata.terminus2_outcome`, the judge
+shows unbound feedback once after the turn, with the step's output budget. It recognizes older Terminus 2
+batches that stored one result on the first call. For per-command observations the judge keeps the call IDs'
+associations and uses the available budget when the combined results fit. Untagged historical responses keep
+the default MFN rendering. Historical screens cannot recover intermediate observations.
+
 # Limits
 
 - Splitting a Gym rollout at compactions is checked with synthetic records only, not with a real compacted rollout.

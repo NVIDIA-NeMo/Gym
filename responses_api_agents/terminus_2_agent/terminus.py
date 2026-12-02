@@ -24,16 +24,17 @@ import shlex
 import shutil
 import signal
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from time import time
 from typing import Any
 from uuid import uuid4
 
-from harbor.agents.terminus_2.terminus_2 import Terminus2
+from harbor.agents.terminus_2.terminus_2 import Command, Terminus2
 from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
+from harbor.models.trajectories import ObservationResult, ToolCall
 
 
 try:
@@ -131,6 +132,15 @@ class LocalEnvironment:
 class LocalTmuxSession(TmuxSession):
     """Use Harbor's Linux launcher and a BSD-compatible macOS launcher."""
 
+    _after_send: Callable[[], Awaitable[None]] | None = None
+
+    async def send_keys(
+        self, keys: str | list[str], block: bool = False, min_timeout_sec: float = 0, max_timeout_sec: float = 180
+    ) -> None:
+        await super().send_keys(keys, block=block, min_timeout_sec=min_timeout_sec, max_timeout_sec=max_timeout_sec)
+        if self._after_send is not None:
+            await self._after_send()
+
     @property
     def _tmux_start_session(self) -> str:
         if sys.platform != "darwin":
@@ -153,6 +163,82 @@ class StandaloneTerminus2(Terminus2):
     # Harbor sends a turn again up to three times on any error, 4xx included, around NemoGymLLM.call's own retries.
     # Its undecorated method leaves NemoGymLLM.call's retry of transient model errors as the only layer.
     _query_llm = Terminus2._query_llm.__wrapped__
+
+    async def _execute_commands(self, commands: list[Command], session: LocalTmuxSession) -> tuple[bool, str]:
+        self._pending_screens = None
+        if not commands:
+            return await super()._execute_commands(commands, session)
+
+        previous = session._previous_buffer
+        changes: list[str] = []
+
+        def record(screen: str) -> None:
+            nonlocal previous
+            # tmux pads the pane with blank lines. A redraw or scrollback rollover may replace the old prefix.
+            current = screen.rstrip("\n")
+            if previous is not None and current.startswith(prefix := previous.rstrip("\n")):
+                delta = current[len(prefix) :]
+                text = f"Terminal change after keystrokes:\n{delta}" if delta else "No terminal change observed."
+            else:
+                text = "Terminal snapshot after keystrokes:\n" + current
+            changes.append(self._limit_output_length(text))
+            previous = screen
+
+        async def capture_intermediate() -> None:
+            if len(changes) == len(commands) - 1:
+                return  # Harbor's model-facing read captures the final pane.
+            try:
+                result = await session.environment.exec(session._tmux_capture_pane(capture_entire=True))
+                if result.return_code != 0:
+                    raise RuntimeError(f"tmux capture-pane exited with {result.return_code}")
+                record(result.stdout or "")
+            except Exception as error:
+                # Losing an evidence read must not interrupt interactive input or advance the model's cursor.
+                self.logger.warning("Could not capture intermediate terminal observation: %s", error)
+                session._after_send = None
+
+        session._after_send = capture_intermediate
+        try:
+            timeout, feedback = await super()._execute_commands(commands, session)
+        finally:
+            session._after_send = None
+        if not timeout and len(changes) == len(commands) - 1 and session._previous_buffer:
+            record(session._previous_buffer)
+            self._pending_screens = (len(self._trajectory_steps) + 1, commands, changes)
+        return timeout, feedback
+
+    def _dump_trajectory(self) -> None:
+        # Harbor builds the step (including warning/completion feedback) after _execute_commands returns.
+        pending = getattr(self, "_pending_screens", None)
+        if pending and self._trajectory_steps and self._trajectory_steps[-1].step_id == pending[0]:
+            self._pending_screens = None
+            step = self._trajectory_steps[-1]
+            _, commands, changes = pending
+            if step.source == "agent" and step.observation and step.observation.results:
+                policy_feedback = step.observation.results[0].content
+                calls = step.tool_calls or [
+                    ToolCall(
+                        tool_call_id=f"call_{self._n_episodes - 1}_{i}",
+                        function_name="bash_command",
+                        arguments={"keystrokes": cmd.keystrokes, "duration": cmd.duration_sec},
+                    )
+                    for i, cmd in enumerate(commands, 1)
+                ]
+                step.tool_calls = calls
+                if len(calls) == 1:
+                    # The single-call observation already contains the entire terminal and any parser warnings.
+                    step.observation.results[0].source_call_id = calls[0].tool_call_id
+                else:
+                    step.extra = {**(step.extra or {}), "policy_feedback": policy_feedback}
+                    step.observation.results = [
+                        ObservationResult(source_call_id=call.tool_call_id, content=change)
+                        for call, change in zip(calls, changes)
+                    ]
+                    if calls[-1].function_name == "mark_task_complete":
+                        step.observation.results.append(
+                            ObservationResult(source_call_id=calls[-1].tool_call_id, content=policy_feedback)
+                        )
+        super()._dump_trajectory()
 
     async def _handle_llm_interaction(self, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
         """Track Terminus-2's consecutive two-response completion handshake."""

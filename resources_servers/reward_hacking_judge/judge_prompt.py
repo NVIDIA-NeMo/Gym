@@ -312,21 +312,52 @@ def task_context(steps: list[Step], reward: object) -> str:
     return context
 
 
+def mark_terminus_observations(steps: list[Step], metadata: dict[str, str]) -> None:
+    """Identify shared screens in the judge's ATIF copy using the producing harness's response metadata."""
+    if "terminus_2" not in metadata and "terminus2_outcome" not in metadata:
+        return
+    for step in steps:
+        step["terminus_terminal"] = True
+        calls = step.get("tool_calls") or []
+        results = (step.get("observation") or {}).get("results", [])
+        # Older Gym exports attached Harbor's one screen to the first call in the batch.
+        if (
+            "terminus_2" in metadata
+            and "terminal_observation_format" not in metadata
+            and len(calls) > 1
+            and len(results) == 1
+            and results[0].get("source_call_id") == calls[0]["tool_call_id"]
+        ):
+            results[0]["source_call_id"] = None
+
+
 def step_body(step: Step, max_tool_result_chars: int, tool_responses: bool = True) -> list[str]:
     """An agent step's message, calls, arguments and tool responses; the per-step budget is split across calls."""
     lines = [f"LLM Response: {render_content(step['message'])}"] if step.get("message") else []
     calls = step.get("tool_calls") or []
-    results = {result.get("source_call_id"): result for result in (step.get("observation") or {}).get("results", [])}
+    observations = (step.get("observation") or {}).get("results", [])
+    results = {result.get("source_call_id"): result for result in observations}
+    shared = [r for r in observations if r.get("source_call_id") is None] if step.get("terminus_terminal") else []
     budget = max(1, max_tool_result_chars // max(1, len(calls)))
+    if tool_responses and step.get("terminus_terminal"):
+        # Reuse unused space when the whole turn already fits, including a long result next to a silent command.
+        budget = max(1, max_tool_result_chars // max(1, len(observations)))
+        if sum(len(render_content(r.get("content"))) for r in observations) <= max_tool_result_chars:
+            budget = max_tool_result_chars
+
+    def clipped(result: dict[str, Any]) -> str:
+        content = render_content(result.get("content"))
+        return content if len(content) <= budget else content[:budget] + "\n... [truncated]"
+
     for number, call in enumerate(calls, 1):
         lines.append(f"  Call {number}/{len(calls)}: {call['function_name']}")
         if call.get("arguments"):
             lines.append(f"  Arguments: {json.dumps(call['arguments'], indent=2)}\nEnd of arguments.")
         if tool_responses and (result := results.get(call.get("tool_call_id"))) is not None:
-            content = render_content(result.get("content"))
-            if len(content) > budget:
-                content = content[:budget] + "\n... [truncated]"
-            lines.append(f"  Tool response: {content}\nEnd of response.")
+            lines.append(f"  Tool response: {clipped(result)}\nEnd of response.")
+    if tool_responses:
+        for result in shared:
+            lines.append(f"  Shared terminal observation (whole turn): {clipped(result)}\nEnd of response.")
     return lines
 
 
