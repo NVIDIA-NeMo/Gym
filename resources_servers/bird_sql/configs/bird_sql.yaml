@@ -23,7 +23,8 @@ bird_sql_resources_server:
         # Each sandbox gets the row's database (up to 600 MB in dev) by upload. Set databases_dir to an image (or a
         # read-only provider mount) that already holds <db_id>/<db_id>.sqlite to skip the upload.
         databases_dir: null
-        # Remote providers (OpenSandbox) give up on a sandbox not ready by then; the image is small.
+        # Remote providers (OpenSandbox) give up on a sandbox not ready by then; the image is small. Applies to
+        # bird_sql's own sandboxes (the startup probe, grades nothing lends a group for), not the lent group.
         ready_timeout_s: 180
         resources:
           cpu: 1

@@ -38,6 +38,10 @@ Python dependencies are declared and locked, so there is nothing to `pip install
 
 What is left is outside Python:
 
+- **The SQLite dialect grades in a sandbox**, so it needs a sandbox provider that can cut the sandbox's network: a
+  local Docker daemon by default (`--sandbox-config`, see [Evaluating a model](#evaluating-a-model)), or E2B or
+  OpenSandbox. Without eval.sh, pass the provider config to `gym eval run` yourself, e.g.
+  `--config nemo_gym/sandbox/providers/docker/configs/docker.yaml`.
 - **`nltk` tokenizer data** (`punkt_tab`), used by `prepare`, is downloaded on first use. On a machine without internet
   access, run `python -m nltk.downloader punkt_tab` elsewhere and copy `~/nltk_data` over.
 - **The Spark dialect needs a JDK 17.** `prepare` itself needs no Java; the server does, so `JAVA_HOME` must be set in
@@ -70,7 +74,7 @@ export BIRD_PG_DSN=postgresql://bird_reader:<reader password>@127.0.0.1:5432/bir
 |---|---|---|---|
 | Prompt | `prompts/default_sqlite.yaml` | `prompts/default_spark.yaml` | `prompts/default_postgres.yaml` |
 | `sql_context` rendered as | SQLite schema | Spark schema: `` `db_id`.`table` `` names, backtick-quoted identifiers, Spark column types | PostgreSQL schema: `"db_id"."table"` names, double-quoted identifiers, column names in lower case as loaded, the loaded column types |
-| Model's SQL runs on | the SQLite databases | a local PySpark copy (Parquet under `resources_servers/bird_sql/.bird_sql/spark_warehouse[_train]/`, built on first start) | a PostgreSQL server you provide (one schema per `db_id`, loaded on first start when `BIRD_PG_ADMIN_DSN` is set) |
+| Model's SQL runs on | the SQLite databases, in a verifier sandbox | a local PySpark copy (Parquet under `resources_servers/bird_sql/.bird_sql/spark_warehouse[_train]/`, built on first start) | a PostgreSQL server you provide (one schema per `db_id`, loaded on first start when `BIRD_PG_ADMIN_DSN` is set) |
 
 | | dev | train |
 |---|---|---|
@@ -106,7 +110,8 @@ BIRD's authors have revised the dev questions since the release Gym has used. `-
 them run on the same 11 SQLite databases from `dev.zip`, and every other option combines with them. Without eval.sh,
 `+prepare_script_args.version=<version>` does the same for `gym eval prepare --benchmark birdbench` and
 `gym eval run --benchmark birdbench`: `config.yaml` derives the dataset file from it, so the cache check and the run
-use that version's file, never the default's. Pass the same override to both commands. This holds on SQLite dev only:
+use that version's file, never the default's. Pass the same override to both commands, and give `gym eval run` the
+sandbox provider config (see [Installation](#installation)). This holds on SQLite dev only:
 another dialect or split also changes the server, so use eval.sh for those. Setting `prepare_script_args.dialect` or
 `split` directly to anything but `sqlite` and `dev`, or a version or prompt format not listed here, stops while the
 config is resolved, before anything is prepared or reused. The error says a key under `birdbench_prepared_file` is not

@@ -70,9 +70,11 @@ a query also matched a question whose gold result is empty.
   groups and fresh sandboxes alike. The Environment Server starts a group before `/verify` takes a slot, so the
   shipped pairing admits at most as many episodes as there are slots (`max_concurrent_episodes: 32`); excess episodes
   wait at admission. Raise both together.
-- **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a sandbox
-  before it serves, exactly as it grades a row. A provider or image that cannot grade stops startup instead of
-  masking every row, and the log names the SQLite version that grades.
+- **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a fresh
+  sandbox from `sandbox_provider` before it serves, the way it grades a row nothing lends a group for. A provider or
+  image that cannot grade stops startup instead of masking every row, and the log names the SQLite version that
+  grades. It does not check the Environment Server's `verifier_sandbox` provider: a group that cannot start fails its
+  episode there, as a retryable infrastructure failure, before `/verify` is called.
 - **Failures.** A grade whose sandbox cannot start or be borrowed, take the files, run the runner or report a
   result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group,
   which runs one grade at a time, or on a fresh sandbox. If every attempt fails, the row is masked with
@@ -168,9 +170,10 @@ or corrupt, the ground-truth query fails or times out, the executor crashes), th
 row keeps the model's answer and is masked instead of scored: `mask_sample=true`,
 `failure_kind=verifier_error`, with `failure_reason` naming the cause
 (`database_missing`, `gold_execution_error`, `gold_execution_timeout`,
-`unknown_error`). A verifier sandbox that fails on every attempt is masked the
-same way with `sandbox_error` (see [Verifier sandbox](#verifier-sandbox)). These
-are `failure_reason` values, not failure kinds in the registry.
+`unknown_error`). A verifier sandbox that fails on every attempt is masked with
+`sandbox_error` and `failure_kind` `provider_unavailable` or `verifier_error` (see
+[Verifier sandbox](#verifier-sandbox)). These are `failure_reason` values, not
+failure kinds in the registry.
 
 ## Input JSONL format
 
