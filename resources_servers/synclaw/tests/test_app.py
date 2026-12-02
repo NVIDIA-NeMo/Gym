@@ -5,6 +5,7 @@ import asyncio
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ from synclaw.rollout.policy import RolloutPolicyConfig
 from nemo_gym.client import ServerClient
 from nemo_gym.verification import exercise_verifier_fixture
 from resources_servers.synclaw.app import VERIFIER_FIXTURE, SynClawResourcesServer
+from resources_servers.synclaw.app import _run_tool_in_worker as run_tool_in_worker
 from resources_servers.synclaw.schema import (
     SYNCLAW_SUBMISSION_KEY,
     SynClawResourcesServerConfig,
@@ -53,13 +55,21 @@ def _make_server(tmp_path, **config_overrides) -> SynClawResourcesServer:
             entrypoint="",
             name="",
             db_path=db_path,
-            max_concurrent_tool_calls=2,
-            **config_overrides,
+            **({"max_concurrent_tool_calls": 2} | config_overrides),
         )
         return SynClawResourcesServer(
             config=config,
             server_client=MagicMock(spec=ServerClient),
         )
+
+
+def _crash_on_poison(name: str, arguments: dict, target_smiles: str | None, hide_target: bool) -> dict:
+    """Run a tool in a worker, except that the "poison" tool kills its worker every time it runs."""
+    if name == "poison":
+        time.sleep(0.3)  # Long enough for the other calls to be in flight on the same pool.
+        os._exit(1)
+    time.sleep(1.0)
+    return run_tool_in_worker(name, arguments, target_smiles, hide_target)
 
 
 def _make_request(submission: dict | None = None) -> SynClawVerifyRequest:
@@ -265,6 +275,22 @@ class TestCallTool:
         call = {"smiles_a": "CCO", "smiles_b": "CCO", "extra_tool_call_arguments": {"target_smiles": "CCO"}}
         assert (await server.call_tool("similarity", dict(call)))["valid"] is True
         assert server._pool is not broken
+
+    async def test_an_input_that_always_kills_its_worker_fails_only_its_own_call(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("resources_servers.synclaw.app._run_tool_in_worker", _crash_on_poison)
+        server = _make_server(tmp_path, max_concurrent_tool_calls=4)
+        call = {"smiles_a": "CCO", "smiles_b": "CCO", "extra_tool_call_arguments": {"target_smiles": "CCO"}}
+
+        poison, *others = await asyncio.wait_for(
+            asyncio.gather(
+                server.call_tool("poison", dict(call)),
+                *(server.call_tool("similarity", dict(call)) for _ in range(3)),
+            ),
+            timeout=60,
+        )
+
+        assert poison["error"] == "tool_unavailable"
+        assert [result["valid"] for result in others] == [True, True, True]
 
     async def test_missing_target_returns_tool_error_when_hiding_target(self, server):
         server.config.hide_target_building_block = True

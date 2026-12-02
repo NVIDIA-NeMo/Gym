@@ -9,7 +9,7 @@ import sys
 import threading
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -135,18 +135,20 @@ class SynClawResourcesServer(SynClawVerifier, SimpleResourcesServer):
         self._pool = self._new_pool()
         atexit.register(lambda: self._pool.shutdown())
 
-    def _new_pool(self) -> Executor:
+    def _new_pool(self, max_workers: int | None = None) -> Executor:
+        """The shared tool pool, or with ``max_workers`` a pool for one call that is retried on its own."""
         pool_kwargs = dict(
-            max_workers=self.config.max_concurrent_tool_calls,
+            max_workers=max_workers or self.config.max_concurrent_tool_calls,
             initializer=_init_tool_worker,
             initargs=(self._db_path,),
         )
         if not sys.platform.startswith("linux"):
             return ThreadPoolExecutor(thread_name_prefix="synclaw-tool", **pool_kwargs)
         pool = ProcessPoolExecutor(mp_context=mp.get_context("fork"), **pool_kwargs)
-        # A fork pool starts every worker on its first submit. Do it now, before the web server starts threads
-        # whose locks a forked child could inherit while held.
-        pool.submit(int).result()
+        if max_workers is None:
+            # A fork pool starts every worker on its first submit. Do it now, before the web server starts threads
+            # whose locks a forked child could inherit while held.
+            pool.submit(int).result()
         return pool
 
     def setup_webserver(self) -> FastAPI:
@@ -185,26 +187,26 @@ class SynClawResourcesServer(SynClawVerifier, SimpleResourcesServer):
             return _tool_error(path, "Target filtering requires the task target_smiles")
 
         loop = asyncio.get_running_loop()
+        run = partial(_run_tool_in_worker, path, body, target_smiles, self.config.hide_target_building_block)
         async with self._semaphore:
-            # A dead worker breaks the whole pool and fails every call in flight on it, whichever one died.
-            # So retry once on a fresh pool before reporting the failure to the model.
-            for attempt in range(2):
-                pool = self._pool
-                try:
-                    return await loop.run_in_executor(
-                        pool,
-                        _run_tool_in_worker,
-                        path,
-                        body,
-                        target_smiles,
-                        self.config.hide_target_building_block,
-                    )
-                except BrokenProcessPool:
-                    if self._pool is pool:
-                        LOG.error("BioNeMo-SynClaw tool pool broke; starting a new one")
-                        pool.shutdown(wait=False)
-                        self._pool = self._new_pool()
-            return _tool_error(path, "The tool worker crashed twice while running this call")
+            pool = self._pool
+            try:
+                return await loop.run_in_executor(pool, run)
+            except BrokenProcessPool:
+                if self._pool is pool:
+                    LOG.error("BioNeMo-SynClaw tool pool broke; starting a new one")
+                    pool.shutdown(wait=False)
+                    self._pool = self._new_pool()
+            # A dead worker breaks the whole pool and fails every call in flight on it, whichever one died. Retry
+            # this call in a pool of its own, so an input that kills its worker every time fails only its own call.
+            isolated = self._new_pool(max_workers=1)
+            try:
+                return await loop.run_in_executor(isolated, run)
+            except BrokenProcessPool:
+                LOG.error("BioNeMo-SynClaw tool %s killed its worker again when run on its own", path)
+                return _tool_error(path, "The tool worker crashed twice while running this call")
+            finally:
+                isolated.shutdown(wait=False)
 
 
 def _tool_error(tool_name: str, message: str) -> dict[str, Any]:
