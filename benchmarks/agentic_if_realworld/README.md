@@ -63,8 +63,8 @@ record, aggregate metrics, `resolved-config.yaml` and
 `rollouts_materialized_inputs.jsonl`) readable by their owner only. When other
 accounts must read a run, for example to validate it, set the Resources Server's
 `output_permissions: umask`: the process umask then decides who else can read
-those files and a new output directory; only the owner can write them. An
-existing output directory keeps its permissions. Receipts and the judge cache
+those files; only the owner can write them. A new output directory follows the
+umask as well, and an existing one keeps its permissions. Receipts and the judge cache
 stay private. Choose a umask and a parent directory that admit only people
 cleared for the input traces.
 
