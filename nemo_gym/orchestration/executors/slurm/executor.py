@@ -341,27 +341,31 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
     def _saved_config(conn: Connection, run_dir: Path, *, credentials: bool = True) -> SubmitConfig:
         """The resolved config `persist()` saved for this run, so a resubmit repeats what submit did.
 
-        With ``credentials`` the values it shows masked come back from the owner-only file beside it, read as a
-        second YAML document, and one that file does not supply stops the caller before anything is queued. Without,
-        read-only inspection reads the shared record alone, so any account that can read the run can inspect it.
+        With ``credentials`` the values it shows masked come back from the owner-only file beside it, and one that
+        file does not supply as a nonempty string stops the caller before anything is queued. Without, read-only
+        inspection reads the shared record alone, so any account that can read the run can inspect it.
         """
-        resolved = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
-        if not credentials:
-            return SubmitConfig.model_validate(
-                yaml.safe_load(conn.run([f"cat {resolved}"])), context={SAVED_CONFIG: True}
-            )
-        secrets = shlex.quote(str(run_dir / RESOLVED_CONFIG_SECRETS_NAME))
-        text = conn.run([f"cat {resolved}; if [ -e {secrets} ]; then echo ---; cat {secrets}; fi"])
-        config, *rest = yaml.safe_load_all(text)
-        if rest:
-            restore_record_credentials(config, rest[0])
-        missing = masked_record_paths(config)
-        if missing:
-            raise RuntimeError(
-                f"{run_dir / RESOLVED_CONFIG_SECRETS_NAME} does not supply {len(missing)} credential value(s) that "
-                f"{RESOLVED_CONFIG_NAME} masks, for example {'.'.join(map(str, missing[0]))}. Run this as the account "
-                "that submitted the run, from a run directory copied with its file modes."
-            )
+        config = yaml.safe_load(conn.run([f"cat {shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))}"]))
+        if credentials and masked_record_paths(config):
+            secrets_path = run_dir / RESOLVED_CONFIG_SECRETS_NAME
+            secrets = shlex.quote(str(secrets_path))
+            text = conn.run([f"if [ -e {secrets} ]; then cat {secrets}; fi"])
+            # A YAML error quotes the line it stopped at, which can hold a credential: report the file only.
+            try:
+                entries = yaml.safe_load(text)
+            except yaml.YAMLError:
+                entries = None
+                malformed = True
+            else:
+                malformed = False
+            if malformed:
+                raise RuntimeError(f"{secrets_path} is not valid YAML. Restore it from the submitting account's copy.")
+            if missing := restore_record_credentials(config, entries):
+                raise RuntimeError(
+                    f"{secrets_path} does not supply {len(missing)} credential value(s) that {RESOLVED_CONFIG_NAME} "
+                    f"masks, for example {'.'.join(map(str, missing[0]))}. Run this as the account that submitted the "
+                    "run, from a run directory copied with its file modes."
+                )
         return SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
 
     def _build_record(

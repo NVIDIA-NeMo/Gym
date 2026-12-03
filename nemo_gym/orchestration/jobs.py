@@ -83,20 +83,58 @@ RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
 _REFERENCE_PREFIXES = ("host:", "runtime:")
 
 
-def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: bool = False):
-    """Each leaf whose own key, or the key of the list holding it, names a credential, with its path.
+# Mappings of the submit config keyed by names (of services, clusters, node pools, benchmarks, exporters and
+# re-verify steps), not by settings. `None` matches any one key. A name never marks its entry as a credential.
+_NAME_MAPS = (
+    ("services",),
+    ("compute",),
+    ("compute", None, "node_pools"),
+    ("driver", "benchmarks"),
+    ("driver", "benchmarks", None, "export"),
+    ("driver", "benchmarks", None, "reverify"),
+    ("job", "export"),
+)
 
-    A mapping below such a key decides by its own keys, so a cluster or benchmark named like a credential stays
-    readable.
-    """
+
+def _is_name_map(path: tuple[object, ...]) -> bool:
+    return any(
+        len(path) == len(pattern) and all(want is None or want == key for want, key in zip(pattern, path))
+        for pattern in _NAME_MAPS
+    )
+
+
+def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: bool = False):
+    """Each leaf at or below a key that names a credential, with its path, so every value of a `secrets` or
+    `cookies` mapping counts. The keys of a name map are names, so a cluster or benchmark named like a credential
+    stays readable."""
     if isinstance(node, dict):
+        names = _is_name_map(path)
         for key, value in node.items():
-            yield from _credential_leaves(value, (*path, key), looks_like_credential_key(key))
+            under = credential or (not names and looks_like_credential_key(key))
+            yield from _credential_leaves(value, (*path, key), under)
     elif isinstance(node, list):
         for index, item in enumerate(node):
             yield from _credential_leaves(item, (*path, index), credential)
     elif credential:
         yield list(path), node
+
+
+def _is_literal_credential(value: object) -> bool:
+    """A value the record masks: a nonempty string that is not a `host:`/`runtime:` reference or an interpolation."""
+    return (
+        isinstance(value, str)
+        and value not in ("", MASKED_VALUE)
+        and not value.startswith(_REFERENCE_PREFIXES)
+        and "${" not in value
+    )
+
+
+def _set_path(record: object, path: list[object], value: object) -> None:
+    *parents, last = path
+    node = record
+    for step in parents:
+        node = node[step]
+    node[last] = value
 
 
 def mask_record_credentials(record: object) -> tuple[object, list[dict[str, object]]]:
@@ -105,33 +143,36 @@ def mask_record_credentials(record: object) -> tuple[object, list[dict[str, obje
     `host:`/`runtime:` references and `${...}` interpolations name where a value comes from, so they stay readable.
     """
     secrets = [
-        {"path": path, "value": value}
-        for path, value in _credential_leaves(record)
-        if isinstance(value, str)
-        and value not in ("", MASKED_VALUE)
-        and not value.startswith(_REFERENCE_PREFIXES)
-        and "${" not in value
+        {"path": path, "value": value} for path, value in _credential_leaves(record) if _is_literal_credential(value)
     ]
-    masked = restore_record_credentials(
-        copy.deepcopy(record), [{"path": secret["path"], "value": MASKED_VALUE} for secret in secrets]
-    )
+    masked = copy.deepcopy(record)
+    for secret in secrets:
+        _set_path(masked, secret["path"], MASKED_VALUE)
     return masked, secrets
 
 
-def restore_record_credentials(record: object, secrets: list[dict[str, object]]) -> object:
-    """Put the values `mask_record_credentials` took out back into `record`, in place."""
-    for secret in secrets:
-        *parents, last = secret["path"]
-        node = record
-        for step in parents:
-            node = node[step]
-        node[last] = secret["value"]
-    return record
-
-
 def masked_record_paths(record: object) -> list[list[object]]:
-    """The credential paths of `record` that still hold the masked value, that is, ones nothing restored."""
+    """The credential paths of `record` that hold the masked value."""
     return [path for path, value in _credential_leaves(record) if value == MASKED_VALUE]
+
+
+def restore_record_credentials(record: object, secrets: object) -> list[list[object]]:
+    """Put the values `mask_record_credentials` took out back into `record`, in place.
+
+    `secrets` is the parsed private file. Returns the masked paths it does not supply as a literal credential, in
+    which case `record` is left as it was.
+    """
+    supplied = {
+        tuple(entry["path"]): entry.get("value")
+        for entry in (secrets if isinstance(secrets, list) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("path"), list)
+    }
+    masked = masked_record_paths(record)
+    missing = [path for path in masked if not _is_literal_credential(supplied.get(tuple(path)))]
+    if not missing:
+        for path in masked:
+            _set_path(record, path, supplied[tuple(path)])
+    return missing
 
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script

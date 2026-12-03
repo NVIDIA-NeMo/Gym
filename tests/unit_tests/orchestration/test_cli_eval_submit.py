@@ -661,10 +661,18 @@ class TestEvalSubmitResolveOnly:
         _capture_submit(monkeypatch)
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
         literal_key = "sk-" + "a1B2" * 6
+        run = {
+            "harbor_environment_server": {"environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": literal_key}}}},
+            "search.tool_access": {"cookies": {"sid": literal_key}},
+        }
         raw = {
             "services": {"svc": SERVICE},
             "compute": COMPUTE,
-            "driver": {**DRIVER, "env": {"JUDGE_API_KEY": f"lit:{literal_key}"}},
+            "driver": {
+                **DRIVER,
+                "env": {"JUDGE_API_KEY": f"lit:{literal_key}"},
+                "benchmarks": {"gsm8k": {"run": run}},
+            },
             "job": JOB,
         }
         config_path = tmp_path / "submit.yaml"
@@ -683,8 +691,10 @@ class TestEvalSubmitResolveOnly:
             _record(), config, lambda path, text, **kw: written.__setitem__(path.name, (text, kw))
         )
         record_text, _ = written[RESOLVED_CONFIG_NAME]
+        assert literal_key not in record_text
         assert yaml.safe_load(record_text)["driver"]["env"]["JUDGE_API_KEY"] == "****"
         assert written[RESOLVED_CONFIG_SECRETS_NAME][1] == {"private": True}
+        assert len(yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])) == 3
 
         capsys.readouterr()
         _eval_submit(_args(config_path, resolve_only=True), overrides=[])

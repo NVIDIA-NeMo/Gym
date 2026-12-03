@@ -650,35 +650,69 @@ def test_review_provenance_error_does_not_lose_a_queued_submission(tmp_path, mon
     assert "secret" not in caplog.text
 
 
-def test_masking_a_record_reads_each_mappings_own_keys():
+def test_masking_a_record_keeps_names_readable_and_masks_inside_secret_mappings():
+    harbor = {"environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": "judge-value"}}}}
     record = {
-        "compute": {"token": {"account": "acct", "walltime": "04:00:00"}},
+        "services": {"api_key_proxy": {"env": {"MODE": "lit:fast"}}},
+        "compute": {
+            "token": {"account": "acct", "walltime": "04:00:00", "node_pools": {"secret": {"partition": "p"}}}
+        },
         "driver": {
             "env": {"HF_TOKEN": "lit:hf-value", "INFERENCE_API_KEY": "host:INFERENCE_API_KEY"},
             "benchmarks": {
                 "secret_qa": {
                     "run": {
                         "judge.api_keys": ["sk-value", "${oc.env:JUDGE_API_KEY}"],
-                        "judge.api_key": {"name": "INFERENCE_API_KEY"},
-                    }
+                        "harbor_environment_server": harbor,
+                        "search.tool_access": {"cookies": {"sid": "cookie-value", "empty": ""}},
+                    },
+                    "export": {"cookie_store": {"path": "/out"}},
+                    "reverify": {"token_check": {"config": ["judge.yaml"]}},
                 }
             },
         },
+        "job": {"export": {"secret_sink": {"path": "/out"}}},
     }
 
     masked, secrets = mask_record_credentials(record)
 
-    assert masked["compute"] == record["compute"]
+    for kept in ("services", "compute", "job"):
+        assert masked[kept] == record[kept]
     assert masked["driver"]["env"] == {"HF_TOKEN": "****", "INFERENCE_API_KEY": "host:INFERENCE_API_KEY"}
-    run = masked["driver"]["benchmarks"]["secret_qa"]["run"]
-    assert run == {
+    bench = masked["driver"]["benchmarks"]["secret_qa"]
+    assert bench["export"] == {"cookie_store": {"path": "/out"}}
+    assert bench["reverify"] == {"token_check": {"config": ["judge.yaml"]}}
+    assert bench["run"] == {
         "judge.api_keys": ["****", "${oc.env:JUDGE_API_KEY}"],
-        "judge.api_key": {"name": "INFERENCE_API_KEY"},
+        "harbor_environment_server": {"environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": "****"}}}},
+        "search.tool_access": {"cookies": {"sid": "****", "empty": ""}},
     }
     assert record["driver"]["env"]["HF_TOKEN"] == "lit:hf-value"
-    assert masked_record_paths(masked) == [
-        ["driver", "env", "HF_TOKEN"],
-        ["driver", "benchmarks", "secret_qa", "run", "judge.api_keys", 0],
-    ]
-    assert restore_record_credentials(masked, secrets) == record
-    assert masked_record_paths(masked) == []
+    assert len(masked_record_paths(masked)) == len(secrets) == 4
+
+    assert restore_record_credentials(masked, secrets) == []
+    assert masked == record
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        None,
+        {"not": "a list"},
+        [],
+        [{"path": ["driver", "env", "HF_TOKEN"], "value": None}],
+        [{"path": ["driver", "env", "HF_TOKEN"], "value": ""}],
+        [{"path": ["driver", "env", "HF_TOKEN"], "value": "****"}],
+        [{"path": ["driver", "env", "HF_TOKEN"]}],
+    ],
+)
+def test_restoring_a_record_refuses_a_missing_or_empty_value_and_changes_nothing(private):
+    record = {"driver": {"env": {"HF_TOKEN": "****", "OTHER_TOKEN": "****"}}}
+    entries = [{"path": ["driver", "env", "OTHER_TOKEN"], "value": "lit:other"}, *(private or [])]
+    if isinstance(private, dict):
+        entries = private
+
+    missing = restore_record_credentials(record, entries)
+
+    assert ["driver", "env", "HF_TOKEN"] in missing
+    assert record == {"driver": {"env": {"HF_TOKEN": "****", "OTHER_TOKEN": "****"}}}

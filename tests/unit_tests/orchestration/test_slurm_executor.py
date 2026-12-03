@@ -245,6 +245,10 @@ def _config_with_credentials(tmp_path, monkeypatch):
                             "judge.fallback_api_keys": [_LITERAL_KEY],
                             "judge.token_api_key": "${oc.env:JUDGE_API_KEY}",
                             "judge.max_tokens": 1024,
+                            "harbor_environment_server": {
+                                "environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": _LITERAL_KEY}}}
+                            },
+                            "search.tool_access": {"cookies": {"sid": _LITERAL_KEY}},
                         }
                     }
                 },
@@ -272,6 +276,8 @@ def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp
     assert run["judge.fallback_api_keys"] == ["****"]
     assert run["judge.token_api_key"] == "${oc.env:JUDGE_API_KEY}"
     assert run["judge.max_tokens"] == 1024
+    assert run["harbor_environment_server"]["environment_servers"]["harbor"]["secrets"] == {"JUDGE_AUTH": "****"}
+    assert run["search.tool_access"] == {"cookies": {"sid": "****"}}
     secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
     assert oct(secrets.stat().st_mode & 0o777) == oct(0o600)
     assert _LITERAL_KEY in secrets.read_text()
@@ -309,6 +315,38 @@ def test_a_dispatch_read_refuses_credentials_the_private_file_does_not_supply(tm
     assert "****" in json.dumps(
         SlurmExecutor._saved_config(LocalConnection(), run_dir, credentials=False).model_dump()
     )
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_dispatch_read_refuses_an_empty_private_value(tmp_path, monkeypatch, value):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run_dir = Path(SlurmExecutor().run(_config_with_credentials(tmp_path, monkeypatch)).run_dir)
+    secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
+    entries = yaml.safe_load(secrets.read_text())
+    entries[-1]["value"] = value
+    secrets.write_text(yaml.safe_dump(entries))
+
+    with pytest.raises(RuntimeError, match=f"{RESOLVED_CONFIG_SECRETS_NAME} does not supply 1 credential") as refused:
+        SlurmExecutor._saved_config(LocalConnection(), run_dir)
+
+    assert _LITERAL_KEY not in str(refused.value)
+
+
+def test_a_malformed_private_file_is_reported_without_its_contents(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run_dir = Path(SlurmExecutor().run(_config_with_credentials(tmp_path, monkeypatch)).run_dir)
+    secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
+    secrets.write_text(f"- path: [driver, env, JUDGE_API_KEY]\n  value: 'lit:{_LITERAL_KEY}\n")
+
+    with pytest.raises(RuntimeError, match=f"{RESOLVED_CONFIG_SECRETS_NAME} is not valid YAML") as refused:
+        SlurmExecutor._saved_config(LocalConnection(), run_dir)
+
+    assert _LITERAL_KEY not in str(refused.value)
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
 
 
 def test_inspection_reads_the_shared_record_without_the_private_file(tmp_path, monkeypatch):
