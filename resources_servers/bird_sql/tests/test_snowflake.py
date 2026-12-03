@@ -484,6 +484,7 @@ _TABLES = {
         # The unqualified reach and other tables' columns: a new name another table also has is still this one's.
         ('SELECT "X" FROM "t" AS a("X")', None),
         ('SELECT "x" FROM "t" AS a("X")', "unknown_column:x"),  # renamed away, though DuckDB folds case
+        ('SELECT y AS "x" FROM "t" AS a(y) WHERE "x" > 0', None),  # "x" is the select alias, not t's old column
         ('SELECT a.y FROM "t" AS a(y, z)', "alias_columns:A"),  # more names than columns
         # An alias named like a refused function still trips the token scan (a known, contrived false positive):
         # exempting alias names would let a real call of that name through anywhere in the statement.

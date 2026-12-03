@@ -18,6 +18,7 @@ default thread pool under a semaphore for bounded concurrency.
 
 import asyncio
 import contextlib
+import contextvars
 import datetime
 import decimal
 import sqlite3
@@ -544,7 +545,8 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
                 and own
                 and sources
                 and all_catalog
-                and column.name not in reach | (columns - catalog_columns)
+                # A select alias may share a catalog column's name (y AS "x" over a(y)): it is still an alias here.
+                and column.name not in reach | (columns - catalog_columns) | {a.alias for a in aliases}
             ):
                 return f"unknown_column:{column.name}"
     return None
@@ -681,6 +683,8 @@ async def execute_snowflake_async(
                     continue
                 except Exception:
                     break  # raised only once the thread has ended; the caller sees the cancellation
+            if not worker.cancelled():
+                worker.exception()  # retrieved here (a connect that failed just before the cancel), never logged
             raise
 
 
@@ -702,10 +706,12 @@ def _start_snowflake_thread(
         if not outcome.done():
             outcome.set_exception(error) if error is not None else outcome.set_result(value)
 
+    context = contextvars.copy_context()  # what asyncio.to_thread would carry over: the request's context variables
+
     def run() -> None:
         value, error = None, None
         try:
-            value = execute_snowflake(snowflake, db_id, sql, connections, cancelled, on_start)
+            value = context.run(execute_snowflake, snowflake, db_id, sql, connections, cancelled, on_start)
         except BaseException as e:  # handed to the awaiting request
             error = e
         try:
@@ -713,7 +719,8 @@ def _start_snowflake_thread(
         except RuntimeError:
             pass  # the event loop has closed: nobody is waiting
 
-    threading.Thread(target=run, name="bird-sql-snowflake", daemon=True).start()
+    # Not a daemon: as with the default executor's workers, the interpreter waits for a running query at exit.
+    threading.Thread(target=run, name="bird-sql-snowflake").start()
     return outcome
 
 
