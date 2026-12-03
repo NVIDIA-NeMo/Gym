@@ -88,10 +88,10 @@ from nemo_gym.config.global_config import (
     ROLLOUT_ID_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
-    STRIP_DUPLICATE_TOKEN_METADATA_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
     TASKSET_STAMP_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
     allowed_agents_for,
     dataset_agent_pins,
     environment_server_agent_names,
@@ -4745,7 +4745,7 @@ executions → not run again (left to recovery)
         # The post-run health check times failed rollouts from the same captures.
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
-        strip_token_metadata = bool(global_config.get(STRIP_DUPLICATE_TOKEN_METADATA_KEY_NAME, False))
+        strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
         health_metrics_enabled = is_metrics_exporter_active()
@@ -6776,6 +6776,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 snapshot = await _enrich_run_result(
                     completed.row, record, rollout_latency_ms=completed.rollout_latency_ms, **options
                 )
+                if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
+                    strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
                 # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
                 # only when its shard is published.

@@ -9,6 +9,9 @@ from nemo_gym.core.responses_api_types import REQUIRED_TOKEN_METADATA_FIELDS, TO
 from nemo_gym.trajectory.trajectory_record import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
 
 
+_TOKEN_METADATA_COPY_KEYS = ("ng_model_call_capture", NG_TRAJECTORY_KEY, NG_AGENT_OBSERVATIONS_KEY)
+
+
 def _present_token_metadata(item: Mapping[str, Any]) -> set[str]:
     return {field for field in TOKEN_METADATA_FIELDS if item.get(field) is not None}
 
@@ -41,11 +44,10 @@ def _strip_matching_items(value: Any, canonical: Mapping[str, Mapping[str, Any]]
 def strip_duplicate_token_metadata(result: dict[str, Any]) -> int:
     """Keep token metadata only on ``response.output`` and drop the copies of it elsewhere in the record.
 
-    Copies appear in the trajectory (conversation, turns, captured requests and responses) and in the agent
-    observations. A copy is stripped only when ``response.output`` holds an item with the same ``id`` that
-    carries the required token fields and the same values for every field the copy has. Metadata is never
-    removed without a complete canonical twin. Item ids stay, so a copy still joins to its canonical item.
-    Returns the number of fields removed.
+    Copies appear in the model-call capture, trajectory, and agent observations. A copy is stripped only when
+    ``response.output`` holds an item with the same ``id`` that carries the required token fields and the same
+    values for every field the copy has. Metadata is never removed without a complete canonical twin. Item ids
+    stay, so a copy still joins to its canonical item. Returns the number of fields removed.
     """
     response = result.get("response")
     output = response.get("output") if isinstance(response, Mapping) else None
@@ -56,6 +58,4 @@ def strip_duplicate_token_metadata(result: dict[str, Any]) -> int:
     }
     if not canonical:
         return 0
-    return sum(
-        _strip_matching_items(result.get(key), canonical) for key in (NG_TRAJECTORY_KEY, NG_AGENT_OBSERVATIONS_KEY)
-    )
+    return sum(_strip_matching_items(result.get(key), canonical) for key in _TOKEN_METADATA_COPY_KEYS)

@@ -19,9 +19,12 @@ def _item(item_id="msg-1", **extra):
 
 
 def _result():
-    """A rollout whose single model output is repeated in the trajectory and the agent observations."""
+    """A rollout whose single model output is repeated in capture, trajectory, and agent observations."""
     return {
         "response": {"output": [_item(**IDS)]},
+        "ng_model_call_capture": {
+            "calls": [{"model_call_id": "call-1", "response": {"id": "resp-1", "output": [_item(**IDS)]}}]
+        },
         "ng_trajectory": {
             "invocations": [{"invocation_id": "root", "conversation": [{"role": "user"}, _item(**IDS)]}],
             "turns": [
@@ -46,13 +49,14 @@ def test_token_metadata_stays_on_the_response_output_and_leaves_the_copies():
 
     assert result["response"]["output"][0] == _item(**IDS)
     copies = [
+        result["ng_model_call_capture"]["calls"][0]["response"]["output"][0],
         result["ng_trajectory"]["invocations"][0]["conversation"][1],
         result["ng_trajectory"]["turns"][0]["answer"][0],
         result["ng_trajectory"]["model_calls"][0]["response"]["output"][0],
         result["ng_agent_observations"]["records"][0]["conversation"][0],
     ]
-    assert copies == [_item()] * 4
-    assert removed == 4 * len(IDS)
+    assert copies == [_item()] * 5
+    assert removed == 5 * len(IDS)
 
 
 def test_a_copy_still_joins_to_its_canonical_item_by_id_and_keeps_its_other_fields():
@@ -147,7 +151,7 @@ def test_token_arrays_on_a_replayed_copy_are_not_walked():
 
     # The replayed item has no canonical twin, so it keeps its metadata and costs nothing to pass over.
     assert len(replayed["generation_token_ids"]) == 100
-    assert removed == 4 * len(IDS)
+    assert removed == 5 * len(IDS)
 
 
 def _training_item(**extra):
