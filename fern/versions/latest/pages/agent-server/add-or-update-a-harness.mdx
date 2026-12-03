@@ -401,7 +401,7 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
 | Timeouts | Installation, execution, and per-phase close budgets, such as `sandbox_install_timeout_seconds` and `session_close_timeout_seconds`. Names differ by adapter; check its configuration class. |
 | `session_close_retry_window_seconds` | The close retry window: how long a closed session stays fenced and a retried close gets the saved reply. Cover the caller's retry horizon. |
-| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
+| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. It acts for an adapter that returns its sandbox session to the base class (`_sandbox_session`) or that reports the kill itself; any other adapter raises the failure. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
 | `tool_accesses` | Static tool grants that are merged with each episode's grants. |
 | `tool_servers` | Resources servers whose MCP tools each episode grants, such as a search server. The Environment Server seeds them unless it sets its own list. |
 | `token_id_capture` | Enable for opaque external harnesses whose output has no token IDs, when collecting training data. |
@@ -894,7 +894,8 @@ Server does not verify the episode.
 
 `report_agent_sandbox_oom: true` makes the base class answer that activation with a response. The
 setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it with the default
-`false`.
+`false`. It acts for an adapter that returns its sandbox session to the base class
+(`_sandbox_session`) or that reports the kill itself; any other adapter raises the failure.
 
 - The response is `failed` with no output and no usage, because the harness's events were lost
   with the sandbox. Its `tools`, `tool_choice` and `parallel_tool_calls` are the request's. So is
@@ -916,8 +917,15 @@ sandbox failure of another kind and every failure without the setting.
 The base class reads `execution_oom` from the `SandboxSession` that `_sandbox_session(state)`
 returns. Its default returns what `_rollout_sandbox_session(state)` returns, so an adapter that
 supports rollout stops needs no code for the setting. An adapter that does not support them, such
-as `claude_code_agent`, overrides `_sandbox_session`. An adapter that returns no sandbox session
-keeps raising the failure.
+as `claude_code_agent`, overrides `_sandbox_session`.
+
+Nine adapters run their harness in a `SandboxSession` and return it through neither method, so the
+setting does nothing for them: `browsecomp_agent`, `copilot_agent`, `hermes_agent`,
+`kilocode_agent`, `legal_agent_bench_native`, `nooa_agent`, `openclaw_agent`, `pool_agent` and
+`simple_agent`. Such an adapter needs two things. The first is a `_sandbox_session` that returns
+the session, which takes two lines. The second is a test of its own failure path, because the base
+class answers only when `responses()` raises the recorded failure itself and not another failure
+raised from it.
 
 An adapter that builds its own response for such a run calls `observe_sandbox_oom(failure)` and
 then `report_sandbox_oom(response, observation)`, which add the fields above to its response.

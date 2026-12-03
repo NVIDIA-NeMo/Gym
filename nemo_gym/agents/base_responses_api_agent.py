@@ -387,8 +387,10 @@ class BaseResponsesAPIAgentConfig(BaseRunServerInstanceConfig):
         description=(
             "Answer the activation of an agent session whose sandbox the provider reports killed at its memory "
             "limit while the harness ran with a `failed` response of the failure kind `provider_oom_killed`, on "
-            "which the environment server's `agent_outcome_policy` acts. False raises the provider's failure as "
-            "the activation's error, and the episode is not verified."
+            "which the environment server's `agent_outcome_policy` acts. The setting acts for an agent that "
+            "returns its sandbox session to the base class (`_sandbox_session`) or that reports the kill itself; "
+            "any other agent raises the failure. False raises the provider's failure as the activation's error, "
+            "and the episode is not verified."
         ),
     )
     # Resources servers, such as a search server, whose MCP tools each episode grants this agent besides its own
