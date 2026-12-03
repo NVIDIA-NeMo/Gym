@@ -207,8 +207,14 @@ def test_a_server_that_refuses_to_aggregate_part_of_the_run_does_not_fail_the_jo
     (output.parent / "rollouts_resolved_config.yaml").write_text("fixture: true\n")
     # The judge-only job's command does not turn aggregation off.
     config = _job_config(output, settle_source_snapshot_json=_snapshot(output), disable_aggregation=False)
-    # The judge fails again, so the re-verified output holds one of the run's two rows.
-    verifier["grade"] = lambda json: json | {"reward": 0.0, "mask_sample": True}
+    # The judge fails again, reported as judge_failsafe reports it, so the failure goes to the failures file and the
+    # re-verified output holds one of the run's two rows.
+    verifier["grade"] = lambda json: json | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": "judge_failed",
+        "_ng_failure_class": "judge_failed",
+    }
     client = rollout_reverification.setup_server_client()
     verify = client.post
 
