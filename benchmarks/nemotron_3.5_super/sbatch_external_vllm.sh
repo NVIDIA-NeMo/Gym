@@ -1267,11 +1267,11 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
 fi
 echo "Starting vLLM image $CONTAINER in container \$worker_container"
 
-# Preserve configured UCX settings over image defaults such as UCX_TLS=tcp.
+# Preserve configured network settings over image defaults such as UCX_TLS=tcp.
 ALL_NODES="\${nodes[*]}" \
 srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 --kill-on-bad-exit=1 \
     --container-image=$CONTAINER \
-    --container-env=UCX_TLS,UCX_NET_DEVICES,UCX_RNDV_SCHEME,UCX_RNDV_THRESH \
+    --container-env=UCX_TLS,UCX_NET_DEVICES,UCX_RNDV_SCHEME,UCX_RNDV_THRESH,NCCL_CUMEM_ENABLE,NCCL_MNNVL_ENABLE,NCCL_NVLS_ENABLE,MOONCAKE_DEVICE_NAMES,MC_TE_FILTERS,WITH_NVIDIA_PEERMEM \
     --container-name="\$worker_container" \
     --container-writable \
     --container-mounts="$worker_mounts" \

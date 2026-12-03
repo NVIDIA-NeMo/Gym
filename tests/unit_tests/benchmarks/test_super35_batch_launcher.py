@@ -472,7 +472,7 @@ def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.Monke
             initial_global_config_dict=OmegaConf.create(
                 {
                     "config_paths": [str(BENCHMARK / "build_container_configs/current_sota_aga.yaml")],
-                    "shared_run_warmup_env_vars": {} if devices is None else {"MOONCAKE_DEVICE_NAMES": devices},
+                    "shared_run_warmup_env_vars": {} if devices is None else {"UCX_NET_DEVICES": devices},
                 }
             ),
             skip_load_from_cli=True,
@@ -485,6 +485,12 @@ def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.Monke
         assert stage.env.MOONCAKE_DEVICE_NAMES == expected_devices
         assert stage.env.MC_TE_FILTERS == expected_devices
         assert stage.env.UCX_NET_DEVICES == expected_devices
+        assert stage.env.UCX_TLS == "rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc"
+        assert stage.env.UCX_RNDV_SCHEME == "get_zcopy"
+        assert stage.env.UCX_RNDV_THRESH == "0"
+        assert stage.env.NCCL_CUMEM_ENABLE == stage.env.NCCL_MNNVL_ENABLE == stage.env.NCCL_NVLS_ENABLE == "1"
+        assert stage.env.WITH_NVIDIA_PEERMEM == "0"
+        assert stage.env.SBATCH_CPU_QOS == "normal"
         assert (
             not {
                 "NCCL_IB_HCA",
@@ -497,7 +503,9 @@ def test_aga_cluster_overrides_apply_to_warmup_and_run(monkeypatch: pytest.Monke
             }
             & stage.env.keys()
         )
-        assert stage.env.LOCAL_RIPGREP_BINARY_PATH == "/scratch/gym/results/rg"
+        assert stage.env.LOCAL_RIPGREP_BINARY_PATH == (
+            "/scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg"
+        )
         assert stage.env.MOUNTS == "/scratch:/scratch,/scratch/gym:/scratch/gym,/scratch/gym:/opt/Gym"
     assert config.warmup.env.MODEL == config.run.env.MODEL
     assert config.warmup.env.NUM_PREFILL_NODES == config.warmup.env.NUM_DECODE_NODES == 1
