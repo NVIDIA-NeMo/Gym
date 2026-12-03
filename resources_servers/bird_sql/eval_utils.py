@@ -412,7 +412,10 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
     statements = [s for s in parsed if s is not None and not isinstance(s, exp.Semicolon)]
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
         return "not_a_single_query"
-    cte_names = {cte.alias.upper() for cte in statements[0].find_all(exp.CTE)}  # `WITH total(x) AS ...` is no call
+    # `WITH total(x) AS ...` and `FROM "t" AS string_agg(y)` are no calls: a CTE or table alias with its column list.
+    cte_names = {cte.alias.upper() for cte in statements[0].find_all(exp.CTE)} | {
+        a.name.upper() for a in statements[0].find_all(exp.TableAlias) if a.columns
+    }
     for i, tok in enumerate(tokens[:-1]):
         nxt = tokens[i + 1]
         if tok.token_type != TokenType.IDENTIFIER and nxt.token_type == TokenType.L_PAREN:
@@ -478,6 +481,9 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
             continue
         if table.name not in tables:
             return f"unknown_table:{table.name}"
+        alias = table.args.get("alias")
+        if alias is not None and len(alias.columns) > len(tables[table.name]):
+            return f"alias_columns:{alias.name}"  # more names than the table has columns: Snowflake refuses it
         qualifiers.add(table.name)
     catalog_columns = set().union(*tables.values())
     aliases = list(tree.find_all(exp.Alias))
@@ -523,7 +529,7 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
             node = node.parent
         all_catalog = all(isinstance(src, exp.Table) and src.name in tables for src in sources)
         if all_catalog:
-            reach = set().union(*(tables[src.name] for src in sources))
+            reach = set().union(*(_table_columns(src, tables[src.name]) for src in sources))
         for column in scope.columns:
             if isinstance(column.this, exp.Star):
                 continue
@@ -670,13 +676,16 @@ async def execute_snowflake_async(
                 return None
         except asyncio.CancelledError:
             # The request was cancelled: stop the query and wait for its thread before the slot is released, even if
-            # cancelled again meanwhile, then let the cancellation through.
+            # cancelled again meanwhile or the engine's interrupt fails, then let the cancellation through. A thread
+            # that never ends (a connect that never returns) keeps its slot: the limit holds over finishing.
             stop = asyncio.ensure_future(_stop_snowflake_worker(snowflake, worker, connections, cancelled))
             while not stop.done():
                 try:
-                    await asyncio.shield(stop)
+                    await asyncio.wait({stop})
                 except asyncio.CancelledError:
                     continue
+            if not stop.cancelled():
+                stop.exception()  # retrieved here: the caller sees the cancellation
             raise
 
 
@@ -686,12 +695,18 @@ async def _stop_snowflake_worker(
     """Tell a Snowflake worker thread to stop and wait until it has: a worker still connecting won't run its query, and
     a running query is interrupted again every round, since one can start (or a first interrupt be lost) just after."""
     cancelled.set()
+    failure: Optional[Exception] = None
     while not worker.done():
         for conn in list(connections):
-            snowflake.interrupt(conn)
+            try:
+                snowflake.interrupt(conn)
+            except Exception as e:  # keep the slot until the thread ends anyway; raised once it has
+                failure = failure or e
         await asyncio.wait({worker}, timeout=_SNOWFLAKE_INTERRUPT_RETRY_S)
     if not worker.cancelled():
         worker.exception()  # retrieved here; the caller sees the timeout or failure instead
+    if failure is not None:
+        raise failure
 
 
 Runner = Callable[[str], Awaitable[Optional[ResultSet]]]

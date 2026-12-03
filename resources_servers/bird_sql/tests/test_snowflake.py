@@ -269,28 +269,53 @@ async def test_a_setup_that_never_finishes_is_an_engine_failure(monkeypatch):
     assert (engine.executed, engine.most_active, engine.active) == (0, 1, 0)
 
 
+class _BlockingEngine(_SlowEngine):
+    """A query that runs until interrupted (at most ``max_s``); ``interrupt`` raises on its first ``fail_first`` calls."""
+
+    def __init__(self, fail_first=0, max_s=10.0):
+        super().__init__()
+        self.stop, self.max_s, self.fail_first, self.interrupts = threading.Event(), max_s, fail_first, 0
+
+    def execute(self, sql):
+        self.executed += 1
+        self.stop.wait(self.max_s)
+
+    def interrupt(self, conn):
+        self.interrupts += 1
+        if self.interrupts <= self.fail_first:
+            raise RuntimeError("interrupt failed")
+        self.stop.set()
+
+
+async def _until(condition, timeout_s=5.0):
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "timed out waiting"
+        await asyncio.sleep(0.01)
+
+
 @requires_fakesnow
 @pytest.mark.asyncio
-async def test_a_cancelled_request_holds_its_slot_until_its_query_stops():
+@pytest.mark.parametrize("fail_first", [0, 1])
+async def test_a_cancelled_request_holds_its_slot_until_its_query_stops(fail_first):
     # Review on #6483: cancelling the request (a client gone, a server shutting down) must stop and drain the worker
-    # before the semaphore slot is released, or the next query runs beside a still-running one.
+    # before the semaphore slot is released, or the next query runs beside a still-running one. The query here ends
+    # only when interrupted, so the slot can't come free by the query finishing on its own; an interrupt that fails
+    # once is retried, and the slot is still held until the thread ends.
     from resources_servers.bird_sql.eval_utils import execute_snowflake_async
 
-    engine = _SlowEngine(query_s=0.5)
-    interrupts = []
-    engine.interrupt = lambda conn: interrupts.append(conn)
+    engine = _BlockingEngine(fail_first=fail_first)
     sem, sql = asyncio.Semaphore(1), 'SELECT "x" FROM "t"'
     first = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
-    while engine.executed == 0:
-        await asyncio.sleep(0.01)
+    await _until(lambda: engine.executed == 1)
     first.cancel()
     second = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.05)  # the drain is running
     first.cancel()  # a second cancel while it drains doesn't release the slot early either
     with pytest.raises(asyncio.CancelledError):
         await first
-    assert engine.active == 0 and interrupts  # the cancelled query was interrupted and its thread has stopped
-    assert await second == [(1,)]
+    assert engine.interrupts == fail_first + 1  # interrupted (again after a failed interrupt) to free the slot
+    assert await second == [(1,)]  # the second query ran only once the first's thread had ended
     assert (engine.executed, engine.most_active, engine.active) == (2, 1, 0)
 
 
@@ -427,6 +452,11 @@ _TABLES = {
         ('SELECT a."x" FROM "t" AS a(y)', "unknown_column:A.x"),
         # Some renamed (the table's column order isn't known here): the old names stay accepted, the new ones too.
         ('SELECT m.k, m."n" FROM "Mixed Case" AS m(k)', None),
+        # The unqualified reach and other tables' columns: a new name another table also has is still this one's.
+        ('SELECT "X" FROM "t" AS a("X")', None),
+        ('SELECT "x" FROM "t" AS a("X")', "unknown_column:x"),  # renamed away, though DuckDB folds case
+        ('SELECT a.y FROM "t" AS a(y, z)', "alias_columns:A"),  # more names than columns
+        ('SELECT string_agg.y FROM "t" AS string_agg(y)', None),  # an alias with a column list is no function call
     ],
 )
 def test_snowflake_rejection(sql, reason):
