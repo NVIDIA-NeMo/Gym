@@ -550,6 +550,10 @@ class UserSimEnvironmentServer(BaseEnvironmentServer[UserSimEpisodeRequest, User
         except Exception as error:
             raise self._failure("cleanup", error, terminal=True) from error
 
+        # Gym uses session observations to link captured model calls to the evaluated assistant's turns.
+        # Forward only the assistant session: both sessions can report the invocation ID "root",
+        # which would be ambiguous if their observations were combined.
+        assistant_close = agent_sessions["assistant_model"].close_response
         return UserSimEpisodeResponse(
             episode_id=request.episode_id,
             task_id=request.task.task_id,
@@ -557,6 +561,7 @@ class UserSimEnvironmentServer(BaseEnvironmentServer[UserSimEpisodeRequest, User
                 verification=verification,
                 usersim_result=result,
                 invocations=bridge.invocations,
+                agent_observations=assistant_close.agent_observations if assistant_close else None,
             ),
         )
 

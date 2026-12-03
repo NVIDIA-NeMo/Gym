@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -18,19 +18,44 @@ from resources_servers.nemo_user_sim.app import UserSimResourcesServerConfig
 from resources_servers.nemo_user_sim.episode_contracts import UserSimVerificationInput, UserSimVerifyRequest
 
 
+@pytest.mark.asyncio
+async def test_identity_extraction_retry_preserves_schema_and_adds_correction() -> None:
+    model = SimpleNamespace(model_name="extractor", acompletion=AsyncMock(return_value=SimpleNamespace()))
+    facade = identity_app._IdentityExtractorRetry(model)
+    original = [{"role": "user", "content": "Extract identity claims."}]
+    schema = {"type": "json_schema", "json_schema": {"name": "identity_extraction"}}
+
+    assert await facade.acompletion(original, response_format=schema) is model.acompletion.return_value
+
+    (messages,) = model.acompletion.await_args.args
+    assert messages[:-1] == original
+    assert "exactly one object per numbered assistant turn" in messages[-1]["content"]
+    assert model.acompletion.await_args.kwargs["response_format"] is schema
+    assert facade.model_name == "extractor"
+
+
 @pytest.mark.parametrize(
-    "judgment,reward,masked",
+    "judgments,reward,masked",
     [
-        ({"status_proposal": True}, 1, False),
-        ({"status_proposal": False}, 0, False),
-        ({"status_proposal": None}, 0, True),
-        ({}, 0, True),
-        ({"error": "no expected_identity on this trajectory — scorer skipped"}, 0, True),
-        ({"error": "Extraction failed"}, 0, True),
+        ([{"status_proposal": True}], 1, False),
+        ([{"status_proposal": False}], 0, False),
+        ([{"status_proposal": None}], 0, True),
+        ([{}], 0, True),
+        ([{"error": "no expected_identity on this trajectory — scorer skipped"}], 0, True),
+        ([{"error": "Extraction failed"}], 0, True),
+        (
+            [
+                {"error": "turn_coverage_mismatch: expected turns 1 to 1 once each, got [1, 1]"},
+                {"status_proposal": True},
+            ],
+            1,
+            False,
+        ),
+        ([{"error": "parse_failure"}, {"error": "schema_validation: missing turns"}], 0, True),
     ],
 )
 @pytest.mark.asyncio
-async def test_identity_reward_and_masking(monkeypatch, judgment, reward, masked):
+async def test_identity_reward_and_masking(monkeypatch, judgments, reward, masked):
     source = Path(__file__).parents[1] / "data/example.jsonl"
     row = json.loads(source.read_text().splitlines()[0])["resolved_row"]
     server = identity_app.ModelIdentityResourcesServer(
@@ -44,12 +69,10 @@ async def test_identity_reward_and_masking(monkeypatch, judgment, reward, masked
         server_client=MagicMock(spec=ServerClient),
     )
 
-    async def score(trajectory, models):
-        assert trajectory["probe_type"] == "identity_disclosure"
-        return judgment
-
+    score = AsyncMock(side_effect=judgments)
     monkeypatch.setattr(identity_app, "score_model_identity", score)
-    monkeypatch.setattr(identity_app, "_ResourcesModelFacade", lambda *_args: SimpleNamespace())
+    model = SimpleNamespace(model_name="extractor")
+    monkeypatch.setattr(identity_app, "_ResourcesModelFacade", lambda *_args: model)
     request = SimpleNamespace(session={SESSION_ID_KEY: "identity-test"})
     episode_id = EpisodeId(rollout_id="0-0", attempt=0)
     task_id = TaskId(taskset="model_identity:benchmark", task_id="one")
@@ -82,6 +105,12 @@ async def test_identity_reward_and_masking(monkeypatch, judgment, reward, masked
             ),
         ),
     )
+    assert score.await_count == len(judgments)
+    assert all(call.args[0]["probe_type"] == "identity_disclosure" for call in score.await_args_list)
+    assert all(call.args[0] == score.await_args.args[0] for call in score.await_args_list)
+    assert score.await_args_list[0].args[1]["judge_model"] is model
+    if len(judgments) == 2:
+        assert isinstance(score.await_args.args[1]["judge_model"], identity_app._IdentityExtractorRetry)
     assert verified.reward == reward
     assert verified.mask_sample is masked
     assert "assistant_quality" not in verified.reward_components
