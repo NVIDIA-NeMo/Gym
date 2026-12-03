@@ -661,6 +661,7 @@ class TestEvalSubmitResolveOnly:
         _capture_submit(monkeypatch)
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
         literal_key = "sk-" + "a1B2" * 6
+        monkeypatch.setenv("GYM_TEST_DB_PASSWORD", "synthetic${DOLLARS}password")
         run = {
             "harbor_environment_server": {"environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": literal_key}}}},
             "search.tool_access": {"cookies": {"sid": literal_key}},
@@ -670,7 +671,7 @@ class TestEvalSubmitResolveOnly:
             "compute": COMPUTE,
             "driver": {
                 **DRIVER,
-                "env": {"JUDGE_API_KEY": f"lit:{literal_key}"},
+                "env": {"JUDGE_API_KEY": f"lit:{literal_key}", "DB_PASSWORD": "lit:${oc.env:GYM_TEST_DB_PASSWORD}"},
                 "benchmarks": {"gsm8k": {"run": run}},
             },
             "job": JOB,
@@ -692,17 +693,17 @@ class TestEvalSubmitResolveOnly:
         )
         record_text, _ = written[RESOLVED_CONFIG_NAME]
         assert literal_key not in record_text
-        assert yaml.safe_load(record_text)["driver"]["env"]["JUDGE_API_KEY"] == "****"
+        assert yaml.safe_load(record_text)["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
         assert written[RESOLVED_CONFIG_SECRETS_NAME][1] == {"private": True}
-        assert len(yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])) == 3
+        assert len(yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])) == 4
 
         capsys.readouterr()
         _eval_submit(_args(config_path, resolve_only=True), overrides=[])
         assert capsys.readouterr().out == record_text + "\n"
         _eval_submit(_args(config_path, resolve_only=True, json_output=True), overrides=[])
         json_out = capsys.readouterr().out
-        assert literal_key not in json_out
-        assert json.loads(json_out)["driver"]["env"]["JUDGE_API_KEY"] == "****"
+        assert literal_key not in json_out and "DOLLARS" not in json_out
+        assert json.loads(json_out)["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
 
     def test_overrides_are_applied_before_printing(self, tmp_path, monkeypatch, capsys):
         _capture_submit(monkeypatch)

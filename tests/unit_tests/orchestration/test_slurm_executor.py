@@ -227,6 +227,8 @@ def test_run_dir_is_readable_by_other_users_but_secrets_are_not(tmp_path, monkey
 # Made-up values with the shape of real keys.
 _LITERAL_KEY = "sk-" + "a1B2" * 6
 _HOST_KEY = "host-" + "c3D4" * 6
+# A literal password that holds `${`, as an `${oc.env:...}` resolved at submit can leave it.
+_DOLLAR_PASSWORD = "synthetic${DOLLARS}password"
 
 
 def _config_with_credentials(tmp_path, monkeypatch):
@@ -237,13 +239,18 @@ def _config_with_credentials(tmp_path, monkeypatch):
             "compute": {"hsg": {"type": "slurm", "account": "my-account", "hostname": None}},
             "driver": {
                 "container": "gym:latest",
-                "env": {"JUDGE_API_KEY": f"lit:{_LITERAL_KEY}", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"},
+                "env": {
+                    "JUDGE_API_KEY": f"lit:{_LITERAL_KEY}",
+                    "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY",
+                    "DB_PASSWORD": f"lit:{_DOLLAR_PASSWORD}",
+                },
                 "benchmarks": {
                     "bench_a": {
                         "run": {
                             "judge.api_key": _LITERAL_KEY,
                             "judge.fallback_api_keys": [_LITERAL_KEY],
                             "judge.token_api_key": "${oc.env:JUDGE_API_KEY}",
+                            "judge.backup_api_key": f"${{oc.env:BACKUP_API_KEY,{_LITERAL_KEY}}}",
                             "judge.max_tokens": 1024,
                             "harbor_environment_server": {
                                 "environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": _LITERAL_KEY}}}
@@ -268,13 +275,18 @@ def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp
 
     run_dir = Path(record.run_dir)
     text = (run_dir / RESOLVED_CONFIG_NAME).read_text()
-    assert _LITERAL_KEY not in text and _HOST_KEY not in text
+    assert _LITERAL_KEY not in text and _HOST_KEY not in text and "DOLLARS" not in text
     resolved = yaml.safe_load(text)
-    assert resolved["driver"]["env"] == {"JUDGE_API_KEY": "****", "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY"}
+    assert resolved["driver"]["env"] == {
+        "JUDGE_API_KEY": "****",
+        "INFERENCE_API_KEY": "host:GYM_TEST_HOST_KEY",
+        "DB_PASSWORD": "****",
+    }
     run = resolved["driver"]["benchmarks"]["bench_a"]["run"]
     assert run["judge.api_key"] == "****"
     assert run["judge.fallback_api_keys"] == ["****"]
     assert run["judge.token_api_key"] == "${oc.env:JUDGE_API_KEY}"
+    assert run["judge.backup_api_key"] == "****"
     assert run["judge.max_tokens"] == 1024
     assert run["harbor_environment_server"]["environment_servers"]["harbor"]["secrets"] == {"JUDGE_AUTH": "****"}
     assert run["search.tool_access"] == {"cookies": {"sid": "****"}}
@@ -294,6 +306,7 @@ def test_a_resubmit_reads_back_the_literal_credentials_the_record_masks(tmp_path
 
     assert saved.model_dump() == config.model_dump()
     assert saved.driver.benchmarks["bench_a"].run["judge.api_key"] == _LITERAL_KEY
+    assert saved.driver.env["DB_PASSWORD"] == _DOLLAR_PASSWORD
 
 
 @pytest.mark.parametrize("sidecar", ["missing", "partial"])

@@ -694,6 +694,40 @@ def test_masking_a_record_keeps_names_readable_and_masks_inside_secret_mappings(
     assert masked == record
 
 
+def test_a_reference_is_known_by_where_it_sits_not_by_holding_an_interpolation():
+    record = {
+        "services": {"pd": {"prefill": {"env": {"HF_TOKEN": "runtime:HF_TOKEN", "DB_PASSWORD": "lit:a${b}c"}}}},
+        "driver": {
+            "env": {"DB_PASSWORD": "lit:synthetic${DOLLARS}password", "JUDGE_API_KEY": "host:JUDGE_API_KEY"},
+            "benchmarks": {
+                "b": {
+                    "run": {
+                        "judge.api_key": "${oc.env:JUDGE_API_KEY}",
+                        "judge.other_api_key": "${judge.api_key}",
+                        "judge.default_api_key": "${oc.env:JUDGE_API_KEY,sk-default}",
+                        "judge.header_api_key": "Bearer ${oc.env:JUDGE_API_KEY}",
+                        "judge.prefixed_api_key": "host:not-a-reference-here",
+                    }
+                }
+            },
+        },
+    }
+
+    masked, secrets = mask_record_credentials(record)
+
+    assert masked["services"]["pd"]["prefill"]["env"] == {"HF_TOKEN": "runtime:HF_TOKEN", "DB_PASSWORD": "****"}
+    assert masked["driver"]["env"] == {"DB_PASSWORD": "****", "JUDGE_API_KEY": "host:JUDGE_API_KEY"}
+    assert masked["driver"]["benchmarks"]["b"]["run"] == {
+        "judge.api_key": "${oc.env:JUDGE_API_KEY}",
+        "judge.other_api_key": "${judge.api_key}",
+        "judge.default_api_key": "****",
+        "judge.header_api_key": "****",
+        "judge.prefixed_api_key": "****",
+    }
+    assert restore_record_credentials(masked, secrets) == []
+    assert masked == record
+
+
 @pytest.mark.parametrize(
     "private",
     [

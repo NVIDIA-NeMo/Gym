@@ -79,8 +79,10 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 # Owner-only, beside the resolved config: the credential values it shows masked, with their paths, so a resubmit
 # can restore them. Written only when the config holds such a value.
 RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
-# A value that names its source rather than holding a secret: an env reference or an interpolation.
+# In an `env` mapping the prefix names a value's source: `host:`/`runtime:` are references, `lit:` a literal.
 _REFERENCE_PREFIXES = ("host:", "runtime:")
+# Elsewhere only a whole value that is one `${...}` reference without a default is resolved later rather than held.
+_DEFERRED_REFERENCE = re.compile(r"\$\{[^${}\\,]+\}")
 
 
 # Mappings of the submit config keyed by names (of services, clusters, node pools, benchmarks, exporters and
@@ -96,11 +98,19 @@ _NAME_MAPS = (
 )
 
 
-def _is_name_map(path: tuple[object, ...]) -> bool:
+# The `env` mappings of the submit config: the driver's, each service's and each `vllm_pd` tier's.
+_ENV_MAPS = (("driver", "env"), ("services", None, "env"), ("services", None, None, "env"))
+
+
+def _matches(path: tuple[object, ...], patterns: tuple[tuple[object, ...], ...]) -> bool:
     return any(
         len(path) == len(pattern) and all(want is None or want == key for want, key in zip(pattern, path))
-        for pattern in _NAME_MAPS
+        for pattern in patterns
     )
+
+
+def _is_name_map(path: tuple[object, ...]) -> bool:
+    return _matches(path, _NAME_MAPS)
 
 
 def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: bool = False):
@@ -119,14 +129,14 @@ def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: 
         yield list(path), node
 
 
-def _is_literal_credential(value: object) -> bool:
-    """A value the record masks: a nonempty string that is not a `host:`/`runtime:` reference or an interpolation."""
-    return (
-        isinstance(value, str)
-        and value not in ("", MASKED_VALUE)
-        and not value.startswith(_REFERENCE_PREFIXES)
-        and "${" not in value
-    )
+def _is_literal_credential(path: list[object], value: object) -> bool:
+    """A value the record masks: a nonempty string that is not a reference by where it sits. In an `env` mapping
+    that is a `host:`/`runtime:` value; elsewhere a whole `${...}` reference without a default."""
+    if not isinstance(value, str) or value in ("", MASKED_VALUE):
+        return False
+    if _matches(tuple(path[:-1]), _ENV_MAPS):
+        return not value.startswith(_REFERENCE_PREFIXES)
+    return not _DEFERRED_REFERENCE.fullmatch(value)
 
 
 def _set_path(record: object, path: list[object], value: object) -> None:
@@ -140,10 +150,12 @@ def _set_path(record: object, path: list[object], value: object) -> None:
 def mask_record_credentials(record: object) -> tuple[object, list[dict[str, object]]]:
     """`record` with every literal credential value masked, and those values with their paths.
 
-    `host:`/`runtime:` references and `${...}` interpolations name where a value comes from, so they stay readable.
+    References name where a value comes from, so they stay readable (see `_is_literal_credential`).
     """
     secrets = [
-        {"path": path, "value": value} for path, value in _credential_leaves(record) if _is_literal_credential(value)
+        {"path": path, "value": value}
+        for path, value in _credential_leaves(record)
+        if _is_literal_credential(path, value)
     ]
     masked = copy.deepcopy(record)
     for secret in secrets:
@@ -168,7 +180,7 @@ def restore_record_credentials(record: object, secrets: object) -> list[list[obj
         if isinstance(entry, dict) and isinstance(entry.get("path"), list)
     }
     masked = masked_record_paths(record)
-    missing = [path for path in masked if not _is_literal_credential(supplied.get(tuple(path)))]
+    missing = [path for path in masked if not _is_literal_credential(path, supplied.get(tuple(path)))]
     if not missing:
         for path in masked:
             _set_path(record, path, supplied[tuple(path)])
