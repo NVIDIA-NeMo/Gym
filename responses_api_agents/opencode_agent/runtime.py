@@ -79,6 +79,8 @@ def opencode_major(version: str) -> int:
 
 RUNTIME_INSTALLER_SOURCE = Path(__file__).with_name("install_opencode_runtime.sh")
 RUNTIME_INSTALLER_FILE = RUNTIME_INSTALLER_SOURCE.name
+NATIVE_VIDEO_PLUGIN_SOURCE = Path(__file__).with_name("native_video.mjs")
+NATIVE_VIDEO_PLUGIN_FILE = NATIVE_VIDEO_PLUGIN_SOURCE.name
 TASK_ENVIRONMENT_PLUGIN_SOURCE = Path(__file__).with_name("task_environment.mjs")
 TASK_ENVIRONMENT_PLUGIN_FILE = TASK_ENVIRONMENT_PLUGIN_SOURCE.name
 ASSISTANT_MESSAGE_PLUGIN_SOURCE = Path(__file__).with_name("assistant_message_header.js")
