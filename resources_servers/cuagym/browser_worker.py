@@ -57,7 +57,6 @@ from resources_servers.cuagym.internals_guard import (
     VIEW_SOURCE_REASON,
     blocked_message,
     blocked_navigation,
-    computer_call_may_open_internals,
 )
 from resources_servers.cuagym.schemas import CuaGymResourcesServerConfig, WebArenaTaskRow, task_info_from_row
 from resources_servers.cuagym.session_sid import HubScope, hub_scope, sid_init_script
@@ -67,8 +66,7 @@ from resources_servers.cuagym.x11_typing import XKeymapTyper
 logger = logging.getLogger(__name__)
 _DISPLAY_LOCK = Path("/tmp/nemo-gym-webarena-xvfb.lock")
 _HUB_STATE_RESET_TIMEOUT_SECONDS = 10.0
-# Mock-internals sweep (only after a computer call that could open a blocked URL): time for a
-# navigation started by the call's last Enter to commit before the tabs are checked.
+# Allow a navigation started by the last action to commit before checking every visible tab.
 _SWEEP_SETTLE_SECONDS = 0.5
 # _tab_in_front: every frame counts its keydown events (capture phase, installed on first use).
 _KEYDOWN_COUNTER_JS = (
@@ -317,8 +315,8 @@ async def _page_block_reason(page: Any, scope: HubScope) -> str | None:
         return reason
     try:
         view_source = await asyncio.wait_for(page.evaluate(VIEW_SOURCE_DOCUMENT_JS), timeout=2.0)
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError("Cannot verify browser document before capture") from exc
     return VIEW_SOURCE_REASON if view_source else None
 
 
@@ -543,7 +541,6 @@ class CuaGymBrowserWorker:
         answer = None
         function_output = None
         tool_error = None
-        sweep_tabs = False
         before_pages = len(self.context.pages)
         try:
             arguments = validate_tool_arguments(
@@ -574,9 +571,6 @@ class CuaGymBrowserWorker:
                     height=self.config.viewport_height,
                     typer=self.typer,
                     normalize_keys=self.config.normalize_key_names,
-                )
-                sweep_tabs = self._internals_scope is not None and computer_call_may_open_internals(
-                    arguments, blocked_page_in_history=self._blocked_in_history
                 )
                 if len(self.context.pages) > before_pages:
                     self.page = self.context.pages[-1]
@@ -620,15 +614,15 @@ class CuaGymBrowserWorker:
         }
         if not done:
             time.sleep(self.config.post_action_screenshot_delay_seconds)
-            if sweep_tabs:
-                # Only after a computer call that could have opened a blocked URL (typed URL, Ctrl+U, ...):
-                # the check runs the event loop, which other steps leave idle until the screenshot.
+            if getattr(self, "_internals_scope", None) is not None:
+                # Navigation may commit in a later call, such as Enter after an earlier typed URL.
                 try:
                     blocked = self._leave_blocked_pages()
                 except Exception as exc:
                     logger.warning("Mock-internals check failed", exc_info=True)
-                    result["tool_error"] = f"mock-internals check failed: {type(exc).__name__}: {exc}"
-                    blocked = None
+                    # The session server retires a failed actor step. Returning a partial
+                    # non-terminal result would require it to build an unchecked observation.
+                    raise RuntimeError("Browser observation navigation check failed") from exc
                 if blocked is not None:
                     result["function_output"] = blocked
                     # Wait for the restored page to paint before capturing the observation screenshot.
@@ -846,6 +840,13 @@ class CuaGymBrowserWorker:
         self.page = pages[index]
 
     def _screenshot(self) -> bytes:
+        # Reset also captures screenshots; enforce the guard at the capture boundary itself.
+        self._leave_blocked_pages()
+        scope = getattr(self, "_internals_scope", None)
+        if scope is not None and self.context is not None:
+            for page in self.context.pages:
+                if self.loop.run_until_complete(_page_block_reason(page, scope)) is not None:
+                    raise RuntimeError("Refusing to capture a blocked browser document")
         image = ImageGrab.grab(xdisplay=self.display)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")

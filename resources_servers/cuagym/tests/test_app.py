@@ -578,3 +578,82 @@ def test_configured_keyboard_behavior_reaches_browser_worker(
         *(["Command", "Return"] if normalize_override is False else ["ctrl", "enter"])
     )
     worker.page.bring_to_front.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"actions": [{"action": "key_press", "keys": ["enter"]}]}, {"actions": [{"action": "wait", "duration": 0}]}],
+)
+def test_every_observation_checks_navigation_without_typed_url(arguments, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig(
+        host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py", post_action_screenshot_delay_seconds=0
+    )
+    worker.context = MagicMock(pages=[MagicMock(url="file:///etc/passwd")])
+    worker.page = worker.context.pages[0]
+    worker.task = MagicMock()
+    worker.pyautogui = MagicMock()
+    worker.typer = None
+    worker._internals_scope = object()
+    events = []
+    worker._leave_blocked_pages = MagicMock(side_effect=lambda: events.append("guard") or "blocked navigation")
+    worker._screenshot = MagicMock(side_effect=lambda: events.append("capture") or b"safe png")
+    worker.loop = asyncio.new_event_loop()
+
+    async def context(page) -> dict:
+        return {}
+
+    monkeypatch.setattr(cuagym_browser_worker, "tab_context", context)
+    try:
+        result = worker.step({"name": "computer", "call_id": "later-call", "arguments": arguments})
+    finally:
+        worker.loop.close()
+    assert events == ["guard", "capture"]
+    assert result["function_output"] == "blocked navigation"
+    assert result["screenshot"] == b"safe png"
+
+
+def test_navigation_check_failure_never_returns_an_observation(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig(
+        host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py", post_action_screenshot_delay_seconds=0
+    )
+    worker.context = MagicMock(pages=[MagicMock(url="http://example.test")])
+    worker.page = worker.context.pages[0]
+    worker.task = MagicMock()
+    worker.pyautogui = MagicMock()
+    worker.typer = None
+    worker._internals_scope = object()
+    worker._leave_blocked_pages = MagicMock(side_effect=RuntimeError("driver unavailable"))
+    worker._screenshot = MagicMock()
+    with pytest.raises(RuntimeError, match="navigation check failed"):
+        worker.step(
+            {
+                "name": "computer",
+                "call_id": "failed-guard",
+                "arguments": {"actions": [{"action": "key_press", "keys": ["enter"]}]},
+            }
+        )
+    worker._screenshot.assert_not_called()
+
+
+def test_capture_boundary_refuses_a_document_still_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.context = MagicMock(pages=[MagicMock(url="file:///etc/passwd")])
+    worker._internals_scope = object()
+    worker._leave_blocked_pages = MagicMock()
+    worker.loop = asyncio.new_event_loop()
+    blocked = AsyncMock(return_value="file URL")
+    monkeypatch.setattr(cuagym_browser_worker, "_page_block_reason", blocked)
+    capture = MagicMock()
+    monkeypatch.setattr(cuagym_browser_worker.ImageGrab, "grab", capture)
+    try:
+        with pytest.raises(RuntimeError, match="Refusing to capture"):
+            worker._screenshot()
+    finally:
+        worker.loop.close()
+    worker._leave_blocked_pages.assert_called_once_with()
+    capture.assert_not_called()
