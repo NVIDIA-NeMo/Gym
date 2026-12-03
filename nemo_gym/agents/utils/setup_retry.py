@@ -12,6 +12,7 @@ import asyncio
 import logging
 from time import monotonic
 
+from nemo_gym.core.failure_transport import observe_failure
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 
@@ -39,6 +40,10 @@ async def exec_idempotent(
     result a provider returns for a command that timed out (``error_type="timeout"``). The wait doubles after each
     failed attempt (2 s, then 4 s). The last error is also raised once ``attempts`` run out.
 
+    An error a retry replaces is recorded for the request being served (``observe_failure``), so a command that
+    succeeds on a later attempt still reports the failures before it; the error that ends the retries is raised
+    instead and is the caller's to report.
+
     Use only for commands that are safe to run twice, and at the same time: the error can arrive after the command
     started, so a retry may begin while the first attempt is still running in the sandbox.
     """
@@ -58,6 +63,7 @@ async def exec_idempotent(
             wait = delay_s * 2 ** (attempt - 1)
             if attempt == attempts or (deadline is not None and monotonic() + wait >= deadline):
                 raise
+            observe_failure(error)
             LOG.warning("%s failed (attempt %d/%d): %r; retrying", what, attempt, attempts, error)
             await asyncio.sleep(wait)
     if last_error is not None:

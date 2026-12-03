@@ -8,6 +8,9 @@ import pytest
 
 from nemo_gym.agents.utils import setup_retry
 from nemo_gym.agents.utils.setup_retry import exec_idempotent
+from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE
+from nemo_gym.core.failure_transport import RequestFailureLog
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 
 
@@ -72,6 +75,35 @@ async def test_the_last_error_is_raised_when_attempts_run_out() -> None:
     with pytest.raises(ConnectionError, match="c"):
         await exec_idempotent(sandbox, "true", what="Probe", delay_s=0)
     assert sandbox.exec.await_count == 3
+
+
+def provider_outage(reason: str) -> NgFailureEvent:
+    return NgFailureEvent(boundary="sandbox", failure_kind=PROVIDER_UNAVAILABLE, failure_reason=reason)
+
+
+async def test_a_failure_a_retry_replaces_is_recorded_for_the_request() -> None:
+    """A command that recovers still reports the provider failure before it, as an observation."""
+    outage = provider_outage("The sandbox could not be reached")
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = [outage, OK]
+    with RequestFailureLog.capture() as log:
+        assert await exec_idempotent(sandbox, "cat /task.json", what="Read", delay_s=0) is OK
+    assert list(log.report.events) == [outage.event_id]
+    assert log.report.events[outage.event_id].failure_kind == PROVIDER_UNAVAILABLE
+    # The request did not fail, so the report selects no failure of its own.
+    assert log.report.failure_id is None
+
+
+async def test_the_failure_that_ends_the_retries_is_raised_not_recorded() -> None:
+    """The last error is the caller's own failure to report; only the attempts before it are observations."""
+    first, second, last = (provider_outage(reason) for reason in ("a", "b", "c"))
+    sandbox = AsyncMock()
+    sandbox.exec.side_effect = [first, second, last]
+    with RequestFailureLog.capture() as log:
+        with pytest.raises(NgFailureEvent) as raised:
+            await exec_idempotent(sandbox, "true", what="Probe", delay_s=0)
+    assert raised.value is last
+    assert set(log.report.events) == {first.event_id, second.event_id}
 
 
 async def test_cancellation_is_never_retried() -> None:
