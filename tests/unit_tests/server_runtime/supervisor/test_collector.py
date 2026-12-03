@@ -22,9 +22,10 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-from urllib.request import Request, urlopen
+from urllib.request import Request, getproxies_environment, proxy_bypass_environment, urlopen
 
 import pytest
+import requests
 import yaml
 from omegaconf import OmegaConf
 
@@ -36,6 +37,7 @@ from nemo_gym.server_runtime.supervisor.collector import (
     LocalCollector,
     collector_instance,
     collector_run_dir,
+    interrupts_held,
     point_exporters_at_collector,
     start_local_collector,
 )
@@ -330,6 +332,40 @@ class TestLocalCollector:
         assert _metrics(collector) == [{"a": 1}]
         assert (collector.run_dir / "metrics.jsonl.truncated").read_text() == '{"unfinished\n'
 
+    @pytest.mark.parametrize("when", ["mid_write", "before_unlink"])
+    def test_an_interrupt_while_a_file_is_appended_neither_splits_nor_repeats_it(
+        self, config, tmp_path, monkeypatch, when
+    ):
+        collector = _collector(config, tmp_path)
+        source = collector._scratch / "0001" / "metrics.jsonl"
+        source.parent.mkdir()
+        source.write_text('{"a": 1}\n{"b": 2}\n')
+        copy_prefix = collector_module._copy_prefix
+
+        def interrupted_copy(source, destination, length):
+            if when == "mid_write":
+                destination.write(b'{"a": 1}\n{"b"')
+                os.kill(os.getpid(), signal.SIGTERM)
+                destination.write(b": 2}\n")
+            else:
+                copy_prefix(source, destination, length)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt  # as the commands' SIGTERM handlers do
+
+        monkeypatch.setattr(collector_module, "_copy_prefix", interrupted_copy)
+        previous = signal.signal(signal.SIGTERM, interrupt)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                collector._collect()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        monkeypatch.undo()
+        # As the stop retried by the supervisor's shutdown does.
+        assert collector._collect() is True
+        assert _metrics(collector) == [{"a": 1}, {"b": 2}]
+
     def test_stops_restarting_after_max_restarts(self, config, tmp_path, capsys):
         collector = _collector(config.model_copy(update={"max_restarts": 0}), tmp_path)
         collector.start()
@@ -464,6 +500,51 @@ class TestPointExportersAtCollector:
         # Its own destination, with the TLS setting it inherits.
         assert "OTEL_EXPORTER_OTLP_LOGS_INSECURE" not in os.environ
 
+    def test_an_endpoint_set_to_the_collectors_grpc_port_is_plaintext_too(self, config, monkeypatch):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.example.com:4317")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_INSECURE", "false")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", f"http://127.0.0.1:{config.otlp_grpc_port}")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", f"http://localhost:{config.otlp_grpc_port}")
+        point_exporters_at_collector(config)
+        assert os.environ["OTEL_EXPORTER_OTLP_TRACES_INSECURE"] == "true"
+        assert os.environ["OTEL_EXPORTER_OTLP_METRICS_INSECURE"] == "true"
+        # An external TLS endpoint keeps the setting it inherits.
+        assert "OTEL_EXPORTER_OTLP_LOGS_INSECURE" not in os.environ
+        assert os.environ["OTEL_EXPORTER_OTLP_INSECURE"] == "false"
+
+    def test_a_bare_host_and_port_of_the_collector_is_plaintext_too(self, config, monkeypatch, capsys):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", f"127.0.0.1:{config.otlp_grpc_port}")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_INSECURE", "false")
+        point_exporters_at_collector(config)
+        for signal_name in ("TRACES", "METRICS", "LOGS"):
+            assert os.environ[f"OTEL_EXPORTER_OTLP_{signal_name}_INSECURE"] == "true"
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("endpoint", ["127.0.0.1:{port}", "//127.0.0.1:{port}", "localhost:{port}"])
+    def test_an_http_endpoint_without_a_scheme_is_named(self, config, monkeypatch, capsys, endpoint):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", endpoint.format(port=config.otlp_http_port))
+        point_exporters_at_collector(config)
+        assert capsys.readouterr().out == (
+            "WARNING: Gym exports its metrics over HTTP to an endpoint without an http:// or https:// scheme, "
+            "which the HTTP exporter rejects.\n"
+        )
+
+    def test_tls_to_the_collector_is_named(self, config, monkeypatch, capsys):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", f"https://127.0.0.1:{config.otlp_grpc_port}")
+        point_exporters_at_collector(config)
+        out = capsys.readouterr().out
+        assert (
+            f"Gym exports its traces to https://127.0.0.1:{config.otlp_grpc_port}, the collector's port, over TLS"
+            in out
+        )
+        assert "metrics" not in out
+        # The SDK uses TLS for https:// whatever INSECURE says.
+        assert "OTEL_EXPORTER_OTLP_TRACES_INSECURE" not in os.environ
+
     def test_a_signal_on_the_other_transport_gets_its_own_endpoint(self, config, monkeypatch, capsys):
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json")
@@ -505,12 +586,18 @@ class TestPointExportersAtCollector:
         assert os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://otlp.example.com"
         assert "so they do not reach it" in capsys.readouterr().out
 
-    def test_a_signal_sent_elsewhere_is_named(self, config, monkeypatch, capsys):
-        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://otlp.example.com/v1/traces")
+    def test_a_signal_sent_elsewhere_is_named_and_keeps_its_protocol(self, config, monkeypatch, capsys):
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://remote.example.com:4317")
         point_exporters_at_collector(config)
         out = capsys.readouterr().out
-        assert "Gym exports its traces to https://otlp.example.com/v1/traces over http/protobuf" in out
+        assert "Gym exports its traces to http://remote.example.com:4317 over grpc" in out
         assert "metrics" not in out
+        assert self._endpoints() == {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{config.otlp_http_port}",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://remote.example.com:4317",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "grpc",
+        }
 
     def test_the_console_exporter_is_left_alone_with_a_warning(self, config, monkeypatch, capsys):
         monkeypatch.setenv("NEMO_LENS_EXPORTER", "console")
@@ -523,13 +610,76 @@ class TestPointExportersAtCollector:
         monkeypatch.setenv("NO_PROXY", "internal.example.com")
         point_exporters_at_collector(config)
         assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "internal.example.com,127.0.0.1,localhost"
-        assert "no_grpc_proxy" not in os.environ
+        # gRPC never read NO_PROXY, so it still sends internal.example.com through the proxy.
+        assert os.environ["no_grpc_proxy"] == "127.0.0.1,localhost"
+
+    def test_each_bypass_list_keeps_its_own_entries(self, config, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+        monkeypatch.setenv("NO_PROXY", "otlp.example.com")
+        assert not proxy_bypass_environment("otlp.example.com", getproxies_environment())
+        point_exporters_at_collector(config)
+        assert os.environ["no_proxy"] == "127.0.0.1,localhost"
+        assert os.environ["NO_PROXY"] == "otlp.example.com,127.0.0.1,localhost"
+        assert os.environ["no_grpc_proxy"] == "127.0.0.1,localhost"
+        # Python's clients still send the remote endpoint through the proxy.
+        assert not proxy_bypass_environment("otlp.example.com", getproxies_environment())
 
     def test_loopback_bypasses_a_grpc_proxy_whose_own_bypass_list_is_set(self, config, monkeypatch):
         monkeypatch.setenv("grpc_proxy", "http://proxy.example.com:3128")
         monkeypatch.setenv("no_grpc_proxy", "internal.example.com")
         point_exporters_at_collector(config)
         assert os.environ["no_grpc_proxy"] == "internal.example.com,127.0.0.1,localhost"
+
+    @pytest.mark.parametrize("value", ["", "  "])
+    def test_loopback_bypasses_a_grpc_proxy_whose_own_bypass_list_is_empty(self, config, monkeypatch, value):
+        monkeypatch.setenv("grpc_proxy", "http://proxy.example.com:3128")
+        monkeypatch.setenv("no_grpc_proxy", value)
+        point_exporters_at_collector(config)
+        assert os.environ["no_grpc_proxy"] == "127.0.0.1,localhost"
+
+    def test_an_empty_uppercase_bypass_list_takes_the_lowercase_one_as_go_does(self, config, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "")
+        monkeypatch.setenv("no_proxy", "internal.example.com")
+        point_exporters_at_collector(config)
+        assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "internal.example.com,127.0.0.1,localhost"
+
+    def test_a_bypass_everything_list_is_kept_as_it_is(self, config, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "*")
+        point_exporters_at_collector(config)
+        assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "*"
+        assert proxy_bypass_environment("otlp.example.com", getproxies_environment())
+        assert requests.utils.should_bypass_proxies("https://otlp.example.com", None)
+
+    def test_a_bypass_everything_list_of_grpcs_own_still_gets_loopback(self, config, monkeypatch):
+        monkeypatch.setenv("grpc_proxy", "http://proxy.example.com:3128")
+        monkeypatch.setenv("no_grpc_proxy", "*")
+        point_exporters_at_collector(config)
+        # gRPC does not take `*` for every host.
+        assert os.environ["no_grpc_proxy"] == "*,127.0.0.1,localhost"
+
+    def test_a_bypass_list_keeps_its_text(self, config, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "internal.example.com,\t10.0.0.0/8,localhost")
+        point_exporters_at_collector(config)
+        assert os.environ["NO_PROXY"] == "internal.example.com,\t10.0.0.0/8,localhost,127.0.0.1"
+        assert not requests.utils.should_bypass_proxies("https://10.1.2.3", None)
+
+    def test_a_wildcard_among_other_entries_still_gets_loopback(self, config, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "internal.example.com,*")
+        point_exporters_at_collector(config)
+        assert os.environ["NO_PROXY"] == "internal.example.com,*,127.0.0.1,localhost"
+        assert requests.utils.should_bypass_proxies(f"http://127.0.0.1:{config.otlp_http_port}", None)
+        assert not requests.utils.should_bypass_proxies("https://otlp.example.com", None)
+
+    def test_grpc_gets_loopback_when_only_the_uppercase_bypass_list_has_it(self, config, monkeypatch):
+        monkeypatch.setenv("grpc_proxy", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        point_exporters_at_collector(config)
+        assert os.environ["no_proxy"] == os.environ["no_grpc_proxy"] == "127.0.0.1,localhost"
 
     def test_blank_settings_are_unset_before_anything_reads_them(self, config, monkeypatch):
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", " ")
@@ -729,19 +879,58 @@ def test_with_the_real_collector_two_runs_on_one_host_each_start_their_own(confi
 
 # Run in a child that inherits the environment the collector's start wrote, as a server does.
 _SDK_EXPORT = r"""
-import sys
+import os
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-if sys.argv[1] == "grpc":
+
+def grpc(signal):
+    # As nemo-lens picks each signal's exporter: its own protocol, else the general one, else gRPC.
+    protocol = os.environ.get(f"OTEL_EXPORTER_OTLP_{signal}_PROTOCOL") or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+    return (protocol or "grpc").strip().lower() not in ("http/protobuf", "http/json")
+
+
+if grpc("METRICS"):
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 else:
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+if grpc("TRACES"):
+    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+else:
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-provider = MeterProvider(metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())])
-provider.get_meter("probe").create_counter("sdk_probe").add(1)
-provider.shutdown()
+meters = MeterProvider(metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())])
+meters.get_meter("probe").create_counter("sdk_probe").add(1)
+meters.shutdown()
+tracers = TracerProvider()
+tracers.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+tracers.get_tracer("probe").start_span("sdk_probe_span").end()
+tracers.shutdown()
 """
+
+
+def _exported_metric_names(collector):
+    return [
+        metric["name"]
+        for record in _metrics(collector)
+        for resource in record["resourceMetrics"]
+        for scope in resource["scopeMetrics"]
+        for metric in scope["metrics"]
+    ]
+
+
+def _exported_span_names(collector):
+    path = collector.run_dir / "traces.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [
+        span["name"]
+        for record in records
+        for resource in record["resourceSpans"]
+        for scope in resource["scopeSpans"]
+        for span in scope["spans"]
+    ]
 
 
 @pytest.mark.skipif(shutil.which("otelcol-contrib") is None, reason="otelcol-contrib is not on PATH")
@@ -753,17 +942,68 @@ def test_with_the_real_collector_the_sdks_exporter_reaches_it(config, monkeypatc
     config = config.model_copy(update={"binary": "otelcol-contrib", "health_check_timeout_seconds": 30})
     collector = start_local_collector(TelemetryConfig(enabled=True, collector=config), "run-1", {})
     try:
-        subprocess.run([sys.executable, "-c", _SDK_EXPORT, protocol], check=True, timeout=60)
+        subprocess.run([sys.executable, "-c", _SDK_EXPORT], check=True, timeout=60)
     finally:
         collector.stop()
-    names = [
-        metric["name"]
-        for record in _metrics(collector)
-        for resource in record["resourceMetrics"]
-        for scope in resource["scopeMetrics"]
-        for metric in scope["metrics"]
-    ]
-    assert "sdk_probe" in names
+    assert "sdk_probe" in _exported_metric_names(collector)
+    assert "sdk_probe_span" in _exported_span_names(collector)
+
+
+# Nothing listens on port 9, so an export sent through the proxy is lost.
+_DEAD_PROXY = "http://127.0.0.1:9"
+
+
+@pytest.mark.skipif(shutil.which("otelcol-contrib") is None, reason="otelcol-contrib is not on PATH")
+@pytest.mark.parametrize(
+    "environment",
+    [
+        lambda config: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{config.otlp_grpc_port}",
+            "OTEL_EXPORTER_OTLP_INSECURE": "false",
+        },
+        lambda config: {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": f"127.0.0.1:{config.otlp_grpc_port}",
+            "OTEL_EXPORTER_OTLP_INSECURE": "false",
+        },
+        lambda config: {"grpc_proxy": _DEAD_PROXY, "NO_PROXY": "127.0.0.1,localhost"},
+        lambda config: {"grpc_proxy": _DEAD_PROXY, "no_grpc_proxy": " "},
+        lambda config: {"grpc_proxy": _DEAD_PROXY, "no_grpc_proxy": "*"},
+    ],
+    ids=[
+        "own_endpoint_inherited_tls",
+        "own_bare_endpoint_inherited_tls",
+        "uppercase_no_proxy_only",
+        "blank_no_grpc_proxy",
+        "wildcard_no_grpc_proxy",
+    ],
+)
+def test_with_the_real_collector_the_sdks_grpc_exporter_reaches_it_as_set(config, monkeypatch, environment):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+    for name, value in environment(config).items():
+        monkeypatch.setenv(name, value)
+    config = config.model_copy(update={"binary": "otelcol-contrib", "health_check_timeout_seconds": 30})
+    collector = start_local_collector(TelemetryConfig(enabled=True, collector=config), "run-1", {})
+    try:
+        subprocess.run([sys.executable, "-c", _SDK_EXPORT], check=True, timeout=60)
+    finally:
+        collector.stop()
+    assert "sdk_probe" in _exported_metric_names(collector)
+    assert "sdk_probe_span" in _exported_span_names(collector)
+
+
+@pytest.mark.skipif(shutil.which("otelcol-contrib") is None, reason="otelcol-contrib is not on PATH")
+def test_with_the_real_collector_a_signal_with_its_own_endpoint_keeps_its_protocol(config, monkeypatch):
+    config = config.model_copy(update={"binary": "otelcol-contrib", "health_check_timeout_seconds": 30})
+    # No protocol anywhere: the SDK, and nemo-lens, send these metrics over gRPC.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", f"http://127.0.0.1:{config.otlp_grpc_port}")
+    collector = start_local_collector(TelemetryConfig(enabled=True, collector=config), "run-1", {})
+    try:
+        subprocess.run([sys.executable, "-c", _SDK_EXPORT], check=True, timeout=60)
+    finally:
+        collector.stop()
+    assert "sdk_probe" in _exported_metric_names(collector)
+    # The traces take Gym's default, HTTP.
+    assert "sdk_probe_span" in _exported_span_names(collector)
 
 
 def test_an_interrupt_while_the_collector_is_spawned_still_stops_it(config, tmp_path, monkeypatch):
@@ -829,6 +1069,119 @@ def test_an_interrupt_while_the_servers_are_awaited_still_stops_the_collector():
         supervisor.shutdown()
     collector.stop.assert_called_once()
     assert supervisor._collector is None
+
+
+def test_an_interrupt_while_the_collectors_files_are_kept_still_keeps_them_all(config, tmp_path, monkeypatch):
+    collector = _collector(config, tmp_path)
+    for name in ("metrics", "traces"):
+        source = collector._scratch / "0001" / f"{name}.jsonl"
+        source.parent.mkdir(exist_ok=True)
+        source.write_text(f'{{"{name}": 1}}\n')
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+    collector._environment = {"OTEL_EXPORTER_OTLP_ENDPOINT": (None, "http://127.0.0.1:4318")}
+    copy_prefix = collector_module._copy_prefix
+
+    def interrupted_copy(source, destination, length):
+        copy_prefix(source, destination, length)
+        if destination.name.endswith("/metrics.jsonl"):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt  # as the commands' SIGTERM handlers do
+
+    monkeypatch.setattr(collector_module, "_copy_prefix", interrupted_copy)
+    supervisor = server_supervisor.ServerSupervisor()
+    supervisor._processes = {}
+    supervisor._head_server = None
+    supervisor._collector = collector
+    supervisor._server_shutdown_timeout_seconds = 0.1
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            supervisor.shutdown()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert _metrics(collector) == [{"metrics": 1}]
+    assert (collector.run_dir / "traces.jsonl").read_text() == '{"traces": 1}\n'
+    assert not collector._scratch.exists()
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in os.environ
+    assert supervisor._collector is None
+
+
+def test_a_sigterm_while_interrupts_are_being_held_still_puts_both_handlers_back(monkeypatch):
+    install = signal.signal
+
+    def install_then_sigterm(signum, handler):
+        previous = install(signum, handler)
+        if signum == signal.SIGINT:
+            # Before SIGTERM's own handler is replaced.
+            os.kill(os.getpid(), signal.SIGTERM)
+        return previous
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt  # as the commands' SIGTERM handlers do
+
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    previous_sigterm = install(signal.SIGTERM, interrupt)
+    monkeypatch.setattr(collector_module.signal, "signal", install_then_sigterm)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with interrupts_held():
+                pass
+    finally:
+        monkeypatch.undo()
+        handlers = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, previous_sigterm)
+    assert handlers == (previous_sigint, interrupt)
+
+
+def test_a_sigint_while_the_handlers_are_put_back_leaves_both_put_back(monkeypatch):
+    install = signal.signal
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    def install_then_sigint(signum, handler):
+        previous = install(signum, handler)
+        if handler is interrupt:
+            # Just after an original handler is put back.
+            os.kill(os.getpid(), signal.SIGINT)
+        return previous
+
+    previous_sigint, previous_sigterm = install(signal.SIGINT, interrupt), install(signal.SIGTERM, interrupt)
+    monkeypatch.setattr(collector_module.signal, "signal", install_then_sigint)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with interrupts_held():
+                pass
+    finally:
+        monkeypatch.undo()
+        handlers = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        install(signal.SIGINT, previous_sigint)
+        install(signal.SIGTERM, previous_sigterm)
+    assert handlers == (interrupt, interrupt)
+
+
+def test_with_both_interrupts_held_sigterm_is_delivered_first():
+    delivered = []
+
+    def handler(signum, frame):
+        delivered.append(signum)
+        raise KeyboardInterrupt
+
+    previous_sigint, previous_sigterm = signal.signal(signal.SIGINT, handler), signal.signal(signal.SIGTERM, handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with interrupts_held():
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(os.getpid(), signal.SIGTERM)
+        handlers = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
+        signal.signal(signal.SIGTERM, previous_sigterm)
+    # So a command's SIGTERM handler records the termination.
+    assert delivered == [signal.SIGTERM]
+    assert handlers == (handler, handler)
 
 
 def test_an_interrupt_while_a_server_is_spawned_leaves_it_to_be_stopped(monkeypatch, tmp_path):

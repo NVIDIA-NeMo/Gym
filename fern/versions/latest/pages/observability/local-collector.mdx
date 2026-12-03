@@ -60,7 +60,8 @@ Once the collector is healthy, the process that started it points its own teleme
 unless an OTLP endpoint is already set by `telemetry.otlp_endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT`:
 
 - With no protocol set, it sets `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and
-  `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (`otlp_http_port`).
+  `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (`otlp_http_port`). A signal that already has its own
+  endpoint but no protocol of its own keeps gRPC, the protocol it used before: Gym sets it for that signal.
 - With `telemetry.otlp_protocol: grpc` (or the variable, in any case), it uses the gRPC port, `otlp_grpc_port`.
 - A signal whose own protocol (`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `..._METRICS_...`, `..._LOGS_...`) needs the
   other port gets its own endpoint, for example `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` on the gRPC port.
@@ -70,10 +71,19 @@ unless an OTLP endpoint is already set by `telemetry.otlp_endpoint` or `OTEL_EXP
 - An endpoint or protocol variable that holds only spaces is unset first, so every SDK reads it as unset, and it
   does not hide `telemetry.otlp_endpoint` or `telemetry.otlp_protocol`.
 - If `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` or `GRPC_PROXY` is set, `127.0.0.1` and `localhost` are added to
-  `NO_PROXY` (and `no_proxy`), and to `no_grpc_proxy` when it is set, since gRPC then reads it instead, so exports
-  to the collector go to it directly. Its health check never uses a proxy.
-- A signal it sends to the collector's gRPC port gets `OTEL_EXPORTER_OTLP_<SIGNAL>_INSECURE=true`: the collector
-  listens without TLS, and an inherited `OTEL_EXPORTER_OTLP_INSECURE=false` would otherwise ask for it.
+  `no_proxy`, `NO_PROXY` and `no_grpc_proxy`, so exports to the collector go to it directly. Each gets them added to
+  what its readers used before, and nothing else, so no other host's route changes: Python's clients read
+  `no_proxy` when it is set, even to nothing, else `NO_PROXY`; Go reads the first of `NO_PROXY` and `no_proxy` that
+  is not empty; gRPC reads `no_grpc_proxy` when it is set, even to nothing, else `no_proxy`. A `no_proxy` or
+  `NO_PROXY` that is `*`, every host to Python and Go, is left as it is; gRPC does not read `*` that way, so its list
+  still gets loopback. One route can still change: with `no_proxy` set to nothing, Requests matches addresses against
+  `NO_PROXY` and the standard library does not, and Gym follows the standard library. The collector's health check
+  never uses a proxy.
+- A signal that goes to the collector's gRPC port, by Gym's endpoint or one already set (a bare `host:port`
+  included), gets `OTEL_EXPORTER_OTLP_<SIGNAL>_INSECURE=true`: the collector listens without TLS, and an inherited
+  `OTEL_EXPORTER_OTLP_INSECURE=false` would otherwise ask for it. Other endpoints keep their TLS settings. An
+  `https://` endpoint on the collector's port always means TLS, so Gym warns that those signals do not reach it.
+  Only the gRPC exporter takes a bare `host:port`; Gym warns about one set for a signal sent over HTTP.
 
 When the collector stops, Gym puts back what it changed in these variables, unless they were set again since;
 in Python, a later `serve_benchmark()` or telemetry setup in the same process does not find a stopped collector's
@@ -105,7 +115,9 @@ to the rendered configuration.
    stay in the temporary directory and the log names it. A SIGTERM to `gym env start`, a serving `gym eval run`
    or `gym eval reverify`, even while it is still starting its servers, shuts down what it started, the collector
    included, and exits 143. A server that uses Ray does not change that: Gym keeps its own SIGTERM handler across
-   Ray's initialization. One that arrives while Gym waits for the servers to exit still stops the collector.
+   Ray's initialization. One that arrives while Gym shuts down, or during a serving `gym eval run`'s health
+   report, still stops the collector and keeps all its files, and the command still exits 143; one that arrives
+   while a collector's file is appended to the run's waits until that file is whole and removed.
 
 A dry run starts no collector. A `gym eval run --no-serve` starts no servers and so no collector: its driver
 exports wherever its telemetry settings say, for example to the collector of the `gym env start` it talks to.

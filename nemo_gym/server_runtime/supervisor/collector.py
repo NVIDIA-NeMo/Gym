@@ -213,46 +213,71 @@ def _drop_blank_otlp_settings() -> None:
 
 @contextlib.contextmanager
 def interrupts_held() -> Iterator[None]:
-    """Deliver a SIGINT or SIGTERM that arrives inside the block when it ends, so a child started in it has been
-    recorded, to be stopped, before the interrupt unwinds. Python runs signal handlers in the main thread only."""
+    """Deliver a SIGINT or SIGTERM that arrives inside the block when it ends, so the interrupt does not unwind
+    through it half done: a child started in it has been recorded, to be stopped, and a file published in it is
+    whole. Python runs signal handlers in the main thread only."""
     previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
     if threading.current_thread() is not threading.main_thread() or None in previous.values():
         yield
         return
-    pending: list[int] = []
-    for signum in previous:
-        signal.signal(signum, lambda signum, frame: pending.append(signum))
+    pending: set[int] = set()
     try:
+        # Inside the try: a signal handled by an original handler between the two still restores both.
+        for signum in previous:
+            signal.signal(signum, lambda signum, frame: pending.add(signum))
         yield
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-        for signum in pending:
-            signal.raise_signal(signum)
+        # SIGTERM is put back and delivered while SIGINT is still held, so a command's handler records the
+        # termination before a SIGINT can unwind past it; SIGINT is put back whatever that handler raises.
+        try:
+            signal.signal(signal.SIGTERM, previous[signal.SIGTERM])
+            if signal.SIGTERM in pending:
+                signal.raise_signal(signal.SIGTERM)
+        finally:
+            signal.signal(signal.SIGINT, previous[signal.SIGINT])
+        if signal.SIGINT in pending:
+            signal.raise_signal(signal.SIGINT)
+
+
+def _has_http_scheme(endpoint: str) -> bool:
+    try:
+        return urlsplit(endpoint).scheme in ("http", "https")
+    except ValueError:
+        return True  # named as not a URL instead
 
 
 def _is_collector(endpoint: str, config: CollectorConfig, protocol: str) -> bool:
     try:
-        parts = urlsplit(endpoint)
+        # The gRPC exporter also takes a bare `host:port`.
+        parts = urlsplit(endpoint if "//" in endpoint or _transport(protocol) == "http" else f"//{endpoint}")
         return parts.hostname in _LOOPBACK_HOSTS and parts.port == _collector_port(config, protocol)
     except ValueError:
         return False
 
 
+def _with_loopback(value: str, every_host: bool = True) -> str:
+    """`value` as written, with loopback added; kept as it is when it is `*` and its readers take that as every host."""
+    if every_host and value == "*":
+        return value
+    entries = {entry.strip() for entry in value.split(",")}
+    return ",".join([value] * bool(value.strip()) + [host for host in _LOOPBACK_HOSTS if host not in entries])
+
+
 def _bypass_proxies_for_loopback() -> None:
-    """Keep exporters to the collector off any proxy the environment names; both spellings of NO_PROXY get it."""
+    """Keep exporters to the collector off any proxy the environment names, and every other route as it was.
+
+    Each bypass list gets loopback added to the entries its readers used before: Python's clients read `no_proxy`
+    when it is set, even to nothing, else `NO_PROXY`; Go reads the first of `NO_PROXY` and `no_proxy` that is not
+    empty; gRPC reads `no_grpc_proxy` when it is set, even to nothing, else `no_proxy`, never `NO_PROXY`. Python and
+    Go take a list that is `*` for every host, so it is kept; gRPC does not. One route can still change: Requests,
+    unlike the standard library, matches addresses against `NO_PROXY` when `no_proxy` is set to nothing.
+    """
     if not any(_env(name) or _env(name.lower()) for name in _PROXY_ENVS):
         return
-    entries: list[str] = []
-    for name in ("no_proxy", "NO_PROXY"):
-        entries += [entry.strip() for entry in os.environ.get(name, "").split(",") if entry.strip()]
-    merged = list(dict.fromkeys(entries + list(_LOOPBACK_HOSTS)))
-    if merged != entries:
-        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(merged)
-    # gRPC reads `no_grpc_proxy` instead of `no_proxy` when it is set.
-    grpc_entries = [entry.strip() for entry in _env("no_grpc_proxy").split(",") if entry.strip()]
-    if grpc_entries:
-        os.environ["no_grpc_proxy"] = ",".join(dict.fromkeys(grpc_entries + list(_LOOPBACK_HOSTS)))
+    lower, upper, grpc = (os.environ.get(name) for name in ("no_proxy", "NO_PROXY", "no_grpc_proxy"))
+    os.environ["no_proxy"] = _with_loopback(lower if lower is not None else upper or "")
+    os.environ["NO_PROXY"] = _with_loopback(upper or lower or "")
+    os.environ["no_grpc_proxy"] = _with_loopback(grpc if grpc is not None else lower or "", every_host=False)
 
 
 def point_exporters_at_collector(config: CollectorConfig) -> None:
@@ -277,31 +302,51 @@ def point_exporters_at_collector(config: CollectorConfig) -> None:
     general_protocol = _protocol(_env(f"{_OTLP_ENV}_PROTOCOL"))
     supplied = not general_endpoint
     if supplied:
-        general_protocol = general_protocol or "http/protobuf"
+        if not general_protocol:
+            general_protocol = "http/protobuf"
+            # A signal sent to its own endpoint without its own protocol keeps the one it had before.
+            for signal in ("TRACES", "METRICS", "LOGS"):
+                if _env(f"{_OTLP_ENV}_{signal}_ENDPOINT") and not _env(f"{_OTLP_ENV}_{signal}_PROTOCOL"):
+                    os.environ[f"{_OTLP_ENV}_{signal}_PROTOCOL"] = _SDK_DEFAULT_PROTOCOL
         general_endpoint = _collector_endpoint(config, general_protocol)
         os.environ[f"{_OTLP_ENV}_PROTOCOL"] = general_protocol
         os.environ[f"{_OTLP_ENV}_ENDPOINT"] = general_endpoint
     elsewhere: dict[tuple[str, str], list[str]] = {}
+    over_tls: dict[str, list[str]] = {}
+    without_scheme: list[str] = []
     for signal in ("traces", "metrics", "logs"):
         endpoint_env = f"{_OTLP_ENV}_{signal.upper()}_ENDPOINT"
         protocol = (
             _protocol(_env(f"{_OTLP_ENV}_{signal.upper()}_PROTOCOL")) or general_protocol or _SDK_DEFAULT_PROTOCOL
         )
         endpoint = _env(endpoint_env)
-        if not endpoint and supplied and _transport(protocol) == "grpc":
+        if not endpoint and supplied and _transport(protocol) != _transport(general_protocol):
+            endpoint = os.environ[endpoint_env] = _collector_endpoint(config, protocol, signal)
+        endpoint = endpoint or general_endpoint
+        if _transport(protocol) == "http" and not _has_http_scheme(endpoint):
+            without_scheme.append(signal)
+        elif not _is_collector(endpoint, config, protocol):
+            elsewhere.setdefault((endpoint, protocol), []).append(signal)
+        elif urlsplit(endpoint).scheme == "https":
+            over_tls.setdefault(endpoint, []).append(signal)
+        elif _transport(protocol) == "grpc":
             # The collector's receiver is plaintext; an inherited OTEL_EXPORTER_OTLP_INSECURE=false would mean TLS.
             os.environ[f"{_OTLP_ENV}_{signal.upper()}_INSECURE"] = "true"
-        if not endpoint and supplied and _transport(protocol) != _transport(general_protocol):
-            os.environ[endpoint_env] = _collector_endpoint(config, protocol, signal)
-            continue
-        endpoint = endpoint or general_endpoint
-        if not _is_collector(endpoint, config, protocol):
-            elsewhere.setdefault((endpoint, protocol), []).append(signal)
     for (endpoint, protocol), signals in elsewhere.items():
         print(
             f"WARNING: Gym exports its {', '.join(signals)} to {_shown(endpoint)} over {protocol}, which is not the "
             f"collector's {_transport(protocol)} port ({_collector_port(config, protocol)}), so they do not reach it. "
             "The collector still scrapes its targets."
+        )
+    for endpoint, signals in over_tls.items():
+        print(
+            f"WARNING: Gym exports its {', '.join(signals)} to {_shown(endpoint)}, the collector's port, over TLS, "
+            "but the collector listens without TLS, so they do not reach it. Use http:// instead."
+        )
+    if without_scheme:
+        print(
+            f"WARNING: Gym exports its {', '.join(without_scheme)} over HTTP to an endpoint without an http:// or "
+            "https:// scheme, which the HTTP exporter rejects."
         )
 
 
@@ -543,28 +588,30 @@ class LocalCollector:
         truncated_path = self.run_dir / f"{name}{TRUNCATED_SUFFIX}"
         # Undone on failure, so appending the same file again later neither repeats nor splits a record.
         sizes = {path: path.stat().st_size if path.exists() else None for path in (destination_path, truncated_path)}
-        try:
-            with open(source_path, "rb") as source:
-                size = os.fstat(source.fileno()).st_size
-                # A killed collector can leave its last record unfinished. It is kept apart, so every line of the
-                # run's file is a whole record.
-                complete = _end_of_last_line(source, size)
-                # Unbuffered, so a failed write is not written again by a flush on close.
-                with open(destination_path, "ab", buffering=0) as destination:
-                    _copy_prefix(source, destination, complete)
-                if complete < size:
-                    source.seek(complete)
-                    with open(truncated_path, "ab", buffering=0) as destination:
-                        _write_all(destination, source.read() + b"\n")
-            source_path.unlink()
-        except OSError:
-            _roll_back(sizes)
-            raise
-        if complete < size:
-            print(
-                f"WARNING: A collector that exited left an unfinished {name} record ({size - complete} bytes); "
-                f"it is in {truncated_path}, not in {name}.jsonl."
-            )
+        # An interrupt would skip the rollback, and the stop retried on the way out would append the source again.
+        with interrupts_held():
+            try:
+                with open(source_path, "rb") as source:
+                    size = os.fstat(source.fileno()).st_size
+                    # A killed collector can leave its last record unfinished. It is kept apart, so every line of the
+                    # run's file is a whole record.
+                    complete = _end_of_last_line(source, size)
+                    # Unbuffered, so a failed write is not written again by a flush on close.
+                    with open(destination_path, "ab", buffering=0) as destination:
+                        _copy_prefix(source, destination, complete)
+                    if complete < size:
+                        source.seek(complete)
+                        with open(truncated_path, "ab", buffering=0) as destination:
+                            _write_all(destination, source.read() + b"\n")
+                source_path.unlink()
+            except OSError:
+                _roll_back(sizes)
+                raise
+            if complete < size:
+                print(
+                    f"WARNING: A collector that exited left an unfinished {name} record ({size - complete} bytes); "
+                    f"it is in {truncated_path}, not in {name}.jsonl."
+                )
 
     def stop(self) -> None:
         """Ask the collector to flush and exit, and keep its files. Starts no other collector afterwards."""

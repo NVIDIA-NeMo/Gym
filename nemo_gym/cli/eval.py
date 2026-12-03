@@ -488,27 +488,32 @@ def e2e_rollout_collection():  # pragma: no cover
         mark_run_failed()
         raise
     finally:
-        # Before the server shutdown, so a run Slurm stops writes its summary within KillWait.
-        # A failed or interrupted run reports health too, so its failed and missing rollouts are counted.
+        # A SIGTERM during the health report or the shutdown still exits 143, after the shutdown.
         try:
-            # Health deferred with aggregation is not disabled: `gym eval aggregate` reports it.
-            if driver_path and not rollout_collection_config.disable_aggregation:
-                from nemo_gym.rollouts.rollout_health import capture_dirs_for_health
+            # Before the server shutdown, so a run Slurm stops writes its summary within KillWait.
+            # A failed or interrupted run reports health too, so its failed and missing rollouts are counted.
+            try:
+                # Health deferred with aggregation is not disabled: `gym eval aggregate` reports it.
+                if driver_path and not rollout_collection_config.disable_aggregation:
+                    from nemo_gym.rollouts.rollout_health import capture_dirs_for_health
 
-                if health_check_enabled:
-                    # The driver ran with the check disabled, so a built-in collector in it recorded "disabled".
-                    _remove_health_reports(output_fpath)
+                    if health_check_enabled:
+                        # The driver ran with the check disabled, so a built-in collector in it recorded "disabled".
+                        _remove_health_reports(output_fpath)
 
-                # The built-in collector reports under its run lock, before shutdown.
-                _health_check_collected_rollouts(
-                    output_fpath,
-                    rollout_collection_config,
-                    None if driver_path else rch._landed_keys,
-                    model_call_capture_dirs=capture_dirs_for_health(global_config_dict),
-                    disabled=not health_check_enabled,
-                )
-        finally:
-            supervisor.shutdown()
+                    # The built-in collector reports under its run lock, before shutdown.
+                    _health_check_collected_rollouts(
+                        output_fpath,
+                        rollout_collection_config,
+                        None if driver_path else rch._landed_keys,
+                        model_call_capture_dirs=capture_dirs_for_health(global_config_dict),
+                        disabled=not health_check_enabled,
+                    )
+            finally:
+                supervisor.shutdown()
+        except KeyboardInterrupt:
+            _exit_if_terminated()
+            raise
     _exit_if_terminated()
     try:
         _check_collection_completion(

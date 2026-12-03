@@ -18,6 +18,7 @@ they run, the command shuts them down. Either way it exits 143."""
 
 import os
 import signal
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -28,6 +29,7 @@ from omegaconf import OmegaConf
 import nemo_gym.artifacts.resolved_config as resolved_config
 import nemo_gym.cli.eval as cli
 import nemo_gym.eval.rollout_reverification as rollout_reverification
+import nemo_gym.rollouts.rollout_health as rollout_health
 import nemo_gym.server_runtime.ray_support as ray_support
 import nemo_gym.telemetry.setup as telemetry
 
@@ -135,6 +137,36 @@ def test_a_sigterm_during_rays_init_itself_still_exits_143(supervisor, monkeypat
         cli.e2e_rollout_collection()
     assert stopped.value.code == 143
     assert signal.getsignal(signal.SIGTERM) is not _unhandled
+
+
+def test_a_sigterm_while_the_servers_stop_still_exits_143(supervisor, monkeypatch):
+    monkeypatch.setattr(resolved_config, "record_deployed_harness_versions", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "_collect_and_rejudge", lambda *args, **kwargs: None)
+    supervisor.shutdown.side_effect = _sigterm_and_wait
+    with pytest.raises(SystemExit) as stopped:
+        cli.e2e_rollout_collection()
+    assert stopped.value.code == 143
+    supervisor.shutdown.assert_called_once()
+
+
+def test_a_sigterm_during_a_drivers_health_report_still_stops_the_servers_and_exits_143(supervisor, monkeypatch):
+    # As GDPVal runs: a custom collection driver, then the health report before the servers stop.
+    config = cli.get_global_config_dict()
+    config.disable_aggregation = False
+    config.rollout_collection_driver = "driver_module:collect"
+
+    async def collect(*args):
+        pass
+
+    monkeypatch.setitem(sys.modules, "driver_module", SimpleNamespace(collect=collect))
+    monkeypatch.setattr(resolved_config, "record_deployed_harness_versions", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "_remove_health_reports", lambda *args: None)
+    monkeypatch.setattr(rollout_health, "capture_dirs_for_health", lambda *args: [])
+    monkeypatch.setattr(cli, "_health_check_collected_rollouts", lambda *args, **kwargs: _sigterm_and_wait())
+    with pytest.raises(SystemExit) as stopped:
+        cli.e2e_rollout_collection()
+    assert stopped.value.code == 143
+    supervisor.shutdown.assert_called_once()
 
 
 def test_a_sigterm_during_reverification_stops_the_servers_and_exits_143(supervisor, monkeypatch):
