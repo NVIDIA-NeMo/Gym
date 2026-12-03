@@ -164,6 +164,27 @@ def is_telemetry_env_enabled() -> bool:
     return False
 
 
+#: Environment prefixes that configure telemetry: Gym's switch, nemo-lens's fallback names and the OpenTelemetry SDK.
+TELEMETRY_ENV_PREFIXES = ("NEMO_GYM_OTEL_", "NEMO_LENS_", "OTEL_")
+
+
+def telemetry_env() -> dict[str, str]:
+    """This process's telemetry settings, for a server started in another container; empty when telemetry is off.
+
+    A model server in a sandbox sidecar gets them so it traces its calls like the host's model server: it continues
+    the rollout's trace from the model URL and sends ``traceparent`` to the inference endpoint. Exporter headers
+    (``OTEL_EXPORTER_OTLP_HEADERS`` and its per-signal forms) stay on the host, since they can carry credentials and
+    task code can read the sidecar.
+    """
+    if not is_telemetry_env_enabled():
+        return {}
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith(TELEMETRY_ENV_PREFIXES) and not key.endswith("_HEADERS")
+    }
+
+
 def is_telemetry_metrics_enabled() -> bool:
     """Return the effective metrics switch after Gym/Lens env precedence."""
     for prefix in (_OTEL_PREFIX, _OTEL_FALLBACK_PREFIX):

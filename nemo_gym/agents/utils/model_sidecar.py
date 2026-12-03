@@ -34,6 +34,7 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig
 from nemo_gym.sandbox.api import AsyncSandbox, AsyncSandboxSidecar
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxResources, SandboxSidecarSpec
+from nemo_gym.telemetry.setup import telemetry_env
 
 
 class ModelSidecarConfig(BaseModel):
@@ -80,6 +81,7 @@ class ModelSidecarConfig(BaseModel):
             SandboxSidecarSpec(
                 name=self.name,
                 image=self.image,
+                env=telemetry_env(),
                 resources=SandboxResources(cpu=self.cpu, memory_mib=self.memory_mib),
                 provider_options=self.provider_options,
                 ports=(self.port,),
