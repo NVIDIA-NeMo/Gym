@@ -80,6 +80,7 @@ from nemo_gym.config.global_config import (
     SKIP_TOKEN_CAPTURE_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
 )
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import BaseEpisodeRequest, EpisodeId
@@ -8310,6 +8311,69 @@ class TestRolloutCollection:
         if redact_payloads:
             assert "data:image/png;base64,secret" not in orjson.dumps(results[0]).decode()
 
+    @pytest.mark.parametrize("keep_copies", [False, True])
+    @pytest.mark.usefixtures("empty_global_config")
+    async def test_run_from_config_keeps_token_metadata_once_unless_all_copies_are_requested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_copies: bool
+    ) -> None:
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection,
+            "get_global_config_dict",
+            lambda: {"token_ids_in_all_trajectory_fields": True} if keep_copies else {},
+        )
+        source_row = {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+        output_fpath = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_fpath), output_jsonl_fpath=str(output_fpath), disable_aggregation=True
+        )
+        from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+
+        item = {
+            "id": "msg-1",
+            "type": "message",
+            "prompt_token_ids": [101, 102],
+            "generation_token_ids": [201, 202, 203],
+            "generation_log_probs": [-0.5, -0.25, -0.125],
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                [example] = examples
+                trajectory = TrajectoryRecord(
+                    task_id="0",
+                    rollout_id="0-0",
+                    turns=[
+                        TrajectoryTurn(
+                            invocation_id="root",
+                            task_id="0",
+                            rollout_id="0-0",
+                            turn_no=1,
+                            timestamp=1.0,
+                            step_count=0,
+                            answer=[dict(item)],
+                        )
+                    ],
+                )
+                result = {
+                    "response": {"output": [dict(item)]},
+                    "ng_model_call_capture": {
+                        "calls": [{"model_call_id": "call-1", "response": {"output": [dict(item)]}}]
+                    },
+                    "ng_trajectory": trajectory.model_dump(mode="json"),
+                }
+                future = Future()
+                future.set_result(_CompletedRollout(row=example, result=result, rollout_latency_ms=None))
+                return [future]
+
+        await Helper().run_from_config(config)
+
+        written = orjson.loads(output_fpath.read_bytes().splitlines()[0])
+        assert written["response"]["output"][0]["generation_token_ids"] == [201, 202, 203]
+        # The canonical output is the only copy by default; the compatibility option keeps all three.
+        assert output_fpath.read_bytes().count(b"[201,202,203]") == (3 if keep_copies else 1)
+
     async def test_run_from_config_keys_capture_by_an_explicit_rollout_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -14621,6 +14685,71 @@ class TestEnvironmentServerRouting:
         assert record[nemo_gym.rollouts.rollout_collection.NG_RESULT_TYPE_KEY] == "legacy_agent"
         assert record[AGENT_REF_KEY_NAME] == {"name": "hermes_legacy"}
 
+    async def test_run_from_config_names_a_flat_rows_taskset_on_its_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A flat row whose dataset declares a taskset without a route runs as today, and its record names the taskset.
+
+        The agent's reply cannot set or replace the name: the collector writes it from the row.
+        """
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        input_jsonl_fpath.write_bytes(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    AGENT_REF_KEY_NAME: {"name": "hermes_legacy"},
+                    TASKSET_STAMP_KEY_NAME: "aime24",
+                }
+            )
+            + b"\n"
+        )
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                assert server_name == "legacy_environment"
+                assert json[TASKSET_STAMP_KEY_NAME] == "aime24"
+                return FakeResponse(200, {"reward": 1.0, "response": {}, TASKSET_STAMP_KEY_NAME: "echoed"})
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        client.global_config_dict = self._mixed_batch_config()
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: client.global_config_dict
+        )
+
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_jsonl_fpath),
+                output_jsonl_fpath=str(output_jsonl_fpath),
+                disable_health_check=True,
+            )
+        )
+
+        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
+        assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
+
+    def test_every_record_names_its_taskset_under_one_key(self) -> None:
+        """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
+        completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
+        stamp = nemo_gym.rollouts.rollout_collection._stamp_collector_fields
+        identity = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        rows = {
+            "episode": self._materialized_row() | identity,
+            "flat": {TASKSET_STAMP_KEY_NAME: "aime24"} | identity,
+            "unnamed": dict(identity),
+        }
+        records = {name: {} for name in rows}
+        for name, row in rows.items():
+            stamp(completed(row=row, result=records[name], rollout_latency_ms=None), records[name])
+
+        assert {name: record.get(TASKSET_STAMP_KEY_NAME) for name, record in records.items()} == {
+            "episode": "swe_pro",
+            "flat": "aime24",
+            "unnamed": None,
+        }
+
     async def test_progress_reward_averages_only_results_that_report_a_reward(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -17143,6 +17272,68 @@ class TestRunRecordWriter:
         assert {record[RUN_ID_KEY] for record in shard} == {replay}
         assert len({record[RUN_ID_KEY] for record in received}) == 2
         assert [record for record in received if record[RUN_ID_KEY] == replay] == shard
+
+    @pytest.mark.parametrize("keep_copies", [False, True])
+    async def test_recorded_shards_keep_token_metadata_once_unless_all_copies_are_requested(
+        self, tmp_path: Path, keep_copies: bool
+    ) -> None:
+        from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+
+        item = {
+            "id": "msg-1",
+            "type": "message",
+            "prompt_token_ids": [101, 102],
+            "generation_token_ids": [201, 202, 203],
+            "generation_log_probs": [-0.5, -0.25, -0.125],
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                config = {"token_ids_in_all_trajectory_fields": True} if keep_copies else {}
+                return SimpleNamespace(global_config_dict=config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                [row] = examples
+                trajectory = TrajectoryRecord(
+                    task_id=str(row[TASK_INDEX_KEY_NAME]),
+                    rollout_id=row[ROLLOUT_ID_KEY_NAME],
+                    turns=[
+                        TrajectoryTurn(
+                            invocation_id="root",
+                            task_id=str(row[TASK_INDEX_KEY_NAME]),
+                            rollout_id=row[ROLLOUT_ID_KEY_NAME],
+                            turn_no=1,
+                            timestamp=1.0,
+                            step_count=0,
+                            answer=[dict(item)],
+                        )
+                    ],
+                )
+                future = Future()
+                future.set_result(
+                    _CompletedRollout(
+                        row=row,
+                        result={
+                            "response": {"output": [dict(item)]},
+                            "ng_trajectory": trajectory.model_dump(mode="json"),
+                        },
+                        rollout_latency_ms=1.0,
+                    )
+                )
+                return iter([future])
+
+        run_dir = tmp_path / "run"
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()], record_output_dir=run_dir, record_shard="token-metadata"
+            )
+        )
+        await completion
+
+        output = run_dir / "rollouts-token-metadata.jsonl"
+        [written] = self._lines(output)
+        assert written["response"]["output"][0]["generation_token_ids"] == [201, 202, 203]
+        assert output.read_bytes().count(b"[201,202,203]") == (2 if keep_copies else 1)
 
     def test_an_async_sink_is_refused(self, tmp_path: Path) -> None:
         async def sink(kind: str, record: dict) -> None:
