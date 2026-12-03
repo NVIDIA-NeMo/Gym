@@ -1014,7 +1014,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             if settings.sandbox_config is not None:
                 # A separately declared grader receives only its own environment and files. Agent provider options
                 # can include mounts or runtime settings specific to the harness.
-                config = config.model_copy(update={"env": {}, "provider_options": {}})
+                config = config.model_copy(update={"env": {}, "provider_options": {}, "entrypoint": None})
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -1038,7 +1038,13 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 },
                 files=group.files,
             )
-            spec = dataclasses.replace(spec, env=spec.env | group.env, sidecars=sidecars)
+            spec = dataclasses.replace(
+                spec,
+                env=spec.env | group.env,
+                entrypoint=config.entrypoint,
+                ports=() if for_verifier else tuple(config.ports),
+                sidecars=sidecars,
+            )
             sandbox = await self.sandboxes.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.

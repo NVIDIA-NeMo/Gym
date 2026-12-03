@@ -8,7 +8,7 @@ declares the group's contents (``SandboxGroupSpec``) and where verification runs
 """
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -38,6 +38,8 @@ class AttemptSandboxConfig(SandboxConfig):
 
     image: str | None = None
     workdir: str | None = None
+    entrypoint: list[str] | None = None
+    ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
     ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")

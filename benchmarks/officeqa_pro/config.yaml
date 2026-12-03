@@ -1,4 +1,4 @@
-# OfficeQA resources own the document sandbox; stock OpenCode borrows it.
+# The Environment Server lends the document sandbox to the selected agent.
 config_paths:
 - resources_servers/officeqa/configs/officeqa.yaml
 - responses_api_models/vllm_model/configs/vllm_model.yaml
@@ -15,9 +15,11 @@ officeqa_opencode_binary_sha256: null
 officeqa_network_access: model_only
 officeqa_network_settings:
   model_only:
+    model_server: policy_model
     web_permission: deny
     claude_disallowed_tools: WebSearch,WebFetch
   inherit:
+    model_server: null
     web_permission: allow
     claude_disallowed_tools: null
 # Only the model API needs a sandbox-reachable address. Keep driver APIs private.
@@ -25,6 +27,8 @@ absolute_ip_server_types:
 - responses_api_models
 sandbox:
   opensandbox:
+    networking:
+      enforces_network_policy: ${oc.decode:${oc.env:OFFICEQA_ENFORCES_NETWORK_POLICY,false}}
     create:
       request_timeout_s: 1860
       timeout_s: 1920
@@ -79,11 +83,10 @@ officeqa_pro_environment_server:
       queue_timeout_seconds: 600
       default_episode_timeout_seconds: 9900
       cleanup_timeout_seconds: 180
-officeqa_pro_resources_server:
-  resources_servers:
-    officeqa:
       sandbox_provider: sandbox
       sandbox_config:
+        network: ${officeqa_network_access}
+        model_server: ${officeqa_network_settings.${officeqa_network_access}.model_server}
         image: ${officeqa_document_image}
         workdir: /workspace/task
         ttl_s: 10200
@@ -113,9 +116,9 @@ officeqa_pro_resources_server:
             subPath: ${officeqa_document_prefix}
             mountPath: /workspace/docs
             readOnly: true
-      model_server:
-        type: responses_api_models
-        name: policy_model
+officeqa_pro_resources_server:
+  resources_servers:
+    officeqa:
       network_access: ${officeqa_network_access}
       num_workers: 1
       datasets:

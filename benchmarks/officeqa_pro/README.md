@@ -93,7 +93,7 @@ The paper's agents have web access; by default this configuration permits only
 model-API egress and disables web search and fetch tools. To enable these tools
 and use the provider's network policy, add `+officeqa_network_access=inherit`
 to either harness's evaluation command. The provider must permit outbound access.
-The default, `model_only`, enforces the model-API allowlist.
+For the default `model_only` mode, set `OFFICEQA_ENFORCES_NETWORK_POLICY=true` on deployments that enforce OpenSandbox network policies. The Environment Server checks this capability before starting an attempt.
 
 Inspection of the pinned
 question texts found 13/133 (9.8%) explicitly requesting supplementary data from
