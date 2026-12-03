@@ -480,6 +480,8 @@ _SAMPLING_OPENCODE1_VERSIONS = ("1.17.11", "1.19.6")
 _CLASSIFIED_OPENCODE_VERSIONS = ("1.17.11", "1.19.6", "2.2.7", "2.3.2")
 # Isolation shared by every OpenCode process of a session: run, export and import.
 _OPENCODE_ISOLATION = {
+    # Keep npm's advisory lookup out of the per-session plugin install.
+    "npm_config_audit": "false",
     "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
     "OPENCODE_DISABLE_AUTOUPDATE": "true",
     "OPENCODE_DISABLE_MODELS_FETCH": "true",

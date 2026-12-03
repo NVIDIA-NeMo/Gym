@@ -193,11 +193,13 @@ async def test_unset_extensions_keep_setup_activation_and_capture_unchanged(setu
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
         "OPENCODE_CONFIG_CONTENT",
+        "npm_config_audit",
         "OPENCODE_DISABLE_PROJECT_CONFIG",
         "OPENCODE_DISABLE_AUTOUPDATE",
         "OPENCODE_DISABLE_MODELS_FETCH",
         "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX",
     ]
+    assert params["env"]["npm_config_audit"] == "false"
     assert "agent" not in config
     assert config["provider"]["nemo_gym"]["models"]["dummy_model"] == {
         "interleaved": {"field": "reasoning_content"},
