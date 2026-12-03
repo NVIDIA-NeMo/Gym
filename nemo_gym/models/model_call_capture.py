@@ -30,11 +30,12 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 import warnings
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Optional, TypedDict
 from urllib.parse import urlsplit, urlunsplit
@@ -227,8 +228,9 @@ def _pending_marker_rollout_id(name: str) -> Optional[str]:
 
 
 def _is_live(handle: Any, path: Path) -> bool:
-    """Whether a locked file (a claims file, a capture) is still the one at ``path``, not one since deleted."""
-    opened = os.fstat(handle.fileno())
+    """Whether a locked file (a claims file, a capture, a blob directory) is still the one at ``path``, not one since
+    deleted. ``handle`` is an open file or a file descriptor."""
+    opened = os.fstat(handle if isinstance(handle, int) else handle.fileno())
     if opened.st_nlink == 0:
         return False
     try:
@@ -239,12 +241,16 @@ def _is_live(handle: Any, path: Path) -> bool:
 
 
 def _lock_within(handle: Any, operation: int, wait_s: float) -> bool:
-    """Take a ``flock`` without waiting longer than ``wait_s``; False if another holder kept it that long."""
+    """Take a ``flock`` without waiting longer than ``wait_s``; False if another holder kept it that long.
+
+    ``handle`` is an open file or a file descriptor.
+    """
+    descriptor = handle if isinstance(handle, int) else handle.fileno()
     deadline = time.monotonic() + wait_s
     delay = 0.001
     while True:
         try:
-            fcntl.flock(handle.fileno(), operation | fcntl.LOCK_NB)
+            fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
             remaining = deadline - time.monotonic()
@@ -468,10 +474,11 @@ class CaptureStore:
 
         ``snapshot`` is the ``capture_identity`` taken before the capture was read, so every row it covers was read.
         The claims file's lock is held throughout: no call can claim meanwhile, and with no claim outstanding no write
-        is still on its way to the capture, so a row that landed after the snapshot keeps every file. When the capture
-        has blobs, its own lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader still
-        reading a delta capture needs its blobs, which an open file handle does not keep. A capture without blobs is
-        deleted at once, as its readers' open handles keep every line they need.
+        is still on its way to the capture, so a row that landed after the snapshot keeps every file. When the rollout
+        has blobs, their directory's lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader
+        still reading a delta capture, this one or one it replaced, needs its blobs, which an open file handle does not
+        keep. A reader still reading after ``lock_wait_s`` keeps every file. A capture without blobs is deleted at
+        once, as its readers' open handles keep every line they need.
         """
         claims = self.claims_path_for(rollout_id)
         for _ in range(_CLAIM_APPEND_ATTEMPTS):
@@ -485,22 +492,16 @@ class CaptureStore:
                     handle.seek(0)
                     if _has_outstanding_claim(handle.read()):
                         return False
-                    try:
-                        capture = self.path_for(rollout_id).open("rb")
-                    except FileNotFoundError:
-                        return False
-                    with capture:
-                        # Only blobs need readers gone: an open file keeps its own lines readable after the unlink,
-                        # so a capture without blobs (full format, or delta without images) is deleted at once.
-                        has_blobs = self.blob_dir_for(rollout_id).exists()
-                        if has_blobs and not _lock_within(capture, fcntl.LOCK_EX, lock_wait_s):
+                    # Only blobs need readers gone: an open file keeps its own lines readable after the unlink, so a
+                    # capture without blobs (full format, or delta without images) is deleted at once.
+                    with self._blobs_removable(rollout_id, lock_wait_s) as removable:
+                        if not removable:
                             return False
-                        # Locked, then checked: the path must still name the file locked, unchanged since the snapshot.
                         try:
                             current = _file_identity(os.stat(self.path_for(rollout_id)))
                         except FileNotFoundError:
                             return False
-                        if current != snapshot or current != _file_identity(os.fstat(capture.fileno())):
+                        if current != snapshot:
                             return False
                         self.path_for(rollout_id).unlink()
                         self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
@@ -539,27 +540,64 @@ class CaptureStore:
     def delete(self, rollout_id: str) -> None:
         """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
 
-        The blobs stay while a reader still holds the capture: an open file keeps its lines, but a delta line read
-        later needs its blobs. Nothing waits for that reader; blobs are written once under their digest, so a capture
-        written again for the rollout reuses them. Earlier Gym versions' per-call pending markers stay:
+        The blobs stay while a reader still reads any capture of the rollout, this one or one it replaced: an open
+        file keeps its lines, but a delta line read later needs its blobs. Nothing waits for that reader; blobs are
+        written once under their digest, so a capture written again for the rollout reuses them, and a later deletion
+        removes them once no reader holds them. Earlier Gym versions' per-call pending markers stay:
         ``remove_pending_markers`` removes them in one listing.
         """
-        path = self.path_for(rollout_id)
-        try:
-            capture = path.open("rb")
-        except FileNotFoundError:
-            capture = None
-        if capture is None:
-            blobs_unread = True
-        else:
-            with capture:
-                # Held until the capture is unlinked, so no reader takes it in between.
-                blobs_unread = _lock_within(capture, fcntl.LOCK_EX, 0)
-                path.unlink(missing_ok=True)
-        self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
-        self.delete_claims(rollout_id)
-        if blobs_unread:
-            shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+        with self._blobs_removable(rollout_id, 0) as removable:
+            self.path_for(rollout_id).unlink(missing_ok=True)
+            self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
+            self.delete_claims(rollout_id)
+            if removable:
+                shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+
+    @contextmanager
+    def _blobs_held(self, rollout_id: str) -> Iterator[None]:
+        """A shared lock on the rollout's blob directory while a reader reads its capture.
+
+        The directory outlives a capture deleted and written again for a retry, so the lock covers every capture of
+        the rollout a reader may still be reading. Taken before the capture is opened, so every line that named blobs
+        before the reader started has the reader counted. A rollout with no blob directory yet takes no lock.
+        """
+        with self._blob_dir_locked(rollout_id, fcntl.LOCK_SH, None):
+            yield
+
+    @contextmanager
+    def _blobs_removable(self, rollout_id: str, wait_s: float) -> Iterator[bool]:
+        """Whether the rollout's blob directory may be removed now: no reader holds it (waiting up to ``wait_s``),
+        or there is none. While true, the exclusive lock is held, so no reader starts until the removal is done."""
+        with self._blob_dir_locked(rollout_id, fcntl.LOCK_EX, wait_s) as locked:
+            yield locked
+
+    @contextmanager
+    def _blob_dir_locked(self, rollout_id: str, operation: int, wait_s: float | None) -> Iterator[bool]:
+        """Hold ``operation`` on the rollout's blob directory, waiting up to ``wait_s`` (``None``: as long as it takes).
+
+        True while the lock is held on the directory now at the path, or when there is none; False when another holder
+        kept it past ``wait_s``. A directory removed while this waited is not the rollout's any more, so the lock is
+        taken again on whatever the path names now.
+        """
+        path = self.blob_dir_for(rollout_id)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
+            try:
+                directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                yield True
+                return
+            try:
+                if wait_s is None:
+                    fcntl.flock(directory, operation)
+                elif not _lock_within(directory, operation, wait_s):
+                    yield False
+                    return
+                if _is_live(directory, path):
+                    yield True
+                    return
+            finally:
+                os.close(directory)
+        yield False
 
     def record(self, rollout_id: str, exchange: dict[str, Any]) -> None:
         """Append one exchange and fsync (durable across a killed box).
@@ -651,7 +689,7 @@ class CaptureStore:
         exchanges as read-only: later calls of the same rollout can share their objects.
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads)
-        with closing(self._lines(rollout_id)) as lines:
+        with self._blobs_held(rollout_id), closing(self._lines(rollout_id)) as lines:
             for capture_index, line in enumerate(lines):
                 try:
                     parsed = orjson.loads(line)
@@ -676,7 +714,7 @@ class CaptureStore:
         """
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         exchanges: list[dict[str, Any]] = []
-        with closing(self._lines(rollout_id)) as lines:
+        with self._blobs_held(rollout_id), closing(self._lines(rollout_id)) as lines:
             for line in lines:
                 parsed = orjson.loads(line)
                 exchanges.append(reader.decode(parsed) if isinstance(parsed, dict) else parsed)
@@ -699,19 +737,33 @@ class CaptureStore:
     def copy_full(self, rollout_id: str, destination: Path) -> None:
         """Copy a rollout's capture to ``destination`` as full-format lines that need no blobs or other lines.
 
-        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. The copy is written
-        beside ``destination`` and replaces it only once complete, so a copy that fails leaves an earlier
-        ``destination`` as it was. Raises ``FileNotFoundError`` when the capture is missing or was deleted before its
+        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. An existing
+        ``destination`` is replaced only once the copy is complete, so a copy that fails leaves it as it was; the copy
+        is written owner-only beside it and then given its permissions, so its contents are never more readable than
+        the file it replaces. A new ``destination`` gets the permissions a plain ``open`` would give it, and a copy
+        that fails leaves none. Raises ``FileNotFoundError`` when the capture is missing or was deleted before its
         lock was taken, and ``ValueError`` when ``destination`` is the capture itself.
         """
         source = self.path_for(rollout_id)
-        if destination.exists() and source.exists() and os.path.samefile(destination, source):
+        existing = destination.exists()
+        if existing and source.exists() and os.path.samefile(destination, source):
             raise ValueError(f"{destination} is the capture of rollout {rollout_id}; copy it to another file")
+        mode: int | None = None
+        if existing:
+            mode = stat.S_IMODE(destination.stat().st_mode)
+            written = destination.with_name(f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp")
+            descriptor = os.open(written, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            written = destination
+            descriptor = os.open(written, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         marker = orjson.dumps(CAPTURE_FORMAT_KEY)
-        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp")
         try:
-            with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, temporary.open("wb") as output:
+            with (
+                os.fdopen(descriptor, "wb") as output,
+                self._blobs_held(rollout_id),
+                closing(self._raw_lines(rollout_id, missing_ok=False)) as lines,
+            ):
                 for line in lines:
                     exchange = None
                     if marker in line:
@@ -725,9 +777,12 @@ class CaptureStore:
                         output.write(line)
                     else:
                         output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
-            os.replace(temporary, destination)
+                if mode is not None:
+                    os.fchmod(output.fileno(), mode)
+            if written != destination:
+                os.replace(written, destination)
         except BaseException:
-            temporary.unlink(missing_ok=True)
+            written.unlink(missing_ok=True)
             raise
 
 

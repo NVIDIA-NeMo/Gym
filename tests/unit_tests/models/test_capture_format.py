@@ -4,9 +4,11 @@
 
 import base64
 import copy
+import fcntl
 import gc
 import hashlib
 import os
+import stat
 import threading
 import time
 import tracemalloc
@@ -15,7 +17,7 @@ from pathlib import Path
 import orjson
 import pytest
 
-from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY
+from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY, CaptureReader
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig, make_capture_store
 
 
@@ -602,6 +604,88 @@ def test_cleanup_before_a_retry_keeps_the_blobs_a_reader_still_needs(tmp_path: P
     assert store.read("0-0") == retried
 
 
+def test_a_reader_keeps_its_blobs_through_retries_and_the_cleanup_after_a_merge(tmp_path: Path) -> None:
+    """A reader of a capture deleted for a retry still needs its blobs, which the retry's capture shares: neither the
+    cleanup after the retry's merge nor a further deletion may remove them while the reader reads."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _two_image_calls())
+    reader = store.iter_available("0-0")
+    read = [next(reader)]
+
+    store.delete("0-0")
+    _write(store, "0-0", _two_image_calls())
+    retried = store.capture_identity("0-0")
+    started = time.monotonic()
+    assert store.delete_capture_if_unchanged("0-0", retried, lock_wait_s=0.2) is False
+    assert time.monotonic() - started < 1
+    assert store.path_for("0-0").exists() and store.blob_dir_for("0-0").is_dir()
+    store.delete("0-0")
+    assert not store.path_for("0-0").exists() and store.blob_dir_for("0-0").is_dir()
+    read += list(reader)
+
+    assert [exchange for _, exchange in read] == expected
+    # Once the reader is done, the cleanup after a merge removes the blobs with the capture.
+    _write(store, "0-0", _two_image_calls())
+    assert store.delete_capture_if_unchanged("0-0", store.capture_identity("0-0"), lock_wait_s=1) is True
+    assert not store.blob_dir_for("0-0").exists()
+
+
+def test_a_reader_that_waited_on_a_removed_blob_directory_holds_the_one_that_replaced_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A reader can open the blob directory just before a deletion removes it and a retry writes a new one; its lock
+    on the removed directory would not hold back the cleanup of the new capture it then reads."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    expected: list[dict] = []
+    real_flock = fcntl.flock
+
+    def flock_after_a_retry(descriptor: int, operation: int) -> None:
+        if operation == fcntl.LOCK_SH and not expected and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            store.delete("0-0")
+            expected.extend(_write(store, "0-0", _two_image_calls()))
+        real_flock(descriptor, operation)
+
+    monkeypatch.setattr("nemo_gym.models.model_call_capture.fcntl.flock", flock_after_a_retry)
+    reader = store.iter_available("0-0")
+    read = [next(reader)]
+
+    assert store.delete_capture_if_unchanged("0-0", store.capture_identity("0-0"), lock_wait_s=0.2) is False
+    read += list(reader)
+    assert expected and [exchange for _, exchange in read] == expected
+
+
+def test_an_export_is_owner_only_while_written_and_keeps_the_permissions_it_replaces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    previous_umask = os.umask(0o022)
+    try:
+        created = tmp_path / "created.capture.jsonl"
+        store.copy_full("0-0", created)
+        assert stat.S_IMODE(created.stat().st_mode) == 0o644  # what a plain open gives a new file
+
+        replaced = tmp_path / "replaced.capture.jsonl"
+        replaced.write_bytes(b"an earlier export\n")
+        replaced.chmod(0o600)
+        real_decode = CaptureReader.decode
+        modes: list[int] = []
+
+        def decode_and_look(self, line):
+            modes.extend(stat.S_IMODE(path.stat().st_mode) for path in tmp_path.glob(".replaced.*.tmp"))
+            return real_decode(self, line)
+
+        monkeypatch.setattr("nemo_gym.models.model_call_capture.CaptureReader.decode", decode_and_look)
+        store.copy_full("0-0", replaced)
+    finally:
+        os.umask(previous_umask)
+
+    assert modes and set(modes) == {0o600}
+    assert stat.S_IMODE(replaced.stat().st_mode) == 0o600
+    assert replaced.read_bytes() == created.read_bytes()
+
+
 def test_an_export_to_the_capture_itself_is_refused_and_leaves_it_intact(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path, capture_format="delta")
     _write(store, "0-0", _two_image_calls())
@@ -695,10 +779,10 @@ def _run_before_the_readers_lock(monkeypatch, store: CaptureStore, rollout_id: s
 
 
 def test_a_reader_that_opened_the_capture_before_cleanup_reads_it_as_missing(tmp_path: Path, monkeypatch) -> None:
-    """Cleanup can take the capture's lock between a reader's open and its lock; the reader must not then decode the
-    deleted file, whose blobs are gone too."""
+    """Cleanup can take the capture's lock between a reader's open and its lock; the reader must then read the
+    capture as deleted. Without blobs nothing holds cleanup back (a reader with blobs holds them first)."""
     store = CaptureStore(tmp_path, capture_format="delta")
-    _write(store, "0-0", _two_image_calls())
+    _write(store, "0-0", _session(calls=2, compact_at=None, images=False))
     snapshot = store.capture_identity("0-0")
     cleanup = lambda: store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=1)  # noqa: E731
     ran = _run_before_the_readers_lock(monkeypatch, store, "0-0", cleanup)
@@ -711,7 +795,7 @@ def test_an_export_that_opened_the_capture_before_cleanup_fails_and_leaves_no_fi
     tmp_path: Path, monkeypatch
 ) -> None:
     store = CaptureStore(tmp_path, capture_format="delta")
-    _write(store, "0-0", _two_image_calls())
+    _write(store, "0-0", _session(calls=2, compact_at=None, images=False))
     snapshot = store.capture_identity("0-0")
     cleanup = lambda: store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=1)  # noqa: E731
     ran = _run_before_the_readers_lock(monkeypatch, store, "0-0", cleanup)
