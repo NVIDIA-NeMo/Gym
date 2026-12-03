@@ -41,7 +41,6 @@ from nemo_gym.server_runtime import (
     ResourcesSeedRejectedError,
     ResourcesSessionLostError,
     SimpleResourcesServer,
-    VerifierMode,
     lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -167,9 +166,6 @@ class _Episode:
 class AutomationBenchResourcesServer(ToolSidecarResources, SimpleResourcesServer):
     config: AutomationBenchResourcesServerConfig
     seed_request_model = AutomationBenchSeedRequest
-    # The rubric reads the world copied out of the tool sidecar before the group stops, and executes nothing, so it
-    # supports only `none`: /verify runs here and is lent no sandbox.
-    verifier_mode: ClassVar[VerifierMode] = "none"
     # What the tool host in a tool sidecar imports beyond Gym, as this server's pyproject.toml pins them.
     tool_sidecar_requirements: ClassVar[tuple[str, ...]] = (
         "verifiers @ git+https://github.com/PrimeIntellect-ai/verifiers.git@b2e4e8157783b2c0dffc7821044c87f29f1c3ccf",
@@ -190,7 +186,7 @@ class AutomationBenchResourcesServer(ToolSidecarResources, SimpleResourcesServer
         # main process sets up the app before uvicorn starts any worker, so workers only read it.
         run_tool("api_search", {"query": "gmail"}, new_world_state({"initial_state": {}, "assertions": []}))
         # Last, so the routes registered above win over a tool of the same name.
-        app.post("/{tool_name}")(self.call_tool)
+        app.post("/{tool_name}", tags=["sidecar-tool"])(self.call_tool)
         return app
 
     def has_session_state(self, session_id: str) -> bool:

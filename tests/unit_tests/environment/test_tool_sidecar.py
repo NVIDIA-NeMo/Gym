@@ -141,6 +141,7 @@ def test_the_tool_host_serves_the_tools_and_their_state_but_not_grading(monkeypa
 
     # The Resources Server calls from inside the sidecar; the agent container calls from its own address.
     with TestClient(app, client=("127.0.0.1", 40000)) as local, TestClient(app, client=("10.0.0.7", 40000)) as agent:
+        assert agent.get("/debug/status").status_code == 404
         assert agent.get("/_tool_sidecar/ready").json() == {"ready": True}
         probe = {"x-ng-probe-main-container": "1"}
         assert agent.get("/_tool_sidecar/ready", headers=probe).status_code == 200
@@ -613,12 +614,30 @@ async def test_a_tool_host_that_fails_the_seed_fails_the_prepare_for_a_retry(sim
         await _server(_config()).prepare_sandbox(_prepare())
 
 
-async def test_sources_the_sidecar_cannot_unpack_fail_the_prepare(simulated: SimpleNamespace) -> None:
+@pytest.mark.parametrize(("error_type", "expected_status"), [(None, 422), ("provider_error", 500)])
+def test_unpack_failure_is_terminal_only_when_the_command_failed(
+    simulated: SimpleNamespace, error_type: str | None, expected_status: int
+) -> None:
     simulated.sidecar.ready = [False]
-    simulated.sidecar.failing["tar -xzf"] = SandboxExecResult(stdout="", stderr="gzip: bad archive", return_code=2)
+    simulated.sidecar.failing["tar -xzf"] = SandboxExecResult(
+        stdout="", stderr="gzip: bad archive", return_code=2, error_type=error_type
+    )
+    with TestClient(_server(_config()).setup_webserver(), raise_server_exceptions=False) as host:
+        reply = host.post("/prepare_sandbox", json=_prepare().model_dump(mode="json"))
+    assert reply.status_code == expected_status
+    if expected_status == 422:
+        assert "Could not unpack the tool host's sources in the tool sidecar: gzip" in reply.json()["detail"]
 
-    with pytest.raises(RuntimeError, match="Could not unpack the tool host's sources in the tool sidecar: gzip"):
-        await _server(_config()).prepare_sandbox(_prepare())
+
+async def test_setup_deadline_names_the_phase(simulated: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def wait_for_install(*args: Any, **kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(simulated.runtime, "install", wait_for_install)
+    simulated.sidecar.ready = [False]
+    config = _config(tool_sidecar={"image": "tools:1", "install_timeout_seconds": 0.01})
+    with pytest.raises(TimeoutError, match="Tool sidecar setup timed out after 0.01s"):
+        await _server(config).prepare_sandbox(_prepare())
 
 
 async def test_a_tool_host_whose_process_cannot_be_checked_fails_the_prepare(simulated: SimpleNamespace) -> None:
@@ -756,6 +775,28 @@ def scripted_tool_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(tool_sidecar, "_call", call)
     monkeypatch.setattr(LedgerResourcesServer, "_start_tool_host", started)
     return state
+
+
+async def test_disconnect_failure_preserves_seed_and_import_outcomes(
+    scripted_tool_host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def fail_disconnect() -> None:
+        raise OSError("client release failed")
+
+    monkeypatch.setattr(scripted_tool_host.group, "disconnect", fail_disconnect)
+    scripted_tool_host.replies = [
+        {"status": 200},
+        {"status": 422, "body": "invalid seed"},
+        {"status": 200, "body": '{"state": null}'},
+    ]
+    server = _server(_config())
+    await server.prepare_sandbox(_prepare())
+    with pytest.raises(ResourcesSeedRejectedError, match="invalid seed"):
+        await server.prepare_sandbox(_prepare())
+    request = _import_request()
+    await server.import_tool_sidecar_state(request, ToolSidecarImportStateRequest(sandbox_access=_access()))
+    assert SESSION in request.app.state.nemo_gym_tool_state_collected
+    assert "client release failed" in caplog.text
 
 
 async def test_a_failed_call_still_removes_the_seed_it_left_in_the_sidecar() -> None:

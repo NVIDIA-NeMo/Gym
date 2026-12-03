@@ -29,17 +29,6 @@ from typing import Any
 
 READY_PATH = "/_tool_sidecar/ready"
 STATE_PATH = "/_tool_sidecar/state"
-# Grading and the session's lifecycle stay with the Resources Server.
-_DROPPED_ROUTES = frozenset(
-    {
-        "/verify",
-        "/aggregate_metrics",
-        "/close_session",
-        "/reverify_mode",
-        "/prepare_sandbox",
-        "/tool_sidecar/import_state",
-    }
-)
 _SEED_PATH = "/seed_session"
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
@@ -65,9 +54,6 @@ def build_app(spec: dict[str, Any]) -> Any:
     server = server_class(config=config, server_client=client)
     app: FastAPI = server.setup_webserver()
     server.setup_exception_middleware(app)
-    app.router.routes[:] = [
-        route for route in app.router.routes if getattr(route, "path", None) not in _DROPPED_ROUTES
-    ]
 
     async def from_inside_the_sidecar(request: Request) -> None:
         # Checked on the route, after any rollout prefix is stripped. The main container reaches this host by its
@@ -93,17 +79,24 @@ def build_app(spec: dict[str, Any]) -> Any:
             return JSONResponse({"state": server.export_tool_state(session_id)})
 
     local_only = [Depends(from_inside_the_sidecar)]
-    existing = [route for route in app.router.routes if getattr(route, "path", None) != _SEED_PATH]
-    seeds = [route for route in app.router.routes if isinstance(route, APIRoute) and route.path == _SEED_PATH]
+    tools = [
+        route
+        for route in app.router.routes
+        if isinstance(route, APIRoute) and route.path != _SEED_PATH and "sidecar-tool" in route.tags
+    ]
+    [seed] = [
+        route
+        for route in app.router.routes
+        if isinstance(route, APIRoute) and route.path == _SEED_PATH and "POST" in route.methods
+    ]
     app.router.routes[:] = []
     app.get(READY_PATH)(ready)
     app.post(STATE_PATH, dependencies=local_only)(state)
-    for seed in seeds:
-        app.add_api_route(
-            seed.path, seed.endpoint, methods=list(seed.methods), name=seed.name, dependencies=local_only
-        )
+    app.add_api_route(
+        seed.path, seed.endpoint, methods=["POST"], name=seed.name, dependencies=[*local_only, *seed.dependencies]
+    )
     # First, so no catch-all tool route of the server answers for them.
-    app.router.routes.extend(existing)
+    app.router.routes.extend(tools)
     return app
 
 

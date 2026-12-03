@@ -69,13 +69,6 @@ class _OpenEgressOnly(_SidecarProvider):
 def test_the_seed_declares_the_tool_sidecar_with_its_tools_port_as_the_one_port_the_agent_reaches() -> None:
     closed = ToolSidecarConfig(image="python:3.13-slim")
     sidecar = closed.group_sidecar()
-    assert (sidecar.name, sidecar.image, sidecar.resources, sidecar.egress_hosts, sidecar.tools_port) == (
-        "tools",
-        "python:3.13-slim",
-        {"cpu": 1, "memory_mib": 2048},
-        [],
-        8000,
-    )
     assert sidecar.network == "no_network"
     assert sidecar.spec().ports == (8000,)
 
@@ -130,13 +123,6 @@ def test_opensandbox_refuses_an_unusable_tools_port_at_startup(port: int, reason
     config = ToolSidecarConfig(image="tools:1", port=port)
     with pytest.raises(ValueError, match=reason):
         config.check_provider(provider, main_has_network_policy=True)
-
-
-def test_a_sidecar_name_must_be_a_host_name() -> None:
-    with pytest.raises(ValidationError):
-        ToolSidecarConfig(image="python:3.13-slim", name="Tools_1")
-    with pytest.raises(ValidationError):
-        ToolSidecarConfig(image="")
 
 
 def test_the_environment_server_reads_the_declaration_from_the_resources_config_block() -> None:

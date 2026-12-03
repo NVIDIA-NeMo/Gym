@@ -205,12 +205,14 @@ trusted endpoint through `BaseEnvironmentServerWithTools` and delegate individua
 The pairing needs `sandbox_provider`, `sandbox_config`, `resources_tool_transports: [direct_http]` and a provider
 that runs sidecars; startup refuses anything else. Since the tools run in the group,
 `network: model_only` is enough for the main container. A group without the declared sidecar fails the attempt for
-good. A tool host that does not start, cannot be reached from the main container, or whose state cannot be copied
-fails it as a retryable infrastructure failure. No tool call falls back to the Resources Server process.
+good. A failed directory, unpack or launch command also fails the attempt for good. Provider errors, setup timeouts,
+a tool host that exits after launch, and failures to reach the host or copy its state allow a retry. No tool call falls back to the Resources Server process.
 
 The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
 inside the sidecar. OpenSandbox requires port-level egress enforcement for a restricted main container, and opens
-only the declared tools port. The Resources Server rejects configs that would copy credentials into the group.
+only the declared tools port. The tool host serves its seed, state and readiness routes, and the FastAPI tool routes
+explicitly tagged `sidecar-tool`. Supply only public config values. The credential check flags common names and
+credentialed URLs on a best-effort basis.
 The tool host receives only the task fields the server explicitly supplies through `tool_host_task_data`.
 A tool sidecar currently requires the stock `simple_agent` with no agent-local `tools` configured. Its
 direct HTTP tools remain available, including AutomationBench's SaaS APIs. Startup rejects other pairings. If a task

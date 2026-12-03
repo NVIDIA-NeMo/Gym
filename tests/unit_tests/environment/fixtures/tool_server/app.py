@@ -40,7 +40,8 @@ class LedgerResourcesServer(ToolSidecarResources, SimpleResourcesServer):
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
-        app.post("/{tool_name}")(self.call_tool)
+        app.get("/debug/status")(lambda: {"debug": True})
+        app.post("/{tool_name}", tags=["sidecar-tool"])(self.call_tool)
         return app
 
     def has_session_state(self, session_id: str) -> bool:

@@ -63,7 +63,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
-from nemo_gym.server_runtime.sandbox_borrow import borrow
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox, borrow
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_SIDECAR_IMPORT_STATE_PATH,
     TOOL_STATE_IMPORTED_HEADER,
@@ -142,7 +142,11 @@ def _holds_text(value: Any) -> bool:
 
 
 class ToolSidecarResourcesConfig(BaseResourcesServerConfig):
-    """A Resources Server config that may serve its tools from a sidecar (``tool_sidecar``)."""
+    """A Resources Server config that may serve its tools from a sidecar (``tool_sidecar``).
+
+    The tool host receives this config. Supply only public values. The best-effort credential check
+    recognizes some field names and URLs and cannot establish whether the config contains secrets.
+    """
 
     tool_sidecar: ToolSidecarConfig | None = None
 
@@ -152,8 +156,8 @@ class ToolSidecarResourcesConfig(BaseResourcesServerConfig):
             secrets = secret_paths(self.model_dump(mode="json", exclude={"tool_sidecar"}))
             if secrets:
                 raise ValueError(
-                    f"tool_sidecar would copy {secrets} into a sidecar that code in the main container can read; "
-                    "keep credentials out of a config whose tools run in a sidecar"
+                    f"The best-effort tool_sidecar credential check flagged {secrets}. The main container can read "
+                    "the sidecar config. Supply only public values."
                 )
             if self.expose_tools_over_mcp or self.mcp_bearer_token:
                 raise ValueError(
@@ -274,7 +278,7 @@ class ToolSidecarResources:
             await self._start_tool_host(sidecar, sandbox.provider_name, config)
             reply = await _call(sidecar, python, config.port, "POST", "/seed_session", seed, cookies={})
         finally:
-            await sandbox.disconnect()
+            await _disconnect(sandbox)
         if 400 <= reply["status"] < 500:
             raise ResourcesSeedRejectedError(
                 f"The tool host refused the seed with HTTP {reply['status']}: {reply['body'][:2000]}"
@@ -319,34 +323,43 @@ class ToolSidecarResources:
             (str(root / source), target) for source, target in {own: own, **self.tool_sidecar_sources}.items()
         )
         shell = _SidecarShell(sidecar, provider_name)
-        async with asyncio.timeout(config.install_timeout_seconds):
-            if not await runtime.is_installed(shell):  # type: ignore[arg-type]
-                await runtime.install(shell, timeout_s=config.install_timeout_seconds)  # type: ignore[arg-type]
-            _check(
-                await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30), "prepare its directories"
-            )
-            uploads = {
-                "sources.tar.gz": await asyncio.to_thread(_sources_bytes, sources),
-                "spec.json": json.dumps(self.tool_host_spec()).encode(),
-            }
-            # A temporary directory only this process's user can read, so no one else can stage what the sidecar runs.
-            with tempfile.TemporaryDirectory() as scratch:
-                for name, content in uploads.items():
-                    local = Path(scratch) / name
-                    await asyncio.to_thread(local.write_bytes, content)
-                    await sidecar.upload(local, f"{_ROOT}/{name}")
-            _check(
-                await shell.exec(f"tar -xzf {_ROOT}/sources.tar.gz -C {_ROOT}/tool_host", timeout_s=120),
-                "unpack the tool host's sources",
-            )
-            command = shlex.join([runtime.python, "-E", "-s", _HOST, f"{_ROOT}/spec.json"])
-            # Detached, so the tool host outlives this exec; it stops with the group.
-            started = await shell.exec(
-                f"setsid nohup {command} >{_ROOT}/host.log 2>&1 </dev/null & echo $! >{_ROOT}/host.pid",
-                cwd="/",
-                timeout_s=30,
-            )
-            _check(started, "start the tool host")
+        install_deadline = asyncio.timeout(config.install_timeout_seconds)
+        try:
+            async with install_deadline:
+                if not await runtime.is_installed(shell):  # type: ignore[arg-type]
+                    await runtime.install(shell, timeout_s=config.install_timeout_seconds)  # type: ignore[arg-type]
+                _check(
+                    await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30),
+                    "prepare its directories",
+                    setup=True,
+                )
+                uploads = {
+                    "sources.tar.gz": await asyncio.to_thread(_sources_bytes, sources),
+                    "spec.json": json.dumps(self.tool_host_spec()).encode(),
+                }
+                # A temporary directory only this process's user can read, so no one else can stage what the sidecar runs.
+                with tempfile.TemporaryDirectory() as scratch:
+                    for name, content in uploads.items():
+                        local = Path(scratch) / name
+                        await asyncio.to_thread(local.write_bytes, content)
+                        await sidecar.upload(local, f"{_ROOT}/{name}")
+                _check(
+                    await shell.exec(f"tar -xzf {_ROOT}/sources.tar.gz -C {_ROOT}/tool_host", timeout_s=120),
+                    "unpack the tool host's sources",
+                    setup=True,
+                )
+                command = shlex.join([runtime.python, "-E", "-s", _HOST, f"{_ROOT}/spec.json"])
+                # Detached, so the tool host outlives this exec; it stops with the group.
+                started = await shell.exec(
+                    f"setsid nohup {command} >{_ROOT}/host.log 2>&1 </dev/null & echo $! >{_ROOT}/host.pid",
+                    cwd="/",
+                    timeout_s=30,
+                )
+                _check(started, "start the tool host", setup=True)
+        except TimeoutError as error:
+            if not install_deadline.expired():
+                raise
+            raise TimeoutError(f"Tool sidecar setup timed out after {config.install_timeout_seconds:g}s") from error
         deadline = time.monotonic() + config.ready_timeout_seconds
         while not await _ready(sidecar, runtime.python, config.port):
             alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
@@ -384,7 +397,7 @@ class ToolSidecarResources:
                 sandbox.sidecar(config.name), python, config.port, "POST", STATE_PATH, {}, cookies=request.cookies
             )
         finally:
-            await sandbox.disconnect()
+            await _disconnect(sandbox)
         if reply["status"] != 200:
             raise RuntimeError(
                 f"The tool host did not export its state: HTTP {reply['status']}: {reply['body'][:2000]}"
@@ -456,6 +469,13 @@ def _guard_route(app: FastAPI, path: str, guard: Any) -> None:
 # running commands in the sidecar through the provider.
 
 
+async def _disconnect(sandbox: BorrowedSandbox) -> None:
+    try:
+        await sandbox.disconnect()
+    except Exception:
+        LOG.warning("Could not disconnect the borrowed tool sidecar client", exc_info=True)
+
+
 class _SidecarShell:
     """A sidecar as :class:`SandboxPythonRuntime` installs into one: shell commands through ``sh``, files by upload."""
 
@@ -474,10 +494,15 @@ class _SidecarShell:
         await self._sidecar.upload(local_path, remote_path)
 
 
-def _check(result: SandboxExecResult, action: str) -> None:
-    if result.return_code != 0 or result.error_type is not None:
-        detail = result.error_type or (result.stderr or result.stdout or "").strip()[-2000:]
-        raise RuntimeError(f"Could not {action} in the tool sidecar: {detail}")
+def _check(result: SandboxExecResult, action: str, *, setup: bool = False) -> None:
+    if result.error_type is not None:
+        raise RuntimeError(f"Could not {action} in the tool sidecar: {result.error_type}")
+    if result.return_code != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-2000:] or f"exit code {result.return_code}"
+        message = f"Could not {action} in the tool sidecar: {detail}"
+        if setup and result.return_code is not None:
+            raise ResourcesSeedRejectedError(message)
+        raise RuntimeError(message)
 
 
 @functools.cache
