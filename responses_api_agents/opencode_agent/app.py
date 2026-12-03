@@ -3380,10 +3380,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "OPENCODE_CONFIG_CONTENT": serialize(launch_config),
                 **_OPENCODE_ISOLATION,
                 "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": str(self.config.max_output_tokens),
-                # The remaining-context plugin acts only on this provider's requests.
+                # The remaining-context and gzip plugins act only on this provider's requests.
                 **(
                     {"NEMO_GYM_OPENCODE_PROVIDER_ID": provider_id}
-                    if self.config.output_token_policy == "remaining_context"
+                    if self.config.output_token_policy == "remaining_context" or self.config.gzip_requests_enabled
                     else {}
                 ),
             },

@@ -380,7 +380,7 @@ stricter, single-activation contract described above. The intentional difference
 | Setting | Local CLI | Sandbox session |
 | --- | --- | --- |
 | System text | Prepended to the user prompt; request `instructions` is not applied | Config/system/developer text and request `instructions` form an instructions file |
-| Provider name | `nemo` | `nemo_gym` (internal alias for the same Gym model server) |
+| Provider name | `nemo` | `opencode_provider_id`, default `nemo_gym` (internal alias for the same Gym model server) |
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 
