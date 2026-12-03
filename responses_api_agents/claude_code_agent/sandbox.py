@@ -26,7 +26,7 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import read_text, upload_text
-from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
+from nemo_gym.trajectory import AgentObservationBundle, ObservationGap, TrajectoryRecord
 from responses_api_agents.claude_code_agent.observability import (
     ClaudeCodeTranscripts,
     extract_claude_code_observations,
@@ -85,6 +85,8 @@ def parse_artifact_observations(
     status: str,
     error_type: str | None,
     run_metadata: dict[str, Any],
+    trajectory: TrajectoryRecord | None = None,
+    returned_response_ids: list[str | None] | None = None,
 ) -> AgentObservationBundle:
     """Extract native observations off the event loop after capture completes."""
     try:
@@ -97,6 +99,8 @@ def parse_artifact_observations(
             root_duration_ms=run_metadata.get("duration_ms"),
             root_error_type=error_type,
             compaction_attempts=run_metadata.get("compaction_attempts"),
+            trajectory=trajectory,
+            returned_response_ids=returned_response_ids,
         )
     except Exception:
         LOG.warning("Could not parse Claude native observations", exc_info=True)
@@ -119,6 +123,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
+    trajectory: TrajectoryRecord | None = None
     stderr: str = ""
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
