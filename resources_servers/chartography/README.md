@@ -93,12 +93,13 @@ The policy model must accept image inputs.
 
 ## Settings and sessions
 
-Two settings share this server and its grading:
+Three settings share this server and its grading:
 
 | Setting | Config | Harness | Tools |
 | --- | --- | --- | --- |
 | No tools | `configs/chartography.yaml` | `simple_agent` | none |
 | OpenCode | `configs/chartography_opencode.yaml` | `opencode_agent` in a sandbox lent by this server | OpenCode's own (`bash`, `read`, `glob`, `grep`, `write`, `edit`, `todowrite`) |
+| Pi | `configs/chartography_pi.yaml` | `pi_agent` in a sandbox lent by this server | Pi's own |
 
 The server implements the session state hooks, so the base class serves `/seed_session` and `/close_session`.
 In the no-tools setting a session holds nothing. With `sandbox_provider` set (the OpenCode setting), an episode's
@@ -116,6 +117,22 @@ the outcome policy still sends to verify) scores 0 without a judge call in the O
 (`score_unfinished_as_zero: true`), as in `visual_coding_opencode`. The no-tools setting keeps upstream's behavior and
 grades it on its last assistant message. The sandbox image is `visual_coding_opencode`'s
 (`resources_servers/visual_coding_opencode/sandbox_image`); `benchmarks/chartography_opencode/README.md` covers the run.
+
+### Pi
+
+`configs/chartography_pi.yaml` adds Pi beside OpenCode, as `configs/multiharness.yaml` of `visual_coding_opencode`
+does: `chartography_pi_agent` behind its own Environment Server, on the resources server, sandbox and judge of the
+OpenCode setting, which it leaves unchanged. A row runs under Pi when its `agent_ref.name` is `chartography_pi_agent`
+(`--agent chartography_pi_agent`). The rows are otherwise the same: the Pi agent also writes the chart into the sandbox
+and attaches it. Pi runs under OpenCode's limits: 1800 s per task, a 131072-token context, 32768 output tokens per
+model call and no compaction.
+
+- The lent sandbox reaches only the policy model, so it cannot download Pi. Use a sandbox image that also holds the Pi
+  runtime, laid out with `responses_api_agents/pi_agent/install_pi_runtime.sh`, and set `sandbox_runtime_dir` of
+  `chartography_pi_agent` to it. The config leaves the value unset (`???`), so a launch without it stops at start-up.
+- Each Environment Server admits 64 episodes, so a run of both harnesses holds up to 128 sandboxes.
+- Do not blend this config with one that edits the stock `pi_agent` block, such as `benchmarks/hle/pi.yaml`: in either
+  order, `chartography_pi_agent` takes HLE's Pi settings.
 
 ## Licensing
 
