@@ -691,3 +691,29 @@ async def test_responses_propagates_resource_cookies(agent):
 
     assert returned is result
     assert "session=abc" in response.headers["set-cookie"]
+
+
+@pytest.mark.parametrize("first,second,expected", [(10, None, None), (None, 10, None), (10, 3, 13)])
+def test_usage_accumulation_preserves_unknown_detail_counts(first, second, expected):
+    def usage(count):
+        return web_agent_app.NeMoGymResponseUsage.model_validate(
+            {
+                "input_tokens": 2,
+                "output_tokens": 3,
+                "total_tokens": 5,
+                "input_tokens_details": {"cached_tokens": count, "cache_write_tokens": count},
+                "output_tokens_details": {"reasoning_tokens": count},
+            }
+        )
+
+    earlier = usage(first)
+    later = usage(second)
+    total = web_agent_app._aggregate_usage(earlier, later)
+    assert total.input_tokens == 4
+    assert total.output_tokens == 6
+    assert total.total_tokens == 10
+    assert total.input_tokens_details.cached_tokens == expected
+    assert total.input_tokens_details.cache_write_tokens == expected
+    assert total.output_tokens_details.reasoning_tokens == expected
+    assert earlier.input_tokens_details.cached_tokens == first
+    assert later.output_tokens_details.reasoning_tokens == second

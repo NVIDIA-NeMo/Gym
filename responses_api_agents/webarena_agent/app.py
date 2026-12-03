@@ -24,7 +24,7 @@ from nemo_gym.agents.context_management import (
 from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.config import TOKEN_CAPTURE_BLOCK
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, accumulate_response_usage
 from nemo_gym.openai_utils import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
@@ -251,28 +251,7 @@ def _aggregate_usage(
     running: NeMoGymResponseUsage | None,
     latest: NeMoGymResponseUsage | None,
 ) -> NeMoGymResponseUsage | None:
-    if latest is None:
-        return running
-    if running is None:
-        return latest.model_copy(deep=True)
-    update: dict[str, Any] = {
-        "input_tokens": running.input_tokens + latest.input_tokens,
-        "output_tokens": running.output_tokens + latest.output_tokens,
-        "total_tokens": running.total_tokens + latest.total_tokens,
-    }
-    for field_name in ("input_tokens_details", "output_tokens_details"):
-        old_details = getattr(running, field_name, None)
-        new_details = getattr(latest, field_name, None)
-        if old_details is None or new_details is None:
-            continue
-        detail_update = {}
-        for detail_field in type(old_details).model_fields:
-            old_value = getattr(old_details, detail_field, None)
-            new_value = getattr(new_details, detail_field, None)
-            if isinstance(old_value, int | float) and isinstance(new_value, int | float):
-                detail_update[detail_field] = old_value + new_value
-        update[field_name] = old_details.model_copy(update=detail_update)
-    return running.model_copy(update=update)
+    return accumulate_response_usage(running, latest)
 
 
 def _cookies_after(current: Any, raw_response: Any) -> Any:
