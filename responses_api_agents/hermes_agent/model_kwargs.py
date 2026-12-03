@@ -7,6 +7,67 @@ import json
 from typing import Any
 
 
+# The assistant message the Model Server served, kept on the Hermes row built from it. Hermes stores and sends back a
+# rewritten copy (reasoning tags removed, text stripped of surrounding whitespace), so token capture could not match
+# the next call to the call that produced the turn. A plain key: the summary call drops underscore-prefixed keys
+# before it builds its request.
+_SERVED_MESSAGE_KEY = "gym_served_message"
+_SERVED_REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
+def _served_message(raw: Any) -> dict[str, Any]:
+    """The content and reasoning fields of one served Chat Completions message, as the Model Server sent them."""
+    extra = getattr(raw, "model_extra", None) or {}
+    served: dict[str, Any] = {"content": getattr(raw, "content", None)}
+    for key in _SERVED_REASONING_FIELDS:
+        value = getattr(raw, key, None)
+        if value is None:
+            value = extra.get(key)
+        if value is not None:
+            served[key] = value
+    return served
+
+
+def _send_served_messages(api_messages: list[Any]) -> None:
+    """Send each earlier assistant turn back as it was served, in this request only.
+
+    Hermes's stored history and its result keep its own text. Tool calls are left as Hermes sends them.
+    """
+    for index, message in enumerate(api_messages):
+        if not isinstance(message, dict) or _SERVED_MESSAGE_KEY not in message:
+            continue
+        message = {**message}
+        served = message.pop(_SERVED_MESSAGE_KEY)
+        if isinstance(served, dict) and message.get("role") == "assistant":
+            # Capture reads a null and an empty content the same way; a string is valid without tool calls too.
+            message["content"] = served.get("content") or ""
+            for key in _SERVED_REASONING_FIELDS:
+                if key in served:
+                    message[key] = served[key]
+                else:
+                    message.pop(key, None)
+        api_messages[index] = message
+
+
+def _keep_served_tool_call_ids(tool_calls: list) -> list:
+    return tool_calls
+
+
+def _install_served_tool_call_ids() -> None:
+    """Keep the tool call IDs the Model Server served.
+
+    Hermes renames vLLM's ``chatcmpl-tool-*`` IDs to ``call_<digest>`` in a turn with two or more tool calls, in the
+    stored turn and in its tool results, so token capture could not match the next call to the one that served them.
+    """
+    try:
+        from agent import message_sanitization, turn_tool_round, turn_tool_validation
+    except ImportError:  # Not running inside the pinned Hermes runtime.
+        return
+    for module in (message_sanitization, turn_tool_round, turn_tool_validation):
+        if hasattr(module, "normalize_provider_tool_call_ids"):
+            module.normalize_provider_tool_call_ids = _keep_served_tool_call_ids
+
+
 class _SummaryCompatChildren(list):
     """Install Gym's summary adapter before a delegated child starts running."""
 
@@ -90,11 +151,14 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         return
     agent._disable_streaming = agent._disable_streaming_seed = True
     _install_continuation_fragment_capture()
+    _install_served_tool_call_ids()
     original_build_kwargs = agent._build_api_kwargs
     original_build_message = agent._build_assistant_message
     original_handle_max_iterations = agent._handle_max_iterations
 
     def build_kwargs(api_messages: list, tools_for_api: list | None = None) -> dict[str, Any]:
+        # Every request, the summary included, is built here after Hermes's last rewrite of its copy of the history.
+        _send_served_messages(api_messages)
         kwargs = _model_api_kwargs(
             original_build_kwargs(api_messages, tools_for_api=tools_for_api),
             preserve_reasoning_history=preserve_reasoning_history,
@@ -121,12 +185,16 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         raw = response.choices[0].message
         fields = ("prompt_token_ids", "generation_token_ids", "generation_log_probs", "routed_experts")
         bundle = {key: value for key in fields if (value := getattr(raw, key, None)) is not None}
-        if bundle:
-            # NormalizedResponse keeps only recognized provider fields. Carry the data
-            # on this exact response, so retries, summaries and child turns cannot swap it.
-            normalized.provider_data = {**(normalized.provider_data or {}), "gym_training": bundle}
+        served = _served_message(raw)
+        # NormalizedResponse keeps only recognized provider fields. Carry the data
+        # on this exact response, so retries, summaries and child turns cannot swap it.
+        normalized.provider_data = {
+            **(normalized.provider_data or {}),
+            _SERVED_MESSAGE_KEY: served,
+            **({"gym_training": bundle} if bundle else {}),
+        }
         if summary_responses is not None:
-            summary_responses.append(bundle)
+            summary_responses.append({**bundle, _SERVED_MESSAGE_KEY: served})
         return normalized
 
     original_get_transport = agent._get_transport
@@ -149,7 +217,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
 
     def build_message(assistant_message: Any, finish_reason: str) -> dict[str, Any]:
         message = original_build_message(assistant_message, finish_reason)
-        message.update((assistant_message.provider_data or {}).get("gym_training", {}))
+        provider_data = assistant_message.provider_data or {}
+        message.update(provider_data.get("gym_training", {}))
+        if _SERVED_MESSAGE_KEY in provider_data:
+            message[_SERVED_MESSAGE_KEY] = provider_data[_SERVED_MESSAGE_KEY]
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
