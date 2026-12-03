@@ -77,6 +77,8 @@ class CuaGymResourcesServerConfig(WebArenaResourcesServerConfig):
 
     sandbox_provider: str | dict[str, Any] | None = None
     episode_sandbox_image: str | None = None
+    browser_sandbox_image: str | None = None
+    browser_sandbox: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=3600))
     episode_sandbox: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=300))
 
     hub_base_url: str = "http://localhost"

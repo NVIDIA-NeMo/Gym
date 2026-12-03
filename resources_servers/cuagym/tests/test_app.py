@@ -404,6 +404,7 @@ def test_spread_gen_places_browser_actors_round_robin(monkeypatch: pytest.Monkey
     monkeypatch.setattr(cuagym_app.CuaGymBrowserWorker, "options", options)
 
     monkeypatch.setattr(type(server), "_episode_program_sandbox", lambda self: {"provider": {}, "spec": None})
+    monkeypatch.setattr(type(server), "_browser_sandbox", lambda self: {"provider": {}, "spec": None})
 
     assert [server._create_worker() for _ in range(3)] == ["worker-1", "worker-2", "worker-3"]
     strategies = [call.kwargs["scheduling_strategy"] for call in options.call_args_list]

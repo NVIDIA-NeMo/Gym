@@ -14,6 +14,7 @@ cuagym_resources_server:
       # The provider must enforce hosts_only egress; local host-process providers are unsupported.
       sandbox_provider: sandbox
       episode_sandbox_image: ${oc.env:CUA_GYM_PROGRAM_IMAGE,null}
+      browser_sandbox_image: ${oc.env:CUA_GYM_BROWSER_IMAGE,null}
       episode_sandbox:
         ttl_s: 300
       # Use an address reachable from the sandbox, not localhost.

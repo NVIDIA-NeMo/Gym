@@ -35,8 +35,9 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from nemo_gym.sandbox import SandboxConfig, resolve_provider_config
 from resources_servers.cuagym.actor_pool import BrowserActorPool
+from resources_servers.cuagym.browser_sandbox import browser_spec, isolated_browser_provider
 from resources_servers.cuagym.browser_worker import CuaGymBrowserWorker
-from resources_servers.cuagym.egress import hub_hosts
+from resources_servers.cuagym.egress import LOOPBACK_HOSTS, egress_allow_hosts, hub_hosts
 from resources_servers.cuagym.hub_apps import ENDPOINTS_YAML_ENV, endpoint_overrides
 from resources_servers.cuagym.schemas import CuaGymResourcesServerConfig
 from resources_servers.cuagym.session_server import (
@@ -129,6 +130,39 @@ class CuaGymResourcesServer(WebArenaResourcesServer):
             "spec": self.sandboxes.spec(config, image=self.config.episode_sandbox_image, workdir="/tmp"),
         }
 
+    def _browser_sandbox(self) -> dict[str, Any]:
+        if self.config.sandbox_provider is None or not self.config.browser_sandbox_image:
+            raise ValueError("Configure sandbox_provider and browser_sandbox_image for isolated CUA-Gym browsers")
+        endpoints = endpoint_overrides()
+        hosts = egress_allow_hosts(
+            hub_base_url=self.config.hub_base_url,
+            endpoints=endpoints["endpoints"],
+            extra=self.config.egress_allow_extra_hosts,
+            exclude_apps=self.config.egress_exclude_endpoint_apps,
+        )
+        # Loopback is the sandbox itself. Never grant it as a route to the controller host.
+        hosts = [host for host in hosts if host not in LOOPBACK_HOSTS]
+        config = SandboxConfig.model_validate(
+            {
+                **self.config.browser_sandbox.model_dump(),
+                "ttl_s": 3600,
+                "network": "hosts_only",
+                "allowed_hosts": hosts,
+                "env": {},
+                "model_server": None,
+                "tool_servers": [],
+                "provider_options": {},
+            }
+        )
+        provider = isolated_browser_provider(
+            resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+        )
+        spec = self.sandboxes.spec(config, image=self.config.browser_sandbox_image, workdir="/opt/gym")
+        return {
+            "provider": provider,
+            "spec": browser_spec(spec, self.config, endpoints),
+        }
+
     def _create_worker(self) -> Any:
         actor_env = _browser_actor_env()
         runtime_env: dict[str, Any] = {"py_executable": sys.executable}
@@ -147,7 +181,7 @@ class CuaGymResourcesServer(WebArenaResourcesServer):
         if self.config.browser_actor_resources:
             actor_options["resources"] = self.config.browser_actor_resources
         return CuaGymBrowserWorker.options(**actor_options).remote(
-            self.config.model_dump(mode="json"), self._episode_program_sandbox()
+            self.config.model_dump(mode="json"), self._episode_program_sandbox(), self._browser_sandbox()
         )
 
 

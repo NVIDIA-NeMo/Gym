@@ -24,6 +24,7 @@ cuagym_resources_server:
       # IP is a one-line change here, never a dataset reconversion.
       sandbox_provider: sandbox
       episode_sandbox_image: ${oc.env:CUA_GYM_PROGRAM_IMAGE,null}
+      browser_sandbox_image: ${oc.env:CUA_GYM_BROWSER_IMAGE,null}
       episode_sandbox:
         ttl_s: 300
       hub_base_url: ${oc.env:CUA_GYM_HUB_URL,http://localhost}
