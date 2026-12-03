@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
@@ -158,20 +159,59 @@ def test_capture_configuration_refuses_prefix_matching_across_openclaw_rewrites(
     assert baseline == original
 
 
-@pytest.mark.parametrize("inline_tokens", [False, True])
+@pytest.mark.parametrize("inline_tokens", [False, True, "false", "true", "off", "yes", 0, 1])
 @pytest.mark.parametrize("rollout_id", [None, "rollout"])
 def test_bound_model_inline_tokens_cannot_silently_disappear_from_openclaw_replay(inline_tokens, rollout_id):
     agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
-    agent.server_client.global_config_dict = {
-        "policy": {"responses_api_models": {"vllm_model": {"return_token_id_information": inline_tokens}}},
-    }
+    agent.server_client.global_config_dict = OmegaConf.create(
+        {
+            "policy": {"responses_api_models": {"vllm_model": {"return_token_id_information": inline_tokens}}},
+        }
+    )
     with patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"):
-        if inline_tokens:
+        if inline_tokens in (True, "true", "yes", 1):
             with pytest.raises(HTTPException, match="inline model token arrays") as rejected:
                 agent._build_openclaw_config({}, rollout_id)
             assert rejected.value.status_code == 422
         else:
             assert agent._build_openclaw_config({}, rollout_id)["models"]["providers"]["nemo"]["models"]
+
+
+@pytest.mark.parametrize("external_provider", [False, True])
+def test_capture_guard_allows_requests_without_bound_model_capture(external_provider, tmp_path):
+    agent = _make_agent(
+        model_server=None if external_provider else ModelServerRef(type="responses_api_models", name="policy")
+    )
+    agent.server_client.global_config_dict = {
+        "token_id_capture": {
+            "enabled": True,
+            "all_agents": True,
+            "parent_resolution": "fingerprint",
+            "dir": str(tmp_path),
+        },
+        "policy": {"responses_api_models": {"vllm_model": {"return_token_id_information": False}}},
+    }
+    observed = []
+
+    async def run(*args, rollout_id=None, **kwargs):
+        observed.append((rollout_id, agent._token_id_capture_enabled()))
+        agent._build_openclaw_config({}, rollout_id)
+        return (
+            parse_openclaw_session_items([native_reply("served-final")]),
+            {"input_tokens": 1, "output_tokens": 1},
+            agent.config.model,
+        )
+
+    path = "/ng-rollout/r/" + ("training-token-capture/" if external_provider else "") + "v1/responses"
+    with (
+        patch.object(agent, "_run_openclaw", run),
+        patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"),
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        response = client.post(path, json={"input": "task"})
+    assert response.status_code == 200, response.text
+    assert observed == [("r", external_provider)]
+    assert response.json()["output"][-1]["content"][0]["text"] == "Done"
 
 
 def test_uncorrelated_inline_call_is_not_qualified_by_global_source_history_settings():
@@ -193,5 +233,14 @@ def test_uncorrelated_inline_call_is_not_qualified_by_global_source_history_sett
 def test_capture_guard_does_not_infer_inline_training_from_an_unlisted_model():
     agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
     agent.server_client.global_config_dict = {"other": {"responses_api_models": {"vllm_model": {}}}}
+    with patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"):
+        assert agent._build_openclaw_config({}, "rollout")["models"]["providers"]["nemo"]["models"]
+
+
+def test_capture_guard_preserves_a_quoted_agent_opt_out(tmp_path):
+    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
+    agent.server_client.global_config_dict = OmegaConf.create(
+        {"token_id_capture": {"enabled": True, "all_agents": "false", "dir": str(tmp_path)}}
+    )
     with patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"):
         assert agent._build_openclaw_config({}, "rollout")["models"]["providers"]["nemo"]["models"]

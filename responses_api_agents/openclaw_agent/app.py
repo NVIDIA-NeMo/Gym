@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -1699,9 +1699,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if isinstance(global_config, Mapping):
             capture = token_capture_config(global_config)
             capture_active = (
-                rollout_id is not None
+                self.config.model_server is not None
+                and rollout_id is not None
                 and capture.enabled
                 and (capture.token_id_capture.all_agents or self.config.token_id_capture)
+                and self._token_id_capture_enabled()
             )
             if capture_active and capture.token_id_capture.parent_resolution != "source_history":
                 raise HTTPException(
@@ -1713,7 +1715,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             bound_model = global_config.get(self.config.model_server.name) if self.config.model_server else None
             model_definitions = bound_model.get("responses_api_models") if isinstance(bound_model, Mapping) else None
             inline_tokens = isinstance(model_definitions, Mapping) and any(
-                isinstance(model_config, Mapping) and model_config.get("return_token_id_information") is True
+                isinstance(model_config, Mapping)
+                and TypeAdapter(bool).validate_python(model_config.get("return_token_id_information", False))
                 for model_config in model_definitions.values()
             )
             if inline_tokens and not (
