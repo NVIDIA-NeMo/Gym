@@ -663,7 +663,8 @@ class PrefixPassKContext(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    prefix_pass_k: AgentContextArtifact
+    # Optional so that a seed without it reaches the agent's own refusals, a lent sandbox's first.
+    prefix_pass_k: Optional[AgentContextArtifact] = None
 
 
 @dataclass
@@ -703,15 +704,16 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PrefixPassKSession:
         """Take the episode's tool grant and the row's prefix; refuse (422) a seed this agent cannot run."""
-        if self.config.tool_executor != "resources_server":
-            raise AgentSeedRejectedError(
-                "prefix_pass_k_agent serves agent sessions only with tool_executor: resources_server; "
-                "sandbox arms run through its /run"
-            )
+        # Checked first, so a lent sandbox gets this refusal whatever the executor.
         if body.sandbox_access is not None:
             raise AgentSeedRejectedError(
                 "prefix_pass_k_agent does not support sandbox access: its agent sessions run tools through the "
                 "resources server's grant"
+            )
+        if self.config.tool_executor != "resources_server":
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent serves agent sessions only with tool_executor: resources_server; "
+                "sandbox arms run through its /run"
             )
         accesses = self.effective_tool_accesses(body)
         direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
@@ -721,7 +723,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 "set resources_tool_transports: [direct_http] on the Environment Server"
             )
         context = self.parse_agent_context(body)
-        if context is None:
+        if context is None or context.prefix_pass_k is None:
             raise AgentSeedRejectedError("prefix_pass_k_agent needs the row's prefix in agent_context.prefix_pass_k")
         if self.config.agent_context_root is None:
             raise AgentSeedRejectedError("prefix_pass_k_agent has no agent_context_root to read prefixes under")

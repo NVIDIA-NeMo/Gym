@@ -2151,6 +2151,15 @@ class TestAgentSession:
         with pytest.raises((AGENT.AgentSeedRejectedError, ValueError), match=match):
             asyncio.run(agent._seed_agent_session_state(_seed(**seed_kwargs)))
 
+    @pytest.mark.parametrize("executor", ["resources_server", "sandbox"])
+    def test_a_lent_sandbox_is_refused_in_the_words_the_compliance_probe_reads(self, prefix_root, executor):
+        seed = _seed()
+        # Any lent sandbox: the refusal comes before the agent looks at it.
+        object.__setattr__(seed, "sandbox_access", object())
+        agent = _session_agent(prefix_root, tool_executor=executor)
+        with pytest.raises(AGENT.AgentSeedRejectedError, match="does not support sandbox access"):
+            asyncio.run(agent._seed_agent_session_state(seed))
+
     def _activate(self, agent, state, replies=()):
         replies = iter(replies)
 
