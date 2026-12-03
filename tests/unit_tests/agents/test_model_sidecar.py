@@ -380,7 +380,10 @@ def test_stop_during_model_spawn_reaps_child_and_preserves_shutdown_result(
     monkeypatch.setattr(server_supervisor, "run_command", spawn)
     monkeypatch.setenv("NEMO_GYM_OTEL_ENABLED", "0")
     try:
-        code = _serve(tmp_path, "test", start_timeout_s=5, grace_s=0.5, max_lifetime_s=5)
+        # The forced case must outlast the grace period, so it keeps it short. The graceful case ends on the
+        # interrupt, so a long grace costs no time and a loaded machine cannot turn it into a kill.
+        grace_s = 0.5 if force_shutdown else 30
+        code = _serve(tmp_path, "test", start_timeout_s=5, grace_s=grace_s, max_lifetime_s=5)
         assert child is not None and child.poll() == (-signal.SIGKILL if force_shutdown else -signal.SIGINT)
         assert code == int(force_shutdown)
     finally:
