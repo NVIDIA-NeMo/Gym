@@ -8,6 +8,9 @@ The official repository stores tasks as BenchFlow `task.md` packages. Both prepa
 Harbor's `instruction.md`, `task.toml`, `environment/`, `tests/`, and `solution/` layout. They preserve the task
 prompt, verifier files, Docker build context, timeouts, CPU/memory/storage limits, and per-task network policy.
 
+The examples below use either `miniswe_sandboxed_agent` or `harbor_agent_general`. Export
+`NEMO_GYM_ALLOW_LEGACY_RELAY=1` before starting these agents and any separate legacy relay collector.
+
 There are two ways to run it:
 
 - **On the `harbor` environment server (default).** Each skill condition is a Harbor dataset entry,
@@ -163,7 +166,7 @@ change the configured input-context limit.
 Use `benchmarks/skillsbench/harbor_opensandbox.yaml` with `gym eval submit`.
 The general Harbor adapter runs OpenHands in a Ray worker alongside Gym's model
 server; terminal commands execute in OpenSandbox, so the worker needs no Docker
-daemon. Set `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` in the driver job.
+daemon. Set `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY`, and `NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the driver job.
 Preparation installs Ray in the driver environment, as required by the general
 adapter. Set `skillsbench_max_input_tokens` to match the policy model context
 limit; this avoids indexing the native Harbor agent list in flat launcher overrides.

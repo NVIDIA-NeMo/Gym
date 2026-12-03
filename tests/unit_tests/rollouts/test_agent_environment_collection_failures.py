@@ -107,6 +107,7 @@ async def _collect(monkeypatch, statuses: list[int]):
             head_server_config=BaseServerConfig(host="127.0.0.1", port=1),
             global_config_dict=OmegaConf.create(global_config),
         )
+        monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
         env = LegacyAgentEnvironmentServer(
             config=LegacyAgentEnvironmentServerConfig(
                 name="environment",

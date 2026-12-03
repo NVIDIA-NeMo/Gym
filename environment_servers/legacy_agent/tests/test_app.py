@@ -18,7 +18,7 @@ from pydantic import ConfigDict
 
 from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, LegacyAgentEnvironmentServerConfig
 from nemo_gym.client import ServerClient
-from nemo_gym.config import AgentServerRef, BaseServerConfig
+from nemo_gym.config import AgentServerRef, BaseServerConfig, ConfigError
 from nemo_gym.server_runtime import SimpleServer
 
 
@@ -45,6 +45,24 @@ class _Client(ServerClient):
         return self.responses.pop(0)
 
 
+@pytest.fixture(autouse=True)
+def allow_legacy_relay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes", " 1", "1 "])
+def test_relay_refuses_startup_without_exact_opt_in(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    else:
+        monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", value)
+    with pytest.raises(ConfigError, match="legacy_agent /run relay") as error:
+        _app()
+    assert "NEMO_GYM_ALLOW_LEGACY_RELAY=1" in str(error.value)
+    assert "terminal_bench_2_1/terminus_2" in str(error.value)
+    assert "single_agent_turn" in str(error.value)
+
+
 def _config(**limits: float | None) -> LegacyAgentEnvironmentServerConfig:
     return LegacyAgentEnvironmentServerConfig(
         name="environment",
@@ -54,6 +72,20 @@ def _config(**limits: float | None) -> LegacyAgentEnvironmentServerConfig:
         agent_server=AgentServerRef(type="responses_api_agents", name="agent"),
         **limits,
     )
+
+
+def test_dry_run_validates_the_relay_without_permission_to_serve(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    config = OmegaConf.create({"dry_run": True})
+    monkeypatch.setattr("nemo_gym.server_runtime.base_server.get_global_config_dict", lambda: config)
+    monkeypatch.setattr(ServerClient, "load_head_server_config", lambda: BaseServerConfig(host="head", port=1))
+    monkeypatch.setattr(LegacyAgentEnvironmentServer, "load_config_from_global_config", _config)
+    monkeypatch.setattr(LegacyAgentEnvironmentServer, "setup_webserver", lambda self: pytest.fail("started serving"))
+
+    assert LegacyAgentEnvironmentServer.run_webserver() is None
+    config.dry_run = False
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        LegacyAgentEnvironmentServer.run_webserver()
 
 
 def _app(*responses: _Upstream) -> tuple[TestClient, _Client]:
@@ -69,7 +101,8 @@ def _app(*responses: _Upstream) -> tuple[TestClient, _Client]:
 
 def test_run_relays_body_headers_and_cookies_to_the_agent() -> None:
     body = orjson.dumps({"responses_create_params": {"input": "task"}, "_ng_task_index": 3})
-    app, client = _app(_Upstream(b'{"reward": 1.0}'))
+    with pytest.warns(FutureWarning, match="Continuing because NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        app, client = _app(_Upstream(b'{"reward": 1.0}'))
 
     response = app.post(
         "/run",

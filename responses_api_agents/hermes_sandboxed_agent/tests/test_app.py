@@ -16,6 +16,7 @@ import pytest
 
 from nemo_gym.agents import DEFAULT_CLEANUP_TIMEOUT
 from nemo_gym.client import ServerClient
+from nemo_gym.config import ConfigError
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
@@ -31,7 +32,8 @@ from responses_api_agents.hermes_sandboxed_agent.runner import progress_result, 
 
 
 @pytest.fixture
-def agent(tmp_path):
+def agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     return HermesSandboxedAgent(
         config=HermesSandboxedAgentConfig(
             name="hermes",
@@ -56,6 +58,10 @@ def test_only_the_main_process_logs_the_deprecation_once(agent, caplog, monkeypa
     with caplog.at_level(logging.WARNING, logger=app.__name__):
         for _ in range(2):
             HermesSandboxedAgent(config=agent.config, server_client=MagicMock(spec=ServerClient))
+
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        HermesSandboxedAgent(config=agent.config, server_client=MagicMock(spec=ServerClient))
 
     warnings = [r.getMessage() for r in caplog.records if r.name == app.__name__]
     assert warnings == ([] if worker else [app.DEPRECATION_WARNING])

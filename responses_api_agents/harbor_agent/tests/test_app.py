@@ -14,7 +14,6 @@
 # limitations under the License.
 import json
 import tempfile
-from asyncio import Semaphore
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +22,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest, ConfigError
 from nemo_gym.core import (
     ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -252,11 +252,7 @@ def _make_server(**config_overrides) -> HarborAgent:
     )
     defaults.update(config_overrides)
     config = HarborAgentConfig(**defaults)
-    return HarborAgent.model_construct(
-        config=config,
-        server_client=MagicMock(),
-        sem=Semaphore(config.concurrency),
-    )
+    return HarborAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def _make_run_request(instance_id="scientific::test_task_123", **kwargs) -> HarborRunRequest:
@@ -326,6 +322,12 @@ def _harbor_run_mocks(
 # ===========================================================================
 
 
+@pytest.fixture
+def allow_legacy_relay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+
+
+@pytest.mark.usefixtures("allow_legacy_relay")
 class TestApp:
     def test_setup_webserver_registers_aggregate_metrics_route(self):
         # Regression test: HarborAgent.setup_webserver() replaces (rather than extends)
@@ -997,18 +999,22 @@ class TestLLMClientTeardown:
         client.aclose.assert_awaited_once()
 
 
-def test_startup_logs_the_deprecation_notice(caplog) -> None:
-    """The server says on startup that it is deprecated, where its replacement lives, and that users need not act yet."""
-    server = _make_server()
+@pytest.mark.parametrize("value", [None, "", "0", "true"])
+def test_direct_startup_requires_literal_opt_in(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY", raising=False)
+    else:
+        monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", value)
+    with pytest.raises(ConfigError, match="environment_servers/harbor.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        _make_server()
+
+
+@pytest.mark.usefixtures("allow_legacy_relay")
+def test_startup_logs_the_deprecation_notice(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="responses_api_agents.harbor_agent.app"):
-        server.model_post_init(None)
-    notices = {record.getMessage() for record in caplog.records if "deprecated" in record.getMessage()}
-    assert len(notices) == 1
-    (notice,) = notices
+        server = _make_server()
+    (notice,) = [record.getMessage() for record in caplog.records if "deprecated" in record.getMessage()]
     assert "responses_api_agents/harbor_agent is deprecated" in notice
     assert "environment_servers/harbor" in notice
-    # The notice names the repo path, not a docs URL, so it does not break when the docs pages move.
-    assert "docs.nvidia.com" not in notice
-    # Users of the built-in benchmarks did not pick this agent, so the notice says no action is needed yet.
-    assert "no action is needed" in notice
+    assert "NEMO_GYM_ALLOW_LEGACY_RELAY=1" in notice
     assert server.sem is not None

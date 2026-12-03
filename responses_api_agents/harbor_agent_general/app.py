@@ -44,7 +44,13 @@ from nemo_gym.client import (
     is_global_aiohttp_client_setup,
     set_global_aiohttp_client,
 )
-from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, get_global_config_dict
+from nemo_gym.config import (
+    ALLOW_LEGACY_RELAY_ENV_VAR_NAME,
+    ROLLOUT_INDEX_KEY_NAME,
+    TASK_INDEX_KEY_NAME,
+    get_global_config_dict,
+    require_legacy_opt_in,
+)
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -281,15 +287,14 @@ class HarborAgent(SimpleResponsesAPIAgent):
     _sem: asyncio.Semaphore = PrivateAttr()
     _worker_http_config: GlobalAIOHTTPAsyncClientConfig = PrivateAttr()
 
-    def model_post_init(self, context) -> None:
+    def model_post_init(self, context: object, /) -> None:
+        if context is not self._dry_run_context:
+            migration = "responses_api_agents/harbor_agent_general is deprecated. Use environment_servers/harbor for Harbor tasks."
+            require_legacy_opt_in(migration)
+            logger.warning("%s Continuing because %s=1.", migration, ALLOW_LEGACY_RELAY_ENV_VAR_NAME)
         global_config = get_global_config_dict()
         self._sem = asyncio.Semaphore(global_config.get(NUM_SAMPLES_IN_PARALLEL_KEY_NAME) or 1)
         self._worker_http_config = GlobalAIOHTTPAsyncClientConfig.model_validate(global_config)
-        logger.warning(
-            "responses_api_agents/harbor_agent_general is deprecated. The built-in benchmarks that use it will be migrated to "
-            "the harbor environment server (environment_servers/harbor, see its README.md); no action is needed "
-            "from you yet. New work should use the harbor environment server."
-        )
 
     def _configure_job_for_run(self, job_config: JobConfig, body: HarborRunRequest) -> None:
         """Customize a request's copied job without modifying the shared template."""

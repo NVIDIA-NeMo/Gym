@@ -22,6 +22,11 @@ from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.miniswe_sandboxed_agent import harness as module
 
 
+@pytest.fixture(autouse=True)
+def enable_legacy_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+
+
 class ProcessSandbox:
     def __init__(self, directory):
         self.directory = directory

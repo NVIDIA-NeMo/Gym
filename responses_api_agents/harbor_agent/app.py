@@ -32,9 +32,11 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.config import (
+    ALLOW_LEGACY_RELAY_ENV_VAR_NAME,
     ModelServerRef,
     get_first_server_config_dict,
     get_global_config_dict,
+    require_legacy_opt_in,
 )
 from nemo_gym.core import (
     AGENT_RUN_ERROR,
@@ -236,13 +238,14 @@ class HarborAgent(SimpleResponsesAPIAgent):
     sem: Semaphore = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    def model_post_init(self, __context: Any) -> None:
+    def model_post_init(self, context: object, /) -> None:
+        if context is not self._dry_run_context:
+            migration = (
+                "responses_api_agents/harbor_agent is deprecated. Use environment_servers/harbor for Harbor tasks."
+            )
+            require_legacy_opt_in(migration)
+            LOGGER.warning("%s Continuing because %s=1.", migration, ALLOW_LEGACY_RELAY_ENV_VAR_NAME)
         self.sem = Semaphore(self.config.concurrency)
-        LOGGER.warning(
-            "responses_api_agents/harbor_agent is deprecated. The built-in benchmarks that use it will be migrated to "
-            "the harbor environment server (environment_servers/harbor, see its README.md); no action is needed "
-            "from you yet. New work should use the harbor environment server."
-        )
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()

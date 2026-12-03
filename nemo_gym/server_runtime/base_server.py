@@ -329,6 +329,8 @@ def _unblock_shutdown_signals() -> None:
 
 
 class SimpleServer(BaseServer):
+    # Only run_webserver's validation-only construction receives this Pydantic context.
+    _dry_run_context: ClassVar[object] = object()
     server_client: ServerClient
     # Servers that use Ray must declare `ray_enabled = True` on the class their entrypoint runs. Gym reads it
     # before launch to decide whether to start Ray, and connects only those servers to it.
@@ -782,7 +784,12 @@ repr(e): {repr(e)}"""
             head_server_config=ServerClient.load_head_server_config(),
             global_config_dict=global_config_dict,
         )
-        server = cls(config=server_config, server_client=server_client)
+        if global_config_dict[DRY_RUN_KEY_NAME]:
+            server = cls.model_validate(
+                {"config": server_config, "server_client": server_client}, context=cls._dry_run_context
+            )
+        else:
+            server = cls(config=server_config, server_client=server_client)
         startup.mark("init_server")
         # Before the dry-run return, so a dry run reports the misconfiguration too.
         refuse_unsupported_num_workers(server)

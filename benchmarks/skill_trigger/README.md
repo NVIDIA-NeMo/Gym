@@ -60,6 +60,8 @@ The package contains standard Harbor task directories and `gym.jsonl`. Expected 
 
 ## Run
 
+The Gym configs start `harbor_agent_general`. Export `NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the launcher and any separate legacy relay collector.
+
 Supply `OPENAI_API_KEY` in the worker environment. The supplied profiles use an OpenAI-compatible endpoint and Harbor's `openai/MODEL_ID` naming. Pi uses the Responses API. Set paths and the manifest hash explicitly; keep keys out of YAML and command arguments.
 
 Dataset discovery uses literal paths. For custom task locations, save a run overlay

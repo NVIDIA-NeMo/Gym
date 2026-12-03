@@ -14,7 +14,7 @@ without editing any config. To ablate the harness, hold everything else fixed �
 gym list agents
 gym eval run \
     --benchmark terminal_bench_2_1/opencode \
-    --agent-type terminus_2_sandboxed_agent \
+    --agent-type terminus_2_agent \
     --sandbox opensandbox \
     --model-type vllm_model
 ```
@@ -27,7 +27,7 @@ Each run writes its own `_aggregate_metrics.json` next to its rollouts file. Com
 | Harness | Pass rate |
 |---|---|
 | `opencode_agent` | 41% |
-| `terminus_2_sandboxed_agent` | 68% |
+| `terminus_2_agent` | 68% |
 
 A spread this size, with the model and dataset held identical, means the harness — not the model — is the lever to pull. Refer to [Diagnose Results](/evaluation/diagnose-results) to have an agent explain *why* the harnesses diverged, or [Aggregate Metrics](/evaluation/aggregate-metrics) to build your own comparison across shards. For the flag reference itself, see
 [Swapping the agent](/reference/cli-commands#swapping-the-agent).
@@ -57,9 +57,11 @@ runs it, so metrics and `gym env status` report what actually ran. Composing
 `terminus_2_sandboxed_agent` onto `terminal_bench_2_1_opencode_sandboxed_agent` produces
 `terminal_bench_2_1_terminus_2_sandboxed_agent`.
 
-That name is what you use to route rollouts when the servers are already up:
+That name routes rollouts when the servers are already up. This example uses the deprecated `legacy_agent`
+relay, so enable it in both command environments.
 
 ```bash
+export NEMO_GYM_ALLOW_LEGACY_RELAY=1
 gym env start \
     --benchmark terminal_bench_2_1/opencode_legacy_agent \
     --agent-type terminus_2_sandboxed_agent \

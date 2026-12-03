@@ -510,6 +510,8 @@ class Deployment:
             "SLOW_VERIFY_LOG": str(self.slow_verify_log),
             "PYTHONPATH": _pythonpath(),
         }
+        if self.topology in ("relay", "counter") and name == "environment":
+            env["NEMO_GYM_ALLOW_LEGACY_RELAY"] = "1"
         log = open(self.log_dir / f"{name}.log", "a")
         self.procs[name] = subprocess.Popen(
             [sys.executable, "app.py"],

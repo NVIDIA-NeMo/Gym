@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.middleware.sessions import SessionMiddleware
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.config import ConfigError
 from nemo_gym.server_runtime import RolloutContextMiddleware
 from nemo_gym.server_runtime.base_server import refuse_unsupported_num_workers
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
@@ -544,6 +545,10 @@ def test_legacy_and_session_configurations_log_the_adapter_deprecation_once(
     with caplog.at_level(logging.WARNING, logger=module.__name__):
         for _ in range(2):
             module.MiniSWESandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        module.MiniSWESandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
     warnings = [r.getMessage() for r in caplog.records if r.name == module.__name__]
     assert warnings == ([module.DEPRECATION_WARNING] if not worker else [])

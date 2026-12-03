@@ -6,6 +6,7 @@ relayed through legacy_agent."""
 
 from pathlib import Path
 
+import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, LegacyAgentEnvironmentServerConfig
@@ -82,9 +83,10 @@ def test_selecting_the_simple_agent_keeps_the_step_loop() -> None:
     assert "simple_agent" not in config
 
 
-def test_an_agent_without_agent_sessions_is_relayed_to_its_own_run() -> None:
+def test_an_agent_without_agent_sessions_is_relayed_to_its_own_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """The compaction agent keeps no agent session, so composition replaces the step loop's server with a legacy_agent
     relay to the composed agent's /run, which runs its own loop."""
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     config = _resolve(
         OFFICEENV, MODEL, "responses_api_agents/simple_agent_with_compaction/configs/simple_agent_with_compaction.yaml"
     )

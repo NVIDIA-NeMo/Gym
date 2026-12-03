@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from nemo_gym.config.global_config import (
         AGENT_REF_KEY_NAME,
         AGENT_SESSION_AGENT_TYPES,
+        ALLOW_LEGACY_RELAY_ENV_VAR_NAME,
         ATTEMPT_INDEX_KEY_NAME,
         CACHE_DIR_KEY_NAME,
         DISALLOWED_PORTS_KEY_NAME,
@@ -74,6 +75,8 @@ if TYPE_CHECKING:
         get_hf_token,
         maybe_get_global_config_dict,
         model_call_sampling_config,
+        require_legacy_opt_in,
+        require_legacy_relay_opt_in,
         taskset_environment_server_name,
     )
     from nemo_gym.config.server_metadata import ServerMetadata, visit_agent_server, visit_resources_server
@@ -84,6 +87,7 @@ if TYPE_CHECKING:
 _PUBLIC_API = {
     "AGENT_REF_KEY_NAME": "global_config",
     "AGENT_SESSION_AGENT_TYPES": "global_config",
+    "ALLOW_LEGACY_RELAY_ENV_VAR_NAME": "global_config",
     "ATTEMPT_INDEX_KEY_NAME": "global_config",
     "AgentServerRef": "config_types",
     "AggregateMetrics": "config_types",
@@ -133,6 +137,8 @@ _PUBLIC_API = {
     "maybe_get_global_config_dict": "global_config",
     "maybe_get_server_instance_config": "config_types",
     "model_call_sampling_config": "global_config",
+    "require_legacy_opt_in": "global_config",
+    "require_legacy_relay_opt_in": "global_config",
     "taskset_environment_server_name": "global_config",
     "visit_agent_server": "server_metadata",
     "visit_resources_server": "server_metadata",

@@ -16,12 +16,14 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from harbor.models.trajectories import Trajectory
 
 import nemo_gym.client.http_client
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ConfigError
 from responses_api_agents.harbor_agent_general import app
 from responses_api_agents.harbor_agent_general.app import HarborAgent, HarborVerifyResponse
 
@@ -331,6 +333,7 @@ def test_an_agent_timeout_without_a_test_result_is_a_terminal_graded_zero(tmp_pa
     """The row is scored 0.0 and completed, unmasked, named agent_timeout: no resume runs it again."""
     from responses_api_agents.harbor_agent_general import app
 
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
     agent = HarborAgent.model_construct()
     agent.config = app.HarborAgentConfig.model_validate(
@@ -419,6 +422,7 @@ async def test_run_job_rejects_a_graded_timeout_beside_another_failed_step(tmp_p
 @pytest.fixture
 def agent(monkeypatch: pytest.MonkeyPatch) -> HarborAgent:
     """An agent built without a server: compute_metrics reads only the rollouts it is handed."""
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
     return HarborAgent.model_construct()
 
@@ -635,19 +639,44 @@ async def test_a_failed_trial_names_the_phase_it_was_in(tmp_path, monkeypatch, r
     assert " reason=SandboxApiException] Harbor trial failed with SandboxApiException: sandbox ended" in message
 
 
-def test_startup_logs_the_deprecation_notice(agent: HarborAgent, caplog: pytest.LogCaptureFixture) -> None:
-    """The server says on startup that it is deprecated, where its replacement lives, and that users need not act yet."""
-    with caplog.at_level("WARNING", logger="responses_api_agents.harbor_agent_general.app"):
-        agent.model_post_init(None)
-    notices = {record.getMessage() for record in caplog.records if "deprecated" in record.getMessage()}
-    assert len(notices) == 1
-    (notice,) = notices
-    assert "responses_api_agents/harbor_agent_general is deprecated" in notice
+@pytest.fixture
+def startup_config() -> app.HarborAgentConfig:
+    return app.HarborAgentConfig.model_validate(
+        {
+            "name": "harbor_agent_general",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "entrypoint": "app.py",
+            "job": {"datasets": [{"path": "tasks"}], "agents": [{"name": "opencode", "model_name": "test-model"}]},
+        }
+    )
+
+
+@pytest.mark.parametrize("value", [None, "true", "0"])
+def test_direct_startup_requires_opt_in(
+    monkeypatch: pytest.MonkeyPatch, startup_config: app.HarborAgentConfig, value: str | None
+) -> None:
+    if value is None:
+        monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY", raising=False)
+    else:
+        monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", value)
+    with pytest.raises(
+        ConfigError, match="harbor_agent_general.*environment_servers/harbor.*NEMO_GYM_ALLOW_LEGACY_RELAY=1"
+    ):
+        HarborAgent(config=startup_config, server_client=MagicMock(spec=ServerClient))
+
+
+def test_startup_logs_the_deprecation_notice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, startup_config: app.HarborAgentConfig
+) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
+    with caplog.at_level("WARNING", logger=app.__name__):
+        HarborAgent(config=startup_config, server_client=MagicMock(spec=ServerClient))
+    (notice,) = [r.getMessage() for r in caplog.records if r.name == app.__name__]
+    assert "harbor_agent_general is deprecated" in notice
     assert "environment_servers/harbor" in notice
-    # The notice names the repo path, not a docs URL, so it does not break when the docs pages move.
-    assert "docs.nvidia.com" not in notice
-    # Users of the built-in benchmarks did not pick this agent, so the notice says no action is needed yet.
-    assert "no action is needed" in notice
+    assert "NEMO_GYM_ALLOW_LEGACY_RELAY=1" in notice
 
 
 @pytest.mark.asyncio

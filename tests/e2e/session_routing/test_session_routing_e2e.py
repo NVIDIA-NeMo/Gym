@@ -185,6 +185,8 @@ class Deployment:
                 "PYTHONPATH": str(REPO),
                 "RAY_TMPDIR": "/tmp",
             }
+            if name == "environment":
+                env["NEMO_GYM_ALLOW_LEGACY_RELAY"] = "1"
             self.procs[name] = subprocess.Popen(
                 [sys.executable, "app.py"],
                 cwd=cwd,

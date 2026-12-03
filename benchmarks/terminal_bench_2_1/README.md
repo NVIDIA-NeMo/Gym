@@ -123,7 +123,10 @@ server's keys, and `++` keys merge without an error, so map them:
   `gym eval prepare` and `gym eval run`, so it cannot carry `--sandbox`; keep those configs on the `_legacy_agent`
   names until submit can run a Harbor-backed preset.
 
-The old commands still run under `terminal_bench_2_1/terminus_2_legacy_agent` and `opencode_legacy_agent`.
+To run `terminal_bench_2_1/terminus_2_legacy_agent`, `opencode_legacy_agent` or `inkling_small`, export
+`NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the launch and collection environments. Each uses the deprecated
+[`legacy_agent` relay](../../environment_servers/legacy_agent/README.md). The Harbor presets and the
+`single_agent_turn`-based `nooa` preset run with the default environment.
 
 ## The resources-server path (legacy)
 

@@ -310,6 +310,7 @@ async def test_adapter_failure_keeps_saved_answer_and_resume_never_regenerates(t
                 server_client=client(),
             )
             await start(agent, "agent", "responses_api_agents", "scripted")
+            monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
             env = LegacyAgentEnvironmentServer(
                 config=LegacyAgentEnvironmentServerConfig(
                     host="127.0.0.1",

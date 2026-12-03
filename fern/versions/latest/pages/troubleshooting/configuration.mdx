@@ -200,16 +200,21 @@ Bypassing validation means invalid servers won't start. Use this only for debugg
 DEPRECATED: agents without an environment server: `my_simple_agent`.
 Rollout collection reaches an agent only through an environment server.
 This run generated a legacy_agent environment server for each agent above.
-Each one relays /run to its agent unchanged, so results are not affected.
+Running these relays requires NEMO_GYM_ALLOW_LEGACY_RELAY=1. To migrate off the relay, use an Environment Server that drives agent sessions.
 A future release will reject these configs with AgentWithoutEnvironmentServerError.
 ```
 
 **When**: An agent instance has no environment server naming it in `agent_server`.
 Rollout collection reaches agents only through an environment server.
 Gym therefore generates a `legacy_agent` relay in front of the agent and logs this warning.
-Your config keeps running for now, but a future release will make this an error, so migrate it.
+Running a generated or explicit relay requires `NEMO_GYM_ALLOW_LEGACY_RELAY=1` in the server and collector
+processes. Every other value leaves the relay disabled. A harness swap that falls back to a relay follows the same rule.
 
-**Fix**: Declare the environment servers in your config.
+To migrate, configure an Environment Server that drives agent sessions. Use `single_agent_turn` for typed tasks,
+`single_agent_turn_legacy` for flat rows with a session-capable pairing, or `harbor` for Harbor task folders.
+See [Design Agent-Environment Interactions](/main/agent-interactions).
+
+To declare the temporary compatibility relays explicitly, add them to your config.
 From a NeMo Gym checkout, run the migration script on your config files or directories:
 
 ```bash

@@ -26,6 +26,7 @@ import pytest
 
 from nemo_gym.agents import restricted_network_policy
 from nemo_gym.client import ServerClient
+from nemo_gym.config import ConfigError
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
 from responses_api_agents.pi_agent.app import PiAgentRunRequest, PiMCPServerConfig
@@ -41,6 +42,7 @@ def response(value):
 
 @pytest.fixture
 def agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
     monkeypatch.setattr(app, "raise_for_status", AsyncMock())
     monkeypatch.setattr(app, "sandbox_server_url", lambda _, **kwargs: "http://model.example:8000")
     client = MagicMock(spec=ServerClient)
@@ -136,6 +138,10 @@ def test_only_the_main_process_logs_the_deprecation_once(agent, caplog, monkeypa
     with caplog.at_level(logging.WARNING, logger=app.__name__):
         for _ in range(2):
             PiSandboxedAgent(config=server.config, server_client=MagicMock(spec=ServerClient))
+
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        PiSandboxedAgent(config=server.config, server_client=MagicMock(spec=ServerClient))
 
     warnings = [r.getMessage() for r in caplog.records if r.name == app.__name__]
     assert warnings == ([] if worker else [app.DEPRECATION_WARNING])

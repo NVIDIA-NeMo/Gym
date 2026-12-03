@@ -20,7 +20,7 @@ from nemo_gym.agents import (
     check_agent_seed_rejected,
 )
 from nemo_gym.client import GlobalAIOHTTPAsyncClientConfig, ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ConfigError, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     EpisodeId,
     FailureBoundary,
@@ -50,6 +50,11 @@ from responses_api_agents.terminus_2_sandboxed_agent.app import (
     Terminus2AgentRunRequest,
     _instruction,
 )
+
+
+@pytest.fixture(autouse=True)
+def enable_legacy_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMO_GYM_ALLOW_LEGACY_RELAY", "1")
 
 
 def test_instruction_joins_text_content():
@@ -1539,12 +1544,9 @@ class TestAgentTimeout:
         assert response.metadata["terminus2_outcome"] == "timeout"
 
 
-@pytest.mark.parametrize(("legacy_run", "worker"), [(True, False), (False, False), (True, True)])
-def test_only_the_legacy_run_configuration_logs_the_deprecation_once(caplog, monkeypatch, legacy_run, worker):
-    """A resources_server selects the deprecated flat /run path; episode sessions start without a warning.
-
-    Workers of a multi-worker server rebuild it after the main process has logged the warning.
-    """
+@pytest.mark.parametrize(("legacy_run", "worker"), [(True, False), (False, False), (True, True), (False, True)])
+def test_legacy_and_session_startup_require_opt_in_and_warn_once(caplog, monkeypatch, legacy_run, worker):
+    """Both modes require opt-in, including worker startup after the main process logged its warning."""
     app_module._warn_deprecated_once.cache_clear()
     monkeypatch.setenv(IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME, "1" if worker else "")
     config = _native_config()
@@ -1554,7 +1556,11 @@ def test_only_the_legacy_run_configuration_logs_the_deprecation_once(caplog, mon
         for _ in range(2):
             Terminus2Agent(config=config, server_client=MagicMock(spec=ServerClient))
 
+    monkeypatch.delenv("NEMO_GYM_ALLOW_LEGACY_RELAY")
+    with pytest.raises(ConfigError, match="NEMO_GYM_ALLOW_LEGACY_RELAY=1"):
+        Terminus2Agent(config=config, server_client=MagicMock(spec=ServerClient))
+
     warnings = [r.getMessage() for r in caplog.records if r.name == app_module.__name__]
-    assert warnings == ([app_module.DEPRECATION_WARNING] if legacy_run and not worker else [])
-    for phrase in ("legacy /run", "episode sessions", "gym eval run terminal_bench_2_1", "README.md"):
+    assert warnings == ([app_module.DEPRECATION_WARNING] if not worker else [])
+    for phrase in ("legacy /run", "episode sessions", "--benchmark terminal_bench_2_1/terminus_2", "README.md"):
         assert phrase in app_module.DEPRECATION_WARNING
