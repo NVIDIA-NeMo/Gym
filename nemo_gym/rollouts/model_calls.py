@@ -168,7 +168,8 @@ def resolve_model_call_payloads(
     """A serialized ``ng_trajectory`` with the requests its rows only reference filled in; the input is unchanged.
 
     A run with ``model_call_payloads: reference`` writes ``payload_ref`` (capture file, call index, model call id)
-    in place of ``model_calls[*].request`` and ``turns[*].question``. This reads those lines from the run's
+    in place of ``model_calls[*].request`` and ``turns[*].question``; one with ``none`` writes it on model calls
+    only. This reads those lines from the run's
     ``model_call_capture_dir`` (one directory or several, tried in order) and restores both fields; entries whose
     line cannot be read, or holds another call, in every directory keep only their reference, as do all entries of
     a capture file that cannot be read. The result is a shallow copy, or the trajectory
@@ -374,8 +375,8 @@ def merge_model_call_capture_into_record(
     ``ng_model_call_capture = {rollout_id, metrics, calls}`` where ``calls`` are derived observability
     records. Raw request and response payloads remain in the capture store. ``model_call_payloads`` chooses what
     the attachment copies: ``inline`` copies both, ``reference`` copies the response and names each request's
-    capture line in a ``payload_ref`` instead, ``none`` copies neither. Without it, ``include_payloads`` chooses
-    between ``inline`` and ``none``. Only ``inline`` reads requests at all: the other modes read the capture one line
+    capture line in a ``payload_ref`` instead, ``none`` copies neither but still names the capture line. Without it,
+    ``include_payloads`` chooses between ``inline`` and call metadata only (no ``payload_ref``). Only ``inline`` reads requests at all: the other modes read the capture one line
     at a time without request histories, so memory grows with the responses kept, not with the conversation.
     Capture/read/join failures are attached as ``gaps``. The harness output and reward are not modified. A rollout
     with no outstanding claim has its claims file deleted.
@@ -477,7 +478,9 @@ def merge_model_call_capture_into_record(
         "none": {"request", "response", "request_raw", "response_raw"},
     }[mode]
     dumped_calls = [call.model_dump(exclude=exclude) for call in calls]
-    if mode == "reference" and store is not None:
+    # ``none`` asked for by name names each call's capture line too, so a reader that needs a request (the health
+    # check's conversation opening) can read it; ``include_payloads=False`` keeps call metadata only.
+    if (mode == "reference" or model_call_payloads == "none") and store is not None:
         capture_file = store.path_for(rollout_id).name
         for call, dumped in zip(calls, dumped_calls, strict=True):
             dumped["payload_ref"] = {

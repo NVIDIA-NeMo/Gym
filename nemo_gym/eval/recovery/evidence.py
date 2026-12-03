@@ -865,7 +865,10 @@ def rows(name, skip=0):
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
-                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id"))}
+                                     "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
+                                     # A request the row only names (model_call_payloads reference or none) stays in
+                                     # the capture: its input items are unknown here, not missing.
+                                     "request_referenced": item.get("request") is None and isinstance(item.get("payload_ref"), dict)}
                                     if isinstance(item, dict) else None for item in trajectory.get("model_calls")] if isinstance(trajectory.get("model_calls"), list) else None,
                     "turns": [({k: item.get(k) for k in ("invocation_id", "task_id", "rollout_id", "turn_no", "step_count")} | {"model_calls": trial_refs(item.get("model_calls"))}) if isinstance(item, dict) else None for item in trajectory.get("turns")] if isinstance(trajectory.get("turns"), list) else None,
                     "tool_calls": [{k: item.get(k) for k in ("invocation_id", "tool_call_id", "tool_name", "status", "error_type")}

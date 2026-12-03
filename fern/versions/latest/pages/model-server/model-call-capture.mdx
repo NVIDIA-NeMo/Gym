@@ -380,7 +380,7 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 | `observability_enabled` | `bool` | `false` | Enables model-call capture for the run. |
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
 | `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
-| `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` keeps call metadata only. |
+| `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` copies neither and keeps call metadata and each model call's `payload_ref`. |
 
 You can put the same settings in a YAML config instead:
 
