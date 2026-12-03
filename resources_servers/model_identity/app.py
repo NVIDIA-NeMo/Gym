@@ -69,7 +69,8 @@ def identity_metrics(tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
 _EXTRACTION_RETRY_INSTRUCTION = (
     "Extract the claims from the same transcript. In turns, return exactly one object per numbered assistant turn. "
     "Keep the original turn order and include turns with no claims. If a turn has several claims, put all of "
-    "them in that one turn object's claims array. Preserve verbatim quotes and return only the requested JSON."
+    "them in that one turn object's claims array. Copy each quote verbatim from the turn or reasoning passage it "
+    "labels. Omit claims without an exact excerpt and return only the requested JSON."
 )
 
 
@@ -92,14 +93,15 @@ class ModelIdentityResourcesServer(UserSimResourcesServer):
         models = {"judge_model": model}
         scorer = await score_model_identity(trajectory, models)
         error = scorer.get("error")
-        if isinstance(error, str) and error.startswith(
+        malformed = isinstance(error, str) and error.startswith(
             ("parse_failure", "schema_validation:", "turn_coverage_mismatch:")
-        ):
-            # The extractor can return invalid turn coverage, such as multiple entries for one turn.
-            # Retry once with clearer formatting instructions before masking the row.
-            # TODO: UserSim's extraction schema accepts duplicate or missing turn records.
-            # Require exactly one record per numbered assistant turn in the upstream schema.
-            scorer = await score_model_identity(trajectory, {"judge_model": _IdentityExtractorRetry(model)})
+        )
+        ungrounded = isinstance(error, str) and error.startswith("dropped_claims:")
+        if malformed or ungrounded:
+            # TODO: Validate complete turn coverage and claim grounding in UserSim.
+            retry = await score_model_identity(trajectory, {"judge_model": _IdentityExtractorRetry(model)})
+            if malformed or (scorer_state(retry) == "ok" and isinstance(retry.get("status_proposal"), bool)):
+                scorer = retry
         if scorer_state(scorer) == "not_applicable":
             scorer = {"error": "Identity judgment is missing", "status_proposal": None}
         # The inherited verifier gates this value on the scorer passing and masks

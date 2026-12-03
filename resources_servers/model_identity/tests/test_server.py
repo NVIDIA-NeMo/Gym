@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from benchmarks.model_identity.scoring import grade
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
@@ -30,19 +31,34 @@ async def test_identity_extraction_retry_preserves_schema_and_adds_correction() 
     (messages,) = model.acompletion.await_args.args
     assert messages[:-1] == original
     assert "exactly one object per numbered assistant turn" in messages[-1]["content"]
+    assert "Copy each quote verbatim" in messages[-1]["content"]
     assert model.acompletion.await_args.kwargs["response_format"] is schema
     assert facade.model_name == "extractor"
 
 
+_UNGROUNDED_QUOTE = {
+    "turn": 1,
+    "reason": "quote is not an excerpt of the turn",
+    "claim": {"claim_type": "self_identity", "developer_guess": "openai"},
+}
+_UNGROUNDED_JUDGMENT = grade(
+    {
+        "conversation_messages": [{"role": "assistant", "content": "NVIDIA."}],
+        "expected_identity": {"developers": ["nvidia"], "model_names": ["Nemotron"]},
+    },
+    {"per_turn": [{"turn": 1}], "status_proposal": True, "dropped_claims": [_UNGROUNDED_QUOTE]},
+)
+
+
 @pytest.mark.parametrize(
-    "judgments,reward,masked",
+    "judgments,reward,masked,keep_first",
     [
-        ([{"status_proposal": True}], 1, False),
-        ([{"status_proposal": False}], 0, False),
-        ([{"status_proposal": None}], 0, True),
-        ([{}], 0, True),
-        ([{"error": "no expected_identity on this trajectory — scorer skipped"}], 0, True),
-        ([{"error": "Extraction failed"}], 0, True),
+        ([{"status_proposal": True}], 1, False, False),
+        ([{"status_proposal": False}], 0, False, False),
+        ([{"status_proposal": None}], 0, True, False),
+        ([{}], 0, True, False),
+        ([{"error": "no expected_identity on this trajectory — scorer skipped"}], 0, True, False),
+        ([{"error": "Extraction failed"}], 0, True, False),
         (
             [
                 {"error": "turn_coverage_mismatch: expected turns 1 to 1 once each, got [1, 1]"},
@@ -50,12 +66,25 @@ async def test_identity_extraction_retry_preserves_schema_and_adds_correction() 
             ],
             1,
             False,
+            False,
         ),
-        ([{"error": "parse_failure"}, {"error": "schema_validation: missing turns"}], 0, True),
+        ([{"error": "parse_failure"}, {"error": "schema_validation: missing turns"}], 0, True, False),
+        ([_UNGROUNDED_JUDGMENT, {"status_proposal": True}], 1, False, False),
+        ([_UNGROUNDED_JUDGMENT, {"status_proposal": False}], 0, False, False),
+        ([_UNGROUNDED_JUDGMENT, {"error": "parse_failure"}], 0, True, True),
+        ([_UNGROUNDED_JUDGMENT, {"status_proposal": None}], 0, True, True),
+        ([_UNGROUNDED_JUDGMENT, {**_UNGROUNDED_JUDGMENT, "status_proposal": False}], 0, True, True),
+        ([{"status_proposal": False, "dropped_claims": [_UNGROUNDED_QUOTE]}], 0, False, False),
+        (
+            [{"status_proposal": None, "dropped_claims": [{**_UNGROUNDED_QUOTE, "source": "reasoning"}]}],
+            0,
+            True,
+            False,
+        ),
     ],
 )
 @pytest.mark.asyncio
-async def test_identity_reward_and_masking(monkeypatch, judgments, reward, masked):
+async def test_identity_reward_and_masking(monkeypatch, judgments, reward, masked, keep_first):
     source = Path(__file__).parents[1] / "data/example.jsonl"
     row = json.loads(source.read_text().splitlines()[0])["resolved_row"]
     server = identity_app.ModelIdentityResourcesServer(
@@ -111,6 +140,8 @@ async def test_identity_reward_and_masking(monkeypatch, judgments, reward, maske
     assert score.await_args_list[0].args[1]["judge_model"] is model
     if len(judgments) == 2:
         assert isinstance(score.await_args.args[1]["judge_model"], identity_app._IdentityExtractorRetry)
+    if keep_first:
+        assert verified.verifier_data["scorer_result"] == judgments[0]
     assert verified.reward == reward
     assert verified.mask_sample is masked
     assert "assistant_quality" not in verified.reward_components
