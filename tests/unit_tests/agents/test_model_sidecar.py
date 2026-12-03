@@ -1235,3 +1235,29 @@ async def test_a_stop_that_cannot_confirm_the_exit_marks_the_capture_incomplete_
     # The supervisor may still be writing, so nothing is copied and the rollout's capture is marked incomplete.
     assert sandbox.probes == 0
     assert CaptureStore(tmp_path).is_incomplete("ep")
+
+
+def test_the_sidecar_gets_the_telemetry_settings_when_telemetry_is_on(monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_OTEL_ENABLED", "1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer secret")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=Bearer secret")
+    monkeypatch.setenv("UNRELATED_SECRET", "x")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env["NEMO_GYM_OTEL_ENABLED"] == "1"
+    assert spec.env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == "http://collector:4317"
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in spec.env
+    assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in spec.env
+    assert "UNRELATED_SECRET" not in spec.env
+
+
+def test_the_sidecar_gets_no_telemetry_settings_when_telemetry_is_off(monkeypatch):
+    monkeypatch.delenv("NEMO_GYM_OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("NEMO_LENS_ENABLED", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env == {}
