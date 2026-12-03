@@ -915,3 +915,32 @@ def test_clearing_before_dispatch_removes_only_the_cleared_keys_pending_markers(
     clear_model_call_captures_for_rollouts([{"_ng_task_index": 0, "_ng_rollout_index": 0}], [tmp_path])
 
     assert sorted(path.name for path in tmp_path.iterdir()) == ["0-0-a1.cc.capture.pending", "1-0.dd.capture.pending"]
+
+
+def test_clear_captures_for_rollouts_removes_delta_blobs(tmp_path):
+    from nemo_gym.rollouts.model_calls import clear_model_call_captures_for_rollouts
+
+    store = CaptureStore(tmp_path, capture_format="delta")
+    image = "data:image/png;base64," + "A" * 2048
+    store.record("6-0", {"model_call_id": "a", "request": {"input": [{"content": image}]}, "response": {}})
+    assert any(store.blob_dir_for("6-0").iterdir())
+
+    clear_model_call_captures_for_rollouts([{"_ng_task_index": 6, "_ng_rollout_index": 0}], [tmp_path])
+
+    assert not store.path_for("6-0").exists() and not store.blob_dir_for("6-0").exists()
+
+
+def test_clear_capture_after_snapshot_removes_delta_blobs(tmp_path):
+    from nemo_gym.rollouts.model_calls import clear_model_call_capture_after_snapshot, snapshot_model_call_capture
+
+    store = CaptureStore(tmp_path, capture_format="delta")
+    image = "data:image/png;base64," + "A" * 2048
+    store.mark_pending("7-0", "a")
+    store.record("7-0", {"model_call_id": "a", "request": {"input": [{"content": image}]}, "response": {}})
+    store.clear_pending("7-0", "a")
+    snapshot = snapshot_model_call_capture("7-0", [tmp_path])
+    assert snapshot is not None and any(store.blob_dir_for("7-0").iterdir())
+
+    clear_model_call_capture_after_snapshot(snapshot)
+
+    assert not store.path_for("7-0").exists() and not store.blob_dir_for("7-0").exists()

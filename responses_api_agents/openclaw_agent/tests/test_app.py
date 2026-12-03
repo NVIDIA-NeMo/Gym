@@ -1353,3 +1353,21 @@ def test_generated_config_requests_streaming_usage_and_keeps_tools_direct() -> N
     agent.config.openclaw_config = {"tools": {"toolSearch": True}}
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         assert agent._build_openclaw_config({})["tools"]["toolSearch"] is True
+
+
+def test_replay_profile_sets_up_both_sides_of_the_tool_followup() -> None:
+    profile = yaml.safe_load((Path(__file__).parents[1] / "configs/profiles/replay_reasoning.yaml").read_text())
+    model_settings = profile["policy_model"]["responses_api_models"]["vllm_model"]
+    assert model_settings["uses_reasoning_parser"] and model_settings["separate_reasoning_in_chat_replies"]
+    assert model_settings["use_completions_api"] is False
+    agent = _make_agent(
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        **profile["openclaw_agent"]["responses_api_agents"]["openclaw_agent"],
+    )
+    assert agent.config.thinking == "off"
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        cfg = agent._build_openclaw_config({})
+    assert cfg["models"]["providers"]["nemo"]["models"][0]["compat"] == {
+        "supportsUsageInStreaming": True,
+        "requiresReasoningContentOnAssistantMessages": True,
+    }
