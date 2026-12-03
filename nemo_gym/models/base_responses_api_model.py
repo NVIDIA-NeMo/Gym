@@ -115,6 +115,8 @@ from nemo_gym.utils.server_process import is_nemo_gym_fastapi_worker
 logger = logging.getLogger(__name__)
 
 _CHAT_KEEPALIVE_SECONDS = 15.0
+# A streaming /v1/messages call still running after this long opens its stream and holds it with SSE comments.
+_MESSAGES_KEEPALIVE_SECONDS = 15.0
 # A model server sets this attribute on an engine refusal it propagates on purpose (a length
 # refusal under its propagation setting). Its value is the envelope's string code:
 # ``CONTEXT_LENGTH_EXCEEDED_ERROR_CODE`` when the engine's message names the context window,
@@ -948,19 +950,99 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         result back to an Anthropic Messages response. When the client requested ``stream: true``
         (the Claude Code CLI always does), the complete response is re-emitted as a synthesized
         Anthropic SSE event stream. Servers may override this for native Messages handling.
+
+        Until the response is complete the client receives nothing, not even the headers, and an
+        HTTP client that bounds the wait for them (the Claude Code CLI's gives up after 300 s and
+        re-sends the request) abandons every longer generation. So a streaming call still running
+        after ``_MESSAGES_KEEPALIVE_SECONDS`` opens the stream and holds it with SSE comments, which
+        Anthropic clients skip. A call that fails after the stream opened ends it with an Anthropic
+        ``error`` event instead of an HTTP error status. The headers went out before the call ended, so
+        that ``error`` event, or the ``message_stop`` of a call that succeeds, carries the request's
+        failure report.
         """
         params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(body)
-        response = await self._invoke_responses(request, params)
-        model_name = body.get("model") or response.model
-        anthropic_response = _ANTHROPIC_CONVERTER.responses_to_anthropic_response(response, model=model_name)
-        if body.get("stream"):
-            return await self._stream_served_response(
-                anthropic_response,
-                _ANTHROPIC_CONVERTER.anthropic_response_to_sse(anthropic_response),
+
+        def to_anthropic(response: NeMoGymResponse) -> dict[str, Any]:
+            return _ANTHROPIC_CONVERTER.responses_to_anthropic_response(
+                response, model=body.get("model") or response.model
             )
-        dispatched = _orjson_dispatch_response(anthropic_response)
-        await self._finalize_served_response(anthropic_response)
-        return dispatched
+
+        async def served_stream(anthropic_response: dict[str, Any]) -> StreamingResponse:
+            return await self._stream_served_response(
+                anthropic_response, _ANTHROPIC_CONVERTER.anthropic_response_to_sse(anthropic_response)
+            )
+
+        if not body.get("stream"):
+            anthropic_response = to_anthropic(await self._invoke_responses(request, params))
+            dispatched = _orjson_dispatch_response(anthropic_response)
+            await self._finalize_served_response(anthropic_response)
+            return dispatched
+
+        # The middleware resets the request's log before the body streams; keep this request's log object.
+        failure_log = RequestFailureLog.current()
+        pending = asyncio.create_task(self._invoke_responses(request, params))
+        try:
+            # StreamingResponse commits HTTP headers before iterating its body. Wait one interval
+            # first, so a call that finishes sooner keeps the buffered events and HTTP error statuses.
+            done, _ = await asyncio.wait({pending}, timeout=_MESSAGES_KEEPALIVE_SECONDS)
+            if done:
+                return await served_stream(to_anthropic(await pending))
+        except BaseException:
+            await _cancel_and_wait_for_backend(pending)
+            raise
+
+        async def events() -> AsyncIterator[str | bytes]:
+            try:
+                yield _SSE_KEEPALIVE
+                while not pending.done():
+                    done, _ = await asyncio.wait({pending}, timeout=_MESSAGES_KEEPALIVE_SECONDS)
+                    if not done:
+                        yield _SSE_KEEPALIVE
+                try:
+                    anthropic_response = to_anthropic(await pending)
+                except Exception as exc:
+                    # The stream is already open, so only an error event can report the failure. The
+                    # handler returns normally, so capture reads the handled failure from the request state.
+                    request.state.nemo_gym_streamed_failure = exc
+                    yield self._streamed_messages_failure_event(exc, _stream_report(failure_log, exc))
+                    return
+                # Capture finalization and serialization failures must propagate:
+                # an error event would hide an invalid capture.
+                streamed = await served_stream(anthropic_response)
+                report = _stream_report(failure_log, None)
+                async for event in streamed.body_iterator:
+                    yield _with_stream_report(event, report)
+            finally:
+                await _cancel_and_wait_for_backend(pending)
+
+        return _BackendStreamingResponse(events(), backend=pending)
+
+    def _streamed_messages_failure_event(self, exc: Exception, report: Optional[dict]) -> str:
+        """The Anthropic ``error`` event that ends a ``/v1/messages`` stream whose call failed after it opened.
+
+        Mirrors what the client would have seen before the stream opened: a refusal the server
+        propagates is an ``invalid_request_error`` with the engine's message, as the HTTP 400 it
+        replaces, and any other failure an ``api_error`` whose message carries the status, with
+        an upstream HTTP error following the server's propagation policy.
+        """
+        if is_propagated_refusal(exc):
+            message, _, _ = context_overflow_error_fields(exc)
+            logger.warning("responses() refused a streaming /v1/messages request after the keepalive: %s", message)
+            error = {"type": "invalid_request_error", "message": message}
+        else:
+            logger.exception("responses() failed after a streaming /v1/messages response opened")
+            status = getattr(exc, "status_code", None) or getattr(exc, "status", None) or 500
+            detail = exc.detail if isinstance(exc, HTTPException) else "Model request failed"
+            if isinstance(exc, ClientResponseError):
+                if self._should_propagate_upstream_http_error(exc):
+                    detail = getattr(exc, "response_content", None) or exc.message
+                    if isinstance(detail, bytes):
+                        detail = detail.decode(errors="replace")
+                else:
+                    status = 500
+            error = {"type": "api_error", "message": f"HTTP {status}: {detail}"}
+        payload = _with_report_field({"type": "error", "error": error}, report)
+        return f"event: error\ndata: {json.dumps(payload)}\n\n"
 
     async def _invoke_responses(
         self, request: Request, params: NeMoGymResponseCreateParamsNonStreaming, *, response_id: Optional[str] = None

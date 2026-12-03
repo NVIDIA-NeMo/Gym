@@ -376,11 +376,15 @@ def restore_saved_failure_report(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 class StreamFailureReportReader:
-    """Read bounded terminal SSE failure reports without changing the relayed response."""
+    """Read bounded terminal SSE failure reports without changing the relayed response.
+
+    A report is read from the event that ends a stream: a terminal Responses event, a Messages ``message_stop`` or
+    ``error`` event, or a Chat chunk that finishes the stream or reports its error. A report anywhere else is omitted.
+    """
 
     _MAX_LINE_BYTES: ClassVar[int] = 1 << 20
     _TERMINAL_TYPES: ClassVar[frozenset[str]] = frozenset(
-        {"response.completed", "response.incomplete", "response.failed"}
+        {"response.completed", "response.incomplete", "response.failed", "message_stop"}
     )
     _FIELD: ClassVar[bytes] = FailureHeader.STREAM_FIELD.encode()
     # The report field as a JSON object key: after ``{``, ``,`` or whitespace and before ``:``. Answer text that only
@@ -446,8 +450,12 @@ class StreamFailureReportReader:
             isinstance(choice, dict) and isinstance(choice.get("finish_reason"), str) for choice in choices
         )
         final_usage = choices == [] and isinstance(payload.get("usage"), dict)
-        terminal = (isinstance(event_type, str) and event_type in self._TERMINAL_TYPES) or (
-            event_type is None and (final_choice or final_usage or isinstance(payload.get("error"), dict))
+        # A Chat error chunk has no type; a Messages error event has the type ``error``. Both carry an error object.
+        error_event = event_type in (None, "error") and isinstance(payload.get("error"), dict)
+        terminal = (
+            (isinstance(event_type, str) and event_type in self._TERMINAL_TYPES)
+            or (event_type is None and (final_choice or final_usage))
+            or error_event
         )
         if not terminal:
             self._merge(FailureReport(omitted=True))

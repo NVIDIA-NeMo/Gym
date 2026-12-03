@@ -7,12 +7,16 @@ import pytest
 
 import nemo_gym.rollouts.rollout_collection as collection
 from nemo_gym.client.server_client import ServerClient
-from nemo_gym.core.failure_transport import FailureReportRow
+from nemo_gym.core.failure_records import FailureReport
+from nemo_gym.core.failure_transport import FailureReportRow, report_for_current_request
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig
 from nemo_gym.models.model_call_capture import CaptureStore
+from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.core.test_streamed_failure_reports import (
     FINAL,
+    MESSAGES_BODY,
     RECOVERED,
     _keepalive_client,
     _LateChat,
@@ -21,14 +25,23 @@ from tests.unit_tests.core.test_streamed_failure_reports import (
 from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, failing_row, install_fake_server_client
 
 
-@pytest.mark.parametrize("dialect", ["responses", "chat"])
+_SUFFIX = {"responses": "responses", "chat": "chat/completions", "messages": "messages"}
+_BODY = {
+    "responses": {"stream": True, "input": [{"role": "user", "content": "hi"}]},
+    "chat": {"stream": True, "messages": [{"role": "user", "content": "hi"}]},
+    "messages": MESSAGES_BODY,
+}
+
+
+@pytest.mark.parametrize("dialect", ["responses", "chat", "messages"])
 @pytest.mark.parametrize("fail", [False, True])
 async def test_actual_stream_capture_survives_collection_and_store(tmp_path, monkeypatch, dialect, fail):
     capture = tmp_path / "capture"
     global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture)}
     monkeypatch.setattr(collection, "get_global_config_dict", lambda: global_config)
     monkeypatch.setattr("nemo_gym.models.base_responses_api_model._CHAT_KEEPALIVE_SECONDS", 0.005)
-    cls = _LateResponses if dialect == "responses" else _LateChat
+    monkeypatch.setattr("nemo_gym.models.base_responses_api_model._MESSAGES_KEEPALIVE_SECONDS", 0.005)
+    cls = _LateChat if dialect == "chat" else _LateResponses
     server = cls(
         config=BaseResponsesAPIModelConfig(
             host="0.0.0.0",
@@ -48,9 +61,7 @@ async def test_actual_stream_capture_survives_collection_and_store(tmp_path, mon
     async def dispatch(*args, **kwargs):
         row = kwargs["json"]
         rollout_id = row.get("_ng_rollout_id", "0-0")
-        suffix = "responses" if dialect == "responses" else "chat/completions"
-        body = {"stream": True, "input" if dialect == "responses" else "messages": [{"role": "user", "content": "hi"}]}
-        reply = model_http.post(f"/ng-rollout/{rollout_id}/v1/{suffix}", json=body)
+        reply = model_http.post(f"/ng-rollout/{rollout_id}/v1/{_SUFFIX[dialect]}", json=_BODY[dialect])
         assert reply.status_code == 200
         calls.append(reply)
         # The agent's already-settled response is a separate operation from this model-call report.
@@ -90,6 +101,54 @@ async def test_actual_stream_capture_survives_collection_and_store(tmp_path, mon
     await collection.RolloutCollectionHelper().run_from_config(config.model_copy(update={"resume_from_cache": True}))
     assert post.await_count == len(calls) == 1
     assert RolloutStore.read(output).coverage() == before
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_slow_messages_call_keeps_its_typed_failure_in_capture_and_merges_it_as_an_observation(
+    tmp_path, monkeypatch, fail
+):
+    """The call fails after the stream opened, so the route handles the failure and returns normally."""
+    capture = tmp_path / "capture"
+    global_config = {"observability_enabled": True, "model_call_capture_dir": str(capture)}
+    monkeypatch.setattr("nemo_gym.models.base_responses_api_model._MESSAGES_KEEPALIVE_SECONDS", 0.005)
+    server = _LateResponses(
+        config=BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name=""),
+        server_client=MagicMock(spec=ServerClient, global_config_dict=global_config),
+    )
+    object.__setattr__(server, "fail", fail)
+    app = server.setup_webserver()
+    server.setup_exception_middleware(app)
+    reply = _keepalive_client(server, app).post("/ng-rollout/0-0/v1/messages", json=MESSAGES_BODY)
+    assert reply.status_code == 200 and reply.text.startswith(": keep-alive\n\n")
+
+    episode = NgFailureEvent(
+        boundary="resources_server",
+        failure_kind="judge_failed",
+        failure_reason="saved judge error",
+        operation="verify",
+        operation_id="verify-operation",
+    )
+    row = {
+        "_ng_task_index": 0,
+        "_ng_rollout_index": 0,
+        "reward": 0.0,
+        "response": {"id": "saved"},
+        **FailureReportRow.fields(report_for_current_request(episode)),
+    }
+    result = merge_model_call_capture_into_record(row, [capture])
+    [call] = result["ng_model_call_capture"]["calls"]
+    # The call's own record keeps the typed failure that ended it, as when it fails before the stream opens.
+    per_call = FailureReport.model_validate(call["failure_report"])
+    assert per_call.failure_id == (FINAL.event_id if fail else None)
+    assert RECOVERED.event_id in per_call.events
+    assert (FINAL.event_id in per_call.events) is fail
+    assert call["error_category"] == ("upstream_error" if fail else None)
+    # The episode keeps its own selected failure and reward; the call's events are observations of it.
+    merged = FailureReportRow.report(result)
+    assert merged.failure_id == episode.event_id and not merged.omitted
+    assert RECOVERED.event_id in merged.events
+    assert (FINAL.event_id in merged.events) is fail
+    assert result["reward"] == 0.0 and result["response"] == {"id": "saved"}
 
 
 @pytest.mark.parametrize(
