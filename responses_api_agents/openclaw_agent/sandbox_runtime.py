@@ -18,6 +18,11 @@ Linux host of the sandbox's architecture; otherwise the pinned build for the hos
 Only glibc sandboxes are supported. A musl sandbox is refused: the in-sandbox installer adds or replaces the C++
 runtime its Node.js build needs, as root, and nothing is installed into the image here.
 
+OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build uses symbols of
+glibc 2.34. A sandbox with an older glibc is also sent a newer glibc and patchelf, both pinned by SHA-256; when the
+helper does not load, the installer puts that glibc beside the runtime and makes this Node.js alone use it. The
+image's own libraries, and the commands the agent runs, stay as they are.
+
 In the sandbox, ``install_uploaded_openclaw_runtime.sh`` unpacks both archives in a private directory, runs the
 packages' install scripts there with ``npm rebuild --offline``, which the task image's npm settings do not reach,
 checks that the CLI runs and renames the runtime into place in one step, so a concurrent seed never sees a partial
@@ -27,6 +32,7 @@ runtime.
 import asyncio
 import functools
 import hashlib
+import io
 import json
 import logging
 import os
@@ -78,6 +84,35 @@ _NODE_DOWNLOADS = "https://nodejs.org/dist"
 _NODE_MIN_GLIBC_MINOR = 28
 # `uname -m` spellings of the CPUs the Linux builds run on, and the name npm and nodejs.org use for each.
 _NPM_CPU = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
+#: What the installers and the runtime check say of an image that cannot load the exec tool's process helper.
+EXEC_TOOL_UNAVAILABLE = "cannot run its exec tool in this image"
+# The newest glibc whose symbols the exec tool's compiled process helper (@openclaw/proc-safe) uses. A sandbox with
+# an older one is sent the newer glibc below for a release that ships the helper; the installer uses it only when
+# the helper does not load.
+_HELPER_GLIBC_MINOR = 34
+# Debian 12's glibc, from a snapshot that keeps serving this version, and the static patchelf that points Node.js at
+# it. By npm CPU: Debian's name for the architecture and its library directory, patchelf's name for the CPU, and the
+# SHA-256 of the glibc package and of the patchelf archive.
+_GLIBC_VERSION = "2.36-9+deb12u14"
+_GLIBC_DOWNLOADS = "https://snapshot.debian.org/archive/debian/20260504T025922Z/pool/main/g/glibc"
+_PATCHELF_VERSION = "0.18.0"
+_PATCHELF_DOWNLOADS = "https://github.com/NixOS/patchelf/releases/download"
+_NEWER_GLIBC = {
+    "x64": (
+        "amd64",
+        "x86_64-linux-gnu",
+        "x86_64",
+        "ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf",  # pragma: allowlist secret
+        "ce84f2447fb7a8679e58bc54a20dc2b01b37b5802e12c57eece772a6f14bf3f0",  # pragma: allowlist secret
+    ),
+    "arm64": (
+        "arm64",
+        "aarch64-linux-gnu",
+        "aarch64",
+        "01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4",  # pragma: allowlist secret
+        "ae13e2effe077e829be759182396b931d8f85cfb9cfe9d49385516ea367ef7b2",  # pragma: allowlist secret
+    ),
+}
 # Bounds one host download or build, which seeds share, so a stalled one ends and the next seed starts afresh.
 _HOST_BUILD_TIMEOUT_S = 1800
 # The host's npm_config_* settings that reach the build: where packages come from, never which are installed. One
@@ -110,6 +145,13 @@ def sandbox_node_build(platform: SandboxPlatform) -> str:
             f"sandbox has glibc 2.{platform.glibc_minor}"
         )
     return f"linux-{_NPM_CPU[platform.arch]}"
+
+
+class ExecToolUnavailableError(RuntimeError):
+    """The sandbox image cannot load the exec tool's process helper, with the newer glibc it was sent either.
+
+    Every attempt on the image ends the same way, unlike a download or an installation that failed.
+    """
 
 
 def _cache_dir() -> Path:
@@ -166,15 +208,10 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-async def _node_archive(build: str) -> Path:
-    """Return the host-cache path to the pinned Node.js archive for ``build`` after checking its SHA-256."""
-    expected = _NODE_SHA256.get(SANDBOX_NODE_VERSION, {}).get(build)
-    if expected is None:
-        raise RuntimeError(f"No pinned Node.js {SANDBOX_NODE_VERSION} build for {build}")
-    name = f"node-v{SANDBOX_NODE_VERSION}-{build}.tar.gz"
-    url = f"{_NODE_DOWNLOADS}/v{SANDBOX_NODE_VERSION}/{name}"
+async def _pinned_download(url: str, expected: str) -> Path:
+    """Return the host-cache path to the file at ``url``, downloaded if needed, after checking its SHA-256."""
     # A host that cannot download it can be given the file here.
-    path = _cache_dir() / name
+    path = _cache_dir() / url.rsplit("/", 1)[1]
 
     async def download() -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,8 +234,72 @@ async def _node_archive(build: str) -> Path:
     await _cached(path, download)
     # The cache outlives this process, so check the bytes that are about to be unpacked or uploaded.
     if await asyncio.to_thread(_sha256, path) != expected:
-        raise RuntimeError(f"Cached Node.js build {path} does not match its pinned checksum; delete it to retry")
+        raise RuntimeError(f"Cached download {path} does not match its pinned checksum; delete it to retry")
     return path
+
+
+async def _node_archive(build: str) -> Path:
+    """Return the host-cache path to the pinned Node.js archive for ``build`` after checking its SHA-256."""
+    expected = _NODE_SHA256.get(SANDBOX_NODE_VERSION, {}).get(build)
+    if expected is None:
+        raise RuntimeError(f"No pinned Node.js {SANDBOX_NODE_VERSION} build for {build}")
+    name = f"node-v{SANDBOX_NODE_VERSION}-{build}.tar.gz"
+    return await _pinned_download(f"{_NODE_DOWNLOADS}/v{SANDBOX_NODE_VERSION}/{name}", expected)
+
+
+def _debian_package_files(package: Path) -> tarfile.TarFile:
+    """Open the file tree of a Debian package: the ``data.tar`` member of its ``ar`` archive."""
+    content = package.read_bytes()
+    offset = 8
+    # Each member is a 60-byte header, with the name in its first 16 bytes and the size in bytes 48 to 58, then
+    # the data, padded to an even length.
+    while content.startswith(b"!<arch>\n") and offset + 60 <= len(content):
+        header = content[offset : offset + 60]
+        name, size = header[:16].decode().strip().rstrip("/"), int(header[48:58])
+        offset += 60
+        if name.startswith("data.tar"):
+            return tarfile.open(fileobj=io.BytesIO(content[offset : offset + size]))
+        offset += size + size % 2
+    raise RuntimeError(f"{package} is not a Debian package with a data.tar member")
+
+
+def _write_newer_glibc(package: Path, patchelf: Path, library_dir: str, archive: Path) -> None:
+    """Write ``archive``: the glibc package's shared libraries as ``glibc/`` and patchelf's binary as ``patchelf``."""
+    with tarfile.open(archive, "w:gz", compresslevel=6) as output:
+        with _debian_package_files(package) as files:
+            for member in files:
+                directory, _, name = member.name.rpartition("/")
+                if member.isfile() and directory == f"./lib/{library_dir}":
+                    member.name = f"glibc/{name}"
+                    output.addfile(member, files.extractfile(member))
+        with tarfile.open(patchelf, "r:gz") as tools:
+            binary = tools.getmember("./bin/patchelf")
+            binary.name = "patchelf"
+            output.addfile(binary, tools.extractfile(binary))
+
+
+async def _newer_glibc_archive(platform: SandboxPlatform) -> Path:
+    """Return the host-cache path to the newer glibc and its patchelf for ``platform``, building it if needed.
+
+    The archive unpacks to ``glibc/``, the shared libraries and the loader in one directory, and ``patchelf``.
+    """
+    debian, library_dir, machine, package_sha256, patchelf_sha256 = _NEWER_GLIBC[_NPM_CPU[platform.arch]]
+    path = _cache_dir() / f"glibc-{_GLIBC_VERSION}-patchelf-{_PATCHELF_VERSION}-{debian}.tar.gz"
+
+    async def build() -> None:
+        package = await _pinned_download(f"{_GLIBC_DOWNLOADS}/libc6_{_GLIBC_VERSION}_{debian}.deb", package_sha256)
+        patchelf = await _pinned_download(
+            f"{_PATCHELF_DOWNLOADS}/{_PATCHELF_VERSION}/patchelf-{_PATCHELF_VERSION}-{machine}.tar.gz",
+            patchelf_sha256,
+        )
+        partial = path.with_name(f".{path.name}.{uuid4().hex}")
+        try:
+            await asyncio.to_thread(_write_newer_glibc, package, patchelf, library_dir, partial)
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    return await _cached(path, build)
 
 
 def _unpack_node(archive: Path, destination: Path) -> Path:
@@ -349,6 +450,17 @@ async def _openclaw_archive(openclaw_version: str, platform: SandboxPlatform) ->
     return await _cached(path, install)
 
 
+@functools.cache
+def _ships_exec_helper(openclaw_archive: Path) -> bool:
+    """Whether the release in ``openclaw_archive`` holds the exec tool's compiled process helper.
+
+    A release without it runs the exec tool on any glibc the pinned Node.js runs on, so it never needs the newer
+    glibc. Reads the whole archive, once per archive in this process.
+    """
+    with tarfile.open(openclaw_archive) as tar:
+        return any("/node_modules/@openclaw/proc-safe/" in member.name for member in tar)
+
+
 def _readable_in_sandbox(archive: Path) -> Path:
     """Let every user read ``archive``, whatever umask wrote it or whoever put it in the cache.
 
@@ -395,14 +507,18 @@ async def upload_openclaw_runtime(
 ) -> None:
     """Publish the runtime to ``runtime_dir`` in the sandbox unless one is there already.
 
-    Builds both archives for the sandbox's platform on this host if needed, uploads them and unpacks them. A runtime
+    Builds both archives for the sandbox's platform on this host if needed, uploads them and unpacks them. A sandbox
+    whose glibc is older than the exec tool's process helper needs is also sent a newer glibc for Node.js, when the
+    release ships that helper. A runtime
     directory that exists was published whole by an earlier seed and is left alone; the caller checks that it runs
     ``openclaw_version`` on a Node.js the release accepts and that the exec tool's compiled process helper loads
     there. ``timeout_s`` bounds the whole installation, including a build that another seed started.
 
     Raises ``AgentSeedRejectedError`` when no pinned Node.js build runs on the sandbox's platform or the release
-    does not accept the pinned Node.js, ``RuntimeError`` when the host build, a download or the installation in the
-    sandbox fails or the host build outlasts its own deadline, and ``TimeoutError`` when ``timeout_s`` runs out.
+    does not accept the pinned Node.js, ``ExecToolUnavailableError`` when the exec tool's process helper does not
+    load in the sandbox with the newer glibc either, another ``RuntimeError`` when the host build, a download or
+    the installation in the sandbox fails or the host build outlasts its own deadline, and ``TimeoutError`` when
+    ``timeout_s`` runs out.
     """
     try:
         async with asyncio.timeout(timeout_s):
@@ -417,6 +533,15 @@ async def upload_openclaw_runtime(
             platform = await probe_sandbox_platform(sandbox)
             node_archive = _readable_in_sandbox(await _node_archive(sandbox_node_build(platform)))
             openclaw_archive = _readable_in_sandbox(await _openclaw_archive(openclaw_version, platform))
+            newer_glibc = None
+            if (
+                platform.glibc_minor is not None
+                and platform.glibc_minor < _HELPER_GLIBC_MINOR
+                # A release without the helper needs no download: a prepopulated host cache then serves it offline.
+                and await asyncio.to_thread(_ships_exec_helper, openclaw_archive)
+            ):
+                # The installer uses it only when the exec tool's process helper does not load.
+                newer_glibc = _readable_in_sandbox(await _newer_glibc_archive(platform))
             # Beside the runtime directory, on its filesystem, so publishing is one rename.
             setup = f"{runtime_dir}.setup-{uuid4().hex}"
             try:
@@ -427,6 +552,8 @@ async def upload_openclaw_runtime(
                     )
                 await sandbox.upload(node_archive, f"{setup}/node.tar.gz")
                 await sandbox.upload(openclaw_archive, f"{setup}/openclaw.tar.gz")
+                if newer_glibc is not None:
+                    await sandbox.upload(newer_glibc, f"{setup}/glibc.tar.gz")
                 await sandbox.upload(_INSTALLER, f"{setup}/{_INSTALLER.name}")
             except BaseException:
                 await _discard(sandbox, setup)
@@ -447,6 +574,9 @@ async def upload_openclaw_runtime(
                     await _discard(sandbox, setup)
     except TimeoutError as error:
         raise TimeoutError(f"Installing the uploaded OpenClaw runtime took longer than {timeout_s} s") from error
+    if result.error_type is None and result.return_code == 3 and EXEC_TOOL_UNAVAILABLE in (result.stderr or ""):
+        # The installer's own verdict on the image; nothing was published.
+        raise ExecToolUnavailableError((result.stderr or "").strip()[-2000:])
     if result.return_code != 0 or result.error_type is not None:
         raise RuntimeError(
             f"Installing the uploaded OpenClaw runtime failed with {result.error_type or result.return_code}: "

@@ -726,11 +726,21 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # (`400 duplicate field 'reasoning'`).
     # Unset falls back to the NEMO_GYM_REASONING_FIELD environment variable, then "both".
     reasoning_field: ReasoningFieldMode = Field(default_factory=_default_reasoning_field, validate_default=True)
+    match_chat_tool_reasoning: bool = Field(
+        default=False,
+        description=(
+            "For token capture, compare an inline thinking block with its exact reasoning_content echo on a "
+            "Chat Completions assistant tool turn with identical visible text. Enable for a fresh capture lineage with a model "
+            "whose renderer treats the two forms equivalently. Model requests and replies keep their wire format."
+        ),
+    )
     # Keep reconstructed assistant history byte-for-byte in ``content`` for
     # models whose validated direct-vLLM contract includes <think> tags.
     # Response parsing remains controlled independently by
     # ``uses_reasoning_parser``.
     preserve_reasoning_in_assistant_content: bool = False
+    # Serve reasoning_content separately on the Chat Completions route.
+    separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
@@ -801,6 +811,13 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     is_responses_native: bool = False
 
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    translate_none_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
+            "for model templates that use a separate thinking switch."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -918,6 +935,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
                 "forward_unvalidated_reasoning_effort",
+                "translate_none_reasoning_effort",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -932,6 +950,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                     f"{option} requires use_completions_api=false: /v1/completions has no reasoning_effort, so the "
                     "effort would be dropped"
                 )
+        if self.translate_none_reasoning_effort and self.use_completions_api:
+            raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -941,6 +961,18 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
+            )
+        if self.match_chat_tool_reasoning and (
+            self.use_completions_api
+            or self.is_responses_native
+            or not self.uses_reasoning_parser
+            or not self.uses_interleaved_reasoning
+            or self.preserve_reasoning_in_assistant_content
+            or "messages" in (self.sampling_overrides or {})
+        ):
+            raise ValueError(
+                "match_chat_tool_reasoning requires Chat Completions with interleaved reasoning parsing "
+                "and no messages override"
             )
         return self
 
@@ -1018,6 +1050,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def _validate_separate_reasoning_in_chat_replies(self) -> "VLLMModelConfig":
+        if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
+                "returns no reasoning apart from `content`"
+            )
+        if self.separate_reasoning_in_chat_replies and self.use_completions_api:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies requires use_completions_api=false: /v1/completions returns "
+                "one text, with no reasoning apart from it"
+            )
+        return self
+
     # When True, outbound calls go to vLLM's /v1/completions endpoint instead
     # of /v1/chat/completions. The Gym /v1/responses and /v1/chat/completions
     # external endpoints continue to work; only the upstream call swaps.
@@ -1087,7 +1133,12 @@ class VLLMModel(SimpleResponsesAPIModel):
         self, body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> None:
         context = current_capture_context()
-        if context is None or context.parent_resolution_mode != "source_history":
+        if context is None:
+            return
+        context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
+            body, NeMoGymChatCompletionCreateParamsNonStreaming
+        )
+        if context.parent_resolution_mode != "source_history":
             return
         try:
             options = json.loads((body.metadata or {}).get("extra_body") or "{}")
@@ -1741,6 +1792,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
+                # In separate-field mode a literal <think> in the visible answer stays visible.
+                if self._separate_chat_reasoning(request):
+                    continue
+
                 if "content" not in message_dict:
                     continue
 
@@ -1781,6 +1836,15 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
+        if self.config.translate_none_reasoning_effort:
+            template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
+            effort = body_dict.get("reasoning_effort")
+            if effort is None:
+                effort = template_kwargs.get("reasoning_effort")
+            if effort == "none":
+                body_dict.pop("reasoning_effort", None)
+                template_kwargs.pop("reasoning_effort", None)
+                body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
         self._validate_single_choice_token_request(body_dict)
         if self._external_capture_handler is not None:
             body_dict = self._external_capture_handler.prepare_request(body_dict)
@@ -2051,6 +2115,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 total,
             )
 
+    def _separate_chat_reasoning(self, request: Request | None) -> bool:
+        # Responses uses the same engine call, but its converter expects inline reasoning.
+        return (
+            self.config.separate_reasoning_in_chat_replies
+            and request is not None
+            and getattr(request.scope.get("route"), "path", None) == "/v1/chat/completions"
+        )
+
     async def _prepare_chat_request(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> Dict[str, Any]:
@@ -2258,7 +2330,18 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
         self._verify_generation_prefix(body_dict, chat_completion_dict)
-        if self.config.uses_reasoning_parser:
+        if self._separate_chat_reasoning(request):
+            for choice in chat_completion_dict["choices"]:
+                message = choice["message"]
+                alias = message.pop("reasoning", None)
+                if body_dict.get("continue_final_message"):
+                    # The engine may report the continuation of an assistant prefix as reasoning.
+                    continuation = message.pop("reasoning_content", None) or alias
+                    if continuation:
+                        message["content"] = continuation + (message.get("content") or "")
+                elif alias and not message.get("reasoning_content"):
+                    message["reasoning_content"] = alias
+        elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(
                 "reasoning"
@@ -2479,7 +2562,17 @@ class VLLMModel(SimpleResponsesAPIModel):
     @classmethod
     def _get_tokenize_chat_body(cls, body_dict: Dict[str, Any]) -> Dict[str, Any]:
         """Keep every known prompt-affecting field aligned with generation."""
-        return {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        tokenize_body = {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        # vLLM's /tokenize, unlike chat completions, keeps `tool_calls` of a `content: None` assistant message as a
+        # lazy iterator that tokenizers which deep-copy the messages reject (HTTP 400). An omitted field renders the same.
+        if isinstance(tokenize_body.get("messages"), list):
+            tokenize_body["messages"] = [
+                {key: value for key, value in message.items() if value is not None}
+                if isinstance(message, dict)
+                else message
+                for message in tokenize_body["messages"]
+            ]
+        return tokenize_body
 
     def _validate_single_choice_token_request(self, body_dict: Dict[str, Any]) -> None:
         context = current_capture_context()
