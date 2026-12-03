@@ -26,6 +26,7 @@ from asyncio import Semaphore
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from time import monotonic, time
 from typing import Any, ClassVar, Literal, Mapping, Optional
@@ -197,6 +198,23 @@ _MODEL_ENDPOINT_ERRORS = (
     ),
 )
 _LIVENESS_TIMEOUT_S = 60.0
+# The time a task's system text states, whose date pin_task_date states: "It is now <ISO 8601>", as OfficeEnv's prompt
+# does ("It is now 2026-09-02T09:00:00Z; read times and states from the apps.").
+_TASK_TIME = re.compile(
+    r"\bIt is now (\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?)"
+)
+
+
+def _task_date(system: str, now: datetime) -> str:
+    """The task's date as Codex states a date (``YYYY-MM-DD``): the date of the time ``system`` states ("It is now
+    <ISO 8601>"), at that time's own offset, else ``now``'s."""
+    match = _TASK_TIME.search(system)
+    if match:
+        try:
+            return datetime.fromisoformat(match.group(1)).date().isoformat()
+        except ValueError:
+            pass
+    return now.date().isoformat()
 
 
 def _terminal_model_error(
@@ -688,6 +706,11 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # model server forwards Codex's `reasoning` field unchanged to a backend that honors it, and
     # confirm it in captured model calls.
     model_server_forwards_reasoning_effort: bool = False
+    # Sandbox sessions only. State the task's date where Codex states the machine's (`<current_date>` in the
+    # environment context of every model call): the launcher's forwarder rewrites each request to the date of the time
+    # the system text states ("It is now <ISO 8601>", as OfficeEnv's prompt does) at that time's own offset, else of
+    # the activation's start, and refuses a request whose body it cannot read.
+    pin_task_date: bool = False
     # Sandbox sessions start Codex with only PATH, LANG, LC_ALL, HOME and the XDG directories
     # from the sandbox. Set true to give Codex (and so its shell tools) the sandbox's full
     # environment, as a harness launched directly in the task container sees it, keeping only
@@ -1264,6 +1287,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
             "command": command,
             "model_base_url": base_url,
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
+            # The date the forwarder states in each request's environment context.
+            **({"task_date": _task_date(system, datetime.now(timezone.utc))} if self.config.pin_task_date else {}),
             "invocation_id": invocation_id,
             "timeout": timeout,
             "prompt": prompt,
@@ -2079,6 +2104,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.pin_task_date:
+            raise HTTPException(
+                422, "Codex states the task's date only in agent sessions. Set pin_task_date=false to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -2184,6 +2213,10 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if self.config.gzip_requests_enabled:
             raise HTTPException(
                 422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+            )
+        if self.config.pin_task_date:
+            raise HTTPException(
+                422, "Codex states the task's date only in agent sessions. Set pin_task_date=false to run locally."
             )
         if self.config.resources_server is None:
             raise HTTPException(422, "Legacy /run requires resources_server")

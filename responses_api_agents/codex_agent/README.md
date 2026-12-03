@@ -341,6 +341,16 @@ then not verified.
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.
 
+Codex states the sandbox clock's date in the environment context it sends with every model call
+(`<current_date>YYYY-MM-DD</current_date>`, from `Local::now()`, with no setting for it): a date the task does not
+live in. With `pin_task_date` the forwarder states the task's date there instead, in every request before it is
+compressed: the date of the time the system text states (`It is now <ISO 8601>`, as OfficeEnv's prompt does), at that
+time's own offset, else of the activation's start. It rewrites only `<current_date>` inside `<environment_context>`,
+leaving `<timezone>` and the rest of the body byte for byte. A gzip request body is decompressed for the rewrite and
+compressed again; a body it cannot read (another `Content-Encoding`, a broken gzip stream) is not forwarded, since it
+could show the model the machine's date: Codex gets a 400 and `model_attempts.jsonl` records the error. Checked with
+Codex 0.144.4. Local runs refuse the setting. Codex's tool shells keep the sandbox's clock.
+
 Session transcripts remain separate per Codex thread. The root keeps the episode invocation
 ID; children use `<episode-invocation-id>.<codex-thread-id>`. The request forwarder applies
 the same mapping to capture headers, without changing the rollout route or request body.
@@ -495,6 +505,7 @@ codex_agent:
 - `tool_pid_namespace`, `tool_pid_namespace_bwrap_path`: task-sandbox sessions only (ignored on the local `/run` path). Run Codex's tool commands in a nested bwrap pid namespace; see [Tool commands versus the harness](#tool-commands-versus-the-harness). The bwrap path defaults to the bwrap sandbox provider's `bwrap_path` and must be an executable on the agent host
 - `failure_artifacts_dir`: task-sandbox sessions only. An agent-host directory where a failed activation (or one whose supervisor left no receipt) keeps the session's supervisor and Codex logs and a `failure.json` before the sandbox is released. Default `null` (off)
 - `mcp_tool_timeout_seconds`: per-call timeout for Gym MCP tools, written as `tool_timeout_sec`; a call that runs longer returns an error to the model. At most `timeout`. `null` leaves the pinned CLI's default of 300 seconds
+- `pin_task_date`: sandbox sessions only (local runs refuse it). State the date of the time the system text states (`It is now <ISO 8601>`) in Codex's `<current_date>`, where Codex states the sandbox clock's; see [Requests, results, and lifecycle](#requests-results-and-lifecycle). Default `false`
 
 For the full set of Codex config options see the [Codex configuration reference](https://developers.openai.com/codex/config).
 
