@@ -770,29 +770,42 @@ class TestConfigs:
         assert judge["judge_model_server"]["name"] == "policy_model"
         assert list(judge["report_slice_fields"]) == ["partition"]
 
-    @pytest.mark.parametrize("config_file", ["config.yaml", "text.yaml", "opencode_search.yaml"])
-    def test_judge_openai_override_repoints_the_shared_judge_server(self, config_file, monkeypatch):
+    @pytest.mark.parametrize(
+        ("config_file", "preset_request"),
+        [
+            ("config.yaml", {"input": []}),
+            ("text.yaml", {"input": []}),
+            ("opencode_search.yaml", {"input": []}),
+            ("opencode_hle_tools.yaml", {"input": [], "max_output_tokens": 4096}),
+        ],
+    )
+    def test_judge_openai_override_repoints_the_shared_judge_server(self, config_file, preset_request, monkeypatch):
         monkeypatch.delenv("HLE_DIAMOND_JUDGE_MODEL", raising=False)
-        resolved = _resolve(config_file, "judge_openai.yaml")
+        monkeypatch.delenv("HLE_DIAMOND_JUDGE_EFFORT", raising=False)
 
-        assert (
-            get_first_server_config_dict(resolved, JUDGE_SERVER)["judge_model_server"]["name"]
-            == "hle_diamond_judge_model"
-        )
-        assert (
-            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"]
-            == "openai/openai/gpt-5.6-luna"
-        )
+        def judge(*overrides: str) -> tuple[str, dict]:
+            resolved = _resolve(config_file, *overrides)
+            server = get_first_server_config_dict(resolved, JUDGE_SERVER)
+            assert server["judge_model_server"]["name"] == "hle_diamond_judge_model"
+            return (
+                get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"],
+                OmegaConf.to_container(server["judge_responses_create_params"], resolve=True),
+            )
+
         # The override adds the judge effort without dropping the preset's own judge request keys.
-        assert OmegaConf.to_container(
-            get_first_server_config_dict(resolved, JUDGE_SERVER)["judge_responses_create_params"], resolve=True
-        ) == {"input": [], "reasoning": {"effort": "medium"}}
+        assert judge("judge_openai.yaml") == (
+            "openai/openai/gpt-5.6-luna",
+            {**preset_request, "reasoning": {"effort": "medium"}},
+        )
 
         monkeypatch.setenv("HLE_DIAMOND_JUDGE_MODEL", "vendor/other-judge")
-        resolved = _resolve(config_file, "judge_openai.yaml")
-        assert (
-            get_first_server_config_dict(resolved, "hle_diamond_judge_model")["openai_model"] == "vendor/other-judge"
+        monkeypatch.setenv("HLE_DIAMOND_JUDGE_EFFORT", "high")
+        assert judge("judge_openai.yaml") == (
+            "vendor/other-judge",
+            {**preset_request, "reasoning": {"effort": "high"}},
         )
+        # For a judge model that rejects a reasoning parameter: no reasoning key, whatever the effort variable says.
+        assert judge("judge_openai.yaml", "judge_openai_no_reasoning.yaml") == ("vendor/other-judge", preset_request)
 
     def test_judge_knobs_default_off_and_benchmarks_opt_in(self):
         """Benchmarks choose slice fields independently of verdict-label matching."""
@@ -1724,6 +1737,17 @@ class TestDocumentedCommands:
             agent = get_first_server_config_dict(resolved, "hle_diamond_opencode_agent")
             assert agent["network_access"] == "model_and_tools"
             assert "disabled" in agent["system_prompt"]
+
+    def test_documented_no_reasoning_lines_remove_the_judge_reasoning_block(self):
+        """The lines users copy (README and the judge_openai.yaml header), through the CLI's flag translation."""
+        lines = [line for line in _documented_command_lines() if "judge_openai_no_reasoning.yaml" in line]
+        assert len(lines) >= 2
+
+        for line in lines:
+            paths, _ = _cli_config_paths([token for token in shlex.split(line)[3:] if token != "..."])
+            judge = get_first_server_config_dict(_resolve_paths(paths), JUDGE_SERVER)
+            assert judge["judge_model_server"]["name"] == "hle_diamond_judge_model", line
+            assert "reasoning" not in judge["judge_responses_create_params"], line
 
     def test_every_documented_run_line_carries_split_and_the_raw_override_token(self):
         lines = _documented_command_lines()

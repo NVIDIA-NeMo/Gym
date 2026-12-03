@@ -241,15 +241,21 @@ default scored 0 as `no_verdict`. The knob is off by default; `hle` and `hle_ver
 When it is on, labels that differ only in case or markup are rejected at config time.
 
 Judge request: the presets' own judge call carries no `max_output_tokens` and no reasoning parameter
-(`judge_responses_create_params: {input: []}`), so its verdict is never truncated; the dedicated judge
-override adds `reasoning.effort` (medium by default, see Dedicated judge), and without that override the
-judge model runs at its default effort. Upstream caps the judge at `max_completion_tokens=4096`. The divergence is
-deliberate: a long reasoning trace from an o3-mini-class judge must not cut the verdict off and turn
-a graded row into a parsing failure. `opencode_hle_tools` (and `opencode_hle_tools_full`, which inherits its
-judge) is the exception: its judge runs as upstream's, `max_output_tokens: 4096` and a `question_extract_regex`
-that hands the judge the bare question rather than the question plus the folded answer-format instruction;
-on the full set's image rows the judge joins the text parts of the multimodal user turn before the regex
-applies (Sandboxed agents (with tools) > Upstream web tools).
+(`judge_responses_create_params: {input: []}`), so Gym sets no cap that could cut the verdict off. The
+dedicated judge override adds `reasoning.effort` (medium by default) or, with
+`judge_openai_no_reasoning.yaml`, no reasoning parameter (see Dedicated judge); without that override the
+judge model runs at its default effort. Upstream caps the judge at `max_completion_tokens=4096`. The
+divergence is deliberate: a long reasoning trace must not cut the verdict off, because a judge reply that
+is cut off or holds no verdict gives no grade. The row is then masked as `judge_unparseable` and routed to
+the failures sidecar for re-judging, not scored 0 (only a length stop with zero output tokens still scores
+0; see `resources_servers/equivalence_llm_judge/README.md`). The `*_hle_tools` presets
+(`opencode_hle_tools`, `opencode_hle_tools_full`, `opencode2_hle_tools`, `pi_hle_tools`,
+`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`) do cap the judge: it runs as upstream's,
+`max_output_tokens: 4096` and a `question_extract_regex` that hands the judge the bare question rather than
+the question plus the folded answer-format instruction; on the full set's image rows the judge joins the
+text parts of the multimodal user turn before the regex applies (Sandboxed agents (with tools) > Upstream
+web tools). The judge's reasoning tokens count against that cap, and how often the default judge at medium
+effort reaches it has not been measured.
 
 Headline metric: `mean/reward`, accuracy over every evaluated row. Additional metrics:
 
@@ -292,6 +298,26 @@ server), and repoints the single
 ```bash
 gym eval run --benchmark hle_diamond --split benchmark '+config_paths=[benchmarks/hle_diamond/judge_openai.yaml]' ...
 ```
+
+The override merges `reasoning.effort` into the preset's judge request, so every judge call carries a
+reasoning parameter and `HLE_DIAMOND_JUDGE_EFFORT` can only choose its level. For a judge model that
+rejects a reasoning parameter, add `judge_openai_no_reasoning.yaml` (a second override, also not a
+benchmark) to the same token. It removes the `reasoning` block with Gym's `_delete_key` directive, the
+judge request keeps only the preset's own keys (`input`, and `max_output_tokens` where the preset sets
+it), and `HLE_DIAMOND_JUDGE_EFFORT` is not read:
+
+```bash
+export HLE_DIAMOND_JUDGE_MODEL=<gateway model id>
+gym eval run --benchmark hle_diamond --split benchmark \
+    '+config_paths=[benchmarks/hle_diamond/judge_openai.yaml,benchmarks/hle_diamond/judge_openai_no_reasoning.yaml]' ...
+```
+
+Under `gym env start` (Running the full set) pass it as one more `--config` next to `judge_openai.yaml`;
+the directive is applied after every file is merged, so its position in the list does not matter. Hydra's
+own key deletion (`~<key>` on the command line) cannot do this: Hydra applies it before Gym loads
+`config_paths`, finds no such key and stops with "Could not delete from config". This mode is checked on
+the resolved config only (`resources_servers/equivalence_llm_judge/tests/test_hle_diamond.py`); no judge
+call has been made with it.
 
 Judge identity is a documented divergence, next to the `judge.txt` format adaptation and the uncapped
 judge call: upstream pins the judge to the snapshot `o3-mini-2025-01-31`, which this gateway no longer
