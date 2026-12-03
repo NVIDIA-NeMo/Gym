@@ -49,7 +49,9 @@ a query also matched a question whose gold result is empty.
 - **Provider config.** `sandbox_provider` (default `sandbox`) names a top-level block from a provider config, for
   example `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. With the SQLite dialect
   the server refuses to start without it, since it runs the startup probe and every grade that no group is lent for.
-  The shipped `verifier_sandbox.provider` names the same block. Spark and PostgreSQL need no provider block.
+  The shipped `verifier_sandbox.provider` names the same block. Spark and PostgreSQL need no provider block. At
+  startup the server warns when a paired verifier group has other CPUs than its own sandboxes (a query near its time
+  limit can then grade differently in the two) and when the provider is E2B without `databases_dir` (see below).
 - **Python and SQLite.** The runner runs on a pinned Python, not the image's: the python-build-standalone CPython
   3.13.14 build (SQLite 3.53.1) that uv installs for this server's environment, so a query gets the functions
   (`IF()`, `median`, two-argument `IIF`) and the query planner the grader had on the server. That holds when uv

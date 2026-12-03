@@ -251,7 +251,7 @@ def test_startup_warns_when_the_paired_verifier_group_has_other_cpus(
     with caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
         BirdSqlResourcesServer(config=config, server_client=client)
 
-    assert ("a verifier group with 2 CPUs" in caplog.text) is warned
+    assert ("lends bird_sql a verifier group with" in caplog.text) is warned
 
 
 @pytest.mark.parametrize("databases_dir, warned", [(None, True), ("/data/bird", False)], ids=["uploads", "mounted"])

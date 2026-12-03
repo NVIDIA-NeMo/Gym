@@ -346,8 +346,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             logger.warning(
                 "bird_sql uploads each row's database to every E2B sandbox it grades in, and E2B's upload reads the "
                 "whole file into this server's memory: up to about 600 MB per grade for BIRD dev, at up to "
-                "max_concurrency (%d) grades at once. Set sandbox_config.databases_dir to a template that holds the "
-                'databases (see the README, "Providers").',
+                "max_concurrency (%d) grades at once. Bake the databases into the E2B template and set "
+                'sandbox_config.databases_dir to their directory (see the README, "Providers").',
                 self.config.max_concurrency,
             )
 

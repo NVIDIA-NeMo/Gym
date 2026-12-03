@@ -521,7 +521,7 @@ class TestFreshSandbox:
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            async with asyncio.timeout(10):  # a grade that ignores the cancel fails here instead of hanging the suite
+            async with asyncio.timeout(10):  # a grade that ignores the first cancel fails here instead of hanging
                 await task
 
         assert provider.closed == ["fake-1"]
