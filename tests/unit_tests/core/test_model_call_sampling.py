@@ -79,7 +79,7 @@ def test_an_endpoint_key_survives_the_url_and_an_unset_one_adds_nothing() -> Non
     assert encode_model_sampling(ModelCallSampling(temperature=0.7)) == _encoded(b'{"temperature":0.7}')
 
 
-@pytest.mark.parametrize("endpoint_key", ["", "x" * 129, 7])
+@pytest.mark.parametrize("endpoint_key", ["", "x" * 129, 7, "é" * 128, "\x01" * 128])
 def test_an_endpoint_key_is_short_text(endpoint_key) -> None:
     with pytest.raises(ValidationError):
         ModelCallSampling(endpoint_key=endpoint_key)

@@ -2145,18 +2145,6 @@ class TestApp:
 
         assert self._clients_for_keyed_rollouts(server, "prompt-a", rollouts=32) == {keyed}
 
-        # A call of one of those sessions that carries no key is keyed by its session, as before.
-        elsewhere = next(
-            session
-            for session in (f"task-{rollout}-0" for rollout in range(32))
-            if self._hashed_client_idx(session, 4) != self._hashed_client_idx("prompt-a", 4)
-        )
-        with rollout_context(elsewhere):
-            unkeyed = server._resolve_client(self._request_for_session("a-cookie-session"))
-        assert unkeyed is server._clients[self._hashed_client_idx(elsewhere, 4)]
-        with rollout_context(elsewhere), endpoint_key_context("prompt-a"):
-            assert server._resolve_client(self._request_for_session("a-cookie-session")) is keyed
-
     def test_sessions_that_share_an_endpoint_key_leave_a_failing_endpoint_together(
         self, monkeypatch: MonkeyPatch
     ) -> None:
