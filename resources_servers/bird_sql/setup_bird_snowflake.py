@@ -203,10 +203,6 @@ def _catalog(rows: list[tuple], db_ids: list[str]) -> Catalog:
     return {db_id: {t: frozenset(cs) for t, cs in by_table.items()} for db_id, by_table in tables.items()}
 
 
-def _db_ids(databases_dir: Path) -> list[str]:
-    return [p.parent.name for p in sorted(databases_dir.glob("*/[!.]*.sqlite"))]
-
-
 def _loaded_layouts(db_file: Path) -> dict[str, int | None]:
     """``{db_id: layout}`` recorded in ``db_file``; a ``db_id`` recorded without a layout reads as ``None``."""
     import duckdb
