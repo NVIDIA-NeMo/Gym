@@ -388,7 +388,7 @@ def test_a_row_naming_blobs_that_are_already_there_still_syncs_their_directory(
         if len(synced) == 1:
             raise OSError("fsync failed")
 
-    monkeypatch.setattr(row_media, "fsync_directory", failing_once)
+    monkeypatch.setattr(row_media, "make_blob_names_durable", failing_once)
     first = _row()
     with pytest.raises(OSError, match="fsync failed"):
         reference_row_media(first, location)
@@ -412,13 +412,14 @@ def test_a_copied_row_whose_blobs_are_already_linked_still_syncs_their_directory
     location = rollouts_media_location(source_dir / "rollouts.jsonl", "3-0")
     reference_row_media(row, location)
     synced: list[Path] = []
+    failures = ["fsync failed"]
 
     def failing_once(directory: Path) -> None:
         synced.append(directory)
-        if len(synced) == 3:  # the destination's own directory, after its two parents
-            raise OSError("fsync failed")
+        if failures:
+            raise OSError(failures.pop())
 
-    monkeypatch.setattr(row_media, "fsync_directory", failing_once)
+    monkeypatch.setattr(row_media, "make_blob_names_durable", failing_once)
     with pytest.raises(OSError, match="fsync failed"):
         link_row_media(row, source_dir, destination_dir)
     target = destination_dir / location.directory.relative_to(source_dir)
@@ -427,6 +428,22 @@ def test_a_copied_row_whose_blobs_are_already_linked_still_syncs_their_directory
     synced.clear()
     assert link_row_media(row, source_dir, destination_dir) == 0
     assert synced == [target]
+
+
+def test_naming_blobs_syncs_their_directory_and_its_parents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every time, so a directory deleted and recreated (a retry) or created by a writer that crashed before its own
+    fsyncs is durable in its parents before anything names a blob in it."""
+    import nemo_gym.utils.data_url_blobs as data_url_blobs
+
+    directory = tmp_path / "rollouts_blobs" / "3-0"
+    directory.mkdir(parents=True)
+    synced: list[Path] = []
+    monkeypatch.setattr(data_url_blobs, "fsync_directory", synced.append)
+
+    data_url_blobs.make_blob_names_durable(directory)
+    data_url_blobs.make_blob_names_durable(directory)
+
+    assert synced == [tmp_path, directory.parent, directory] * 2
 
 
 def test_a_changed_blob_is_refused(tmp_path: Path) -> None:

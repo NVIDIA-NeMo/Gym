@@ -57,7 +57,7 @@ from nemo_gym.utils.data_url_blobs import (
     BLOB_MIN_CHARS,
     SHA256_HEX_PATTERN,
     extract_data_urls,
-    fsync_directory,
+    make_blob_names_durable,
     write_blob,
 )
 
@@ -216,9 +216,9 @@ def reference_row_media(
         if write_blob(directory, digest, text):
             written += 1
             written_bytes += len(text)
-    # One directory fsync makes every blob's name durable before the row names them, including blobs that were
-    # already there: their writer's fsync may have failed after the rename.
-    fsync_directory(directory)
+    # Every blob's name is made durable before the row names them, including blobs that were already there: their
+    # writer's fsyncs may have failed after the rename.
+    make_blob_names_durable(directory)
     record.update(replaced)
     entries = [list(entry) for entry in existing.blobs] if existing is not None else []
     entries.extend([path, digest] for path, digest, _ in found)
@@ -426,10 +426,8 @@ def link_row_media(record: Any, source_dir: Path, destination_dir: Path) -> int:
         if (target / digest).exists():
             continue
         if not target.is_dir():
-            # The row's first blob here: create its directory durably, as ``write_blob`` does.
+            # The row's first blob here: create its directory (made durable below).
             target.mkdir(parents=True, exist_ok=True)
-            fsync_directory(target.parent.parent)
-            fsync_directory(target.parent)
         try:
             os.link(source / digest, target / digest)
         except FileExistsError:
@@ -442,8 +440,8 @@ def link_row_media(record: Any, source_dir: Path, destination_dir: Path) -> int:
             write_blob(target, digest, (source / digest).read_bytes().decode("utf-8"))
         added += 1
     if target.is_dir():
-        # Also when every blob was already there: an earlier copy's directory fsync may have failed after the link.
-        fsync_directory(target)
+        # Also when every blob was already there: an earlier copy's fsyncs may have failed after the link.
+        make_blob_names_durable(target)
     return added
 
 
