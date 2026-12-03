@@ -19,7 +19,7 @@ from nemo_gym.agents import (
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
-from resources_servers.cuagym.schemas import WebArenaResponseCreateParams
+from resources_servers.cuagym.schemas import WebArenaNeMoGymResponse, WebArenaResponseCreateParams
 from responses_api_agents.webarena_agent.app import WebAgent, WebAgentConfig
 from responses_api_agents.webarena_agent.tests.test_app import FakeResponse, _call, _env_obs, _model_response
 
@@ -209,7 +209,9 @@ def test_browser_observation_fields_survive_the_session_http_route(monkeypatch):
 
     async def activate(self, state, params):
         observed.append(params.model_dump(mode="json"))
-        return NeMoGymResponse.model_validate(_model_response("r1", []))
+        return WebArenaNeMoGymResponse.model_validate(
+            _model_response("r1", []) | {"env_id": state.env_id, "group_id": state.group_id, "seed_obs": []}
+        )
 
     monkeypatch.setattr(WebAgent, "_activate_browser_session", activate)
     observation = _env_obs(3, "SCREEN", task_image="TASK") | {"tab_context": {"active_tab": "tab-one"}}
